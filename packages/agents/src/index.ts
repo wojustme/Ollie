@@ -1,58 +1,44 @@
-import type { AgentManifest } from "@ollie/agent-sdk";
+import type { AgentDriver, AgentManifest } from "@ollie/agent-sdk";
 import type { AgentAccountRecord, AgentId, BuiltinAgentId } from "@ollie/contracts";
+import { createBuiltinAgentDrivers } from "./runtime.ts";
 
-const BASE_ENV_ALLOWLIST = ["PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "SSH_AUTH_SOCK"] as const;
+export {
+  BUILTIN_AGENT_MODELS,
+  BUILTIN_AGENT_MODES,
+  buildPromptWithContext,
+  buildSanitizedAgentEnv,
+  CliProcessAgentDriver,
+  createBuiltinAgentDrivers,
+  parseCliProtocolLine,
+  type ParsedProtocolEvent,
+} from "./runtime.ts";
+
+const BASE_ENV_ALLOWLIST = [
+  "PATH",
+  "HOME",
+  "USER",
+  "SHELL",
+  "XDG_CONFIG_HOME",
+  "LANG",
+  "LC_ALL",
+  "TERM",
+  "TMPDIR",
+  "SSH_AUTH_SOCK",
+] as const;
 
 /**
- * First-class built-in CLI Agent manifests for Phase 1 Local Workbench.
+ * Phase 1 built-in CLI Agent manifests:
+ * Scoped strictly to `codex` (OpenAI Codex CLI) and `antigravity` (AGY CLI).
  */
 export const BUILTIN_AGENT_MANIFESTS: Readonly<Record<BuiltinAgentId, AgentManifest>> = {
-  claude: {
-    id: "claude",
-    displayName: "Claude Code",
-    command: ["claude", "--output-format", "stream-json", "--input-format", "stream-json"],
-    processModel: "per-session",
-    maxConcurrency: 8,
-    envAllowlist: [...BASE_ENV_ALLOWLIST, "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
-    accountHomeEnvKeys: ["CLAUDE_CONFIG_DIR", "HOME"],
-    capabilities: {
-      resume: true,
-      steer: true,
-      fork: true,
-      revert: false,
-      models: true,
-      usage: true,
-      contextInjection: "prompt",
-      permissionHook: "native",
-    },
-  },
   codex: {
     id: "codex",
     displayName: "OpenAI Codex",
     command: ["codex", "app-server"],
     processModel: "shared",
     maxConcurrency: 8,
-    envAllowlist: [...BASE_ENV_ALLOWLIST, "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+    envAllowlist: [...BASE_ENV_ALLOWLIST, "CODEX_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
     accountHomeEnvKeys: ["CODEX_HOME", "HOME"],
-    capabilities: {
-      resume: true,
-      steer: true,
-      fork: true,
-      revert: true,
-      models: true,
-      usage: true,
-      contextInjection: "native",
-      permissionHook: "native",
-    },
-  },
-  traex: {
-    id: "traex",
-    displayName: "Traex",
-    command: ["traex", "app-server"],
-    processModel: "shared",
-    maxConcurrency: 8,
-    envAllowlist: [...BASE_ENV_ALLOWLIST],
-    accountHomeEnvKeys: ["TRAEX_HOME", "HOME"],
     capabilities: {
       resume: true,
       steer: true,
@@ -70,7 +56,7 @@ export const BUILTIN_AGENT_MANIFESTS: Readonly<Record<BuiltinAgentId, AgentManif
     command: ["agy", "acp"],
     processModel: "per-session",
     maxConcurrency: 6,
-    envAllowlist: [...BASE_ENV_ALLOWLIST],
+    envAllowlist: [...BASE_ENV_ALLOWLIST, "GOOGLE_APPLICATION_CREDENTIALS", "GEMINI_API_KEY"],
     accountHomeEnvKeys: ["HOME", "XDG_CONFIG_HOME"],
     capabilities: {
       resume: true,
@@ -80,25 +66,6 @@ export const BUILTIN_AGENT_MANIFESTS: Readonly<Record<BuiltinAgentId, AgentManif
       models: true,
       usage: true,
       contextInjection: "native",
-      permissionHook: "native",
-    },
-  },
-  dsh: {
-    id: "dsh",
-    displayName: "DeepSeek Harness",
-    command: ["dsh", "acp"],
-    processModel: "per-session",
-    maxConcurrency: 6,
-    envAllowlist: [...BASE_ENV_ALLOWLIST, "DEEPSEEK_API_KEY"],
-    accountHomeEnvKeys: ["HOME", "XDG_CONFIG_HOME"],
-    capabilities: {
-      resume: true,
-      steer: false,
-      fork: false,
-      revert: false,
-      models: true,
-      usage: true,
-      contextInjection: "prompt",
       permissionHook: "native",
     },
   },
@@ -156,4 +123,11 @@ export class ByosAccountPool {
     eligible.sort((a, b) => a.priority - b.priority || a.accountId.localeCompare(b.accountId));
     return eligible[0] ?? null;
   }
+}
+
+export function createDefaultDriverRegistry(options?: {
+  permissionTimeoutMs?: number;
+  baseEnv?: NodeJS.ProcessEnv;
+}): Map<AgentId, AgentDriver> {
+  return createBuiltinAgentDrivers(BUILTIN_AGENT_MANIFESTS, options);
 }

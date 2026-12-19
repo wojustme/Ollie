@@ -31,6 +31,8 @@ export type DomainEvent =
       threadId: string;
       agentId: AgentId;
       modelId: string;
+      reasoningEffort?: string | null;
+      agentMode?: string | null;
       version: number;
     }
   | {
@@ -49,6 +51,8 @@ export type DomainEvent =
       seq: number;
       agentId: AgentId;
       modelId: string;
+      reasoningEffort?: string | null;
+      agentMode?: string | null;
       promptText: string;
       ambientMessages: AmbientMessage[];
     }

@@ -36,7 +36,7 @@ export type OllieCommand =
       compaction?: Partial<CompactionPolicy>;
       autoClaimPatterns?: string[];
     }
-  | {
+    | {
       type: "thread.create";
       threadId: string;
       projectId: string;
@@ -44,6 +44,8 @@ export type OllieCommand =
       sourceSurface: SurfaceKind;
       preferredAgent?: AgentId;
       preferredModel?: string;
+      preferredReasoningEffort?: string | null;
+      preferredAgentMode?: string | null;
       worktreeId?: string | null;
     }
   | {
@@ -51,6 +53,8 @@ export type OllieCommand =
       threadId: string;
       agentId: AgentId;
       modelId: string;
+      reasoningEffort?: string | null;
+      agentMode?: string | null;
     }
   | {
       type: "thread.rollback_to_turn";
@@ -65,6 +69,8 @@ export type OllieCommand =
       promptText: string;
       agentOverride?: AgentId;
       modelOverride?: string;
+      reasoningEffortOverride?: string | null;
+      agentModeOverride?: string | null;
       ambientMessages?: AmbientMessage[];
     }
   | {

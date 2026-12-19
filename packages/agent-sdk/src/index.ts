@@ -52,7 +52,8 @@ export interface AgentTurnInput {
   readonly turnId: string;
   readonly promptText: string;
   readonly modelId: string;
-  readonly reasoningEffort?: "low" | "medium" | "high" | "xhigh";
+  readonly reasoningEffort?: string;
+  readonly agentMode?: string;
   readonly attachments?: readonly {
     readonly name: string;
     readonly mountedPath: string;
@@ -114,6 +115,15 @@ export interface AgentModelDescriptor {
   readonly displayName: string;
   readonly contextWindow: number | null;
   readonly isDefault?: boolean;
+  readonly supportedReasoningEfforts?: readonly string[];
+  readonly defaultReasoningEffort?: string;
+}
+
+export interface AgentModeDescriptor {
+  readonly id: string;
+  readonly displayName: string;
+  readonly description?: string;
+  readonly isDefault?: boolean;
 }
 
 export interface AgentTurnOutcome {
@@ -141,6 +151,7 @@ export interface AgentDriver {
   steer?(ref: NativeSessionRef, steeringText: string): Promise<void>;
   abort(ref: NativeSessionRef): Promise<void>;
   listModels?(): Promise<readonly AgentModelDescriptor[]>;
+  listModes?(): Promise<readonly AgentModeDescriptor[]>;
   dispose(ref: NativeSessionRef): Promise<void>;
   shutdown?(): Promise<void>;
 }

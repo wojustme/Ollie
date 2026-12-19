@@ -277,8 +277,10 @@ export function decideThreadCommand(
         sourceSurface: command.sourceSurface,
         activeTurnId: null,
         runningTurnId: null,
-        preferredAgent: command.preferredAgent ?? "claude",
+        preferredAgent: command.preferredAgent ?? "codex",
         preferredModel: command.preferredModel ?? "default",
+        preferredReasoningEffort: command.preferredReasoningEffort ?? null,
+        preferredAgentMode: command.preferredAgentMode ?? null,
         historyEpoch: 1,
         nativeSessionRef: null,
         nativeSessionKey: null,
@@ -298,6 +300,10 @@ export function decideThreadCommand(
           threadId: state.thread.threadId,
           agentId: command.agentId,
           modelId: command.modelId,
+          ...(command.reasoningEffort !== undefined
+            ? { reasoningEffort: command.reasoningEffort }
+            : {}),
+          ...(command.agentMode !== undefined ? { agentMode: command.agentMode } : {}),
           version: state.thread.version + 1,
         },
       ];
@@ -338,6 +344,16 @@ export function decideThreadCommand(
           seq: nextSeq,
           agentId: command.agentOverride ?? state.thread.preferredAgent,
           modelId: command.modelOverride ?? state.thread.preferredModel,
+          ...(command.reasoningEffortOverride !== undefined
+            ? { reasoningEffort: command.reasoningEffortOverride }
+            : state.thread.preferredReasoningEffort !== undefined
+              ? { reasoningEffort: state.thread.preferredReasoningEffort }
+              : {}),
+          ...(command.agentModeOverride !== undefined
+            ? { agentMode: command.agentModeOverride }
+            : state.thread.preferredAgentMode !== undefined
+              ? { agentMode: state.thread.preferredAgentMode }
+              : {}),
           promptText: command.promptText,
           ambientMessages: command.ambientMessages ?? [],
         },
@@ -357,6 +373,91 @@ export function decideThreadCommand(
           turnId: command.turnId,
           threadId: state.thread.threadId,
           steeringText: command.steeringText.trim(),
+        },
+      ];
+    }
+
+    case "turn.mark_started": {
+      requireInvariant(state.thread, "not_found", "Thread does not exist");
+      const target = state.turns.find((t) => t.turnId === command.turnId);
+      requireInvariant(target, "not_found", `Turn ${command.turnId} not found`);
+      return [
+        {
+          type: "turn.started",
+          turnId: command.turnId,
+          threadId: state.thread.threadId,
+          accountId: command.accountId,
+          executionMode: command.executionMode,
+          nativeSessionRef: command.nativeSessionRef,
+          nativeSessionKey: command.nativeSessionKey,
+          preGitRef: command.preGitRef,
+        },
+      ];
+    }
+
+    case "turn.request_approval": {
+      requireInvariant(state.thread, "not_found", "Thread does not exist");
+      const approval: ApprovalRecord = {
+        approvalId: command.approvalId,
+        shortCode: command.shortCode,
+        threadId: command.threadId,
+        turnId: command.turnId,
+        toolName: command.toolName,
+        targetSummary: command.targetSummary,
+        riskDetail: command.riskDetail,
+        status: "pending",
+        decidedBy: null,
+        decisionSurface: null,
+        decisionReason: null,
+        expiresAt: command.expiresAt,
+        createdAt: issuedAt,
+        decidedAt: null,
+      };
+      return [{ type: "turn.approval_requested", approval }];
+    }
+
+    case "turn.complete": {
+      requireInvariant(state.thread, "not_found", "Thread does not exist");
+      const target = state.turns.find((t) => t.turnId === command.turnId);
+      requireInvariant(target, "not_found", `Turn ${command.turnId} not found`);
+      return [
+        {
+          type: "turn.completed",
+          turnId: command.turnId,
+          threadId: state.thread.threadId,
+          answerText: command.answerText,
+          postGitRef: command.postGitRef,
+          usage: command.usage,
+          footprint: command.footprint ?? null,
+        },
+      ];
+    }
+
+    case "turn.fail": {
+      requireInvariant(state.thread, "not_found", "Thread does not exist");
+      const target = state.turns.find((t) => t.turnId === command.turnId);
+      requireInvariant(target, "not_found", `Turn ${command.turnId} not found`);
+      return [
+        {
+          type: "turn.failed",
+          turnId: command.turnId,
+          threadId: state.thread.threadId,
+          failureReason: command.failureReason,
+          postGitRef: command.postGitRef ?? null,
+        },
+      ];
+    }
+
+    case "turn.cancel": {
+      requireInvariant(state.thread, "not_found", "Thread does not exist");
+      const target = state.turns.find((t) => t.turnId === command.turnId);
+      requireInvariant(target, "not_found", `Turn ${command.turnId} not found`);
+      return [
+        {
+          type: "turn.cancelled",
+          turnId: command.turnId,
+          threadId: state.thread.threadId,
+          reason: command.reason,
         },
       ];
     }

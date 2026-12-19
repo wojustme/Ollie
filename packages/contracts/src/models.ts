@@ -3,7 +3,7 @@
  * INVARIANT: Zero IM vendor or CLI protocol specifics may leak into this module.
  */
 
-export const BUILTIN_AGENT_IDS = ["codex", "claude", "traex", "antigravity", "dsh"] as const;
+export const BUILTIN_AGENT_IDS = ["codex", "antigravity"] as const;
 export type BuiltinAgentId = (typeof BUILTIN_AGENT_IDS)[number];
 export type AgentId = BuiltinAgentId | (string & {});
 
@@ -144,6 +144,8 @@ export interface ThreadRecord {
   runningTurnId: string | null;
   preferredAgent: AgentId;
   preferredModel: string;
+  preferredReasoningEffort?: string | null;
+  preferredAgentMode?: string | null;
   /** Incremented whenever history is rolled back, edited, or deleted; invalidates stale sessions & checkpoints */
   historyEpoch: number;
   nativeSessionRef: string | null;
@@ -180,6 +182,8 @@ export interface TurnRecord {
   agentId: AgentId;
   accountId: string | null;
   modelId: string;
+  reasoningEffort?: string | null;
+  agentMode?: string | null;
   executionMode: ExecutionMode;
   promptText: string;
   /** Protected mid-run steering instructions from the user; never swallowed by compaction */

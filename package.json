@@ -9,11 +9,11 @@
     "pnpm": ">=10.0.0"
   },
   "scripts": {
-    "build": "tsc -b tsconfig.json",
+    "build": "tsc -b tsconfig.json && pnpm --filter @ollie/web run build:ui",
     "build:clean": "tsc -b tsconfig.json --clean",
     "typecheck": "tsc -b tsconfig.json --force --pretty",
     "test": "node --conditions=development --experimental-strip-types --test 'packages/*/test/*.test.ts' 'apps/*/test/*.test.ts'",
-    "check": "pnpm run typecheck && pnpm test"
+    "check": "pnpm run typecheck && pnpm --filter @ollie/web run build:ui && pnpm test"
   },
   "devDependencies": {
     "@types/node": "^26.0.0",

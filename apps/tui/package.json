@@ -14,8 +14,13 @@
     }
   },
   "dependencies": {
-    "@ollie/contracts": "workspace:*",
+    "@ollie/agents": "workspace:*",
     "@ollie/client": "workspace:*",
-    "@ollie/agents": "workspace:*"
+    "@ollie/contracts": "workspace:*",
+    "ink": "^8.0.0",
+    "react": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.4"
   }
 }

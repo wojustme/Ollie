@@ -63,6 +63,44 @@ test("SqliteStateStore seeds local-owner, commits atomic events+jobs, deduplicat
     const replayed = store.readEventsAfter(0);
     assert.equal(replayed.length, 1);
     assert.equal(replayed[0]?.event.type, "project.created");
+
+    // Verify Reactor job leasing respects concurrency_key mutex, renewal, completion, and crash recovery
+    const lease1 = store.leaseNextReactorJob("git_snapshot", "worker-1", 15_000, "2026-12-19T08:02:00.000Z");
+    assert.ok(lease1);
+    assert.equal(lease1.status, "leased");
+    assert.equal(lease1.attempts, 1);
+
+    // Enqueue second job with the same concurrencyKey -> blocked while lease1 is active
+    store.commitDecision({
+      idempotencyKey: "idem-job-2",
+      commandType: "project.create",
+      actorUserId: owner.userId,
+      streamScope: "project:prj_1",
+      now: "2026-12-19T08:02:01.000Z",
+      events: [],
+      reactorJobs: [
+        {
+          queueKind: "git_snapshot",
+          concurrencyKey: "project:prj_1",
+          payload: { action: "verify_repo_2" },
+        },
+      ],
+    });
+    const blocked = store.leaseNextReactorJob("git_snapshot", "worker-2", 15_000, "2026-12-19T08:02:05.000Z");
+    assert.equal(blocked, null);
+
+    // Renew and complete lease1 -> second job becomes leasable
+    assert.equal(store.renewReactorLease(lease1.jobId, "worker-1", 15_000, "2026-12-19T08:02:06.000Z"), true);
+    store.completeReactorJob(lease1.jobId, "2026-12-19T08:02:07.000Z");
+
+    const lease2 = store.leaseNextReactorJob("git_snapshot", "worker-2", 5_000, "2026-12-19T08:02:08.000Z");
+    assert.ok(lease2);
+    assert.notEqual(lease2.jobId, lease1.jobId);
+
+    // Crash recovery after lease expires
+    const recovered = store.recoverStaleLeasedJobs("2026-12-19T08:03:00.000Z");
+    assert.equal(recovered.length, 1);
+    assert.equal(recovered[0]?.jobId, lease2.jobId);
   } finally {
     store.close();
   }

@@ -9,9 +9,19 @@ import type {
   RpcClientFrame,
   RpcServerFrame,
   SurfaceKind,
+  ThreadDetailView,
   ThreadRecord,
+  TurnArtifactFootprint,
   TurnRecord,
+  WorkbenchBootstrapView,
 } from "@ollie/contracts";
+
+export {
+  OllieRpcWebSocketClient,
+  type RpcConnectionState,
+  type WebSocketLike,
+  type WebSocketFactory,
+} from "./ws-client.ts";
 
 /**
  * Isomorphic Client Projection & RPC Sync Store shared 100% across:
@@ -27,8 +37,10 @@ export class OllieClientSyncStore {
   readonly projects = new Map<string, ProjectRecord>();
   readonly threads = new Map<string, ThreadRecord>();
   readonly turnsByThread = new Map<string, TurnRecord[]>();
+  readonly footprintsByTurn = new Map<string, TurnArtifactFootprint>();
   readonly pendingApprovals = new Map<string, ApprovalRecord>();
   activeThreadId: string | null = null;
+  private readonly listeners = new Set<() => void>();
 
   constructor(surface: SurfaceKind = "web") {
     this.surface = surface;
@@ -36,6 +48,67 @@ export class OllieClientSyncStore {
 
   get lastSeenSeq(): number {
     return this.cursorSeq;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify(): void {
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  setActiveThread(threadId: string | null): void {
+    if (this.activeThreadId !== threadId) {
+      this.activeThreadId = threadId;
+      this.notify();
+    }
+  }
+
+  applyBootstrap(view: WorkbenchBootstrapView): void {
+    this.projects.clear();
+    for (const project of view.projects) {
+      this.projects.set(project.projectId, project);
+    }
+    this.threads.clear();
+    for (const thread of view.recentThreads) {
+      this.threads.set(thread.threadId, thread);
+      if (!this.turnsByThread.has(thread.threadId)) {
+        this.turnsByThread.set(thread.threadId, []);
+      }
+    }
+    this.pendingApprovals.clear();
+    for (const apr of view.pendingApprovals) {
+      if (apr.status === "pending") {
+        this.pendingApprovals.set(apr.approvalId, apr);
+      }
+    }
+    if (!this.activeThreadId || !this.threads.has(this.activeThreadId)) {
+      this.activeThreadId = view.recentThreads[0]?.threadId ?? null;
+    }
+    if (view.currentSeq > this.cursorSeq) {
+      this.cursorSeq = view.currentSeq;
+    }
+    this.notify();
+  }
+
+  applyThreadDetail(detail: ThreadDetailView): void {
+    this.threads.set(detail.thread.threadId, detail.thread);
+    this.turnsByThread.set(detail.thread.threadId, [...detail.turns]);
+    for (const [turnId, fp] of Object.entries(detail.footprints)) {
+      this.footprintsByTurn.set(turnId, fp);
+    }
+    for (const apr of detail.pendingApprovals) {
+      if (apr.status === "pending") {
+        this.pendingApprovals.set(apr.approvalId, apr);
+      }
+    }
+    this.notify();
   }
 
   buildSubscribeFrame(requestId: string, scopes: string[] = ["workbench"]): RpcClientFrame {
@@ -59,6 +132,8 @@ export class OllieClientSyncStore {
     text: string;
     agentOverride?: AgentId;
     modelOverride?: string;
+    reasoningEffortOverride?: string | null;
+    agentModeOverride?: string | null;
     now?: string;
   }): CommandEnvelope<OllieCommand> {
     const thread = this.threads.get(options.threadId);
@@ -86,6 +161,12 @@ export class OllieClientSyncStore {
       promptText: options.text,
       ...(options.agentOverride ? { agentOverride: options.agentOverride } : {}),
       ...(options.modelOverride ? { modelOverride: options.modelOverride } : {}),
+      ...(options.reasoningEffortOverride !== undefined
+        ? { reasoningEffortOverride: options.reasoningEffortOverride }
+        : {}),
+      ...(options.agentModeOverride !== undefined
+        ? { agentModeOverride: options.agentModeOverride }
+        : {}),
     };
 
     return {
@@ -125,6 +206,7 @@ export class OllieClientSyncStore {
     } else if (frame.type === "sub_ack") {
       if (frame.currentSeq > this.cursorSeq) {
         this.cursorSeq = frame.currentSeq;
+        this.notify();
       }
     }
   }
@@ -158,6 +240,10 @@ export class OllieClientSyncStore {
             ...current,
             preferredAgent: event.agentId,
             preferredModel: event.modelId,
+            ...(event.reasoningEffort !== undefined
+              ? { preferredReasoningEffort: event.reasoningEffort }
+              : {}),
+            ...(event.agentMode !== undefined ? { preferredAgentMode: event.agentMode } : {}),
             version: event.version,
             updatedAt: createdAt,
           });
@@ -188,29 +274,35 @@ export class OllieClientSyncStore {
 
       case "turn.queued": {
         const list = [...(this.turnsByThread.get(event.threadId) ?? [])];
-        list.push({
-          turnId: event.turnId,
-          threadId: event.threadId,
-          parentTurnId: event.parentTurnId,
-          seq: event.seq,
-          state: "queued",
-          agentId: event.agentId,
-          accountId: null,
-          modelId: event.modelId,
-          executionMode: "platform_replay",
-          promptText: event.promptText,
-          steering: [],
-          ambientMessages: event.ambientMessages,
-          answerText: "",
-          preGitRef: null,
-          postGitRef: null,
-          usage: null,
-          failureReason: null,
-          createdBy: actorId,
-          createdAt,
-          startedAt: null,
-          completedAt: null,
-        });
+        if (!list.some((t) => t.turnId === event.turnId)) {
+          list.push({
+            turnId: event.turnId,
+            threadId: event.threadId,
+            parentTurnId: event.parentTurnId,
+            seq: event.seq,
+            state: "queued",
+            agentId: event.agentId,
+            accountId: null,
+            modelId: event.modelId,
+            ...(event.reasoningEffort !== undefined
+              ? { reasoningEffort: event.reasoningEffort }
+              : {}),
+            ...(event.agentMode !== undefined ? { agentMode: event.agentMode } : {}),
+            executionMode: "platform_replay",
+            promptText: event.promptText,
+            steering: [],
+            ambientMessages: event.ambientMessages,
+            answerText: "",
+            preGitRef: null,
+            postGitRef: null,
+            usage: null,
+            failureReason: null,
+            createdBy: actorId,
+            createdAt,
+            startedAt: null,
+            completedAt: null,
+          });
+        }
         this.turnsByThread.set(event.threadId, list);
         const th = this.threads.get(event.threadId);
         if (th) {
@@ -284,6 +376,9 @@ export class OllieClientSyncStore {
           usage: event.usage,
           completedAt: createdAt,
         }));
+        if (event.footprint) {
+          this.footprintsByTurn.set(event.turnId, event.footprint);
+        }
         const th = this.threads.get(event.threadId);
         if (th && th.runningTurnId === event.turnId) {
           this.threads.set(event.threadId, { ...th, runningTurnId: null, updatedAt: createdAt });
@@ -323,6 +418,8 @@ export class OllieClientSyncStore {
       default:
         break;
     }
+
+    this.notify();
   }
 
   private updateTurn(

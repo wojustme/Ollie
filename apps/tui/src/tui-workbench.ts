@@ -120,6 +120,7 @@ export class TuiWorkbenchSession {
             threadId: activeThreadId,
             agentId: action.agentId,
             modelId: action.modelId ?? activeThread.preferredModel,
+            ...(action.reasoningEffort ? { reasoningEffort: action.reasoningEffort } : {}),
           },
         },
       });
@@ -215,7 +216,7 @@ export class TuiWorkbenchSession {
     const project = activeThread ? this.store.projects.get(activeThread.projectId) ?? null : null;
 
     const header = activeThread
-      ? `[Ollie TUI] repo=${project?.slug ?? "unbound"} | thread=${activeThread.title} (${activeThread.threadId}) | agent=${activeThread.preferredAgent}/${activeThread.preferredModel} | mode=${this.viewportMode} | seq=${this.store.lastSeenSeq}`
+      ? `[Ollie TUI] repo=${project?.slug ?? "unbound"} | thread=${activeThread.title} (${activeThread.threadId}) | agent=${activeThread.preferredAgent}/${activeThread.preferredModel}${activeThread.preferredReasoningEffort ? ` (${activeThread.preferredReasoningEffort})` : ""} | mode=${this.viewportMode} | seq=${this.store.lastSeenSeq}`
       : `[Ollie TUI] No active thread | seq=${this.store.lastSeenSeq}`;
 
     const lines: string[] = [header, "─".repeat(78)];
@@ -273,7 +274,7 @@ export interface AgentProbeResult {
 }
 
 /**
- * Probes local `PATH` for all 5 built-in CLI Agents (`ollie doctor`).
+ * Probes local `PATH` for the built-in CLI Agents (`ollie doctor`).
  */
 export async function probeInstalledAgents(
   pathEnv = process.env.PATH ?? "",

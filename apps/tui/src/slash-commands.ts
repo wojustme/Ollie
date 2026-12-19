@@ -3,7 +3,7 @@ import type { AgentId } from "@ollie/contracts";
 export type TuiSlashAction =
   | { kind: "new_thread"; title: string | null }
   | { kind: "switch_thread"; threadId: string | null }
-  | { kind: "switch_agent"; agentId: AgentId; modelId: string | null }
+  | { kind: "switch_agent"; agentId: AgentId; modelId: string | null; reasoningEffort: string | null }
   | { kind: "toggle_diff"; turnSeq: number | null }
   | { kind: "rollback"; targetTurnId: string | null }
   | { kind: "approve"; shortCode: string | null }
@@ -33,12 +33,13 @@ export function parseTuiComposerInput(rawInput: string): TuiSlashAction | null {
     return { kind: "switch_thread", threadId: threadMatch[1] ?? null };
   }
 
-  const agentMatch = /^\/agent\s+([a-z0-9-]+)(?:\s+(\S+))?$/i.exec(trimmed);
+  const agentMatch = /^\/agent\s+([a-z0-9-]+)(?:\s+(\S+))?(?:\s+(\S+))?$/i.exec(trimmed);
   if (agentMatch && agentMatch[1]) {
     return {
       kind: "switch_agent",
       agentId: agentMatch[1].toLowerCase(),
       modelId: agentMatch[2] ?? null,
+      reasoningEffort: agentMatch[3]?.toLowerCase() ?? null,
     };
   }
 

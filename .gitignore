@@ -7,3 +7,5 @@ dist/
 .env
 .env.local
 apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/binaries/
+apps/desktop/src-tauri/gen/

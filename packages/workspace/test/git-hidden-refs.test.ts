@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -61,6 +61,21 @@ test("LocalGitWorkspaceEngine captures pre/post hidden refs and computes diffs w
       diffs.map((d) => d.path).sort(),
       ["app.ts", "helper.ts"],
     );
+    assert.equal(diffs.find((d) => d.path === "helper.ts")?.status, "added");
+    assert.equal(diffs.find((d) => d.path === "app.ts")?.status, "modified");
+
+    // Rollback working tree back to `pre` snapshot -> helper.ts removed, app.ts restored, recovery ref saved
+    const rollback = await engine.rollbackToRef({
+      workspacePath: repoDir,
+      targetRef: pre.refName,
+      recoveryTag: "test-undo-1",
+    });
+    assert.equal(rollback.recoveryRef, "refs/ollie/recovery/test-undo-1");
+    assert.equal(await readFile(join(repoDir, "app.ts"), "utf8"), "export const v = 1;\n");
+    await assert.rejects(() => access(join(repoDir, "helper.ts")));
+    // User HEAD and staging area remain completely untouched
+    const { stdout: finalHead } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repoDir });
+    assert.equal(finalHead.trim(), initialHead.trim());
   } finally {
     await rm(repoDir, { recursive: true, force: true });
   }

@@ -4,7 +4,9 @@ import { OllieClientSyncStore } from "@ollie/client";
 import type { RpcClientFrame, RpcServerFrame } from "@ollie/contracts";
 import { OllieDaemon } from "../../ollied/src/index.ts";
 import {
+  formatTerminalDiffLines,
   parseOllieCliArgs,
+  parseStreamingMarkdownBlocks,
   probeInstalledAgents,
   TuiWorkbenchSession,
   type TuiRpcConnection,
@@ -112,10 +114,13 @@ test("TuiWorkbenchSession supports hot agent switch, [Y] approval hotkey, Web co
     // Web surface sees the exact same TUI-created thread & turn in real time!
     assert.equal(webStore.threads.get(activeThreadId)?.sourceSurface, "tui");
 
-    // 2. Mid-conversation hot agent switch (`/agent codex o3`)
-    tui.submitComposerLine("/agent codex o3", "2026-12-19T09:01:10Z");
+    // 2. Mid-conversation hot agent switch (`/agent codex gpt-6.3-astra xhigh`)
+    tui.submitComposerLine("/agent codex gpt-6.3-astra xhigh", "2026-12-19T09:01:10Z");
     assert.equal(tui.store.threads.get(activeThreadId)?.preferredAgent, "codex");
+    assert.equal(tui.store.threads.get(activeThreadId)?.preferredModel, "gpt-6.3-astra");
+    assert.equal(tui.store.threads.get(activeThreadId)?.preferredReasoningEffort, "xhigh");
     assert.equal(webStore.threads.get(activeThreadId)?.preferredAgent, "codex");
+    assert.equal(webStore.threads.get(activeThreadId)?.preferredReasoningEffort, "xhigh");
 
     // 3. Approval prompt arrives -> TUI renders inline banner & approves via single-key `y`
     const firstTurnId = tui.store.turnsByThread.get(activeThreadId)![0]!.turnId;
@@ -180,9 +185,39 @@ test("TuiWorkbenchSession supports hot agent switch, [Y] approval hotkey, Web co
     assert.equal(tui.store.turnsByThread.get(activeThreadId)?.length, 2);
     assert.match(tui.renderSnapshot(), /Follow-up submitted from Web while TUI was detached/);
 
-    // 5. Verify doctor probe lists all 5 built-in agents
+    // 5. Verify doctor probe lists the 2 Phase 1 built-in agents (codex & antigravity)
     const probes = await probeInstalledAgents("");
-    assert.equal(probes.length, 5);
+    assert.equal(probes.length, 2);
+    assert.deepEqual(
+      probes.map((p) => p.agentId).sort(),
+      ["antigravity", "codex"],
+    );
+
+    // 6. Verify Ink Markdown & Diff render helpers
+    const segments = parseStreamingMarkdownBlocks("# Summary\nFixed race:\n```ts\nconst ok = true;\n```");
+    assert.deepEqual(
+      segments.map((s) => s.kind),
+      ["heading", "text", "code"],
+    );
+    assert.equal(segments[2]?.lang, "ts");
+
+    const diffLines = formatTerminalDiffLines({
+      threadId: activeThreadId,
+      fromRef: "refs/ollie/threads/th/turns/1/pre",
+      toRef: "refs/ollie/threads/th/turns/1/post",
+      files: [
+        {
+          path: "src/auth.ts",
+          status: "modified",
+          insertions: 2,
+          deletions: 1,
+          patch: "@@ -1,2 +1,3 @@\n-old\n+new\n context",
+        },
+      ],
+    });
+    assert.equal(diffLines.some((l) => l.tone === "add" && l.text === "+new"), true);
+    assert.equal(diffLines.some((l) => l.tone === "del" && l.text === "-old"), true);
+    assert.equal(diffLines.some((l) => l.tone === "hunk"), true);
   } finally {
     daemon.close();
   }

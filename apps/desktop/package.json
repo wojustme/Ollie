@@ -10,8 +10,15 @@
       "default": "./dist/index.js"
     }
   },
+  "scripts": {
+    "tauri": "tauri",
+    "build:app": "tauri build"
+  },
   "dependencies": {
     "@ollie/contracts": "workspace:*",
     "@ollie/web": "workspace:*"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
   }
 }

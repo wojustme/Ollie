@@ -14,12 +14,16 @@
     }
   },
   "dependencies": {
-    "@ollie/contracts": "workspace:*",
     "@ollie/agent-sdk": "workspace:*",
+    "@ollie/agents": "workspace:*",
     "@ollie/channel-sdk": "workspace:*",
+    "@ollie/contracts": "workspace:*",
+    "@ollie/core": "workspace:*",
     "@ollie/storage": "workspace:*",
     "@ollie/workspace": "workspace:*",
-    "@ollie/core": "workspace:*",
-    "@ollie/agents": "workspace:*"
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
   }
 }

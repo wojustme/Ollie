@@ -46,6 +46,7 @@ export interface TauriHostInvoker {
 export function createTauriDesktopBridge(options: {
   platform: DesktopBridge["platform"];
   sidecarPort: number;
+  sidecarToken?: string;
   host: TauriHostInvoker;
 }): DesktopBridge {
   let activeProfile: DaemonConnectionProfile = {
@@ -54,6 +55,7 @@ export function createTauriDesktopBridge(options: {
     mode: "local_sidecar",
     httpBaseUrl: `http://127.0.0.1:${options.sidecarPort}`,
     wsRpcUrl: `ws://127.0.0.1:${options.sidecarPort}/v2/rpc`,
+    ...(options.sidecarToken ? { authTokenRef: options.sidecarToken } : {}),
   };
 
   return {
@@ -105,4 +107,34 @@ export function createTauriDesktopBridge(options: {
       }
     },
   };
+}
+
+/**
+ * Queries the Tauri v2 Rust host for the managed `ollied` Sidecar profile and binds
+ * `DesktopBridge` onto `globalThis.window.__OLLIE_DESKTOP__` for the shared `@ollie/web` UI.
+ */
+export async function bootstrapTauriDesktopBridge(
+  host: TauriHostInvoker,
+): Promise<DesktopBridge> {
+  const info = await host.invoke<{
+    platform: DesktopBridge["platform"];
+    port: number;
+    token?: string;
+  }>("ollie_get_sidecar_profile");
+
+  const bridge = createTauriDesktopBridge({
+    platform: info.platform,
+    sidecarPort: info.port,
+    ...(info.token ? { sidecarToken: info.token } : {}),
+    host,
+  });
+
+  if (typeof globalThis !== "undefined" && "window" in globalThis) {
+    const win = (globalThis as unknown as { window?: { __OLLIE_DESKTOP__?: DesktopBridge } }).window;
+    if (win) {
+      win.__OLLIE_DESKTOP__ = bridge;
+    }
+  }
+
+  return bridge;
 }

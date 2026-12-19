@@ -167,9 +167,9 @@ flowchart LR
 - [x] 顶层架构文档集（含 TUI 专项规范）、Monorepo 工程骨架与全链路 TypeScript 核心契约定义
 - [x] **零配置免登录本地直启底座**：SQLite WAL 自动初始化 `local-owner`，免 `.env`、免 OAuth 直接驱动本机仓库与 CLI Agent
 - [x] **三端共享同步内核 (`@ollie/client`) 与 TUI 控制器骨架 (`@ollie/tui`)**：支持 TUI / Web / Desktop 游标断线续接、中途热切 Agent、运行中插话纠偏与单键工具审批
-- [ ] 完善 `apps/ollied` HTTP + WebSocket RPC 服务端与 Reactor 循环连接真实 CLI 驱动子进程
-- [ ] 完善 `apps/tui` 基于 `Ink` 的终端交互渲染层（流式 Markdown、内联审批条、终端分栏 Diff 审阅）
-- [ ] 完善 `apps/web` 本地可视化工作台与 `apps/desktop` Tauri v2 壳（Sidecar 生命周期、系统托盘、一键打开外部 IDE）
+- [x] 完善 `apps/ollied` HTTP + WebSocket RPC 服务端与 Reactor 循环连接真实 CLI 驱动子进程
+- [x] 完善 `apps/tui` 基于 `Ink` 的终端交互渲染层（流式 Markdown、内联审批条、终端分栏 Diff 审阅）
+- [x] 完善 `apps/web` 本地可视化工作台与 `apps/desktop` Tauri v2 壳（Sidecar 生命周期、系统托盘、一键打开外部 IDE）
 
 ### Phase 2：多 Bot 随身与团队协同网关（飞书 / 钉钉 / 企业微信·微信）
 - [ ] 基于 `@ollie/channel-sdk` 零内核侵入接入飞书（WS + JSON 2.0 CardKit）、钉钉（Stream + AI 卡片）、企微/微信网关
