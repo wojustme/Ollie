@@ -17,6 +17,7 @@ import {
   ensureDaemonRunning,
   ensureProjectAndThread,
   fetchDaemonHealth,
+  getDaemonStatus,
   openUrlInBrowser,
   readDaemonRuntimeInfo,
   readRecentDaemonLogs,
@@ -113,13 +114,12 @@ export async function runOllieCli(argv = process.argv.slice(2)): Promise<number>
     }
 
     if (route.action === "status") {
-      const meta = await readDaemonRuntimeInfo();
-      const health = meta ? await fetchDaemonHealth(meta.httpBaseUrl) : null;
-      if (!meta || !health) {
+      const status = await getDaemonStatus();
+      if (!status) {
         process.stdout.write("ollied status: stopped\n");
         return 1;
       }
-      process.stdout.write(`${JSON.stringify({ ...meta, health }, null, 2)}\n`);
+      process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
       return 0;
     }
 

@@ -70,6 +70,8 @@ export interface ParsedProtocolEvent {
   readonly commandRun?: { command: string; exitCode: number };
   /** 审批请求 ID，用于构造对应协议的审批回执 */
   readonly permissionId?: string;
+  /** 审批请求来源协议帧类型，便于 Runner 按对应格式写回审批响应 */
+  readonly permissionFrameType?: "control_request" | "permission_request" | "jsonrpc";
   /** 透传给多端审批卡片的原始风险明细（含 ACP 审批 `options`） */
   readonly riskDetail?: Record<string, unknown>;
   /** 触发限流时协议返回的配额恢复时间戳 */
@@ -392,6 +394,12 @@ export async function runPermissionCheck(
     if (timer !== undefined) {
       clearTimeout(timer);
     }
+  }
+  if (!outcome || outcome.decision !== "allow") {
+    return {
+      decision: "deny",
+      reason: outcome?.reason || "Permission denied (fail-closed)",
+    };
   }
   return outcome;
 }

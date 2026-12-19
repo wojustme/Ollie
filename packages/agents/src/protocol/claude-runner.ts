@@ -12,12 +12,13 @@
 
 import type {
   AgentEventSink,
+  AgentPermissionOutcome,
   AgentTurnInput,
   AgentTurnOutcome,
   ContextHandoffBlock,
 } from "@ollie/agent-sdk";
 import { collectAttachmentDirs } from "../env.ts";
-import type { ActiveSessionState, DriverExecutionContext } from "./shared.ts";
+import type { ActiveSessionState, DriverExecutionContext, ParsedProtocolEvent } from "./shared.ts";
 import { runStreamPromptTurn } from "./stdio-runner.ts";
 
 /** Claude Code CLI `--effort` 参数合法取值集合 */
@@ -35,15 +36,25 @@ function normalizeClaudePermissionMode(agentMode: string | undefined): string | 
 
 /**
  * 构建确定性的 Claude Code CLI 启动参数数组（不含二进制路径本身）。
+ * 当 `options.bidirectionalStream` 为 `true` 时，自动启用 `--input-format stream-json`，
+ * 使子进程在 stdout 上发出 `control_request` / `permission_request` 时能够从 stdin 接收结构化审批响应。
  */
 export function buildClaudeSpawnArgs(
   manifestCommand: readonly string[],
   nativeSessionId: string | null,
   input: AgentTurnInput,
+  options?: { bidirectionalStream?: boolean },
 ): string[] {
   const args = [...manifestCommand.slice(1)];
   if (args.includes("stream-json") && !args.includes("--include-partial-messages")) {
     args.push("--include-partial-messages");
+  }
+  if (
+    options?.bidirectionalStream &&
+    args.includes("stream-json") &&
+    !args.includes("--input-format")
+  ) {
+    args.push("--input-format", "stream-json");
   }
   if (nativeSessionId) {
     args.push("--resume", nativeSessionId);
@@ -65,7 +76,50 @@ export function buildClaudeSpawnArgs(
 }
 
 /**
- * 执行一轮真实的 Claude Code CLI `stream-json` 对话。
+ * 将宿主机 Fail-Closed 审批结论编码为 Claude Code `stream-json` 双向响应帧：
+ * - `control_request` -> `control_response`（含 `behavior: "allow" | "deny"` 与 `updatedInput` / `message`）；
+ * - `permission_request` -> `permission_response`（含 `request_id`、`decision` 与 `reason`）。
+ */
+export function formatClaudePermissionResponse(
+  parsed: ParsedProtocolEvent,
+  outcome: AgentPermissionOutcome,
+): Record<string, unknown> {
+  const isAllow = outcome.decision === "allow";
+  const requestId = parsed.permissionId ?? "";
+  const reason = outcome.reason || (isAllow ? "Allowed" : "Permission denied (fail-closed)");
+
+  if (
+    parsed.permissionFrameType === "control_request" ||
+    parsed.riskDetail?.subtype === "can_use_tool"
+  ) {
+    const rawInput = parsed.riskDetail?.input;
+    const updatedInput =
+      rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+        ? (rawInput as Record<string, unknown>)
+        : {};
+    return {
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: requestId,
+        response: isAllow
+          ? { behavior: "allow", updatedInput }
+          : { behavior: "deny", message: reason },
+      },
+    };
+  }
+
+  return {
+    type: "permission_response",
+    request_id: requestId,
+    decision: isAllow ? "allow" : "deny",
+    behavior: isAllow ? "allow" : "deny",
+    reason,
+  };
+}
+
+/**
+ * 执行一轮真实的 Claude Code CLI 双向 `stream-json` 对话（含 Fail-Closed 结构化权限拦截）。
  */
 export function runClaudeCodeTurn(
   ctx: DriverExecutionContext,
@@ -74,6 +128,11 @@ export function runClaudeCodeTurn(
   contextBlocks: readonly ContextHandoffBlock[],
   sink: AgentEventSink,
 ): Promise<AgentTurnOutcome> {
-  const args = buildClaudeSpawnArgs(ctx.manifest.command, session.nativeThreadId, input);
-  return runStreamPromptTurn(ctx, session, input, contextBlocks, sink, args);
+  const args = buildClaudeSpawnArgs(ctx.manifest.command, session.nativeThreadId, input, {
+    bidirectionalStream: true,
+  });
+  return runStreamPromptTurn(ctx, session, input, contextBlocks, sink, args, {
+    stdinMode: "claude-stream-json",
+    formatPermissionResponse: formatClaudePermissionResponse,
+  });
 }

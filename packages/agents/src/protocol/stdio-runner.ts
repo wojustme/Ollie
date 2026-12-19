@@ -14,6 +14,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import type {
   AgentEventSink,
+  AgentPermissionOutcome,
   AgentTurnInput,
   AgentTurnOutcome,
   ContextHandoffBlock,
@@ -27,8 +28,43 @@ import {
   runPermissionCheck,
   type ActiveSessionState,
   type DriverExecutionContext,
+  type ParsedProtocolEvent,
   type TrackedToolCall,
 } from "./shared.ts";
+
+/**
+ * `runStreamPromptTurn()` 的双向流与权限拦截扩展选项。
+ */
+export interface StreamPromptTurnOptions {
+  /**
+   * 提示词写入 stdin 的协议模式：
+   * - `"raw-eof"`：写入纯文本提示词后立即关闭 stdin（传统一次性模式）；
+   * - `"claude-stream-json"`：以 Claude `stream-json` user JSON 帧写入提示词并保持 stdin 敞开，
+   *   直至收到终态事件后关闭，支持双向 `control_request`/`control_response` 权限审批；
+   * - `"line-keep-open"`：按换行写入提示词并保持 stdin 敞开，支持 DSH 等无头 JSON 流双向审批回写。
+   */
+  readonly stdinMode?: "raw-eof" | "claude-stream-json" | "line-keep-open";
+  /**
+   * 自定义权限审批响应帧构造器；未指定时默认使用 Fail-Closed `permission_response` JSON 帧。
+   */
+  readonly formatPermissionResponse?: (
+    parsed: ParsedProtocolEvent,
+    outcome: AgentPermissionOutcome,
+  ) => Record<string, unknown>;
+}
+
+function defaultStreamPermissionResponse(
+  parsed: ParsedProtocolEvent,
+  outcome: AgentPermissionOutcome,
+): Record<string, unknown> {
+  const decision = outcome.decision === "allow" ? "allow" : "deny";
+  return {
+    type: "permission_response",
+    request_id: parsed.permissionId ?? "",
+    decision,
+    reason: outcome.reason || (decision === "allow" ? "Allowed" : "Permission denied (fail-closed)"),
+  };
+}
 
 /**
  * 面向 Claude Code / DSH 的 headless stdin 推送 + stdout 流式解析执行内核。
@@ -46,12 +82,15 @@ export async function runStreamPromptTurn(
   contextBlocks: readonly ContextHandoffBlock[],
   sink: AgentEventSink,
   args: string[],
+  options?: StreamPromptTurnOptions,
 ): Promise<AgentTurnOutcome> {
   session.aborted = false;
   const startedAtMs = Date.now();
   const compiledPrompt = buildPromptWithContext(input, contextBlocks);
   const binary = ctx.manifest.command[0]!;
   const env = buildSanitizedAgentEnv(ctx.manifest, ctx.baseEnv, session.options.account);
+  const stdinMode = options?.stdinMode ?? "raw-eof";
+  const formatPermissionResponse = options?.formatPermissionResponse ?? defaultStreamPermissionResponse;
 
   let child: ChildProcessWithoutNullStreams;
   try {
@@ -71,9 +110,30 @@ export async function runStreamPromptTurn(
 
   session.activeChild = child;
 
+  const endStdinSafely = () => {
+    try {
+      if (!child.stdin.destroyed && child.stdin.writable) {
+        child.stdin.end();
+      }
+    } catch {
+      // 子进程可能已提前退出
+    }
+  };
+
   try {
-    child.stdin.write(compiledPrompt);
-    child.stdin.end();
+    if (stdinMode === "claude-stream-json") {
+      child.stdin.write(
+        `${JSON.stringify({
+          type: "user",
+          message: { role: "user", content: compiledPrompt },
+        })}\n`,
+      );
+    } else if (stdinMode === "line-keep-open") {
+      child.stdin.write(compiledPrompt.endsWith("\n") ? compiledPrompt : `${compiledPrompt}\n`);
+    } else {
+      child.stdin.write(compiledPrompt);
+      child.stdin.end();
+    }
   } catch {
     // 子进程可能已提前退出，交由后续 close/error 统一收口
   }
@@ -89,7 +149,15 @@ export async function runStreamPromptTurn(
   let spawnError: Error | null = null;
   let receivedPartialTextInStep = false;
   let receivedPartialThinkingInStep = false;
+  let inFlightPermissions = 0;
+  let sawTerminalEvent = false;
   const pendingHandlers: Promise<void>[] = [];
+
+  const maybeCloseStdinOnTerminal = () => {
+    if (stdinMode !== "raw-eof" && sawTerminalEvent && inFlightPermissions === 0) {
+      endStdinSafely();
+    }
+  };
 
   const handleLine = async (rawLine: string): Promise<void> => {
     const events = parseCliProtocolLineEvents(rawLine);
@@ -140,6 +208,31 @@ export async function runStreamPromptTurn(
             await sink.emit({ type: "usage", turnId: input.turnId, usage: parsed.usage });
           }
           break;
+        case "permission_request": {
+          // 强制经由 Fail-Closed 审批门控并将结构化 allow/deny 响应写回子进程 stdin
+          inFlightPermissions += 1;
+          try {
+            const outcome = await runPermissionCheck(
+              ctx.permissionTimeoutMs,
+              session,
+              input,
+              parsed,
+              sink,
+            );
+            const responseFrame = formatPermissionResponse(parsed, outcome);
+            if (!child.stdin.destroyed && child.stdin.writable) {
+              try {
+                child.stdin.write(`${JSON.stringify(responseFrame)}\n`);
+              } catch {
+                // 子进程可能在审批等待期间已退出
+              }
+            }
+          } finally {
+            inFlightPermissions -= 1;
+            maybeCloseStdinOnTerminal();
+          }
+          break;
+        }
         case "rate_limited":
           rateLimited = { message: parsed.text ?? "Rate limited (429)", resetAt: parsed.resetAt ?? null };
           await sink.emit({
@@ -148,6 +241,8 @@ export async function runStreamPromptTurn(
             resetAt: rateLimited.resetAt,
             message: rateLimited.message,
           });
+          sawTerminalEvent = true;
+          maybeCloseStdinOnTerminal();
           break;
         case "final_answer":
           if (parsed.sessionRef && !session.nativeThreadId) {
@@ -159,9 +254,13 @@ export async function runStreamPromptTurn(
             usage = parsed.usage;
             await sink.emit({ type: "usage", turnId: input.turnId, usage: parsed.usage });
           }
+          sawTerminalEvent = true;
+          maybeCloseStdinOnTerminal();
           break;
         case "error":
           protocolError = parsed.text ?? "Agent protocol error";
+          sawTerminalEvent = true;
+          maybeCloseStdinOnTerminal();
           break;
         default:
           break;

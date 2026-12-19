@@ -16,6 +16,8 @@ import {
   type RpcConnectionState,
 } from "@ollie/client";
 import type {
+  ApprovalRecord,
+  DesktopApprovalNotification,
   DesktopBridge,
   ThreadDetailView,
   ThreadDiffView,
@@ -59,6 +61,84 @@ export interface UseOllieConnectionResult {
 }
 
 /**
+ * 从当前客户端投影与新到达的待审批记录构造桌面端原生通知载荷。
+ */
+export function buildDesktopApprovalNotification(
+  store: OllieClientSyncStore,
+  approval: ApprovalRecord,
+): DesktopApprovalNotification {
+  const thread = store.threads.get(approval.threadId);
+  const turn = store.turnsByThread
+    .get(approval.threadId)
+    ?.find((item) => item.turnId === approval.turnId);
+  return {
+    approvalId: approval.approvalId,
+    shortCode: approval.shortCode,
+    threadTitle: thread?.title ?? approval.threadId,
+    agentName: String(turn?.agentId ?? thread?.preferredAgent ?? "agent"),
+    toolName: approval.toolName,
+    targetSummary: approval.targetSummary,
+  };
+}
+
+/**
+ * 同步并去重派发桌面端待审批原生通知；若用户在原生确认框中直接点击 Allow / Deny，
+ * 则立即经由 WS RPC 提交 `approval.decide`（`surface: "desktop_toast"`）。
+ */
+export function syncDesktopApprovalNotifications(options: {
+  bridge: DesktopBridge | null;
+  store: OllieClientSyncStore;
+  notifiedApprovalIds: Set<string>;
+  getClient: () => Pick<OllieRpcWebSocketClient, "sendCommand"> | null;
+  onError?: (message: string) => void;
+}): void {
+  const { bridge, store, notifiedApprovalIds, getClient, onError } = options;
+  if (!bridge) return;
+
+  // 清理已解决或已过期的审批去重记录，防止长驻桌面会话内存增长
+  for (const seenId of [...notifiedApprovalIds]) {
+    if (!store.pendingApprovals.has(seenId)) {
+      notifiedApprovalIds.delete(seenId);
+    }
+  }
+
+  for (const [approvalId, approval] of store.pendingApprovals) {
+    if (approval.status !== "pending" || notifiedApprovalIds.has(approvalId)) {
+      continue;
+    }
+    notifiedApprovalIds.add(approvalId);
+
+    const payload = buildDesktopApprovalNotification(store, approval);
+    void bridge
+      .notifyApprovalRequired(payload, (decision) => {
+        const client = getClient();
+        if (!client || !store.pendingApprovals.has(approvalId)) {
+          return;
+        }
+        void client
+          .sendCommand(
+            store.buildApprovalDecisionCommand({
+              idempotencyKey: `desktop-toast-${approvalId}-${decision}`,
+              approvalRef: approvalId,
+              decision,
+              surface: "desktop_toast",
+              reason:
+                decision === "allowed"
+                  ? "Allowed via desktop notification"
+                  : "Denied via desktop notification",
+            }),
+          )
+          .catch((err) => {
+            onError?.(err instanceof Error ? err.message : String(err));
+          });
+      })
+      .catch((err) => {
+        onError?.(err instanceof Error ? err.message : String(err));
+      });
+  }
+}
+
+/**
  * 建立并维护前端工作台与 `ollied` 之间的全生命周期连接。
  * @param activeTab 当前激活的主视图标签页（切入 `diff` 时自动拉取最新 Git 差异）。
  */
@@ -69,6 +149,7 @@ export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionR
   );
   const clientRef = useRef<OllieRpcWebSocketClient | null>(null);
   const loadedThreadIdsRef = useRef<Set<string>>(new Set());
+  const notifiedApprovalIdsRef = useRef<Set<string>>(new Set());
 
   const [storeVersion, setStoreVersion] = useState(0);
   const [connState, setConnState] = useState<RpcConnectionState>("connecting");
@@ -223,6 +304,17 @@ export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionR
       preventSleepActive: runningTurnsCount > 0,
     });
   }, [bridge, connState, runningTurnsCount, pendingApprovalsCount]);
+
+  // 桌面端（Tauri v2）监听新增待审批记录并推送原生通知/快捷确认，回写 `approval.decide`
+  useEffect(() => {
+    syncDesktopApprovalNotifications({
+      bridge,
+      store,
+      notifiedApprovalIds: notifiedApprovalIdsRef.current,
+      getClient: () => clientRef.current,
+      onError: (msg) => setErrorBanner(msg),
+    });
+  }, [bridge, store, storeVersion]);
 
   // 切换到 Git Diff 标签页或有新事件到达时按需拉取当前会话的隐藏 Ref 差异
   useEffect(() => {

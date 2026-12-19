@@ -11,12 +11,13 @@
 
 import type {
   AgentEventSink,
+  AgentPermissionOutcome,
   AgentTurnInput,
   AgentTurnOutcome,
   ContextHandoffBlock,
 } from "@ollie/agent-sdk";
 import { collectAttachmentDirs } from "../env.ts";
-import type { ActiveSessionState, DriverExecutionContext } from "./shared.ts";
+import type { ActiveSessionState, DriverExecutionContext, ParsedProtocolEvent } from "./shared.ts";
 import { runStreamPromptTurn } from "./stdio-runner.ts";
 
 /**
@@ -42,7 +43,40 @@ export function buildDshSpawnArgs(
 }
 
 /**
- * 执行一轮真实的 DeepSeek Harness (`dsh --profile headless --json -`) 对话。
+ * 将宿主机 Fail-Closed 审批结论编码为 DSH headless JSON 流或 JSON-RPC 权限响应帧。
+ */
+export function formatDshPermissionResponse(
+  parsed: ParsedProtocolEvent,
+  outcome: AgentPermissionOutcome,
+): Record<string, unknown> {
+  const isAllow = outcome.decision === "allow";
+  const requestId = parsed.permissionId ?? "";
+  const reason = outcome.reason || (isAllow ? "Allowed" : "Permission denied (fail-closed)");
+
+  if (parsed.permissionFrameType === "jsonrpc") {
+    return {
+      jsonrpc: "2.0",
+      id: requestId,
+      result: {
+        decision: isAllow ? "allow" : "deny",
+        approved: isAllow,
+        reason,
+      },
+    };
+  }
+
+  return {
+    type: "permission_response",
+    requestId,
+    request_id: requestId,
+    decision: isAllow ? "allow" : "deny",
+    approved: isAllow,
+    reason,
+  };
+}
+
+/**
+ * 执行一轮真实的 DeepSeek Harness (`dsh --profile headless --json -`) 对话（含 Fail-Closed 权限拦截）。
  */
 export function runDshHeadlessTurn(
   ctx: DriverExecutionContext,
@@ -52,5 +86,8 @@ export function runDshHeadlessTurn(
   sink: AgentEventSink,
 ): Promise<AgentTurnOutcome> {
   const args = buildDshSpawnArgs(ctx.manifest.command, session.nativeThreadId, input);
-  return runStreamPromptTurn(ctx, session, input, contextBlocks, sink, args);
+  return runStreamPromptTurn(ctx, session, input, contextBlocks, sink, args, {
+    stdinMode: "line-keep-open",
+    formatPermissionResponse: formatDshPermissionResponse,
+  });
 }

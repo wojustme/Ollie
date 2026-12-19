@@ -11,6 +11,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +29,7 @@ export interface RuntimeDaemonInfo {
   readonly wsRpcUrl: string;
   readonly token: string | null;
   readonly databasePath: string;
+  readonly controlSocketPath?: string | null;
   readonly startedAt: string;
 }
 
@@ -36,6 +38,72 @@ export interface RuntimeDaemonInfo {
  */
 export function resolveOllieHomeDir(): string {
   return resolve(process.env.OLLIE_HOME ?? join(homedir(), ".ollie"));
+}
+
+/**
+ * 解析本地守护进程 Unix Domain 控制套接字路径（`$OLLIE_HOME/run/ollied.sock`）。
+ */
+export function resolveControlSocketPath(): string {
+  return join(resolveOllieHomeDir(), "run", "ollied.sock");
+}
+
+/**
+ * 通过 `$OLLIE_HOME/run/ollied.sock` 向守护进程发送 JSON-line 控制命令（`status` / `stop`）。
+ * 套接字不可用、超时或响应非法时返回 `null`，便于调用方平滑回落至 PID / HTTP 通道。
+ */
+export async function sendDaemonControlCommand<T = Record<string, unknown>>(
+  cmd: "status" | "stop",
+  options?: { socketPath?: string; timeoutMs?: number },
+): Promise<T | null> {
+  const socketPath = options?.socketPath ?? resolveControlSocketPath();
+  const timeoutMs = options?.timeoutMs ?? 1500;
+
+  return new Promise<T | null>((resolvePromise) => {
+    const socket = createConnection(socketPath);
+    let buffer = "";
+    let settled = false;
+
+    const finish = (value: T | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.removeAllListeners();
+      socket.destroy();
+      resolvePromise(value);
+    };
+
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    timer.unref();
+
+    socket.setEncoding("utf8");
+    socket.once("error", () => finish(null));
+    socket.once("connect", () => {
+      socket.write(`${JSON.stringify({ cmd })}\n`);
+    });
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      const nlIdx = buffer.indexOf("\n");
+      if (nlIdx < 0) return;
+      try {
+        finish(JSON.parse(buffer.slice(0, nlIdx).trim()) as T);
+      } catch {
+        finish(null);
+      }
+    });
+    socket.once("end", () => {
+      if (settled) return;
+      const trimmed = buffer.trim();
+      if (!trimmed) {
+        finish(null);
+        return;
+      }
+      try {
+        finish(JSON.parse(trimmed) as T);
+      } catch {
+        finish(null);
+      }
+    });
+  });
 }
 
 /**
@@ -162,9 +230,43 @@ export async function ensureDaemonRunning(options?: {
 }
 
 /**
- * 向 `run/ollied.json` 记录的守护进程发送 `SIGTERM` 优雅停机信号。
+ * 查询本机 `ollied` 实时状态：
+ * 1. 优先经由 `$OLLIE_HOME/run/ollied.sock` 发送 `status` 命令；
+ * 2. 套接字不可用时回落至读取 `run/ollied.json` 并探测 `GET /healthz`。
  */
-export async function stopRunningDaemon(): Promise<boolean> {
+export async function getDaemonStatus(options?: {
+  socketPath?: string;
+}): Promise<Record<string, unknown> | null> {
+  const socketRes = await sendDaemonControlCommand<{
+    ok?: boolean;
+    status?: Record<string, unknown>;
+  }>("status", options);
+  if (socketRes?.ok && socketRes.status) {
+    return socketRes.status;
+  }
+
+  const meta = await readDaemonRuntimeInfo();
+  const health = meta ? await fetchDaemonHealth(meta.httpBaseUrl) : null;
+  if (!meta || !health) return null;
+  return { ...meta, health };
+}
+
+/**
+ * 请求本机 `ollied` 优雅停机：
+ * 1. 优先通过 `$OLLIE_HOME/run/ollied.sock` 发送 `stop` 控制命令；
+ * 2. 套接字不可用时回落至向 `run/ollied.json` 记录的 PID 发送 `SIGTERM`。
+ */
+export async function stopRunningDaemon(options?: {
+  socketPath?: string;
+}): Promise<boolean> {
+  const socketRes = await sendDaemonControlCommand<{
+    ok?: boolean;
+    stopping?: boolean;
+  }>("stop", options);
+  if (socketRes?.ok) {
+    return true;
+  }
+
   const meta = await readDaemonRuntimeInfo();
   if (!meta) return false;
   try {

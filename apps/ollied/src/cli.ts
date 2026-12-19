@@ -13,18 +13,27 @@ import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  DaemonControlSocketServer,
+  DailyRotatingLogger,
+  DEFAULT_LOG_RETENTION_DAYS,
   ensureOllieHomeLayout,
+  loadOllieConfig,
   OllieDaemon,
   OllieHttpServer,
   removeRuntimeMeta,
   resolveOllieHome,
   writeRuntimeMeta,
+  type DaemonRuntimeMeta,
+  type OllieFileConfig,
 } from "./index.ts";
 
 /** 运行中的 CLI 守护进程句柄，便于编程式启动与优雅停机 */
 export interface RunningCliDaemon {
   readonly daemon: OllieDaemon;
   readonly server: OllieHttpServer;
+  readonly logger: DailyRotatingLogger;
+  readonly controlSocket: DaemonControlSocketServer | null;
+  readonly fileConfig: OllieFileConfig;
   stop(): Promise<void>;
 }
 
@@ -48,22 +57,32 @@ function resolveBundledWebDistDir(): string | null {
 /**
  * 启动 `ollied` 守护进程与 HTTP/WS 网关（同时供独立本地模式与 Tauri v2 Sidecar 调用）。
  */
-export async function startCliDaemon(argv = process.argv.slice(2)): Promise<RunningCliDaemon> {
+export async function startCliDaemon(
+  argv = process.argv.slice(2),
+  options?: { onGracefulStop?: () => void },
+): Promise<RunningCliDaemon> {
   const readFlag = (name: string): string | undefined => {
     const idx = argv.indexOf(name);
     return idx >= 0 ? argv[idx + 1] : undefined;
   };
 
-  const host = readFlag("--host") ?? "127.0.0.1";
-  const portRaw = readFlag("--port");
-  const port = portRaw !== undefined ? Number.parseInt(portRaw, 10) : 3410;
   const homeOverride = readFlag("--home");
-  const token = readFlag("--token") ?? process.env.OLLIE_DAEMON_TOKEN ?? null;
   const layout = resolveOllieHome(homeOverride);
   await ensureOllieHomeLayout(layout);
 
+  const fileConfig = await loadOllieConfig(layout.configPath);
+  const host = readFlag("--host") ?? fileConfig.host ?? "127.0.0.1";
+  const portRaw = readFlag("--port");
+  const port = portRaw !== undefined ? Number.parseInt(portRaw, 10) : (fileConfig.port ?? 3410);
+  const token = readFlag("--token") ?? process.env.OLLIE_DAEMON_TOKEN ?? null;
   const databasePath = readFlag("--db") ?? layout.dbPath;
   const webDistDir = readFlag("--web-dist") ?? resolveBundledWebDistDir();
+  const logRetentionDays = fileConfig.logRetentionDays ?? DEFAULT_LOG_RETENTION_DAYS;
+
+  const logger = new DailyRotatingLogger({
+    logsDir: layout.logsDir,
+    retentionDays: logRetentionDays,
+  });
 
   const daemon = new OllieDaemon({
     mode: "local_solo",
@@ -83,7 +102,28 @@ export async function startCliDaemon(argv = process.argv.slice(2)): Promise<Runn
   });
 
   const bound = await server.listen();
-  await writeRuntimeMeta(layout, {
+  const startedAt = new Date().toISOString();
+
+  let stopPromise: Promise<void> | null = null;
+  let controlSocket: DaemonControlSocketServer | null = null;
+
+  const stop = async () => {
+    if (stopPromise) return stopPromise;
+    stopPromise = (async () => {
+      await logger.info("ollied stopping", { pid: process.pid, port: bound.port }).catch(() => {});
+      if (controlSocket) {
+        await controlSocket.close().catch(() => {});
+      }
+      await server.close().catch(() => {});
+      daemon.close();
+      await removeRuntimeMeta(layout).catch(() => {});
+      await logger.flush().catch(() => {});
+    })();
+    return stopPromise;
+  };
+
+  let activeControlSocketPath: string | null = null;
+  const buildStatusPayload = () => ({
     pid: process.pid,
     host: bound.host,
     port: bound.port,
@@ -91,23 +131,73 @@ export async function startCliDaemon(argv = process.argv.slice(2)): Promise<Runn
     wsRpcUrl: bound.wsRpcUrl,
     token,
     databasePath,
-    startedAt: new Date().toISOString(),
+    controlSocketPath: activeControlSocketPath,
+    startedAt,
+    config: {
+      logRetentionDays,
+      ...(fileConfig.defaultAgent ? { defaultAgent: fileConfig.defaultAgent } : {}),
+      ...(fileConfig.defaultModel ? { defaultModel: fileConfig.defaultModel } : {}),
+    },
+    health: daemon.getHealthSummary(),
   });
 
-  const stop = async () => {
-    await server.close();
-    daemon.close();
-    await removeRuntimeMeta(layout);
-  };
+  if (!argv.includes("--no-control-socket")) {
+    const candidateSocket = new DaemonControlSocketServer({
+      socketPath: layout.controlSocketPath,
+      getStatus: buildStatusPayload,
+      onStop: async () => {
+        await logger.info("ollied received stop command over control socket").catch(() => {});
+        await stop();
+        options?.onGracefulStop?.();
+      },
+    });
+    try {
+      await candidateSocket.listen();
+      controlSocket = candidateSocket;
+      activeControlSocketPath = layout.controlSocketPath;
+    } catch (err) {
+      await logger
+        .warn("Failed to bind control socket; continuing with PID/HTTP fallback", {
+          socketPath: layout.controlSocketPath,
+          error: err instanceof Error ? err.message : String(err),
+        })
+        .catch(() => {});
+    }
+  }
 
-  return { daemon, server, stop };
+  const runtimeMeta: DaemonRuntimeMeta = {
+    pid: process.pid,
+    host: bound.host,
+    port: bound.port,
+    httpBaseUrl: bound.httpBaseUrl,
+    wsRpcUrl: bound.wsRpcUrl,
+    token,
+    databasePath,
+    controlSocketPath: activeControlSocketPath,
+    startedAt,
+  };
+  await writeRuntimeMeta(layout, runtimeMeta);
+
+  await logger
+    .info("ollied started", {
+      pid: process.pid,
+      httpBaseUrl: bound.httpBaseUrl,
+      wsRpcUrl: bound.wsRpcUrl,
+      controlSocketPath: activeControlSocketPath,
+      logRetentionDays,
+    })
+    .catch(() => {});
+
+  return { daemon, server, logger, controlSocket, fileConfig, stop };
 }
 
 const isDirectExecution =
   process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
-  startCliDaemon()
+  startCliDaemon(process.argv.slice(2), {
+    onGracefulStop: () => process.exit(0),
+  })
     .then(({ server, stop }) => {
       process.stdout.write(
         `ollied listening on ${server.httpBaseUrl} (WS RPC: ${server.wsRpcUrl})\n`,

@@ -22,7 +22,15 @@ export {
 export { CliProcessAgentDriver, createBuiltinAgentDrivers, createDefaultDriverRegistry } from "./driver.ts";
 export { buildPromptWithContext, buildSanitizedAgentEnv } from "./env.ts";
 export { BUILTIN_AGENT_MANIFESTS } from "./manifests.ts";
-export { buildClaudeSpawnArgs } from "./protocol/claude-runner.ts";
-export { buildDshSpawnArgs } from "./protocol/dsh-runner.ts";
+export {
+  buildClaudeSpawnArgs,
+  formatClaudePermissionResponse,
+  runClaudeCodeTurn,
+} from "./protocol/claude-runner.ts";
+export {
+  buildDshSpawnArgs,
+  formatDshPermissionResponse,
+  runDshHeadlessTurn,
+} from "./protocol/dsh-runner.ts";
 export { parseCliProtocolLine, parseCliProtocolLineEvents } from "./protocol/normalizer.ts";
 export { truncateOutputPreview, type ParsedProtocolEvent } from "./protocol/shared.ts";

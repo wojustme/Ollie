@@ -76,6 +76,8 @@ export function createTauriDesktopBridge(options: {
     ...(options.sidecarToken ? { authTokenRef: options.sidecarToken } : {}),
   };
 
+  const inFlightApprovals = new Set<string>();
+
   return {
     shellKind: "tauri-v2",
     platform: options.platform,
@@ -116,12 +118,20 @@ export function createTauriDesktopBridge(options: {
       notification: DesktopApprovalNotification,
       onAction?: (decision: "allowed" | "denied") => void,
     ) {
-      const decision = await options.host.invoke<"allowed" | "denied" | null>(
-        "ollie_notify_approval",
-        { notification },
-      );
-      if (decision && onAction) {
-        onAction(decision);
+      if (inFlightApprovals.has(notification.approvalId)) {
+        return;
+      }
+      inFlightApprovals.add(notification.approvalId);
+      try {
+        const decision = await options.host.invoke<"allowed" | "denied" | null>(
+          "ollie_notify_approval",
+          { notification },
+        );
+        if ((decision === "allowed" || decision === "denied") && onAction) {
+          onAction(decision);
+        }
+      } finally {
+        inFlightApprovals.delete(notification.approvalId);
       }
     },
   };

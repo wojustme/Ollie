@@ -10,14 +10,14 @@
 
 use serde::{Deserialize, Serialize};
 use std::net::TcpListener;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
     AppHandle, Manager, RunEvent, State, WindowEvent,
 };
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_shell::{process::CommandChild, ShellExt};
 
@@ -68,11 +68,65 @@ pub struct DesktopApprovalNotification {
     pub target_summary: String,
 }
 
-/// Tauri 全局托管状态：保存 Sidecar 档案、子进程句柄及当前激活连接配置。
+/// Tauri 全局托管状态：保存 Sidecar 档案、子进程句柄、防休眠子进程句柄及当前激活连接配置。
 struct DesktopRuntimeState {
     sidecar_info: SidecarProfileInfo,
     sidecar_child: Mutex<Option<CommandChild>>,
     active_profile: Mutex<Option<DaemonConnectionProfile>>,
+    prevent_sleep_child: Mutex<Option<Child>>,
+}
+
+/// 停止并回收受管的防休眠子进程（如 macOS `caffeinate`），幂等安全。
+fn stop_prevent_sleep(state: &DesktopRuntimeState) {
+    let child_opt = state
+        .prevent_sleep_child
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if let Some(mut child) = child_opt {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// 根据托盘运行态同步操作系统防休眠断言：
+/// - macOS：通过 `caffeinate -i -w <pid>` 阻止系统空闲休眠，宿主意外崩溃时 `-w` 也会自动退出避免孤儿；
+/// - 其他操作系统：安全无副作用降级（不引入额外原生 crate）。
+fn sync_prevent_sleep(state: &DesktopRuntimeState, active: bool) -> Result<(), String> {
+    if !active {
+        stop_prevent_sleep(state);
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut guard = state
+            .prevent_sleep_child
+            .lock()
+            .map_err(|e| e.to_string())?;
+        if let Some(existing) = guard.as_mut() {
+            if matches!(existing.try_wait(), Ok(None)) {
+                return Ok(());
+            }
+            *guard = None;
+        }
+        let pid = std::process::id().to_string();
+        let child = Command::new("caffeinate")
+            .args(["-i", "-w", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn caffeinate: {}", e))?;
+        *guard = Some(child);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = state;
+    }
+
+    Ok(())
 }
 
 /// 返回前端 `DesktopBridge["platform"]` 约定的归一化平台字符串。
@@ -167,40 +221,90 @@ fn ollie_keychain_delete(secret_ref: String) -> Result<(), String> {
     Ok(())
 }
 
-/// 刷新系统托盘悬停 Tooltip，实时反映运行中回合数、待审批数与已连 Bot 数量。
+/// 刷新系统托盘悬停 Tooltip 与系统防休眠断言，实时反映运行中回合数、待审批数与已连 Bot 数量。
 #[tauri::command]
-fn ollie_update_tray(app: AppHandle, status: TrayStatusPayload) -> Result<(), String> {
+fn ollie_update_tray(
+    app: AppHandle,
+    status: TrayStatusPayload,
+    state: State<'_, DesktopRuntimeState>,
+) -> Result<(), String> {
     if let Some(tray) = app.tray_by_id("ollie-tray") {
+        let sleep_suffix = if status.prevent_sleep_active {
+            " · awake"
+        } else {
+            ""
+        };
         let tooltip = format!(
-            "Ollie · {} running · {} pending approvals · {}/{} bots",
+            "Ollie · {} running · {} pending approvals · {}/{} bots{}",
             status.running_turns,
             status.pending_approvals,
             status.connected_bots,
-            status.total_enabled_bots
+            status.total_enabled_bots,
+            sleep_suffix
         );
         let _ = tray.set_tooltip(Some(tooltip));
     }
+    sync_prevent_sleep(&state, status.prevent_sleep_active)?;
     Ok(())
 }
 
-/// 推送操作系统原生审批通知，提醒用户切回工作台处理高危工具调用审批。
+/// 推送操作系统原生审批通知：
+/// - 始终发送系统级通知横幅提醒用户；
+/// - 若主窗口当前可见且处于聚焦态，非阻塞返回 `None`（用户在工作台内联横幅中处理）；
+/// - 若主窗口已隐藏到托盘或处于后台失焦态，弹出原生 Allow / Deny 确认对话框并返回裁决结果（取消按 Fail-Closed 视为 `"denied"`）。
 #[tauri::command]
-fn ollie_notify_approval(
+async fn ollie_notify_approval(
     app: AppHandle,
     notification: DesktopApprovalNotification,
 ) -> Result<Option<String>, String> {
-    let title = format!("Ollie Approval #{} ({})", notification.short_code, notification.agent_name);
+    let title = format!(
+        "Ollie Approval #{} ({})",
+        notification.short_code, notification.agent_name
+    );
     let body = format!(
         "[{}] {} — {}",
         notification.thread_title, notification.tool_name, notification.target_summary
     );
-    app.notification()
+    let notify_result = app
+        .notification()
         .builder()
+        .title(&title)
+        .body(&body)
+        .show();
+
+    let main_window_focused = app
+        .get_webview_window("main")
+        .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
+        .unwrap_or(false);
+
+    if main_window_focused {
+        notify_result.map_err(|e| e.to_string())?;
+        return Ok(None);
+    }
+
+    let dialog_body = format!(
+        "Thread: {}\nAgent: {}\nTool: {}\nTarget: {}\n\nAllow this tool execution? (Deny/Cancel rejects fail-closed.)",
+        notification.thread_title,
+        notification.agent_name,
+        notification.tool_name,
+        notification.target_summary
+    );
+    let allowed = app
+        .dialog()
+        .message(dialog_body)
         .title(title)
-        .body(body)
-        .show()
-        .map_err(|e| e.to_string())?;
-    Ok(None)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Allow".to_string(),
+            "Deny".to_string(),
+        ))
+        .blocking_show();
+
+    Ok(Some(if allowed {
+        "allowed".to_string()
+    } else {
+        "denied".to_string()
+    }))
 }
 
 /// 初始化并启动 Ollie Tauri v2 桌面宿主进程。
@@ -227,6 +331,7 @@ pub fn run() {
             sidecar_info: sidecar_info.clone(),
             sidecar_child: Mutex::new(None),
             active_profile: Mutex::new(None),
+            prevent_sleep_child: Mutex::new(None),
         })
         .setup(move |app| {
             // 补齐常见 Node 与用户 CLI 工具目录（GUI 从 Finder/Dock 启动时通常缺失登录 Shell PATH），
@@ -305,9 +410,10 @@ pub fn run() {
         .expect("error while building Ollie Tauri application");
 
     app.run(|app_handle, event| {
-        // 仅当整个桌面应用彻底退出时，终止受管的 `ollied` Sidecar 子进程，避免产生孤儿进程。
+        // 仅当整个桌面应用彻底退出时，终止受管的防休眠进程与 `ollied` Sidecar 子进程，避免产生孤儿进程。
         if let RunEvent::Exit = event {
             let state = app_handle.state::<DesktopRuntimeState>();
+            stop_prevent_sleep(&state);
             let child_opt = state
                 .sidecar_child
                 .lock()

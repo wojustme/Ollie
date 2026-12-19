@@ -34,6 +34,27 @@ export {
   type ListLocalDirectoriesOptions,
 } from "./fs-directories.ts";
 export {
+  DEFAULT_LOG_RETENTION_DAYS,
+  loadOllieConfig,
+  parseLightweightToml,
+  parseOllieConfigToml,
+  type OllieFileConfig,
+} from "./config.ts";
+export {
+  DaemonControlSocketServer,
+  sendControlSocketCommand,
+  type ControlSocketCommand,
+  type ControlSocketResponse,
+  type DaemonControlSocketOptions,
+} from "./control-socket.ts";
+export {
+  DailyRotatingLogger,
+  formatUtcDateKey,
+  pruneExpiredDailyLogs,
+  type DailyRotatingLoggerOptions,
+  type LogLevel,
+} from "./logger.ts";
+export {
   OllieHttpServer,
   sniffBlobContentType,
   type OllieHttpServerOptions,

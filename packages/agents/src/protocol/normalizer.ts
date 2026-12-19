@@ -347,6 +347,7 @@ function parseJsonProtocolObject(obj: Record<string, unknown>): ParsedProtocolEv
         {
           kind: "permission_request",
           permissionId: String(obj.id ?? params.requestId ?? randomUUID()),
+          permissionFrameType: "jsonrpc",
           toolName: String(params.toolName ?? toolCall?.kind ?? params.kind ?? method),
           summary: String(
             params.command ??
@@ -554,12 +555,32 @@ function parseJsonProtocolObject(obj: Record<string, unknown>): ParsedProtocolEv
 
   if (type === "control_request" || type === "permission_request") {
     const req = (obj.request as Record<string, unknown> | undefined) ?? obj;
+    const toolName = String(
+      req.tool_name ?? req.toolName ?? req.tool ?? obj.tool_name ?? obj.toolName ?? obj.tool ?? "tool",
+    );
+    const toolInput = req.input ?? req.arguments ?? obj.input ?? obj.arguments;
+    const summary =
+      typeof req.summary === "string" && req.summary.trim()
+        ? truncateSummary(req.summary)
+        : typeof req.command === "string" && req.command.trim()
+          ? truncateSummary(req.command)
+          : summarizeToolInput(toolName, toolInput) ||
+            JSON.stringify(toolInput ?? {}).slice(0, 160);
     return [
       {
         kind: "permission_request",
-        permissionId: String(obj.request_id ?? req.request_id ?? randomUUID()),
-        toolName: String(req.tool_name ?? req.toolName ?? "tool"),
-        summary: String(req.summary ?? req.command ?? JSON.stringify(req.input ?? {}).slice(0, 160)),
+        permissionId: String(
+          obj.request_id ??
+            obj.requestId ??
+            req.request_id ??
+            req.requestId ??
+            obj.id ??
+            req.id ??
+            randomUUID(),
+        ),
+        permissionFrameType: type,
+        toolName,
+        summary,
         riskDetail: req,
       },
     ];

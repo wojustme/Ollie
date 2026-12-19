@@ -16,6 +16,7 @@ import { join, resolve } from "node:path";
 /** `~/.ollie` 宿主机标准目录布局 */
 export interface OllieHomeLayout {
   readonly homeDir: string;
+  readonly configPath: string;
   readonly runDir: string;
   readonly stateDir: string;
   readonly blobsDir: string;
@@ -25,6 +26,7 @@ export interface OllieHomeLayout {
   readonly logsDir: string;
   readonly dbPath: string;
   readonly runtimeMetaPath: string;
+  readonly controlSocketPath: string;
 }
 
 /** 写入 `run/ollied.json` 的活跃守护进程自描述信息（供 `ollie` CLI / TUI 自动附着） */
@@ -36,6 +38,7 @@ export interface DaemonRuntimeMeta {
   readonly wsRpcUrl: string;
   readonly token: string | null;
   readonly databasePath: string;
+  readonly controlSocketPath?: string | null;
   readonly startedAt: string;
 }
 
@@ -48,6 +51,7 @@ export function resolveOllieHome(overrideDir?: string): OllieHomeLayout {
   const stateDir = join(homeDir, "state");
   return {
     homeDir,
+    configPath: join(homeDir, "config.toml"),
     runDir,
     stateDir,
     blobsDir: join(stateDir, "blobs"),
@@ -57,6 +61,7 @@ export function resolveOllieHome(overrideDir?: string): OllieHomeLayout {
     logsDir: join(homeDir, "logs"),
     dbPath: join(stateDir, "ollie.db"),
     runtimeMetaPath: join(runDir, "ollied.json"),
+    controlSocketPath: join(runDir, "ollied.sock"),
   };
 }
 
