@@ -1,0 +1,560 @@
+# Ollie Tauri v2 Desktop build & GitHub Releases workflow.
+#
+# Supported release & build flows:
+# 1. Push tag `v*` (`git push origin v2.0.0-alpha.0`):
+#    Builds macOS arm64 + x64 bundles (.dmg & .app.tar.gz), computes SHA256SUMS.txt,
+#    and creates a draft GitHub Release with auto-generated notes (`.github/release.yml`),
+#    or attaches/updates assets if a release for the tag already exists (preserving its
+#    draft/published state and release notes).
+# 2. GitHub Web UI (`/releases/new`, new or existing tag -> "Publish release"):
+#    Triggers on `release: [published]` (coordinated via shared tag concurrency group
+#    with `push` so creating a new tag + publishing never races or builds twice) and
+#    attaches built bundles + SHA256SUMS.txt to the published release without reverting
+#    it to draft or overwriting manual notes.
+# 3. Manual `workflow_dispatch` (blank `tag` input):
+#    Builds desktop bundles + per-architecture checksums from the selected ref and
+#    uploads them as workflow artifacts only (no GitHub Release created/modified).
+# 4. Manual `workflow_dispatch` (with `tag` input, e.g. `v2.0.0-alpha.0`):
+#    Force-rebuilds desktop bundles from that existing git tag and attaches/overwrites
+#    assets on its GitHub Release (or creates a draft release if none exists yet).
+#
+# Optional macOS signing & notarization secrets (unsigned/ad-hoc builds work out of
+# the box when none of these secrets are configured):
+# - Signing: APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD,
+#   APPLE_SIGNING_IDENTITY
+# - Notarization (App Store Connect API key, recommended): APPLE_API_KEY,
+#   APPLE_API_ISSUER, APPLE_API_PRIVATE_KEY (raw .p8 PEM or base64-encoded .p8)
+# - Notarization (Apple ID alternative): APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID
+
+name: Release Desktop
+
+on:
+  push:
+    tags:
+      - 'v*'
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional existing git tag (e.g. v2.0.0-alpha.0) to build and attach assets to its GitHub Release; leave blank for artifact-only build'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    release-desktop-${{
+    (github.event_name == 'release' && format('tag-{0}', github.event.release.tag_name)) ||
+    (github.event_name == 'push' && format('tag-{0}', github.ref_name)) ||
+    (github.event_name == 'workflow_dispatch' && inputs.tag != '' && format('tag-{0}', inputs.tag)) ||
+    github.ref
+    }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && inputs.tag == '' }}
+
+jobs:
+  prepare:
+    name: Resolve Release Context
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      target_ref: ${{ steps.resolve.outputs.target_ref }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      publish_release: ${{ steps.resolve.outputs.publish_release }}
+
+    steps:
+      - name: Resolve target ref, release tag, and deduplication status
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          should_build="true"
+          publish_release="false"
+          release_tag=""
+          target_ref="$GITHUB_REF"
+
+          case "$EVENT_NAME" in
+            push)
+              if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+                release_tag="${GITHUB_REF#refs/tags/}"
+                target_ref="$GITHUB_REF"
+                publish_release="true"
+              else
+                echo "::error::Unexpected push ref '${GITHUB_REF}'; expected refs/tags/v*."
+                exit 1
+              fi
+              ;;
+            release)
+              release_tag="$RELEASE_EVENT_TAG"
+              if [[ -z "$release_tag" || "$release_tag" == -* ]]; then
+                echo "::error::Invalid or empty release tag_name '${release_tag}'."
+                exit 1
+              fi
+              target_ref="refs/tags/${release_tag}"
+              publish_release="true"
+              ;;
+            workflow_dispatch)
+              trimmed_tag="$(printf '%s' "$INPUT_TAG" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+              if [[ -n "$trimmed_tag" ]]; then
+                if [[ ! "$trimmed_tag" =~ ^[A-Za-z0-9][A-Za-z0-9._/+-]*$ || "$trimmed_tag" == *".."* ]]; then
+                  echo "::error::Invalid tag input '${trimmed_tag}'."
+                  exit 1
+                fi
+                if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${trimmed_tag}" >/dev/null 2>&1; then
+                  echo "::error::Tag '${trimmed_tag}' was not found in ${GITHUB_REPOSITORY}. Push the tag or create the release first."
+                  exit 1
+                fi
+                release_tag="$trimmed_tag"
+                target_ref="refs/tags/${trimmed_tag}"
+                publish_release="true"
+              else
+                release_tag=""
+                target_ref="$GITHUB_SHA"
+                publish_release="false"
+              fi
+              ;;
+            *)
+              echo "::error::Unsupported trigger event '${EVENT_NAME}'."
+              exit 1
+              ;;
+          esac
+
+          # Prevent duplicate macOS builds when `/releases/new` emits both `push` (new tag)
+          # and `release` (`published`), or when publishing a draft release that already has
+          # all desktop bundles and SHA256SUMS.txt attached.
+          # Explicit `workflow_dispatch` runs always build so maintainers can force a rebuild.
+          if [[ "$EVENT_NAME" == "push" || "$EVENT_NAME" == "release" ]]; then
+            if release_json="$(gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" --json isDraft,url,assets 2>/dev/null)"; then
+              is_draft="$(printf '%s' "$release_json" | jq -r '.isDraft')"
+              release_url="$(printf '%s' "$release_json" | jq -r '.url')"
+              has_all_assets="$(printf '%s' "$release_json" | jq -r '
+                (.assets | map(.name)) as $names |
+                (
+                  ($names | any(. == "SHA256SUMS.txt")) and
+                  ($names | any(endswith("_macos_aarch64.dmg"))) and
+                  ($names | any(endswith("_macos_aarch64.app.tar.gz"))) and
+                  ($names | any(endswith("_macos_x64.dmg"))) and
+                  ($names | any(endswith("_macos_x64.app.tar.gz")))
+                )
+              ')"
+
+              if [[ "$is_draft" == "false" && "$has_all_assets" == "true" ]]; then
+                should_build="false"
+                echo "Published release ${release_tag} already has all desktop bundles and SHA256SUMS.txt attached; skipping duplicate build."
+                {
+                  echo "## Ollie Desktop Release — Skipped Duplicate Build"
+                  echo ""
+                  echo "- **Tag**: \`${release_tag}\`"
+                  echo "- **Trigger**: \`${EVENT_NAME}\`"
+                  echo "- **Release**: ${release_url}"
+                  echo "- **Reason**: Published release already contains macOS arm64 + x64 \`.dmg\`, \`.app.tar.gz\`, and \`SHA256SUMS.txt\`. Run **Release Desktop** via \`workflow_dispatch\` with \`tag=${release_tag}\` to force a rebuild and overwrite assets."
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          fi
+
+          {
+            echo "should_build=${should_build}"
+            echo "target_ref=${target_ref}"
+            echo "release_tag=${release_tag}"
+            echo "publish_release=${publish_release}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: Build Desktop (${{ matrix.label }})
+    needs: [prepare]
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon (arm64)
+            runner: macos-15
+            target: aarch64-apple-darwin
+            arch: aarch64
+          - label: macOS Intel (x64)
+            runner: macos-15
+            target: x86_64-apple-darwin
+            arch: x64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_ref }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: '10'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: '.node-version'
+          cache: 'pnpm'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './apps/desktop/src-tauri -> target'
+          key: ${{ matrix.target }}
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Web UI bundle
+        run: pnpm --filter @ollie/web run build:ui
+
+      - name: Build target-specific ollied sidecar
+        shell: bash
+        env:
+          OLLIE_SIDECAR_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          pnpm --filter @ollie/desktop run build:sidecar
+          sidecar="apps/desktop/src-tauri/binaries/ollied-${OLLIE_SIDECAR_TARGET}"
+          test -f "$sidecar"
+          test -x "$sidecar"
+          node --check "$sidecar"
+          ls -lh "$sidecar"
+
+      - name: Build Tauri v2 desktop bundle
+        shell: bash
+        env:
+          CI: true
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          TARGET_TRIPLE: ${{ matrix.target }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+
+          # GitHub Actions exposes unset secrets as empty strings, which can cause
+          # Tauri's macOS bundler to fail attempting signing with blank values.
+          # Unset any empty APPLE_* env vars so unsigned/ad-hoc builds work cleanly.
+          for var in \
+            APPLE_CERTIFICATE \
+            APPLE_CERTIFICATE_PASSWORD \
+            APPLE_SIGNING_IDENTITY \
+            APPLE_ID \
+            APPLE_PASSWORD \
+            APPLE_TEAM_ID \
+            APPLE_API_KEY \
+            APPLE_API_ISSUER \
+            APPLE_API_PRIVATE_KEY; do
+            if [[ -z "${!var:-}" ]]; then
+              unset "$var"
+            fi
+          done
+
+          api_key_file=""
+          cleanup() {
+            if [[ -n "$api_key_file" && -f "$api_key_file" ]]; then
+              rm -f "$api_key_file"
+            fi
+          }
+          trap cleanup EXIT
+
+          if [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_PRIVATE_KEY:-}" ]]; then
+            api_key_dir="${RUNNER_TEMP}/appstoreconnect-private-keys"
+            mkdir -p "$api_key_dir"
+            chmod 700 "$api_key_dir"
+            api_key_file="${api_key_dir}/AuthKey_${APPLE_API_KEY}.p8"
+            (
+              umask 077
+              if [[ "$APPLE_API_PRIVATE_KEY" == *"BEGIN PRIVATE KEY"* ]]; then
+                printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$api_key_file"
+              else
+                printf '%s' "$APPLE_API_PRIVATE_KEY" | base64 --decode > "$api_key_file"
+              fi
+            )
+            export APPLE_API_KEY_PATH="$api_key_file"
+          fi
+          unset APPLE_API_PRIVATE_KEY
+
+          if [[ -n "${APPLE_CERTIFICATE:-}" || -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            echo "macOS code signing credentials detected; running signed Tauri build."
+          else
+            echo "No Apple Developer signing secrets configured; building unsigned (ad-hoc) macOS bundle."
+          fi
+
+          # Remove any cached bundle outputs so packaging steps see only fresh artifacts.
+          rm -rf "apps/desktop/src-tauri/target/${TARGET_TRIPLE}/release/bundle"
+
+          pnpm --filter @ollie/desktop exec tauri build \
+            --ci \
+            --target "$TARGET_TRIPLE" \
+            -- --locked
+
+      - name: Stage release bundles and generate SHA256 checksums
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          ARCH_LABEL: ${{ matrix.arch }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          PUBLISH_RELEASE: ${{ needs.prepare.outputs.publish_release }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          product_name="$(node -p 'JSON.parse(require("node:fs").readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).productName')"
+          app_version="$(node -p 'JSON.parse(require("node:fs").readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).version')"
+
+          if [[ -n "$RELEASE_TAG" ]]; then
+            tag_version="${RELEASE_TAG#v}"
+            if [[ "$tag_version" != "$app_version" ]]; then
+              echo "::warning::Release tag (${RELEASE_TAG}) differs from tauri.conf.json version (${app_version}); artifact filenames use tauri.conf.json version (${app_version})."
+            fi
+          fi
+
+          bundle_dir="apps/desktop/src-tauri/target/${TARGET_TRIPLE}/release/bundle"
+          dmg_files=("${bundle_dir}/dmg/"*.dmg)
+          app_bundles=("${bundle_dir}/macos/"*.app)
+
+          if [[ ${#dmg_files[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 .dmg bundle in ${bundle_dir}/dmg, found ${#dmg_files[@]}."
+            ls -la "${bundle_dir}/dmg" || true
+            exit 1
+          fi
+          if [[ ${#app_bundles[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly 1 .app bundle in ${bundle_dir}/macos, found ${#app_bundles[@]}."
+            ls -la "${bundle_dir}/macos" || true
+            exit 1
+          fi
+
+          stage_dir="release-artifacts"
+          rm -rf "$stage_dir"
+          mkdir -p "$stage_dir"
+
+          dmg_out="${product_name}_${app_version}_macos_${ARCH_LABEL}.dmg"
+          app_tar_out="${product_name}_${app_version}_macos_${ARCH_LABEL}.app.tar.gz"
+          sum_out="SHA256SUMS-macos-${ARCH_LABEL}.txt"
+
+          cp "${dmg_files[0]}" "${stage_dir}/${dmg_out}"
+          COPYFILE_DISABLE=1 tar -czf "${PWD}/${stage_dir}/${app_tar_out}" \
+            -C "$(dirname "${app_bundles[0]}")" \
+            "$(basename "${app_bundles[0]}")"
+
+          (
+            cd "$stage_dir"
+            LC_ALL=C shasum -a 256 "$dmg_out" "$app_tar_out" > "$sum_out"
+          )
+
+          ls -lh "$stage_dir"
+          cat "${stage_dir}/${sum_out}"
+
+          if [[ "$PUBLISH_RELEASE" != "true" ]]; then
+            {
+              echo "## Desktop Artifact Build — macOS (${ARCH_LABEL})"
+              echo ""
+              echo "- **Artifact**: \`ollie-desktop-macos-${ARCH_LABEL}\`"
+              echo "- **Target**: \`${TARGET_TRIPLE}\`"
+              echo "- **Version**: \`${app_version}\`"
+              echo ""
+              echo "| File | Size |"
+              echo "| --- | ---: |"
+              for fname in "$dmg_out" "$app_tar_out" "$sum_out"; do
+                fsize="$(node -e '
+                  const bytes = require("node:fs").statSync(process.argv[1]).size;
+                  const units = ["B", "KiB", "MiB", "GiB"];
+                  let i = 0, v = bytes;
+                  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+                  console.log(i === 0 ? `${v} ${units[i]}` : `${v.toFixed(2)} ${units[i]}`);
+                ' "${stage_dir}/${fname}")"
+                echo "| \`${fname}\` | ${fsize} |"
+              done
+              echo ""
+              echo '```text'
+              cat "${stage_dir}/${sum_out}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload desktop bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ollie-desktop-macos-${{ matrix.arch }}
+          path: release-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: [prepare, build-macos]
+    if: needs.prepare.outputs.should_build == 'true' && needs.prepare.outputs.publish_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built desktop artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ollie-desktop-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify and assemble SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          cd release-assets
+
+          per_arch_sums=(SHA256SUMS-*.txt)
+          if [[ ${#per_arch_sums[@]} -eq 0 ]]; then
+            echo "::error::No per-architecture SHA256SUMS-*.txt files found in release-assets."
+            ls -la
+            exit 1
+          fi
+
+          for sum_file in "${per_arch_sums[@]}"; do
+            sha256sum -c "$sum_file"
+          done
+          rm -f "${per_arch_sums[@]}"
+
+          assets=(*.dmg *.app.tar.gz)
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "::error::No desktop bundle assets (*.dmg / *.app.tar.gz) found to publish."
+            ls -la
+            exit 1
+          fi
+
+          mapfile -t sorted_assets < <(printf '%s\n' "${assets[@]}" | LC_ALL=C sort)
+          LC_ALL=C sha256sum "${sorted_assets[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Attach assets to GitHub Release (or create draft)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          dmg_files=(release-assets/*.dmg)
+          app_tar_files=(release-assets/*.app.tar.gz)
+          checksum_file="release-assets/SHA256SUMS.txt"
+
+          if [[ ${#dmg_files[@]} -eq 0 || ${#app_tar_files[@]} -eq 0 || ! -f "$checksum_file" ]]; then
+            echo "::error::Missing expected release assets (.dmg, .app.tar.gz, or SHA256SUMS.txt) in release-assets/."
+            ls -la release-assets
+            exit 1
+          fi
+
+          mapfile -t upload_files < <(
+            printf '%s\n' "${dmg_files[@]}" "${app_tar_files[@]}" "$checksum_file" | LC_ALL=C sort
+          )
+
+          # With `contents: write`, `gh release view` resolves both published and draft
+          # releases by tag name. When a release already exists (e.g. published via
+          # `/releases/new` or an existing draft), upload assets with `--clobber` only so
+          # we never revert a published release back into a draft or overwrite manual notes.
+          release_exists="false"
+          release_state=""
+          release_url=""
+          view_err="$(mktemp)"
+          trap 'rm -f "$view_err"' EXIT
+
+          if release_json="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,url 2>"$view_err")"; then
+            release_exists="true"
+            is_draft="$(printf '%s' "$release_json" | jq -r '.isDraft')"
+            release_url="$(printf '%s' "$release_json" | jq -r '.url')"
+            if [[ "$is_draft" == "true" ]]; then
+              release_state="draft (preserved)"
+            else
+              release_state="published (preserved)"
+            fi
+          elif grep -qi "release not found" "$view_err"; then
+            release_exists="false"
+          else
+            cat "$view_err" >&2
+            exit 1
+          fi
+
+          if [[ "$release_exists" == "true" ]]; then
+            echo "Found existing GitHub Release for ${RELEASE_TAG} (${release_state}); attaching assets with --clobber."
+            gh release upload "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber \
+              "${upload_files[@]}"
+            action_taken="Attached/updated assets on existing release"
+          else
+            echo "No GitHub Release exists yet for ${RELEASE_TAG}; creating a new draft release with auto-generated notes (.github/release.yml)."
+            create_args=(
+              "$RELEASE_TAG"
+              --repo "$GITHUB_REPOSITORY"
+              --draft
+              --verify-tag
+              --generate-notes
+              --title "Ollie ${RELEASE_TAG}"
+            )
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              create_args+=(--prerelease)
+            fi
+            release_url="$(gh release create "${create_args[@]}" "${upload_files[@]}")"
+            release_state="draft (newly created)"
+            action_taken="Created new draft release with auto-generated notes"
+          fi
+
+          {
+            echo "## Ollie Desktop Release — \`${RELEASE_TAG}\`"
+            echo ""
+            echo "- **Action**: ${action_taken}"
+            echo "- **Release State**: ${release_state}"
+            echo "- **Trigger**: \`${EVENT_NAME}\`"
+            if [[ -n "$release_url" ]]; then
+              echo "- **Release URL**: ${release_url}"
+            fi
+            echo ""
+            echo "### Release Assets"
+            echo ""
+            echo "| File | Size |"
+            echo "| --- | ---: |"
+            for f in "${upload_files[@]}"; do
+              fname="$(basename "$f")"
+              fsize="$(numfmt --to=iec --suffix=B "$(stat -c '%s' "$f")")"
+              echo "| \`${fname}\` | ${fsize} |"
+            done
+            echo ""
+            echo "### SHA256SUMS.txt"
+            echo ""
+            echo '```text'
+            cat "$checksum_file"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

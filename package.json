@@ -13,7 +13,9 @@
     "build:clean": "tsc -b tsconfig.json --clean",
     "typecheck": "tsc -b tsconfig.json --force --pretty",
     "test": "node --conditions=development --experimental-strip-types --test 'packages/*/test/*.test.ts' 'apps/*/test/*.test.ts'",
-    "check": "pnpm run typecheck && pnpm --filter @ollie/web run build:ui && pnpm test"
+    "check": "pnpm run typecheck && pnpm --filter @ollie/web run build:ui && pnpm test",
+    "release:prepare": "node scripts/prepare-release.mjs",
+    "release:check": "node scripts/prepare-release.mjs --check"
   },
   "devDependencies": {
     "@types/node": "^26.0.0",

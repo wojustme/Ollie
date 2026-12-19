@@ -1,0 +1,57 @@
+# GitHub automatically generated release notes configuration.
+# Used by both the GitHub Web UI ("Generate release notes" on /releases/new)
+# and automated draft release creation in `.github/workflows/release-desktop.yml`.
+
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - skip-changelog
+      - no-changelog
+      - duplicate
+      - invalid
+      - wontfix
+    authors:
+      - dependabot[bot]
+      - renovate[bot]
+      - github-actions[bot]
+  categories:
+    - title: Breaking Changes
+      labels:
+        - breaking-change
+        - breaking
+        - semver-major
+    - title: Features
+      labels:
+        - feature
+        - feat
+        - enhancement
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+        - bugfix
+        - regression
+    - title: Desktop & Packaging
+      labels:
+        - desktop
+        - tauri
+        - packaging
+        - release
+    - title: CI, Build & Docs
+      labels:
+        - ci
+        - build
+        - documentation
+        - docs
+    - title: Maintenance
+      labels:
+        - maintenance
+        - chore
+        - refactor
+        - perf
+        - test
+        - dependencies
+    - title: Other Changes
+      labels:
+        - '*'
