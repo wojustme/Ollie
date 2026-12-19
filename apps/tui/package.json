@@ -1,0 +1,21 @@
+{
+  "name": "@ollie/tui",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "ollie": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@ollie/contracts": "workspace:*",
+    "@ollie/client": "workspace:*",
+    "@ollie/agents": "workspace:*"
+  }
+}

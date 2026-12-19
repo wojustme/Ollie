@@ -1,0 +1,146 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    devDependencies:
+      '@types/node':
+        specifier: ^26.0.0
+        version: 26.6.12
+      typescript:
+        specifier: ~5.9.3
+        version: 5.9.3
+
+  apps/desktop:
+    dependencies:
+      '@ollie/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@ollie/web':
+        specifier: workspace:*
+        version: link:../web
+
+  apps/ollied:
+    dependencies:
+      '@ollie/agent-sdk':
+        specifier: workspace:*
+        version: link:../../packages/agent-sdk
+      '@ollie/agents':
+        specifier: workspace:*
+        version: link:../../packages/agents
+      '@ollie/channel-sdk':
+        specifier: workspace:*
+        version: link:../../packages/channel-sdk
+      '@ollie/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@ollie/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@ollie/storage':
+        specifier: workspace:*
+        version: link:../../packages/storage
+      '@ollie/workspace':
+        specifier: workspace:*
+        version: link:../../packages/workspace
+
+  apps/tui:
+    dependencies:
+      '@ollie/agents':
+        specifier: workspace:*
+        version: link:../../packages/agents
+      '@ollie/client':
+        specifier: workspace:*
+        version: link:../../packages/client
+      '@ollie/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+
+  apps/web:
+    dependencies:
+      '@ollie/client':
+        specifier: workspace:*
+        version: link:../../packages/client
+      '@ollie/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+
+  packages/agent-sdk:
+    dependencies:
+      '@ollie/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
+  packages/agents:
+    dependencies:
+      '@ollie/agent-sdk':
+        specifier: workspace:*
+        version: link:../agent-sdk
+      '@ollie/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
+  packages/channel-sdk:
+    dependencies:
+      '@ollie/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
+  packages/client:
+    dependencies:
+      '@ollie/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
+  packages/contracts: {}
+
+  packages/core:
+    dependencies:
+      '@ollie/agent-sdk':
+        specifier: workspace:*
+        version: link:../agent-sdk
+      '@ollie/channel-sdk':
+        specifier: workspace:*
+        version: link:../channel-sdk
+      '@ollie/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
+  packages/storage:
+    dependencies:
+      '@ollie/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
+  packages/workspace:
+    dependencies:
+      '@ollie/contracts':
+        specifier: workspace:*
+        version: link:../contracts
+
+packages:
+
+  '@types/node@26.6.12':
+    resolution: {integrity: sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg==}
+
+  typescript@5.9.3:
+    resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
+    engines: {node: '>=14.17'}
+    hasBin: true
+
+  undici-types@8.9.0:
+    resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
+
+snapshots:
+
+  '@types/node@26.6.12':
+    dependencies:
+      undici-types: 8.9.0
+
+  typescript@5.9.3: {}
+
+  undici-types@8.9.0: {}

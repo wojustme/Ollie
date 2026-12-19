@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Ollie",
+  "version": "2.0.0-alpha.0",
+  "identifier": "dev.ollie.desktop",
+  "build": {
+    "frontendDist": "../../web/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Ollie — Multi-Agent Command Center",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 640
+      }
+    ],
+    "trayIcon": {
+      "id": "ollie-tray",
+      "tooltip": "Ollie Daemon & Multi-Bot Host"
+    },
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* https: wss:;"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "externalBin": ["binaries/ollied"]
+  }
+}

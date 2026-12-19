@@ -1,0 +1,22 @@
+{
+  "name": "ollie",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "description": "Next-generation multi-agent coding workbench with Web, Tauri v2 Desktop, and Multi-Bot Gateway (Feishu, DingTalk, WeCom)",
+  "engines": {
+    "node": ">=26.15.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.json",
+    "build:clean": "tsc -b tsconfig.json --clean",
+    "typecheck": "tsc -b tsconfig.json --force --pretty",
+    "test": "node --conditions=development --experimental-strip-types --test 'packages/*/test/*.test.ts' 'apps/*/test/*.test.ts'",
+    "check": "pnpm run typecheck && pnpm test"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "typescript": "~5.9.3"
+  }
+}

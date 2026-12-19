@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.ollie/
+.archify/
+.state/
+.env
+.env.local
+apps/desktop/src-tauri/target/

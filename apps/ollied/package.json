@@ -1,0 +1,25 @@
+{
+  "name": "@ollie/ollied",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "ollied": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@ollie/contracts": "workspace:*",
+    "@ollie/agent-sdk": "workspace:*",
+    "@ollie/channel-sdk": "workspace:*",
+    "@ollie/storage": "workspace:*",
+    "@ollie/workspace": "workspace:*",
+    "@ollie/core": "workspace:*",
+    "@ollie/agents": "workspace:*"
+  }
+}
