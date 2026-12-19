@@ -11,6 +11,8 @@ import { ChevronRightIcon, FileTextIcon, TerminalIcon } from "../icons/Icons.tsx
 export interface TurnFootprintPillProps {
   footprint?: TurnArtifactFootprint | null | undefined;
   defaultOpen?: boolean | undefined;
+  /** 点击某变更文件胶囊时直跳 Git Diff 面板对应轮次及文件。 */
+  onInspectChangedFile?: ((filePath: string) => void) | undefined;
 }
 
 /** 按“变更文件 > 读取文件 > 执行命令 > 文本摘要”优先级生成简洁的中文胶囊摘要 */
@@ -43,6 +45,7 @@ function buildFootprintLabel(footprint: TurnArtifactFootprint): string {
 export function TurnFootprintPill({
   footprint,
   defaultOpen = false,
+  onInspectChangedFile,
 }: TurnFootprintPillProps) {
   const [open, setOpen] = useState(defaultOpen);
   const panelId = useId();
@@ -86,15 +89,31 @@ export function TurnFootprintPill({
             <div className="turn-footprint-section">
               <span className="turn-footprint-section-title">变更文件</span>
               <div className="turn-footprint-chips">
-                {filesChanged.map((file) => (
-                  <span key={file.path} className="turn-footprint-file is-changed">
-                    <code>{file.path}</code>
-                    <span className="turn-footprint-diff">
-                      <em className="is-add">+{file.insertions}</em>
-                      <em className="is-del">-{file.deletions}</em>
+                {filesChanged.map((file) =>
+                  onInspectChangedFile ? (
+                    <button
+                      key={file.path}
+                      type="button"
+                      className="turn-footprint-file is-changed is-clickable"
+                      title={`Inspect diff for ${file.path}`}
+                      onClick={() => onInspectChangedFile(file.path)}
+                    >
+                      <code>{file.path}</code>
+                      <span className="turn-footprint-diff">
+                        <em className="is-add">+{file.insertions}</em>
+                        <em className="is-del">-{file.deletions}</em>
+                      </span>
+                    </button>
+                  ) : (
+                    <span key={file.path} className="turn-footprint-file is-changed">
+                      <code>{file.path}</code>
+                      <span className="turn-footprint-diff">
+                        <em className="is-add">+{file.insertions}</em>
+                        <em className="is-del">-{file.deletions}</em>
+                      </span>
                     </span>
-                  </span>
-                ))}
+                  ),
+                )}
               </div>
             </div>
           )}

@@ -44,9 +44,57 @@ export interface BuildApprovalDecisionCommandOptions {
   idempotencyKey: string;
   actorUserId?: string;
   approvalRef: string;
+  threadId?: string;
   decision: "allowed" | "denied";
   surface: DecisionSurface;
   reason?: string;
+  rememberForSession?: boolean;
+  allowPattern?: string;
+  now?: string;
+}
+
+/** 构造将 Worktree 补丁应用回主工作区命令（`worktree.apply_to_main`）的参数。 */
+export interface BuildWorktreeApplyToMainCommandOptions {
+  idempotencyKey: string;
+  actorUserId?: string;
+  threadId: string;
+  now?: string;
+}
+
+/** 构造提交 Worktree 改动命令（`worktree.commit`）的参数。 */
+export interface BuildWorktreeCommitCommandOptions {
+  idempotencyKey: string;
+  actorUserId?: string;
+  threadId: string;
+  message: string;
+  now?: string;
+}
+
+/** 构造合并 Worktree 分支命令（`worktree.merge`）的参数。 */
+export interface BuildWorktreeMergeCommandOptions {
+  idempotencyKey: string;
+  actorUserId?: string;
+  threadId: string;
+  strategy?: "merge" | "squash";
+  now?: string;
+}
+
+/** 构造回退单文件改动命令（`worktree.revert_file`）的参数。 */
+export interface BuildWorktreeRevertFileCommandOptions {
+  idempotencyKey: string;
+  actorUserId?: string;
+  threadId: string;
+  filePath: string;
+  targetTurnSeq?: number;
+  now?: string;
+}
+
+/** 构造更新会话级自动审批白名单命令（`thread.update_approval_allowlist`）的参数。 */
+export interface BuildUpdateApprovalAllowlistCommandOptions {
+  idempotencyKey: string;
+  actorUserId?: string;
+  threadId: string;
+  patterns: string[];
   now?: string;
 }
 
@@ -189,9 +237,94 @@ export function buildApprovalDecisionCommand(
     command: {
       type: "approval.decide",
       approvalRef: options.approvalRef,
+      ...(options.threadId ? { threadId: options.threadId } : {}),
       decision: options.decision,
       surface: options.surface,
       ...(options.reason ? { reason: options.reason } : {}),
+      ...(options.rememberForSession !== undefined
+        ? { rememberForSession: options.rememberForSession }
+        : {}),
+      ...(options.allowPattern ? { allowPattern: options.allowPattern } : {}),
+    },
+  };
+}
+
+/** 构造将 Worktree 补丁应用回主工作区（`worktree.apply_to_main`）的标准命令信封。 */
+export function buildWorktreeApplyToMainCommand(
+  options: BuildWorktreeApplyToMainCommandOptions,
+): CommandEnvelope<Extract<OllieCommand, { type: "worktree.apply_to_main" }>> {
+  return {
+    idempotencyKey: options.idempotencyKey,
+    actorUserId: options.actorUserId ?? "",
+    issuedAt: options.now ?? new Date().toISOString(),
+    command: {
+      type: "worktree.apply_to_main",
+      threadId: options.threadId,
+    },
+  };
+}
+
+/** 构造提交 Worktree 改动（`worktree.commit`）的标准命令信封。 */
+export function buildWorktreeCommitCommand(
+  options: BuildWorktreeCommitCommandOptions,
+): CommandEnvelope<Extract<OllieCommand, { type: "worktree.commit" }>> {
+  return {
+    idempotencyKey: options.idempotencyKey,
+    actorUserId: options.actorUserId ?? "",
+    issuedAt: options.now ?? new Date().toISOString(),
+    command: {
+      type: "worktree.commit",
+      threadId: options.threadId,
+      message: options.message,
+    },
+  };
+}
+
+/** 构造合并 Worktree 分支（`worktree.merge`）的标准命令信封。 */
+export function buildWorktreeMergeCommand(
+  options: BuildWorktreeMergeCommandOptions,
+): CommandEnvelope<Extract<OllieCommand, { type: "worktree.merge" }>> {
+  return {
+    idempotencyKey: options.idempotencyKey,
+    actorUserId: options.actorUserId ?? "",
+    issuedAt: options.now ?? new Date().toISOString(),
+    command: {
+      type: "worktree.merge",
+      threadId: options.threadId,
+      ...(options.strategy ? { strategy: options.strategy } : {}),
+    },
+  };
+}
+
+/** 构造回退单个文件改动（`worktree.revert_file`）的标准命令信封。 */
+export function buildWorktreeRevertFileCommand(
+  options: BuildWorktreeRevertFileCommandOptions,
+): CommandEnvelope<Extract<OllieCommand, { type: "worktree.revert_file" }>> {
+  return {
+    idempotencyKey: options.idempotencyKey,
+    actorUserId: options.actorUserId ?? "",
+    issuedAt: options.now ?? new Date().toISOString(),
+    command: {
+      type: "worktree.revert_file",
+      threadId: options.threadId,
+      filePath: options.filePath,
+      ...(options.targetTurnSeq !== undefined ? { targetTurnSeq: options.targetTurnSeq } : {}),
+    },
+  };
+}
+
+/** 构造更新会话级自动审批白名单（`thread.update_approval_allowlist`）的标准命令信封。 */
+export function buildUpdateApprovalAllowlistCommand(
+  options: BuildUpdateApprovalAllowlistCommandOptions,
+): CommandEnvelope<Extract<OllieCommand, { type: "thread.update_approval_allowlist" }>> {
+  return {
+    idempotencyKey: options.idempotencyKey,
+    actorUserId: options.actorUserId ?? "",
+    issuedAt: options.now ?? new Date().toISOString(),
+    command: {
+      type: "thread.update_approval_allowlist",
+      threadId: options.threadId,
+      patterns: [...options.patterns],
     },
   };
 }

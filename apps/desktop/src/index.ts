@@ -3,8 +3,9 @@
  *
  * 架构职责：
  * - 将 `@ollie/contracts` 定义的 `DesktopBridge` 契约绑定到 Tauri v2 Rust 宿主命令（`ollie_*`）；
- * - 封装本地 Sidecar 连接档案、跨平台外部 IDE/终端启动参数解析、原生目录选择、
- *   操作系统 Keychain 密钥存取、托盘状态更新以及桌面审批通知回调；
+ * - 封装本地 Sidecar（或附着已有本地守护进程）与远程连接档案切换、外部 IDE/终端精确行号跳转、
+ *   原生目录选择、OS Keychain 密钥读写、BYOS 隔离登录终端唤起、Sidecar 日志读取、
+ *   防休眠手动覆写及动态系统托盘状态同步；
  * - 通过 `bootstrapTauriDesktopBridge()` 将桥接实例挂载到 `window.__OLLIE_DESKTOP__`，
  *   供 `@ollie/web` 在桌面壳内无感复用同一套前端工作台代码。
  */
@@ -16,26 +17,50 @@ import type {
   TrayStatusPayload,
 } from "@ollie/contracts";
 
+function joinEditorTarget(worktreePath: string, filePath?: string): string {
+  if (!filePath || !filePath.trim()) return worktreePath;
+  const trimmed = filePath.trim();
+  if (trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return trimmed;
+  }
+  const base = worktreePath.replace(/[\\/]+$/, "");
+  return `${base}/${trimmed.replace(/^\/+/, "")}`;
+}
+
 /**
- * 解析在用户偏好的外部 IDE 或系统终端中打开指定 `git worktree` 目录的具体可执行命令与参数。
+ * 解析在用户偏好的外部 IDE 或系统终端中打开指定 `git worktree` 目录（可选精确定位 `file:line`）的命令与参数。
  *
- * 注意：返回的可执行文件名必须与 Rust 宿主侧 `ALLOWED_EXTERNAL_PROGRAMS` 白名单一致，
- * 防止前端侧任意拼接命令绕过桌面端安全边界。
+ * 注意：返回的可执行文件名必须与 Rust 宿主侧 `ALLOWED_EXTERNAL_PROGRAMS` 白名单一致。
  */
 export function resolveExternalEditorCommand(
   editor: ExternalEditorId,
   worktreePath: string,
   platform: DesktopBridge["platform"],
+  options?: { filePath?: string; line?: number },
 ): { program: string; args: string[] } {
+  const targetFile = options?.filePath ? joinEditorTarget(worktreePath, options.filePath) : null;
+  const gotoArg =
+    targetFile && options?.line && options.line > 0
+      ? `${targetFile}:${options.line}`
+      : targetFile;
+
   switch (editor) {
     case "cursor":
-      return { program: "cursor", args: [worktreePath] };
+      return gotoArg
+        ? { program: "cursor", args: ["-g", gotoArg] }
+        : { program: "cursor", args: [worktreePath] };
     case "vscode":
-      return { program: "code", args: [worktreePath] };
+      return gotoArg
+        ? { program: "code", args: ["-g", gotoArg] }
+        : { program: "code", args: [worktreePath] };
     case "antigravity":
-      return { program: "agy", args: [worktreePath] };
+      return gotoArg
+        ? { program: "agy", args: ["-g", gotoArg] }
+        : { program: "agy", args: [worktreePath] };
     case "zed":
-      return { program: "zed", args: [worktreePath] };
+      return gotoArg
+        ? { program: "zed", args: [gotoArg] }
+        : { program: "zed", args: [worktreePath] };
     case "terminal":
       if (platform === "macos") {
         return { program: "open", args: ["-a", "Terminal", worktreePath] };
@@ -57,25 +82,24 @@ export interface TauriHostInvoker {
 
 /**
  * 创建 Tauri v2 `DesktopBridge` 适配器实例。
- *
- * 默认初始化为指向本机动态环回端口的 `local-sidecar` 档案（携带单实例随机 Bearer Token），
- * 同时支持在运行时通过 `switchProfile()` 切换到远程团队 `ollied` 节点并通知 Rust 宿主持久化内存态。
  */
 export function createTauriDesktopBridge(options: {
   platform: DesktopBridge["platform"];
   sidecarPort: number;
   sidecarToken?: string;
+  attachedExisting?: boolean;
   host: TauriHostInvoker;
 }): DesktopBridge {
-  let activeProfile: DaemonConnectionProfile = {
+  const localProfile: DaemonConnectionProfile = {
     profileId: "local-sidecar",
-    label: "Local Ollie Sidecar",
+    label: options.attachedExisting ? "Local Ollie Daemon (Attached)" : "Local Ollie Sidecar",
     mode: "local_sidecar",
     httpBaseUrl: `http://127.0.0.1:${options.sidecarPort}`,
     wsRpcUrl: `ws://127.0.0.1:${options.sidecarPort}/v2/rpc`,
     ...(options.sidecarToken ? { authTokenRef: options.sidecarToken } : {}),
   };
 
+  let activeProfile: DaemonConnectionProfile = localProfile;
   const inFlightApprovals = new Set<string>();
 
   return {
@@ -91,14 +115,33 @@ export function createTauriDesktopBridge(options: {
       await options.host.invoke("ollie_set_active_profile", { profile });
     },
 
+    async listProfiles() {
+      const saved = await options.host.invoke<DaemonConnectionProfile[]>("ollie_list_profiles");
+      const filtered = (saved ?? []).filter((p) => p.profileId !== localProfile.profileId);
+      return [localProfile, ...filtered];
+    },
+
+    async saveProfile(profile) {
+      await options.host.invoke("ollie_save_profile", { profile });
+    },
+
+    async deleteProfile(profileId) {
+      await options.host.invoke("ollie_delete_profile", { profileId });
+    },
+
     async pickLocalDirectory(initialPath) {
       return options.host.invoke<string | null>("ollie_pick_directory", {
         initialPath: initialPath ?? null,
       });
     },
 
-    async openInExternalEditor(worktreePath, editor) {
-      const spec = resolveExternalEditorCommand(editor, worktreePath, options.platform);
+    async openInExternalEditor(worktreePath, editor, editorOptions) {
+      const spec = resolveExternalEditorCommand(
+        editor,
+        worktreePath,
+        options.platform,
+        editorOptions,
+      );
       await options.host.invoke("ollie_spawn_detached", spec);
     },
 
@@ -106,8 +149,27 @@ export function createTauriDesktopBridge(options: {
       await options.host.invoke("ollie_keychain_set", { secretRef, plaintext });
     },
 
+    async getKeychainSecret(secretRef) {
+      return options.host.invoke<string | null>("ollie_keychain_get", { secretRef });
+    },
+
     async deleteKeychainSecret(secretRef) {
       await options.host.invoke("ollie_keychain_delete", { secretRef });
+    },
+
+    async launchAccountLogin(loginOptions) {
+      await options.host.invoke("ollie_launch_account_login", {
+        agentId: loginOptions.agentId,
+        isolatedHomePath: loginOptions.isolatedHomePath,
+      });
+    },
+
+    async getSidecarLogs() {
+      return options.host.invoke<string[]>("ollie_get_sidecar_logs");
+    },
+
+    async setKeepAwakeOverride(enabled) {
+      await options.host.invoke("ollie_set_keep_awake_override", { enabled });
     },
 
     async updateTrayStatus(status: TrayStatusPayload) {
@@ -138,7 +200,7 @@ export function createTauriDesktopBridge(options: {
 }
 
 /**
- * 向 Tauri v2 Rust 宿主查询当前受管 `ollied` Sidecar 的动态端口、平台与 Bearer Token，
+ * 向 Tauri v2 Rust 宿主查询当前本地 `ollied`（附着或受管 Sidecar）的端口、平台与 Token，
  * 构建 `DesktopBridge` 并注入 `globalThis.window.__OLLIE_DESKTOP__` 供 `@ollie/web` 启动时接管。
  */
 export async function bootstrapTauriDesktopBridge(
@@ -148,12 +210,14 @@ export async function bootstrapTauriDesktopBridge(
     platform: DesktopBridge["platform"];
     port: number;
     token?: string;
+    attachedExisting?: boolean;
   }>("ollie_get_sidecar_profile");
 
   const bridge = createTauriDesktopBridge({
     platform: info.platform,
     sidecarPort: info.port,
     ...(info.token ? { sidecarToken: info.token } : {}),
+    ...(info.attachedExisting !== undefined ? { attachedExisting: info.attachedExisting } : {}),
     host,
   });
 

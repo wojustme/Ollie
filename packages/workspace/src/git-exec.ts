@@ -10,7 +10,7 @@
  *    既对用户日常 `git branch` / `git log` 完全不可见，又天然受 Git 引用可达性保护不被 `git gc` 回收。
  */
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import type { GitDiffFileEntry } from "@ollie/contracts";
 
@@ -65,4 +65,37 @@ export async function runGit(
     maxBuffer: GIT_MAX_BUFFER_BYTES,
   });
   return stdout.trim();
+}
+
+/**
+ * 以原始 Buffer 形式向 `git` 命令的 stdin 喂入数据（如 `git apply` 补丁），避免创建中间临时补丁文件。
+ */
+export async function runGitWithInput(
+  cwd: string,
+  args: readonly string[],
+  input: string | Buffer,
+  extraEnv?: NodeJS.ProcessEnv,
+): Promise<string> {
+  return new Promise<string>((resolvePromise, rejectPromise) => {
+    const child = spawn("git", [...args], {
+      cwd,
+      env: { ...process.env, ...extraEnv },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => outChunks.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => errChunks.push(chunk));
+    child.once("error", rejectPromise);
+    child.once("close", (code) => {
+      const stdout = Buffer.concat(outChunks).toString("utf8").trim();
+      const stderr = Buffer.concat(errChunks).toString("utf8").trim();
+      if (code === 0) {
+        resolvePromise(stdout);
+      } else {
+        rejectPromise(new Error(stderr || stdout || `git ${args[0] ?? ""} exited with code ${code}`));
+      }
+    });
+    child.stdin.end(input);
+  });
 }

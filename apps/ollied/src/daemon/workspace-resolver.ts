@@ -20,7 +20,9 @@ import type {
   TurnAttachmentRef,
   WorktreeRecord,
 } from "@ollie/contracts";
+import { LOCAL_OWNER_USER_ID } from "@ollie/storage";
 import { readContentBlob, resolveOllieHome } from "../home.ts";
+import { applyMemoryProjections } from "./projections.ts";
 import type { DaemonRuntimeContext } from "./types.ts";
 
 /** 已物化到本地磁盘、可直接传给 CLI Driver 的回合附件描述 */
@@ -118,15 +120,26 @@ export async function resolveWorkspacePath(
       createdAt: now,
       updatedAt: now,
     };
-    ctx.state.worktrees.set(wtRecord.worktreeId, wtRecord);
     ctx.store.upsertWorktree(wtRecord);
     const updatedThread: ThreadRecord = {
-      ...thread,
+      ...(ctx.state.threads.get(thread.threadId) ?? thread),
       worktreeId: wtRecord.worktreeId,
       updatedAt: now,
     };
-    ctx.state.threads.set(thread.threadId, updatedThread);
     ctx.store.upsertThread(updatedThread);
+    const boundEnvelope = ctx.store.appendEphemeralEvent({
+      streamScope: `thread:${thread.threadId}`,
+      actorId: LOCAL_OWNER_USER_ID,
+      causationKey: `wt-bind-${wtRecord.worktreeId}`,
+      now,
+      event: {
+        type: "thread.worktree_bound",
+        threadId: thread.threadId,
+        worktree: wtRecord,
+      },
+    });
+    applyMemoryProjections(ctx.state, [boundEnvelope.event], LOCAL_OWNER_USER_ID, now);
+    ctx.broadcast([boundEnvelope]);
     return worktreePath;
   } catch {
     // 若 worktree 分支已存在或宿主机受限，平滑回退到项目根目录，避免阻断对话执行

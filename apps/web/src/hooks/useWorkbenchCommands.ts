@@ -11,13 +11,16 @@
 import { useState, type RefObject } from "react";
 import type { OllieClientSyncStore, OllieRpcWebSocketClient } from "@ollie/client";
 import type {
+  AccountProbeResult,
   AgentId,
   DesktopBridge,
   ExternalEditorId,
   ProjectRecord,
   ThreadRecord,
+  ThreadSearchHit,
   TurnRecord,
   WorktreePolicy,
+  WorktreeRecord,
 } from "@ollie/contracts";
 import type {
   CreateProjectSubmission,
@@ -37,6 +40,7 @@ export interface UseWorkbenchCommandsOptions {
   composerRef: RefObject<MarkdownComposerHandle | null>;
   activeThread: ThreadRecord | null;
   activeProject: ProjectRecord | null;
+  activeWorktree: WorktreeRecord | null;
   threadsCount: number;
   displayedDoctorAgents: readonly DoctorAgentEntry[];
   agentConfig: ResolvedAgentConfig;
@@ -54,6 +58,8 @@ export interface UseWorkbenchCommandsOptions {
   loadThreadDetail: (threadId: string) => Promise<void>;
   markThreadLoaded: (threadId: string) => void;
   unmarkThreadLoaded: (threadId: string) => void;
+  refreshDiff: () => void;
+  refreshWorktreeStatus: () => void;
   onProjectCreated: () => void;
   onProjectModalClosed: () => void;
 }
@@ -65,6 +71,7 @@ export function useWorkbenchCommands({
   composerRef,
   activeThread,
   activeProject,
+  activeWorktree,
   threadsCount,
   displayedDoctorAgents,
   agentConfig,
@@ -82,6 +89,8 @@ export function useWorkbenchCommands({
   loadThreadDetail,
   markThreadLoaded,
   unmarkThreadLoaded,
+  refreshDiff,
+  refreshWorktreeStatus,
   onProjectCreated,
   onProjectModalClosed,
 }: UseWorkbenchCommandsOptions) {
@@ -520,8 +529,12 @@ export function useWorkbenchCommands({
     }
   };
 
-  /** 审批裁决（`approval.decide`）。 */
-  const handleApproval = async (approvalRef: string, decision: "allowed" | "denied") => {
+  /** 审批裁决（`approval.decide`，支持勾选本会话自动放行白名单）。 */
+  const handleApproval = async (
+    approvalRef: string,
+    decision: "allowed" | "denied",
+    options?: { rememberForSession?: boolean; allowPattern?: string },
+  ) => {
     const client = clientRef.current;
     if (!client) return;
     setBusyApprovalRef(approvalRef);
@@ -530,8 +543,11 @@ export function useWorkbenchCommands({
         store.buildApprovalDecisionCommand({
           idempotencyKey: `web-apr-${randomId("dec")}`,
           approvalRef,
+          ...(activeThread ? { threadId: activeThread.threadId } : {}),
           decision,
           surface: bridge ? "desktop_toast" : "web",
+          ...(options?.rememberForSession ? { rememberForSession: true } : {}),
+          ...(options?.allowPattern ? { allowPattern: options.allowPattern } : {}),
         }),
       );
     } catch (err) {
@@ -637,10 +653,150 @@ export function useWorkbenchCommands({
     }
   };
 
-  /** 桌面壳专属：用指定外部 IDE 打开当前绑定项目的仓库目录。 */
-  const handleOpenExternalIde = async (editor: ExternalEditorId) => {
+  /** 桌面壳专属：优先在会话隔离 `git worktree` 路径打开外部 IDE / 终端（支持精确 `file:line` 跳转）。 */
+  const handleOpenExternalIde = async (
+    editor: ExternalEditorId,
+    options?: { filePath?: string; line?: number },
+  ) => {
     if (!bridge || !activeProject) return;
-    await bridge.openInExternalEditor(activeProject.repoRootPath, editor);
+    const targetPath = activeWorktree?.path ?? activeProject.repoRootPath;
+    await bridge.openInExternalEditor(targetPath, editor, options);
+  };
+
+  /** 将隔离 Worktree 改动以补丁形式应用回主工作区。 */
+  const handleWorktreeApply = async (): Promise<string> => {
+    const client = clientRef.current;
+    if (!client || !activeThread) throw new Error("No active thread");
+    const res = (await client.sendCommand(
+      store.buildWorktreeApplyToMainCommand({
+        idempotencyKey: `web-wt-apply-${randomId("ap")}`,
+        threadId: activeThread.threadId,
+      }),
+    )) as unknown as { appliedFiles?: number };
+    refreshWorktreeStatus();
+    refreshDiff();
+    return `Applied ${res?.appliedFiles ?? 0} file(s) to main workspace.`;
+  };
+
+  /** 在隔离 Worktree 分支提交代码改动。 */
+  const handleWorktreeCommit = async (message: string): Promise<string> => {
+    const client = clientRef.current;
+    if (!client || !activeThread) throw new Error("No active thread");
+    const res = (await client.sendCommand(
+      store.buildWorktreeCommitCommand({
+        idempotencyKey: `web-wt-commit-${randomId("cm")}`,
+        threadId: activeThread.threadId,
+        message,
+      }),
+    )) as unknown as { commitSha?: string; branchName?: string };
+    refreshWorktreeStatus();
+    return `Committed ${res?.commitSha?.slice(0, 7) ?? ""} on ${res?.branchName ?? "worktree"}.`;
+  };
+
+  /** 将隔离 Worktree 分支合并回主分支（支持常规 merge / squash）。 */
+  const handleWorktreeMerge = async (strategy: "merge" | "squash"): Promise<string> => {
+    const client = clientRef.current;
+    if (!client || !activeThread) throw new Error("No active thread");
+    const res = (await client.sendCommand(
+      store.buildWorktreeMergeCommand({
+        idempotencyKey: `web-wt-merge-${randomId("mg")}`,
+        threadId: activeThread.threadId,
+        strategy,
+      }),
+    )) as unknown as { mergedCommitSha?: string; branchName?: string };
+    refreshWorktreeStatus();
+    return `Merged ${res?.branchName ?? "branch"} (${strategy}) -> ${res?.mergedCommitSha?.slice(0, 7) ?? ""}.`;
+  };
+
+  /** 单文件级回退（恢复至指定轮次前快照或基线）。 */
+  const handleRevertFile = async (filePath: string, targetTurnSeq?: number): Promise<string> => {
+    const client = clientRef.current;
+    if (!client || !activeThread) throw new Error("No active thread");
+    await client.sendCommand(
+      store.buildWorktreeRevertFileCommand({
+        idempotencyKey: `web-wt-rv-${randomId("rv")}`,
+        threadId: activeThread.threadId,
+        filePath,
+        ...(targetTurnSeq !== undefined ? { targetTurnSeq } : {}),
+      }),
+    );
+    refreshDiff();
+    refreshWorktreeStatus();
+    return `Reverted ${filePath}.`;
+  };
+
+  /** 探测 BYOS 账号隔离 HOME 目录的登录凭据就绪状态。 */
+  const handleProbeAccounts = async (accountId?: string): Promise<AccountProbeResult[]> => {
+    const client = clientRef.current;
+    if (!client) return [];
+    return client.sendQuery<AccountProbeResult[]>(
+      accountId ? { type: "account.probe", accountId } : { type: "account.probe" },
+    );
+  };
+
+  /** 跨会话全文搜索（标题、Prompt、回答与工具足迹）。 */
+  const handleSearchThreads = async (query: string, limit = 25): Promise<ThreadSearchHit[]> => {
+    const client = clientRef.current;
+    if (!client || !query.trim()) return [];
+    return client.sendQuery<ThreadSearchHit[]>({ type: "search.threads", query, limit });
+  };
+
+  /** 多 Agent 并行对比（Arena Mode）：在当前项目下同时创建两条隔离会话并派发同一提示词。 */
+  const handleLaunchArena = async (options: {
+    prompt: string;
+    leftAgent: AgentId;
+    rightAgent: AgentId;
+    projectId: string | null;
+  }): Promise<{ leftThreadId: string; rightThreadId: string } | null> => {
+    const client = clientRef.current;
+    const text = options.prompt.trim();
+    if (!client || !text) return null;
+
+    const createAndSubmit = async (agentId: AgentId, sideLabel: string): Promise<string> => {
+      const docEntry = displayedDoctorAgents.find((a) => a.agentId === agentId);
+      const defaultModel = docEntry?.models.find((m) => m.isDefault)?.id ?? docEntry?.models[0]?.id ?? "default";
+      const threadId = randomId("th");
+      const titleSnippet = text.slice(0, 28).replace(/\s+/g, " ");
+      await client.sendCommand({
+        idempotencyKey: `web-arena-th-${threadId}`,
+        actorUserId: "",
+        issuedAt: new Date().toISOString(),
+        command: {
+          type: "thread.create",
+          threadId,
+          projectId: options.projectId,
+          title: `Arena ${sideLabel} · ${titleSnippet}`,
+          sourceSurface: bridge ? "desktop" : "web",
+          preferredAgent: agentId,
+          preferredModel: defaultModel,
+        },
+      });
+      markThreadLoaded(threadId);
+      const turnId = randomId("turn");
+      await client.sendCommand(
+        store.buildInputCommand({
+          idempotencyKey: `web-arena-turn-${turnId}`,
+          threadId,
+          turnIdForNewTurn: turnId,
+          text,
+          agentOverride: agentId,
+          modelOverride: defaultModel,
+        }),
+      );
+      return threadId;
+    };
+
+    try {
+      const [leftThreadId, rightThreadId] = await Promise.all([
+        createAndSubmit(options.leftAgent, "A"),
+        createAndSubmit(options.rightAgent, "B"),
+      ]);
+      setErrorBanner(null);
+      return { leftThreadId, rightThreadId };
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+      return null;
+    }
   };
 
   return {
@@ -658,6 +814,8 @@ export function useWorkbenchCommands({
     handleRegisterAccount,
     handleUpdateAccount,
     handleDeleteAccount,
+    handleProbeAccounts,
+    handleSearchThreads,
     handleCreateThread,
     handleRenameThread,
     handleDeleteThread,
@@ -672,5 +830,10 @@ export function useWorkbenchCommands({
     handleApproval,
     handleRollback,
     handleOpenExternalIde,
+    handleWorktreeApply,
+    handleWorktreeCommit,
+    handleWorktreeMerge,
+    handleRevertFile,
+    handleLaunchArena,
   };
 }

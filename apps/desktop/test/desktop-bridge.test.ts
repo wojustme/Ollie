@@ -276,3 +276,84 @@ test("syncDesktopApprovalNotifications deduplicates by approvalId and dispatches
   });
   assert.equal(notifiedIds.size, 0);
 });
+
+
+test("DesktopBridge supports attached daemon label, file:line IDE jumps, profiles CRUD, keychain get, account login, sidecar logs, and keep-awake override", async () => {
+  const invoked: { cmd: string; args?: Record<string, unknown> }[] = [];
+
+  assert.deepEqual(
+    resolveExternalEditorCommand("cursor", "/tmp/wt", "macos", {
+      filePath: "src/app.ts",
+      line: 42,
+    }),
+    { program: "cursor", args: ["-g", "/tmp/wt/src/app.ts:42"] },
+  );
+  assert.deepEqual(
+    resolveExternalEditorCommand("zed", "/tmp/wt", "macos", {
+      filePath: "src/app.ts",
+      line: 12,
+    }),
+    { program: "zed", args: ["/tmp/wt/src/app.ts:12"] },
+  );
+
+  const bridge = createTauriDesktopBridge({
+    platform: "macos",
+    sidecarPort: 3410,
+    attachedExisting: true,
+    host: {
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        invoked.push(args ? { cmd, args } : { cmd });
+        if (cmd === "ollie_list_profiles") {
+          return [
+            {
+              profileId: "remote-1",
+              label: "Team Devbox",
+              mode: "remote_server",
+              httpBaseUrl: "http://10.0.0.5:3410",
+              wsRpcUrl: "ws://10.0.0.5:3410/v2/rpc",
+            },
+          ] as T;
+        }
+        if (cmd === "ollie_keychain_get") {
+          return "secret_remote_tok" as T;
+        }
+        if (cmd === "ollie_get_sidecar_logs") {
+          return ["[daemon] attached to existing local ollied on 127.0.0.1:3410"] as T;
+        }
+        return undefined as T;
+      },
+    },
+  });
+
+  const active = await bridge.getActiveProfile();
+  assert.match(active.label, /Attached/);
+
+  const profiles = await bridge.listProfiles!();
+  assert.equal(profiles.length, 2);
+  assert.equal(profiles[0]?.profileId, "local-sidecar");
+  assert.equal(profiles[1]?.profileId, "remote-1");
+
+  await bridge.saveProfile!(profiles[1]!);
+  await bridge.deleteProfile!("remote-1");
+  const secret = await bridge.getKeychainSecret!("profile:remote-1:token");
+  assert.equal(secret, "secret_remote_tok");
+
+  await bridge.launchAccountLogin!({ agentId: "claude", isolatedHomePath: "/tmp/acc/claude" });
+  const logs = await bridge.getSidecarLogs!();
+  assert.equal(logs.length, 1);
+
+  await bridge.setKeepAwakeOverride!(true);
+  await bridge.openInExternalEditor("/tmp/wt", "vscode", { filePath: "index.ts", line: 9 });
+
+  assert.ok(invoked.some((c) => c.cmd === "ollie_launch_account_login"));
+  assert.ok(invoked.some((c) => c.cmd === "ollie_set_keep_awake_override"));
+  assert.ok(
+    invoked.some(
+      (c) =>
+        c.cmd === "ollie_spawn_detached" &&
+        c.args?.program === "code" &&
+        Array.isArray(c.args?.args) &&
+        c.args.args[1] === "/tmp/wt/index.ts:9",
+    ),
+  );
+});

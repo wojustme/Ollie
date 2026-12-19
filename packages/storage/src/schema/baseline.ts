@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS threads (
   history_epoch      INTEGER NOT NULL DEFAULT 1,
   native_session_ref TEXT,
   native_session_key TEXT,
+  approval_allowlist_json TEXT NOT NULL DEFAULT '[]',
   version            INTEGER NOT NULL DEFAULT 1,
   created_by         TEXT NOT NULL REFERENCES users(user_id),
   created_at         TEXT NOT NULL,

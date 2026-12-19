@@ -12,6 +12,7 @@
 import type { CommandEnvelope, CommandReceipt } from "./commands.ts";
 import type { EventEnvelope } from "./events.ts";
 import type {
+  AccountProbeResult,
   AgentAccountRecord,
   AgentId,
   ApprovalRecord,
@@ -20,8 +21,10 @@ import type {
   OllieErrorCode,
   ProjectRecord,
   ThreadRecord,
+  ThreadSearchHit,
   TurnArtifactFootprint,
   TurnRecord,
+  WorktreeRecord,
 } from "./models.ts";
 
 /** 只读查询请求联合类型（直接读取 SQLite 读模型投影或 Git Hidden Ref Diff，零写锁竞争）。 */
@@ -37,7 +40,13 @@ export type OllieQuery =
   /** 列出已注册的多 Bot 实例状态（Phase 2）。 */
   | { type: "bots.list" }
   /** 列出已注册的 BYOS 多账号池实例（可选按 `agentId` 过滤）。 */
-  | { type: "accounts.list"; agentId?: AgentId };
+  | { type: "accounts.list"; agentId?: AgentId }
+  /** 跨会话全文搜索（覆盖标题、提示词、回复与工具足迹）。 */
+  | { type: "search.threads"; query: string; limit?: number }
+  /** 查询会话关联 Git Worktree 的实时分支状态（脏文件数、领先/落后提交数）。 */
+  | { type: "worktree.status"; threadId: string }
+  /** 实时探测 BYOS 账号隔离 HOME 凭据目录的鉴权就绪状态。 */
+  | { type: "account.probe"; accountId?: string };
 
 /** 工作台初始化引导视图（`workbench.bootstrap` 查询返回载荷）。 */
 export interface WorkbenchBootstrapView {
@@ -51,6 +60,8 @@ export interface WorkbenchBootstrapView {
   checkpoints?: CompactionCheckpointRecord[];
   /** 可选：已持久化的 BYOS 多账号池实例列表（向后兼容旧调用方）。 */
   accounts?: AgentAccountRecord[];
+  /** 可选：已持久化的 Git Worktree 记录列表。 */
+  worktrees?: WorktreeRecord[];
 }
 
 /** 单个会话详情读模型视图（`thread.get` 查询返回载荷）。 */
@@ -61,6 +72,18 @@ export interface ThreadDetailView {
   pendingApprovals: ApprovalRecord[];
   /** 可选：该会话当前活跃的 Cold L1 压缩检查点列表。 */
   checkpoints?: CompactionCheckpointRecord[];
+  /** 可选：该会话当前绑定的 Git Worktree 记录。 */
+  worktree?: WorktreeRecord | null;
+}
+
+/** 会话关联 Worktree 实时状态视图（`worktree.status` 查询返回载荷）。 */
+export interface WorktreeStatusView {
+  worktree: WorktreeRecord | null;
+  branchName: string | null;
+  dirtyFiles: number;
+  aheadCount: number;
+  behindCount: number;
+  hasChanges: boolean;
 }
 
 /** 单文件 Git 差异条目（由 `refs/ollie/*` 隐藏引用比对生成）。 */
@@ -132,7 +155,15 @@ export type RpcServerFrame =
       type: "res";
       requestId: string;
       ok: true;
-      data: CommandReceipt | WorkbenchBootstrapView | ThreadDetailView | ThreadDiffView | unknown;
+      data:
+        | CommandReceipt
+        | WorkbenchBootstrapView
+        | ThreadDetailView
+        | ThreadDiffView
+        | WorktreeStatusView
+        | ThreadSearchHit[]
+        | AccountProbeResult[]
+        | unknown;
       lastEventSeq: number;
     }
   /** 命令或查询失败响应帧。 */

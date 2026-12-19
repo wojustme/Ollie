@@ -11,6 +11,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { AgentPermissionOutcome, AgentPermissionRequest } from "@ollie/agent-sdk";
+import { matchesApprovalAllowlist } from "@ollie/core";
 import type { DaemonRuntimeContext } from "./types.ts";
 
 /** 内存中挂起等待用户决策的审批句柄 */
@@ -44,6 +45,20 @@ export class ApprovalGate {
     turnId: string,
     req: AgentPermissionRequest,
   ): Promise<AgentPermissionOutcome> {
+    // 命中当前会话已记住的自动审批白名单规则时直接放行，免打扰用户
+    const thread = ctx.state.threads.get(threadId);
+    const matchedRule = matchesApprovalAllowlist(
+      thread?.approvalAllowlist,
+      req.toolName,
+      req.targetSummary,
+    );
+    if (matchedRule) {
+      return Promise.resolve({
+        decision: "allow",
+        reason: `Auto-allowed by session allowlist rule: ${matchedRule}`,
+      });
+    }
+
     const approvalId = `apr_${randomUUID().slice(0, 10)}`;
     const shortCode = `A${this.nextShortCodeSeq++}`;
     const timeoutMs = ctx.config.approvalTimeoutMs ?? 5 * 60 * 1000;

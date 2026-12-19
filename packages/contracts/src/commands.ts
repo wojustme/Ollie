@@ -125,6 +125,36 @@ export type OllieCommand =
       targetTurnId: string | null;
       reason: string;
     }
+  /** 更新会话级工具/命令自动审批白名单模式列表。 */
+  | {
+      type: "thread.update_approval_allowlist";
+      threadId: string;
+      patterns: string[];
+    }
+  /** 将会话隔离 Worktree 内的代码改动以补丁形式应用回主工作区。 */
+  | {
+      type: "worktree.apply_to_main";
+      threadId: string;
+    }
+  /** 在会话隔离 Worktree 分支上暂存并提交当前代码改动。 */
+  | {
+      type: "worktree.commit";
+      threadId: string;
+      message: string;
+    }
+  /** 将会话隔离 Worktree 分支合并到主分支（支持常规合并或压缩合并）。 */
+  | {
+      type: "worktree.merge";
+      threadId: string;
+      strategy?: "merge" | "squash";
+    }
+  /** 将会话工作区中单个文件回退至指定轮次前状态或基准提交。 */
+  | {
+      type: "worktree.revert_file";
+      threadId: string;
+      filePath: string;
+      targetTurnSeq?: number;
+    }
   /** 提交新对话轮次（允许纯文本或携带 Blob 附件提交），进入排队并派生 `agent_run` Reactor 任务。 */
   | {
       type: "turn.submit";
@@ -177,6 +207,10 @@ export type OllieCommand =
       decision: "allowed" | "denied";
       surface: DecisionSurface;
       reason?: string;
+      /** 放行时是否在本会话内记住同类工具/命令自动放行规则。 */
+      rememberForSession?: boolean;
+      /** 可选显式白名单匹配模式（省略时由服务端按工具名与目标摘要安全派生）。 */
+      allowPattern?: string;
     }
   /** 由 `agent_run` Reactor 回写：提交轮次最终回复、思考文本、工具活动、足迹与 Token 遥测。 */
   | {

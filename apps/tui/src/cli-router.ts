@@ -1,10 +1,12 @@
 /**
  * @fileoverview `ollie` 顶层 CLI 命令行路由解析器。
  *
- * 统一将命令行参数分流到 5 类运行模式：
+ * 统一将命令行参数分流到 7 类运行模式：
  * - `tui`（默认）：直接运行 `ollie` 或 `ollie <dir>` 启动交互式终端对话工作台；
- * - `web`：`ollie web [dir]` 拉起本地 `ollied` 并用默认浏览器打开 Local Web Workbench；
- * - `daemon`：`ollie start|stop|restart|status|logs` 管理本地后台守护进程生命周期；
+ * - `run`：`ollie run "<prompt>"` 无头单次执行与 Unix 管道流式模式；
+ * - `web`：`ollie web [dir] [--thread <id>]` 拉起本地 `ollied` 并用默认浏览器打开 Local Web（含令牌与深链）；
+ * - `daemon`：`ollie start|stop|restart|status|logs [-f]` 管理本地后台守护进程生命周期；
+ * - `accounts`：`ollie accounts list|add|remove|login|probe` 管理 BYOS 多账号池；
  * - `doctor`：`ollie doctor` 探测本地 Node/SQLite、守护进程与 5 款内置 CLI Agent；
  * - `help` / `version`：打印使用说明或版本号。
  */
@@ -32,12 +34,32 @@ export type CliCommandRoute =
       serverUrl: string | null;
     }
   | {
+      /** 无头单次执行与 Unix 管道自动化模式（`ollie run`） */
+      mode: "run";
+      /** 提示词文本（可与 stdin 管道内容组合） */
+      prompt: string;
+      /** 目标项目目录绝对路径 */
+      projectDir: string;
+      /** 复用已有会话 ID（可选） */
+      threadId: string | null;
+      /** 指定执行的 CLI Agent（可选） */
+      agentOverride: AgentId | null;
+      /** 指定执行模型（可选） */
+      modelOverride: string | null;
+      /** 远程守护进程 WS URL（可选） */
+      serverUrl: string | null;
+      /** 以 NDJSON 事件流或结构化 JSON 输出结果 */
+      json: boolean;
+    }
+  | {
       /** 拉起本地守护进程并打开浏览器 Web 工作台 */
       mode: "web";
       /** 预先绑定/激活的项目目录绝对路径 */
       projectDir: string;
       /** 本地守护进程监听端口（默认 3410） */
       port: number;
+      /** 可选深链打开指定会话 ID */
+      threadId: string | null;
     }
   | {
       /** 本地守护进程生命周期管理子命令 */
@@ -45,6 +67,8 @@ export type CliCommandRoute =
       action: "start" | "stop" | "restart" | "status" | "logs";
       /** 是否前台阻塞运行（`--foreground`），便于调试或系统服务托管 */
       foreground: boolean;
+      /** 日志实时追踪（`ollie logs -f` / `--follow`） */
+      follow: boolean;
       /** 守护进程监听端口（默认 3410） */
       port: number;
     }
@@ -55,7 +79,7 @@ export type CliCommandRoute =
   | {
       /** BYOS 多账号池管理子命令（严格通过 WS RPC 与 `ollied` 通信） */
       mode: "accounts";
-      action: "list" | "add" | "remove";
+      action: "list" | "add" | "remove" | "login" | "probe";
       agentId: AgentId | null;
       accountId: string | null;
       label: string | null;
@@ -72,9 +96,6 @@ export type CliCommandRoute =
 
 /**
  * 解析 `ollie` CLI 参数并生成路由描述对象。
- *
- * 无子命令（裸 `ollie` 或 `ollie <dir>`）默认进入交互式 TUI 工作台，
- * 以便开发者在任意仓库目录下零心智负担一键进入多 Agent 对话。
  */
 export function parseOllieCliArgs(
   argv: readonly string[],
@@ -96,25 +117,48 @@ export function parseOllieCliArgs(
     return parseAccountsCliArgs(argv.slice(1));
   }
 
+  if (first === "run") {
+    return parseRunCliArgs(argv.slice(1), cwd);
+  }
+
   const portIdx = argv.indexOf("--port");
   const port =
     portIdx >= 0 && argv[portIdx + 1] ? Number.parseInt(argv[portIdx + 1]!, 10) || 3410 : 3410;
 
-  if (first === "start" || first === "stop" || first === "restart" || first === "status" || first === "logs") {
+  if (
+    first === "start" ||
+    first === "stop" ||
+    first === "restart" ||
+    first === "status" ||
+    first === "logs"
+  ) {
     return {
       mode: "daemon",
       action: first,
       foreground: argv.includes("--foreground"),
+      follow: argv.includes("-f") || argv.includes("--follow"),
       port,
     };
   }
 
   if (first === "web") {
-    const dirArg = argv[1] && !argv[1].startsWith("-") ? argv[1] : ".";
+    let dirArg = ".";
+    let threadId: string | null = null;
+    for (let i = 1; i < argv.length; i++) {
+      const arg = argv[i]!;
+      if (arg === "--thread" && argv[i + 1]) {
+        threadId = argv[++i]!;
+      } else if (arg === "--port" && argv[i + 1]) {
+        i += 1;
+      } else if (!arg.startsWith("-") && dirArg === ".") {
+        dirArg = arg;
+      }
+    }
     return {
       mode: "web",
       projectDir: resolve(cwd, dirArg),
       port,
+      threadId,
     };
   }
 
@@ -146,10 +190,53 @@ export function parseOllieCliArgs(
   };
 }
 
+function parseRunCliArgs(
+  args: readonly string[],
+  cwd: string,
+): Extract<CliCommandRoute, { mode: "run" }> {
+  let dirArg = ".";
+  let threadId: string | null = null;
+  let agentOverride: AgentId | null = null;
+  let modelOverride: string | null = null;
+  let serverUrl: string | null = null;
+  let json = false;
+  const promptParts: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--json") {
+      json = true;
+    } else if ((arg === "--dir" || arg === "-C") && args[i + 1]) {
+      dirArg = args[++i]!;
+    } else if (arg === "--thread" && args[i + 1]) {
+      threadId = args[++i]!;
+    } else if (arg === "--agent" && args[i + 1]) {
+      agentOverride = args[++i]!;
+    } else if (arg === "--model" && args[i + 1]) {
+      modelOverride = args[++i]!;
+    } else if (arg === "--server" && args[i + 1]) {
+      serverUrl = args[++i]!;
+    } else if (!arg.startsWith("-")) {
+      promptParts.push(arg);
+    }
+  }
+
+  return {
+    mode: "run",
+    prompt: promptParts.join(" ").trim(),
+    projectDir: resolve(cwd, dirArg),
+    threadId,
+    agentOverride,
+    modelOverride,
+    serverUrl,
+    json,
+  };
+}
+
 function parseAccountsCliArgs(
   args: readonly string[],
 ): Extract<CliCommandRoute, { mode: "accounts" }> {
-  let action: "list" | "add" | "remove" = "list";
+  let action: "list" | "add" | "remove" | "login" | "probe" = "list";
   let startIdx = 0;
 
   const sub = args[0];
@@ -161,6 +248,12 @@ function parseAccountsCliArgs(
     startIdx = 1;
   } else if (sub === "remove" || sub === "rm" || sub === "delete") {
     action = "remove";
+    startIdx = 1;
+  } else if (sub === "login" || sub === "auth") {
+    action = "login";
+    startIdx = 1;
+  } else if (sub === "probe" || sub === "check" || sub === "verify") {
+    action = "probe";
     startIdx = 1;
   }
 
@@ -216,7 +309,7 @@ function parseAccountsCliArgs(
     } else if (!label && positionals[0]) {
       label = positionals[0]!;
     }
-  } else if (action === "remove") {
+  } else if (action === "remove" || action === "login" || action === "probe") {
     if (!accountId && positionals[0]) {
       accountId = positionals[0]!;
     }

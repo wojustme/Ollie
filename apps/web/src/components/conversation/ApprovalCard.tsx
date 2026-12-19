@@ -1,26 +1,29 @@
 /**
  * @file 高风险工具调用审批卡片（对应 Fail-Closed 多端协同审批机制）。
  *
- * 复用场景：
- * - **紧凑横幅模式（`compact={true}`）**：固定在当前对话页顶栏下方，默认折叠参数详情，
- *   让用户在不离开对话流的前提下快速批准（Allow）或拒绝（Deny）；
- * - **完整列表模式（`compact={false}`）**：渲染在 Approvals 标签页中，默认展开目标参数原文，
- *   展示跨端一致的短审批码（`#shortCode`）与所属会话标识。
+ * 增强特性：
+ * - 实时倒计时进度条与紧迫态提示（`computeApprovalCountdown`）；
+ * - 展开审阅完整 `riskDetail` 命令与 JSON 参数（`formatRiskDetailPreview`）；
+ * - 支持「Allow」、「Allow for Session（记住同类自动放行）」与「Deny」三态操作及键盘快捷键提示。
  */
+import { useEffect, useState } from "react";
 import { ShieldAlertIcon } from "../icons/Icons.tsx";
+import {
+  computeApprovalCountdown,
+  formatRiskDetailPreview,
+} from "../../workbench/approvalUtils.ts";
 
 export interface ApprovalCardProps {
-  /** 跨 Web / Desktop / TUI / IM 通用的短审批码（如 `A104`） */
   shortCode: string;
   toolName: string;
-  /** 待执行命令或目标文件路径摘要 */
   targetSummary: string;
-  threadId?: string;
-  /** 紧凑横幅态（对话顶部）vs 完整卡片态（审批中心） */
-  compact?: boolean;
-  /** 审批决策提交中，禁用双按钮防止重复提交 */
-  busy?: boolean;
-  onAllow(): void;
+  riskDetail?: Record<string, unknown> | undefined;
+  createdAt?: string | undefined;
+  expiresAt?: string | undefined;
+  threadId?: string | undefined;
+  compact?: boolean | undefined;
+  busy?: boolean | undefined;
+  onAllow(options?: { rememberForSession?: boolean }): void;
   onDeny(): void;
 }
 
@@ -29,15 +32,29 @@ export function ApprovalCard({
   shortCode,
   toolName,
   targetSummary,
+  riskDetail,
+  createdAt,
+  expiresAt,
   threadId,
   compact = false,
   busy = false,
   onAllow,
   onDeny,
 }: ApprovalCardProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!expiresAt) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [expiresAt]);
+
+  const countdown = computeApprovalCountdown(expiresAt, createdAt, nowMs);
+  const { commandPreview, jsonText } = formatRiskDetailPreview(riskDetail);
+
   return (
     <section
-      className={`approval-card${compact ? " compact" : ""}`}
+      className={`approval-card${compact ? " compact" : ""}${countdown?.urgent ? " is-urgent" : ""}`}
       role="region"
       aria-label={`Approval required for ${toolName} (#${shortCode})`}
     >
@@ -53,36 +70,68 @@ export function ApprovalCard({
             <span className="approval-tool">Tool · {toolName}</span>
           </div>
         </div>
-        {threadId && (
-          <span className="approval-thread-chip" title={threadId}>
-            {threadId}
-          </span>
-        )}
+        <div className="approval-heading-meta">
+          {countdown && (
+            <span
+              className={`approval-countdown-pill${countdown.urgent ? " is-urgent" : ""}${countdown.expired ? " is-expired" : ""}`}
+            >
+              {countdown.label}
+            </span>
+          )}
+          {threadId && (
+            <span className="approval-thread-chip" title={threadId}>
+              {threadId}
+            </span>
+          )}
+        </div>
       </div>
+
+      {countdown && (
+        <div className="approval-countdown-track" aria-hidden="true">
+          <div
+            className={`approval-countdown-fill${countdown.urgent ? " is-urgent" : ""}`}
+            style={{ width: `${countdown.percent}%` }}
+          />
+        </div>
+      )}
 
       <details className="approval-details" open={!compact}>
         <summary>
-          Request details <code>{targetSummary}</code>
+          Request details <code>{commandPreview ?? targetSummary}</code>
         </summary>
         <pre className="approval-card-code">{targetSummary}</pre>
+        {jsonText && (
+          <pre className="approval-card-code approval-risk-json">{jsonText}</pre>
+        )}
       </details>
 
       <div className="approval-actions">
         <button
           type="button"
           className="btn approval-allow"
-          disabled={busy}
-          onClick={onAllow}
+          disabled={busy || countdown?.expired}
+          title="Allow once (⌘Enter)"
+          onClick={() => onAllow({ rememberForSession: false })}
         >
-          Allow
+          Allow <kbd className="approval-kbd">⌘↵</kbd>
+        </button>
+        <button
+          type="button"
+          className="btn btn-secondary approval-allow-session"
+          disabled={busy || countdown?.expired}
+          title="Allow this request and auto-allow similar commands in this thread"
+          onClick={() => onAllow({ rememberForSession: true })}
+        >
+          Allow for Session
         </button>
         <button
           type="button"
           className="btn approval-deny"
           disabled={busy}
+          title="Deny (⌘⌫)"
           onClick={onDeny}
         >
-          Deny
+          Deny <kbd className="approval-kbd">⌘⌫</kbd>
         </button>
       </div>
     </section>

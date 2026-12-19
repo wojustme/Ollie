@@ -4,15 +4,21 @@
  * 架构特性：
  * - 通过 `OllieClientSyncStore("tui")` 与 Web/Desktop/Bot 共享同一套事件流与 `afterSeq` 游标；
  * - 支持类 `tmux` 的 `detach()` / `attach()`：脱离期间的后台事件在重新挂载时自动增量追平；
- * - 支持对话中通过 `/agent` 热切换 5 款 CLI Agent（底层自动触发 Native Resume / Platform Replay）；
- * - 支持 `[Y]`/`[N]` 单键或 `/approve`/`/deny` 斜杠指令响应多端同步的 Fail-Closed 工具审批。
+ * - 支持完整会话控制：`/agent`、`/mode`、`/stop`、`/retry`、`/rename`、`/delete`、`/new`、
+ *   `/threads`、`/projects`、`/diff [turnSeq]`、`/rollback`、`/apply`、`/commit`、`/merge`、`/allowlist`；
+ * - 支持 `[Y]`/`[N]` 单键或 `/approve [--remember]`/`/deny` 响应 Fail-Closed 工具审批，以及本地附件排队提交。
  */
 import { randomUUID } from "node:crypto";
 import { access, constants } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { BUILTIN_AGENT_MANIFESTS } from "@ollie/agents";
 import { OllieClientSyncStore } from "@ollie/client";
-import type { ApprovalRecord, RpcClientFrame, RpcServerFrame } from "@ollie/contracts";
+import type {
+  ApprovalRecord,
+  RpcClientFrame,
+  RpcServerFrame,
+  TurnAttachmentRef,
+} from "@ollie/contracts";
 import { parseTuiComposerInput } from "./slash-commands.ts";
 
 /**
@@ -28,23 +34,31 @@ export interface TuiRpcConnection {
  */
 export type TuiViewportMode = "chat" | "diff";
 
+/** `submitComposerLine` 的执行回执，便于 Ink 界面向用户展示即时状态提示。 */
+export interface TuiComposerResult {
+  readonly statusMessage?: string;
+  readonly requestAttachFilePath?: string;
+}
+
 /**
  * 状态化 TUI 工作台控制器。
- *
- * 维护当前连接挂载态、视口切换状态、侧栏显隐与本地游标同步仓库，
- * 将用户输入与热键翻译为标准的 `OllieCommand` RPC 帧发往 `ollied`。
  */
 export class TuiWorkbenchSession {
   readonly store = new OllieClientSyncStore("tui");
   viewportMode: TuiViewportMode = "chat";
+  /** 当前 Diff 视口聚焦的单轮次序号；`null` 表示全会话累计 Diff。 */
+  diffTurnSeq: number | null = null;
   showThreadsSidebar = true;
+  /** 是否在对话视口展开助手思考流文本（可通过 `Ctrl+R` 切换）。 */
+  showThinking = false;
   attached = false;
+  /** 通过 `/attach <path>` 预上传、等待随下一条消息提交的附件列表。 */
+  pendingAttachments: TurnAttachmentRef[] = [];
   private connection: TuiRpcConnection | null = null;
   private unsubscribe: (() => void) | null = null;
 
   /**
    * 挂载到 `ollied` RPC 连接并发送基于 `lastSeenSeq` 的增量订阅帧。
-   * 若先前曾脱离（detach），守护进程将按游标补发期间遗漏的所有事件，实现无损重连。
    */
   attach(connection: TuiRpcConnection): void {
     this.detach();
@@ -53,13 +67,11 @@ export class TuiWorkbenchSession {
     this.unsubscribe = connection.onFrame((frame) => {
       this.store.applyServerFrame(frame);
     });
-    // 严格从本地已见游标 `lastSeenSeq` 之后请求增量补发与实时推送
     connection.send(this.store.buildSubscribeFrame(`tui-sub-${randomUUID()}`));
   }
 
   /**
-   * 类 `tmux` 干净脱离终端视图（如 `Ctrl+D` 或 `/detach`）：
-   * 仅取消本地订阅并断开前端连接，不会中断 `ollied` 中正在后台执行的 Agent 回合。
+   * 类 `tmux` 干净脱离终端视图：仅取消订阅，不中断后台 `ollied` 及运行中的 Agent 回合。
    */
   detach(): void {
     this.unsubscribe?.();
@@ -68,40 +80,124 @@ export class TuiWorkbenchSession {
     this.attached = false;
   }
 
+  /** 将已上传至 `/v2/blobs` 的附件加入待发送队列。 */
+  enqueueAttachment(ref: TurnAttachmentRef): void {
+    this.pendingAttachments = [...this.pendingAttachments, ref];
+  }
+
+  /** 中止当前活跃会话正在运行的回合（发送 `turn.cancel`）。 */
+  cancelActiveTurn(reason = "Cancelled by user in TUI", now = new Date().toISOString()): boolean {
+    if (!this.connection || !this.attached) return false;
+    const activeThreadId = this.store.activeThreadId;
+    if (!activeThreadId) return false;
+    const activeThread = this.store.threads.get(activeThreadId);
+    if (!activeThread?.runningTurnId) return false;
+    this.connection.send({
+      type: "cmd",
+      requestId: `req-${randomUUID()}`,
+      envelope: this.store.buildCancelTurnCommand(activeThreadId, activeThread.runningTurnId, reason, {
+        now,
+      }),
+    });
+    return true;
+  }
+
+  /** 在侧栏会话列表中按偏移量循环切换会话（例如 `-1` 上一个，`+1` 下一个）。 */
+  cycleActiveThread(delta: -1 | 1): string | null {
+    const list = [...this.store.threads.values()];
+    if (list.length === 0) return null;
+    const idx = list.findIndex((t) => t.threadId === this.store.activeThreadId);
+    const nextIdx = idx < 0 ? 0 : (idx + delta + list.length) % list.length;
+    const target = list[nextIdx]!;
+    this.store.setActiveThread(target.threadId);
+    return target.threadId;
+  }
+
   /**
-   * 处理输入栏提交的一行文本：
-   * 本地视图动作（脱离/切换 Diff/切换侧栏）即时生效；业务指令封装为幂等 RPC 帧发送给 `ollied`。
+   * 处理输入栏提交的一行文本。
    */
-  submitComposerLine(rawLine: string, now = new Date().toISOString()): void {
+  submitComposerLine(rawLine: string, now = new Date().toISOString()): TuiComposerResult {
     const action = parseTuiComposerInput(rawLine);
-    if (!action) return;
+    if (!action) return {};
 
     if (action.kind === "detach") {
       this.detach();
-      return;
+      return { statusMessage: "Detaching from TUI..." };
     }
 
     if (action.kind === "toggle_diff") {
+      if (action.turnSeq !== null) {
+        this.diffTurnSeq = action.turnSeq;
+        this.viewportMode = "diff";
+        return { statusMessage: `Showing Git diff for Turn #${action.turnSeq}.` };
+      }
+      this.diffTurnSeq = null;
       this.viewportMode = this.viewportMode === "chat" ? "diff" : "chat";
-      return;
+      return {
+        statusMessage: this.viewportMode === "diff" ? "Switched to Git Diff view." : "Switched to Chat view.",
+      };
     }
 
     if (action.kind === "switch_thread") {
       if (action.threadId && this.store.threads.has(action.threadId)) {
-        this.store.activeThreadId = action.threadId;
-      } else {
-        this.showThreadsSidebar = !this.showThreadsSidebar;
+        this.store.setActiveThread(action.threadId);
+        return { statusMessage: `Switched to thread ${action.threadId}.` };
       }
-      return;
+      this.showThreadsSidebar = !this.showThreadsSidebar;
+      return {};
+    }
+
+    if (action.kind === "attach_file") {
+      return { requestAttachFilePath: action.filePath };
     }
 
     if (!this.connection || !this.attached) {
       throw new Error("TUI session is currently detached from ollied");
     }
 
-    // `/new [title]`：在首个绑定项目下（或无项目时作为 Scratch 会话）创建新会话
+    if (action.kind === "projects") {
+      const projects = [...this.store.projects.values()];
+      if (!action.projectId) {
+        if (projects.length === 0) {
+          return { statusMessage: "No projects bound. Start ollie in a Git directory to register one." };
+        }
+        const summary = projects.map((p) => `${p.projectId} (${p.name})`).join(" · ");
+        return { statusMessage: `Projects: ${summary}` };
+      }
+      const activeThreadId = this.store.activeThreadId;
+      if (!activeThreadId) return { statusMessage: "No active thread." };
+      const targetProjectId =
+        action.projectId === "none" || action.projectId === "scratch" ? null : action.projectId;
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: {
+          idempotencyKey: `tui-asg-${randomUUID()}`,
+          actorUserId: "",
+          issuedAt: now,
+          command: {
+            type: "thread.assign_project",
+            threadId: activeThreadId,
+            projectId: targetProjectId,
+          },
+        },
+      });
+      return {
+        statusMessage: targetProjectId
+          ? `Assigned thread to project ${targetProjectId}.`
+          : "Converted thread to Scratch.",
+      };
+    }
+
+    // `/new [title]`：优先沿用当前激活会话所属项目，其次回落至首个已绑定项目或无项目 Scratch
     if (action.kind === "new_thread") {
-      const firstProject = [...this.store.projects.values()][0] ?? null;
+      const currentThread = this.store.activeThreadId
+        ? this.store.threads.get(this.store.activeThreadId) ?? null
+        : null;
+      const targetProject =
+        (currentThread?.projectId ? this.store.projects.get(currentThread.projectId) ?? null : null) ??
+        [...this.store.projects.values()][0] ??
+        null;
       const threadId = `th_${randomUUID().slice(0, 8)}`;
       this.connection.send({
         type: "cmd",
@@ -113,24 +209,120 @@ export class TuiWorkbenchSession {
           command: {
             type: "thread.create",
             threadId,
-            projectId: firstProject?.projectId ?? null,
-            title: action.title ?? (firstProject ? "New TUI Session" : "Quick Chat"),
+            projectId: targetProject?.projectId ?? null,
+            title: action.title ?? (targetProject ? "New TUI Session" : "Quick Chat"),
             sourceSurface: "tui",
-            preferredAgent: firstProject?.defaultAgent ?? "codex",
-            preferredModel: firstProject?.defaultModel ?? "default",
+            preferredAgent: targetProject?.defaultAgent ?? "codex",
+            preferredModel: targetProject?.defaultModel ?? "default",
           },
         },
       });
-      this.store.activeThreadId = threadId;
-      return;
+      this.store.setActiveThread(threadId);
+      return { statusMessage: `Created thread ${threadId}.` };
     }
 
     const activeThreadId = this.store.activeThreadId;
-    if (!activeThreadId) return;
+    if (!activeThreadId) return {};
     const activeThread = this.store.threads.get(activeThreadId);
-    if (!activeThread) return;
+    if (!activeThread) return {};
 
-    // `/agent <id> [model] [effort]`：会话级热切换驱动与模型配置，同步广播至 Web 等其他端
+    if (action.kind === "cancel_turn") {
+      const ok = this.cancelActiveTurn("Cancelled via TUI /stop", now);
+      return { statusMessage: ok ? "Cancelling active turn..." : "No active turn is running." };
+    }
+
+    if (action.kind === "retry_turn") {
+      if (activeThread.runningTurnId) {
+        return { statusMessage: "Cannot retry while a turn is running. Use /stop first." };
+      }
+      const turns = (this.store.turnsByThread.get(activeThreadId) ?? []).filter(
+        (t) => t.state !== "discarded",
+      );
+      const lastTurn = turns[turns.length - 1];
+      if (!lastTurn) return { statusMessage: "No previous turn to retry." };
+      const turnId = `turn_${randomUUID().slice(0, 8)}`;
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: this.store.buildInputCommand({
+          idempotencyKey: `tui-retry-${turnId}`,
+          threadId: activeThreadId,
+          turnIdForNewTurn: turnId,
+          text: lastTurn.promptText,
+          agentOverride: lastTurn.agentId,
+          modelOverride: lastTurn.modelId,
+          ...(lastTurn.reasoningEffort !== undefined
+            ? { reasoningEffortOverride: lastTurn.reasoningEffort }
+            : {}),
+          ...(lastTurn.agentMode !== undefined ? { agentModeOverride: lastTurn.agentMode } : {}),
+          ...(lastTurn.attachments && lastTurn.attachments.length > 0
+            ? { attachments: lastTurn.attachments }
+            : {}),
+          now,
+        }),
+      });
+      return { statusMessage: `Retrying Turn #${lastTurn.seq}...` };
+    }
+
+    if (action.kind === "rename_thread") {
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: {
+          idempotencyKey: `tui-ren-${randomUUID()}`,
+          actorUserId: "",
+          issuedAt: now,
+          command: {
+            type: "thread.rename",
+            threadId: activeThreadId,
+            title: action.title,
+          },
+        },
+      });
+      return { statusMessage: `Renamed thread to "${action.title}".` };
+    }
+
+    if (action.kind === "delete_thread") {
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: {
+          idempotencyKey: `tui-del-${randomUUID()}`,
+          actorUserId: "",
+          issuedAt: now,
+          command: {
+            type: "thread.delete",
+            threadId: activeThreadId,
+            ...(activeThread.runningTurnId ? { force: true } : {}),
+          },
+        },
+      });
+      return { statusMessage: `Deleted thread ${activeThreadId}.` };
+    }
+
+    if (action.kind === "switch_mode") {
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: {
+          idempotencyKey: `tui-mode-${randomUUID()}`,
+          actorUserId: "",
+          issuedAt: now,
+          command: {
+            type: "thread.switch_agent",
+            threadId: activeThreadId,
+            agentId: activeThread.preferredAgent,
+            modelId: activeThread.preferredModel,
+            ...(activeThread.preferredReasoningEffort !== undefined
+              ? { reasoningEffort: activeThread.preferredReasoningEffort }
+              : {}),
+            agentMode: action.mode,
+          },
+        },
+      });
+      return { statusMessage: `Switched agent mode to '${action.mode}'.` };
+    }
+
     if (action.kind === "switch_agent") {
       this.connection.send({
         type: "cmd",
@@ -148,10 +340,9 @@ export class TuiWorkbenchSession {
           },
         },
       });
-      return;
+      return { statusMessage: `Switched agent to ${action.agentId}.` };
     }
 
-    // `/rollback [turnId]`：触发服务端 Git Hidden Ref 还原与历史 epoch 推进
     if (action.kind === "rollback") {
       this.connection.send({
         type: "cmd",
@@ -168,29 +359,118 @@ export class TuiWorkbenchSession {
           },
         },
       });
-      return;
+      return { statusMessage: "Rolling back thread history & worktree..." };
     }
 
-    // `/approve` / `/deny`：按短码（或当前会话唯一待审批项）提交审批裁决
+    if (action.kind === "worktree_apply") {
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: this.store.buildWorktreeApplyToMainCommand({
+          idempotencyKey: `tui-wt-apply-${randomUUID()}`,
+          threadId: activeThreadId,
+          now,
+        }),
+      });
+      return { statusMessage: "Applying worktree patch to main workspace..." };
+    }
+
+    if (action.kind === "worktree_commit") {
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: this.store.buildWorktreeCommitCommand({
+          idempotencyKey: `tui-wt-commit-${randomUUID()}`,
+          threadId: activeThreadId,
+          message: action.message,
+          now,
+        }),
+      });
+      return { statusMessage: `Committing worktree changes: "${action.message}"...` };
+    }
+
+    if (action.kind === "worktree_merge") {
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: this.store.buildWorktreeMergeCommand({
+          idempotencyKey: `tui-wt-merge-${randomUUID()}`,
+          threadId: activeThreadId,
+          strategy: action.strategy,
+          now,
+        }),
+      });
+      return { statusMessage: `Merging worktree branch (${action.strategy})...` };
+    }
+
+    if (action.kind === "allowlist") {
+      const existing = activeThread.approvalAllowlist ?? [];
+      if (action.subcommand === "list") {
+        return {
+          statusMessage:
+            existing.length > 0
+              ? `Session allowlist: ${existing.join(", ")}`
+              : "Session allowlist is empty. Use /allowlist add <tool:pattern> or /approve --remember.",
+        };
+      }
+      const nextPatterns =
+        action.subcommand === "clear"
+          ? []
+          : action.pattern
+            ? [...existing, action.pattern]
+            : existing;
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: this.store.buildUpdateApprovalAllowlistCommand({
+          idempotencyKey: `tui-al-${randomUUID()}`,
+          threadId: activeThreadId,
+          patterns: nextPatterns,
+          now,
+        }),
+      });
+      return {
+        statusMessage:
+          action.subcommand === "clear"
+            ? "Cleared session approval allowlist."
+            : `Updated session allowlist (${nextPatterns.length} rule(s)).`,
+      };
+    }
+
     if (action.kind === "approve" || action.kind === "deny") {
       const targetRef = action.shortCode ?? this.getActiveThreadPendingApproval()?.shortCode;
-      if (!targetRef) return;
+      if (!targetRef) return { statusMessage: "No pending approval found." };
       this.connection.send({
         type: "cmd",
         requestId: `req-${randomUUID()}`,
         envelope: this.store.buildApprovalDecisionCommand({
           idempotencyKey: `tui-apr-${randomUUID()}`,
           approvalRef: targetRef,
+          threadId: activeThreadId,
           decision: action.kind === "approve" ? "allowed" : "denied",
           surface: "tui",
+          ...(action.kind === "approve" && action.rememberForSession
+            ? { rememberForSession: true }
+            : {}),
           now,
         }),
       });
-      return;
+      return {
+        statusMessage:
+          action.kind === "approve"
+            ? action.rememberForSession
+              ? `Approved #${targetRef} and remembered for session.`
+              : `Approved #${targetRef}.`
+            : `Denied #${targetRef}.`,
+      };
     }
 
     // 普通文本：由 `buildInputCommand` 自动根据当前会话是否运行中路由为 `turn.submit` 或 `turn.steer`
     const turnId = `turn_${randomUUID().slice(0, 8)}`;
+    const attachmentsToSend = activeThread.runningTurnId ? [] : [...this.pendingAttachments];
+    if (attachmentsToSend.length > 0) {
+      this.pendingAttachments = [];
+    }
     this.connection.send({
       type: "cmd",
       requestId: `req-${randomUUID()}`,
@@ -199,13 +479,15 @@ export class TuiWorkbenchSession {
         threadId: activeThreadId,
         turnIdForNewTurn: turnId,
         text: action.text,
+        ...(attachmentsToSend.length > 0 ? { attachments: attachmentsToSend } : {}),
         now,
       }),
     });
+    return {};
   }
 
   /**
-   * 响应单键 `[Y]`/`[N]` 审批热键：当活跃会话存在待处理审批时立即提交裁决并返回 `true`。
+   * 响应单键 `[Y]`/`[N]` 审批热键。
    */
   handleApprovalHotkey(key: "y" | "n", now = new Date().toISOString()): boolean {
     const pending = this.getActiveThreadPendingApproval();
@@ -216,6 +498,7 @@ export class TuiWorkbenchSession {
       envelope: this.store.buildApprovalDecisionCommand({
         idempotencyKey: `tui-key-${randomUUID()}`,
         approvalRef: pending.shortCode,
+        threadId: pending.threadId,
         decision: key === "y" ? "allowed" : "denied",
         surface: "tui",
         now,
@@ -248,9 +531,11 @@ export class TuiWorkbenchSession {
     const project = activeThread?.projectId
       ? this.store.projects.get(activeThread.projectId) ?? null
       : null;
+    const worktree = activeThread ? this.store.getThreadWorktree(activeThread.threadId) : null;
 
+    const wtTag = worktree ? ` | wt=${worktree.branchName}` : "";
     const header = activeThread
-      ? `[Ollie TUI] repo=${project?.slug ?? "unbound"} | thread=${activeThread.title} (${activeThread.threadId}) | agent=${activeThread.preferredAgent}/${activeThread.preferredModel}${activeThread.preferredReasoningEffort ? ` (${activeThread.preferredReasoningEffort})` : ""} | mode=${this.viewportMode} | seq=${this.store.lastSeenSeq}`
+      ? `[Ollie TUI] repo=${project?.slug ?? "unbound"}${wtTag} | thread=${activeThread.title} (${activeThread.threadId}) | agent=${activeThread.preferredAgent}/${activeThread.preferredModel}${activeThread.preferredReasoningEffort ? ` (${activeThread.preferredReasoningEffort})` : ""} | mode=${this.viewportMode} | seq=${this.store.lastSeenSeq}`
       : `[Ollie TUI] No active thread | seq=${this.store.lastSeenSeq}`;
 
     const lines: string[] = [header, "─".repeat(78)];
@@ -274,6 +559,15 @@ export class TuiWorkbenchSession {
         for (const steer of turn.steering) {
           lines.push(`   ↳ [Live Steer]: ${steer}`);
         }
+        const activities = this.store.toolActivitiesByTurn.get(turn.turnId) ?? turn.toolActivities ?? [];
+        for (const act of activities) {
+          const badge = act.status === "running" ? "▸" : act.status === "failed" ? "✗" : "✓";
+          lines.push(`   ${badge} ${act.toolName}: ${act.summary}`);
+        }
+        if (turn.thinkingText) {
+          const preview = turn.thinkingText.replace(/\s+/g, " ").trim().slice(0, 120);
+          lines.push(`   💭 [Thinking]: ${preview}`);
+        }
         if (turn.answerText) {
           lines.push(`   Assistant: ${turn.answerText}`);
         } else {
@@ -291,8 +585,8 @@ export class TuiWorkbenchSession {
     }
 
     const composerHint = activeThread?.runningTurnId
-      ? "> [运行中可随时输入插话纠偏，或 /diff · /detach]"
-      : "> [输入指令，或 /agent <id> 切模型 · /new 新建会话 · /diff 看变更 · Ctrl+D 后台挂起]";
+      ? "> [运行中可输入插话纠偏 · Esc / /stop 中止 · /diff · /detach]"
+      : "> [输入指令，或 /agent · /mode · /new · /diff · /apply · /commit · Ctrl+D 后台挂起]";
     lines.push("─".repeat(78));
     lines.push(composerHint);
 

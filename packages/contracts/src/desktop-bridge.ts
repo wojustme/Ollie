@@ -29,6 +29,10 @@ export interface TrayStatusPayload {
   totalEnabledBots: number;
   /** 当存在活跃运行轮次或在线 Bot 时，请求操作系统保持唤醒不中断后台执行。 */
   preventSleepActive: boolean;
+  /** 可选：待审批项快捷摘要（用于系统托盘右键/下拉菜单快速审批）。 */
+  pendingApprovalItems?: { approvalId: string; shortCode: string; label: string }[];
+  /** 可选：用户手动防休眠覆写状态（`null` 表示跟随自动策略）。 */
+  keepAwakeOverride?: boolean | null;
 }
 
 /** 桌面端原生权限审批弹窗通知载荷。 */
@@ -56,17 +60,42 @@ export interface DesktopBridge {
   /** 切换当前连接配置（例如切往内网团队 `ollied` 服务器）。 */
   switchProfile(profile: DaemonConnectionProfile): Promise<void>;
 
+  /** 列出已保存的所有守护进程连接配置。 */
+  listProfiles?(): Promise<DaemonConnectionProfile[]>;
+
+  /** 新增或更新一条守护进程连接配置。 */
+  saveProfile?(profile: DaemonConnectionProfile): Promise<void>;
+
+  /** 删除指定守护进程连接配置。 */
+  deleteProfile?(profileId: string): Promise<void>;
+
   /** 唤起原生操作系统目录选择框，用于绑定本地 Git 项目根目录。 */
   pickLocalDirectory(initialPath?: string): Promise<string | null>;
 
-  /** 在会话对应的 `git worktree` 或项目目录下唤起用户偏好的外部 IDE / 终端。 */
-  openInExternalEditor(worktreePath: string, editor: ExternalEditorId): Promise<void>;
+  /** 在会话对应的 `git worktree` 或项目目录下唤起用户偏好的外部 IDE / 终端（可选定位到文件与行号）。 */
+  openInExternalEditor(
+    worktreePath: string,
+    editor: ExternalEditorId,
+    options?: { filePath?: string; line?: number },
+  ): Promise<void>;
 
   /** 将敏感凭据（如 Bot AppSecret / 远程访问 Token）加密写入操作系统 Keychain / Secret Service。 */
   setKeychainSecret(secretRef: string, plaintext: string): Promise<void>;
 
+  /** 从操作系统密钥链读取指定敏感凭据引用（不存在时返回 `null`）。 */
+  getKeychainSecret?(secretRef: string): Promise<string | null>;
+
   /** 从操作系统密钥链删除指定敏感凭据引用。 */
   deleteKeychainSecret(secretRef: string): Promise<void>;
+
+  /** 在隔离 HOME 目录中拉起外部终端执行 CLI 账号交互式登录。 */
+  launchAccountLogin?(options: { agentId: string; isolatedHomePath: string }): Promise<void>;
+
+  /** 读取本地 Sidecar `ollied` 近期诊断日志行。 */
+  getSidecarLogs?(): Promise<string[]>;
+
+  /** 手动覆写系统防休眠状态（`true` 强制保持唤醒、`false` 强制关闭、`null` 恢复自动）。 */
+  setKeepAwakeOverride?(enabled: boolean | null): Promise<void>;
 
   /** 更新菜单栏/系统托盘角标及防休眠断言状态。 */
   updateTrayStatus(status: TrayStatusPayload): Promise<void>;

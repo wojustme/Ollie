@@ -11,15 +11,18 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type {
+  AccountProbeResult,
   AgentAccountRecord,
   AgentAccountStatus,
   AgentId,
 } from "@ollie/contracts";
 import {
+  CheckIcon,
   ClockIcon,
   KeyRoundIcon,
   PlusIcon,
   RefreshCwIcon,
+  TerminalIcon,
   Trash2Icon,
   XIcon,
 } from "../icons/Icons.tsx";
@@ -58,6 +61,8 @@ export interface AccountsModalProps {
   onRegister(payload: RegisterAccountPayload): Promise<void> | void;
   onUpdate(payload: UpdateAccountPayload): Promise<void> | void;
   onDelete(accountId: string): Promise<void> | void;
+  onProbeAccounts?: ((accountId?: string) => Promise<AccountProbeResult[]>) | undefined;
+  onLaunchAccountLogin?: ((account: AgentAccountRecord) => Promise<void> | void) | undefined;
 }
 
 function formatCooldownBadge(cooldownUntil: string | null, nowMs: number): string {
@@ -104,10 +109,15 @@ export function AccountsModal({
   onRegister,
   onUpdate,
   onDelete,
+  onProbeAccounts,
+  onLaunchAccountLogin,
 }: AccountsModalProps) {
   const headingId = useId();
   const [filterAgent, setFilterAgent] = useState<string>("all");
   const [showRegisterForm, setShowRegisterForm] = useState(false);
+  const [probeMap, setProbeMap] = useState<Record<string, AccountProbeResult>>({});
+  const [probing, setProbing] = useState(false);
+  const [loginHintId, setLoginHintId] = useState<string | null>(null);
 
   const [agentId, setAgentId] = useState<AgentId>(agents[0]?.id ?? "codex");
   const [label, setLabel] = useState("");
@@ -276,6 +286,44 @@ export function AccountsModal({
     }
   };
 
+  const handleProbeAll = async (targetAccountId?: string) => {
+    if (!onProbeAccounts || probing) return;
+    setProbing(true);
+    setErrorMessage(null);
+    try {
+      const results = await onProbeAccounts(targetAccountId);
+      setProbeMap((prev) => {
+        const next = { ...prev };
+        for (const r of results) {
+          next[r.accountId] = r;
+        }
+        return next;
+      });
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : "Failed to probe account credentials");
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const handleLoginClick = async (acc: AgentAccountRecord) => {
+    setErrorMessage(null);
+    if (onLaunchAccountLogin) {
+      try {
+        await onLaunchAccountLogin(acc);
+        setLoginHintId(acc.accountId);
+        window.setTimeout(() => setLoginHintId((curr) => (curr === acc.accountId ? null : curr)), 2500);
+        return;
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : "Failed to launch login terminal");
+      }
+    }
+    const cliCmd = `ollie accounts login ${acc.accountId}`;
+    void navigator.clipboard?.writeText(cliCmd);
+    setLoginHintId(acc.accountId);
+    window.setTimeout(() => setLoginHintId((curr) => (curr === acc.accountId ? null : curr)), 2500);
+  };
+
   const agentDisplayName = (id: string) =>
     agents.find((a) => a.id === id)?.displayName ?? id;
 
@@ -333,18 +381,31 @@ export function AccountsModal({
               )}
             </div>
 
-            <button
-              type="button"
-              className="btn btn-primary accounts-add-toggle"
-              disabled={busy}
-              onClick={() => {
-                setErrorMessage(null);
-                setShowRegisterForm((v) => !v);
-              }}
-            >
-              <PlusIcon size={13} />
-              <span>{showRegisterForm ? "Hide Form" : "Register Account"}</span>
-            </button>
+            <div className="accounts-toolbar-actions">
+              {onProbeAccounts && sortedAccounts.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary accounts-add-toggle"
+                  disabled={busy || probing}
+                  onClick={() => void handleProbeAll()}
+                >
+                  <RefreshCwIcon size={13} />
+                  <span>{probing ? "Probing…" : "Probe Auth"}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary accounts-add-toggle"
+                disabled={busy}
+                onClick={() => {
+                  setErrorMessage(null);
+                  setShowRegisterForm((v) => !v);
+                }}
+              >
+                <PlusIcon size={13} />
+                <span>{showRegisterForm ? "Hide Form" : "Register Account"}</span>
+              </button>
+            </div>
           </div>
 
           {/* 注册新 BYOS 账号表单（隔离 HOME 由 ollied 在宿主机自动创建） */}
@@ -527,6 +588,17 @@ export function AccountsModal({
                           <span>Reset at {new Date(acc.cooldownUntil).toLocaleString()}</span>
                         </div>
                       )}
+
+                      {probeMap[acc.accountId] && (
+                        <div
+                          className={`account-probe-note ${probeMap[acc.accountId]!.authenticated ? "is-ok" : "is-missing"}`}
+                        >
+                          <span>
+                            {probeMap[acc.accountId]!.authenticated ? "✓ Auth ready:" : "✗ Not signed in:"}{" "}
+                            {probeMap[acc.accountId]!.detail}
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="account-card-actions">
@@ -551,6 +623,29 @@ export function AccountsModal({
                         </div>
                       ) : (
                         <>
+                          <button
+                            type="button"
+                            className="btn btn-secondary account-action-btn"
+                            disabled={busy}
+                            title={
+                              onLaunchAccountLogin
+                                ? `Launch isolated terminal to sign in ${acc.label}`
+                                : `Copy 'ollie accounts login ${acc.accountId}'`
+                            }
+                            onClick={() => void handleLoginClick(acc)}
+                          >
+                            {loginHintId === acc.accountId ? (
+                              <>
+                                <CheckIcon size={12} />
+                                <span>{onLaunchAccountLogin ? "Launched" : "Copied CLI"}</span>
+                              </>
+                            ) : (
+                              <>
+                                <TerminalIcon size={12} />
+                                <span>Login</span>
+                              </>
+                            )}
+                          </button>
                           {(acc.status === "cooldown" || acc.status === "auth_expired") && (
                             <button
                               type="button"

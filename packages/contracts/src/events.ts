@@ -26,6 +26,7 @@ import type {
   TurnArtifactFootprint,
   TurnAttachmentRef,
   TurnToolActivity,
+  WorktreeRecord,
 } from "./models.ts";
 
 /**
@@ -84,6 +85,19 @@ export type DomainEvent =
   | {
       type: "thread.deleted";
       threadId: string;
+    }
+  /** 会话已绑定隔离 Git Worktree。 */
+  | {
+      type: "thread.worktree_bound";
+      threadId: string;
+      worktree: WorktreeRecord;
+    }
+  /** 会话级工具/命令自动审批白名单已更新。 */
+  | {
+      type: "thread.approval_allowlist_updated";
+      threadId: string;
+      patterns: string[];
+      version: number;
     }
   /** 后台 Cold L1 上下文压缩检查点已生成并激活（同时替代同纪元旧检查点）。 */
   | {

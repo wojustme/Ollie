@@ -9,10 +9,15 @@ export { buildHiddenSnapshotRef, type SnapshotPhase } from "./git-exec.ts";
 export {
   DEFAULT_MAX_RECOVERY_AGE_MS,
   LocalGitWorkspaceEngine,
+  type ApplyWorktreeResult,
+  type CommitWorktreeResult,
   type HiddenRefEntry,
+  type MergeWorktreeResult,
   type PruneOrphanHiddenRefsResult,
   type RemoveIsolatedWorktreeResult,
+  type RevertFileResult,
   type RollbackResult,
   type SnapshotCaptureResult,
   type WorkspaceEngine,
+  type WorktreeGitStatus,
 } from "./worktree-engine.ts";

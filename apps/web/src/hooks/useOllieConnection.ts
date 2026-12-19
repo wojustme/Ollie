@@ -1,12 +1,14 @@
 /**
  * Ollie 守护进程连接与状态同步 Hook。
  *
- * 架构边界（对应 `docs/01-architecture.md` 客户端零宿主机 I/O 原则）：
+ * 架构边界（对应 `docs/01-architecture-overview.md` 客户端零宿主机 I/O 原则）：
  * - 前端绝不直接访问本地 SQLite、Git 工作树或 CLI 进程；
- * - 所有状态变更与事件流均通过 `@ollie/client` 的 `OllieRpcWebSocketClient` 与 `OllieClientSyncStore`
- *   经 `WS /v2/rpc` 单调游标（`afterSeq`）实时同步；
- * - 当运行于 Tauri v2 桌面壳内时，自动通过 `DesktopBridge` 读取动态本地 Sidecar Profile 与 Bearer Token，
- *   并把运行中回合数与待审批数同步到系统托盘角标。
+ * - 支持三种入口无缝接入：
+ *   1. Tauri v2 桌面端：经 `DesktopBridge` 连接本地 Sidecar/已附着守护进程或自定义远程 Profile，
+ *      同步系统托盘快捷审批、防休眠覆写并监听托盘事件回写；
+ *   2. `ollie web` 浏览器启动：经 `urlAuth.ts` 解析 `#token=...&thread=...` 存入 `sessionStorage`
+ *      并立即从地址栏脱敏剥离 Token，自动深链定位目标会话；
+ *   3. 纯浏览器本地模式：启用 Web Notification API 与标签页标题待审批提醒角标。
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -17,47 +19,43 @@ import {
 } from "@ollie/client";
 import type {
   ApprovalRecord,
+  DaemonConnectionProfile,
   DesktopApprovalNotification,
   DesktopBridge,
   ThreadDetailView,
   ThreadDiffView,
   WorkbenchBootstrapView,
+  WorktreeStatusView,
 } from "@ollie/contracts";
 import { detectDesktopBridge } from "../index.ts";
+import { formatApprovalDocumentTitle } from "../workbench/approvalUtils.ts";
 import type { DoctorAgentEntry, WorkbenchTab } from "../workbench/types.ts";
+import { resolveStartupAuthAndThread } from "../workbench/urlAuth.ts";
 
 export interface UseOllieConnectionResult {
-  /** 桌面壳桥接对象；纯浏览器 Web 模式下为 `null`。 */
   bridge: DesktopBridge | null;
-  /** 跨端共享的客户端只读投影存储实例。 */
   store: OllieClientSyncStore;
-  /** 底层 WS RPC 客户端引用，供命令派发与查询使用。 */
   clientRef: React.RefObject<OllieRpcWebSocketClient | null>;
-  /** 每次 `store.notify()` 递增的版本号，用于驱动 `useMemo` 精确响应流式更新。 */
   storeVersion: number;
-  /** 当前 WS 连接状态（connecting / connected / reconnecting / disconnected）。 */
   connState: RpcConnectionState;
-  /** 当前连接档位名称（如 `Local Daemon` 或 `Local Ollie Sidecar`）。 */
   profileLabel: string;
-  /** 当前守护进程 HTTP 根地址（用于 `/api/doctor`、`/api/fs/directories`、`/v2/blobs`）。 */
+  activeProfile: DaemonConnectionProfile | null;
   httpBaseUrl: string;
-  /** 当前守护进程鉴权 Bearer Token（桌面 Sidecar 或团队模式下启用）。 */
   authToken: string | null;
-  /** `/api/doctor` 探测到的 CLI Agent 列表。 */
   doctorAgents: DoctorAgentEntry[];
-  /** 当前激活会话的 Git Diff 视图数据。 */
   diffView: ThreadDiffView | null;
-  /** Git Diff 是否正在加载中。 */
   loadingDiff: boolean;
-  /** 顶部全局错误横幅文案。 */
+  worktreeStatus: WorktreeStatusView | null;
+  keepAwakeOverride: boolean | null;
   errorBanner: string | null;
   setErrorBanner: (message: string | null) => void;
-  /** 主动加载并水合指定会话的完整回合/足迹/检查点详情。 */
   loadThreadDetail: (threadId: string) => Promise<void>;
-  /** 标记某会话已完成详情水合（例如前端刚新建空会话时避免冗余请求）。 */
   markThreadLoaded: (threadId: string) => void;
-  /** 移除某会话的已加载缓存标记（会话删除后清理）。 */
   unmarkThreadLoaded: (threadId: string) => void;
+  refreshDiff: () => void;
+  refreshWorktreeStatus: () => void;
+  switchProfile: (profile: DaemonConnectionProfile, resolvedToken?: string | null) => Promise<void>;
+  updateKeepAwakeOverride: (enabled: boolean | null) => Promise<void>;
 }
 
 /**
@@ -82,8 +80,7 @@ export function buildDesktopApprovalNotification(
 }
 
 /**
- * 同步并去重派发桌面端待审批原生通知；若用户在原生确认框中直接点击 Allow / Deny，
- * 则立即经由 WS RPC 提交 `approval.decide`（`surface: "desktop_toast"`）。
+ * 同步并去重派发桌面端待审批原生通知；若桥接直接返回决策，则立即经由 WS RPC 提交 `approval.decide`。
  */
 export function syncDesktopApprovalNotifications(options: {
   bridge: DesktopBridge | null;
@@ -95,7 +92,6 @@ export function syncDesktopApprovalNotifications(options: {
   const { bridge, store, notifiedApprovalIds, getClient, onError } = options;
   if (!bridge) return;
 
-  // 清理已解决或已过期的审批去重记录，防止长驻桌面会话内存增长
   for (const seenId of [...notifiedApprovalIds]) {
     if (!store.pendingApprovals.has(seenId)) {
       notifiedApprovalIds.delete(seenId);
@@ -120,6 +116,7 @@ export function syncDesktopApprovalNotifications(options: {
             store.buildApprovalDecisionCommand({
               idempotencyKey: `desktop-toast-${approvalId}-${decision}`,
               approvalRef: approvalId,
+              threadId: approval.threadId,
               decision,
               surface: "desktop_toast",
               reason:
@@ -140,9 +137,12 @@ export function syncDesktopApprovalNotifications(options: {
 
 /**
  * 建立并维护前端工作台与 `ollied` 之间的全生命周期连接。
- * @param activeTab 当前激活的主视图标签页（切入 `diff` 时自动拉取最新 Git 差异）。
  */
-export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionResult {
+export function useOllieConnection(
+  activeTab: WorkbenchTab,
+  diffTurnSeq: number | null = null,
+  onQuickPrompt?: () => void,
+): UseOllieConnectionResult {
   const bridgeRef = useRef<DesktopBridge | null>(detectDesktopBridge());
   const storeRef = useRef<OllieClientSyncStore>(
     new OllieClientSyncStore(bridgeRef.current ? "desktop" : "web"),
@@ -150,16 +150,29 @@ export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionR
   const clientRef = useRef<OllieRpcWebSocketClient | null>(null);
   const loadedThreadIdsRef = useRef<Set<string>>(new Set());
   const notifiedApprovalIdsRef = useRef<Set<string>>(new Set());
+  const browserNotifiedIdsRef = useRef<Set<string>>(new Set());
+  const onQuickPromptRef = useRef(onQuickPrompt);
+  onQuickPromptRef.current = onQuickPrompt;
 
   const [storeVersion, setStoreVersion] = useState(0);
   const [connState, setConnState] = useState<RpcConnectionState>("connecting");
   const [profileLabel, setProfileLabel] = useState("Local Daemon");
+  const [activeProfile, setActiveProfile] = useState<DaemonConnectionProfile | null>(null);
   const [httpBaseUrl, setHttpBaseUrl] = useState("");
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [doctorAgents, setDoctorAgents] = useState<DoctorAgentEntry[]>([]);
   const [diffView, setDiffView] = useState<ThreadDiffView | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
+  const [worktreeStatus, setWorktreeStatus] = useState<WorktreeStatusView | null>(null);
+  const [keepAwakeOverride, setKeepAwakeOverride] = useState<boolean | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [connectionEpoch, setConnectionEpoch] = useState(0);
+  const [diffRefreshTick, setDiffRefreshTick] = useState(0);
+  const [wtRefreshTick, setWtRefreshTick] = useState(0);
+  const pendingOverrideRef = useRef<{
+    profile: DaemonConnectionProfile;
+    token: string | null;
+  } | null>(null);
 
   const store = storeRef.current;
   const bridge = bridgeRef.current;
@@ -170,6 +183,14 @@ export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionR
 
   const unmarkThreadLoaded = useCallback((threadId: string) => {
     loadedThreadIdsRef.current.delete(threadId);
+  }, []);
+
+  const refreshDiff = useCallback(() => {
+    setDiffRefreshTick((n) => n + 1);
+  }, []);
+
+  const refreshWorktreeStatus = useCallback(() => {
+    setWtRefreshTick((n) => n + 1);
   }, []);
 
   const loadThreadDetail = useCallback(
@@ -190,7 +211,39 @@ export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionR
     [store],
   );
 
-  // 初始化连接：探测桌面桥 -> 建立 WS RPC -> 拉取 Bootstrap 与首屏会话 -> 探测 `/api/doctor`
+  const switchProfile = useCallback(
+    async (profile: DaemonConnectionProfile, resolvedToken?: string | null) => {
+      if (bridge) {
+        await bridge.switchProfile(profile);
+      }
+      let token = resolvedToken ?? null;
+      if (token === null && profile.authTokenRef) {
+        if (profile.mode === "local_sidecar") {
+          token = profile.authTokenRef;
+        } else if (bridge?.getKeychainSecret) {
+          token = (await bridge.getKeychainSecret(profile.authTokenRef).catch(() => null)) ?? null;
+        }
+      }
+      pendingOverrideRef.current = { profile, token };
+      loadedThreadIdsRef.current.clear();
+      setActiveProfile(profile);
+      setProfileLabel(profile.label);
+      setConnectionEpoch((n) => n + 1);
+    },
+    [bridge],
+  );
+
+  const updateKeepAwakeOverride = useCallback(
+    async (enabled: boolean | null) => {
+      setKeepAwakeOverride(enabled);
+      if (bridge?.setKeepAwakeOverride) {
+        await bridge.setKeepAwakeOverride(enabled);
+      }
+    },
+    [bridge],
+  );
+
+  // 初始化或切换连接 Profile
   useEffect(() => {
     let cancelled = false;
     const unsubStore = store.subscribe(() => setStoreVersion((n) => n + 1));
@@ -199,17 +252,49 @@ export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionR
       let wsRpcUrl: string;
       let resolvedHttpBaseUrl: string;
       let token: string | null = null;
+      let deepLinkThreadId: string | null = null;
 
-      if (bridge) {
+      if (pendingOverrideRef.current) {
+        const { profile, token: overrideToken } = pendingOverrideRef.current;
+        pendingOverrideRef.current = null;
+        wsRpcUrl = profile.wsRpcUrl;
+        resolvedHttpBaseUrl = profile.httpBaseUrl;
+        token = overrideToken;
+        setActiveProfile(profile);
+        setProfileLabel(profile.label);
+      } else if (bridge) {
         const profile = await bridge.getActiveProfile();
         wsRpcUrl = profile.wsRpcUrl;
         resolvedHttpBaseUrl = profile.httpBaseUrl;
-        token = profile.authTokenRef ?? null;
+        if (profile.mode === "local_sidecar") {
+          token = profile.authTokenRef ?? null;
+        } else if (profile.authTokenRef && bridge.getKeychainSecret) {
+          token = (await bridge.getKeychainSecret(profile.authTokenRef).catch(() => null)) ?? null;
+        }
+        setActiveProfile(profile);
         setProfileLabel(profile.label);
       } else {
+        const startup = resolveStartupAuthAndThread(
+          window.location,
+          typeof window !== "undefined" ? window.sessionStorage : null,
+        );
+        if (startup.shouldReplaceUrl && typeof window !== "undefined") {
+          window.history.replaceState(null, "", startup.scrubbedUrl);
+        }
+        token = startup.token;
+        deepLinkThreadId = startup.deepLinkThreadId;
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
         wsRpcUrl = `${proto}//${window.location.host}/v2/rpc`;
         resolvedHttpBaseUrl = window.location.origin;
+        const browserProfile: DaemonConnectionProfile = {
+          profileId: "local-browser",
+          label: "Local Daemon",
+          mode: "local_sidecar",
+          httpBaseUrl: resolvedHttpBaseUrl,
+          wsRpcUrl,
+        };
+        setActiveProfile(browserProfile);
+        setProfileLabel(browserProfile.label);
       }
 
       if (cancelled) return;
@@ -237,6 +322,11 @@ export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionR
       });
       store.applyBootstrap(bootstrap);
 
+      // 优先响应 `ollie web --thread <id>` 深链定位
+      if (deepLinkThreadId && store.threads.has(deepLinkThreadId)) {
+        store.setActiveThread(deepLinkThreadId);
+      }
+
       if (store.activeThreadId) {
         const detail = await client.sendQuery<ThreadDetailView>({
           type: "thread.get",
@@ -246,9 +336,10 @@ export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionR
         store.applyThreadDetail(detail);
       }
 
-      // 异步探测宿主机 5 大 CLI Agent 安装状态与模型/模式目录
       try {
-        const res = await fetch(`${resolvedHttpBaseUrl}/api/doctor`);
+        const headers: Record<string, string> = {};
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const res = await fetch(`${resolvedHttpBaseUrl}/api/doctor`, { headers });
         if (res.ok) {
           const body = (await res.json()) as { agents: DoctorAgentEntry[] };
           if (!cancelled) setDoctorAgents(body.agents);
@@ -270,12 +361,80 @@ export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionR
       clientRef.current?.disconnect();
       clientRef.current = null;
     };
+  }, [bridge, store, connectionEpoch]);
+
+  // 监听 Tauri 宿主托盘快捷事件（快捷审批、防休眠切换、Quick Prompt）
+  useEffect(() => {
+    if (!bridge || typeof window === "undefined") return;
+    const tauriEvent = (
+      window as unknown as {
+        __TAURI__?: {
+          event?: {
+            listen<T>(
+              eventName: string,
+              handler: (event: { payload: T }) => void,
+            ): Promise<() => void>;
+          };
+        };
+      }
+    ).__TAURI__?.event;
+    if (!tauriEvent?.listen) return;
+
+    const cleanups: (() => void)[] = [];
+    let disposed = false;
+
+    void tauriEvent
+      .listen<{ approvalId: string; shortCode: string; decision: "allowed" | "denied" }>(
+        "ollie://tray-approval-action",
+        ({ payload }) => {
+          const client = clientRef.current;
+          if (!client) return;
+          void client
+            .sendCommand(
+              store.buildApprovalDecisionCommand({
+                idempotencyKey: `tray-apr-${payload.approvalId}-${payload.decision}`,
+                approvalRef: payload.approvalId,
+                decision: payload.decision,
+                surface: "desktop_toast",
+                reason: `Decided via desktop tray (${payload.decision})`,
+              }),
+            )
+            .catch((err) => setErrorBanner(err instanceof Error ? err.message : String(err)));
+        },
+      )
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else cleanups.push(unlisten);
+      });
+
+    void tauriEvent
+      .listen<boolean | null>("ollie://keep-awake-changed", ({ payload }) => {
+        setKeepAwakeOverride(payload);
+      })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else cleanups.push(unlisten);
+      });
+
+    void tauriEvent
+      .listen<void>("ollie://quick-prompt", () => {
+        onQuickPromptRef.current?.();
+      })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else cleanups.push(unlisten);
+      });
+
+    return () => {
+      disposed = true;
+      for (const fn of cleanups) fn();
+    };
   }, [bridge, store]);
 
   const activeThreadId = store.activeThreadId;
   const activeThread = activeThreadId ? store.threads.get(activeThreadId) ?? null : null;
 
-  // 当 activeThreadId 被 Store 自动切换（例如删除当前会话后回落到相邻会话）时自动水合详情
+  // 当 activeThreadId 被 Store 自动切换时自动水合详情
   useEffect(() => {
     const threadId = activeThread?.threadId;
     const client = clientRef.current;
@@ -290,22 +449,32 @@ export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionR
       });
   }, [activeThread?.threadId, connState, store]);
 
-  // 桌面端（Tauri v2）系统托盘运行态与防休眠同步
   const runningTurnsCount = [...store.threads.values()].filter((t) => Boolean(t.runningTurnId)).length;
   const pendingApprovalsCount = store.pendingApprovals.size;
 
+  // 桌面端系统托盘运行态、待审批快捷项与防休眠同步
   useEffect(() => {
     if (!bridge) return;
+    const pendingApprovalItems = [...store.pendingApprovals.values()]
+      .filter((a) => a.status === "pending")
+      .slice(0, 3)
+      .map((a) => ({
+        approvalId: a.approvalId,
+        shortCode: a.shortCode,
+        label: `${a.toolName}: ${a.targetSummary.slice(0, 40)}`,
+      }));
     void bridge.updateTrayStatus({
       runningTurns: runningTurnsCount,
       pendingApprovals: pendingApprovalsCount,
       connectedBots: 0,
       totalEnabledBots: 0,
       preventSleepActive: runningTurnsCount > 0,
+      pendingApprovalItems,
+      keepAwakeOverride,
     });
-  }, [bridge, connState, runningTurnsCount, pendingApprovalsCount]);
+  }, [bridge, connState, runningTurnsCount, pendingApprovalsCount, keepAwakeOverride, storeVersion, store]);
 
-  // 桌面端（Tauri v2）监听新增待审批记录并推送原生通知/快捷确认，回写 `approval.decide`
+  // 桌面端原生审批通知
   useEffect(() => {
     syncDesktopApprovalNotifications({
       bridge,
@@ -316,20 +485,67 @@ export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionR
     });
   }, [bridge, store, storeVersion]);
 
-  // 切换到 Git Diff 标签页或有新事件到达时按需拉取当前会话的隐藏 Ref 差异
+  // 纯浏览器模式：更新标签页标题待审批计数，并在后台失焦时发送 Web Notification API 提醒
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.title = formatApprovalDocumentTitle(pendingApprovalsCount, "Ollie");
+    }
+    if (bridge || typeof window === "undefined" || typeof Notification === "undefined") return;
+
+    for (const seenId of [...browserNotifiedIdsRef.current]) {
+      if (!store.pendingApprovals.has(seenId)) {
+        browserNotifiedIdsRef.current.delete(seenId);
+      }
+    }
+
+    for (const [approvalId, apr] of store.pendingApprovals) {
+      if (apr.status !== "pending" || browserNotifiedIdsRef.current.has(approvalId)) continue;
+      browserNotifiedIdsRef.current.add(approvalId);
+      if (document.visibilityState === "hidden" && Notification.permission === "granted") {
+        try {
+          new Notification(`Ollie Approval #${apr.shortCode}`, {
+            body: `${apr.toolName}: ${apr.targetSummary}`,
+          });
+        } catch {
+          // 忽略浏览器受限通知异常
+        }
+      }
+    }
+  }, [bridge, pendingApprovalsCount, store, storeVersion]);
+
+  // 切换到 Git Diff 标签页或切换轮次/有新事件到达时按需拉取隐藏 Ref 差异
   useEffect(() => {
     if (!activeThread) {
       setDiffView(null);
       return;
     }
-    if (activeTab !== "diff" || !clientRef.current) return;
+    if (activeTab !== "diff" || !clientRef.current || connState !== "connected") return;
     setLoadingDiff(true);
     void clientRef.current
-      .sendQuery<ThreadDiffView>({ type: "thread.diff", threadId: activeThread.threadId })
+      .sendQuery<ThreadDiffView>({
+        type: "thread.diff",
+        threadId: activeThread.threadId,
+        ...(diffTurnSeq !== null ? { turnSeq: diffTurnSeq } : {}),
+      })
       .then((view) => setDiffView(view))
       .catch((err) => setErrorBanner(err instanceof Error ? err.message : String(err)))
       .finally(() => setLoadingDiff(false));
-  }, [activeTab, activeThread?.threadId, storeVersion]);
+  }, [activeTab, activeThread?.threadId, diffTurnSeq, storeVersion, diffRefreshTick, connState]);
+
+  // 拉取当前激活项目会话的实时 Git Worktree 状态（分支/脏文件/领先落后提交数）
+  useEffect(() => {
+    if (!activeThread || !activeThread.projectId || !clientRef.current || connState !== "connected") {
+      setWorktreeStatus(null);
+      return;
+    }
+    void clientRef.current
+      .sendQuery<WorktreeStatusView>({
+        type: "worktree.status",
+        threadId: activeThread.threadId,
+      })
+      .then((status) => setWorktreeStatus(status))
+      .catch(() => setWorktreeStatus(null));
+  }, [activeThread?.threadId, activeThread?.projectId, activeTab, storeVersion, wtRefreshTick, connState]);
 
   return {
     bridge,
@@ -338,15 +554,22 @@ export function useOllieConnection(activeTab: WorkbenchTab): UseOllieConnectionR
     storeVersion,
     connState,
     profileLabel,
+    activeProfile,
     httpBaseUrl,
     authToken,
     doctorAgents,
     diffView,
     loadingDiff,
+    worktreeStatus,
+    keepAwakeOverride,
     errorBanner,
     setErrorBanner,
     loadThreadDetail,
     markThreadLoaded,
     unmarkThreadLoaded,
+    refreshDiff,
+    refreshWorktreeStatus,
+    switchProfile,
+    updateKeepAwakeOverride,
   };
 }

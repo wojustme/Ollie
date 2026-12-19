@@ -32,6 +32,7 @@ export function migrateSqliteSchema(db: DatabaseSync): void {
   // Phase 1 增量列迁移：兼容早期创建的本地 SQLite 文件，全部携带向后兼容默认值
   safeAddColumn(db, "threads", "preferred_reasoning_effort", "TEXT");
   safeAddColumn(db, "threads", "preferred_agent_mode", "TEXT");
+  safeAddColumn(db, "threads", "approval_allowlist_json", "TEXT NOT NULL DEFAULT '[]'");
   safeAddColumn(db, "turns", "reasoning_effort", "TEXT");
   safeAddColumn(db, "turns", "agent_mode", "TEXT");
   safeAddColumn(db, "turns", "attachments_json", "TEXT NOT NULL DEFAULT '[]'");
@@ -85,6 +86,7 @@ export function migrateSqliteSchema(db: DatabaseSync): void {
           history_epoch              INTEGER NOT NULL DEFAULT 1,
           native_session_ref         TEXT,
           native_session_key         TEXT,
+          approval_allowlist_json    TEXT NOT NULL DEFAULT '[]',
           version                    INTEGER NOT NULL DEFAULT 1,
           created_by                 TEXT NOT NULL REFERENCES users(user_id),
           created_at                 TEXT NOT NULL,
@@ -93,13 +95,13 @@ export function migrateSqliteSchema(db: DatabaseSync): void {
         INSERT INTO threads_new (
           thread_id, project_id, worktree_id, title, source_surface, active_turn_id, running_turn_id,
           preferred_agent, preferred_model, preferred_reasoning_effort, preferred_agent_mode,
-          history_epoch, native_session_ref, native_session_key,
+          history_epoch, native_session_ref, native_session_key, approval_allowlist_json,
           version, created_by, created_at, updated_at
         )
         SELECT
           thread_id, project_id, worktree_id, title, source_surface, active_turn_id, running_turn_id,
           preferred_agent, preferred_model, preferred_reasoning_effort, preferred_agent_mode,
-          history_epoch, native_session_ref, native_session_key,
+          history_epoch, native_session_ref, native_session_key, approval_allowlist_json,
           version, created_by, created_at, updated_at
         FROM threads;
         DROP TABLE threads;

@@ -127,6 +127,18 @@ export {
   type UpdateAccountPayload,
 } from "./accounts/AccountsModal.tsx";
 
+/* ── 全局命令面板与守护进程档案弹窗 ── */
+export {
+  CommandPaletteModal,
+  type CommandPaletteAction,
+  type CommandPaletteModalProps,
+} from "./search/CommandPaletteModal.tsx";
+
+export {
+  DaemonProfileModal,
+  type DaemonProfileModalProps,
+} from "./daemon/DaemonProfileModal.tsx";
+
 /* ── 统一线性图标库（Icons） ── */
 export {
   ArchiveIcon,

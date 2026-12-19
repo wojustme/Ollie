@@ -26,6 +26,7 @@ import type {
   TurnRecord,
   TurnToolActivity,
   WorkbenchBootstrapView,
+  WorktreeRecord,
 } from "@ollie/contracts";
 import {
   buildApprovalDecisionCommand,
@@ -35,12 +36,22 @@ import {
   buildRegisterAccountCommand,
   buildSubscribeFrame,
   buildUpdateAccountCommand,
+  buildUpdateApprovalAllowlistCommand,
+  buildWorktreeApplyToMainCommand,
+  buildWorktreeCommitCommand,
+  buildWorktreeMergeCommand,
+  buildWorktreeRevertFileCommand,
   type BuildApprovalDecisionCommandOptions,
   type BuildCancelTurnCommandOptions,
   type BuildDeleteAccountCommandOptions,
   type BuildInputCommandOptions,
   type BuildRegisterAccountCommandOptions,
   type BuildUpdateAccountCommandOptions,
+  type BuildUpdateApprovalAllowlistCommandOptions,
+  type BuildWorktreeApplyToMainCommandOptions,
+  type BuildWorktreeCommitCommandOptions,
+  type BuildWorktreeMergeCommandOptions,
+  type BuildWorktreeRevertFileCommandOptions,
 } from "./command-builders.ts";
 
 /**
@@ -63,6 +74,7 @@ export class OllieClientSyncStore {
   readonly checkpointsByThread = new Map<string, CompactionCheckpointRecord[]>();
   readonly toolActivitiesByTurn = new Map<string, TurnToolActivity[]>();
   readonly accounts = new Map<string, AgentAccountRecord>();
+  readonly worktrees = new Map<string, WorktreeRecord>();
   activeThreadId: string | null = null;
   private readonly listeners = new Set<() => void>();
 
@@ -132,6 +144,12 @@ export class OllieClientSyncStore {
         this.accounts.set(account.accountId, account);
       }
     }
+    if (view.worktrees) {
+      this.worktrees.clear();
+      for (const wt of view.worktrees) {
+        this.worktrees.set(wt.worktreeId, wt);
+      }
+    }
     if (!this.activeThreadId || !this.threads.has(this.activeThreadId)) {
       this.activeThreadId = view.recentThreads[0]?.threadId ?? null;
     }
@@ -164,7 +182,25 @@ export class OllieClientSyncStore {
     if (detail.checkpoints) {
       this.checkpointsByThread.set(detail.thread.threadId, [...detail.checkpoints]);
     }
+    if (detail.worktree) {
+      this.worktrees.set(detail.worktree.worktreeId, detail.worktree);
+    }
     this.notify();
+  }
+
+  /** 获取指定会话当前绑定的 Git Worktree 记录（未绑定时返回 `null`）。 */
+  getThreadWorktree(threadId: string): WorktreeRecord | null {
+    const thread = this.threads.get(threadId);
+    if (thread?.worktreeId) {
+      const byId = this.worktrees.get(thread.worktreeId);
+      if (byId) return byId;
+    }
+    for (const wt of this.worktrees.values()) {
+      if (wt.threadId === threadId && wt.status === "active") {
+        return wt;
+      }
+    }
+    return null;
   }
 
   /** 用 `accounts.list` 查询返回的全量 BYOS 账号快照替换本地投影并通知订阅者。 */
@@ -227,6 +263,41 @@ export class OllieClientSyncStore {
     options: BuildDeleteAccountCommandOptions,
   ): CommandEnvelope<Extract<OllieCommand, { type: "account.delete" }>> {
     return buildDeleteAccountCommand(options);
+  }
+
+  /** 构造将 Worktree 补丁应用回主工作区命令（`worktree.apply_to_main`）。 */
+  buildWorktreeApplyToMainCommand(
+    options: BuildWorktreeApplyToMainCommandOptions,
+  ): CommandEnvelope<Extract<OllieCommand, { type: "worktree.apply_to_main" }>> {
+    return buildWorktreeApplyToMainCommand(options);
+  }
+
+  /** 构造提交 Worktree 改动命令（`worktree.commit`）。 */
+  buildWorktreeCommitCommand(
+    options: BuildWorktreeCommitCommandOptions,
+  ): CommandEnvelope<Extract<OllieCommand, { type: "worktree.commit" }>> {
+    return buildWorktreeCommitCommand(options);
+  }
+
+  /** 构造合并 Worktree 分支命令（`worktree.merge`）。 */
+  buildWorktreeMergeCommand(
+    options: BuildWorktreeMergeCommandOptions,
+  ): CommandEnvelope<Extract<OllieCommand, { type: "worktree.merge" }>> {
+    return buildWorktreeMergeCommand(options);
+  }
+
+  /** 构造回退单文件改动命令（`worktree.revert_file`）。 */
+  buildWorktreeRevertFileCommand(
+    options: BuildWorktreeRevertFileCommandOptions,
+  ): CommandEnvelope<Extract<OllieCommand, { type: "worktree.revert_file" }>> {
+    return buildWorktreeRevertFileCommand(options);
+  }
+
+  /** 构造更新会话级自动审批白名单命令（`thread.update_approval_allowlist`）。 */
+  buildUpdateApprovalAllowlistCommand(
+    options: BuildUpdateApprovalAllowlistCommandOptions,
+  ): CommandEnvelope<Extract<OllieCommand, { type: "thread.update_approval_allowlist" }>> {
+    return buildUpdateApprovalAllowlistCommand(options);
   }
 
   /**
@@ -347,12 +418,43 @@ export class OllieClientSyncStore {
             this.pendingApprovals.delete(approvalId);
           }
         }
+        for (const [worktreeId, wt] of this.worktrees) {
+          if (wt.threadId === event.threadId) {
+            this.worktrees.delete(worktreeId);
+          }
+        }
         this.threads.delete(event.threadId);
         this.turnsByThread.delete(event.threadId);
         this.checkpointsByThread.delete(event.threadId);
         if (this.activeThreadId === event.threadId) {
           const next = this.threads.values().next().value as ThreadRecord | undefined;
           this.activeThreadId = next?.threadId ?? null;
+        }
+        break;
+      }
+
+      case "thread.worktree_bound": {
+        this.worktrees.set(event.worktree.worktreeId, event.worktree);
+        const current = this.threads.get(event.threadId);
+        if (current) {
+          this.threads.set(event.threadId, {
+            ...current,
+            worktreeId: event.worktree.worktreeId,
+            updatedAt: createdAt,
+          });
+        }
+        break;
+      }
+
+      case "thread.approval_allowlist_updated": {
+        const current = this.threads.get(event.threadId);
+        if (current) {
+          this.threads.set(event.threadId, {
+            ...current,
+            approvalAllowlist: [...event.patterns],
+            version: event.version,
+            updatedAt: createdAt,
+          });
         }
         break;
       }

@@ -28,6 +28,97 @@ export interface ThreadAggregateState {
 }
 
 /**
+ * 基于工具名与目标摘要安全派生会话级自动审批白名单模式。
+ *
+ * 示例：
+ * - `("bash", "pnpm test --filter auth")` -> `"bash:pnpm test*"`
+ * - `("edit", "src/auth/login.ts")` -> `"edit:src/auth/login.ts"`
+ */
+export function deriveApprovalAllowPattern(toolName: string, targetSummary: string): string {
+  const normTool = toolName.trim().toLowerCase() || "tool";
+  const normTarget = targetSummary.trim();
+  if (!normTarget) {
+    return `${normTool}:*`;
+  }
+  const tokens = normTarget.split(/\s+/).filter(Boolean);
+  if (tokens.length >= 2) {
+    const prefix = `${tokens[0]} ${tokens[1]}`;
+    return `${normTool}:${prefix}*`;
+  }
+  if (tokens.length === 1) {
+    return `${normTool}:${tokens[0]}`;
+  }
+  return `${normTool}:*`;
+}
+
+/** 规范化并去重会话级审批白名单模式列表（拒绝空串或全局无约束 `*`）。 */
+export function normalizeApprovalAllowlist(patterns: readonly string[]): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of patterns) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === "*" || trimmed === "*:*") continue;
+    const key = trimmed.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(trimmed);
+    }
+  }
+  return result;
+}
+
+/** 线性时间通配符匹配（仅支持 `*`，无正则回溯风险）。 */
+function matchSimpleGlob(pattern: string, text: string): boolean {
+  const p = pattern.toLowerCase();
+  const t = text.toLowerCase();
+  const parts = p.split("*");
+  if (parts.length === 1) return p === t;
+  let cursor = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i]!;
+    if (!seg) continue;
+    const idx = t.indexOf(seg, cursor);
+    if (idx < 0) return false;
+    if (i === 0 && !p.startsWith("*") && idx !== 0) return false;
+    cursor = idx + seg.length;
+  }
+  if (!p.endsWith("*")) {
+    const last = parts[parts.length - 1]!;
+    if (last && !t.endsWith(last)) return false;
+  }
+  return true;
+}
+
+/** 判断 `(toolName, targetSummary)` 是否命中会话级自动审批白名单。 */
+export function matchesApprovalAllowlist(
+  allowlist: readonly string[] | undefined,
+  toolName: string,
+  targetSummary: string,
+): string | null {
+  if (!allowlist || allowlist.length === 0) return null;
+  const normTool = toolName.trim().toLowerCase();
+  const normTarget = targetSummary.trim();
+  const combined = `${normTool}:${normTarget}`;
+
+  for (const raw of allowlist) {
+    const pattern = raw.trim();
+    if (!pattern || pattern === "*" || pattern === "*:*") continue;
+    const colonIdx = pattern.indexOf(":");
+    if (colonIdx > 0) {
+      const patTool = pattern.slice(0, colonIdx).trim().toLowerCase();
+      const patTarget = pattern.slice(colonIdx + 1).trim();
+      if (!patTool || patTool === "*") continue;
+      if (patTool === normTool && matchSimpleGlob(patTarget || "*", normTarget)) {
+        return pattern;
+      }
+    } else if (matchSimpleGlob(pattern, combined) || matchSimpleGlob(pattern, normTarget)) {
+      return pattern;
+    }
+  }
+  return null;
+}
+
+/**
  * 会话与轮次领域命令纯决策器。
  *
  * 给定当前聚合快照 {@link ThreadAggregateState} 与标准写命令信封 {@link CommandEnvelope}，
@@ -300,6 +391,19 @@ export function decideThreadCommand(
       ];
     }
 
+    case "thread.update_approval_allowlist": {
+      requireInvariant(state.thread, "not_found", "Thread does not exist");
+      const patterns = normalizeApprovalAllowlist(command.patterns);
+      return [
+        {
+          type: "thread.approval_allowlist_updated",
+          threadId: state.thread.threadId,
+          patterns,
+          version: state.thread.version + 1,
+        },
+      ];
+    }
+
     case "approval.decide": {
       // 同时支持完整 approvalId 与大小写不敏感短码（如 "a104" / "A104"），兼容纯文本 IM 审批
       const refUpper = command.approvalRef.toUpperCase();
@@ -309,7 +413,7 @@ export function decideThreadCommand(
           (a.approvalId === command.approvalRef || a.shortCode.toUpperCase() === refUpper),
       );
       requireInvariant(pending, "not_found", `Pending approval ${command.approvalRef} not found`);
-      return [
+      const events: DomainEvent[] = [
         {
           type: "turn.approval_decided",
           approvalId: pending.approvalId,
@@ -322,6 +426,24 @@ export function decideThreadCommand(
           reason: command.reason ?? null,
         },
       ];
+
+      if (command.decision === "allowed" && command.rememberForSession && state.thread) {
+        const candidate =
+          command.allowPattern?.trim() ||
+          deriveApprovalAllowPattern(pending.toolName, pending.targetSummary);
+        const existing = state.thread.approvalAllowlist ?? [];
+        const nextPatterns = normalizeApprovalAllowlist([...existing, candidate]);
+        if (nextPatterns.length !== existing.length) {
+          events.push({
+            type: "thread.approval_allowlist_updated",
+            threadId: state.thread.threadId,
+            patterns: nextPatterns,
+            version: state.thread.version + 1,
+          });
+        }
+      }
+
+      return events;
     }
 
     default:

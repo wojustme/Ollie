@@ -28,4 +28,10 @@ export {
   decideAccountUpdate,
 } from "./deciders/account-decider.ts";
 export { decideProjectDelete, decideProjectUpdate } from "./deciders/project-decider.ts";
-export { decideThreadCommand, type ThreadAggregateState } from "./deciders/thread-decider.ts";
+export {
+  decideThreadCommand,
+  deriveApprovalAllowPattern,
+  matchesApprovalAllowlist,
+  normalizeApprovalAllowlist,
+  type ThreadAggregateState,
+} from "./deciders/thread-decider.ts";

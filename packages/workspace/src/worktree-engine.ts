@@ -16,9 +16,15 @@
 
 import { access, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { join, normalize, resolve, sep } from "node:path";
 import type { GitDiffFileEntry } from "@ollie/contracts";
-import { buildHiddenSnapshotRef, mapGitStatusCode, runGit, type SnapshotPhase } from "./git-exec.ts";
+import {
+  buildHiddenSnapshotRef,
+  mapGitStatusCode,
+  runGit,
+  runGitWithInput,
+  type SnapshotPhase,
+} from "./git-exec.ts";
 
 /** 默认回滚安全备份引用（`refs/ollie/recovery/*`）最大保留时长（7 天） */
 export const DEFAULT_MAX_RECOVERY_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -104,6 +110,65 @@ export interface PruneOrphanHiddenRefsResult {
   readonly preservedRefs: readonly string[];
 }
 
+/** Worktree 实时 Git 分支与脏文件状态 */
+export interface WorktreeGitStatus {
+  readonly branchName: string | null;
+  readonly headCommitSha: string | null;
+  readonly dirtyFiles: number;
+  readonly aheadCount: number;
+  readonly behindCount: number;
+  readonly hasChanges: boolean;
+}
+
+/** 将隔离 Worktree 改动以补丁应用回主工作区的结果 */
+export interface ApplyWorktreeResult {
+  readonly appliedFiles: number;
+  readonly patchBytes: number;
+}
+
+/** 在隔离 Worktree 分支提交改动的结果 */
+export interface CommitWorktreeResult {
+  readonly commitSha: string;
+  readonly branchName: string;
+}
+
+/** 将隔离 Worktree 分支合并回主分支的结果 */
+export interface MergeWorktreeResult {
+  readonly mergedCommitSha: string;
+  readonly strategy: "merge" | "squash";
+  readonly branchName: string;
+}
+
+/** 单文件回退至指定快照引用的结果 */
+export interface RevertFileResult {
+  readonly filePath: string;
+  readonly action: "restored" | "deleted";
+  readonly targetRef: string;
+}
+
+/** 校验工作区内相对文件路径合法且无路径穿越 */
+function validateWorkspaceRelativeFilePath(workspacePath: string, filePath: string): string {
+  const cleaned = filePath.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!cleaned || cleaned.includes("\0")) {
+    throw new Error(`Invalid file path: "${filePath}"`);
+  }
+  const normalized = normalize(cleaned).replace(/\\/g, "/");
+  if (
+    normalized === "." ||
+    normalized === ".." ||
+    normalized.startsWith("../") ||
+    normalized.includes("/../")
+  ) {
+    throw new Error(`Path traversal rejected: "${filePath}"`);
+  }
+  const resolvedWorkspace = resolve(workspacePath);
+  const resolvedTarget = resolve(workspacePath, normalized);
+  if (resolvedTarget !== resolvedWorkspace && !resolvedTarget.startsWith(`${resolvedWorkspace}${sep}`)) {
+    throw new Error(`File path escapes workspace boundary: "${filePath}"`);
+  }
+  return normalized;
+}
+
 /**
  * 工作区隔离与代码快照引擎抽象接口。
  * 供 `apps/ollied` 守护进程统一调用，便于单测注入或扩展远端工作区实现。
@@ -167,6 +232,39 @@ export interface WorkspaceEngine {
     targetRef: string;
     recoveryTag?: string;
   }): Promise<RollbackResult>;
+
+  /** 查询工作区当前分支、脏文件数及相对基线引用的领先/落后提交数 */
+  getWorktreeStatus(options: {
+    workspacePath: string;
+    baseRef?: string | null;
+  }): Promise<WorktreeGitStatus>;
+
+  /** 将隔离 Worktree（含未提交改动与新文件）相对基线的差异以补丁应用回主工作区 */
+  applyWorktreeToMain(options: {
+    repoRootPath: string;
+    worktreePath: string;
+    baseRef?: string | null;
+  }): Promise<ApplyWorktreeResult>;
+
+  /** 在隔离 Worktree 内暂存全部改动并创建新提交 */
+  commitWorktreeChanges(options: {
+    worktreePath: string;
+    message: string;
+  }): Promise<CommitWorktreeResult>;
+
+  /** 将受控 `ollie/*` 分支合并回主仓库当前检出分支（支持常规 merge 与 squash） */
+  mergeWorktreeBranch(options: {
+    repoRootPath: string;
+    branchName: string;
+    strategy?: "merge" | "squash";
+  }): Promise<MergeWorktreeResult>;
+
+  /** 将工作区中单个文件精确恢复到指定 Git 引用（若目标引用中无该文件则安全移除） */
+  revertFileToRef(options: {
+    workspacePath: string;
+    targetRef: string;
+    filePath: string;
+  }): Promise<RevertFileResult>;
 }
 
 /**
@@ -522,6 +620,211 @@ export class LocalGitWorkspaceEngine implements WorkspaceEngine {
         recoveryRef,
         restoredRef: options.targetRef,
       };
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  async getWorktreeStatus(options: {
+    workspacePath: string;
+    baseRef?: string | null;
+  }): Promise<WorktreeGitStatus> {
+    let branchName: string | null = null;
+    try {
+      const b = await runGit(options.workspacePath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+      branchName = b && b !== "HEAD" ? b : null;
+    } catch {
+      branchName = null;
+    }
+
+    const headCommitSha = await this.getHeadCommitSha(options.workspacePath);
+
+    let dirtyFiles = 0;
+    try {
+      const porcelain = await runGit(options.workspacePath, ["status", "--porcelain"]);
+      dirtyFiles = porcelain ? porcelain.split("\n").filter((l) => l.trim().length > 0).length : 0;
+    } catch {
+      dirtyFiles = 0;
+    }
+
+    let aheadCount = 0;
+    let behindCount = 0;
+    const compareBase = options.baseRef?.trim() || null;
+    if (compareBase && headCommitSha) {
+      try {
+        const counts = await runGit(options.workspacePath, [
+          "rev-list",
+          "--left-right",
+          "--count",
+          `${compareBase}...HEAD`,
+        ]);
+        const [behindRaw, aheadRaw] = counts.split(/\s+/);
+        behindCount = Number.parseInt(behindRaw ?? "0", 10) || 0;
+        aheadCount = Number.parseInt(aheadRaw ?? "0", 10) || 0;
+      } catch {
+        aheadCount = 0;
+        behindCount = 0;
+      }
+    }
+
+    return {
+      branchName,
+      headCommitSha,
+      dirtyFiles,
+      aheadCount,
+      behindCount,
+      hasChanges: dirtyFiles > 0 || aheadCount > 0,
+    };
+  }
+
+  async applyWorktreeToMain(options: {
+    repoRootPath: string;
+    worktreePath: string;
+    baseRef?: string | null;
+  }): Promise<ApplyWorktreeResult> {
+    const resolvedRepo = resolve(options.repoRootPath);
+    const resolvedWorktree = resolve(options.worktreePath);
+    if (resolvedRepo === resolvedWorktree) {
+      throw new Error("Worktree is already the main repository working directory");
+    }
+
+    const baseRef =
+      options.baseRef?.trim() ||
+      (await this.getHeadCommitSha(options.repoRootPath)) ||
+      "HEAD";
+
+    // 通过临时 GIT_INDEX_FILE 构建包含未跟踪新文件在内的完整工作树 Tree，再与基线计算精确补丁
+    const tempDir = await mkdtemp(join(tmpdir(), "ollie-apply-"));
+    const tempIndexFile = join(tempDir, "index");
+    try {
+      const headSha = await runGit(options.worktreePath, ["rev-parse", "HEAD"]);
+      const indexEnv = { GIT_INDEX_FILE: tempIndexFile };
+      await runGit(options.worktreePath, ["read-tree", headSha], indexEnv);
+      await runGit(options.worktreePath, ["add", "--all", "--", "."], indexEnv);
+      const treeSha = await runGit(options.worktreePath, ["write-tree"], indexEnv);
+
+      const numstat = await runGit(options.worktreePath, [
+        "diff",
+        "--numstat",
+        baseRef,
+        treeSha,
+      ]);
+      const appliedFiles = numstat
+        ? numstat.split("\n").filter((l) => l.trim().length > 0).length
+        : 0;
+      if (appliedFiles === 0) {
+        return { appliedFiles: 0, patchBytes: 0 };
+      }
+
+      const patch = await runGit(options.worktreePath, [
+        "diff",
+        "--binary",
+        baseRef,
+        treeSha,
+      ]);
+      if (!patch.trim()) {
+        return { appliedFiles: 0, patchBytes: 0 };
+      }
+
+      const patchWithNewline = `${patch}\n`;
+      try {
+        await runGitWithInput(options.repoRootPath, ["apply", "--3way", "-"], patchWithNewline);
+      } catch {
+        // 部分仓库无公共祖先索引时回退标准 git apply
+        await runGitWithInput(options.repoRootPath, ["apply", "-"], patchWithNewline);
+      }
+
+      return {
+        appliedFiles,
+        patchBytes: Buffer.byteLength(patchWithNewline, "utf8"),
+      };
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  async commitWorktreeChanges(options: {
+    worktreePath: string;
+    message: string;
+  }): Promise<CommitWorktreeResult> {
+    const msg = options.message.trim();
+    if (!msg) {
+      throw new Error("Commit message cannot be empty");
+    }
+    const status = await runGit(options.worktreePath, ["status", "--porcelain"]);
+    if (!status.trim()) {
+      throw new Error("No uncommitted changes in worktree to commit");
+    }
+    await runGit(options.worktreePath, ["add", "--all", "--", "."]);
+    await runGit(options.worktreePath, ["commit", "-m", msg]);
+    const commitSha = await runGit(options.worktreePath, ["rev-parse", "HEAD"]);
+    const branchName = await runGit(options.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    return { commitSha, branchName };
+  }
+
+  async mergeWorktreeBranch(options: {
+    repoRootPath: string;
+    branchName: string;
+    strategy?: "merge" | "squash";
+  }): Promise<MergeWorktreeResult> {
+    const normalizedBranch = options.branchName.trim().replace(/^refs\/heads\//, "");
+    if (!isSafeOllieBranchName(normalizedBranch)) {
+      throw new Error(`Refusing to merge non-Ollie branch: "${options.branchName}"`);
+    }
+    const strategy = options.strategy ?? "merge";
+    if (strategy === "squash") {
+      await runGit(options.repoRootPath, ["merge", "--squash", "--", normalizedBranch]);
+      const staged = await runGit(options.repoRootPath, ["diff", "--cached", "--name-only"]);
+      if (staged.trim()) {
+        await runGit(options.repoRootPath, [
+          "commit",
+          "-m",
+          `Squash merge ${normalizedBranch}`,
+        ]);
+      }
+    } else {
+      await runGit(options.repoRootPath, [
+        "merge",
+        "--no-ff",
+        "-m",
+        `Merge branch '${normalizedBranch}'`,
+        "--",
+        normalizedBranch,
+      ]);
+    }
+    const mergedCommitSha = await runGit(options.repoRootPath, ["rev-parse", "HEAD"]);
+    return { mergedCommitSha, strategy, branchName: normalizedBranch };
+  }
+
+  async revertFileToRef(options: {
+    workspacePath: string;
+    targetRef: string;
+    filePath: string;
+  }): Promise<RevertFileResult> {
+    const safeRelPath = validateWorkspaceRelativeFilePath(options.workspacePath, options.filePath);
+    const existsInTarget = await runGit(options.workspacePath, [
+      "ls-tree",
+      "--name-only",
+      options.targetRef,
+      "--",
+      safeRelPath,
+    ]);
+    if (!existsInTarget.trim()) {
+      await rm(join(options.workspacePath, safeRelPath), { force: true });
+      return { filePath: safeRelPath, action: "deleted", targetRef: options.targetRef };
+    }
+
+    const tempDir = await mkdtemp(join(tmpdir(), "ollie-rvfile-"));
+    const tempIndexFile = join(tempDir, "index");
+    try {
+      const indexEnv = { GIT_INDEX_FILE: tempIndexFile };
+      await runGit(options.workspacePath, ["read-tree", options.targetRef], indexEnv);
+      await runGit(
+        options.workspacePath,
+        ["checkout-index", "-f", "--", safeRelPath],
+        indexEnv,
+      );
+      return { filePath: safeRelPath, action: "restored", targetRef: options.targetRef };
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }

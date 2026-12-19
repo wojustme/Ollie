@@ -8,10 +8,11 @@
  *   （权限 `0o700`，遵循 `OLLIE_HOME` / `config.homeDir` 隔离布局）。
  */
 
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type {
+  AccountProbeResult,
   AgentAccountRecord,
   CommandEnvelope,
   OllieCommand,
@@ -188,5 +189,130 @@ export function handleAccountsListQuery(
     ok: true,
     lastEventSeq: currentSeq,
     data,
+  });
+}
+
+/** 各类 CLI Agent 在隔离 HOME 目录中常见的登录凭据相对路径清单。 */
+const AGENT_CREDENTIAL_CANDIDATES: Record<string, readonly string[]> = {
+  claude: [".claude/.credentials.json", ".claude.json", ".config/claude", ".claude/settings.json"],
+  codex: [".codex/auth.json", "auth.json", ".codex/config.toml", ".config/codex"],
+  traex: [".traex/auth.json", ".traex/config.json", ".config/traex"],
+  antigravity: [".config/agy", ".agy/auth.json", ".gemini/oauth_creds.json", ".gemini/settings.json"],
+  dsh: [".dsh/auth.json", ".dsh/config.json", ".config/dsh"],
+};
+
+function hasAnyNonEmptyFile(dirPath: string, depth = 0): boolean {
+  if (depth > 2) return false;
+  try {
+    const entries = readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name === ".DS_Store") continue;
+      const full = join(dirPath, entry.name);
+      if (entry.isFile()) {
+        const info = statSync(full);
+        if (info.size > 0) return true;
+      } else if (entry.isDirectory()) {
+        if (hasAnyNonEmptyFile(full, depth + 1)) return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/** 探测单条 BYOS 账号的隔离 HOME 凭据状态（纯只读检查，不启动子进程）。 */
+export function probeSingleAccount(
+  account: AgentAccountRecord,
+  now = new Date().toISOString(),
+): AccountProbeResult {
+  const homePath = account.isolatedHomePath;
+  if (!existsSync(homePath)) {
+    return {
+      accountId: account.accountId,
+      agentId: account.agentId,
+      status: account.status === "disabled" ? "disabled" : "auth_expired",
+      authenticated: false,
+      detail: `Isolated HOME directory not found: ${homePath}`,
+      checkedAt: now,
+    };
+  }
+
+  const candidates = AGENT_CREDENTIAL_CANDIDATES[String(account.agentId).toLowerCase()] ?? [];
+  for (const rel of candidates) {
+    const full = join(homePath, rel);
+    if (existsSync(full)) {
+      try {
+        const st = statSync(full);
+        if (st.isFile() && st.size > 0) {
+          return {
+            accountId: account.accountId,
+            agentId: account.agentId,
+            status: account.status === "disabled" ? "disabled" : account.status,
+            authenticated: true,
+            detail: `Credentials found (${rel})`,
+            checkedAt: now,
+          };
+        }
+        if (st.isDirectory() && hasAnyNonEmptyFile(full, 0)) {
+          return {
+            accountId: account.accountId,
+            agentId: account.agentId,
+            status: account.status === "disabled" ? "disabled" : account.status,
+            authenticated: true,
+            detail: `Config directory populated (${rel})`,
+            checkedAt: now,
+          };
+        }
+      } catch {
+        // 忽略单个路径 stat 异常，继续检查其他候选路径
+      }
+    }
+  }
+
+  if (hasAnyNonEmptyFile(homePath, 0)) {
+    return {
+      accountId: account.accountId,
+      agentId: account.agentId,
+      status: account.status === "disabled" ? "disabled" : account.status,
+      authenticated: true,
+      detail: "Isolated HOME contains populated CLI profile data",
+      checkedAt: now,
+    };
+  }
+
+  return {
+    accountId: account.accountId,
+    agentId: account.agentId,
+    status: account.status === "disabled" ? "disabled" : "auth_expired",
+    authenticated: false,
+    detail: `No credentials found in ${homePath}. Run 'ollie accounts login ${account.accountId}' to sign in.`,
+    checkedAt: now,
+  };
+}
+
+/** 处理只读查询 `account.probe`（探测全部或指定 BYOS 账号的隔离 HOME 登录就绪状态）。 */
+export function handleAccountProbeQuery(
+  ctx: DaemonRuntimeContext,
+  requestId: string,
+  query: Extract<OllieQuery, { type: "account.probe" }>,
+  currentSeq: number,
+  emitToClient: (serverFrame: RpcServerFrame) => void,
+): void {
+  const now = new Date().toISOString();
+  const targets = query.accountId
+    ? (() => {
+        const found = ctx.state.accounts.get(query.accountId);
+        return found ? [found] : [];
+      })()
+    : sortAccounts(ctx.state.accounts.values());
+
+  const results: AccountProbeResult[] = targets.map((acc) => probeSingleAccount(acc, now));
+  emitToClient({
+    type: "res",
+    requestId,
+    ok: true,
+    lastEventSeq: currentSeq,
+    data: results,
   });
 }

@@ -53,6 +53,8 @@ export interface WorkbenchSidebarProps {
   onCollapse: () => void;
   /** 打开 BYOS 账号池管理弹窗。 */
   onOpenAccounts: () => void;
+  /** 打开守护进程 Profile 与 Sidecar 日志弹窗。 */
+  onOpenDaemonProfiles: () => void;
   /** 选中并切换会话回调。 */
   onSelectThread: (threadId: string) => void;
   /** 创建会话回调（`projectId === null` 表示 Scratch 草稿会话）。 */
@@ -78,6 +80,7 @@ export function WorkbenchSidebar({
   accounts,
   onCollapse,
   onOpenAccounts,
+  onOpenDaemonProfiles,
   onSelectThread,
   onCreateThread,
   onRenameThread,
@@ -530,23 +533,33 @@ export function WorkbenchSidebar({
             </span>
           </button>
 
-          <button
-            type="button"
-            className="sidebar-status-trigger"
-            aria-expanded={showAgentStatusDrawer}
-            onClick={() => setShowAgentStatusDrawer((v) => !v)}
-          >
-            <span className="sidebar-status-left">
-              <span className={`status-dot ${connState}`} />
-              <span className="sidebar-status-label">{profileLabel}</span>
-            </span>
-            <span className="sidebar-status-right">
-              <span>
-                {readyAgentsCount}/{displayedDoctorAgents.length} agents
+          <div className="sidebar-status-row">
+            <button
+              type="button"
+              className="sidebar-status-trigger"
+              title="Switch daemon profile, manage Keychain tokens, or inspect sidecar logs"
+              onClick={onOpenDaemonProfiles}
+            >
+              <span className="sidebar-status-left">
+                <span className={`status-dot ${connState}`} />
+                <span className="sidebar-status-label">{profileLabel}</span>
               </span>
+              <span className="sidebar-status-right">
+                <span>
+                  {readyAgentsCount}/{displayedDoctorAgents.length} agents
+                </span>
+              </span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-icon sidebar-drawer-toggle"
+              aria-expanded={showAgentStatusDrawer}
+              title="Toggle CLI agents status drawer"
+              onClick={() => setShowAgentStatusDrawer((v) => !v)}
+            >
               {showAgentStatusDrawer ? <ChevronDownIcon size={13} /> : <ChevronUpIcon size={13} />}
-            </span>
-          </button>
+            </button>
+          </div>
         </div>
       </div>
     </aside>

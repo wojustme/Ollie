@@ -8,17 +8,29 @@
  */
 
 import type { DatabaseSync } from "node:sqlite";
-import type { ThreadRecord } from "@ollie/contracts";
+import type { ThreadRecord, ThreadSearchHit } from "@ollie/contracts";
+
+function parseAllowlistJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
 
 /** 新增或按 `thread_id` 幂等更新会话线程投影记录。 */
 export function upsertThread(db: DatabaseSync, thread: ThreadRecord): void {
+  const allowlistJson = JSON.stringify(thread.approvalAllowlist ?? []);
   db.prepare(
     `INSERT INTO threads (
       thread_id, project_id, worktree_id, title, source_surface, active_turn_id, running_turn_id,
       preferred_agent, preferred_model, preferred_reasoning_effort, preferred_agent_mode,
-      history_epoch, native_session_ref, native_session_key,
+      history_epoch, native_session_ref, native_session_key, approval_allowlist_json,
       version, created_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(thread_id) DO UPDATE SET
       project_id = excluded.project_id,
       worktree_id = excluded.worktree_id,
@@ -32,6 +44,7 @@ export function upsertThread(db: DatabaseSync, thread: ThreadRecord): void {
       history_epoch = excluded.history_epoch,
       native_session_ref = excluded.native_session_ref,
       native_session_key = excluded.native_session_key,
+      approval_allowlist_json = excluded.approval_allowlist_json,
       version = excluded.version,
       updated_at = excluded.updated_at`,
   ).run(
@@ -49,6 +62,7 @@ export function upsertThread(db: DatabaseSync, thread: ThreadRecord): void {
     thread.historyEpoch,
     thread.nativeSessionRef,
     thread.nativeSessionKey,
+    allowlistJson,
     thread.version,
     thread.createdBy,
     thread.createdAt,
@@ -62,7 +76,7 @@ export function listThreads(db: DatabaseSync): ThreadRecord[] {
     .prepare(
       `SELECT thread_id, project_id, worktree_id, title, source_surface, active_turn_id, running_turn_id,
               preferred_agent, preferred_model, preferred_reasoning_effort, preferred_agent_mode,
-              history_epoch, native_session_ref, native_session_key,
+              history_epoch, native_session_ref, native_session_key, approval_allowlist_json,
               version, created_by, created_at, updated_at
        FROM threads ORDER BY updated_at DESC`,
     )
@@ -81,32 +95,174 @@ export function listThreads(db: DatabaseSync): ThreadRecord[] {
     history_epoch: number;
     native_session_ref: string | null;
     native_session_key: string | null;
+    approval_allowlist_json: string | null;
     version: number;
     created_by: string;
     created_at: string;
     updated_at: string;
   }[];
 
-  return rows.map((r) => ({
-    threadId: r.thread_id,
-    projectId: r.project_id ?? null,
-    worktreeId: r.worktree_id,
-    title: r.title,
-    sourceSurface: r.source_surface,
-    activeTurnId: r.active_turn_id,
-    runningTurnId: r.running_turn_id,
-    preferredAgent: r.preferred_agent,
-    preferredModel: r.preferred_model,
-    preferredReasoningEffort: r.preferred_reasoning_effort,
-    preferredAgentMode: r.preferred_agent_mode,
-    historyEpoch: Number(r.history_epoch),
-    nativeSessionRef: r.native_session_ref,
-    nativeSessionKey: r.native_session_key,
-    version: Number(r.version),
-    createdBy: r.created_by,
-    createdAt: r.created_at,
-    updatedAt: r.updated_at,
-  }));
+  return rows.map((r) => {
+    const allowlist = parseAllowlistJson(r.approval_allowlist_json);
+    return {
+      threadId: r.thread_id,
+      projectId: r.project_id ?? null,
+      worktreeId: r.worktree_id,
+      title: r.title,
+      sourceSurface: r.source_surface,
+      activeTurnId: r.active_turn_id,
+      runningTurnId: r.running_turn_id,
+      preferredAgent: r.preferred_agent,
+      preferredModel: r.preferred_model,
+      preferredReasoningEffort: r.preferred_reasoning_effort,
+      preferredAgentMode: r.preferred_agent_mode,
+      historyEpoch: Number(r.history_epoch),
+      nativeSessionRef: r.native_session_ref,
+      nativeSessionKey: r.native_session_key,
+      ...(allowlist.length > 0 ? { approvalAllowlist: allowlist } : {}),
+      version: Number(r.version),
+      createdBy: r.created_by,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  });
+}
+
+function buildSnippet(text: string, needleLower: string, maxLen = 140): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (!flat) return "";
+  const idx = flat.toLowerCase().indexOf(needleLower);
+  if (idx < 0) {
+    return flat.length > maxLen ? `${flat.slice(0, maxLen - 1)}…` : flat;
+  }
+  const half = Math.floor((maxLen - needleLower.length) / 2);
+  const start = Math.max(0, idx - Math.max(20, half));
+  const end = Math.min(flat.length, start + maxLen);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < flat.length ? "…" : "";
+  return `${prefix}${flat.slice(start, end)}${suffix}`;
+}
+
+/**
+ * 跨会话全文搜索：覆盖会话标题、未丢弃轮次的 Prompt / Answer 及工具足迹（支持中英文子串精确匹配）。
+ */
+export function searchThreads(
+  db: DatabaseSync,
+  rawQuery: string,
+  limit = 25,
+): ThreadSearchHit[] {
+  const query = rawQuery.trim();
+  if (!query) return [];
+  const cappedLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+  const escaped = query.replace(/[\\%_]/g, "\\$&");
+  const pattern = `%${escaped}%`;
+  const needleLower = query.toLowerCase();
+
+  const hits: ThreadSearchHit[] = [];
+  const seenKeys = new Set<string>();
+
+  // 1. 优先匹配会话标题
+  const titleRows = db
+    .prepare(
+      `SELECT thread_id, project_id, title, updated_at
+       FROM threads
+       WHERE lower(title) LIKE lower(?) ESCAPE '\\'
+       ORDER BY updated_at DESC
+       LIMIT ?`,
+    )
+    .all(pattern, cappedLimit) as {
+    thread_id: string;
+    project_id: string | null;
+    title: string;
+    updated_at: string;
+  }[];
+
+  for (const row of titleRows) {
+    const key = `${row.thread_id}:title`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    hits.push({
+      threadId: row.thread_id,
+      projectId: row.project_id ?? null,
+      threadTitle: row.title,
+      turnId: null,
+      turnSeq: null,
+      snippet: row.title,
+      matchedIn: "title",
+      updatedAt: row.updated_at,
+    });
+    if (hits.length >= cappedLimit) return hits;
+  }
+
+  // 2. 搜索未丢弃轮次的 Prompt、Answer 与工具足迹
+  const turnRows = db
+    .prepare(
+      `SELECT t.turn_id, t.thread_id, t.seq, t.prompt_text, t.answer_text, t.created_at,
+              th.project_id, th.title AS thread_title, th.updated_at AS thread_updated_at,
+              fp.files_read_json, fp.files_changed_json, fp.summary_line
+       FROM turns t
+       INNER JOIN threads th ON th.thread_id = t.thread_id
+       LEFT JOIN turn_footprints fp ON fp.turn_id = t.turn_id
+       WHERE t.state != 'discarded'
+         AND (
+           lower(t.prompt_text) LIKE lower(?) ESCAPE '\\'
+           OR lower(t.answer_text) LIKE lower(?) ESCAPE '\\'
+           OR lower(COALESCE(fp.summary_line, '')) LIKE lower(?) ESCAPE '\\'
+           OR lower(COALESCE(fp.files_read_json, '')) LIKE lower(?) ESCAPE '\\'
+           OR lower(COALESCE(fp.files_changed_json, '')) LIKE lower(?) ESCAPE '\\'
+         )
+       ORDER BY COALESCE(t.completed_at, t.created_at) DESC
+       LIMIT ?`,
+    )
+    .all(pattern, pattern, pattern, pattern, pattern, cappedLimit * 2) as {
+    turn_id: string;
+    thread_id: string;
+    seq: number;
+    prompt_text: string;
+    answer_text: string;
+    created_at: string;
+    project_id: string | null;
+    thread_title: string;
+    thread_updated_at: string;
+    files_read_json: string | null;
+    files_changed_json: string | null;
+    summary_line: string | null;
+  }[];
+
+  for (const row of turnRows) {
+    const key = `${row.thread_id}:${row.turn_id}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    let matchedIn: ThreadSearchHit["matchedIn"] = "answer";
+    let sourceText = row.answer_text;
+    if (row.prompt_text.toLowerCase().includes(needleLower)) {
+      matchedIn = "prompt";
+      sourceText = row.prompt_text;
+    } else if (row.answer_text.toLowerCase().includes(needleLower)) {
+      matchedIn = "answer";
+      sourceText = row.answer_text;
+    } else {
+      matchedIn = "footprint";
+      sourceText = [row.summary_line ?? "", row.files_changed_json ?? "", row.files_read_json ?? ""]
+        .filter(Boolean)
+        .join(" ");
+    }
+
+    hits.push({
+      threadId: row.thread_id,
+      projectId: row.project_id ?? null,
+      threadTitle: row.thread_title,
+      turnId: row.turn_id,
+      turnSeq: Number(row.seq),
+      snippet: buildSnippet(sourceText, needleLower),
+      matchedIn,
+      updatedAt: row.thread_updated_at || row.created_at,
+    });
+    if (hits.length >= cappedLimit) break;
+  }
+
+  return hits;
 }
 
 /**

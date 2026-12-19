@@ -1,10 +1,5 @@
 /**
  * Ollie Web / Desktop 共享工作台顶层协调器（App）。
- *
- * 架构边界：
- * - 客户端禁碰宿主机 I/O：连接与游标同步由 `useOllieConnection` 承担，附件上传由
- *   `useAttachmentUpload` 承担，所有领域写命令由 `useWorkbenchCommands` 统一发往 `ollied`；
- * - 本组件保持精简，仅负责组合三大 Hooks 与 7 个解耦工作台视图面板及项目弹窗。
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -12,9 +7,12 @@ import type { AgentId } from "@ollie/contracts";
 import {
   AccountsModal,
   ApprovalCard,
+  CommandPaletteModal,
   CreateProjectModal,
+  DaemonProfileModal,
   ProjectSettingsModal,
   useSendShortcut,
+  type CommandPaletteAction,
   type MarkdownComposerHandle,
   type ModelSettingsAgentItem,
   type ProjectSettingsAgentOption,
@@ -24,6 +22,7 @@ import { useAttachmentUpload } from "./hooks/useAttachmentUpload.ts";
 import { useOllieConnection } from "./hooks/useOllieConnection.ts";
 import { useWorkbenchCommands } from "./hooks/useWorkbenchCommands.ts";
 import { ApprovalsPane } from "./workbench/ApprovalsPane.tsx";
+import { ArenaSplitPane } from "./workbench/ArenaSplitPane.tsx";
 import { ComposerDock } from "./workbench/ComposerDock.tsx";
 import { ConversationPane } from "./workbench/ConversationPane.tsx";
 import { EmptyThreadHero } from "./workbench/EmptyThreadHero.tsx";
@@ -46,6 +45,16 @@ export function App() {
   const [showCreateProjectModal, setShowCreateProjectModal] = useState(false);
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
   const [showAccountsModal, setShowAccountsModal] = useState(false);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [showDaemonProfiles, setShowDaemonProfiles] = useState(false);
+
+  // Git Diff 细粒度轮次筛选与单文件聚焦状态
+  const [diffTurnSeq, setDiffTurnSeq] = useState<number | null>(null);
+  const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
+
+  // 多 Agent 并行对比竞技场状态
+  const [arenaLeftThreadId, setArenaLeftThreadId] = useState<string | null>(null);
+  const [arenaRightThreadId, setArenaRightThreadId] = useState<string | null>(null);
 
   // 零摩擦 Scratch 草稿态（未创建会话前）的 Agent / 模型 / 推理档位 / 模式偏好
   const [draftAgentId, setDraftAgentId] = useState<AgentId | null>(null);
@@ -55,11 +64,14 @@ export function App() {
 
   const [sendShortcut, setSendShortcut] = useSendShortcut();
 
-  // 1. 守护进程 WS RPC 连接、投影存储、Doctor 探测与 Tauri 托盘同步
-  const conn = useOllieConnection(activeTab);
+  // 1. 守护进程 WS RPC 连接、投影存储、Doctor 探测、托盘与浏览器通知同步
+  const conn = useOllieConnection(activeTab, diffTurnSeq, () => {
+    setActiveTab("chat");
+    requestAnimationFrame(() => composerRef.current?.focus());
+  });
   const { store, bridge, storeVersion } = conn;
 
-  // 2. 附件（曲别针 / 粘贴 / 拖拽）上传至 `/v2/blobs` 的草稿状态机
+  // 2. 附件上传状态机
   const attachments = useAttachmentUpload({
     httpBaseUrl: conn.httpBaseUrl,
     authToken: conn.authToken,
@@ -74,7 +86,14 @@ export function App() {
   const activeProject = activeThread?.projectId
     ? store.projects.get(activeThread.projectId) ?? null
     : null;
+  const activeWorktree = activeThread ? store.getThreadWorktree(activeThread.threadId) : null;
   const editingProject = editingProjectId ? store.projects.get(editingProjectId) ?? null : null;
+
+  // 切换会话时重置 Diff 轮次与单文件选择
+  useEffect(() => {
+    setDiffTurnSeq(null);
+    setSelectedDiffFile(null);
+  }, [activeThread?.threadId]);
 
   const turns = useMemo(() => {
     if (!activeThread) return [];
@@ -146,7 +165,7 @@ export function App() {
     [projects],
   );
 
-  // 3. 领域命令派发器（project.* / thread.* / turn.* / approval.decide）
+  // 3. 领域命令派发器
   const cmds = useWorkbenchCommands({
     bridge,
     store,
@@ -154,6 +173,7 @@ export function App() {
     composerRef,
     activeThread,
     activeProject,
+    activeWorktree,
     threadsCount: threads.length,
     displayedDoctorAgents,
     agentConfig,
@@ -171,14 +191,51 @@ export function App() {
     loadThreadDetail: conn.loadThreadDetail,
     markThreadLoaded: conn.markThreadLoaded,
     unmarkThreadLoaded: conn.unmarkThreadLoaded,
+    refreshDiff: conn.refreshDiff,
+    refreshWorktreeStatus: conn.refreshWorktreeStatus,
     onProjectCreated: () => setShowCreateProjectModal(false),
     onProjectModalClosed: () => setEditingProjectId(null),
   });
 
-  // 全局 `Cmd/Ctrl + N` 快速新建 Scratch 会话（在弹窗或行内重命名激活时让路）
+  const activePendingApproval = activeThread
+    ? pendingApprovals.find((a) => a.threadId === activeThread.threadId) ?? null
+    : null;
+
+  // 全局热键：`⌘K` 命令面板、`⌘N` 新建会话、待审批时 `⌘Enter` 允许 / `⌘⌫` 拒绝
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (showCreateProjectModal || editingProjectId || showAccountsModal) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        setShowCommandPalette((v) => !v);
+        return;
+      }
+
+      if (
+        showCreateProjectModal ||
+        editingProjectId ||
+        showAccountsModal ||
+        showCommandPalette ||
+        showDaemonProfiles
+      ) {
+        return;
+      }
+
+      if (activePendingApproval && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        const inEditable =
+          e.target instanceof HTMLElement &&
+          Boolean(e.target.closest("input, textarea, [contenteditable='true']"));
+        if (!inEditable && e.key === "Enter") {
+          e.preventDefault();
+          void cmds.handleApproval(activePendingApproval.shortCode, "allowed");
+          return;
+        }
+        if (!inEditable && e.key === "Backspace") {
+          e.preventDefault();
+          void cmds.handleApproval(activePendingApproval.shortCode, "denied");
+          return;
+        }
+      }
+
       if (e.target instanceof HTMLElement && e.target.closest(".thread-rename-form")) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
@@ -194,15 +251,65 @@ export function App() {
     : !attachments.hasUploadingAttachments &&
       (Boolean(composerText.trim()) || attachments.readyAttachments.length > 0);
 
-  const activePendingApproval = activeThread
-    ? pendingApprovals.find((a) => a.threadId === activeThread.threadId) ?? null
-    : null;
   const isEmptyChatStage = activeTab === "chat" && (!activeThread || turns.length === 0);
 
   const applyStarterPrompt = (prompt: string) => {
     setComposerText(prompt);
     requestAnimationFrame(() => composerRef.current?.focus());
   };
+
+  const handleQuoteDiffLine = (markdownQuote: string) => {
+    setComposerText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${markdownQuote}` : markdownQuote));
+    setActiveTab("chat");
+    requestAnimationFrame(() => composerRef.current?.focus());
+  };
+
+  const handleInspectTurnFileDiff = (turnSeq: number, filePath: string) => {
+    setDiffTurnSeq(turnSeq);
+    setSelectedDiffFile(filePath);
+    setActiveTab("diff");
+  };
+
+  const paletteActions = useMemo<CommandPaletteAction[]>(
+    () => [
+      {
+        id: "new-chat",
+        label: "New Scratch Chat",
+        hint: "⌘N",
+        icon: "new",
+        onRun: () => void cmds.handleCreateThread(null),
+      },
+      {
+        id: "open-arena",
+        label: "Open Multi-Agent Arena (Parallel Split Compare)",
+        hint: "Compare two agents side by side in isolated worktrees",
+        icon: "arena",
+        onRun: () => setActiveTab("arena"),
+      },
+      {
+        id: "open-diff",
+        label: "Review Git Hidden Refs Diff",
+        hint: "Per-turn diff, file tree, apply & merge",
+        icon: "diff",
+        onRun: () => setActiveTab("diff"),
+      },
+      {
+        id: "open-accounts",
+        label: "Manage BYOS Agent Accounts",
+        hint: "Probe credentials, launch login terminal, manage 429 cooldown",
+        icon: "accounts",
+        onRun: () => setShowAccountsModal(true),
+      },
+      {
+        id: "open-profiles",
+        label: "Daemon Connection Profiles & Sidecar Logs",
+        hint: conn.profileLabel,
+        icon: "profile",
+        onRun: () => setShowDaemonProfiles(true),
+      },
+    ],
+    [cmds, conn.profileLabel],
+  );
 
   return (
     <div className={`ollie-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
@@ -217,6 +324,7 @@ export function App() {
         accounts={accounts}
         onCollapse={() => setSidebarCollapsed(true)}
         onOpenAccounts={() => setShowAccountsModal(true)}
+        onOpenDaemonProfiles={() => setShowDaemonProfiles(true)}
         onSelectThread={(id) => void cmds.selectThread(id)}
         onCreateThread={(projectId) => void cmds.handleCreateThread(projectId)}
         onRenameThread={cmds.handleRenameThread}
@@ -231,6 +339,7 @@ export function App() {
           onExpandSidebar={() => setSidebarCollapsed(false)}
           activeThread={activeThread}
           activeProject={activeProject}
+          activeWorktree={activeWorktree}
           projectsCount={projects.length}
           activeThreadCheckpoint={activeThreadCheckpoint}
           promoteOptions={promoteOptions}
@@ -242,6 +351,7 @@ export function App() {
           pendingApprovalsCount={pendingApprovals.length}
           accountsCount={accounts.length}
           onOpenAccounts={() => setShowAccountsModal(true)}
+          onOpenCommandPalette={() => setShowCommandPalette(true)}
         />
 
         {conn.errorBanner && (
@@ -257,7 +367,6 @@ export function App() {
           </div>
         )}
 
-        {/* 当前会话存在待审批风险操作时，在滚动区顶部固定展示紧凑审批横幅 */}
         {activePendingApproval && (
           <div className="approval-banner-wrap">
             <ApprovalCard
@@ -265,8 +374,13 @@ export function App() {
               shortCode={activePendingApproval.shortCode}
               toolName={activePendingApproval.toolName}
               targetSummary={activePendingApproval.targetSummary}
+              riskDetail={activePendingApproval.riskDetail}
+              createdAt={activePendingApproval.createdAt}
+              expiresAt={activePendingApproval.expiresAt}
               busy={cmds.busyApprovalRef === activePendingApproval.shortCode}
-              onAllow={() => void cmds.handleApproval(activePendingApproval.shortCode, "allowed")}
+              onAllow={(opts) =>
+                void cmds.handleApproval(activePendingApproval.shortCode, "allowed", opts)
+              }
               onDeny={() => void cmds.handleApproval(activePendingApproval.shortCode, "denied")}
             />
           </div>
@@ -294,14 +408,33 @@ export function App() {
                   authToken={conn.authToken}
                   onRollback={(turnId) => void cmds.handleRollback(turnId)}
                   onRetryTurn={(turn) => void cmds.handleRetryTurn(turn)}
+                  onInspectTurnFileDiff={handleInspectTurnFileDiff}
                 />
               ))}
 
             {activeTab === "diff" && (
               <GitDiffPane
                 activeThread={activeThread}
+                turns={turns}
                 diffView={conn.diffView}
                 loadingDiff={conn.loadingDiff}
+                diffTurnSeq={diffTurnSeq}
+                selectedFilePath={selectedDiffFile}
+                worktreeStatus={conn.worktreeStatus}
+                bridge={bridge}
+                onSelectDiffTurnSeq={setDiffTurnSeq}
+                onSelectFilePath={setSelectedDiffFile}
+                onQuoteDiffLine={handleQuoteDiffLine}
+                onOpenFileInIde={(editor, filePath, line) =>
+                  void cmds.handleOpenExternalIde(editor, {
+                    filePath,
+                    ...(line !== undefined ? { line } : {}),
+                  })
+                }
+                onWorktreeApply={cmds.handleWorktreeApply}
+                onWorktreeCommit={cmds.handleWorktreeCommit}
+                onWorktreeMerge={cmds.handleWorktreeMerge}
+                onRevertFile={cmds.handleRevertFile}
                 onOpenCreateProject={() => setShowCreateProjectModal(true)}
               />
             )}
@@ -310,42 +443,67 @@ export function App() {
               <ApprovalsPane
                 pendingApprovals={pendingApprovals}
                 busyApprovalRef={cmds.busyApprovalRef}
-                onDecideApproval={(ref, decision) => void cmds.handleApproval(ref, decision)}
+                onDecideApproval={(ref, decision, opts) =>
+                  void cmds.handleApproval(ref, decision, opts)
+                }
+              />
+            )}
+
+            {activeTab === "arena" && (
+              <ArenaSplitPane
+                store={store}
+                storeVersion={storeVersion}
+                displayedDoctorAgents={displayedDoctorAgents}
+                activeProject={activeProject}
+                leftThreadId={arenaLeftThreadId}
+                rightThreadId={arenaRightThreadId}
+                onLaunchArena={cmds.handleLaunchArena}
+                onArenaThreadsChange={(leftId, rightId) => {
+                  setArenaLeftThreadId(leftId);
+                  setArenaRightThreadId(rightId);
+                }}
+                onAdoptThread={(threadId, openDiff) => {
+                  void cmds.selectThread(threadId).then(() => {
+                    if (openDiff) setActiveTab("diff");
+                  });
+                }}
               />
             )}
           </div>
         </section>
 
-        <ComposerDock
-          composerRef={composerRef}
-          composerText={composerText}
-          onComposerTextChange={setComposerText}
-          activeThread={activeThread}
-          agentConfig={agentConfig}
-          agentItems={agentItems}
-          onSelectAgent={(id) => void cmds.handleSwitchAgent(id)}
-          onSelectModel={(id) => void cmds.handleSwitchModel(id)}
-          onSelectEffort={(effort) => void cmds.handleSwitchEffort(effort)}
-          onSelectMode={(mode) => void cmds.handleSwitchMode(mode)}
-          sendShortcut={sendShortcut}
-          onSendShortcutChange={setSendShortcut}
-          canSubmit={canSubmitPrompt}
-          stoppingTurn={Boolean(
-            activeThread?.runningTurnId && cmds.stoppingTurnId === activeThread.runningTurnId,
-          )}
-          onSubmit={() => void cmds.handleSubmitPrompt()}
-          onStop={() => void cmds.handleCancelTurn()}
-          httpBaseUrl={conn.httpBaseUrl}
-          authToken={conn.authToken}
-          draftAttachments={attachments.draftAttachments}
-          isDragOverComposer={attachments.isDragOverComposer}
-          fileInputRef={attachments.fileInputRef}
-          dragHandlers={attachments.dragHandlers}
-          onAttachFiles={attachments.handleAttachFiles}
-          onFileInputChange={attachments.handleFileInputChange}
-          onRemoveDraftAttachment={attachments.handleRemoveDraftAttachment}
-          onRetryDraftAttachment={attachments.handleRetryDraftAttachment}
-        />
+        {activeTab !== "arena" && (
+          <ComposerDock
+            composerRef={composerRef}
+            composerText={composerText}
+            onComposerTextChange={setComposerText}
+            activeThread={activeThread}
+            agentConfig={agentConfig}
+            agentItems={agentItems}
+            onSelectAgent={(id) => void cmds.handleSwitchAgent(id)}
+            onSelectModel={(id) => void cmds.handleSwitchModel(id)}
+            onSelectEffort={(effort) => void cmds.handleSwitchEffort(effort)}
+            onSelectMode={(mode) => void cmds.handleSwitchMode(mode)}
+            sendShortcut={sendShortcut}
+            onSendShortcutChange={setSendShortcut}
+            canSubmit={canSubmitPrompt}
+            stoppingTurn={Boolean(
+              activeThread?.runningTurnId && cmds.stoppingTurnId === activeThread.runningTurnId,
+            )}
+            onSubmit={() => void cmds.handleSubmitPrompt()}
+            onStop={() => void cmds.handleCancelTurn()}
+            httpBaseUrl={conn.httpBaseUrl}
+            authToken={conn.authToken}
+            draftAttachments={attachments.draftAttachments}
+            isDragOverComposer={attachments.isDragOverComposer}
+            fileInputRef={attachments.fileInputRef}
+            dragHandlers={attachments.dragHandlers}
+            onAttachFiles={attachments.handleAttachFiles}
+            onFileInputChange={attachments.handleFileInputChange}
+            onRemoveDraftAttachment={attachments.handleRemoveDraftAttachment}
+            onRetryDraftAttachment={attachments.handleRetryDraftAttachment}
+          />
+        )}
       </main>
 
       <CreateProjectModal
@@ -381,6 +539,36 @@ export function App() {
         onRegister={cmds.handleRegisterAccount}
         onUpdate={cmds.handleUpdateAccount}
         onDelete={cmds.handleDeleteAccount}
+        onProbeAccounts={cmds.handleProbeAccounts}
+        onLaunchAccountLogin={
+          bridge?.launchAccountLogin
+            ? (acc) =>
+                bridge.launchAccountLogin!({
+                  agentId: acc.agentId,
+                  isolatedHomePath: acc.isolatedHomePath,
+                })
+            : undefined
+        }
+      />
+
+      <CommandPaletteModal
+        open={showCommandPalette}
+        onClose={() => setShowCommandPalette(false)}
+        onSearchThreads={cmds.handleSearchThreads}
+        onSelectHit={(hit) => {
+          void cmds.selectThread(hit.threadId);
+        }}
+        actions={paletteActions}
+      />
+
+      <DaemonProfileModal
+        open={showDaemonProfiles}
+        bridge={bridge}
+        activeProfile={conn.activeProfile}
+        keepAwakeOverride={conn.keepAwakeOverride}
+        onClose={() => setShowDaemonProfiles(false)}
+        onSwitchProfile={conn.switchProfile}
+        onUpdateKeepAwake={conn.updateKeepAwakeOverride}
       />
     </div>
   );

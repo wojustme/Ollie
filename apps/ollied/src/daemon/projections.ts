@@ -153,6 +153,29 @@ export function persistEventProjections(
       case "thread.deleted":
         store.deleteThread(ev.threadId, db);
         break;
+      case "thread.worktree_bound": {
+        store.upsertWorktree(ev.worktree, db);
+        const th = state.threads.get(ev.threadId);
+        if (th) {
+          store.upsertThread({ ...th, worktreeId: ev.worktree.worktreeId, updatedAt: now }, db);
+        }
+        break;
+      }
+      case "thread.approval_allowlist_updated": {
+        const th = state.threads.get(ev.threadId);
+        if (th) {
+          store.upsertThread(
+            {
+              ...th,
+              approvalAllowlist: [...ev.patterns],
+              version: ev.version,
+              updatedAt: now,
+            },
+            db,
+          );
+        }
+        break;
+      }
       case "thread.project_assigned": {
         const th = state.threads.get(ev.threadId);
         if (th) {
@@ -494,6 +517,30 @@ export function applyMemoryProjections(
         state.threads.delete(ev.threadId);
         state.turnsByThread.delete(ev.threadId);
         state.checkpointsByThread.delete(ev.threadId);
+        break;
+      }
+      case "thread.worktree_bound": {
+        state.worktrees.set(ev.worktree.worktreeId, ev.worktree);
+        const th = state.threads.get(ev.threadId);
+        if (th) {
+          state.threads.set(ev.threadId, {
+            ...th,
+            worktreeId: ev.worktree.worktreeId,
+            updatedAt: now,
+          });
+        }
+        break;
+      }
+      case "thread.approval_allowlist_updated": {
+        const th = state.threads.get(ev.threadId);
+        if (th) {
+          state.threads.set(ev.threadId, {
+            ...th,
+            approvalAllowlist: [...ev.patterns],
+            version: ev.version,
+            updatedAt: now,
+          });
+        }
         break;
       }
       case "thread.compaction_created": {

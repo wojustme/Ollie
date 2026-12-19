@@ -55,8 +55,8 @@ export interface DoctorAgentEntry {
   modes?: DoctorModeEntry[];
 }
 
-/** 主工作台顶部三态分段标签页标识：对话流 / Git 差异 / 审批中心。 */
-export type WorkbenchTab = "chat" | "diff" | "approvals";
+/** 主工作台顶部四态分段标签页标识：对话流 / Git 差异 / 审批中心 / 多 Agent 并行对比竞技场。 */
+export type WorkbenchTab = "chat" | "diff" | "approvals" | "arena";
 
 /** 侧栏项目分组树节点：将项目元数据与归属于该项目的会话列表聚合。 */
 export interface ProjectThreadGroup {

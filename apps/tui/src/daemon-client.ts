@@ -293,6 +293,80 @@ export async function readRecentDaemonLogs(): Promise<string> {
 }
 
 /**
+ * 持续追踪 `$OLLIE_HOME/logs` 最新日志文件新增内容（服务于 `ollie logs -f`），直至收到中断信号。
+ */
+export async function followDaemonLogs(
+  onChunk: (chunk: string) => void = (chunk) => process.stdout.write(chunk),
+  signal?: AbortSignal,
+): Promise<void> {
+  const logsDir = join(resolveOllieHomeDir(), "logs");
+  let activeFile: string | null = null;
+  let offset = 0;
+
+  const pollOnce = async () => {
+    try {
+      const files = (await readdir(logsDir)).filter((f) => f.endsWith(".log")).sort();
+      const latest = files[files.length - 1] ?? null;
+      if (!latest) return;
+      const fullPath = join(logsDir, latest);
+      if (fullPath !== activeFile) {
+        activeFile = fullPath;
+        offset = 0;
+      }
+      const content = await readFile(fullPath, "utf8");
+      if (content.length > offset) {
+        onChunk(content.slice(offset));
+        offset = content.length;
+      } else if (content.length < offset) {
+        offset = content.length;
+      }
+    } catch {
+      // 日志目录尚未创建或正在轮转时静默等待下一次轮询
+    }
+  };
+
+  await pollOnce();
+  await new Promise<void>((resolveDone) => {
+    const timer = setInterval(() => {
+      void pollOnce();
+    }, 500);
+    const cleanup = () => {
+      clearInterval(timer);
+      resolveDone();
+    };
+    if (signal) {
+      if (signal.aborted) {
+        cleanup();
+        return;
+      }
+      signal.addEventListener("abort", cleanup, { once: true });
+    }
+    process.once("SIGINT", cleanup);
+    process.once("SIGTERM", cleanup);
+  });
+}
+
+/**
+ * 构造浏览器打开 Local Web 工作台的安全启动 URL：
+ * 通过 Fragment（`#token=...&thread=...`）传递一次性鉴权令牌与深链会话 ID，避免经 HTTP 请求头泄露。
+ */
+export function buildWebLaunchUrl(
+  httpBaseUrl: string,
+  options?: { token?: string | null; threadId?: string | null },
+): string {
+  const base = httpBaseUrl.replace(/\/+$/, "");
+  const params = new URLSearchParams();
+  if (options?.token && options.token.trim()) {
+    params.set("token", options.token.trim());
+  }
+  if (options?.threadId && options.threadId.trim()) {
+    params.set("thread", options.threadId.trim());
+  }
+  const hash = params.toString();
+  return hash ? `${base}/#${hash}` : `${base}/`;
+}
+
+/**
  * 按当前操作系统调用系统默认浏览器打开目标 URL（macOS `open` / Windows `cmd start` / Linux `xdg-open`）。
  */
 export function openUrlInBrowser(url: string): void {

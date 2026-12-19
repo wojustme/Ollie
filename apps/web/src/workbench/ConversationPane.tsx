@@ -45,6 +45,8 @@ export interface ConversationPaneProps {
   onRollback: (targetTurnId: string) => void;
   /** 重试指定回合（沿用原提示词、模型配置与附件列表）。 */
   onRetryTurn: (turn: TurnRecord) => void;
+  /** 从足迹胶囊点击变更文件时直跳该轮次该文件的 Git Diff 视图。 */
+  onInspectTurnFileDiff?: (turnSeq: number, filePath: string) => void;
 }
 
 export function ConversationPane({
@@ -58,6 +60,7 @@ export function ConversationPane({
   authToken,
   onRollback,
   onRetryTurn,
+  onInspectTurnFileDiff,
 }: ConversationPaneProps) {
   const isThreadIdle = !activeThread?.runningTurnId;
 
@@ -169,7 +172,14 @@ export function ConversationPane({
                   </div>
                 )}
 
-                <TurnFootprintPill footprint={footprint} />
+                <TurnFootprintPill
+                  footprint={footprint}
+                  onInspectChangedFile={
+                    onInspectTurnFileDiff
+                      ? (filePath) => onInspectTurnFileDiff(turn.seq, filePath)
+                      : undefined
+                  }
+                />
               </div>
 
               {/* 区域 3：底部通栏（复制、重试、耗时、Token 消耗、上下文占比与更多菜单） */}

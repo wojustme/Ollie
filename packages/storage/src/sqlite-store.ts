@@ -21,6 +21,7 @@ import type {
   ReactorJobStatus,
   ReactorQueueKind,
   ThreadRecord,
+  ThreadSearchHit,
   TurnArtifactFootprint,
   TurnRecord,
   UserRecord,
@@ -59,7 +60,7 @@ import {
   recoverStaleLeasedJobs,
   renewReactorLease,
 } from "./repositories/reactor-queue.ts";
-import { deleteThread, listThreads, upsertThread } from "./repositories/thread-repo.ts";
+import { deleteThread, listThreads, searchThreads, upsertThread } from "./repositories/thread-repo.ts";
 import {
   listActiveCheckpoints,
   listAllFootprints,
@@ -210,6 +211,11 @@ export class SqliteStateStore {
   /** 在 `SAVEPOINT` 保护下按外键逆序安全级联删除会话及其依赖数据。 */
   deleteThread(threadId: string, db: DatabaseSync = this.db): void {
     deleteThread(db, threadId);
+  }
+
+  /** 跨会话全文检索（覆盖会话标题、未丢弃轮次 Prompt/Answer 及工具足迹）。 */
+  searchThreads(query: string, limit = 25): ThreadSearchHit[] {
+    return searchThreads(this.db, query, limit);
   }
 
   /** 新增或更新轮次投影（完整持久化附件、工具活动与思考过程）。 */

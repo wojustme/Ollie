@@ -16,6 +16,7 @@ import {
   OllieError,
   type CompactionCheckpointRecord,
   type EventEnvelope,
+  type OllieCommand,
   type ProjectRecord,
   type RpcClientFrame,
   type RpcServerFrame,
@@ -23,11 +24,13 @@ import {
   type ThreadDiffView,
   type TurnArtifactFootprint,
   type WorkbenchBootstrapView,
+  type WorktreeStatusView,
 } from "@ollie/contracts";
 import { decideProjectDelete, decideProjectUpdate, decideThreadCommand } from "@ollie/core";
 import { LOCAL_OWNER_USER_ID, type ReactorJobDraft } from "@ollie/storage";
 import {
   handleAccountCommand,
+  handleAccountProbeQuery,
   handleAccountsListQuery,
   isAccountCommand,
   sortAccounts,
@@ -201,12 +204,48 @@ export function handleRpcFrame(
     }
 
     if (
+      cmd.type === "worktree.apply_to_main" ||
+      cmd.type === "worktree.commit" ||
+      cmd.type === "worktree.merge" ||
+      cmd.type === "worktree.revert_file"
+    ) {
+      void handleWorktreeLandingCommand(ctx, cmd)
+        .then((result) => {
+          emitToClient({
+            type: "res",
+            requestId: frame.requestId,
+            ok: true,
+            data: result,
+            lastEventSeq: ctx.store.getCurrentSeq(),
+          });
+        })
+        .catch((err) => {
+          const ollieErr =
+            err instanceof OllieError
+              ? err
+              : new OllieError("conflict", err instanceof Error ? err.message : String(err));
+          emitToClient({
+            type: "res",
+            requestId: frame.requestId,
+            ok: false,
+            error: {
+              code: ollieErr.code,
+              message: ollieErr.message,
+              retryable: ollieErr.retryable,
+            },
+          });
+        });
+      return;
+    }
+
+    if (
       cmd.type === "thread.create" ||
       cmd.type === "thread.switch_agent" ||
       cmd.type === "thread.assign_project" ||
       cmd.type === "thread.rename" ||
       cmd.type === "thread.delete" ||
       cmd.type === "thread.rollback_to_turn" ||
+      cmd.type === "thread.update_approval_allowlist" ||
       cmd.type === "turn.submit" ||
       cmd.type === "turn.steer" ||
       cmd.type === "turn.mark_started" ||
@@ -377,6 +416,7 @@ function handleQueryFrame(
       bots: [],
       checkpoints,
       accounts: sortAccounts(ctx.state.accounts.values()),
+      worktrees: [...ctx.state.worktrees.values()],
     };
     emitToClient({
       type: "res",
@@ -415,7 +455,15 @@ function handleQueryFrame(
     const checkpoints = (ctx.state.checkpointsByThread.get(query.threadId) ?? []).filter(
       (c) => c.status === "active",
     );
-    const detail: ThreadDetailView = { thread, turns, footprints, pendingApprovals, checkpoints };
+    const worktree = thread.worktreeId ? ctx.state.worktrees.get(thread.worktreeId) ?? null : null;
+    const detail: ThreadDetailView = {
+      thread,
+      turns,
+      footprints,
+      pendingApprovals,
+      checkpoints,
+      worktree,
+    };
     emitToClient({
       type: "res",
       requestId: frame.requestId,
@@ -455,6 +503,49 @@ function handleQueryFrame(
 
   if (query.type === "accounts.list") {
     handleAccountsListQuery(ctx, frame.requestId, query, currentSeq, emitToClient);
+    return;
+  }
+
+  if (query.type === "account.probe") {
+    handleAccountProbeQuery(ctx, frame.requestId, query, currentSeq, emitToClient);
+    return;
+  }
+
+  if (query.type === "search.threads") {
+    const hits = ctx.store.searchThreads(query.query, query.limit ?? 25);
+    emitToClient({
+      type: "res",
+      requestId: frame.requestId,
+      ok: true,
+      lastEventSeq: currentSeq,
+      data: hits,
+    });
+    return;
+  }
+
+  if (query.type === "worktree.status") {
+    void resolveWorktreeStatusQuery(ctx, query.threadId)
+      .then((statusView) => {
+        emitToClient({
+          type: "res",
+          requestId: frame.requestId,
+          ok: true,
+          lastEventSeq: ctx.store.getCurrentSeq(),
+          data: statusView,
+        });
+      })
+      .catch((err) => {
+        emitToClient({
+          type: "res",
+          requestId: frame.requestId,
+          ok: false,
+          error: {
+            code: err instanceof OllieError ? err.code : "internal_error",
+            message: err instanceof Error ? err.message : String(err),
+            retryable: false,
+          },
+        });
+      });
     return;
   }
 
@@ -555,6 +646,184 @@ async function resolveThreadDiffQuery(
     toRef,
     files: [...files],
   };
+}
+
+/**
+ * 查询会话绑定 Git Worktree（或项目目录）的实时分支、脏文件与领先/落后提交状态。
+ */
+async function resolveWorktreeStatusQuery(
+  ctx: DaemonRuntimeContext,
+  threadId: string,
+): Promise<WorktreeStatusView> {
+  const thread = ctx.state.threads.get(threadId);
+  if (!thread) {
+    throw new OllieError("not_found", `Thread ${threadId} not found`);
+  }
+  if (!thread.projectId) {
+    return {
+      worktree: null,
+      branchName: null,
+      dirtyFiles: 0,
+      aheadCount: 0,
+      behindCount: 0,
+      hasChanges: false,
+    };
+  }
+  const project = ctx.state.projects.get(thread.projectId);
+  if (!project) {
+    throw new OllieError("not_found", `Project ${thread.projectId} not found`);
+  }
+
+  const worktree = thread.worktreeId ? ctx.state.worktrees.get(thread.worktreeId) ?? null : null;
+  const workspacePath = worktree?.path ?? project.repoRootPath;
+  const isGit = await ctx.workspace.isGitRepository(workspacePath);
+  if (!isGit) {
+    return {
+      worktree,
+      branchName: worktree?.branchName ?? null,
+      dirtyFiles: 0,
+      aheadCount: 0,
+      behindCount: 0,
+      hasChanges: false,
+    };
+  }
+
+  const baseRef = worktree?.baseCommitSha ?? (await ctx.workspace.getHeadCommitSha(project.repoRootPath));
+  const status = await ctx.workspace.getWorktreeStatus({ workspacePath, baseRef });
+
+  if (worktree) {
+    const updated = {
+      ...worktree,
+      headCommitSha: status.headCommitSha ?? worktree.headCommitSha,
+      dirtyFiles: status.dirtyFiles,
+      aheadCount: status.aheadCount,
+      behindCount: status.behindCount,
+      updatedAt: new Date().toISOString(),
+    };
+    ctx.state.worktrees.set(worktree.worktreeId, updated);
+    ctx.store.upsertWorktree(updated);
+    return {
+      worktree: updated,
+      branchName: status.branchName ?? updated.branchName,
+      dirtyFiles: status.dirtyFiles,
+      aheadCount: status.aheadCount,
+      behindCount: status.behindCount,
+      hasChanges: status.hasChanges,
+    };
+  }
+
+  return {
+    worktree: null,
+    branchName: status.branchName,
+    dirtyFiles: status.dirtyFiles,
+    aheadCount: status.aheadCount,
+    behindCount: status.behindCount,
+    hasChanges: status.hasChanges,
+  };
+}
+
+/**
+ * 执行隔离 Worktree 代码落地命令（Apply Patch 到主工作区 / Commit / Merge / 单文件 Revert）。
+ */
+async function handleWorktreeLandingCommand(
+  ctx: DaemonRuntimeContext,
+  cmd: Extract<
+    OllieCommand,
+    | { type: "worktree.apply_to_main" }
+    | { type: "worktree.commit" }
+    | { type: "worktree.merge" }
+    | { type: "worktree.revert_file" }
+  >,
+): Promise<Record<string, unknown>> {
+  const thread = ctx.state.threads.get(cmd.threadId);
+  if (!thread) {
+    throw new OllieError("not_found", `Thread ${cmd.threadId} not found`);
+  }
+  if (thread.runningTurnId) {
+    throw new OllieError("conflict", "Cannot modify worktree while a turn is running");
+  }
+  if (!thread.projectId) {
+    throw new OllieError("invalid_input", "Scratch thread is not bound to a Git project");
+  }
+  const project = ctx.state.projects.get(thread.projectId);
+  if (!project) {
+    throw new OllieError("not_found", `Project ${thread.projectId} not found`);
+  }
+  const worktree = thread.worktreeId ? ctx.state.worktrees.get(thread.worktreeId) ?? null : null;
+  const workspacePath = worktree?.path ?? project.repoRootPath;
+
+  if (cmd.type === "worktree.apply_to_main") {
+    if (!worktree) {
+      throw new OllieError("invalid_input", "Thread does not have an isolated worktree to apply");
+    }
+    const result = await ctx.workspace.applyWorktreeToMain({
+      repoRootPath: project.repoRootPath,
+      worktreePath: worktree.path,
+      baseRef: worktree.baseCommitSha,
+    });
+    return { ok: true, action: "apply_to_main", ...result };
+  }
+
+  if (cmd.type === "worktree.commit") {
+    const result = await ctx.workspace.commitWorktreeChanges({
+      worktreePath: workspacePath,
+      message: cmd.message,
+    });
+    if (worktree) {
+      const updated = {
+        ...worktree,
+        headCommitSha: result.commitSha,
+        dirtyFiles: 0,
+        updatedAt: new Date().toISOString(),
+      };
+      ctx.state.worktrees.set(worktree.worktreeId, updated);
+      ctx.store.upsertWorktree(updated);
+    }
+    return { ok: true, action: "commit", ...result };
+  }
+
+  if (cmd.type === "worktree.merge") {
+    if (!worktree) {
+      throw new OllieError("invalid_input", "Thread does not have an isolated worktree branch to merge");
+    }
+    // 若 worktree 仍有未提交变更，拒绝静默丢弃并提示先 Commit 或 Apply
+    const wtStatus = await ctx.workspace.getWorktreeStatus({
+      workspacePath: worktree.path,
+      baseRef: worktree.baseCommitSha,
+    });
+    if (wtStatus.dirtyFiles > 0) {
+      throw new OllieError(
+        "conflict",
+        `Worktree has ${wtStatus.dirtyFiles} uncommitted file(s). Commit them before merging.`,
+      );
+    }
+    const result = await ctx.workspace.mergeWorktreeBranch({
+      repoRootPath: project.repoRootPath,
+      branchName: worktree.branchName,
+      ...(cmd.strategy ? { strategy: cmd.strategy } : {}),
+    });
+    return { ok: true, action: "merge", ...result };
+  }
+
+  // `worktree.revert_file`：将单个文件恢复至指定轮次执行前快照或线程基线
+  const turns = (ctx.state.turnsByThread.get(cmd.threadId) ?? []).filter(
+    (t) => t.state !== "discarded",
+  );
+  let targetRef: string | null = null;
+  if (cmd.targetTurnSeq !== undefined) {
+    targetRef = turns.find((t) => t.seq === cmd.targetTurnSeq)?.preGitRef ?? null;
+  } else {
+    targetRef = turns.find((t) => t.preGitRef)?.preGitRef ?? worktree?.baseCommitSha ?? "HEAD";
+  }
+  if (!targetRef) {
+    throw new OllieError("not_found", "No baseline Git snapshot ref available for file revert");
+  }
+  const result = await ctx.workspace.revertFileToRef({
+    workspacePath,
+    targetRef,
+    filePath: cmd.filePath,
+  });
+  return { ok: true, operation: "revert_file", ...result };
 }
 
 /**

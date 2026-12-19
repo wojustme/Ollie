@@ -208,6 +208,8 @@ export interface WorktreeRecord {
   baseCommitSha: string;
   headCommitSha: string;
   dirtyFiles: number;
+  aheadCount?: number;
+  behindCount?: number;
   status: "active" | "archived" | "cleaned";
   createdAt: string;
   updatedAt: string;
@@ -241,6 +243,8 @@ export interface ThreadRecord {
   nativeSessionRef: string | null;
   /** 原生会话亲和签名 `sha256(agentId, accountId, workspaceScope, historyEpoch, policyHash)`。 */
   nativeSessionKey: string | null;
+  /** 会话级工具/命令自动审批白名单模式（如 `bash:pnpm test*`、`read:*`）。 */
+  approvalAllowlist?: string[];
   version: number;
   createdBy: string;
   createdAt: string;
@@ -419,6 +423,28 @@ export interface AgentAccountRecord {
   status: AgentAccountStatus;
   cooldownUntil: string | null;
   priority: number;
+  updatedAt: string;
+}
+
+/** BYOS 账号实时鉴权探测结果（`account.probe` 查询返回项）。 */
+export interface AccountProbeResult {
+  accountId: string;
+  agentId: AgentId;
+  status: AgentAccountStatus;
+  authenticated: boolean;
+  detail: string;
+  checkedAt: string;
+}
+
+/** 跨会话全文搜索命中记录（`search.threads` 查询返回项）。 */
+export interface ThreadSearchHit {
+  threadId: string;
+  projectId: string | null;
+  threadTitle: string;
+  turnId: string | null;
+  turnSeq: number | null;
+  snippet: string;
+  matchedIn: "title" | "prompt" | "answer" | "footprint";
   updatedAt: string;
 }
 
