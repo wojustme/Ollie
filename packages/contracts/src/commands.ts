@@ -8,6 +8,7 @@
  */
 
 import type {
+  AgentAccountStatus,
   AgentId,
   AmbientMessage,
   ApprovalPolicy,
@@ -229,6 +230,32 @@ export type OllieCommand =
       projectId: string;
       threadId?: string | null;
       autoClaimedRule?: string | null;
+    }
+  /** 注册 BYOS 多账号池凭据实例（省略 `isolatedHomePath` 时由守护进程自动创建隔离 HOME 目录）。 */
+  | {
+      type: "account.register";
+      accountId: string;
+      agentId: AgentId;
+      label: string;
+      isolatedHomePath?: string;
+      priority?: number;
+      status?: AgentAccountStatus;
+      cooldownUntil?: string | null;
+    }
+  /** 更新已有 BYOS 账号配置、健康/禁用状态或 429 冷却恢复时间。 */
+  | {
+      type: "account.update";
+      accountId: string;
+      label?: string;
+      isolatedHomePath?: string;
+      priority?: number;
+      status?: AgentAccountStatus;
+      cooldownUntil?: string | null;
+    }
+  /** 从 BYOS 账号池移除指定账号记录（不自动删除宿主机磁盘上的凭据目录）。 */
+  | {
+      type: "account.delete";
+      accountId: string;
     };
 
 /** 已提交命令的幂等回执（持久化在 `command_receipts` 表中，供重复请求原样返回）。 */

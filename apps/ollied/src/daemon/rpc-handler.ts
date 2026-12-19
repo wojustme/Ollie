@@ -26,6 +26,12 @@ import {
 } from "@ollie/contracts";
 import { decideProjectDelete, decideProjectUpdate, decideThreadCommand } from "@ollie/core";
 import { LOCAL_OWNER_USER_ID, type ReactorJobDraft } from "@ollie/storage";
+import {
+  handleAccountCommand,
+  handleAccountsListQuery,
+  isAccountCommand,
+  sortAccounts,
+} from "./account-handler.ts";
 import type { ApprovalGate } from "./approval-gate.ts";
 import { maybeBuildCompactionJobDraft } from "./compaction-worker.ts";
 import { applyMemoryProjections, persistEventProjections } from "./projections.ts";
@@ -69,6 +75,11 @@ export function handleRpcFrame(
   try {
     const actorUserId = frame.envelope.actorUserId || LOCAL_OWNER_USER_ID;
     const cmd = frame.envelope.command;
+
+    if (isAccountCommand(cmd)) {
+      handleAccountCommand(ctx, frame, cmd, actorUserId, now, emitToClient);
+      return;
+    }
 
     if (cmd.type === "project.create") {
       const project: ProjectRecord = {
@@ -359,6 +370,7 @@ function handleQueryFrame(
       pendingApprovals: [...ctx.state.pendingApprovals.values()],
       bots: [],
       checkpoints,
+      accounts: sortAccounts(ctx.state.accounts.values()),
     };
     emitToClient({
       type: "res",
@@ -432,6 +444,11 @@ function handleQueryFrame(
       lastEventSeq: currentSeq,
       data: [],
     });
+    return;
+  }
+
+  if (query.type === "accounts.list") {
+    handleAccountsListQuery(ctx, frame.requestId, query, currentSeq, emitToClient);
     return;
   }
 

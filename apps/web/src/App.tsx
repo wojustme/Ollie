@@ -10,6 +10,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AgentId } from "@ollie/contracts";
 import {
+  AccountsModal,
   ApprovalCard,
   CreateProjectModal,
   ProjectSettingsModal,
@@ -44,6 +45,7 @@ export function App() {
   const [composerText, setComposerText] = useState("");
   const [showCreateProjectModal, setShowCreateProjectModal] = useState(false);
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
+  const [showAccountsModal, setShowAccountsModal] = useState(false);
 
   // 零摩擦 Scratch 草稿态（未创建会话前）的 Agent / 模型 / 推理档位 / 模式偏好
   const [draftAgentId, setDraftAgentId] = useState<AgentId | null>(null);
@@ -67,6 +69,7 @@ export function App() {
   const projects = [...store.projects.values()];
   const threads = [...store.threads.values()];
   const pendingApprovals = [...store.pendingApprovals.values()];
+  const accounts = [...store.accounts.values()];
   const activeThread = store.activeThreadId ? store.threads.get(store.activeThreadId) ?? null : null;
   const activeProject = activeThread?.projectId
     ? store.projects.get(activeThread.projectId) ?? null
@@ -175,7 +178,7 @@ export function App() {
   // 全局 `Cmd/Ctrl + N` 快速新建 Scratch 会话（在弹窗或行内重命名激活时让路）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (showCreateProjectModal || editingProjectId) return;
+      if (showCreateProjectModal || editingProjectId || showAccountsModal) return;
       if (e.target instanceof HTMLElement && e.target.closest(".thread-rename-form")) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
@@ -211,7 +214,9 @@ export function App() {
         threads={threads}
         activeThreadId={activeThread?.threadId ?? null}
         displayedDoctorAgents={displayedDoctorAgents}
+        accounts={accounts}
         onCollapse={() => setSidebarCollapsed(true)}
+        onOpenAccounts={() => setShowAccountsModal(true)}
         onSelectThread={(id) => void cmds.selectThread(id)}
         onCreateThread={(projectId) => void cmds.handleCreateThread(projectId)}
         onRenameThread={cmds.handleRenameThread}
@@ -235,6 +240,8 @@ export function App() {
           activeTab={activeTab}
           onSelectTab={setActiveTab}
           pendingApprovalsCount={pendingApprovals.length}
+          accountsCount={accounts.length}
+          onOpenAccounts={() => setShowAccountsModal(true)}
         />
 
         {conn.errorBanner && (
@@ -362,6 +369,18 @@ export function App() {
         onClose={() => setEditingProjectId(null)}
         onSave={cmds.handleSaveProjectSettings}
         onDelete={cmds.handleDeleteProject}
+      />
+
+      <AccountsModal
+        open={showAccountsModal}
+        accounts={accounts}
+        agents={agentItems}
+        registering={cmds.registeringAccount}
+        busyAccountId={cmds.busyAccountId}
+        onClose={() => setShowAccountsModal(false)}
+        onRegister={cmds.handleRegisterAccount}
+        onUpdate={cmds.handleUpdateAccount}
+        onDelete={cmds.handleDeleteAccount}
       />
     </div>
   );

@@ -11,6 +11,7 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { OllieRpcWebSocketClient } from "@ollie/client";
+import { runAccountsCliCommand } from "./accounts-cli.ts";
 import { parseOllieCliArgs } from "./cli-router.ts";
 import {
   ensureDaemonRunning,
@@ -45,6 +46,9 @@ export async function runOllieCli(argv = process.argv.slice(2)): Promise<number>
         "  ollie web [dir]          Ensure ollied is running and open Local Web workbench",
         "  ollie start [--foreground] [--port <port>]",
         "  ollie stop | restart | status | logs",
+        "  ollie accounts list [--agent <id>] [--json]",
+        "  ollie accounts add <agentId> [label] [--id <id>] [--home <path>] [--priority <n>]",
+        "  ollie accounts remove <accountId>",
         "  ollie doctor             Detect local Git, SQLite, and 5 CLI agents (codex, claude, traex, antigravity, dsh)",
         "",
         "Options (TUI mode):",
@@ -72,6 +76,11 @@ export async function runOllieCli(argv = process.argv.slice(2)): Promise<number>
       process.stdout.write(`  - ${p.displayName} (${p.agentId}): ${badge}\n`);
     }
     return 0;
+  }
+
+  // `ollie accounts list | add | remove`：严格经 WS RPC 管理 BYOS 多账号池
+  if (route.mode === "accounts") {
+    return runAccountsCliCommand(route);
   }
 
   // 守护进程生命周期子命令：start / stop / restart / status / logs

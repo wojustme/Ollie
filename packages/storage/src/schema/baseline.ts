@@ -235,6 +235,19 @@ CREATE TABLE IF NOT EXISTS ambient_messages (
   PRIMARY KEY (bot_id, external_chat_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_ambient_window ON ambient_messages(bot_id, external_chat_id, external_thread_id, sent_at);
+
+CREATE TABLE IF NOT EXISTS agent_accounts (
+  account_id         TEXT PRIMARY KEY,
+  agent_id           TEXT NOT NULL,
+  label              TEXT NOT NULL,
+  isolated_home_path TEXT NOT NULL,
+  status             TEXT NOT NULL DEFAULT 'healthy',
+  cooldown_until     TEXT,
+  priority           INTEGER NOT NULL DEFAULT 100,
+  updated_at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_accounts_agent_priority
+  ON agent_accounts(agent_id, priority, account_id);
 `;
 
 /**

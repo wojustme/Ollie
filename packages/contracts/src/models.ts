@@ -404,13 +404,19 @@ export interface ChannelBindingRecord {
   updatedAt: string;
 }
 
+/** BYOS 账号池实例健康与调度状态。 */
+export const AGENT_ACCOUNT_STATUSES = ["healthy", "cooldown", "auth_expired", "disabled"] as const;
+
+/** BYOS 账号状态联合类型。 */
+export type AgentAccountStatus = (typeof AGENT_ACCOUNT_STATUSES)[number];
+
 /** BYOS（Bring Your Own Subscription）CLI 账号池实例记录，用于隔离 HOME 与 429 冷却轮换。 */
 export interface AgentAccountRecord {
   accountId: string;
   agentId: AgentId;
   label: string;
   isolatedHomePath: string;
-  status: "healthy" | "cooldown" | "auth_expired" | "disabled";
+  status: AgentAccountStatus;
   cooldownUntil: string | null;
   priority: number;
   updatedAt: string;

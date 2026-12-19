@@ -10,6 +10,7 @@
  */
 
 import type {
+  AgentAccountRecord,
   ApprovalRecord,
   CommandEnvelope,
   CompactionCheckpointRecord,
@@ -29,11 +30,17 @@ import type {
 import {
   buildApprovalDecisionCommand,
   buildCancelTurnCommand,
+  buildDeleteAccountCommand,
   buildInputCommand,
+  buildRegisterAccountCommand,
   buildSubscribeFrame,
+  buildUpdateAccountCommand,
   type BuildApprovalDecisionCommandOptions,
   type BuildCancelTurnCommandOptions,
+  type BuildDeleteAccountCommandOptions,
   type BuildInputCommandOptions,
+  type BuildRegisterAccountCommandOptions,
+  type BuildUpdateAccountCommandOptions,
 } from "./command-builders.ts";
 
 /**
@@ -55,6 +62,7 @@ export class OllieClientSyncStore {
   readonly pendingApprovals = new Map<string, ApprovalRecord>();
   readonly checkpointsByThread = new Map<string, CompactionCheckpointRecord[]>();
   readonly toolActivitiesByTurn = new Map<string, TurnToolActivity[]>();
+  readonly accounts = new Map<string, AgentAccountRecord>();
   activeThreadId: string | null = null;
   private readonly listeners = new Set<() => void>();
 
@@ -118,6 +126,12 @@ export class OllieClientSyncStore {
         this.checkpointsByThread.set(ckpt.threadId, list);
       }
     }
+    if (view.accounts) {
+      this.accounts.clear();
+      for (const account of view.accounts) {
+        this.accounts.set(account.accountId, account);
+      }
+    }
     if (!this.activeThreadId || !this.threads.has(this.activeThreadId)) {
       this.activeThreadId = view.recentThreads[0]?.threadId ?? null;
     }
@@ -153,6 +167,15 @@ export class OllieClientSyncStore {
     this.notify();
   }
 
+  /** 用 `accounts.list` 查询返回的全量 BYOS 账号快照替换本地投影并通知订阅者。 */
+  applyAccountsList(accounts: readonly AgentAccountRecord[]): void {
+    this.accounts.clear();
+    for (const account of accounts) {
+      this.accounts.set(account.accountId, account);
+    }
+    this.notify();
+  }
+
   /** 构造携带当前 `lastSeenSeq` 的 `sub` 订阅帧，用于建连或重连后的增量事件补推。 */
   buildSubscribeFrame(requestId: string, scopes: string[] = ["workbench"]): RpcClientFrame {
     return buildSubscribeFrame(this.cursorSeq, requestId, scopes);
@@ -183,6 +206,27 @@ export class OllieClientSyncStore {
     options: BuildApprovalDecisionCommandOptions,
   ): CommandEnvelope<OllieCommand> {
     return buildApprovalDecisionCommand(options);
+  }
+
+  /** 构造 BYOS 账号注册命令（`account.register`）。 */
+  buildRegisterAccountCommand(
+    options: BuildRegisterAccountCommandOptions,
+  ): CommandEnvelope<Extract<OllieCommand, { type: "account.register" }>> {
+    return buildRegisterAccountCommand(options);
+  }
+
+  /** 构造 BYOS 账号更新命令（`account.update`）。 */
+  buildUpdateAccountCommand(
+    options: BuildUpdateAccountCommandOptions,
+  ): CommandEnvelope<Extract<OllieCommand, { type: "account.update" }>> {
+    return buildUpdateAccountCommand(options);
+  }
+
+  /** 构造 BYOS 账号删除命令（`account.delete`）。 */
+  buildDeleteAccountCommand(
+    options: BuildDeleteAccountCommandOptions,
+  ): CommandEnvelope<Extract<OllieCommand, { type: "account.delete" }>> {
+    return buildDeleteAccountCommand(options);
   }
 
   /**
@@ -539,6 +583,15 @@ export class OllieClientSyncStore {
         }
         break;
       }
+
+      case "account.registered":
+      case "account.updated":
+        this.accounts.set(event.account.accountId, event.account);
+        break;
+
+      case "account.deleted":
+        this.accounts.delete(event.accountId);
+        break;
 
       default:
         break;

@@ -20,6 +20,7 @@ import {
   CodeIcon,
   FolderGitIcon,
   GitCompareIcon,
+  KeyRoundIcon,
   MessageSquareIcon,
   PanelLeftIcon,
   ShieldAlertIcon,
@@ -45,6 +46,8 @@ export interface WorkbenchHeaderProps {
   activeTab: WorkbenchTab;
   onSelectTab: (tab: WorkbenchTab) => void;
   pendingApprovalsCount: number;
+  accountsCount: number;
+  onOpenAccounts: () => void;
 }
 
 export function WorkbenchHeader({
@@ -61,6 +64,8 @@ export function WorkbenchHeader({
   activeTab,
   onSelectTab,
   pendingApprovalsCount,
+  accountsCount,
+  onOpenAccounts,
 }: WorkbenchHeaderProps) {
   return (
     <header className="main-header">
@@ -157,6 +162,17 @@ export function WorkbenchHeader({
             </button>
           </div>
         )}
+
+        <button
+          type="button"
+          className="header-accounts-btn"
+          onClick={onOpenAccounts}
+          title="Manage BYOS agent accounts"
+        >
+          <KeyRoundIcon size={13} />
+          <span>Accounts</span>
+          {accountsCount > 0 && <span className="tab-count">{accountsCount}</span>}
+        </button>
 
         <div className="tabs" role="tablist" aria-label="Workbench views">
           <button

@@ -363,9 +363,25 @@ export async function executeAgentRunJob(
       }
 
       if (outcome.status === "rate_limited" && selectedAccount) {
+        const rateLimitNow = new Date().toISOString();
         const resetAt =
           outcome.rateLimitResetAt ?? new Date(Date.now() + 15 * 60 * 1000).toISOString();
-        ctx.accountPool.markRateLimited(selectedAccount.accountId, resetAt);
+        ctx.accountPool.markRateLimited(selectedAccount.accountId, resetAt, rateLimitNow);
+        // 将 429 限流冷却状态持久化回 SQLite 并通过事件流同步至在线客户端
+        if (ctx.state.accounts.has(selectedAccount.accountId)) {
+          ctx.dispatchInternalCommand(
+            {
+              type: "account.update",
+              accountId: selectedAccount.accountId,
+              status: "cooldown",
+              cooldownUntil: resetAt,
+            },
+            `rate-limit-${selectedAccount.accountId}-${turnId}-${attempt}`,
+            rateLimitNow,
+          );
+        } else {
+          ctx.store.updateAccountStatus(selectedAccount.accountId, "cooldown", resetAt, rateLimitNow);
+        }
         const nextAccount = ctx.accountPool.selectAccount(turn.agentId, null);
         if (nextAccount && nextAccount.accountId !== selectedAccount.accountId && attempt === 0) {
           selectedAccount = nextAccount;

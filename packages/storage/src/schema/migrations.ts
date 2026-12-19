@@ -38,6 +38,26 @@ export function migrateSqliteSchema(db: DatabaseSync): void {
   safeAddColumn(db, "turns", "tool_activities_json", "TEXT NOT NULL DEFAULT '[]'");
   safeAddColumn(db, "turns", "thinking_text", "TEXT NOT NULL DEFAULT ''");
 
+  // Phase 1 BYOS 多账号池持久化表幂等迁移（兼容存量未建该表的旧库与缺列旧表）
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS agent_accounts (
+      account_id         TEXT PRIMARY KEY,
+      agent_id           TEXT NOT NULL,
+      label              TEXT NOT NULL,
+      isolated_home_path TEXT NOT NULL,
+      status             TEXT NOT NULL DEFAULT 'healthy',
+      cooldown_until     TEXT,
+      priority           INTEGER NOT NULL DEFAULT 100,
+      updated_at         TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_agent_accounts_agent_priority
+      ON agent_accounts(agent_id, priority, account_id);
+  `);
+  safeAddColumn(db, "agent_accounts", "status", "TEXT NOT NULL DEFAULT 'healthy'");
+  safeAddColumn(db, "agent_accounts", "cooldown_until", "TEXT");
+  safeAddColumn(db, "agent_accounts", "priority", "INTEGER NOT NULL DEFAULT 100");
+  safeAddColumn(db, "agent_accounts", "updated_at", "TEXT NOT NULL DEFAULT ''");
+
   // 放宽早期旧库 `threads.project_id` 的 NOT NULL 约束以支持无项目 Scratch 会话
   const threadCols = db.prepare("PRAGMA table_info(threads)").all() as {
     name: string;

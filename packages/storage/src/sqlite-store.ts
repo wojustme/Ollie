@@ -9,6 +9,9 @@
 
 import { DatabaseSync } from "node:sqlite";
 import type {
+  AgentAccountRecord,
+  AgentAccountStatus,
+  AgentId,
   ApprovalRecord,
   CompactionCheckpointRecord,
   DomainEvent,
@@ -23,6 +26,13 @@ import type {
   UserRecord,
   WorktreeRecord,
 } from "@ollie/contracts";
+import {
+  deleteAccount,
+  getAccount,
+  listAccounts,
+  updateAccountStatus,
+  upsertAccount,
+} from "./repositories/account-repo.ts";
 import {
   appendEphemeralEvent,
   commitDecision,
@@ -144,6 +154,41 @@ export class SqliteStateStore {
   /** 加载全部 Git Worktree 实例池记录。 */
   listWorktrees(): WorktreeRecord[] {
     return listWorktrees(this.db);
+  }
+
+  // ---------------------------------------------------------------------------
+  // BYOS 多账号池持久化
+  // ---------------------------------------------------------------------------
+
+  /** 新增或更新 BYOS 账号投影记录。 */
+  upsertAccount(account: AgentAccountRecord, db: DatabaseSync = this.db): void {
+    upsertAccount(db, account);
+  }
+
+  /** 按 ID 查询单条 BYOS 账号记录。 */
+  getAccount(accountId: string): AgentAccountRecord | null {
+    return getAccount(this.db, accountId);
+  }
+
+  /** 按优先级升序加载 BYOS 账号列表（可选按 `agentId` 过滤）。 */
+  listAccounts(agentId?: AgentId): AgentAccountRecord[] {
+    return listAccounts(this.db, agentId);
+  }
+
+  /** 持久化 BYOS 账号的健康/限流冷却/禁用状态变更。 */
+  updateAccountStatus(
+    accountId: string,
+    status: AgentAccountStatus,
+    cooldownUntil: string | null,
+    updatedAt = new Date().toISOString(),
+    db: DatabaseSync = this.db,
+  ): AgentAccountRecord | null {
+    return updateAccountStatus(db, accountId, status, cooldownUntil, updatedAt);
+  }
+
+  /** 删除指定 BYOS 账号投影记录。 */
+  deleteAccount(accountId: string, db: DatabaseSync = this.db): boolean {
+    return deleteAccount(db, accountId);
   }
 
   // ---------------------------------------------------------------------------

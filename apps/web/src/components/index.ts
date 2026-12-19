@@ -118,6 +118,15 @@ export {
   type ProjectSettingsUpdatePayload,
 } from "./project/ProjectSettingsModal.tsx";
 
+/* ── BYOS 多账号池管理弹窗（Accounts） ── */
+export {
+  AccountsModal,
+  type AccountsModalAgentOption,
+  type AccountsModalProps,
+  type RegisterAccountPayload,
+  type UpdateAccountPayload,
+} from "./accounts/AccountsModal.tsx";
+
 /* ── 统一线性图标库（Icons） ── */
 export {
   ArchiveIcon,
@@ -139,6 +148,7 @@ export {
   GitCompareIcon,
   HomeIcon,
   ImageIcon,
+  KeyRoundIcon,
   LayersIcon,
   Maximize2Icon,
   MessageSquareIcon,

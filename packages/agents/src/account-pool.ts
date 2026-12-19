@@ -25,16 +25,44 @@ export class ByosAccountPool {
     this.accounts.set(account.accountId, { ...account });
   }
 
-  /** 将指定账号标记为限流冷却态，直至 `cooldownUntilIso` 之后才恢复调度资格 */
-  markRateLimited(accountId: string, cooldownUntilIso: string, nowIso = new Date().toISOString()): void {
+  /** 从内存调度池移除指定 BYOS 账号记录 */
+  unregister(accountId: string): boolean {
+    return this.accounts.delete(accountId);
+  }
+
+  /** 读取单条 BYOS 账号快照（返回浅拷贝） */
+  get(accountId: string): AgentAccountRecord | null {
     const current = this.accounts.get(accountId);
-    if (!current) return;
-    this.accounts.set(accountId, {
+    return current ? { ...current } : null;
+  }
+
+  /** 按 `priority` 升序、`accountId` 字典序返回已注册的 BYOS 账号列表（可选按 `agentId` 过滤） */
+  list(agentId?: AgentId): AgentAccountRecord[] {
+    const items: AgentAccountRecord[] = [];
+    for (const acc of this.accounts.values()) {
+      if (agentId && acc.agentId !== agentId) continue;
+      items.push({ ...acc });
+    }
+    items.sort((a, b) => a.priority - b.priority || a.accountId.localeCompare(b.accountId));
+    return items;
+  }
+
+  /** 将指定账号标记为限流冷却态，直至 `cooldownUntilIso` 之后才恢复调度资格 */
+  markRateLimited(
+    accountId: string,
+    cooldownUntilIso: string,
+    nowIso = new Date().toISOString(),
+  ): AgentAccountRecord | null {
+    const current = this.accounts.get(accountId);
+    if (!current) return null;
+    const updated: AgentAccountRecord = {
       ...current,
       status: "cooldown",
       cooldownUntil: cooldownUntilIso,
       updatedAt: nowIso,
-    });
+    };
+    this.accounts.set(accountId, updated);
+    return { ...updated };
   }
 
   /**

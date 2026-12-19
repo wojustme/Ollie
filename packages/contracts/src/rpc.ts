@@ -12,6 +12,8 @@
 import type { CommandEnvelope, CommandReceipt } from "./commands.ts";
 import type { EventEnvelope } from "./events.ts";
 import type {
+  AgentAccountRecord,
+  AgentId,
   ApprovalRecord,
   BotInstanceRecord,
   CompactionCheckpointRecord,
@@ -33,7 +35,9 @@ export type OllieQuery =
   /** 列出待处理的工具权限审批单（可按项目过滤）。 */
   | { type: "approvals.list_pending"; projectId?: string }
   /** 列出已注册的多 Bot 实例状态（Phase 2）。 */
-  | { type: "bots.list" };
+  | { type: "bots.list" }
+  /** 列出已注册的 BYOS 多账号池实例（可选按 `agentId` 过滤）。 */
+  | { type: "accounts.list"; agentId?: AgentId };
 
 /** 工作台初始化引导视图（`workbench.bootstrap` 查询返回载荷）。 */
 export interface WorkbenchBootstrapView {
@@ -45,6 +49,8 @@ export interface WorkbenchBootstrapView {
   bots: BotInstanceRecord[];
   /** 可选：各会话当前活跃的 Cold L1 压缩检查点列表。 */
   checkpoints?: CompactionCheckpointRecord[];
+  /** 可选：已持久化的 BYOS 多账号池实例列表（向后兼容旧调用方）。 */
+  accounts?: AgentAccountRecord[];
 }
 
 /** 单个会话详情读模型视图（`thread.get` 查询返回载荷）。 */

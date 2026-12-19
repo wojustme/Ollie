@@ -12,13 +12,14 @@
 
 import { useMemo, useState } from "react";
 import type { RpcConnectionState } from "@ollie/client";
-import type { ProjectRecord, ThreadRecord } from "@ollie/contracts";
+import type { AgentAccountRecord, ProjectRecord, ThreadRecord } from "@ollie/contracts";
 import {
   AgentAvatar,
   CheckIcon,
   ChevronDownIcon,
   ChevronUpIcon,
   FolderGitIcon,
+  KeyRoundIcon,
   MessageSquareIcon,
   PanelLeftIcon,
   PencilIcon,
@@ -46,8 +47,12 @@ export interface WorkbenchSidebarProps {
   activeThreadId: string | null;
   /** 按规范顺序补齐后的 5 大内置 CLI Agent 状态列表。 */
   displayedDoctorAgents: readonly DoctorAgentEntry[];
+  /** 已持久化的 BYOS 账号池列表。 */
+  accounts: readonly AgentAccountRecord[];
   /** 折叠侧栏回调。 */
   onCollapse: () => void;
+  /** 打开 BYOS 账号池管理弹窗。 */
+  onOpenAccounts: () => void;
   /** 选中并切换会话回调。 */
   onSelectThread: (threadId: string) => void;
   /** 创建会话回调（`projectId === null` 表示 Scratch 草稿会话）。 */
@@ -70,7 +75,9 @@ export function WorkbenchSidebar({
   threads,
   activeThreadId,
   displayedDoctorAgents,
+  accounts,
   onCollapse,
+  onOpenAccounts,
   onSelectThread,
   onCreateThread,
   onRenameThread,
@@ -89,6 +96,15 @@ export function WorkbenchSidebar({
   const [deletingThreadId, setDeletingThreadId] = useState<string | null>(null);
 
   const readyAgentsCount = displayedDoctorAgents.filter((a) => a.installed).length;
+  const activeCooldownCount = useMemo(() => {
+    const nowMs = Date.now();
+    return accounts.filter(
+      (acc) =>
+        acc.status === "cooldown" &&
+        acc.cooldownUntil &&
+        Date.parse(acc.cooldownUntil) > nowMs,
+    ).length;
+  }, [accounts]);
   const normalizedQuery = sidebarQuery.trim().toLowerCase();
 
   // Scratch 会话过滤：仅展示未绑定项目的会话
@@ -494,23 +510,44 @@ export function WorkbenchSidebar({
           </div>
         )}
 
-        <button
-          type="button"
-          className="sidebar-status-trigger"
-          aria-expanded={showAgentStatusDrawer}
-          onClick={() => setShowAgentStatusDrawer((v) => !v)}
-        >
-          <span className="sidebar-status-left">
-            <span className={`status-dot ${connState}`} />
-            <span className="sidebar-status-label">{profileLabel}</span>
-          </span>
-          <span className="sidebar-status-right">
-            <span>
-              {readyAgentsCount}/{displayedDoctorAgents.length} agents
+        <div className="sidebar-footer-stack">
+          <button
+            type="button"
+            className="sidebar-accounts-btn"
+            onClick={onOpenAccounts}
+            title="Manage BYOS multi-account pool and cooldown rotation"
+          >
+            <span className="sidebar-accounts-left">
+              <KeyRoundIcon size={13} />
+              <span>BYOS Accounts</span>
             </span>
-            {showAgentStatusDrawer ? <ChevronDownIcon size={13} /> : <ChevronUpIcon size={13} />}
-          </span>
-        </button>
+            <span
+              className={`sidebar-accounts-badge ${activeCooldownCount > 0 ? "has-cooldown" : ""}`}
+            >
+              {activeCooldownCount > 0
+                ? `${activeCooldownCount} cooldown`
+                : `${accounts.length}`}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="sidebar-status-trigger"
+            aria-expanded={showAgentStatusDrawer}
+            onClick={() => setShowAgentStatusDrawer((v) => !v)}
+          >
+            <span className="sidebar-status-left">
+              <span className={`status-dot ${connState}`} />
+              <span className="sidebar-status-label">{profileLabel}</span>
+            </span>
+            <span className="sidebar-status-right">
+              <span>
+                {readyAgentsCount}/{displayedDoctorAgents.length} agents
+              </span>
+              {showAgentStatusDrawer ? <ChevronDownIcon size={13} /> : <ChevronUpIcon size={13} />}
+            </span>
+          </button>
+        </div>
       </div>
     </aside>
   );

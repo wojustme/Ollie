@@ -23,6 +23,8 @@ import type {
   CreateProjectSubmission,
   MarkdownComposerHandle,
   ProjectSettingsUpdatePayload,
+  RegisterAccountPayload,
+  UpdateAccountPayload,
 } from "../components/index.ts";
 import { randomId, type ResolvedAgentConfig } from "../workbench/helpers.ts";
 import type { DoctorAgentEntry, WorkbenchTab } from "../workbench/types.ts";
@@ -86,6 +88,8 @@ export function useWorkbenchCommands({
   const [creatingProject, setCreatingProject] = useState(false);
   const [savingProjectSettings, setSavingProjectSettings] = useState(false);
   const [deletingProject, setDeletingProject] = useState(false);
+  const [registeringAccount, setRegisteringAccount] = useState(false);
+  const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
   const [busyApprovalRef, setBusyApprovalRef] = useState<string | null>(null);
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
 
@@ -558,6 +562,81 @@ export function useWorkbenchCommands({
     }
   };
 
+  /** 注册 BYOS 多账号池凭据实例（`account.register`，由 `ollied` 自动创建隔离 HOME 目录）。 */
+  const handleRegisterAccount = async (payload: RegisterAccountPayload) => {
+    const client = clientRef.current;
+    if (!client) return;
+    const sanitizedAgent = String(payload.agentId).replace(/[^a-zA-Z0-9._-]/g, "") || "agent";
+    const accountId = payload.accountId?.trim() || randomId(`acc_${sanitizedAgent}`);
+    setRegisteringAccount(true);
+    try {
+      await client.sendCommand(
+        store.buildRegisterAccountCommand({
+          idempotencyKey: `web-acc-reg-${accountId}-${randomId("reg")}`,
+          accountId,
+          agentId: payload.agentId,
+          label: payload.label,
+          ...(payload.isolatedHomePath ? { isolatedHomePath: payload.isolatedHomePath } : {}),
+          ...(payload.priority !== undefined ? { priority: payload.priority } : {}),
+        }),
+      );
+      setErrorBanner(null);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+      throw err;
+    } finally {
+      setRegisteringAccount(false);
+    }
+  };
+
+  /** 更新 BYOS 账号启用/禁用状态或重置 429 冷却（`account.update`）。 */
+  const handleUpdateAccount = async (payload: UpdateAccountPayload) => {
+    const client = clientRef.current;
+    if (!client) return;
+    setBusyAccountId(payload.accountId);
+    try {
+      await client.sendCommand(
+        store.buildUpdateAccountCommand({
+          idempotencyKey: `web-acc-upd-${payload.accountId}-${randomId("upd")}`,
+          accountId: payload.accountId,
+          ...(payload.label !== undefined ? { label: payload.label } : {}),
+          ...(payload.priority !== undefined ? { priority: payload.priority } : {}),
+          ...(payload.status !== undefined ? { status: payload.status } : {}),
+          ...(payload.cooldownUntil !== undefined
+            ? { cooldownUntil: payload.cooldownUntil }
+            : {}),
+        }),
+      );
+      setErrorBanner(null);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+      throw err;
+    } finally {
+      setBusyAccountId((curr) => (curr === payload.accountId ? null : curr));
+    }
+  };
+
+  /** 删除 BYOS 账号记录（`account.delete`）。 */
+  const handleDeleteAccount = async (accountId: string) => {
+    const client = clientRef.current;
+    if (!client) return;
+    setBusyAccountId(accountId);
+    try {
+      await client.sendCommand(
+        store.buildDeleteAccountCommand({
+          idempotencyKey: `web-acc-del-${accountId}-${randomId("del")}`,
+          accountId,
+        }),
+      );
+      setErrorBanner(null);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+      throw err;
+    } finally {
+      setBusyAccountId((curr) => (curr === accountId ? null : curr));
+    }
+  };
+
   /** 桌面壳专属：用指定外部 IDE 打开当前绑定项目的仓库目录。 */
   const handleOpenExternalIde = async (editor: ExternalEditorId) => {
     if (!bridge || !activeProject) return;
@@ -568,12 +647,17 @@ export function useWorkbenchCommands({
     creatingProject,
     savingProjectSettings,
     deletingProject,
+    registeringAccount,
+    busyAccountId,
     busyApprovalRef,
     stoppingTurnId,
     selectThread,
     handleCreateProjectSubmit,
     handleSaveProjectSettings,
     handleDeleteProject,
+    handleRegisterAccount,
+    handleUpdateAccount,
+    handleDeleteAccount,
     handleCreateThread,
     handleRenameThread,
     handleDeleteThread,

@@ -11,11 +11,17 @@ export { OllieClientSyncStore } from "./sync-store.ts";
 export {
   buildApprovalDecisionCommand,
   buildCancelTurnCommand,
+  buildDeleteAccountCommand,
   buildInputCommand,
+  buildRegisterAccountCommand,
   buildSubscribeFrame,
+  buildUpdateAccountCommand,
   type BuildApprovalDecisionCommandOptions,
   type BuildCancelTurnCommandOptions,
+  type BuildDeleteAccountCommandOptions,
   type BuildInputCommandOptions,
+  type BuildRegisterAccountCommandOptions,
+  type BuildUpdateAccountCommandOptions,
 } from "./command-builders.ts";
 export {
   OllieRpcWebSocketClient,

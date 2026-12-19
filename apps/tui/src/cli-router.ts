@@ -9,7 +9,11 @@
  * - `help` / `version`：打印使用说明或版本号。
  */
 import { resolve } from "node:path";
-import type { AgentId } from "@ollie/contracts";
+import {
+  AGENT_ACCOUNT_STATUSES,
+  type AgentAccountStatus,
+  type AgentId,
+} from "@ollie/contracts";
 
 /**
  * `ollie` CLI 解析后的结构化路由判别联合类型。
@@ -49,6 +53,19 @@ export type CliCommandRoute =
       mode: "doctor";
     }
   | {
+      /** BYOS 多账号池管理子命令（严格通过 WS RPC 与 `ollied` 通信） */
+      mode: "accounts";
+      action: "list" | "add" | "remove";
+      agentId: AgentId | null;
+      accountId: string | null;
+      label: string | null;
+      homePath: string | null;
+      priority: number | null;
+      status: AgentAccountStatus | null;
+      serverUrl: string | null;
+      json: boolean;
+    }
+  | {
       /** 帮助文档或版本号输出模式 */
       mode: "help" | "version";
     };
@@ -73,6 +90,10 @@ export function parseOllieCliArgs(
   const first = argv[0];
   if (first === "doctor") {
     return { mode: "doctor" };
+  }
+
+  if (first === "accounts") {
+    return parseAccountsCliArgs(argv.slice(1));
   }
 
   const portIdx = argv.indexOf("--port");
@@ -122,5 +143,95 @@ export function parseOllieCliArgs(
     threadId,
     agentOverride,
     serverUrl,
+  };
+}
+
+function parseAccountsCliArgs(
+  args: readonly string[],
+): Extract<CliCommandRoute, { mode: "accounts" }> {
+  let action: "list" | "add" | "remove" = "list";
+  let startIdx = 0;
+
+  const sub = args[0];
+  if (sub === "list" || sub === "ls") {
+    action = "list";
+    startIdx = 1;
+  } else if (sub === "add" || sub === "register") {
+    action = "add";
+    startIdx = 1;
+  } else if (sub === "remove" || sub === "rm" || sub === "delete") {
+    action = "remove";
+    startIdx = 1;
+  }
+
+  let agentId: AgentId | null = null;
+  let accountId: string | null = null;
+  let label: string | null = null;
+  let homePath: string | null = null;
+  let priority: number | null = null;
+  let status: AgentAccountStatus | null = null;
+  let serverUrl: string | null = null;
+  let json = false;
+  const positionals: string[] = [];
+
+  for (let i = startIdx; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--json") {
+      json = true;
+    } else if (arg === "--agent" && args[i + 1]) {
+      agentId = args[++i]!;
+    } else if ((arg === "--id" || arg === "--account-id") && args[i + 1]) {
+      accountId = args[++i]!;
+    } else if ((arg === "--label" || arg === "--name") && args[i + 1]) {
+      label = args[++i]!;
+    } else if ((arg === "--home" || arg === "--isolated-home") && args[i + 1]) {
+      homePath = args[++i]!;
+    } else if (arg === "--priority" && args[i + 1]) {
+      const parsed = Number.parseInt(args[++i]!, 10);
+      if (Number.isFinite(parsed)) {
+        priority = parsed;
+      }
+    } else if (arg === "--status" && args[i + 1]) {
+      const rawStatus = args[++i]!;
+      if ((AGENT_ACCOUNT_STATUSES as readonly string[]).includes(rawStatus)) {
+        status = rawStatus as AgentAccountStatus;
+      }
+    } else if (arg === "--server" && args[i + 1]) {
+      serverUrl = args[++i]!;
+    } else if (!arg.startsWith("-")) {
+      positionals.push(arg);
+    }
+  }
+
+  if (action === "list") {
+    if (!agentId && positionals[0]) {
+      agentId = positionals[0]!;
+    }
+  } else if (action === "add") {
+    if (!agentId && positionals[0]) {
+      agentId = positionals[0]!;
+      if (!label && positionals[1]) {
+        label = positionals[1]!;
+      }
+    } else if (!label && positionals[0]) {
+      label = positionals[0]!;
+    }
+  } else if (action === "remove") {
+    if (!accountId && positionals[0]) {
+      accountId = positionals[0]!;
+    }
+  }
+
+  return {
+    mode: "accounts",
+    action,
+    agentId,
+    accountId,
+    label,
+    homePath,
+    priority,
+    status,
+    serverUrl,
+    json,
   };
 }

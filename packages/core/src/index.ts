@@ -14,5 +14,10 @@ export {
   planTurnContext,
   type DualModeContextPlan,
 } from "./context/context-planner.ts";
+export {
+  decideAccountDelete,
+  decideAccountRegister,
+  decideAccountUpdate,
+} from "./deciders/account-decider.ts";
 export { decideProjectDelete, decideProjectUpdate } from "./deciders/project-decider.ts";
 export { decideThreadCommand, type ThreadAggregateState } from "./deciders/thread-decider.ts";

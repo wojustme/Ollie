@@ -104,7 +104,12 @@ export class OllieDaemon {
       this.store.ensureLocalOwner();
     }
 
-    const nextApprovalSeq = hydrateStateFromStorage(this.store, this.state);
+    const nextApprovalSeq = hydrateStateFromStorage(
+      this.store,
+      this.state,
+      100,
+      this.accountPool,
+    );
     this.approvalGate.setNextShortCodeSeq(nextApprovalSeq);
     this.recoverInterruptedRuns();
 
@@ -163,6 +168,7 @@ export class OllieDaemon {
       projectsCount: this.state.projects.size,
       threadsCount: this.state.threads.size,
       worktreesCount: this.state.worktrees.size,
+      accountsCount: this.state.accounts.size,
       runningTurns,
       pendingApprovals: this.state.pendingApprovals.size,
       reactorRunning: this.reactorRunning,

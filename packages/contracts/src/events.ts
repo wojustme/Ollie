@@ -11,6 +11,7 @@
  */
 
 import type {
+  AgentAccountRecord,
   AgentId,
   AmbientMessage,
   ApprovalRecord,
@@ -215,4 +216,19 @@ export type DomainEvent =
   | {
       type: "channel.chat_bound";
       binding: ChannelBindingRecord;
+    }
+  /** BYOS 多账号池实例已注册。 */
+  | {
+      type: "account.registered";
+      account: AgentAccountRecord;
+    }
+  /** BYOS 多账号池实例配置、启用态或 429 冷却状态已更新。 */
+  | {
+      type: "account.updated";
+      account: AgentAccountRecord;
+    }
+  /** BYOS 多账号池实例已删除。 */
+  | {
+      type: "account.deleted";
+      accountId: string;
     };

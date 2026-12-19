@@ -10,6 +10,7 @@
  *    将同一批事件无副作用地投影到 `DaemonState` 内存 Map，确保内存态与 SQLite 严格同构。
  */
 
+import type { ByosAccountPool } from "@ollie/agents";
 import type { EventEnvelope, TurnRecord } from "@ollie/contracts";
 import type { SqliteStateStore } from "@ollie/storage";
 import { upsertToolActivityList, type DaemonState } from "./types.ts";
@@ -21,6 +22,7 @@ export function hydrateStateFromStorage(
   store: SqliteStateStore,
   state: DaemonState,
   initialApprovalSeq = 100,
+  accountPool?: ByosAccountPool,
 ): number {
   let nextApprovalSeq = initialApprovalSeq;
 
@@ -53,6 +55,10 @@ export function hydrateStateFromStorage(
     const list = state.checkpointsByThread.get(ckpt.threadId) ?? [];
     list.push(ckpt);
     state.checkpointsByThread.set(ckpt.threadId, list);
+  }
+  for (const account of store.listAccounts()) {
+    state.accounts.set(account.accountId, account);
+    accountPool?.register(account);
   }
 
   return nextApprovalSeq;
@@ -377,6 +383,13 @@ export function persistEventProjections(
         }
         break;
       }
+      case "account.registered":
+      case "account.updated":
+        store.upsertAccount(ev.account, db);
+        break;
+      case "account.deleted":
+        store.deleteAccount(ev.accountId, db);
+        break;
       default:
         break;
     }
@@ -391,6 +404,7 @@ export function applyMemoryProjections(
   events: readonly EventEnvelope["event"][],
   actorId: string,
   now: string,
+  accountPool?: ByosAccountPool,
 ): void {
   for (const ev of events) {
     switch (ev.type) {
@@ -682,6 +696,15 @@ export function applyMemoryProjections(
         }
         break;
       }
+      case "account.registered":
+      case "account.updated":
+        state.accounts.set(ev.account.accountId, ev.account);
+        accountPool?.register(ev.account);
+        break;
+      case "account.deleted":
+        state.accounts.delete(ev.accountId);
+        accountPool?.unregister(ev.accountId);
+        break;
       default:
         break;
     }

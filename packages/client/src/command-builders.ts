@@ -8,6 +8,7 @@
  */
 
 import type {
+  AgentAccountStatus,
   AgentId,
   CommandEnvelope,
   DecisionSurface,
@@ -46,6 +47,41 @@ export interface BuildApprovalDecisionCommandOptions {
   decision: "allowed" | "denied";
   surface: DecisionSurface;
   reason?: string;
+  now?: string;
+}
+
+/** 构造 BYOS 账号注册命令（`account.register`）的参数。 */
+export interface BuildRegisterAccountCommandOptions {
+  idempotencyKey: string;
+  actorUserId?: string;
+  accountId: string;
+  agentId: AgentId;
+  label: string;
+  isolatedHomePath?: string;
+  priority?: number;
+  status?: AgentAccountStatus;
+  cooldownUntil?: string | null;
+  now?: string;
+}
+
+/** 构造 BYOS 账号更新命令（`account.update`）的参数。 */
+export interface BuildUpdateAccountCommandOptions {
+  idempotencyKey: string;
+  actorUserId?: string;
+  accountId: string;
+  label?: string;
+  isolatedHomePath?: string;
+  priority?: number;
+  status?: AgentAccountStatus;
+  cooldownUntil?: string | null;
+  now?: string;
+}
+
+/** 构造 BYOS 账号删除命令（`account.delete`）的参数。 */
+export interface BuildDeleteAccountCommandOptions {
+  idempotencyKey: string;
+  actorUserId?: string;
+  accountId: string;
   now?: string;
 }
 
@@ -156,6 +192,72 @@ export function buildApprovalDecisionCommand(
       decision: options.decision,
       surface: options.surface,
       ...(options.reason ? { reason: options.reason } : {}),
+    },
+  };
+}
+
+/**
+ * 构造 BYOS 账号注册（`account.register`）标准命令信封。
+ */
+export function buildRegisterAccountCommand(
+  options: BuildRegisterAccountCommandOptions,
+): CommandEnvelope<Extract<OllieCommand, { type: "account.register" }>> {
+  return {
+    idempotencyKey: options.idempotencyKey,
+    actorUserId: options.actorUserId ?? "",
+    issuedAt: options.now ?? new Date().toISOString(),
+    command: {
+      type: "account.register",
+      accountId: options.accountId,
+      agentId: options.agentId,
+      label: options.label,
+      ...(options.isolatedHomePath !== undefined
+        ? { isolatedHomePath: options.isolatedHomePath }
+        : {}),
+      ...(options.priority !== undefined ? { priority: options.priority } : {}),
+      ...(options.status !== undefined ? { status: options.status } : {}),
+      ...(options.cooldownUntil !== undefined ? { cooldownUntil: options.cooldownUntil } : {}),
+    },
+  };
+}
+
+/**
+ * 构造 BYOS 账号更新（`account.update`）标准命令信封。
+ */
+export function buildUpdateAccountCommand(
+  options: BuildUpdateAccountCommandOptions,
+): CommandEnvelope<Extract<OllieCommand, { type: "account.update" }>> {
+  return {
+    idempotencyKey: options.idempotencyKey,
+    actorUserId: options.actorUserId ?? "",
+    issuedAt: options.now ?? new Date().toISOString(),
+    command: {
+      type: "account.update",
+      accountId: options.accountId,
+      ...(options.label !== undefined ? { label: options.label } : {}),
+      ...(options.isolatedHomePath !== undefined
+        ? { isolatedHomePath: options.isolatedHomePath }
+        : {}),
+      ...(options.priority !== undefined ? { priority: options.priority } : {}),
+      ...(options.status !== undefined ? { status: options.status } : {}),
+      ...(options.cooldownUntil !== undefined ? { cooldownUntil: options.cooldownUntil } : {}),
+    },
+  };
+}
+
+/**
+ * 构造 BYOS 账号删除（`account.delete`）标准命令信封。
+ */
+export function buildDeleteAccountCommand(
+  options: BuildDeleteAccountCommandOptions,
+): CommandEnvelope<Extract<OllieCommand, { type: "account.delete" }>> {
+  return {
+    idempotencyKey: options.idempotencyKey,
+    actorUserId: options.actorUserId ?? "",
+    issuedAt: options.now ?? new Date().toISOString(),
+    command: {
+      type: "account.delete",
+      accountId: options.accountId,
     },
   };
 }

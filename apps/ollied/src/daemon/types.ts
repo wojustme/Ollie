@@ -12,6 +12,7 @@ import type { AgentDriver } from "@ollie/agent-sdk";
 import type { ByosAccountPool } from "@ollie/agents";
 import type { ChannelPlugin } from "@ollie/channel-sdk";
 import type {
+  AgentAccountRecord,
   AgentId,
   ApprovalRecord,
   CompactionCheckpointRecord,
@@ -84,6 +85,7 @@ export interface DaemonState {
   readonly footprintsByTurn: Map<string, TurnArtifactFootprint>;
   readonly pendingApprovals: Map<string, ApprovalRecord>;
   readonly checkpointsByThread: Map<string, CompactionCheckpointRecord[]>;
+  readonly accounts: Map<string, AgentAccountRecord>;
   readonly channelPlugins: Map<string, ChannelPlugin>;
   readonly activeTurnExecutions: Map<string, ActiveTurnExecution>;
 }
@@ -127,6 +129,7 @@ export function createEmptyDaemonState(): DaemonState {
     footprintsByTurn: new Map(),
     pendingApprovals: new Map(),
     checkpointsByThread: new Map(),
+    accounts: new Map(),
     channelPlugins: new Map(),
     activeTurnExecutions: new Map(),
   };
