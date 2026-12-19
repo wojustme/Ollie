@@ -185,13 +185,73 @@ test("TuiWorkbenchSession supports hot agent switch, [Y] approval hotkey, Web co
     assert.equal(tui.store.turnsByThread.get(activeThreadId)?.length, 2);
     assert.match(tui.renderSnapshot(), /Follow-up submitted from Web while TUI was detached/);
 
-    // 5. Verify doctor probe lists the 2 Phase 1 built-in agents (codex & antigravity)
+    // 5. Verify doctor probe lists all 5 Phase 1 built-in agents
     const probes = await probeInstalledAgents("");
-    assert.equal(probes.length, 2);
+    assert.equal(probes.length, 5);
     assert.deepEqual(
       probes.map((p) => p.agentId).sort(),
-      ["antigravity", "codex"],
+      ["antigravity", "claude", "codex", "dsh", "traex"],
     );
+
+    // 5b. Verify TUI store handles thread.renamed, project.deleted (preserves thread as Scratch), and thread.deleted
+    daemon.handleRpcFrame(
+      {
+        type: "cmd",
+        requestId: "tui-rename-th",
+        envelope: {
+          idempotencyKey: "idem-tui-rename-th",
+          actorUserId: "",
+          issuedAt: "2026-12-19T09:02:10Z",
+          command: {
+            type: "thread.rename",
+            threadId: activeThreadId,
+            title: "Token Race — Fixed",
+          },
+        },
+      },
+      () => {},
+    );
+    assert.equal(tui.store.threads.get(activeThreadId)?.title, "Token Race — Fixed");
+
+    daemon.handleRpcFrame(
+      {
+        type: "cmd",
+        requestId: "tui-del-prj",
+        envelope: {
+          idempotencyKey: "idem-tui-del-prj",
+          actorUserId: "",
+          issuedAt: "2026-12-19T09:02:15Z",
+          command: {
+            type: "project.delete",
+            projectId: "prj_core",
+          },
+        },
+      },
+      () => {},
+    );
+    assert.equal(tui.store.projects.has("prj_core"), false);
+    assert.equal(tui.store.threads.get(activeThreadId)?.projectId, null);
+    assert.match(tui.renderSnapshot(), /repo=unbound/);
+
+    daemon.handleRpcFrame(
+      {
+        type: "cmd",
+        requestId: "tui-del-th",
+        envelope: {
+          idempotencyKey: "idem-tui-del-th",
+          actorUserId: "",
+          issuedAt: "2026-12-19T09:02:20Z",
+          command: {
+            type: "thread.delete",
+            threadId: activeThreadId,
+          },
+        },
+      },
+      () => {},
+    );
+    assert.equal(tui.store.threads.has(activeThreadId), false);
+    assert.equal(tui.store.activeThreadId, null);
+    assert.match(tui.renderSnapshot(), /No active thread/);
 
     // 6. Verify Ink Markdown & Diff render helpers
     const segments = parseStreamingMarkdownBlocks("# Summary\nFixed race:\n```ts\nconst ok = true;\n```");

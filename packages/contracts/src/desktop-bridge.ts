@@ -1,11 +1,17 @@
 /**
- * Isomorphic DesktopBridge contract injected only inside the Tauri v2 Desktop Shell.
- * `apps/web` checks for `window.__OLLIE_DESKTOP__` to progressively enhance the shared UI
- * with OS Tray, Keychain secrets, native notifications, and external IDE launching.
+ * @fileoverview Tauri v2 桌面端渐进增强桥接契约（`DesktopBridge`）。
+ *
+ * 架构定位（参见 `docs/01-architecture-overview.md` 与 `docs/05-agent-runtime-and-desktop.md`）：
+ * - 仅在 Tauri v2 桌面壳运行时由宿主注入 `window.__OLLIE_DESKTOP__`。
+ * - `apps/web` 通过特性检测决定是否开启原生目录选择器、系统托盘徽标、防休眠断言、
+ *   OS Keychain 密钥托管、原生审批通知与外部 IDE 唤起；纯浏览器环境下自动优雅降级，
+ *   实现一套 React UI 同时服务 Local Web、Team Web 与 Desktop。
  */
 
+/** 桌面端受控白名单允许唤起的外部 IDE 或终端标识。 */
 export type ExternalEditorId = "cursor" | "vscode" | "antigravity" | "zed" | "terminal";
 
+/** 桌面端守护进程连接配置（支持在本地 Sidecar 与远程团队服务器之间自由切换 Profile）。 */
 export interface DaemonConnectionProfile {
   profileId: string;
   label: string;
@@ -15,14 +21,17 @@ export interface DaemonConnectionProfile {
   authTokenRef?: string;
 }
 
+/** 同步给操作系统菜单栏/系统托盘的实时运行态摘要。 */
 export interface TrayStatusPayload {
   runningTurns: number;
   pendingApprovals: number;
   connectedBots: number;
   totalEnabledBots: number;
+  /** 当存在活跃运行轮次或在线 Bot 时，请求操作系统保持唤醒不中断后台执行。 */
   preventSleepActive: boolean;
 }
 
+/** 桌面端原生权限审批弹窗通知载荷。 */
 export interface DesktopApprovalNotification {
   approvalId: string;
   shortCode: string;
@@ -32,28 +41,37 @@ export interface DesktopApprovalNotification {
   targetSummary: string;
 }
 
+/**
+ * Tauri v2 桌面宿主桥接接口契约。
+ *
+ * 所有方法均经由 Tauri IPC 命令路由至 Rust 宿主侧执行，绝不在前端直接触碰宿主机文件系统或密钥。
+ */
 export interface DesktopBridge {
   readonly shellKind: "tauri-v2";
   readonly platform: "macos" | "linux" | "windows";
 
-  /** Returns active connection profile (defaults to local Tauri Sidecar `ollied`) */
+  /** 获取当前激活的守护进程连接配置（默认指向本地随机端口 Tauri Sidecar `ollied`）。 */
   getActiveProfile(): Promise<DaemonConnectionProfile>;
+
+  /** 切换当前连接配置（例如切往内网团队 `ollied` 服务器）。 */
   switchProfile(profile: DaemonConnectionProfile): Promise<void>;
 
-  /** Opens a native OS folder picker to bind a local Git repository */
+  /** 唤起原生操作系统目录选择框，用于绑定本地 Git 项目根目录。 */
   pickLocalDirectory(initialPath?: string): Promise<string | null>;
 
-  /** Launches the user's preferred external IDE or terminal directly in the thread's git worktree */
+  /** 在会话对应的 `git worktree` 或项目目录下唤起用户偏好的外部 IDE / 终端。 */
   openInExternalEditor(worktreePath: string, editor: ExternalEditorId): Promise<void>;
 
-  /** Stores & retrieves sensitive Bot AppSecrets / API tokens in OS Keychain / Secret Service */
+  /** 将敏感凭据（如 Bot AppSecret / 远程访问 Token）加密写入操作系统 Keychain / Secret Service。 */
   setKeychainSecret(secretRef: string, plaintext: string): Promise<void>;
+
+  /** 从操作系统密钥链删除指定敏感凭据引用。 */
   deleteKeychainSecret(secretRef: string): Promise<void>;
 
-  /** Updates menu-bar / system tray icon badge and prevent-sleep assertion */
+  /** 更新菜单栏/系统托盘角标及防休眠断言状态。 */
   updateTrayStatus(status: TrayStatusPayload): Promise<void>;
 
-  /** Fires an actionable OS notification banner for pending tool approvals */
+  /** 弹出带快捷操作的系统级权限审批通知横幅。 */
   notifyApprovalRequired(
     notification: DesktopApprovalNotification,
     onAction?: (decision: "allowed" | "denied") => void,

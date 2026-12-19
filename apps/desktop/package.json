@@ -12,7 +12,8 @@
   },
   "scripts": {
     "tauri": "tauri",
-    "build:app": "tauri build"
+    "build:sidecar": "node ../../scripts/build-desktop-sidecar.mjs",
+    "build:app": "pnpm run build:sidecar && tauri build"
   },
   "dependencies": {
     "@ollie/contracts": "workspace:*",

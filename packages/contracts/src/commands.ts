@@ -1,3 +1,12 @@
+/**
+ * @fileoverview 单写命令契约（Command Envelope、Command 联合类型与幂等回执）。
+ *
+ * 架构定位（参见 `docs/01-architecture-overview.md` 与 `docs/02-storage-and-event-engine.md`）：
+ * - 全系统任何写操作（无论源自 TUI、Web、Desktop 还是内部 Reactor 回写）都必须封装为携带
+ *   `idempotencyKey` 的 {@link CommandEnvelope}，交由单写命令协调器通过纯函数 Decider 产出事件，
+ *   并在同一个 SQLite `BEGIN IMMEDIATE` 事务中原子写入事件日志、读模型投影与发件箱任务。
+ */
+
 import type {
   AgentId,
   AmbientMessage,
@@ -10,9 +19,18 @@ import type {
   SurfaceKind,
   TokenUsage,
   TurnArtifactFootprint,
+  TurnAttachmentRef,
+  TurnToolActivity,
   WorktreePolicy,
 } from "./models.ts";
 
+/**
+ * 标准写命令信封。
+ *
+ * - `idempotencyKey`：全局唯一幂等键，网络重传或回调重复投递时直接命中 `command_receipts` 返回缓存回执；
+ * - `expectedVersion`：可选乐观并发锁版本号；
+ * - `issuedAt`：命令发起时间戳（由服务端/测试注入以保持 Decider 100% 确定性）。
+ */
 export interface CommandEnvelope<C extends OllieCommand = OllieCommand> {
   idempotencyKey: string;
   actorUserId: string;
@@ -21,7 +39,13 @@ export interface CommandEnvelope<C extends OllieCommand = OllieCommand> {
   command: C;
 }
 
+/**
+ * Ollie 全部写命令判别联合类型。
+ *
+ * 涵盖项目 CRUD、会话生命周期与历史回滚、轮次执行与审批状态机、以及 Phase 2 Bot 注册绑定。
+ */
 export type OllieCommand =
+  /** 创建项目并绑定宿主机本地代码目录与默认执行策略。 */
   | {
       type: "project.create";
       projectId: string;
@@ -36,10 +60,28 @@ export type OllieCommand =
       compaction?: Partial<CompactionPolicy>;
       autoClaimPatterns?: string[];
     }
-    | {
+  /** 更新项目可变配置（名称、默认 Agent/模型、Worktree/审批策略、系统提示词及压缩策略）。 */
+  | {
+      type: "project.update";
+      projectId: string;
+      name?: string;
+      defaultAgent?: AgentId;
+      defaultModel?: string;
+      worktreePolicy?: WorktreePolicy;
+      approvalPolicy?: ApprovalPolicy;
+      systemPrompt?: string;
+      compaction?: Partial<CompactionPolicy>;
+    }
+  /** 删除项目配置；其下已有会话将保留并转为无项目 Scratch 会话（`projectId = null`）。 */
+  | {
+      type: "project.delete";
+      projectId: string;
+    }
+  /** 创建新会话（可指定绑定项目，或留空创建 Scratch 临时草稿会话）。 */
+  | {
       type: "thread.create";
       threadId: string;
-      projectId: string;
+      projectId?: string | null;
       title: string;
       sourceSurface: SurfaceKind;
       preferredAgent?: AgentId;
@@ -48,6 +90,7 @@ export type OllieCommand =
       preferredAgentMode?: string | null;
       worktreeId?: string | null;
     }
+  /** 热切换会话首选 CLI Agent、模型、推理深度或运行模式。 */
   | {
       type: "thread.switch_agent";
       threadId: string;
@@ -56,12 +99,32 @@ export type OllieCommand =
       reasoningEffort?: string | null;
       agentMode?: string | null;
     }
+  /** 变更会话所属项目（例如将 Scratch 会话晋升绑定至某项目；运行中禁止切换）。 */
+  | {
+      type: "thread.assign_project";
+      threadId: string;
+      projectId: string | null;
+    }
+  /** 重命名会话标题并递增版本号。 */
+  | {
+      type: "thread.rename";
+      threadId: string;
+      title: string;
+    }
+  /** 删除会话及其依赖数据；默认在有轮次运行中时拒绝，传 `force: true` 可由守护进程中止后强制删除。 */
+  | {
+      type: "thread.delete";
+      threadId: string;
+      force?: boolean;
+    }
+  /** 将会话历史回滚到指定轮次（或清空至 `null`），同时递增 `historyEpoch` 防止旧上下文幽灵回流。 */
   | {
       type: "thread.rollback_to_turn";
       threadId: string;
       targetTurnId: string | null;
       reason: string;
     }
+  /** 提交新对话轮次（允许纯文本或携带 Blob 附件提交），进入排队并派生 `agent_run` Reactor 任务。 */
   | {
       type: "turn.submit";
       turnId: string;
@@ -72,13 +135,16 @@ export type OllieCommand =
       reasoningEffortOverride?: string | null;
       agentModeOverride?: string | null;
       ambientMessages?: AmbientMessage[];
+      attachments?: TurnAttachmentRef[];
     }
+  /** 向当前运行中的轮次追加受保护的实时插话纠偏指令（Steering）。 */
   | {
       type: "turn.steer";
       threadId: string;
       turnId: string;
       steeringText: string;
     }
+  /** 由 `agent_run` Reactor 回写：标记轮次已启动并锁定本轮账号、双模上下文策略与 `pre` Git 快照引用。 */
   | {
       type: "turn.mark_started";
       threadId: string;
@@ -89,6 +155,7 @@ export type OllieCommand =
       nativeSessionKey: string | null;
       preGitRef: string | null;
     }
+  /** 由运行中的 Agent 工具审批钩子发起：挂起轮次并向多端广播审批请求。 */
   | {
       type: "turn.request_approval";
       approvalId: string;
@@ -100,37 +167,46 @@ export type OllieCommand =
       riskDetail: Record<string, unknown>;
       expiresAt: string;
     }
+  /** 人工或超时围栏提交审批裁决（允许使用完整 `approvalId` 或不区分大小写的短码 `shortCode`）。 */
   | {
       type: "approval.decide";
-      /** Accepts either full approvalId or human-friendly shortCode (e.g. "A104") */
+      /** 接受完整 `approvalId` 或短码（如 `A104`）。 */
       approvalRef: string;
       threadId?: string;
       decision: "allowed" | "denied";
       surface: DecisionSurface;
       reason?: string;
     }
+  /** 由 `agent_run` Reactor 回写：提交轮次最终回复、思考文本、工具活动、足迹与 Token 遥测。 */
   | {
       type: "turn.complete";
       threadId: string;
       turnId: string;
       answerText: string;
+      thinkingText?: string;
       postGitRef: string | null;
       usage: TokenUsage | null;
       footprint?: TurnArtifactFootprint;
+      toolActivities?: TurnToolActivity[];
     }
+  /** 由 `agent_run` Reactor 或重启崩溃自愈围栏回写：标记轮次失败并保留已记录的思考与工具轨迹。 */
   | {
       type: "turn.fail";
       threadId: string;
       turnId: string;
       failureReason: string;
+      thinkingText?: string;
       postGitRef?: string | null;
+      toolActivities?: TurnToolActivity[];
     }
+  /** 主动中止排队或运行中的轮次，释放底层 CLI 子进程与挂起审批。 */
   | {
       type: "turn.cancel";
       threadId: string;
       turnId: string;
       reason: string;
     }
+  /** 注册外部 IM Bot 实例（Phase 2 多 Bot 网关预留）。 */
   | {
       type: "bot.register";
       botId: string;
@@ -141,6 +217,7 @@ export type OllieCommand =
       config: Record<string, unknown>;
       secretRef: string;
     }
+  /** 将外部 IM 群聊/话题/单聊绑定到指定项目及会话（Phase 2 预留）。 */
   | {
       type: "channel.bind_chat";
       bindingId: string;
@@ -154,10 +231,12 @@ export type OllieCommand =
       autoClaimedRule?: string | null;
     };
 
+/** 已提交命令的幂等回执（持久化在 `command_receipts` 表中，供重复请求原样返回）。 */
 export interface CommandReceipt {
   idempotencyKey: string;
   commandType: OllieCommand["type"];
   actorUserId: string;
+  /** 本次命令落盘产生的最后一条事件全局序号（用于客户端确认同步水位）。 */
   lastEventSeq: number;
   createdAt: string;
 }

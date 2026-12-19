@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -241,6 +241,190 @@ test("OllieHttpServer + WebSocket RPC + AgentRunReactor end-to-end streaming, Gi
   } finally {
     tuiClient?.disconnect();
     webClient?.disconnect();
+    await server.close().catch(() => {});
+    daemon.close();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test("OllieDaemon supports empty-project (unassigned) threads end-to-end", async () => {
+  const workDir = await mkdtemp(join(tmpdir(), "ollie-empty-proj-"));
+  const homeDir = join(workDir, "ollie-home");
+  const dbPath = join(homeDir, "state", "ollie.db");
+  await mkdir(join(homeDir, "state"), { recursive: true });
+
+  const stubDriver: AgentDriver = {
+    manifest: {
+      id: "codex",
+      displayName: "Codex Stub",
+      command: ["codex"],
+      processModel: "per-session",
+      maxConcurrency: 2,
+      envAllowlist: ["PATH"],
+      accountHomeEnvKeys: [],
+      capabilities: {
+        resume: true,
+        steer: false,
+        permissionMode: "interactive",
+        structuredEvents: true,
+        multimodalAttachments: false,
+      },
+    },
+    async probe() {
+      return { installed: true, binaryPath: "/usr/bin/codex", version: "stub" };
+    },
+    async ensureSession(_existing, opts) {
+      assert.equal(opts.projectId, null);
+      assert.ok(opts.workspaceRoot.includes("scratch"));
+      return `sess_${opts.threadId}`;
+    },
+    async runTurn(_sessionRef, turn, _context, sink) {
+      await sink.emit({ type: "text.delta", text: "Hello from empty project!" });
+      return {
+        status: "completed",
+        answerText: `Echo: ${turn.promptText}`,
+        usage: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 5,
+          contextWindow: 128_000,
+          durationMs: 12,
+        },
+      };
+    },
+    async abort() {},
+  };
+
+  const daemon = new OllieDaemon({
+    mode: "local_solo",
+    databasePath: dbPath,
+    homeDir,
+    autoStartReactor: true,
+  });
+  daemon.registerDriver(stubDriver);
+  const server = new OllieHttpServer(daemon, { host: "127.0.0.1", port: 0 });
+  let client: OllieRpcWebSocketClient | undefined;
+
+  try {
+    const bound = await server.listen();
+    const store = new OllieClientSyncStore("web");
+    client = new OllieRpcWebSocketClient({ url: bound.wsRpcUrl, store, autoReconnect: false });
+    await client.connect();
+
+    const bootstrap = await client.sendQuery<WorkbenchBootstrapView>({
+      type: "workbench.bootstrap",
+    });
+    store.applyBootstrap(bootstrap);
+    assert.equal(store.projects.size, 0);
+
+    await client.sendCommand({
+      idempotencyKey: "empty-th-1",
+      actorUserId: "",
+      issuedAt: new Date().toISOString(),
+      command: {
+        type: "thread.create",
+        threadId: "th_empty_1",
+        projectId: null,
+        title: "Quick Chat #1",
+        sourceSurface: "web",
+        preferredAgent: "codex",
+        preferredModel: "gpt-5.4",
+      },
+    });
+
+    const created = store.threads.get("th_empty_1");
+    assert.ok(created);
+    assert.equal(created?.projectId, null);
+
+    const completed = new Promise<void>((resolve, reject) => {
+      const unsub = store.subscribe(() => {
+        const t = store.turnsByThread.get("th_empty_1")?.[0];
+        if (t?.state === "completed") {
+          unsub();
+          resolve();
+        } else if (t?.state === "failed") {
+          unsub();
+          reject(new Error(`Turn failed: ${t.failureReason ?? "unknown"}`));
+        }
+      });
+    });
+
+    await client.sendCommand({
+      idempotencyKey: "empty-turn-1",
+      actorUserId: "",
+      issuedAt: new Date().toISOString(),
+      command: {
+        type: "turn.submit",
+        turnId: "turn_empty_1",
+        threadId: "th_empty_1",
+        promptText: "Say hi without a repo",
+      },
+    });
+
+    await completed;
+    await daemon.waitForIdle();
+
+    const turn = store.turnsByThread.get("th_empty_1")?.[0];
+    assert.equal(turn?.state, "completed");
+    assert.equal(turn?.answerText, "Echo: Say hi without a repo");
+    assert.equal(turn?.preGitRef, null);
+    assert.equal(turn?.postGitRef, null);
+
+    const diff = await client.sendQuery<ThreadDiffView>({
+      type: "thread.diff",
+      threadId: "th_empty_1",
+    });
+    assert.deepEqual(diff.files, []);
+
+    // Promote scratch thread to a tracked project (T3 Code / Orca workflow)
+    const promotedRepo = join(workDir, "promoted-repo");
+    await mkdir(promotedRepo, { recursive: true });
+    await client.sendCommand({
+      idempotencyKey: "empty-prj-promote",
+      actorUserId: "",
+      issuedAt: new Date().toISOString(),
+      command: {
+        type: "project.create",
+        projectId: "prj_promoted",
+        slug: "promoted-repo",
+        name: "Promoted Repo",
+        repoRootPath: promotedRepo,
+        worktreePolicy: "shared_in_place",
+        defaultAgent: "codex",
+        defaultModel: "gpt-5.4",
+      },
+    });
+    await client.sendCommand({
+      idempotencyKey: "empty-assign-1",
+      actorUserId: "",
+      issuedAt: new Date().toISOString(),
+      command: {
+        type: "thread.assign_project",
+        threadId: "th_empty_1",
+        projectId: "prj_promoted",
+      },
+    });
+    assert.equal(store.threads.get("th_empty_1")?.projectId, "prj_promoted");
+
+    client.disconnect();
+    await server.close();
+    daemon.close();
+
+    // Verify persistence across daemon restart
+    const restarted = new OllieDaemon({
+      mode: "local_solo",
+      databasePath: dbPath,
+      homeDir,
+    });
+    try {
+      const health = restarted.getHealthSummary();
+      assert.equal(health.projectsCount, 1);
+      assert.equal(health.threadsCount, 1);
+    } finally {
+      restarted.close();
+    }
+  } finally {
+    client?.disconnect();
     await server.close().catch(() => {});
     daemon.close();
     await rm(workDir, { recursive: true, force: true });

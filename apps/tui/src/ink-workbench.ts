@@ -1,122 +1,43 @@
+/**
+ * @fileoverview Ink 交互式全屏 TUI 工作台容器与启动入口。
+ *
+ * 架构职责：
+ * - 订阅 `TuiWorkbenchSession.store` 与 `OllieRpcWebSocketClient` 连接状态，实时重绘终端界面；
+ * - 接管终端快捷键：`Ctrl+D`/`Ctrl+C`（类 `tmux` 干净 detach，后台 `ollied` 继续运行）、
+ *   `Ctrl+T`（切换会话侧栏）、`Tab`（切换对话与 Git Diff 视口）、空输入框 `[Y]/[N]`（单键工具审批）；
+ * - 组合 `./ink/views.ts` 展示子视图，并向后兼容重导出 `./ink/formatters.ts` 中的格式化工具。
+ */
 import React, { useEffect, useState } from "react";
 import { Box, render, Text, useApp, useInput } from "ink";
 import type { OllieRpcWebSocketClient, RpcConnectionState } from "@ollie/client";
 import type { ThreadDiffView } from "@ollie/contracts";
+import {
+  TuiApprovalBanner,
+  TuiChatViewport,
+  TuiComposerBar,
+  TuiDiffViewport,
+  TuiHeaderBar,
+  TuiThreadsSidebar,
+} from "./ink/views.ts";
 import { TuiWorkbenchSession } from "./tui-workbench.ts";
 
+export {
+  formatTerminalDiffLines,
+  parseStreamingMarkdownBlocks,
+  type MarkdownSegment,
+  type RenderedDiffLine,
+} from "./ink/formatters.ts";
+
 const h = React.createElement;
-
-export interface RenderedDiffLine {
-  readonly text: string;
-  readonly tone: "header" | "hunk" | "add" | "del" | "context";
-}
-
-/**
- * Formats a `ThreadDiffView` from `ollied` into color-coded terminal diff lines.
- */
-export function formatTerminalDiffLines(diff: ThreadDiffView | null): RenderedDiffLine[] {
-  if (!diff || diff.files.length === 0) {
-    return [
-      {
-        text: "No Git Hidden Ref changes captured for this thread yet. Run a turn that edits files and press Tab or /diff.",
-        tone: "context",
-      },
-    ];
-  }
-
-  const lines: RenderedDiffLine[] = [
-    {
-      text: `Diff: ${diff.fromRef || "HEAD"} -> ${diff.toRef || "worktree"} (${diff.files.length} file${diff.files.length === 1 ? "" : "s"})`,
-      tone: "header",
-    },
-  ];
-
-  for (const file of diff.files) {
-    lines.push({
-      text: `── ${file.path} [${file.status}] (+${file.insertions}/-${file.deletions})`,
-      tone: "header",
-    });
-    const patchLines = file.patch.split("\n").slice(0, 80);
-    for (const raw of patchLines) {
-      if (raw.startsWith("@@")) {
-        lines.push({ text: raw, tone: "hunk" });
-      } else if (raw.startsWith("+") && !raw.startsWith("+++")) {
-        lines.push({ text: raw, tone: "add" });
-      } else if (raw.startsWith("-") && !raw.startsWith("---")) {
-        lines.push({ text: raw, tone: "del" });
-      } else {
-        lines.push({ text: raw, tone: "context" });
-      }
-    }
-  }
-  return lines;
-}
-
-export interface MarkdownSegment {
-  readonly kind: "text" | "heading" | "code";
-  readonly content: string;
-  readonly lang?: string;
-}
-
-/**
- * Splits streaming Markdown into heading, prose, and fenced code blocks for Ink rendering.
- */
-export function parseStreamingMarkdownBlocks(markdown: string): MarkdownSegment[] {
-  const lines = markdown.split("\n");
-  const segments: MarkdownSegment[] = [];
-  let inCode = false;
-  let codeLang = "";
-  let buffer: string[] = [];
-
-  const flushText = () => {
-    if (buffer.length > 0) {
-      segments.push({ kind: "text", content: buffer.join("\n") });
-      buffer = [];
-    }
-  };
-
-  for (const line of lines) {
-    if (!inCode && line.trimStart().startsWith("```")) {
-      flushText();
-      inCode = true;
-      codeLang = line.trimStart().slice(3).trim();
-      continue;
-    }
-    if (inCode && line.trimStart().startsWith("```")) {
-      segments.push({
-        kind: "code",
-        content: buffer.join("\n"),
-        ...(codeLang ? { lang: codeLang } : {}),
-      });
-      buffer = [];
-      inCode = false;
-      codeLang = "";
-      continue;
-    }
-    if (!inCode && /^#{1,3}\s+/.test(line)) {
-      flushText();
-      segments.push({ kind: "heading", content: line.replace(/^#{1,3}\s+/, "") });
-      continue;
-    }
-    buffer.push(line);
-  }
-
-  if (buffer.length > 0) {
-    segments.push(
-      inCode
-        ? { kind: "code", content: buffer.join("\n"), ...(codeLang ? { lang: codeLang } : {}) }
-        : { kind: "text", content: buffer.join("\n") },
-    );
-  }
-
-  return segments;
-}
 
 interface InkWorkbenchProps {
   readonly session: TuiWorkbenchSession;
   readonly client: OllieRpcWebSocketClient;
 }
 
+/**
+ * Ink 根应用组件：协调 RPC 状态订阅、Diff 按需拉取、快捷键分发与子视图装配。
+ */
 function OllieInkApp({ session, client }: InkWorkbenchProps) {
   const { exit } = useApp();
   const [, setTick] = useState(0);
@@ -128,6 +49,7 @@ function OllieInkApp({ session, client }: InkWorkbenchProps) {
 
   const rerender = () => setTick((n) => n + 1);
 
+  // 订阅本地游标同步仓库（与 Web/Desktop/Bot 实时同源）及 WS 连接状态变更
   useEffect(() => {
     const unsubStore = session.store.subscribe(rerender);
     const unsubConn = client.onConnectionStateChange((next) => {
@@ -140,6 +62,7 @@ function OllieInkApp({ session, client }: InkWorkbenchProps) {
     };
   }, [session, client]);
 
+  // 切入 Diff 视口或新事件推进游标时，向 `ollied` 拉取最新的 Git Hidden Ref 差异
   useEffect(() => {
     const activeThreadId = session.store.activeThreadId;
     if (session.viewportMode !== "diff" || !activeThreadId) return;
@@ -152,7 +75,7 @@ function OllieInkApp({ session, client }: InkWorkbenchProps) {
   }, [session.viewportMode, session.store.activeThreadId, session.store.lastSeenSeq, client]);
 
   useInput((ch, key) => {
-    // Ctrl+D or Ctrl+C -> tmux-style clean detach (ollied keeps running!)
+    // Ctrl+D 或 Ctrl+C：执行类 tmux 干净脱离（不终止后台 `ollied` 及运行中的 Agent 回合）
     if (key.ctrl && (ch === "d" || ch === "c")) {
       session.detach();
       client.disconnect();
@@ -160,21 +83,21 @@ function OllieInkApp({ session, client }: InkWorkbenchProps) {
       return;
     }
 
-    // Ctrl+T -> toggle Threads sidebar
+    // Ctrl+T：折叠/展开左侧会话树
     if (key.ctrl && ch === "t") {
       session.showThreadsSidebar = !session.showThreadsSidebar;
       rerender();
       return;
     }
 
-    // Tab -> toggle Chat / Diff viewport
+    // Tab：在对话视口与 Git Diff 审阅视口之间快速切换
     if (key.tab) {
       session.viewportMode = session.viewportMode === "chat" ? "diff" : "chat";
       rerender();
       return;
     }
 
-    // Single-key [Y]/[N] approval hotkey when composer is empty and approval is pending
+    // 输入框为空且当前会话存在待审批记录时，支持单键 [Y]/[N] 快速放行或拒绝
     if (input.length === 0 && (ch === "y" || ch === "Y" || ch === "n" || ch === "N")) {
       const decisionKey = ch.toLowerCase() as "y" | "n";
       if (session.handleApprovalHotkey(decisionKey)) {
@@ -184,6 +107,7 @@ function OllieInkApp({ session, client }: InkWorkbenchProps) {
       }
     }
 
+    // Enter：提交普通对话/运行中插话纠偏，或执行 `/agent`、`/new`、`/diff`、`/detach` 等斜杠指令
     if (key.return) {
       const trimmed = input.trim();
       setInput("");
@@ -216,7 +140,9 @@ function OllieInkApp({ session, client }: InkWorkbenchProps) {
   const activeThread = session.store.activeThreadId
     ? session.store.threads.get(session.store.activeThreadId) ?? null
     : null;
-  const activeProject = activeThread ? session.store.projects.get(activeThread.projectId) ?? null : null;
+  const activeProject = activeThread?.projectId
+    ? session.store.projects.get(activeThread.projectId) ?? null
+    : null;
   const turns = activeThread
     ? (session.store.turnsByThread.get(activeThread.threadId) ?? []).filter((t) => t.state !== "discarded")
     : [];
@@ -225,179 +151,38 @@ function OllieInkApp({ session, client }: InkWorkbenchProps) {
   const execModeBadge =
     latestTurn?.executionMode === "native_resume" ? "Native Resume" : "Platform Replay";
 
-  const sidebarNode = session.showThreadsSidebar
-    ? h(
-        Box,
-        {
-          flexDirection: "column",
-          width: 28,
-          borderStyle: "single",
-          borderColor: "gray",
-          paddingX: 1,
-        },
-        h(Text, { bold: true, color: "cyan" }, "Threads (Ctrl+T)"),
-        ...[...session.store.threads.values()].map((th) => {
-          const isActive = th.threadId === activeThread?.threadId;
-          const icon = isActive ? "●" : th.runningTurnId ? "⏳" : "○";
-          return h(
-            Text,
-            {
-              key: th.threadId,
-              color: isActive ? "greenBright" : th.runningTurnId ? "yellow" : "white",
-              wrap: "truncate",
-            },
-            `${icon} ${th.title} [${th.preferredAgent}]`,
-          );
-        }),
-      )
-    : null;
-
-  const mainViewportNode =
-    session.viewportMode === "diff"
-      ? h(
-          Box,
-          {
-            flexDirection: "column",
-            flexGrow: 1,
-            borderStyle: "single",
-            borderColor: "magenta",
-            paddingX: 1,
-          },
-          h(Text, { bold: true, color: "magentaBright" }, "Git Hidden Refs Diff View (Tab to return to Chat)"),
-          loadingDiff
-            ? h(Text, { color: "yellow" }, "Loading diff from ollied...")
-            : formatTerminalDiffLines(diffView).map((line, idx) =>
-                h(
-                  Text,
-                  {
-                    key: String(idx),
-                    color:
-                      line.tone === "add"
-                        ? "green"
-                        : line.tone === "del"
-                          ? "red"
-                          : line.tone === "hunk"
-                            ? "cyan"
-                            : line.tone === "header"
-                              ? "yellowBright"
-                              : "white",
-                  },
-                  line.text,
-                ),
-              ),
-        )
-      : h(
-          Box,
-          {
-            flexDirection: "column",
-            flexGrow: 1,
-            borderStyle: "single",
-            borderColor: "blue",
-            paddingX: 1,
-          },
-          turns.length === 0
-            ? h(
-                Text,
-                { dimColor: true },
-                "Ready. Type a prompt below, or use /agent <codex|antigravity>, /new, /diff, /rollback.",
-              )
-            : turns.slice(-8).map((turn) => {
-                const footprint = session.store.footprintsByTurn.get(turn.turnId);
-                const segments = parseStreamingMarkdownBlocks(turn.answerText);
-                return h(
-                  Box,
-                  { key: turn.turnId, flexDirection: "column", marginBottom: 1 },
-                  h(
-                    Text,
-                    { bold: true, color: "cyanBright" },
-                    `#${turn.seq} User (${turn.agentId}/${turn.modelId}): ${turn.promptText}`,
-                  ),
-                  ...turn.steering.map((steer, sIdx) =>
-                    h(Text, { key: `${turn.turnId}-s-${sIdx}`, color: "yellow" }, `   ↳ [Live Steer]: ${steer}`),
-                  ),
-                  turn.answerText
-                    ? h(
-                        Box,
-                        { flexDirection: "column", paddingLeft: 2 },
-                        ...segments.map((seg, idx) =>
-                          seg.kind === "code"
-                            ? h(
-                                Box,
-                                {
-                                  key: String(idx),
-                                  borderStyle: "round",
-                                  borderColor: "gray",
-                                  paddingX: 1,
-                                  flexDirection: "column",
-                                },
-                                seg.lang ? h(Text, { dimColor: true }, seg.lang) : null,
-                                h(Text, { color: "greenBright" }, seg.content),
-                              )
-                            : seg.kind === "heading"
-                              ? h(Text, { key: String(idx), bold: true, color: "whiteBright" }, seg.content)
-                              : h(Text, { key: String(idx) }, seg.content),
-                        ),
-                      )
-                    : h(
-                        Text,
-                        { color: turn.state === "failed" ? "red" : "yellow", dimColor: turn.state === "queued" },
-                        `   [${turn.state}${turn.failureReason ? `: ${turn.failureReason}` : "..."}]`,
-                      ),
-                  footprint
-                    ? h(Text, { dimColor: true, color: "gray" }, `   ▸ Footprint: ${footprint.summaryLine}`)
-                    : null,
-                );
-              }),
-        );
-
-  const approvalBanner = pendingApproval
-    ? h(
-        Box,
-        { borderStyle: "double", borderColor: "yellowBright", paddingX: 1, marginTop: 0 },
-        h(
-          Text,
-          { bold: true, color: "yellowBright" },
-          `⚠️ [待审批 #${pendingApproval.shortCode}] ${pendingApproval.toolName}: ${pendingApproval.targetSummary}   -->   [Y] 允许执行   [N] 拒绝拦截`,
-        ),
-      )
-    : null;
-
-  const promptHint = activeThread?.runningTurnId
-    ? "Live Steer (Enter sends mid-run guidance)"
-    : "Prompt or /agent /new /diff /rollback /detach";
-
   return h(
     Box,
     { flexDirection: "column", width: "100%" },
+    h(TuiHeaderBar, {
+      activeProject,
+      activeThread,
+      execModeBadge,
+      connState,
+      lastSeenSeq: session.store.lastSeenSeq,
+    }),
     h(
       Box,
-      { borderStyle: "round", borderColor: "cyan", paddingX: 1, justifyContent: "space-between" },
-      h(
-        Text,
-        { bold: true, color: "cyanBright" },
-        `Ollie TUI · repo:${activeProject?.slug ?? "unbound"} · thread:${activeThread?.title ?? "none"} · agent:${activeThread?.preferredAgent ?? "-"}/${activeThread?.preferredModel ?? "-"}${activeThread?.preferredReasoningEffort ? ` (${activeThread.preferredReasoningEffort})` : ""}`,
-      ),
-      h(
-        Text,
-        { color: connState === "connected" ? "green" : "yellow" },
-        `[${execModeBadge} · ${connState} · seq=${session.store.lastSeenSeq}]`,
-      ),
+      { flexDirection: "row", flexGrow: 1 },
+      session.showThreadsSidebar
+        ? h(TuiThreadsSidebar, {
+            threads: [...session.store.threads.values()],
+            activeThreadId: activeThread?.threadId ?? null,
+          })
+        : null,
+      session.viewportMode === "diff"
+        ? h(TuiDiffViewport, { loading: loadingDiff, diffView })
+        : h(TuiChatViewport, { turns, footprintsByTurn: session.store.footprintsByTurn }),
     ),
-    h(Box, { flexDirection: "row", flexGrow: 1 }, sidebarNode, mainViewportNode),
-    approvalBanner,
+    pendingApproval ? h(TuiApprovalBanner, { approval: pendingApproval }) : null,
     statusMessage ? h(Text, { color: "yellow" }, ` ${statusMessage}`) : null,
-    h(
-      Box,
-      { borderStyle: "single", borderColor: "green", paddingX: 1 },
-      h(Text, { color: "greenBright", bold: true }, "> "),
-      h(Text, null, input || ""),
-      !input ? h(Text, { dimColor: true }, `[${promptHint} · Ctrl+D detach]`) : null,
-    ),
+    h(TuiComposerBar, { input, isRunning: Boolean(activeThread?.runningTurnId) }),
   );
 }
 
 /**
- * Mounts the interactive Ink TUI workbench attached to a live `OllieRpcWebSocketClient`.
+ * 挂载并运行连接到活跃 `OllieRpcWebSocketClient` 的交互式 Ink TUI 工作台。
+ * 返回的 Promise 在用户按 `Ctrl+D`/`Ctrl+C` 或输入 `/detach` 退出界面后完成。
  */
 export async function launchInkWorkbench(
   session: TuiWorkbenchSession,

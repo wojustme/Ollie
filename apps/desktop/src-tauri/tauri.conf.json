@@ -12,6 +12,7 @@
       {
         "label": "main",
         "title": "Ollie — Multi-Agent Command Center",
+        "backgroundColor": "#f5f1e7",
         "width": 1360,
         "height": 860,
         "minWidth": 960,

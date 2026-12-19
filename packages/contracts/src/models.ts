@@ -1,15 +1,29 @@
 /**
- * Core platform-agnostic domain types for Ollie.
- * INVARIANT: Zero IM vendor or CLI protocol specifics may leak into this module.
+ * @fileoverview `@ollie/contracts` 核心领域模型、错误类型与不变式契约。
+ *
+ * 架构定位（参见 `docs/01-architecture-overview.md`）：
+ * - 本包位于全仓依赖 DAG 最底层，零外部运行时依赖，同时供服务端 `ollied`、纯领域层 `@ollie/core`
+ *   以及浏览器 / Tauri WebView / TUI 三端客户端 `@ollie/client` 复用。
+ * - **架构铁律（零通道污染）**：本模块严禁引入任何特定 IM 厂商字段（如飞书 `open_id` 规则、
+ *   卡片协议）或特定 CLI Agent 私有协议细节，所有异构扩展一律抽象为平台无关的领域记录。
  */
 
-export const BUILTIN_AGENT_IDS = ["codex", "antigravity"] as const;
+/** Phase 1 内置支持的 5 款 CLI Agent 标识符列表（按 UI 展示标准顺序排列）。 */
+export const BUILTIN_AGENT_IDS = ["codex", "claude", "traex", "antigravity", "dsh"] as const;
+
+/** 内置 CLI Agent ID 联合类型。 */
 export type BuiltinAgentId = (typeof BUILTIN_AGENT_IDS)[number];
+
+/** 可扩展 Agent 标识符：在 5 款内置 Agent 基础上允许第三方插件注册自定义 ID。 */
 export type AgentId = BuiltinAgentId | (string & {});
 
+/** Phase 2 预留的多 Bot IM 平台标识列表。 */
 export const BOT_PLATFORMS = ["feishu", "dingtalk", "wecom"] as const;
+
+/** 支持的外部 IM 平台类型。 */
 export type BotPlatform = (typeof BOT_PLATFORMS)[number];
 
+/** Bot 接入通道的传输适配模式（如飞书长连接、钉钉 Stream、企微智能机器人/Webhook）。 */
 export type BotAdapterMode =
   | "feishu_ws"
   | "dingtalk_stream"
@@ -17,21 +31,59 @@ export type BotAdapterMode =
   | "wecom_app_webhook"
   | (string & {});
 
+/** 触发会话或操作的控制面来源（本地三端 + 外部 IM 通道）。 */
 export type SurfaceKind = "tui" | "web" | "desktop" | BotPlatform;
+
+/** 工具权限审批决策来源端（用于审计记录及多端联动回执）。 */
 export type DecisionSurface = "tui" | "web" | "desktop_toast" | "bot_card" | "bot_text";
 
+/** 工作台独立用户角色矩阵（桌面单机默认初始化 `owner`）。 */
 export type UserRole = "owner" | "admin" | "member" | "viewer";
+
+/**
+ * 项目 Git 工作区隔离策略（参见 `docs/03-workspace-and-context-engine.md`）：
+ * - `isolated_worktree`：每条会话自动在独立 `git worktree` 与分支中运行，天然避免多会话改代码踩踏；
+ * - `shared_in_place`：直接在项目 `repoRootPath` 原地运行（适合非 Git 目录或单工作区直编）。
+ */
 export type WorktreePolicy = "isolated_worktree" | "shared_in_place";
+
+/**
+ * 工具权限审批策略：
+ * - `on_request`：按需审批（危险写/执行操作弹出多端审批卡）；
+ * - `strict`：严格审批（高风险与越界操作全部阻断等待人工确认）；
+ * - `workspace_auto`：工作区内写操作自动放行，越界仍需 Fail-Closed 审批。
+ */
 export type ApprovalPolicy = "on_request" | "strict" | "workspace_auto";
+
+/**
+ * 双模上下文执行模式（参见 `docs/03-workspace-and-context-engine.md`）：
+ * - `native_resume`：复用 CLI 原生会话（100% 命中模型 Prompt KV Cache）；
+ * - `platform_replay`：由平台按三温区（Cold L1 + Warm L0 + Hot Tail + Footprint）重建上下文。
+ */
 export type ExecutionMode = "native_resume" | "platform_replay";
 
+/** 轮次终态集合（进入终态后不再接受流式增量或插话纠偏）。 */
 export const TERMINAL_TURN_STATES = ["completed", "failed", "cancelled", "discarded"] as const;
+
+/** 轮次终态联合类型。 */
 export type TerminalTurnState = (typeof TERMINAL_TURN_STATES)[number];
+
+/** 轮次完整生命周期状态机。 */
 export type TurnState = "queued" | "running" | "awaiting_approval" | TerminalTurnState;
 
+/**
+ * Queue-Backed Reactor 异步任务队列分类（参见 `docs/02-storage-and-event-engine.md`）：
+ * - `agent_run`：按 `thread:<id>` 互斥串行调度 CLI Agent 执行；
+ * - `channel_outbound`：外部 IM 通道卡片/消息出站投递；
+ * - `git_snapshot`：Worktree 创建、回滚与隐藏引用清理；
+ * - `compaction`：后台异步生成 Cold L1 历史摘要检查点。
+ */
 export type ReactorQueueKind = "agent_run" | "channel_outbound" | "git_snapshot" | "compaction";
+
+/** Reactor 队列任务状态机。 */
 export type ReactorJobStatus = "pending" | "leased" | "completed" | "failed" | "cancelled";
 
+/** 全链路结构化领域错误码（同步透传至 WS RPC `RpcErrorPayload`）。 */
 export type OllieErrorCode =
   | "invalid_input"
   | "unauthenticated"
@@ -41,6 +93,11 @@ export type OllieErrorCode =
   | "rate_limited"
   | "internal_error";
 
+/**
+ * Ollie 统一结构化领域异常。
+ *
+ * 用于在纯决策器、存储层与 RPC 网关之间传递可判定的业务错误码及是否可重试标记。
+ */
 export class OllieError extends Error {
   readonly code: OllieErrorCode;
   readonly retryable: boolean;
@@ -53,6 +110,12 @@ export class OllieError extends Error {
   }
 }
 
+/**
+ * 领域不变式断言辅助函数。
+ *
+ * 当条件不满足时抛出指定错误码的 {@link OllieError}，并借助 TypeScript `asserts condition`
+ * 自动收窄后续控制流类型。
+ */
 export function requireInvariant(
   condition: unknown,
   code: OllieErrorCode,
@@ -63,6 +126,7 @@ export function requireInvariant(
   }
 }
 
+/** 工作台独立用户记录（单机桌面模式自动播种 `usr_local_owner`）。 */
 export interface UserRecord {
   userId: string;
   handle: string;
@@ -72,11 +136,12 @@ export interface UserRecord {
   createdAt: string;
 }
 
+/** 外部 IM 身份映射记录（1 个工作台用户可绑定多个飞书/钉钉/企微外部账号）。 */
 export interface ExternalIdentityRecord {
   identityId: string;
   userId: string;
   platform: BotPlatform;
-  /** Tenant or application namespace, e.g. `appId:tenantKey` or `corpId:agentId` */
+  /** 区分同一平台不同租户或应用命名空间，例如 `appId:tenantKey` 或 `corpId:agentId`。 */
   botOrTenant: string;
   externalUid: string;
   externalName: string;
@@ -84,24 +149,36 @@ export interface ExternalIdentityRecord {
   createdAt: string;
 }
 
+/**
+ * 三温区上下文压缩策略（Hot Tail / Warm L0 / Cold L1）。
+ *
+ * 控制何时保留完整原文、何时执行 L0 零成本代码块折叠、以及何时触发后台 L1 摘要检查点。
+ */
 export interface CompactionPolicy {
   enabled: boolean;
+  /** 热尾区完整保留的最近轮次数（默认 4 轮）。 */
   hotTailTurns: number;
+  /** 温区 L0 折叠窗口保留轮次数（超出 `hotTailTurns + warmTailTurns` 时触发后台 L1 压缩）。 */
+  warmTailTurns?: number;
+  /** 上下文极度紧张时允许缩减的最小热尾轮次数（默认 2 轮）。 */
   minHotTailTurns: number;
-  /** Background L1 checkpoint warmup watermark (e.g. 0.60) */
+  /** 后台 L1 异步预热水位比例（默认 `0.60`，即窗口占用 60% 时异步生成检查点）。 */
   asyncThresholdRatio: number;
-  /** Foreground L1/L0 protection watermark (e.g. 0.90) */
+  /** 前台同步保护水位比例（默认 `0.90`，触发前强制执行强折叠或等待压缩完成）。 */
   syncThresholdRatio: number;
 }
 
+/** 默认三温区上下文压缩策略。 */
 export const DEFAULT_COMPACTION_POLICY: CompactionPolicy = {
   enabled: true,
   hotTailTurns: 4,
+  warmTailTurns: 4,
   minHotTailTurns: 2,
   asyncThresholdRatio: 0.6,
   syncThresholdRatio: 0.9,
 };
 
+/** 项目读模型投影记录：绑定宿主机本地代码目录与默认 Agent / Worktree / 审批策略。 */
 export interface ProjectRecord {
   projectId: string;
   slug: string;
@@ -113,13 +190,15 @@ export interface ProjectRecord {
   approvalPolicy: ApprovalPolicy;
   systemPrompt: string;
   compaction: CompactionPolicy;
-  /** Optional regex patterns for automatic IM on-call group claiming */
+  /** 可选：用于 Phase 2 外部 IM 值班群自动认领项目的群名正则列表。 */
   autoClaimPatterns: string[];
+  /** 乐观并发版本号，每次配置更新递增。 */
   version: number;
   createdAt: string;
   updatedAt: string;
 }
 
+/** Git Worktree 实例池记录（每个隔离会话独占一个物理目录与 `ollie/*` 分支）。 */
 export interface WorktreeRecord {
   worktreeId: string;
   projectId: string;
@@ -134,21 +213,33 @@ export interface WorktreeRecord {
   updatedAt: string;
 }
 
+/**
+ * 会话线程投影记录：统一承载本地 TUI/Web/Desktop 以及外部 IM 群/话题对话。
+ *
+ * 允许 `projectId === null`（无项目 Scratch 临时草稿会话），后续可通过 `thread.assign_project` 晋升绑定项目。
+ */
 export interface ThreadRecord {
   threadId: string;
-  projectId: string;
+  projectId: string | null;
   worktreeId: string | null;
   title: string;
   sourceSurface: SurfaceKind;
+  /** 当前分支最新的叶节点 Turn ID。 */
   activeTurnId: string | null;
+  /** 当前正在执行中的 Turn ID；非空时新输入自动路由为 `turn.steer` 插话纠偏。 */
   runningTurnId: string | null;
   preferredAgent: AgentId;
   preferredModel: string;
   preferredReasoningEffort?: string | null;
   preferredAgentMode?: string | null;
-  /** Incremented whenever history is rolled back, edited, or deleted; invalidates stale sessions & checkpoints */
+  /**
+   * 历史纪元号（Anti-Ghost Reflow 防幽灵回流核心不变式）：
+   * 每当会话发生回滚、历史编辑或删改时递增，立即令旧 `nativeSessionKey` 与旧 L1 检查点失效。
+   */
   historyEpoch: number;
+  /** 当前绑定的底层 CLI 原生会话句柄（用于 Mode A `native_resume`）。 */
   nativeSessionRef: string | null;
+  /** 原生会话亲和签名 `sha256(agentId, accountId, workspaceScope, historyEpoch, policyHash)`。 */
   nativeSessionKey: string | null;
   version: number;
   createdBy: string;
@@ -156,6 +247,7 @@ export interface ThreadRecord {
   updatedAt: string;
 }
 
+/** 外部群聊环境上下文消息快照（在 `@Bot` 触发前按游标补读的群内旁路消息）。 */
 export interface AmbientMessage {
   messageId: string;
   senderUid: string;
@@ -165,6 +257,7 @@ export interface AmbientMessage {
   sentAt: string;
 }
 
+/** 单轮执行 Token 消耗与耗时遥测（在助手回复卡片底部与上下文浮层中展示）。 */
 export interface TokenUsage {
   inputTokens: number;
   cachedInputTokens: number;
@@ -173,6 +266,26 @@ export interface TokenUsage {
   durationMs: number;
 }
 
+/** 随用户输入一并提交的附件引用（实体二进制存放在内容寻址 Blob 库 `/v2/blobs/:sha256`）。 */
+export interface TurnAttachmentRef {
+  name: string;
+  mime: string;
+  sizeBytes: number;
+  blobSha256: string;
+}
+
+/** 单次工具调用进度与输出摘要（支撑实时工具时间线抽屉与刷新后持久化回放）。 */
+export interface TurnToolActivity {
+  callId: string;
+  toolName: string;
+  status: "running" | "completed" | "failed";
+  summary: string;
+  outputPreview?: string | null;
+  startedAt: string;
+  finishedAt?: string | null;
+}
+
+/** 对话轮次（Turn）读模型投影记录，包含提示词、思考过程、工具活动、回答与 Git 快照锚点。 */
 export interface TurnRecord {
   turnId: string;
   threadId: string;
@@ -180,20 +293,27 @@ export interface TurnRecord {
   seq: number;
   state: TurnState;
   agentId: AgentId;
+  /** 实际调度执行的 BYOS 账号池实例 ID（为空表示使用宿主机默认凭据）。 */
   accountId: string | null;
   modelId: string;
   reasoningEffort?: string | null;
   agentMode?: string | null;
   executionMode: ExecutionMode;
   promptText: string;
-  /** Protected mid-run steering instructions from the user; never swallowed by compaction */
+  /** 运行中用户追加的受保护纠偏指令列表；在三温区压缩中强制保留，绝不被摘要吞掉。 */
   steering: string[];
-  /** Group chat messages captured between previous cursor and trigger */
+  /** 触发本轮前补读的外部群聊环境消息。 */
   ambientMessages: AmbientMessage[];
+  /** 本轮用户附带的图片或文件附件引用列表。 */
+  attachments?: TurnAttachmentRef[];
+  /** 本轮执行期间记录的工具调用活动明细列表。 */
+  toolActivities?: TurnToolActivity[];
+  /** 助手思考与过程记录文本（流式增量经 `turn.thinking_delta` 推送，终态落库）。 */
+  thinkingText?: string;
   answerText: string;
-  /** Git hidden ref before turn execution: `refs/ollie/threads/<thId>/turns/<seq>/pre` */
+  /** 执行前 Git 隐藏引用快照：`refs/ollie/threads/<thId>/turns/<seq>/pre`。 */
   preGitRef: string | null;
-  /** Git hidden ref after turn execution: `refs/ollie/threads/<thId>/turns/<seq>/post` */
+  /** 执行后 Git 隐藏引用快照：`refs/ollie/threads/<thId>/turns/<seq>/post`。 */
   postGitRef: string | null;
   usage: TokenUsage | null;
   failureReason: string | null;
@@ -204,8 +324,10 @@ export interface TurnRecord {
 }
 
 /**
- * Compact deterministic micro-summary of files read/changed & commands run in a turn.
- * Prevents "codebase amnesia" when switching across heterogeneous CLI agents.
+ * 轮次文件与命令足迹微摘要（通常仅 80~200 tokens）。
+ *
+ * 在跨异构 Agent 切换（例如从 Claude Code 切到 Codex）进入平台回放时附带注入，
+ * 避免接力 Agent 发生“代码探索失忆”而重复全仓搜索。
  */
 export interface TurnArtifactFootprint {
   turnId: string;
@@ -215,9 +337,10 @@ export interface TurnArtifactFootprint {
   summaryLine: string;
 }
 
+/** 工具执行权限审批记录（支持 TUI、Web、桌面通知、IM 卡片按钮与短码文本多端联动审批）。 */
 export interface ApprovalRecord {
   approvalId: string;
-  /** Human-typable short token (e.g. "A104") for text-only channels like WeCom/WeChat */
+  /** 便于人类手工输入的短码（如 `A104`），供企微/纯文本通道执行 `/approve A104`。 */
   shortCode: string;
   threadId: string;
   turnId: string;
@@ -233,10 +356,12 @@ export interface ApprovalRecord {
   decidedAt: string | null;
 }
 
+/** Cold L1 历史上下文压缩检查点记录（绑定 `historyEpoch` 以防止历史回滚后幽灵回流）。 */
 export interface CompactionCheckpointRecord {
   checkpointId: string;
   threadId: string;
   historyEpoch: number;
+  /** 本检查点覆盖到的最后一个已完成轮次 ID。 */
   coveredToTurnId: string;
   coveredTurnCount: number;
   sourceDigest: string;
@@ -246,6 +371,7 @@ export interface CompactionCheckpointRecord {
   createdAt: string;
 }
 
+/** 多 Bot 通道实例注册记录（Phase 2 预留：支持同时运行多个飞书/钉钉/企微机器人）。 */
 export interface BotInstanceRecord {
   botId: string;
   name: string;
@@ -253,6 +379,7 @@ export interface BotInstanceRecord {
   adapterMode: BotAdapterMode;
   defaultProjectId: string | null;
   config: Record<string, unknown>;
+  /** 敏感密钥仅保存指向系统 Keychain 或本地加密凭据库的引用标识，禁止明文落库。 */
   secretRef: string;
   enabled: boolean;
   connectionState: "disconnected" | "connecting" | "connected" | "degraded" | "error";
@@ -261,6 +388,7 @@ export interface BotInstanceRecord {
   updatedAt: string;
 }
 
+/** 外部聊天会话绑定与补读游标记录。 */
 export interface ChannelBindingRecord {
   bindingId: string;
   botId: string;
@@ -276,6 +404,7 @@ export interface ChannelBindingRecord {
   updatedAt: string;
 }
 
+/** BYOS（Bring Your Own Subscription）CLI 账号池实例记录，用于隔离 HOME 与 429 冷却轮换。 */
 export interface AgentAccountRecord {
   accountId: string;
   agentId: AgentId;
@@ -287,9 +416,11 @@ export interface AgentAccountRecord {
   updatedAt: string;
 }
 
+/** 持久化 Reactor 异步副作用任务记录（事务发件箱 Outbox + 租约防重入）。 */
 export interface ReactorJobRecord {
   jobId: string;
   queueKind: ReactorQueueKind;
+  /** 并发互斥键，例如 `thread:<id>` 确保同一会话同时仅运行一个 `agent_run`。 */
   concurrencyKey: string;
   status: ReactorJobStatus;
   priority: number;

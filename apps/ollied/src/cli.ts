@@ -1,4 +1,14 @@
 #!/usr/bin/env node
+/**
+ * @fileoverview `ollied` 可执行守护进程入口（同时承担独立本地守护进程与 Tauri v2 Sidecar 角色）。
+ *
+ * 生命周期流程（对应 `docs/01-architecture-overview.md` 与 `docs/05-agent-runtime-and-desktop.md`）：
+ * 1. 解析 `--host` / `--port` / `--home` / `--token` / `--db` / `--web-dist` 启动参数（兼容 `port=0` 临时端口）；
+ * 2. 初始化 `~/.ollie` 目录结构，构造 `OllieDaemon`（开启自动 Reactor 轮询）与 `OllieHttpServer`；
+ * 3. 启动监听后原子写入 `run/ollied.json` 元数据，向 stdout 打印监听地址供 Tauri Sidecar 或 `ollie` CLI 捕获；
+ * 4. 捕获 `SIGINT` / `SIGTERM`，有序关闭 HTTP/WS 连接、关停守护进程与 SQLite 并清理 `run/ollied.json`。
+ */
+
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,12 +21,16 @@ import {
   writeRuntimeMeta,
 } from "./index.ts";
 
+/** 运行中的 CLI 守护进程句柄，便于编程式启动与优雅停机 */
 export interface RunningCliDaemon {
   readonly daemon: OllieDaemon;
   readonly server: OllieHttpServer;
   stop(): Promise<void>;
 }
 
+/**
+ * 自动探测随仓库或打包产物附带的静态 Web 工作台构建目录（`apps/web/dist`）。
+ */
 function resolveBundledWebDistDir(): string | null {
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
@@ -32,7 +46,7 @@ function resolveBundledWebDistDir(): string | null {
 }
 
 /**
- * CLI entrypoint for `ollied` (used both standalone for Local TUI/Web and as a Tauri v2 Sidecar).
+ * 启动 `ollied` 守护进程与 HTTP/WS 网关（同时供独立本地模式与 Tauri v2 Sidecar 调用）。
  */
 export async function startCliDaemon(argv = process.argv.slice(2)): Promise<RunningCliDaemon> {
   const readFlag = (name: string): string | undefined => {

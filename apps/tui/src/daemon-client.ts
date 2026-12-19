@@ -1,3 +1,12 @@
+/**
+ * @fileoverview 本地 `ollied` 守护进程发现、自动拉起、健康检查与项目会话引导模块。
+ *
+ * 核心职责：
+ * - 读取 `$OLLIE_HOME/run/ollied.json` 运行时元数据并探测 `/healthz`，优先复用已在运行的守护进程；
+ * - 未检测到存活守护进程时，以 `detached: true` + `unref()` 后台派生 `ollied` 并轮询等待就绪；
+ * - 提供 `ensureProjectAndThread()`：引导 `workbench.bootstrap`、自动将当前工作目录注册为 Project，
+ *   并激活指定会话 / 已有项目会话 / 新建 TUI 会话。
+ */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -8,6 +17,9 @@ import { fileURLToPath } from "node:url";
 import { OllieRpcWebSocketClient } from "@ollie/client";
 import type { AgentId, ThreadDetailView, WorkbenchBootstrapView } from "@ollie/contracts";
 
+/**
+ * 守护进程写入 `$OLLIE_HOME/run/ollied.json` 的运行时元数据。
+ */
 export interface RuntimeDaemonInfo {
   readonly pid: number;
   readonly host: string;
@@ -19,10 +31,16 @@ export interface RuntimeDaemonInfo {
   readonly startedAt: string;
 }
 
+/**
+ * 解析 Ollie 数据目录（优先使用环境变量 `OLLIE_HOME`，默认 `~/.ollie`）。
+ */
 export function resolveOllieHomeDir(): string {
   return resolve(process.env.OLLIE_HOME ?? join(homedir(), ".ollie"));
 }
 
+/**
+ * 读取本地守护进程运行时元数据文件；若文件不存在或 JSON 损坏则返回 `null`。
+ */
 export async function readDaemonRuntimeInfo(): Promise<RuntimeDaemonInfo | null> {
   const metaPath = join(resolveOllieHomeDir(), "run", "ollied.json");
   try {
@@ -33,6 +51,9 @@ export async function readDaemonRuntimeInfo(): Promise<RuntimeDaemonInfo | null>
   }
 }
 
+/**
+ * 向目标 `ollied` 的 `GET /healthz` 发起 1.5 秒超时探测，存活时返回健康摘要 JSON。
+ */
 export async function fetchDaemonHealth(
   httpBaseUrl: string,
 ): Promise<Record<string, unknown> | null> {
@@ -47,6 +68,9 @@ export async function fetchDaemonHealth(
   }
 }
 
+/**
+ * 定位本地 `ollied` CLI 启动入口：优先使用已编译产物 `dist/cli.js`，开发态回退到 `src/cli.ts`。
+ */
 function resolveOlliedCliEntry(): { command: string; args: string[] } {
   const here = dirname(fileURLToPath(import.meta.url));
   const distCandidate = resolve(here, "../../ollied/dist/cli.js");
@@ -60,6 +84,12 @@ function resolveOlliedCliEntry(): { command: string; args: string[] } {
   };
 }
 
+/**
+ * 确保本机 `ollied` 守护进程处于运行状态：
+ * 1. 先检查 `run/ollied.json` 记录的实例是否健康；
+ * 2. 再探测默认环回端口 `127.0.0.1:<port>`；
+ * 3. 若均未运行则派生新进程（后台模式通过 `detached` + `unref` 与终端生命周期解耦，最长等待 6 秒就绪）。
+ */
 export async function ensureDaemonRunning(options?: {
   port?: number;
   foreground?: boolean;
@@ -92,6 +122,7 @@ export async function ensureDaemonRunning(options?: {
   const entry = resolveOlliedCliEntry();
   const spawnArgs = [...entry.args, "--port", String(port)];
 
+  // 前台阻塞模式：直接继承父进程 stdio，适用于 `ollie start --foreground`
   if (options?.foreground) {
     const child = spawn(entry.command, spawnArgs, { stdio: "inherit" });
     await new Promise<void>((resolveExit) => {
@@ -105,6 +136,7 @@ export async function ensureDaemonRunning(options?: {
     };
   }
 
+  // 后台常驻模式：脱离当前终端进程组，确保关闭/脱离 TUI 时守护进程不被误杀
   const child = spawn(entry.command, spawnArgs, {
     detached: true,
     stdio: "ignore",
@@ -129,6 +161,9 @@ export async function ensureDaemonRunning(options?: {
   throw new Error(`Timed out waiting for ollied to start on ${defaultBase}`);
 }
 
+/**
+ * 向 `run/ollied.json` 记录的守护进程发送 `SIGTERM` 优雅停机信号。
+ */
 export async function stopRunningDaemon(): Promise<boolean> {
   const meta = await readDaemonRuntimeInfo();
   if (!meta) return false;
@@ -140,6 +175,9 @@ export async function stopRunningDaemon(): Promise<boolean> {
   }
 }
 
+/**
+ * 读取 `$OLLIE_HOME/logs` 中按字典序最新的守护进程日志文件。
+ */
 export async function readRecentDaemonLogs(): Promise<string> {
   const logsDir = join(resolveOllieHomeDir(), "logs");
   try {
@@ -152,6 +190,9 @@ export async function readRecentDaemonLogs(): Promise<string> {
   }
 }
 
+/**
+ * 按当前操作系统调用系统默认浏览器打开目标 URL（macOS `open` / Windows `cmd start` / Linux `xdg-open`）。
+ */
 export function openUrlInBrowser(url: string): void {
   const platform = process.platform;
   const cmd = platform === "darwin" ? "open" : platform === "win32" ? "cmd" : "xdg-open";
@@ -161,8 +202,8 @@ export function openUrlInBrowser(url: string): void {
 }
 
 /**
- * Bootstraps the client store, ensures `projectDir` is registered as an Ollie Project,
- * and activates either the requested thread, latest project thread, or a fresh thread.
+ * 完成客户端状态引导，确保 `projectDir` 已注册为 Ollie Project，
+ * 并激活目标会话（优先级：`options.threadId` > 该项目已有会话 > 自动新建 TUI 会话）。
  */
 export async function ensureProjectAndThread(
   client: OllieRpcWebSocketClient,
@@ -179,6 +220,7 @@ export async function ensureProjectAndThread(
     (p) => resolve(p.repoRootPath) === normalizedDir,
   );
 
+  // 若目标目录尚未登记项目，则通过幂等命令自动创建（默认启用 isolated_worktree 隔离策略）
   if (!project) {
     const projectId = `prj_${randomUUID().slice(0, 8)}`;
     const dirName = basename(normalizedDir) || "workspace";
@@ -214,6 +256,7 @@ export async function ensureProjectAndThread(
     threadId = existingThread?.threadId ?? null;
   }
 
+  // 若该项目下尚无会话，则新建一条来源标记为 `tui` 的默认会话
   if (!threadId) {
     threadId = `th_${randomUUID().slice(0, 8)}`;
     await client.sendCommand({

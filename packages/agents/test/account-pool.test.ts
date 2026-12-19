@@ -7,12 +7,17 @@ import {
   CliProcessAgentDriver,
   createDefaultDriverRegistry,
   parseCliProtocolLine,
+  parseCodexModelListResponse,
+  resolveCodexTurnModelAndEffort,
 } from "../src/index.ts";
 
 test("ByosAccountPool preserves sticky account affinity and rotates on rate-limit cooldown", () => {
   assert.deepEqual(Object.keys(BUILTIN_AGENT_MANIFESTS).sort(), [
     "antigravity",
+    "claude",
     "codex",
+    "dsh",
+    "traex",
   ]);
 
   const pool = new ByosAccountPool();
@@ -140,7 +145,7 @@ test("parseCliProtocolLine normalizes Claude stream-json and Codex/ACP JSON-RPC 
 
 test("CliProcessAgentDriver spawns child process, streams deltas, and enforces Fail-Closed permissions", async () => {
   const registry = createDefaultDriverRegistry();
-  assert.equal(registry.size, 2);
+  assert.equal(registry.size, 5);
 
   // Use a real Node subprocess simulating JSON-RPC handshake + streaming + permission request
   const mockScript = `
@@ -196,4 +201,68 @@ test("CliProcessAgentDriver spawns child process, streams deltas, and enforces F
   assert.ok(emitted.includes("session.ready"));
   assert.ok(emitted.includes("text.delta"));
   assert.ok(emitted.includes("tool.completed"));
+});
+
+test("parseCodexModelListResponse filters hidden models and resolves accessible defaults", () => {
+  const models = parseCodexModelListResponse({
+    data: [
+      {
+        id: "gpt-6.1-sol",
+        model: "gpt-6.1-sol",
+        displayName: "GPT-6.1-Sol",
+        hidden: false,
+        isDefault: true,
+        supportedReasoningEfforts: [
+          { reasoningEffort: "low" },
+          { reasoningEffort: "medium" },
+          { reasoningEffort: "high" },
+        ],
+        defaultReasoningEffort: "low",
+      },
+      {
+        id: "codex-auto-review",
+        model: "codex-auto-review",
+        displayName: "Codex Auto Review",
+        hidden: true,
+        isDefault: false,
+      },
+      {
+        id: "gpt-6-astra",
+        model: "gpt-6-astra",
+        displayName: "GPT-6-Astra",
+        visibility: "list",
+        isDefault: false,
+        supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
+        defaultReasoningEffort: "medium",
+      },
+      {
+        id: "gpt-reserve",
+        model: "gpt-reserve",
+        visibility: "hide",
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    models.map((m) => m.id),
+    ["gpt-6.1-sol", "gpt-6-astra"],
+  );
+  assert.equal(models[0]?.isDefault, true);
+  assert.deepEqual(models[0]?.supportedReasoningEfforts, ["low", "medium", "high"]);
+  assert.equal(models[0]?.defaultReasoningEffort, "low");
+
+  // Stale inaccessible model (e.g. gpt-6.3-astra) falls back to accessible default
+  const fallback = resolveCodexTurnModelAndEffort("gpt-6.3-astra", "persistent", models);
+  assert.equal(fallback.modelId, "gpt-6.1-sol");
+  assert.equal(fallback.reasoningEffort, "low");
+
+  // Accessible model + supported effort passes through unchanged
+  const valid = resolveCodexTurnModelAndEffort("gpt-6-astra", "xhigh", models);
+  assert.equal(valid.modelId, "gpt-6-astra");
+  assert.equal(valid.reasoningEffort, "xhigh");
+
+  // Omitted / "default" model resolves explicitly to accessible default (preventing stale config.toml)
+  const explicitDefault = resolveCodexTurnModelAndEffort("default", "medium", models);
+  assert.equal(explicitDefault.modelId, "gpt-6.1-sol");
+  assert.equal(explicitDefault.reasoningEffort, "medium");
 });

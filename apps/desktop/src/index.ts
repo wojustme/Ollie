@@ -1,3 +1,13 @@
+/**
+ * @fileoverview Tauri v2 桌面端宿主桥接适配器（`@ollie/desktop`）。
+ *
+ * 架构职责：
+ * - 将 `@ollie/contracts` 定义的 `DesktopBridge` 契约绑定到 Tauri v2 Rust 宿主命令（`ollie_*`）；
+ * - 封装本地 Sidecar 连接档案、跨平台外部 IDE/终端启动参数解析、原生目录选择、
+ *   操作系统 Keychain 密钥存取、托盘状态更新以及桌面审批通知回调；
+ * - 通过 `bootstrapTauriDesktopBridge()` 将桥接实例挂载到 `window.__OLLIE_DESKTOP__`，
+ *   供 `@ollie/web` 在桌面壳内无感复用同一套前端工作台代码。
+ */
 import type {
   DaemonConnectionProfile,
   DesktopApprovalNotification,
@@ -7,8 +17,10 @@ import type {
 } from "@ollie/contracts";
 
 /**
- * Resolves the concrete executable command to open a thread's isolated `git worktree`
- * in the user's preferred external IDE or terminal.
+ * 解析在用户偏好的外部 IDE 或系统终端中打开指定 `git worktree` 目录的具体可执行命令与参数。
+ *
+ * 注意：返回的可执行文件名必须与 Rust 宿主侧 `ALLOWED_EXTERNAL_PROGRAMS` 白名单一致，
+ * 防止前端侧任意拼接命令绕过桌面端安全边界。
  */
 export function resolveExternalEditorCommand(
   editor: ExternalEditorId,
@@ -35,13 +47,19 @@ export function resolveExternalEditorCommand(
   }
 }
 
+/**
+ * Tauri v2 IPC 调用器最小抽象接口（生产环境传入 `@tauri-apps/api/core` 的 `invoke`，
+ * 单元测试中可直接注入内存桩，避免强耦合 WebView 运行时）。
+ */
 export interface TauriHostInvoker {
   invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
 }
 
 /**
- * Tauri v2 DesktopBridge adapter that binds the shared `@ollie/web` UI
- * to the local `ollied` Sidecar, system tray, OS keychain, and external IDEs.
+ * 创建 Tauri v2 `DesktopBridge` 适配器实例。
+ *
+ * 默认初始化为指向本机动态环回端口的 `local-sidecar` 档案（携带单实例随机 Bearer Token），
+ * 同时支持在运行时通过 `switchProfile()` 切换到远程团队 `ollied` 节点并通知 Rust 宿主持久化内存态。
  */
 export function createTauriDesktopBridge(options: {
   platform: DesktopBridge["platform"];
@@ -110,8 +128,8 @@ export function createTauriDesktopBridge(options: {
 }
 
 /**
- * Queries the Tauri v2 Rust host for the managed `ollied` Sidecar profile and binds
- * `DesktopBridge` onto `globalThis.window.__OLLIE_DESKTOP__` for the shared `@ollie/web` UI.
+ * 向 Tauri v2 Rust 宿主查询当前受管 `ollied` Sidecar 的动态端口、平台与 Bearer Token，
+ * 构建 `DesktopBridge` 并注入 `globalThis.window.__OLLIE_DESKTOP__` 供 `@ollie/web` 启动时接管。
  */
 export async function bootstrapTauriDesktopBridge(
   host: TauriHostInvoker,

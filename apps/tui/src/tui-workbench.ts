@@ -1,3 +1,12 @@
+/**
+ * @fileoverview 状态化 TUI 工作台控制器（`TuiWorkbenchSession`）与本地 CLI 探针。
+ *
+ * 架构特性：
+ * - 通过 `OllieClientSyncStore("tui")` 与 Web/Desktop/Bot 共享同一套事件流与 `afterSeq` 游标；
+ * - 支持类 `tmux` 的 `detach()` / `attach()`：脱离期间的后台事件在重新挂载时自动增量追平；
+ * - 支持对话中通过 `/agent` 热切换 5 款 CLI Agent（底层自动触发 Native Resume / Platform Replay）；
+ * - 支持 `[Y]`/`[N]` 单键或 `/approve`/`/deny` 斜杠指令响应多端同步的 Fail-Closed 工具审批。
+ */
 import { randomUUID } from "node:crypto";
 import { access, constants } from "node:fs/promises";
 import { delimiter, join } from "node:path";
@@ -6,18 +15,24 @@ import { OllieClientSyncStore } from "@ollie/client";
 import type { ApprovalRecord, RpcClientFrame, RpcServerFrame } from "@ollie/contracts";
 import { parseTuiComposerInput } from "./slash-commands.ts";
 
+/**
+ * TUI 会话控制器依赖的最小 RPC 传输抽象，便于生产环境接 WebSocket、测试环境接内存回环。
+ */
 export interface TuiRpcConnection {
   send(frame: RpcClientFrame): void;
   onFrame(handler: (frame: RpcServerFrame) => void): () => void;
 }
 
+/**
+ * TUI 主视口模式：对话流（`chat`）或 Git Hidden Refs 差异视图（`diff`）。
+ */
 export type TuiViewportMode = "chat" | "diff";
 
 /**
- * Stateful TUI Workbench Controller.
- * Connects to `ollied` over RPC, supports tmux-style `detach()` & `attach()` cursor catch-up,
- * hot-switches across the 5 CLI agents, handles inline `[Y]/[N]` tool approvals,
- * and renders structured terminal frames.
+ * 状态化 TUI 工作台控制器。
+ *
+ * 维护当前连接挂载态、视口切换状态、侧栏显隐与本地游标同步仓库，
+ * 将用户输入与热键翻译为标准的 `OllieCommand` RPC 帧发往 `ollied`。
  */
 export class TuiWorkbenchSession {
   readonly store = new OllieClientSyncStore("tui");
@@ -27,6 +42,10 @@ export class TuiWorkbenchSession {
   private connection: TuiRpcConnection | null = null;
   private unsubscribe: (() => void) | null = null;
 
+  /**
+   * 挂载到 `ollied` RPC 连接并发送基于 `lastSeenSeq` 的增量订阅帧。
+   * 若先前曾脱离（detach），守护进程将按游标补发期间遗漏的所有事件，实现无损重连。
+   */
   attach(connection: TuiRpcConnection): void {
     this.detach();
     this.connection = connection;
@@ -34,13 +53,13 @@ export class TuiWorkbenchSession {
     this.unsubscribe = connection.onFrame((frame) => {
       this.store.applyServerFrame(frame);
     });
-    // Request incremental catch-up strictly after `lastSeenSeq`
+    // 严格从本地已见游标 `lastSeenSeq` 之后请求增量补发与实时推送
     connection.send(this.store.buildSubscribeFrame(`tui-sub-${randomUUID()}`));
   }
 
   /**
-   * Detaches the terminal UI cleanly (e.g. `Ctrl+D` or `/detach`) without stopping
-   * running background turns inside `ollied`.
+   * 类 `tmux` 干净脱离终端视图（如 `Ctrl+D` 或 `/detach`）：
+   * 仅取消本地订阅并断开前端连接，不会中断 `ollied` 中正在后台执行的 Agent 回合。
    */
   detach(): void {
     this.unsubscribe?.();
@@ -49,6 +68,10 @@ export class TuiWorkbenchSession {
     this.attached = false;
   }
 
+  /**
+   * 处理输入栏提交的一行文本：
+   * 本地视图动作（脱离/切换 Diff/切换侧栏）即时生效；业务指令封装为幂等 RPC 帧发送给 `ollied`。
+   */
   submitComposerLine(rawLine: string, now = new Date().toISOString()): void {
     const action = parseTuiComposerInput(rawLine);
     if (!action) return;
@@ -76,9 +99,9 @@ export class TuiWorkbenchSession {
       throw new Error("TUI session is currently detached from ollied");
     }
 
+    // `/new [title]`：在首个绑定项目下（或无项目时作为 Scratch 会话）创建新会话
     if (action.kind === "new_thread") {
-      const firstProject = [...this.store.projects.values()][0];
-      if (!firstProject) return;
+      const firstProject = [...this.store.projects.values()][0] ?? null;
       const threadId = `th_${randomUUID().slice(0, 8)}`;
       this.connection.send({
         type: "cmd",
@@ -90,11 +113,11 @@ export class TuiWorkbenchSession {
           command: {
             type: "thread.create",
             threadId,
-            projectId: firstProject.projectId,
-            title: action.title ?? "New TUI Session",
+            projectId: firstProject?.projectId ?? null,
+            title: action.title ?? (firstProject ? "New TUI Session" : "Quick Chat"),
             sourceSurface: "tui",
-            preferredAgent: firstProject.defaultAgent,
-            preferredModel: firstProject.defaultModel,
+            preferredAgent: firstProject?.defaultAgent ?? "codex",
+            preferredModel: firstProject?.defaultModel ?? "default",
           },
         },
       });
@@ -107,6 +130,7 @@ export class TuiWorkbenchSession {
     const activeThread = this.store.threads.get(activeThreadId);
     if (!activeThread) return;
 
+    // `/agent <id> [model] [effort]`：会话级热切换驱动与模型配置，同步广播至 Web 等其他端
     if (action.kind === "switch_agent") {
       this.connection.send({
         type: "cmd",
@@ -127,6 +151,7 @@ export class TuiWorkbenchSession {
       return;
     }
 
+    // `/rollback [turnId]`：触发服务端 Git Hidden Ref 还原与历史 epoch 推进
     if (action.kind === "rollback") {
       this.connection.send({
         type: "cmd",
@@ -146,6 +171,7 @@ export class TuiWorkbenchSession {
       return;
     }
 
+    // `/approve` / `/deny`：按短码（或当前会话唯一待审批项）提交审批裁决
     if (action.kind === "approve" || action.kind === "deny") {
       const targetRef = action.shortCode ?? this.getActiveThreadPendingApproval()?.shortCode;
       if (!targetRef) return;
@@ -163,7 +189,7 @@ export class TuiWorkbenchSession {
       return;
     }
 
-    // Conversational prompt or live mid-run steering
+    // 普通文本：由 `buildInputCommand` 自动根据当前会话是否运行中路由为 `turn.submit` 或 `turn.steer`
     const turnId = `turn_${randomUUID().slice(0, 8)}`;
     this.connection.send({
       type: "cmd",
@@ -178,6 +204,9 @@ export class TuiWorkbenchSession {
     });
   }
 
+  /**
+   * 响应单键 `[Y]`/`[N]` 审批热键：当活跃会话存在待处理审批时立即提交裁决并返回 `true`。
+   */
   handleApprovalHotkey(key: "y" | "n", now = new Date().toISOString()): boolean {
     const pending = this.getActiveThreadPendingApproval();
     if (!pending || !this.connection || !this.attached) return false;
@@ -195,6 +224,9 @@ export class TuiWorkbenchSession {
     return true;
   }
 
+  /**
+   * 查找当前活跃会话中首条处于 `pending` 状态的待审批记录。
+   */
   getActiveThreadPendingApproval(): ApprovalRecord | null {
     const activeThreadId = this.store.activeThreadId;
     if (!activeThreadId) return null;
@@ -207,13 +239,15 @@ export class TuiWorkbenchSession {
   }
 
   /**
-   * Renders a clean terminal snapshot of the TUI conversational workbench.
+   * 渲染纯文本终端工作台快照（用于非 TTY 降级输出及单元测试断言）。
    */
   renderSnapshot(): string {
     const activeThread = this.store.activeThreadId
       ? this.store.threads.get(this.store.activeThreadId) ?? null
       : null;
-    const project = activeThread ? this.store.projects.get(activeThread.projectId) ?? null : null;
+    const project = activeThread?.projectId
+      ? this.store.projects.get(activeThread.projectId) ?? null
+      : null;
 
     const header = activeThread
       ? `[Ollie TUI] repo=${project?.slug ?? "unbound"} | thread=${activeThread.title} (${activeThread.threadId}) | agent=${activeThread.preferredAgent}/${activeThread.preferredModel}${activeThread.preferredReasoningEffort ? ` (${activeThread.preferredReasoningEffort})` : ""} | mode=${this.viewportMode} | seq=${this.store.lastSeenSeq}`
@@ -266,6 +300,9 @@ export class TuiWorkbenchSession {
   }
 }
 
+/**
+ * 本地 CLI Agent 安装探测结果（供 `ollie doctor` 展示）。
+ */
 export interface AgentProbeResult {
   readonly agentId: string;
   readonly displayName: string;
@@ -274,7 +311,7 @@ export interface AgentProbeResult {
 }
 
 /**
- * Probes local `PATH` for the built-in CLI Agents (`ollie doctor`).
+ * 扫描本地 `PATH` 环境变量，检测全部 5 款内置 CLI Agent 可执行文件是否已安装且具备执行权限。
  */
 export async function probeInstalledAgents(
   pathEnv = process.env.PATH ?? "",
@@ -292,7 +329,7 @@ export async function probeInstalledAgents(
         foundPath = candidate;
         break;
       } catch {
-        // continue searching PATH
+        // 当前 PATH 目录未命中可执行文件，继续探测下一个目录
       }
     }
     results.push({

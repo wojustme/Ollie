@@ -1,0 +1,168 @@
+/**
+ * @fileoverview `ollied` 守护进程内核的公共配置、内存聚合状态与内部运行上下文定义。
+ *
+ * 架构定位（对应 `docs/01-architecture-overview.md` 与 `docs/02-storage-and-event-engine.md`）：
+ * - 宿主机上所有项目、会话、回合、Git Worktree、审批记录与压缩检查点的热态投影集中收口于 `DaemonState`，
+ *   由 `OllieDaemon` 单写管道维护并与 SQLite WAL 读模型保持严格一致。
+ * - `DaemonRuntimeContext` 为各子模块（`agent-runner` / `compaction-worker` / `rpc-handler` 等）
+ *   提供只依赖接口的受控访问边界，避免子模块间形成循环依赖。
+ */
+
+import type { AgentDriver } from "@ollie/agent-sdk";
+import type { ByosAccountPool } from "@ollie/agents";
+import type { ChannelPlugin } from "@ollie/channel-sdk";
+import type {
+  AgentId,
+  ApprovalRecord,
+  CompactionCheckpointRecord,
+  EventEnvelope,
+  OllieCommand,
+  ProjectRecord,
+  ThreadRecord,
+  TurnArtifactFootprint,
+  TurnRecord,
+  TurnToolActivity,
+  WorktreeRecord,
+} from "@ollie/contracts";
+import type { SqliteStateStore } from "@ollie/storage";
+import type { WorkspaceEngine } from "@ollie/workspace";
+
+/**
+ * `ollied` 无头守护进程启动配置。
+ * 支持「本机单人随身模式 (`local_solo`)」与「团队服务器模式 (`team_server`)」统一运行。
+ */
+export interface OllieDaemonConfig {
+  /** 运行形态：`local_solo` 自动初始化本地所有者账号；`team_server` 面向多成员团队部署 */
+  readonly mode: "local_solo" | "team_server";
+  /** HTTP/WS 监听地址，默认仅绑定回环地址 `127.0.0.1` */
+  readonly host: string;
+  /** HTTP/WS 监听端口，传 `0` 可由操作系统分配临时空闲端口（Desktop Sidecar 常用） */
+  readonly port: number;
+  /** SQLite 数据库文件路径（测试可使用 `:memory:`） */
+  readonly databasePath: string;
+  /** 覆盖 `~/.ollie` 主目录路径，用于隔离多实例或测试环境 */
+  readonly homeDir?: string;
+  /** 覆盖内容寻址附件库目录，默认回落至 `<homeDir>/state/blobs` */
+  readonly blobsDir?: string;
+  /** 是否在构造完成时自动启动 Reactor 后台轮询循环 */
+  readonly autoStartReactor?: boolean;
+  /** 工具高危审批等待超时时间（毫秒），超时按 Fail-Closed 原则自动拒绝 */
+  readonly approvalTimeoutMs?: number;
+}
+
+/**
+ * 本机单人模式默认配置（测试与嵌入式构造使用 `:memory:` 且默认不自动起后台轮询）。
+ */
+export const DEFAULT_LOCAL_DAEMON_CONFIG: OllieDaemonConfig = {
+  mode: "local_solo",
+  host: "127.0.0.1",
+  port: 3410,
+  databasePath: ":memory:",
+  autoStartReactor: false,
+  approvalTimeoutMs: 5 * 60 * 1000,
+};
+
+/** 订阅 `ollied` 全局事件总线的监听器签名 */
+export type EventSubscriber = (envelope: EventEnvelope) => void;
+
+/** 正在执行中的 CLI Agent 回合句柄，用于 live steer、主动中止 (`turn.cancel`) 与删会话清理 */
+export interface ActiveTurnExecution {
+  readonly threadId: string;
+  readonly driver: AgentDriver;
+  readonly sessionRef: string;
+}
+
+/**
+ * 守护进程热态读模型聚合（与 SQLite 读投影表一一对应）。
+ * 仅允许在单写事务提交或流式临时事件落盘后同步更新。
+ */
+export interface DaemonState {
+  readonly projects: Map<string, ProjectRecord>;
+  readonly worktrees: Map<string, WorktreeRecord>;
+  readonly threads: Map<string, ThreadRecord>;
+  readonly turnsByThread: Map<string, TurnRecord[]>;
+  readonly footprintsByTurn: Map<string, TurnArtifactFootprint>;
+  readonly pendingApprovals: Map<string, ApprovalRecord>;
+  readonly checkpointsByThread: Map<string, CompactionCheckpointRecord[]>;
+  readonly channelPlugins: Map<string, ChannelPlugin>;
+  readonly activeTurnExecutions: Map<string, ActiveTurnExecution>;
+}
+
+/**
+ * 供各子模块共享的守护进程运行时上下文。
+ * 屏蔽 `OllieDaemon` 顶层类的具体实现细节，确保子模块职责边界清晰、单向依赖。
+ */
+export interface DaemonRuntimeContext {
+  readonly config: OllieDaemonConfig;
+  readonly blobsDir: string;
+  readonly workerId: string;
+  readonly store: SqliteStateStore;
+  readonly workspace: WorkspaceEngine;
+  readonly accountPool: ByosAccountPool;
+  readonly drivers: Map<AgentId, AgentDriver>;
+  readonly state: DaemonState;
+  /** 当前守护进程是否已进入关停状态（用于阻止关机后异步微任务误触已关闭的 SQLite） */
+  isClosed(): boolean;
+  /** Reactor 后台轮询是否处于运行态 */
+  isReactorRunning(): boolean;
+  /** 立即异步唤醒一轮 Reactor 任务拉取 */
+  scheduleReactorPump(): void;
+  /** 向所有已连接的 WS / 内存事件订阅者广播事件信封 */
+  broadcast(envelopes: readonly EventEnvelope[]): void;
+  /** 以本地所有者身份通过标准单写命令管线提交内部状态流转命令 */
+  dispatchInternalCommand(command: OllieCommand, idempotencyKey: string, now?: string): void;
+  /** 中止指定回合对应的活跃 CLI 子进程（若存在） */
+  abortActiveTurnExecution(turnId: string): void;
+  /** 中止指定会话下所有活跃 CLI 子进程（删除会话时调用） */
+  abortActiveTurnExecutionsForThread(threadId: string): void;
+}
+
+/** 创建空的守护进程热态投影集合 */
+export function createEmptyDaemonState(): DaemonState {
+  return {
+    projects: new Map(),
+    worktrees: new Map(),
+    threads: new Map(),
+    turnsByThread: new Map(),
+    footprintsByTurn: new Map(),
+    pendingApprovals: new Map(),
+    checkpointsByThread: new Map(),
+    channelPlugins: new Map(),
+    activeTurnExecutions: new Map(),
+  };
+}
+
+/**
+ * 将多行文本压缩为单行受控长度摘要，用于 Cold L1 压缩检查点与工具日志摘录。
+ */
+export function condenseInlineText(text: string, maxChars: number): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+/**
+ * 粗略估算文本 Token 数（按英文/代码混合平均约 4 字符 ≈ 1 Token），
+ * 用于冷区压缩水位判断与 `savedTokens` 估算，无需额外引入分词器依赖。
+ */
+export function estimateTextTokens(text: string): number {
+  if (!text) return 0;
+  return Math.ceil(text.length / 4);
+}
+
+/**
+ * 按 `callId` 幂等更新或追加工具调用活动时间线，保持工具步骤出现顺序稳定。
+ */
+export function upsertToolActivityList(
+  list: readonly TurnToolActivity[],
+  activity: TurnToolActivity,
+): TurnToolActivity[] {
+  const next = [...list];
+  const idx = next.findIndex((item) => item.callId === activity.callId);
+  if (idx >= 0) {
+    next[idx] = activity;
+  } else {
+    next.push(activity);
+  }
+  return next;
+}

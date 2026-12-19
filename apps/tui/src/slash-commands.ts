@@ -1,5 +1,15 @@
+/**
+ * @fileoverview TUI 输入栏斜杠指令解析器。
+ *
+ * 将交互式终端输入统一映射为本地视图动作（`/detach`、`/diff`、`/threads`）、
+ * 守护进程控制命令（`/new`、`/agent`、`/rollback`、`/approve`、`/deny`）
+ * 或普通对话/运行中插话纠偏文本（`message`）。
+ */
 import type { AgentId } from "@ollie/contracts";
 
+/**
+ * TUI 输入栏解析产出的结构化动作联合类型。
+ */
 export type TuiSlashAction =
   | { kind: "new_thread"; title: string | null }
   | { kind: "switch_thread"; threadId: string | null }
@@ -12,8 +22,15 @@ export type TuiSlashAction =
   | { kind: "message"; text: string };
 
 /**
- * Parses interactive TUI composer input into local view toggles, daemon commands,
- * or conversational prompts / mid-run live steering.
+ * 解析 TUI 输入栏单行文本：
+ * - `/detach` | `/quit` | `/q`: 脱离 TUI（后台 `ollied` 继续运行）
+ * - `/new [title]`: 新建会话
+ * - `/thread[s] [threadId]`: 切换指定会话或折叠/展开会话侧栏
+ * - `/agent <id> [model] [effort]`: 会话中热切换 CLI Agent、模型与推理强度
+ * - `/diff [turnSeq]`: 切换 Git Hidden Refs 差异视口
+ * - `/rollback [turnId]`: 回滚工作树与对话历史到目标轮次
+ * - `/approve [shortCode]` / `/deny [shortCode]` (`/reject`): 处理待审批工具请求
+ * - 其余非空输入：作为对话指令（空闲时）或 Live Steer 实时插话（运行中）提交
  */
 export function parseTuiComposerInput(rawInput: string): TuiSlashAction | null {
   const trimmed = rawInput.trim();
