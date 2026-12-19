@@ -97,8 +97,8 @@ export interface AgentSessionOptions {
   readonly account?: AgentAccountRecord;
   /** 会话初始化期望使用的模型 ID */
   readonly modelId: string;
-  /** 会话用途：`"coding"` 用于主研发对话，`"utility"` 用于后台压缩摘要等辅助任务 */
-  readonly purpose: "coding" | "utility";
+  /** 会话用途：`"coding"` 用于主研发对话，`"utility"` 用于辅助工具任务，`"compaction"` 用于只读后台压缩摘要 */
+  readonly purpose: "coding" | "utility" | "compaction";
 }
 
 /**

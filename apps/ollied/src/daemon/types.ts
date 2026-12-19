@@ -25,8 +25,23 @@ import type {
   TurnToolActivity,
   WorktreeRecord,
 } from "@ollie/contracts";
+import { estimateTextTokens } from "@ollie/core";
 import type { SqliteStateStore } from "@ollie/storage";
 import type { WorkspaceEngine } from "@ollie/workspace";
+
+/**
+ * Cold L1 辅助轻量 LLM 压缩摘要配置（默认关闭，开启后通过已注册驱动以只读 `purpose: "compaction"` 会话执行）。
+ */
+export interface CompactionLlmConfig {
+  /** 是否启用辅助 LLM 生成 Cold L1 摘要（默认 `false`，保持确定性零外部调用） */
+  readonly enabled?: boolean;
+  /** 可选：指定用于压缩摘要的已注册 Agent 驱动 ID，默认回落至会话 `preferredAgent` */
+  readonly agentId?: AgentId;
+  /** 可选：指定轻量摘要模型 ID，默认回落至会话 `preferredModel` */
+  readonly modelId?: string;
+  /** 辅助 LLM 单次压缩调用超时上限（毫秒，默认 `15_000`），超时自动中止并回落至确定性摘要 */
+  readonly timeoutMs?: number;
+}
 
 /**
  * `ollied` 无头守护进程启动配置。
@@ -49,6 +64,10 @@ export interface OllieDaemonConfig {
   readonly autoStartReactor?: boolean;
   /** 工具高危审批等待超时时间（毫秒），超时按 Fail-Closed 原则自动拒绝 */
   readonly approvalTimeoutMs?: number;
+  /** 可选：Cold L1 后台压缩使用的轻量辅助 LLM 驱动配置 */
+  readonly compactionLlm?: CompactionLlmConfig;
+  /** 90% 同步保护水位前等待在途 `compaction` 任务完成的最长耗时（毫秒，默认 2000ms） */
+  readonly syncCompactionWaitMs?: number;
 }
 
 /**
@@ -144,14 +163,7 @@ export function condenseInlineText(text: string, maxChars: number): string {
   return `${normalized.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
-/**
- * 粗略估算文本 Token 数（按英文/代码混合平均约 4 字符 ≈ 1 Token），
- * 用于冷区压缩水位判断与 `savedTokens` 估算，无需额外引入分词器依赖。
- */
-export function estimateTextTokens(text: string): number {
-  if (!text) return 0;
-  return Math.ceil(text.length / 4);
-}
+export { estimateTextTokens };
 
 /**
  * 按 `callId` 幂等更新或追加工具调用活动时间线，保持工具步骤出现顺序稳定。

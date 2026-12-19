@@ -15,19 +15,142 @@
  */
 
 import type { AgentPermissionRequest, AgentRuntimeEvent } from "@ollie/agent-sdk";
+import { BUILTIN_AGENT_MODELS } from "@ollie/agents";
 import {
   DEFAULT_COMPACTION_POLICY,
+  type AgentId,
+  type BuiltinAgentId,
+  type CompactionCheckpointRecord,
   type ReactorJobRecord,
   type TokenUsage,
   type TurnArtifactFootprint,
+  type TurnRecord,
   type TurnToolActivity,
 } from "@ollie/contracts";
-import { planTurnContext } from "@ollie/core";
+import { estimateTextTokens, formatTurnFootprint, planTurnContext } from "@ollie/core";
 import { LOCAL_OWNER_USER_ID } from "@ollie/storage";
 import type { ApprovalGate } from "./approval-gate.ts";
 import { applyMemoryProjections } from "./projections.ts";
 import { upsertToolActivityList, type DaemonRuntimeContext } from "./types.ts";
 import { materializeTurnAttachments, resolveWorkspacePath } from "./workspace-resolver.ts";
+
+const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
+const DEFAULT_SYNC_COMPACTION_WAIT_MS = 2_000;
+
+/**
+ * 解析当前轮次目标模型的上下文窗口大小（Token）：
+ * 优先采用历史祖先回合实报的 `usage.contextWindow`，其次回落至内置静态模型目录，最后兜底 `128_000`。
+ */
+function resolveContextWindowTokens(
+  completedAncestors: readonly TurnRecord[],
+  agentId: AgentId,
+  modelId: string,
+): number {
+  for (let i = completedAncestors.length - 1; i >= 0; i--) {
+    const win = completedAncestors[i]?.usage?.contextWindow;
+    if (typeof win === "number" && Number.isFinite(win) && win > 0) {
+      return win;
+    }
+  }
+  const catalog = BUILTIN_AGENT_MODELS[agentId as BuiltinAgentId];
+  if (catalog && catalog.length > 0) {
+    const matched =
+      modelId && modelId !== "default" ? catalog.find((m) => m.id === modelId) : undefined;
+    const chosen = matched ?? catalog.find((m) => m.isDefault) ?? catalog[0];
+    if (
+      chosen &&
+      typeof chosen.contextWindow === "number" &&
+      Number.isFinite(chosen.contextWindow) &&
+      chosen.contextWindow > 0
+    ) {
+      return chosen.contextWindow;
+    }
+  }
+  return DEFAULT_CONTEXT_WINDOW_TOKENS;
+}
+
+/** 估算新轮次启动前的当前上下文 Token 占用（取文本估算与最近实报用量的较大值）。 */
+function estimatePreTurnContextTokens(input: {
+  systemPolicyText: string;
+  activeCheckpoint: CompactionCheckpointRecord | null;
+  completedAncestors: readonly TurnRecord[];
+  footprints: Readonly<Record<string, TurnArtifactFootprint>>;
+  pendingPromptText: string;
+}): number {
+  const promptTokens = estimateTextTokens(input.pendingPromptText);
+  let textTokens = estimateTextTokens(input.systemPolicyText) + promptTokens;
+  let uncovered = input.completedAncestors;
+
+  if (input.activeCheckpoint) {
+    const cutIdx = input.completedAncestors.findIndex(
+      (t) => t.turnId === input.activeCheckpoint?.coveredToTurnId,
+    );
+    if (cutIdx >= 0) {
+      textTokens += estimateTextTokens(input.activeCheckpoint.summaryMarkdown);
+      uncovered = input.completedAncestors.slice(cutIdx + 1);
+    }
+  }
+
+  let latestUsage: TokenUsage | null = null;
+  for (const t of uncovered) {
+    textTokens += estimateTextTokens(t.promptText) + estimateTextTokens(t.answerText);
+    for (const s of t.steering) {
+      textTokens += estimateTextTokens(s);
+    }
+    const fp = input.footprints[t.turnId];
+    if (fp) {
+      textTokens += estimateTextTokens(formatTurnFootprint(fp));
+    }
+    if (t.usage) {
+      latestUsage = t.usage;
+    }
+  }
+
+  const reportedTokens = latestUsage
+    ? latestUsage.inputTokens + latestUsage.outputTokens + promptTokens
+    : 0;
+  return Math.max(textTokens, reportedTokens);
+}
+
+/** 检查指定 `(threadId, historyEpoch)` 是否存在尚未完成的 `compaction` 任务。 */
+function hasInFlightCompactionJob(ctx: DaemonRuntimeContext, concurrencyKey: string): boolean {
+  const row = ctx.store.db
+    .prepare(
+      `SELECT 1 FROM reactor_jobs
+       WHERE queue_kind = 'compaction'
+         AND concurrency_key = ?
+         AND status IN ('pending', 'leased')
+       LIMIT 1`,
+    )
+    .get(concurrencyKey);
+  return row !== undefined;
+}
+
+/**
+ * 90% 同步保护水位等待钩子：在限定时间 `waitMs` 内等待同纪元在途 `compaction` 任务收敛，
+ * 以便本轮 `planTurnContext` 直接消费最新生成的 Cold L1 检查点；超时后立即放行由 L0 强裁剪兜底。
+ */
+async function waitForInFlightCompaction(
+  ctx: DaemonRuntimeContext,
+  concurrencyKey: string,
+  waitMs: number,
+): Promise<void> {
+  if (waitMs <= 0 || ctx.isClosed()) return;
+  if (!hasInFlightCompactionJob(ctx, concurrencyKey)) return;
+  if (ctx.isReactorRunning()) {
+    ctx.scheduleReactorPump();
+  }
+  const deadline = Date.now() + waitMs;
+  while (!ctx.isClosed() && hasInFlightCompactionJob(ctx, concurrencyKey)) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const step = Math.min(25, remaining);
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, step);
+      timer.unref();
+    });
+  }
+}
 
 /**
  * 执行一条已租约的 `agent_run` Reactor 任务。
@@ -133,22 +256,68 @@ export async function executeAgentRunJob(
         const fp = ctx.state.footprintsByTurn.get(anc.turnId);
         if (fp) footprintsRecord[anc.turnId] = fp;
       }
-      const activeCheckpoint =
+      const compactionPolicy = project?.compaction ?? DEFAULT_COMPACTION_POLICY;
+      const systemPolicyText = project?.systemPrompt ?? "";
+      const contextWindowTokens = resolveContextWindowTokens(
+        completedAncestors,
+        turn.agentId,
+        turn.modelId,
+      );
+
+      let activeCheckpoint =
         (ctx.state.checkpointsByThread.get(threadId) ?? []).find(
           (c) => c.status === "active" && c.historyEpoch === currentThread.historyEpoch,
         ) ?? null;
 
+      // 90% 同步保护钩子：若估算上下文已触达同步保护水位且同纪元存在 pending/leased 压缩任务，
+      // 限时等待其完成后再重读活跃检查点进入 planTurnContext
+      if (compactionPolicy.enabled && contextWindowTokens > 0) {
+        const syncRatio =
+          compactionPolicy.syncThresholdRatio > 0 ? compactionPolicy.syncThresholdRatio : 0.9;
+        const estimatedContextTokens = estimatePreTurnContextTokens({
+          systemPolicyText,
+          activeCheckpoint,
+          completedAncestors,
+          footprints: footprintsRecord,
+          pendingPromptText: turn.promptText,
+        });
+        if (estimatedContextTokens >= syncRatio * contextWindowTokens) {
+          const concurrencyKey = `compaction:${threadId}:epoch:${currentThread.historyEpoch}`;
+          const waitMs = ctx.config.syncCompactionWaitMs ?? DEFAULT_SYNC_COMPACTION_WAIT_MS;
+          await waitForInFlightCompaction(ctx, concurrencyKey, waitMs);
+          if (ctx.isClosed()) return;
+          const postWaitThread = ctx.state.threads.get(threadId);
+          const postWaitTurnState = (ctx.state.turnsByThread.get(threadId) ?? []).find(
+            (t) => t.turnId === turnId,
+          )?.state;
+          if (
+            !postWaitThread ||
+            postWaitTurnState === "cancelled" ||
+            postWaitTurnState === "discarded"
+          ) {
+            ctx.store.completeReactorJob(job.jobId);
+            return;
+          }
+          activeCheckpoint =
+            (ctx.state.checkpointsByThread.get(threadId) ?? []).find(
+              (c) => c.status === "active" && c.historyEpoch === postWaitThread.historyEpoch,
+            ) ?? null;
+        }
+      }
+
+      const planningThread = ctx.state.threads.get(threadId) ?? currentThread;
       const plan = planTurnContext({
-        thread: currentThread,
+        thread: planningThread,
         agentSupportsResume: driver.manifest.capabilities.resume,
         targetAgentId: turn.agentId,
         targetAccountId: selectedAccount?.accountId ?? null,
-        workspaceScope: currentThread.worktreeId ?? workspacePath,
-        systemPolicyText: project?.systemPrompt ?? "",
-        compactionPolicy: project?.compaction ?? DEFAULT_COMPACTION_POLICY,
+        workspaceScope: planningThread.worktreeId ?? workspacePath,
+        systemPolicyText,
+        compactionPolicy,
         completedAncestors,
         footprints: footprintsRecord,
         activeCheckpoint,
+        contextWindowTokens,
       });
 
       const sessionRef = await driver.ensureSession(

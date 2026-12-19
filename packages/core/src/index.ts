@@ -8,9 +8,17 @@
  *   2. `deciders/`：项目聚合与会话/轮次/审批聚合的纯领域决策器。
  */
 
-export { foldWarmTurnText, formatTurnFootprint } from "./context/l0-compactor.ts";
+export {
+  estimateTextTokens,
+  foldWarmTurnText,
+  formatSupersededFailedTurn,
+  formatTurnFootprint,
+  isSupersededFailedTurn,
+  truncateTextHeadTail,
+} from "./context/l0-compactor.ts";
 export {
   computeNativeSessionKey,
+  estimateBlocksTokens,
   planTurnContext,
   type DualModeContextPlan,
 } from "./context/context-planner.ts";
