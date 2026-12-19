@@ -12,16 +12,19 @@
 import React from "react";
 import { Box, Text } from "ink";
 import type { RpcConnectionState } from "@ollie/client";
-import type {
-  ApprovalRecord,
-  ProjectRecord,
-  ThreadDiffView,
-  ThreadRecord,
-  TurnArtifactFootprint,
-  TurnAttachmentRef,
-  TurnRecord,
-  TurnToolActivity,
-  WorktreeRecord,
+import {
+  normalizeAgentExecutionMode,
+  type ApprovalRecord,
+  type ProjectRecord,
+  type ThreadDiffView,
+  type ThreadRecord,
+  type TurnArtifactFootprint,
+  type TurnAttachmentRef,
+  type TurnPlanStep,
+  type TurnRecord,
+  type TurnToolActivity,
+  type UserQuestionRecord,
+  type WorktreeRecord,
 } from "@ollie/contracts";
 import { formatTerminalDiffLines, parseStreamingMarkdownBlocks } from "./formatters.ts";
 
@@ -43,10 +46,8 @@ export function TuiHeaderBar(props: {
   const effortSuffix = activeThread?.preferredReasoningEffort
     ? ` (${activeThread.preferredReasoningEffort})`
     : "";
-  const modeSuffix =
-    activeThread?.preferredAgentMode && activeThread.preferredAgentMode !== "default"
-      ? ` [${activeThread.preferredAgentMode}]`
-      : "";
+  const unifiedMode = normalizeAgentExecutionMode(activeThread?.preferredAgentMode, "supervised");
+  const modeSuffix = activeThread ? ` [${unifiedMode}]` : "";
   const wtSuffix = activeWorktree ? ` · wt:${activeWorktree.branchName}` : "";
 
   return h(
@@ -60,7 +61,7 @@ export function TuiHeaderBar(props: {
     h(
       Text,
       { color: connState === "connected" ? "green" : "yellow" },
-      `[${execModeBadge} · ${connState} · seq=${lastSeenSeq}]`,
+      `[${unifiedMode} · ${execModeBadge} · ${connState} · seq=${lastSeenSeq}]`,
     ),
   );
 }
@@ -85,6 +86,7 @@ export function TuiThreadsSidebar(props: {
     ...props.threads.map((th) => {
       const isActive = th.threadId === props.activeThreadId;
       const icon = isActive ? "●" : th.runningTurnId ? "⏳" : "○";
+      const prefix = th.parentThreadId ? "  ↳ " : "";
       return h(
         Text,
         {
@@ -92,7 +94,7 @@ export function TuiThreadsSidebar(props: {
           color: isActive ? "greenBright" : th.runningTurnId ? "yellow" : "white",
           wrap: "truncate",
         },
-        `${icon} ${th.title} [${th.preferredAgent}]`,
+        `${prefix}${icon} ${th.title} [${th.preferredAgent}]`,
       );
     }),
   );
@@ -311,7 +313,44 @@ export function TuiApprovalBanner(props: { readonly approval: ApprovalRecord }):
     h(
       Text,
       { bold: true, color: "yellowBright" },
-      `⚠️ [待审批 #${approval.shortCode}] ${approval.toolName}: ${approval.targetSummary}   -->   [Y] 允许  [N] 拒绝  (/approve --remember 记住)`,
+      `⚠️ [待审批 #${approval.shortCode}] ${approval.toolName}: ${approval.targetSummary}   -->   [Y] 允许   [A] 允许并记住   [N] 拒绝`,
+    ),
+  );
+}
+
+/** 底部结构化提问横幅（支持数字键 1..9 或 `/answer <text>` 作答）。 */
+export function TuiQuestionBanner(props: { readonly question: UserQuestionRecord }): React.ReactElement {
+  const firstQ = props.question.questions[0];
+  const optsSummary = firstQ?.options
+    .slice(0, 5)
+    .map((o, idx) => `[${idx + 1}] ${o.label}`)
+    .join("  ");
+  return h(
+    Box,
+    { borderStyle: "double", borderColor: "cyanBright", paddingX: 1, flexDirection: "column" },
+    h(
+      Text,
+      { bold: true, color: "cyanBright" },
+      `❓ [待回答 #${props.question.shortCode}] ${firstQ?.question ?? "Agent input requested"}`,
+    ),
+    optsSummary
+      ? h(Text, { color: "white" }, `   ${optsSummary}  (or /answer <text>)`)
+      : h(Text, { dimColor: true }, "   Use /answer <text> to respond"),
+  );
+}
+
+/** 实时任务计划进度条（紧凑单行展示已完成/总步数与当前进行中步骤）。 */
+export function TuiPlanBar(props: { readonly steps: readonly TurnPlanStep[] }): React.ReactElement | null {
+  if (props.steps.length === 0) return null;
+  const done = props.steps.filter((s) => s.status === "completed").length;
+  const active = props.steps.find((s) => s.status === "in_progress");
+  return h(
+    Box,
+    { borderStyle: "single", borderColor: "gray", paddingX: 1 },
+    h(
+      Text,
+      { color: "cyan" },
+      `Plan ${done}/${props.steps.length}${active ? ` · ● ${active.title}` : ""}`,
     ),
   );
 }
@@ -328,7 +367,7 @@ export function TuiComposerBar(props: {
 }): React.ReactElement {
   const promptHint = props.isRunning
     ? "Live Steer (Enter sends · Esc cancels turn)"
-    : "Prompt · /agent /mode /stop /diff /apply /attach · Tab complete";
+    : "Prompt · /mode /plan /execute /agent /diff /apply /worktree · Tab complete";
 
   const clampedCursor = Math.max(0, Math.min(props.cursorPos, props.input.length));
   const before = props.input.slice(0, clampedCursor);

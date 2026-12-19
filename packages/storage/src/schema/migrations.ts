@@ -29,15 +29,56 @@ function safeAddColumn(db: DatabaseSync, table: string, column: string, ddl: str
 export function migrateSqliteSchema(db: DatabaseSync): void {
   db.exec(BASELINE_SCHEMA_SQL);
 
-  // Phase 1 增量列迁移：兼容早期创建的本地 SQLite 文件，全部携带向后兼容默认值
+  // Phase 1 & v2 增量列迁移：兼容早期创建的本地 SQLite 文件，全部携带向后兼容默认值
+  safeAddColumn(db, "projects", "default_execution_mode", "TEXT");
+  safeAddColumn(db, "projects", "max_execution_mode", "TEXT");
   safeAddColumn(db, "threads", "preferred_reasoning_effort", "TEXT");
   safeAddColumn(db, "threads", "preferred_agent_mode", "TEXT");
+  safeAddColumn(db, "threads", "previous_build_mode", "TEXT");
   safeAddColumn(db, "threads", "approval_allowlist_json", "TEXT NOT NULL DEFAULT '[]'");
+  safeAddColumn(db, "threads", "parent_thread_id", "TEXT");
+  safeAddColumn(db, "threads", "delegated_by_turn_id", "TEXT");
+  safeAddColumn(db, "threads", "delegation_depth", "INTEGER NOT NULL DEFAULT 0");
   safeAddColumn(db, "turns", "reasoning_effort", "TEXT");
   safeAddColumn(db, "turns", "agent_mode", "TEXT");
   safeAddColumn(db, "turns", "attachments_json", "TEXT NOT NULL DEFAULT '[]'");
   safeAddColumn(db, "turns", "tool_activities_json", "TEXT NOT NULL DEFAULT '[]'");
+  safeAddColumn(db, "turns", "plan_steps_json", "TEXT NOT NULL DEFAULT '[]'");
+  safeAddColumn(db, "turns", "cooldown_reset_at", "TEXT");
   safeAddColumn(db, "turns", "thinking_text", "TEXT NOT NULL DEFAULT ''");
+  safeAddColumn(db, "approvals", "options_json", "TEXT NOT NULL DEFAULT '[]'");
+  safeAddColumn(db, "approvals", "selected_option_id", "TEXT");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS questions (
+      question_id        TEXT PRIMARY KEY,
+      short_code         TEXT NOT NULL UNIQUE,
+      thread_id          TEXT NOT NULL REFERENCES threads(thread_id),
+      turn_id            TEXT NOT NULL REFERENCES turns(turn_id),
+      title              TEXT,
+      questions_json     TEXT NOT NULL,
+      status             TEXT NOT NULL,
+      answers_json       TEXT,
+      answered_by        TEXT REFERENCES users(user_id),
+      decision_surface   TEXT,
+      expires_at         TEXT NOT NULL,
+      created_at         TEXT NOT NULL,
+      answered_at        TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_questions_status ON questions(status, thread_id);
+
+    CREATE TABLE IF NOT EXISTS custom_agents (
+      agent_id           TEXT PRIMARY KEY,
+      config_json        TEXT NOT NULL,
+      updated_at         TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS agent_model_catalogs (
+      agent_id           TEXT PRIMARY KEY,
+      models_json        TEXT NOT NULL,
+      updated_at         TEXT NOT NULL
+    );
+  `);
 
   // Phase 1 BYOS 多账号池持久化表幂等迁移（兼容存量未建该表的旧库与缺列旧表）
   db.exec(`
@@ -83,10 +124,14 @@ export function migrateSqliteSchema(db: DatabaseSync): void {
           preferred_model            TEXT NOT NULL,
           preferred_reasoning_effort TEXT,
           preferred_agent_mode       TEXT,
+          previous_build_mode        TEXT,
+          approval_allowlist_json    TEXT NOT NULL DEFAULT '[]',
+          parent_thread_id           TEXT,
+          delegated_by_turn_id       TEXT,
+          delegation_depth           INTEGER NOT NULL DEFAULT 0,
           history_epoch              INTEGER NOT NULL DEFAULT 1,
           native_session_ref         TEXT,
           native_session_key         TEXT,
-          approval_allowlist_json    TEXT NOT NULL DEFAULT '[]',
           version                    INTEGER NOT NULL DEFAULT 1,
           created_by                 TEXT NOT NULL REFERENCES users(user_id),
           created_at                 TEXT NOT NULL,
@@ -95,13 +140,15 @@ export function migrateSqliteSchema(db: DatabaseSync): void {
         INSERT INTO threads_new (
           thread_id, project_id, worktree_id, title, source_surface, active_turn_id, running_turn_id,
           preferred_agent, preferred_model, preferred_reasoning_effort, preferred_agent_mode,
-          history_epoch, native_session_ref, native_session_key, approval_allowlist_json,
+          previous_build_mode, approval_allowlist_json, parent_thread_id, delegated_by_turn_id, delegation_depth,
+          history_epoch, native_session_ref, native_session_key,
           version, created_by, created_at, updated_at
         )
         SELECT
           thread_id, project_id, worktree_id, title, source_surface, active_turn_id, running_turn_id,
           preferred_agent, preferred_model, preferred_reasoning_effort, preferred_agent_mode,
-          history_epoch, native_session_ref, native_session_key, approval_allowlist_json,
+          previous_build_mode, approval_allowlist_json, parent_thread_id, delegated_by_turn_id, delegation_depth,
+          history_epoch, native_session_ref, native_session_key,
           version, created_by, created_at, updated_at
         FROM threads;
         DROP TABLE threads;

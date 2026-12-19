@@ -12,8 +12,13 @@
  */
 
 import {
+  clampExecutionModeToCeiling,
   DEFAULT_COMPACTION_POLICY,
+  executionModeToLegacyApprovalPolicy,
+  normalizeAgentExecutionMode,
   OllieError,
+  resolveProjectDefaultExecutionMode,
+  type AccountProbeResult,
   type CompactionCheckpointRecord,
   type EventEnvelope,
   type OllieCommand,
@@ -42,8 +47,9 @@ import {
   resolveAgentRunConcurrencyKey,
 } from "./git-gc-worker.ts";
 import { applyMemoryProjections, persistEventProjections } from "./projections.ts";
+import type { QuestionGate } from "./question-gate.ts";
 import type { DaemonRuntimeContext } from "./types.ts";
-import { cleanupScratchDirectory } from "./workspace-resolver.ts";
+import { cleanupScratchDirectory, resolveWorkspacePath } from "./workspace-resolver.ts";
 
 /**
  * 处理单条来自 WS 客户端或内部通道的 RPC 上行帧（`ping` / `sub` / `qry` / `cmd`）。
@@ -51,6 +57,7 @@ import { cleanupScratchDirectory } from "./workspace-resolver.ts";
 export function handleRpcFrame(
   ctx: DaemonRuntimeContext,
   approvalGate: ApprovalGate,
+  questionGate: QuestionGate,
   frame: RpcClientFrame,
   emitToClient: (serverFrame: RpcServerFrame) => void,
   now = new Date().toISOString(),
@@ -89,6 +96,16 @@ export function handleRpcFrame(
     }
 
     if (cmd.type === "project.create") {
+      const maxExecutionMode = cmd.maxExecutionMode
+        ? normalizeAgentExecutionMode(cmd.maxExecutionMode, "auto")
+        : null;
+      const rawDefaultMode =
+        cmd.defaultExecutionMode !== undefined
+          ? normalizeAgentExecutionMode(cmd.defaultExecutionMode, "supervised")
+          : resolveProjectDefaultExecutionMode({
+              approvalPolicy: cmd.approvalPolicy ?? "on_request",
+            });
+      const defaultExecutionMode = clampExecutionModeToCeiling(rawDefaultMode, maxExecutionMode);
       const project: ProjectRecord = {
         projectId: cmd.projectId,
         slug: cmd.slug,
@@ -97,7 +114,9 @@ export function handleRpcFrame(
         worktreePolicy: cmd.worktreePolicy,
         defaultAgent: cmd.defaultAgent,
         defaultModel: cmd.defaultModel,
-        approvalPolicy: cmd.approvalPolicy ?? "on_request",
+        approvalPolicy: cmd.approvalPolicy ?? executionModeToLegacyApprovalPolicy(defaultExecutionMode),
+        defaultExecutionMode,
+        maxExecutionMode,
         systemPrompt: cmd.systemPrompt ?? "",
         compaction: { ...DEFAULT_COMPACTION_POLICY, ...cmd.compaction },
         autoClaimPatterns: cmd.autoClaimPatterns ?? [],
@@ -203,6 +222,87 @@ export function handleRpcFrame(
       return;
     }
 
+    if (cmd.type === "agent.register_custom") {
+      const cfg = cmd.agent;
+      const agentId = cfg.agentId.trim().toLowerCase();
+      if (!/^[a-z][a-z0-9-]*$/.test(agentId)) {
+        throw new OllieError("invalid_input", `Invalid custom agentId '${cfg.agentId}'`);
+      }
+      if (!cfg.displayName.trim() || !Array.isArray(cfg.command) || cfg.command.length === 0) {
+        throw new OllieError("invalid_input", "Custom agent displayName and command are required");
+      }
+      const existingDriver = ctx.drivers.get(agentId);
+      if (existingDriver && !existingDriver.manifest.custom && !ctx.state.customAgents.has(agentId)) {
+        throw new OllieError("conflict", `Cannot override built-in agent '${agentId}'`);
+      }
+      const normalizedConfig = {
+        ...cfg,
+        agentId,
+        displayName: cfg.displayName.trim(),
+        command: cfg.command.map((c) => c.trim()).filter(Boolean),
+        source: cfg.source ?? ("registered" as const),
+      };
+      const events: EventEnvelope["event"][] = [
+        { type: "agent.custom_registered", agent: normalizedConfig },
+      ];
+      const committed = ctx.store.commitDecision({
+        idempotencyKey: frame.envelope.idempotencyKey,
+        commandType: cmd.type,
+        actorUserId,
+        streamScope: `agent:${agentId}`,
+        now,
+        events,
+        applyProjections: (db) => {
+          persistEventProjections(ctx.store, ctx.state, events, actorUserId, now, db);
+        },
+      });
+      if (!committed.deduplicated) {
+        applyMemoryProjections(ctx.state, events, actorUserId, now);
+        ctx.registerCustomAgentDriver(normalizedConfig);
+        ctx.broadcast(committed.committedEvents);
+      }
+      emitToClient({
+        type: "res",
+        requestId: frame.requestId,
+        ok: true,
+        data: committed.receipt,
+        lastEventSeq: committed.receipt.lastEventSeq,
+      });
+      return;
+    }
+
+    if (cmd.type === "agent.remove_custom") {
+      const agentId = cmd.agentId.trim().toLowerCase();
+      if (!ctx.state.customAgents.has(agentId)) {
+        throw new OllieError("not_found", `Custom agent '${agentId}' not found`);
+      }
+      const events: EventEnvelope["event"][] = [{ type: "agent.custom_removed", agentId }];
+      const committed = ctx.store.commitDecision({
+        idempotencyKey: frame.envelope.idempotencyKey,
+        commandType: cmd.type,
+        actorUserId,
+        streamScope: `agent:${agentId}`,
+        now,
+        events,
+        applyProjections: (db) => {
+          persistEventProjections(ctx.store, ctx.state, events, actorUserId, now, db);
+        },
+      });
+      if (!committed.deduplicated) {
+        applyMemoryProjections(ctx.state, events, actorUserId, now);
+        ctx.unregisterCustomAgentDriver(agentId);
+        ctx.broadcast(committed.committedEvents);
+      }
+      emitToClient({
+        type: "res",
+        requestId: frame.requestId,
+        ok: true,
+        data: committed.receipt,
+        lastEventSeq: committed.receipt.lastEventSeq,
+      });
+      return;
+    }
+
     if (
       cmd.type === "worktree.apply_to_main" ||
       cmd.type === "worktree.commit" ||
@@ -251,6 +351,9 @@ export function handleRpcFrame(
       cmd.type === "turn.mark_started" ||
       cmd.type === "turn.request_approval" ||
       cmd.type === "approval.decide" ||
+      cmd.type === "turn.request_question" ||
+      cmd.type === "question.answer" ||
+      cmd.type === "turn.mark_cooldown_waiting" ||
       cmd.type === "turn.complete" ||
       cmd.type === "turn.fail" ||
       cmd.type === "turn.cancel"
@@ -264,14 +367,21 @@ export function handleRpcFrame(
       const targetThreadId =
         "threadId" in cmd && cmd.threadId
           ? cmd.threadId
-          : [...ctx.state.pendingApprovals.values()].find(
-              (a) =>
-                cmd.type === "approval.decide" &&
-                (a.approvalId === cmd.approvalRef ||
-                  a.shortCode.toUpperCase() === cmd.approvalRef.toUpperCase()),
-            )?.threadId ?? "";
+          : cmd.type === "approval.decide"
+            ? [...ctx.state.pendingApprovals.values()].find(
+                (a) =>
+                  a.approvalId === cmd.approvalRef ||
+                  a.shortCode.toUpperCase() === cmd.approvalRef.toUpperCase(),
+              )?.threadId ?? ""
+            : cmd.type === "question.answer"
+              ? [...ctx.state.pendingQuestions.values()].find(
+                  (q) =>
+                    q.questionId === cmd.questionRef ||
+                    q.shortCode.toUpperCase() === cmd.questionRef.toUpperCase(),
+                )?.threadId ?? ""
+              : "";
 
-      // 若删除带有运行中回合的会话：先主动中止对应 CLI 驱动并拒绝挂起审批，再以 force=true 通过纯领域决策
+      // 若删除带有运行中回合的会话：先主动中止对应 CLI 驱动并拒绝挂起审批与提问，再以 force=true 通过纯领域决策
       let effectiveCmd = cmd;
       if (cmd.type === "thread.delete") {
         const existingThread = ctx.state.threads.get(targetThreadId);
@@ -281,8 +391,37 @@ export function handleRpcFrame(
             (w) => w.threadId === targetThreadId,
             "Thread deleted while awaiting approval",
           );
+          questionGate.cancelWhere((w) => w.threadId === targetThreadId);
           effectiveCmd = { ...cmd, force: true };
         }
+      }
+
+      // 统一 4 档执行模式项目天花板夹紧
+      if (effectiveCmd.type === "thread.create") {
+        const proj = effectiveCmd.projectId ? ctx.state.projects.get(effectiveCmd.projectId) ?? null : null;
+        const rawMode = effectiveCmd.preferredAgentMode
+          ? normalizeAgentExecutionMode(effectiveCmd.preferredAgentMode, "supervised")
+          : proj
+            ? resolveProjectDefaultExecutionMode(proj)
+            : "supervised";
+        const clamped = clampExecutionModeToCeiling(rawMode, proj?.maxExecutionMode);
+        effectiveCmd = { ...effectiveCmd, preferredAgentMode: clamped };
+      } else if (effectiveCmd.type === "thread.switch_agent" && effectiveCmd.agentMode !== undefined) {
+        const th = ctx.state.threads.get(targetThreadId);
+        const proj = th?.projectId ? ctx.state.projects.get(th.projectId) ?? null : null;
+        const clamped = clampExecutionModeToCeiling(
+          normalizeAgentExecutionMode(effectiveCmd.agentMode, "supervised"),
+          proj?.maxExecutionMode,
+        );
+        effectiveCmd = { ...effectiveCmd, agentMode: clamped };
+      } else if (effectiveCmd.type === "turn.submit" && effectiveCmd.agentModeOverride !== undefined && effectiveCmd.agentModeOverride !== null) {
+        const th = ctx.state.threads.get(targetThreadId);
+        const proj = th?.projectId ? ctx.state.projects.get(th.projectId) ?? null : null;
+        const clamped = clampExecutionModeToCeiling(
+          normalizeAgentExecutionMode(effectiveCmd.agentModeOverride, "supervised"),
+          proj?.maxExecutionMode,
+        );
+        effectiveCmd = { ...effectiveCmd, agentModeOverride: clamped };
       }
 
       const decidedEvents = decideThreadCommand(
@@ -290,12 +429,12 @@ export function handleRpcFrame(
           thread: ctx.state.threads.get(targetThreadId) ?? null,
           turns: ctx.state.turnsByThread.get(targetThreadId) ?? [],
           pendingApprovals: [...ctx.state.pendingApprovals.values()],
+          pendingQuestions: [...ctx.state.pendingQuestions.values()],
         },
         { ...frame.envelope, command: effectiveCmd, actorUserId, issuedAt: now },
       );
 
-      // 当取消正在等待审批的回合时，在同一原子事务中前置发出 turn.approval_decided(denied)，
-      // 使所有在线客户端立刻收起审批横幅，避免审批卡片残留
+      // 当取消正在等待审批或提问的回合时，在同一原子事务中前置发出拒绝/取消事件
       const events: EventEnvelope["event"][] = [...decidedEvents];
       if (cmd.type === "turn.cancel") {
         const autoDenied: EventEnvelope["event"][] = [];
@@ -314,6 +453,21 @@ export function handleRpcFrame(
             });
           }
         }
+        for (const qst of ctx.state.pendingQuestions.values()) {
+          if (qst.turnId === cmd.turnId && qst.status === "pending") {
+            autoDenied.push({
+              type: "turn.question_answered",
+              questionId: qst.questionId,
+              shortCode: qst.shortCode,
+              threadId: qst.threadId,
+              turnId: qst.turnId,
+              cancelled: true,
+              answers: null,
+              answeredBy: actorUserId,
+              surface: "web",
+            });
+          }
+        }
         if (autoDenied.length > 0) {
           events.unshift(...autoDenied);
         }
@@ -325,6 +479,13 @@ export function handleRpcFrame(
         reactorJobs.push({
           queueKind: "agent_run",
           concurrencyKey: resolveAgentRunConcurrencyKey(ctx, targetThreadId),
+          payload: { threadId: targetThreadId, turnId: cmd.turnId },
+        });
+      } else if (cmd.type === "turn.mark_cooldown_waiting") {
+        reactorJobs.push({
+          queueKind: "agent_run",
+          concurrencyKey: resolveAgentRunConcurrencyKey(ctx, targetThreadId),
+          runAfter: cmd.resetAt,
           payload: { threadId: targetThreadId, turnId: cmd.turnId },
         });
       } else if (cmd.type === "turn.complete") {
@@ -356,7 +517,7 @@ export function handleRpcFrame(
       if (!committed.deduplicated) {
         applyMemoryProjections(ctx.state, events, actorUserId, now);
         ctx.broadcast(committed.committedEvents);
-        triggerPostCommitSideEffects(ctx, approvalGate, events);
+        triggerPostCommitSideEffects(ctx, approvalGate, questionGate, events);
       }
 
       emitToClient({
@@ -413,6 +574,8 @@ function handleQueryFrame(
       projects: [...ctx.state.projects.values()],
       recentThreads: [...ctx.state.threads.values()],
       pendingApprovals: [...ctx.state.pendingApprovals.values()],
+      pendingQuestions: [...ctx.state.pendingQuestions.values()],
+      customAgents: [...ctx.state.customAgents.values()],
       bots: [],
       checkpoints,
       accounts: sortAccounts(ctx.state.accounts.values()),
@@ -452,6 +615,12 @@ function handleQueryFrame(
     const pendingApprovals = [...ctx.state.pendingApprovals.values()].filter(
       (a) => a.threadId === query.threadId && a.status === "pending",
     );
+    const pendingQuestions = [...ctx.state.pendingQuestions.values()].filter(
+      (q) => q.threadId === query.threadId && q.status === "pending",
+    );
+    const childThreads = [...ctx.state.threads.values()].filter(
+      (t) => t.parentThreadId === query.threadId,
+    );
     const checkpoints = (ctx.state.checkpointsByThread.get(query.threadId) ?? []).filter(
       (c) => c.status === "active",
     );
@@ -461,6 +630,8 @@ function handleQueryFrame(
       turns,
       footprints,
       pendingApprovals,
+      pendingQuestions,
+      childThreads,
       checkpoints,
       worktree,
     };
@@ -487,6 +658,59 @@ function handleQueryFrame(
       lastEventSeq: currentSeq,
       data: list,
     });
+    return;
+  }
+
+  if (query.type === "questions.list_pending") {
+    const list = [...ctx.state.pendingQuestions.values()].filter((qst) => {
+      if (qst.status !== "pending") return false;
+      if (query.threadId && qst.threadId !== query.threadId) return false;
+      return true;
+    });
+    emitToClient({
+      type: "res",
+      requestId: frame.requestId,
+      ok: true,
+      lastEventSeq: currentSeq,
+      data: list,
+    });
+    return;
+  }
+
+  if (query.type === "agents.list_custom") {
+    emitToClient({
+      type: "res",
+      requestId: frame.requestId,
+      ok: true,
+      lastEventSeq: currentSeq,
+      data: [...ctx.state.customAgents.values()],
+    });
+    return;
+  }
+
+  if (query.type === "agents.refresh_models") {
+    void resolveRefreshModelsQuery(ctx, query.agentId)
+      .then((catalogs) => {
+        emitToClient({
+          type: "res",
+          requestId: frame.requestId,
+          ok: true,
+          lastEventSeq: ctx.store.getCurrentSeq(),
+          data: catalogs,
+        });
+      })
+      .catch((err) => {
+        emitToClient({
+          type: "res",
+          requestId: frame.requestId,
+          ok: false,
+          error: {
+            code: err instanceof OllieError ? err.code : "internal_error",
+            message: err instanceof Error ? err.message : String(err),
+            retryable: false,
+          },
+        });
+      });
     return;
   }
 
@@ -646,6 +870,35 @@ async function resolveThreadDiffQuery(
     toRef,
     files: [...files],
   };
+}
+
+async function resolveRefreshModelsQuery(
+  ctx: DaemonRuntimeContext,
+  agentId?: string,
+) {
+  const entries = [...ctx.drivers.entries()].filter(([id]) => !agentId || id === agentId);
+  return Promise.all(
+    entries.map(async ([id, driver]) => {
+      const models = (await (driver.refreshModels ? driver.refreshModels() : driver.listModels?.())) ?? [];
+      if (models.length > 0) {
+        ctx.store.upsertAgentModelCatalog(
+          id,
+          models.map((m) => ({
+            id: m.id,
+            displayName: m.displayName,
+            contextWindow: m.contextWindow,
+            ...(m.isDefault ? { isDefault: true } : {}),
+            ...(m.supportedReasoningEfforts
+              ? { supportedReasoningEfforts: [...m.supportedReasoningEfforts] }
+              : {}),
+            ...(m.defaultReasoningEffort ? { defaultReasoningEffort: m.defaultReasoningEffort } : {}),
+          })),
+          "refresh",
+        );
+      }
+      return { agentId: id, models };
+    }),
+  );
 }
 
 /**
@@ -828,16 +1081,11 @@ async function handleWorktreeLandingCommand(
 
 /**
  * 事务提交后的内存与宿主机副作用编排：
- * - `turn.queued` / `turn.completed`：立即异步唤醒 Reactor 消费新入队的执行或压缩任务；
- * - `turn.steered`：按能力位向运行中 CLI 注入盘中纠偏指令；
- * - `turn.cancelled`：中止子进程并拒绝该回合挂起审批；
- * - `thread.deleted`：中止残留子进程、拒绝审批并尽力清理 Scratch 目录；
- * - `turn.approval_decided`：唤醒对应 CLI 驱动的权限等待 Promise；
- * - `thread.history_rolled_back`：依据目标回合隐藏快照还原 Git 工作区文件。
  */
 function triggerPostCommitSideEffects(
   ctx: DaemonRuntimeContext,
   approvalGate: ApprovalGate,
+  questionGate: QuestionGate,
   events: readonly EventEnvelope["event"][],
 ): void {
   for (const ev of events) {
@@ -851,12 +1099,14 @@ function triggerPostCommitSideEffects(
     } else if (ev.type === "turn.cancelled") {
       ctx.abortActiveTurnExecution(ev.turnId);
       approvalGate.denyWhere((w) => w.turnId === ev.turnId, ev.reason || "Turn cancelled");
+      questionGate.cancelWhere((w) => w.turnId === ev.turnId);
     } else if (ev.type === "thread.deleted") {
       ctx.abortActiveTurnExecutionsForThread(ev.threadId);
       approvalGate.denyWhere(
         (w) => w.threadId === ev.threadId,
         "Thread deleted while awaiting approval",
       );
+      questionGate.cancelWhere((w) => w.threadId === ev.threadId);
       cleanupScratchDirectory(ctx.config.homeDir, ev.threadId);
       if (ctx.isReactorRunning()) {
         ctx.scheduleReactorPump();
@@ -866,7 +1116,10 @@ function triggerPostCommitSideEffects(
         ev.approvalId,
         ev.decision,
         ev.reason ?? `Decided via ${ev.surface} by ${ev.decidedBy}`,
+        ev.selectedOptionId,
       );
+    } else if (ev.type === "turn.question_answered") {
+      questionGate.resolveAnswer(ev.questionId, ev.cancelled ? "cancelled" : "answered", ev.answers);
     } else if (ev.type === "thread.history_rolled_back") {
       const thread = ctx.state.threads.get(ev.threadId);
       const project = thread?.projectId ? ctx.state.projects.get(thread.projectId) ?? null : null;

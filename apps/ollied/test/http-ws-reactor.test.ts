@@ -62,6 +62,7 @@ test("OllieHttpServer + WebSocket RPC + AgentRunReactor end-to-end streaming, Gi
     new CliProcessAgentDriver({
       ...BUILTIN_AGENT_MANIFESTS.codex,
       command: [process.execPath, "-e", mockAgentScript],
+      protocol: "generic-stdio",
     }),
   );
 

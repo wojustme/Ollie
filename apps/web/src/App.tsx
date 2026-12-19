@@ -9,8 +9,11 @@ import {
   ApprovalCard,
   CommandPaletteModal,
   CreateProjectModal,
+  CustomAgentsModal,
   DaemonProfileModal,
   ProjectSettingsModal,
+  QuestionCard,
+  ThreadSearchModal,
   useSendShortcut,
   type CommandPaletteAction,
   type MarkdownComposerHandle,
@@ -47,6 +50,8 @@ export function App() {
   const [showAccountsModal, setShowAccountsModal] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [showDaemonProfiles, setShowDaemonProfiles] = useState(false);
+  const [showSearchModal, setShowSearchModal] = useState(false);
+  const [showCustomAgentsModal, setShowCustomAgentsModal] = useState(false);
 
   // Git Diff 细粒度轮次筛选与单文件聚焦状态
   const [diffTurnSeq, setDiffTurnSeq] = useState<number | null>(null);
@@ -81,6 +86,8 @@ export function App() {
   const projects = [...store.projects.values()];
   const threads = [...store.threads.values()];
   const pendingApprovals = [...store.pendingApprovals.values()];
+  const pendingQuestions = [...store.pendingQuestions.values()];
+  const customAgents = [...store.customAgents.values()];
   const accounts = [...store.accounts.values()];
   const activeThread = store.activeThreadId ? store.threads.get(store.activeThreadId) ?? null : null;
   const activeProject = activeThread?.projectId
@@ -121,13 +128,14 @@ export function App() {
     () =>
       resolveEffectiveAgentConfig({
         activeThread,
+        activeProject,
         displayedDoctorAgents,
         draftAgentId,
         draftModelId,
         draftEffort,
         draftMode,
       }),
-    [activeThread, displayedDoctorAgents, draftAgentId, draftModelId, draftEffort, draftMode],
+    [activeThread, activeProject, displayedDoctorAgents, draftAgentId, draftModelId, draftEffort, draftMode],
   );
 
   const agentItems = useMemo<ModelSettingsAgentItem[]>(
@@ -193,6 +201,7 @@ export function App() {
     unmarkThreadLoaded: conn.unmarkThreadLoaded,
     refreshDiff: conn.refreshDiff,
     refreshWorktreeStatus: conn.refreshWorktreeStatus,
+    refreshDoctor: conn.refreshDoctor,
     onProjectCreated: () => setShowCreateProjectModal(false),
     onProjectModalClosed: () => setEditingProjectId(null),
   });
@@ -200,6 +209,13 @@ export function App() {
   const activePendingApproval = activeThread
     ? pendingApprovals.find((a) => a.threadId === activeThread.threadId) ?? null
     : null;
+  const activePendingQuestion = activeThread
+    ? pendingQuestions.find((q) => q.threadId === activeThread.threadId) ?? null
+    : null;
+  const latestTurnForPlan = turns.length > 0 ? turns[turns.length - 1] ?? null : null;
+  const activePlanSteps = latestTurnForPlan
+    ? store.planStepsByTurn.get(latestTurnForPlan.turnId) ?? latestTurnForPlan.planSteps ?? []
+    : [];
 
   // 全局热键：`⌘K` 命令面板、`⌘N` 新建会话、待审批时 `⌘Enter` 允许 / `⌘⌫` 拒绝
   useEffect(() => {
@@ -215,7 +231,9 @@ export function App() {
         editingProjectId ||
         showAccountsModal ||
         showCommandPalette ||
-        showDaemonProfiles
+        showDaemonProfiles ||
+        showSearchModal ||
+        showCustomAgentsModal
       ) {
         return;
       }
@@ -331,6 +349,8 @@ export function App() {
         onDeleteThread={cmds.handleDeleteThread}
         onOpenCreateProject={() => setShowCreateProjectModal(true)}
         onOpenProjectSettings={setEditingProjectId}
+        onOpenGlobalSearch={() => setShowSearchModal(true)}
+        onOpenCustomAgents={() => setShowCustomAgentsModal(true)}
       />
 
       <main className="ollie-main">
@@ -375,13 +395,32 @@ export function App() {
               toolName={activePendingApproval.toolName}
               targetSummary={activePendingApproval.targetSummary}
               riskDetail={activePendingApproval.riskDetail}
+              {...(activePendingApproval.options ? { options: activePendingApproval.options } : {})}
               createdAt={activePendingApproval.createdAt}
               expiresAt={activePendingApproval.expiresAt}
               busy={cmds.busyApprovalRef === activePendingApproval.shortCode}
-              onAllow={(opts) =>
-                void cmds.handleApproval(activePendingApproval.shortCode, "allowed", opts)
+              onAllow={(extras) =>
+                void cmds.handleApproval(activePendingApproval.shortCode, "allowed", extras)
               }
-              onDeny={() => void cmds.handleApproval(activePendingApproval.shortCode, "denied")}
+              onDeny={(extras) =>
+                void cmds.handleApproval(activePendingApproval.shortCode, "denied", extras)
+              }
+            />
+          </div>
+        )}
+
+        {/* 当前会话存在结构化交互追问时，在顶部固定展示作答卡片 */}
+        {activePendingQuestion && (
+          <div className="approval-banner-wrap">
+            <QuestionCard
+              question={activePendingQuestion}
+              busy={cmds.busyQuestionRef === activePendingQuestion.shortCode}
+              onSubmit={(answers) =>
+                void cmds.handleAnswerQuestion(activePendingQuestion.shortCode, answers, false)
+              }
+              onCancel={() =>
+                void cmds.handleAnswerQuestion(activePendingQuestion.shortCode, null, true)
+              }
             />
           </div>
         )}
@@ -409,6 +448,7 @@ export function App() {
                   onRollback={(turnId) => void cmds.handleRollback(turnId)}
                   onRetryTurn={(turn) => void cmds.handleRetryTurn(turn)}
                   onInspectTurnFileDiff={handleInspectTurnFileDiff}
+                  onExecutePlan={(turn) => void cmds.handleExecutePlan(turn)}
                 />
               ))}
 
@@ -442,10 +482,12 @@ export function App() {
             {activeTab === "approvals" && (
               <ApprovalsPane
                 pendingApprovals={pendingApprovals}
+                activeThread={activeThread}
                 busyApprovalRef={cmds.busyApprovalRef}
-                onDecideApproval={(ref, decision, opts) =>
-                  void cmds.handleApproval(ref, decision, opts)
+                onDecideApproval={(ref, decision, extras) =>
+                  void cmds.handleApproval(ref, decision, extras)
                 }
+                onRemoveAllowlistPattern={(pat) => void cmds.handleRemoveAllowlistPattern(pat)}
               />
             )}
 
@@ -484,6 +526,9 @@ export function App() {
             onSelectModel={(id) => void cmds.handleSwitchModel(id)}
             onSelectEffort={(effort) => void cmds.handleSwitchEffort(effort)}
             onSelectMode={(mode) => void cmds.handleSwitchMode(mode)}
+            refreshingModels={cmds.refreshingModels}
+            onRefreshModels={() => void cmds.handleRefreshModels()}
+            activePlanSteps={activePlanSteps}
             sendShortcut={sendShortcut}
             onSendShortcutChange={setSendShortcut}
             canSubmit={canSubmitPrompt}
@@ -569,6 +614,22 @@ export function App() {
         onClose={() => setShowDaemonProfiles(false)}
         onSwitchProfile={conn.switchProfile}
         onUpdateKeepAwake={conn.updateKeepAwakeOverride}
+      />
+
+      <ThreadSearchModal
+        open={showSearchModal}
+        onClose={() => setShowSearchModal(false)}
+        onSearch={cmds.handleSearchThreads}
+        onSelectThread={(id) => void cmds.selectThread(id)}
+      />
+
+      <CustomAgentsModal
+        open={showCustomAgentsModal}
+        customAgents={customAgents}
+        busy={cmds.busyCustomAgent}
+        onClose={() => setShowCustomAgentsModal(false)}
+        onRegister={cmds.handleRegisterCustomAgent}
+        onRemove={cmds.handleRemoveCustomAgent}
       />
     </div>
   );

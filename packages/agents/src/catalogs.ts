@@ -11,7 +11,7 @@
  */
 
 import type { AgentModeDescriptor, AgentModelDescriptor } from "@ollie/agent-sdk";
-import type { BuiltinAgentId } from "@ollie/contracts";
+import { UNIFIED_AGENT_EXECUTION_MODES, type BuiltinAgentId } from "@ollie/contracts";
 
 /** 驱动层可识别的推理强度档位枚举 */
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
@@ -374,32 +374,21 @@ export const BUILTIN_AGENT_MODELS: Readonly<Record<BuiltinAgentId, readonly Agen
   ],
 };
 
-/** 五大内置 CLI Agent 的工作模式与权限预设目录 */
+/** 所有 Agent 统一的 4 档执行模式目录（Plan / Supervised / Accept Edits / Auto） */
+export const UNIFIED_AGENT_MODE_DESCRIPTORS: readonly AgentModeDescriptor[] = UNIFIED_AGENT_EXECUTION_MODES.map(
+  (m) => ({
+    id: m.id,
+    displayName: m.displayName,
+    description: m.description,
+    ...(m.isDefault ? { isDefault: true } : {}),
+  }),
+);
+
+/** 五大内置 CLI Agent 的统一工作模式目录（全部收敛为同一套 4 档执行模式） */
 export const BUILTIN_AGENT_MODES: Readonly<Record<BuiltinAgentId, readonly AgentModeDescriptor[]>> = {
-  codex: [
-    { id: "default", displayName: "Default", description: "Ask before edits/commands per policy", isDefault: true },
-    { id: "plan", displayName: "Plan", description: "Research and outline before editing" },
-  ],
-  claude: [
-    { id: "default", displayName: "Default", description: "Ask before edits and commands", isDefault: true },
-    { id: "acceptEdits", displayName: "Accept edits", description: "Auto-approve workspace file edits" },
-    { id: "plan", displayName: "Plan", description: "Read-only research and planning before edits" },
-    { id: "auto", displayName: "Auto", description: "Auto-approve safe tool actions" },
-  ],
-  traex: [
-    { id: "default", displayName: "Default", description: "Ask before edits and commands", isDefault: true },
-    { id: "accept-edits", displayName: "Accept edits", description: "Auto-approve workspace file edits" },
-    { id: "plan", displayName: "Plan", description: "Analyze and propose changes before editing" },
-  ],
-  antigravity: [
-    { id: "default", displayName: "Default", description: "Ask before edits and commands", isDefault: true },
-    { id: "accept-edits", displayName: "Accept edits", description: "Auto-approve workspace file edits" },
-    { id: "auto", displayName: "Auto", description: "Auto-approve edits and safe commands" },
-    { id: "plan", displayName: "Plan", description: "Plan carefully before executing" },
-  ],
-  dsh: [
-    { id: "default", displayName: "Default", description: "Default DeepSeek Harness permission preset", isDefault: true },
-    { id: "workspace-write", displayName: "Workspace write", description: "Allow writes inside the workspace" },
-    { id: "read-only", displayName: "Read only", description: "Inspect files without modifying the workspace" },
-  ],
+  codex: UNIFIED_AGENT_MODE_DESCRIPTORS,
+  claude: UNIFIED_AGENT_MODE_DESCRIPTORS,
+  traex: UNIFIED_AGENT_MODE_DESCRIPTORS,
+  antigravity: UNIFIED_AGENT_MODE_DESCRIPTORS,
+  dsh: UNIFIED_AGENT_MODE_DESCRIPTORS,
 };

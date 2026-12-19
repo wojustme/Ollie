@@ -266,6 +266,21 @@ export function appendEphemeralEvent(
 }
 
 /**
+ * 清理已完成/失败/取消轮次的瞬态流式增量事件行（`turn.stream_delta`、`turn.thinking_delta`、
+ * `turn.tool_output_delta`），防止单轮数千条增量撑爆断线重连游标窗口与 SQLite 体积。
+ */
+export function pruneTurnEphemeralEvents(db: DatabaseSync, turnId: string): number {
+  const result = db
+    .prepare(
+      `DELETE FROM events
+       WHERE event_type IN ('turn.stream_delta', 'turn.thinking_delta', 'turn.tool_output_delta')
+         AND causation_key IN (?, ?, ?)`,
+    )
+    .run(`stream-${turnId}`, `thinking-${turnId}`, `tool-out-${turnId}`);
+  return Number(result.changes ?? 0);
+}
+
+/**
  * 读取严格大于 `afterSeq` 的后续有序事件切片，用于 WebSocket 客户端重连对账（Cursor Catch-up）。
  */
 export function readEventsAfter(db: DatabaseSync, afterSeq: number, limit = 500): EventEnvelope[] {

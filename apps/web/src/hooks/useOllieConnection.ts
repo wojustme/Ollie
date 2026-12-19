@@ -43,6 +43,8 @@ export interface UseOllieConnectionResult {
   httpBaseUrl: string;
   authToken: string | null;
   doctorAgents: DoctorAgentEntry[];
+  /** 重新拉取 `/api/doctor`（如注册自定义 Agent 或刷新模型目录后）。 */
+  refreshDoctor: () => Promise<void>;
   diffView: ThreadDiffView | null;
   loadingDiff: boolean;
   worktreeStatus: WorktreeStatusView | null;
@@ -242,6 +244,19 @@ export function useOllieConnection(
     },
     [bridge],
   );
+
+  const refreshDoctor = useCallback(async () => {
+    if (!httpBaseUrl) return;
+    try {
+      const res = await fetch(`${httpBaseUrl}/api/doctor`);
+      if (res.ok) {
+        const body = (await res.json()) as { agents: DoctorAgentEntry[] };
+        setDoctorAgents(body.agents);
+      }
+    } catch {
+      // ignore
+    }
+  }, [httpBaseUrl]);
 
   // 初始化或切换连接 Profile
   useEffect(() => {
@@ -558,6 +573,7 @@ export function useOllieConnection(
     httpBaseUrl,
     authToken,
     doctorAgents,
+    refreshDoctor,
     diffView,
     loadingDiff,
     worktreeStatus,

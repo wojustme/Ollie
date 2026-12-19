@@ -10,9 +10,16 @@
  */
 
 import { readFile } from "node:fs/promises";
+import type { AgentProtocolKind, CustomAgentConfig } from "@ollie/contracts";
 
 /** 默认按日轮转日志保留天数 */
 export const DEFAULT_LOG_RETENTION_DAYS = 14;
+
+/** 常驻暖会话池与静默看门狗可选配置 */
+export interface OlliePoolFileConfig {
+  readonly idleTimeoutMs?: number;
+  readonly silenceTimeoutMs?: number;
+}
 
 /** 从 `~/.ollie/config.toml` 解析得到的守护进程可选配置 */
 export interface OllieFileConfig {
@@ -21,6 +28,8 @@ export interface OllieFileConfig {
   readonly logRetentionDays?: number;
   readonly defaultAgent?: string;
   readonly defaultModel?: string;
+  readonly pool?: OlliePoolFileConfig;
+  readonly customAgents?: readonly CustomAgentConfig[];
 }
 
 /**
@@ -293,12 +302,77 @@ export function parseOllieConfigToml(content: string): OllieFileConfig {
     parsed.default_model,
   );
 
+  const poolSection = asObject(parsed.pool);
+  const idleTimeoutMs = pickSafeIntInRange(
+    1_000,
+    24 * 60 * 60 * 1000,
+    poolSection?.idleTimeoutMs,
+    poolSection?.idle_timeout_ms,
+  );
+  const silenceTimeoutMs = pickSafeIntInRange(
+    5_000,
+    24 * 60 * 60 * 1000,
+    poolSection?.silenceTimeoutMs,
+    poolSection?.silence_timeout_ms,
+  );
+  const pool: OlliePoolFileConfig | undefined =
+    idleTimeoutMs !== undefined || silenceTimeoutMs !== undefined
+      ? {
+          ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+          ...(silenceTimeoutMs !== undefined ? { silenceTimeoutMs } : {}),
+        }
+      : undefined;
+
+  const customAgents: CustomAgentConfig[] = [];
+  const agentsSection = asObject(parsed.agents);
+  if (agentsSection) {
+    for (const [rawId, rawCfg] of Object.entries(agentsSection)) {
+      const cfg = asObject(rawCfg);
+      if (!cfg) continue;
+      const agentId = rawId.trim().toLowerCase();
+      if (!/^[a-z][a-z0-9-]*$/.test(agentId)) continue;
+      const rawCmd = cfg.command;
+      const command = Array.isArray(rawCmd)
+        ? rawCmd.map((item) => String(item).trim()).filter(Boolean)
+        : typeof rawCmd === "string" && rawCmd.trim()
+          ? rawCmd.trim().split(/\s+/)
+          : [];
+      if (command.length === 0) continue;
+      const displayName = pickNonEmptyString(cfg.displayName, cfg.display_name, cfg.name) ?? agentId;
+      const rawProtocol = pickNonEmptyString(cfg.protocol) ?? "acp";
+      const protocol: AgentProtocolKind =
+        rawProtocol === "codex-app-server" ||
+        rawProtocol === "claude-stream-json" ||
+        rawProtocol === "acp" ||
+        rawProtocol === "dsh-headless" ||
+        rawProtocol === "generic-stdio"
+          ? rawProtocol
+          : "acp";
+      const rawAllowlist = cfg.envAllowlist ?? cfg.env_allowlist;
+      const envAllowlist = Array.isArray(rawAllowlist)
+        ? rawAllowlist.map((item) => String(item).trim()).filter(Boolean)
+        : undefined;
+      const defaultModel = pickNonEmptyString(cfg.defaultModel, cfg.default_model);
+      customAgents.push({
+        agentId,
+        displayName,
+        protocol,
+        command,
+        ...(envAllowlist && envAllowlist.length > 0 ? { envAllowlist } : {}),
+        ...(defaultModel ? { defaultModel } : {}),
+        source: "config",
+      });
+    }
+  }
+
   return {
     ...(host !== undefined ? { host } : {}),
     ...(port !== undefined ? { port } : {}),
     ...(logRetentionDays !== undefined ? { logRetentionDays } : {}),
     ...(defaultAgent !== undefined ? { defaultAgent } : {}),
     ...(defaultModel !== undefined ? { defaultModel } : {}),
+    ...(pool !== undefined ? { pool } : {}),
+    ...(customAgents.length > 0 ? { customAgents } : {}),
   };
 }
 

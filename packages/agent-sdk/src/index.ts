@@ -12,7 +12,16 @@
  *    - 审批钩子遵循 Fail-Closed（默认拒绝）铁律：超时、断连或解析异常一律返回 `deny`。
  */
 
-import type { AgentAccountRecord, AgentId, TokenUsage } from "@ollie/contracts";
+import type {
+  AccountProbeResult,
+  AgentAccountRecord,
+  AgentId,
+  AgentProtocolKind,
+  ApprovalOption,
+  TokenUsage,
+  TurnPlanStep,
+  UserQuestionItem,
+} from "@ollie/contracts";
 
 /**
  * CLI Agent 能力声明矩阵。
@@ -74,7 +83,31 @@ export interface AgentManifest {
   readonly accountHomeEnvKeys: readonly string[];
   /** 该 Agent 支持的能力声明矩阵 */
   readonly capabilities: AgentCapabilities;
+  /** 底层通信协议族（驱动层严格按协议路由，不再按厂商 id 硬编码分支） */
+  readonly protocol?: AgentProtocolKind;
+  /** ACP 方言提示（如 `"antigravity"` / `"traex"` / `"dsh"` / `"generic"`） */
+  readonly dialectId?: string;
+  /** 是否为用户在配置或工作台中注册的自定义 Agent */
+  readonly custom?: boolean;
 }
+
+/**
+ * 注入给 CLI Agent 会话的 MCP 服务器配置（HTTP Loopback 或 Stdio Bridge）。
+ */
+export type AgentMcpServerConfig =
+  | {
+      readonly name: string;
+      readonly transport: "http";
+      readonly url: string;
+      readonly headers?: Readonly<Record<string, string>>;
+    }
+  | {
+      readonly name: string;
+      readonly transport: "stdio";
+      readonly command: string;
+      readonly args: readonly string[];
+      readonly env?: Readonly<Record<string, string>>;
+    };
 
 /**
  * 底层 CLI 原生会话句柄（如 Codex `thread.id`、ACP `sessionId`、Claude `session_id` 或合成临时引用）。
@@ -99,6 +132,10 @@ export interface AgentSessionOptions {
   readonly modelId: string;
   /** 会话用途：`"coding"` 用于主研发对话，`"utility"` 用于辅助工具任务，`"compaction"` 用于只读后台压缩摘要 */
   readonly purpose: "coding" | "utility" | "compaction";
+  /** 可选：向支持 MCP 的 CLI 会话注入的受控工具服务（如 Ollie 内建任务编排 MCP） */
+  readonly mcpServers?: readonly AgentMcpServerConfig[];
+  /** 可选：经宿主机严格限定的会话级附加环境变量（如单会话短期 `OLLIE_MCP_*` 令牌） */
+  readonly extraEnv?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -157,6 +194,8 @@ export interface AgentPermissionRequest {
   readonly touchedPaths?: readonly string[];
   /** 协议透传的原始风险细节对象（含 ACP 审批选项列表等） */
   readonly riskDetail?: Record<string, unknown>;
+  /** 协议原生提供的结构化审批选项列表（供前端渲染多选按钮并精准回传 optionId） */
+  readonly options?: readonly ApprovalOption[];
   /** 审批截止 ISO 时间戳 */
   readonly expiresAt?: string;
 }
@@ -172,6 +211,31 @@ export interface AgentPermissionOutcome {
   readonly decision: "allow" | "deny";
   /** 记录于审计事件中的裁决原因说明 */
   readonly reason: string;
+  /** 用户在多选项审批中显式选中的原生选项 ID（如 ACP `optionId`） */
+  readonly optionId?: string;
+  /** 是否在当前会话放行同模式调用 */
+  readonly rememberForSession?: boolean;
+  /** 放行模式表达式 */
+  readonly allowPattern?: string;
+}
+
+/**
+ * 底层 Agent 在执行期间向用户发起的结构化交互提问请求（如 Claude `AskUserQuestion`、Codex `requestUserInput`）。
+ */
+export interface AgentQuestionRequest {
+  readonly requestId: string;
+  readonly turnId: string;
+  readonly questions: readonly UserQuestionItem[];
+  readonly expiresAt?: string;
+}
+
+/**
+ * 宿主机返回给驱动的结构化提问回答。
+ */
+export interface AgentQuestionOutcome {
+  readonly status: "answered" | "cancelled";
+  readonly answers: Readonly<Record<string, readonly string[]>>;
+  readonly freeText?: string;
 }
 
 /**
@@ -210,6 +274,27 @@ export type AgentRuntimeEvent =
       filesChanged?: readonly string[];
       commandRun?: { command: string; exitCode: number };
     }
+  /** 工具命令/子进程实时流式输出增量 */
+  | {
+      type: "tool.output_delta";
+      turnId: string;
+      callId: string;
+      delta: string;
+      stream?: "stdout" | "stderr";
+    }
+  /** 结构化执行计划步骤快照更新 */
+  | {
+      type: "plan.updated";
+      turnId: string;
+      steps: readonly TurnPlanStep[];
+    }
+  /** 协议运行期间被动发现的可用模型目录（用于零开销更新本地模型缓存） */
+  | {
+      type: "models.discovered";
+      turnId: string;
+      models: readonly AgentModelDescriptor[];
+      source: "protocol" | "session";
+    }
   /** 实时或阶段性 Token 消耗上报事件 */
   | {
       type: "usage";
@@ -232,6 +317,8 @@ export interface AgentEventSink {
   emit(event: AgentRuntimeEvent): Promise<void>;
   /** 挂起当前工具调用并向 Web / 桌面端 / IM 端发起同步审批裁决 */
   requestPermission(request: AgentPermissionRequest): Promise<AgentPermissionOutcome>;
+  /** 挂起当前轮次并向用户展示结构化交互提问卡片 */
+  requestQuestion?(request: AgentQuestionRequest): Promise<AgentQuestionOutcome>;
 }
 
 /**
@@ -306,8 +393,14 @@ export interface AgentDriver {
   abort(ref: NativeSessionRef): Promise<void>;
   /** 查询当前 Agent 支持的模型目录（支持动态探测与静态兜底） */
   listModels?(): Promise<readonly AgentModelDescriptor[]>;
+  /** 显式强制刷新当前 Agent 的模型目录缓存 */
+  refreshModels?(): Promise<readonly AgentModelDescriptor[]>;
+  /** 从持久化存储预热已知模型目录，避免重启后退回陈旧静态列表 */
+  setCachedModels?(models: readonly AgentModelDescriptor[]): void;
   /** 查询当前 Agent 支持的工作模式列表 */
   listModes?(): Promise<readonly AgentModeDescriptor[]>;
+  /** 轻量级被动探测 BYOS 账号的本地登录/凭证状态（不弹窗、不拉起完整会话） */
+  probeAccount?(account: AgentAccountRecord): Promise<AccountProbeResult>;
   /** 终止并彻底清理单个会话状态 */
   dispose(ref: NativeSessionRef): Promise<void>;
   /** 守护进程退出时统一关闭所有活跃子进程与会话资源 */

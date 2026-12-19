@@ -35,3 +35,13 @@ export {
   normalizeApprovalAllowlist,
   type ThreadAggregateState,
 } from "./deciders/thread-decider.ts";
+export {
+  deriveSafeApprovalPattern,
+  isFileMutationToolName,
+  isReadOnlyToolName,
+  isShellToolName,
+  matchesSessionApprovalAllowlist,
+  normalizeApprovalToolCategory,
+  splitShellCompoundCommand,
+  type ShellSplitResult,
+} from "./security/approval-allowlist.ts";

@@ -16,6 +16,7 @@ import type {
   AgentId,
   ApprovalRecord,
   CompactionCheckpointRecord,
+  CustomAgentConfig,
   EventEnvelope,
   OllieCommand,
   ProjectRecord,
@@ -23,6 +24,7 @@ import type {
   TurnArtifactFootprint,
   TurnRecord,
   TurnToolActivity,
+  UserQuestionRecord,
   WorktreeRecord,
 } from "@ollie/contracts";
 import { estimateTextTokens } from "@ollie/core";
@@ -68,6 +70,12 @@ export interface OllieDaemonConfig {
   readonly compactionLlm?: CompactionLlmConfig;
   /** 90% 同步保护水位前等待在途 `compaction` 任务完成的最长耗时（毫秒，默认 2000ms） */
   readonly syncCompactionWaitMs?: number;
+  /** 常驻暖会话空闲回收超时时间（毫秒，默认 10 分钟） */
+  readonly poolIdleTimeoutMs?: number;
+  /** 单轮无输出静默看门狗超时时间（毫秒，默认 15 分钟） */
+  readonly poolSilenceTimeoutMs?: number;
+  /** 从 `config.toml` 加载的自定义本地 Agent 清单 */
+  readonly customAgents?: readonly CustomAgentConfig[];
 }
 
 /**
@@ -103,6 +111,8 @@ export interface DaemonState {
   readonly turnsByThread: Map<string, TurnRecord[]>;
   readonly footprintsByTurn: Map<string, TurnArtifactFootprint>;
   readonly pendingApprovals: Map<string, ApprovalRecord>;
+  readonly pendingQuestions: Map<string, UserQuestionRecord>;
+  readonly customAgents: Map<string, CustomAgentConfig>;
   readonly checkpointsByThread: Map<string, CompactionCheckpointRecord[]>;
   readonly accounts: Map<string, AgentAccountRecord>;
   readonly channelPlugins: Map<string, ChannelPlugin>;
@@ -136,6 +146,22 @@ export interface DaemonRuntimeContext {
   abortActiveTurnExecution(turnId: string): void;
   /** 中止指定会话下所有活跃 CLI 子进程（删除会话时调用） */
   abortActiveTurnExecutionsForThread(threadId: string): void;
+  /** 获取当前回环 MCP 服务根地址（由 HTTP 服务器监听后注入） */
+  getMcpBaseUrl(): string | null;
+  /** 为单轮会话签发受控的短期 MCP Bearer 令牌 */
+  issueMcpSessionToken(scope: {
+    threadId: string;
+    turnId: string;
+    projectId: string | null;
+    depth: number;
+    parentMode: string;
+  }): string;
+  /** 回收短期 MCP Bearer 令牌 */
+  revokeMcpSessionToken(token: string): void;
+  /** 动态注册自定义 Agent 驱动实例 */
+  registerCustomAgentDriver(config: CustomAgentConfig): void;
+  /** 动态移除自定义 Agent 驱动实例 */
+  unregisterCustomAgentDriver(agentId: string): void;
 }
 
 /** 创建空的守护进程热态投影集合 */
@@ -147,6 +173,8 @@ export function createEmptyDaemonState(): DaemonState {
     turnsByThread: new Map(),
     footprintsByTurn: new Map(),
     pendingApprovals: new Map(),
+    pendingQuestions: new Map(),
+    customAgents: new Map(),
     checkpointsByThread: new Map(),
     accounts: new Map(),
     channelPlugins: new Map(),

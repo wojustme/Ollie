@@ -23,9 +23,12 @@ import type { TokenUsage } from "@ollie/contracts";
 import { buildPromptWithContext, buildSanitizedAgentEnv } from "../env.ts";
 import { parseCliProtocolLineEvents } from "./normalizer.ts";
 import {
+  createActivityWatchdog,
   emitTrackedToolCompleted,
   emitTrackedToolStarted,
   runPermissionCheck,
+  spawnProcessGroupOptions,
+  terminateProcessTree,
   type ActiveSessionState,
   type DriverExecutionContext,
   type ParsedProtocolEvent,
@@ -88,7 +91,7 @@ export async function runStreamPromptTurn(
   const startedAtMs = Date.now();
   const compiledPrompt = buildPromptWithContext(input, contextBlocks);
   const binary = ctx.manifest.command[0]!;
-  const env = buildSanitizedAgentEnv(ctx.manifest, ctx.baseEnv, session.options.account);
+  const env = buildSanitizedAgentEnv(ctx.manifest, ctx.baseEnv, session.options.account, session.options.extraEnv);
   const stdinMode = options?.stdinMode ?? "raw-eof";
   const formatPermissionResponse = options?.formatPermissionResponse ?? defaultStreamPermissionResponse;
 
@@ -98,6 +101,7 @@ export async function runStreamPromptTurn(
       cwd: session.options.workspaceRoot,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      ...spawnProcessGroupOptions(),
     });
   } catch (err) {
     return {
@@ -159,6 +163,11 @@ export async function runStreamPromptTurn(
     }
   };
 
+  const watchdog = createActivityWatchdog(ctx.silenceTimeoutMs, () => {
+    protocolError = `CLI turn became silent for ${Math.round(ctx.silenceTimeoutMs / 1000)}s`;
+    terminateProcessTree(child);
+  });
+
   const handleLine = async (rawLine: string): Promise<void> => {
     const events = parseCliProtocolLineEvents(rawLine);
     let sawSnapshotAssistant = false;
@@ -196,11 +205,27 @@ export async function runStreamPromptTurn(
         case "tool_started":
           await emitTrackedToolStarted(input.turnId, parsed, activeTools, sink);
           break;
+        case "tool_output_delta":
+          if (parsed.callId && parsed.text) {
+            await sink.emit({
+              type: "tool.output_delta",
+              turnId: input.turnId,
+              callId: parsed.callId,
+              delta: parsed.text,
+              ...(parsed.stream ? { stream: parsed.stream } : {}),
+            });
+          }
+          break;
         case "tool_completed":
           // 工具结果标志着新一轮推理步骤即将开始，重置部分流去重标志
           receivedPartialTextInStep = false;
           receivedPartialThinkingInStep = false;
           await emitTrackedToolCompleted(input.turnId, parsed, activeTools, sink);
+          break;
+        case "plan_updated":
+          if (parsed.planSteps) {
+            await sink.emit({ type: "plan.updated", turnId: input.turnId, steps: parsed.planSteps });
+          }
           break;
         case "usage":
           if (parsed.usage) {
@@ -218,6 +243,7 @@ export async function runStreamPromptTurn(
               input,
               parsed,
               sink,
+              watchdog,
             );
             const responseFrame = formatPermissionResponse(parsed, outcome);
             if (!child.stdin.destroyed && child.stdin.writable) {
@@ -274,6 +300,7 @@ export async function runStreamPromptTurn(
 
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
+    watchdog.touch();
     stdoutBuffer += chunk;
     let nlIdx = stdoutBuffer.indexOf("\n");
     while (nlIdx >= 0) {
@@ -285,6 +312,7 @@ export async function runStreamPromptTurn(
   });
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk: string) => {
+    watchdog.touch();
     stderrText += chunk;
   });
 
@@ -297,6 +325,7 @@ export async function runStreamPromptTurn(
       resolve(code);
     });
   });
+  watchdog.stop();
 
   if (stdoutBuffer.trim()) {
     pendingHandlers.push(handleLine(stdoutBuffer));
@@ -368,7 +397,7 @@ export async function runGenericStdioTurn(
   const startedAtMs = Date.now();
   const compiledPrompt = buildPromptWithContext(input, contextBlocks);
   const [binary, ...args] = ctx.manifest.command;
-  const env = buildSanitizedAgentEnv(ctx.manifest, ctx.baseEnv, session.options.account);
+  const env = buildSanitizedAgentEnv(ctx.manifest, ctx.baseEnv, session.options.account, session.options.extraEnv);
 
   let child: ChildProcessWithoutNullStreams;
   try {
@@ -376,6 +405,7 @@ export async function runGenericStdioTurn(
       cwd: session.options.workspaceRoot,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      ...spawnProcessGroupOptions(),
     });
   } catch (err) {
     return {

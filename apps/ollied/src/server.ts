@@ -268,6 +268,8 @@ export class OllieHttpServer {
       });
     });
 
+    this.daemon.setMcpBaseUrl(this.httpBaseUrl);
+
     return {
       host: this.host,
       port: this.port,
@@ -278,6 +280,7 @@ export class OllieHttpServer {
 
   /** 优雅关闭全部活跃 WebSocket 连接、取消事件总线订阅并停止 HTTP 监听 */
   async close(): Promise<void> {
+    this.daemon.setMcpBaseUrl(null);
     this.unsubDaemon?.();
     this.unsubDaemon = null;
     for (const client of this.wsClients) {
@@ -353,6 +356,8 @@ export class OllieHttpServer {
           return {
             agentId: driver.manifest.id,
             displayName: driver.manifest.displayName,
+            protocol: driver.manifest.protocol ?? "generic-stdio",
+            custom: Boolean(driver.manifest.custom),
             capabilities: driver.manifest.capabilities,
             ...probe,
             models,
@@ -380,6 +385,46 @@ export class OllieHttpServer {
         const status = error instanceof FsDirectoryError ? error.statusCode : 400;
         this.sendJson(res, status, { error: message });
       }
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/v2/mcp") {
+      const authHeader = req.headers.authorization;
+      const bearer =
+        typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+          ? authHeader.slice("Bearer ".length).trim()
+          : null;
+      const scope = this.daemon.verifyMcpToken(bearer);
+      if (!scope) {
+        this.sendJson(res, 401, {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32001, message: "Unauthorized MCP session token" },
+        });
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      let parsedBody: unknown;
+      try {
+        parsedBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch {
+        this.sendJson(res, 400, {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error" },
+        });
+        return;
+      }
+      const reply = await this.daemon.handleMcpRequest(scope, parsedBody);
+      if (reply === null) {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      this.sendJson(res, 200, reply);
       return;
     }
 

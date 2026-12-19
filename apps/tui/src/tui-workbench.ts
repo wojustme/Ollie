@@ -13,11 +13,13 @@ import { access, constants } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { BUILTIN_AGENT_MANIFESTS } from "@ollie/agents";
 import { OllieClientSyncStore } from "@ollie/client";
-import type {
-  ApprovalRecord,
-  RpcClientFrame,
-  RpcServerFrame,
-  TurnAttachmentRef,
+import {
+  normalizeAgentExecutionMode,
+  type ApprovalRecord,
+  type RpcClientFrame,
+  type RpcServerFrame,
+  type TurnAttachmentRef,
+  type UserQuestionRecord,
 } from "@ollie/contracts";
 import { parseTuiComposerInput } from "./slash-commands.ts";
 
@@ -405,7 +407,7 @@ export class TuiWorkbenchSession {
 
     if (action.kind === "allowlist") {
       const existing = activeThread.approvalAllowlist ?? [];
-      if (action.subcommand === "list") {
+      if (action.op === "list") {
         return {
           statusMessage:
             existing.length > 0
@@ -413,12 +415,14 @@ export class TuiWorkbenchSession {
               : "Session allowlist is empty. Use /allowlist add <tool:pattern> or /approve --remember.",
         };
       }
-      const nextPatterns =
-        action.subcommand === "clear"
-          ? []
-          : action.pattern
-            ? [...existing, action.pattern]
-            : existing;
+      let nextPatterns = [...existing];
+      if (action.op === "clear") {
+        nextPatterns = [];
+      } else if (action.op === "remove" && action.pattern) {
+        nextPatterns = nextPatterns.filter((p) => p !== action.pattern);
+      } else if (action.op === "add" && action.pattern) {
+        if (!nextPatterns.includes(action.pattern)) nextPatterns.push(action.pattern);
+      }
       this.connection.send({
         type: "cmd",
         requestId: `req-${randomUUID()}`,
@@ -431,12 +435,150 @@ export class TuiWorkbenchSession {
       });
       return {
         statusMessage:
-          action.subcommand === "clear"
+          action.op === "clear"
             ? "Cleared session approval allowlist."
             : `Updated session allowlist (${nextPatterns.length} rule(s)).`,
       };
     }
 
+    // `/plan [prompt]`：切入只读 Plan 档；若附带提示词则立即发起规划轮次
+    if (action.kind === "plan") {
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: {
+          idempotencyKey: `tui-plan-mode-${randomUUID()}`,
+          actorUserId: "",
+          issuedAt: now,
+          command: {
+            type: "thread.switch_agent",
+            threadId: activeThreadId,
+            agentId: activeThread.preferredAgent,
+            modelId: activeThread.preferredModel,
+            agentMode: "plan",
+          },
+        },
+      });
+      if (action.prompt) {
+        const turnId = `turn_${randomUUID().slice(0, 8)}`;
+        this.connection.send({
+          type: "cmd",
+          requestId: `req-${randomUUID()}`,
+          envelope: this.store.buildInputCommand({
+            idempotencyKey: `tui-plan-in-${turnId}`,
+            threadId: activeThreadId,
+            turnIdForNewTurn: turnId,
+            text: action.prompt,
+            agentModeOverride: "plan",
+            now,
+          }),
+        });
+      }
+      return { statusMessage: "Switched to Plan (read-only) mode." };
+    }
+
+    // `/execute`：从 Plan 恢复先前构建模式并立即提交执行指令
+    if (action.kind === "execute_plan") {
+      const nextMode = normalizeAgentExecutionMode(
+        activeThread.previousBuildMode ?? "supervised",
+        "supervised",
+      );
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: {
+          idempotencyKey: `tui-exec-mode-${randomUUID()}`,
+          actorUserId: "",
+          issuedAt: now,
+          command: {
+            type: "thread.switch_agent",
+            threadId: activeThreadId,
+            agentId: activeThread.preferredAgent,
+            modelId: activeThread.preferredModel,
+            agentMode: nextMode,
+          },
+        },
+      });
+      const turnId = `turn_${randomUUID().slice(0, 8)}`;
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: this.store.buildInputCommand({
+          idempotencyKey: `tui-exec-in-${turnId}`,
+          threadId: activeThreadId,
+          turnIdForNewTurn: turnId,
+          text: "Proceed and implement the approved plan above.",
+          agentModeOverride: nextMode,
+          now,
+        }),
+      });
+      return { statusMessage: `Executing plan in '${nextMode}' mode...` };
+    }
+
+    // `/worktree commit|merge|apply`
+    if (action.kind === "worktree") {
+      if (action.action === "commit" && action.message) {
+        this.connection.send({
+          type: "cmd",
+          requestId: `req-${randomUUID()}`,
+          envelope: this.store.buildWorktreeCommitCommand({
+            idempotencyKey: `tui-wt-cmt-${randomUUID()}`,
+            threadId: activeThreadId,
+            message: action.message,
+            now,
+          }),
+        });
+        return { statusMessage: `Committing worktree changes: "${action.message}"...` };
+      }
+      if (action.action === "merge") {
+        this.connection.send({
+          type: "cmd",
+          requestId: `req-${randomUUID()}`,
+          envelope: this.store.buildWorktreeMergeCommand({
+            idempotencyKey: `tui-wt-mrg-${randomUUID()}`,
+            threadId: activeThreadId,
+            ...(action.strategy ? { strategy: action.strategy } : {}),
+            now,
+          }),
+        });
+        return { statusMessage: `Merging worktree branch (${action.strategy ?? "merge"})...` };
+      }
+      if (action.action === "apply") {
+        this.connection.send({
+          type: "cmd",
+          requestId: `req-${randomUUID()}`,
+          envelope: this.store.buildWorktreeApplyToMainCommand({
+            idempotencyKey: `tui-wt-apl-${randomUUID()}`,
+            threadId: activeThreadId,
+            now,
+          }),
+        });
+        return { statusMessage: "Applying worktree patch to main workspace..." };
+      }
+      return {};
+    }
+
+    // `/answer <text>`：回答当前会话挂起的结构化提问
+    if (action.kind === "answer_question") {
+      const pendingQ = this.getActiveThreadPendingQuestion();
+      if (!pendingQ) return { statusMessage: "No pending question found." };
+      const firstQ = pendingQ.questions[0];
+      if (!firstQ) return {};
+      this.connection.send({
+        type: "cmd",
+        requestId: `req-${randomUUID()}`,
+        envelope: this.store.buildAnswerQuestionCommand({
+          idempotencyKey: `tui-qst-${randomUUID()}`,
+          questionRef: pendingQ.shortCode,
+          answers: { [firstQ.id]: action.text },
+          surface: "tui",
+          now,
+        }),
+      });
+      return { statusMessage: `Answered #${pendingQ.shortCode}.` };
+    }
+
+    // `/approve` / `/deny`：按短码（或当前会话唯一待审批项）提交审批裁决
     if (action.kind === "approve" || action.kind === "deny") {
       const targetRef = action.shortCode ?? this.getActiveThreadPendingApproval()?.shortCode;
       if (!targetRef) return { statusMessage: "No pending approval found." };
@@ -452,6 +594,7 @@ export class TuiWorkbenchSession {
           ...(action.kind === "approve" && action.rememberForSession
             ? { rememberForSession: true }
             : {}),
+          ...(action.kind === "deny" && action.reason ? { reason: action.reason } : {}),
           now,
         }),
       });
@@ -487,9 +630,9 @@ export class TuiWorkbenchSession {
   }
 
   /**
-   * 响应单键 `[Y]`/`[N]` 审批热键。
+   * 响应单键 `[Y]`（允许）/`[A]`（允许并记住会话模式）/`[N]`（拒绝）审批热键。
    */
-  handleApprovalHotkey(key: "y" | "n", now = new Date().toISOString()): boolean {
+  handleApprovalHotkey(key: "y" | "a" | "n", now = new Date().toISOString()): boolean {
     const pending = this.getActiveThreadPendingApproval();
     if (!pending || !this.connection || !this.attached) return false;
     this.connection.send({
@@ -499,7 +642,29 @@ export class TuiWorkbenchSession {
         idempotencyKey: `tui-key-${randomUUID()}`,
         approvalRef: pending.shortCode,
         threadId: pending.threadId,
-        decision: key === "y" ? "allowed" : "denied",
+        decision: key === "n" ? "denied" : "allowed",
+        ...(key === "a" ? { rememberForSession: true } : {}),
+        surface: "tui",
+        now,
+      }),
+    });
+    return true;
+  }
+
+  /** 响应数字键 `1..9` 快速回答当前会话挂起的结构化追问首题选项。 */
+  handleQuestionHotkey(optionIndex1Based: number, now = new Date().toISOString()): boolean {
+    const pending = this.getActiveThreadPendingQuestion();
+    if (!pending || !this.connection || !this.attached) return false;
+    const firstQ = pending.questions[0];
+    const opt = firstQ?.options[optionIndex1Based - 1];
+    if (!firstQ || !opt) return false;
+    this.connection.send({
+      type: "cmd",
+      requestId: `req-${randomUUID()}`,
+      envelope: this.store.buildAnswerQuestionCommand({
+        idempotencyKey: `tui-qkey-${randomUUID()}`,
+        questionRef: pending.shortCode,
+        answers: { [firstQ.id]: opt.label },
         surface: "tui",
         now,
       }),
@@ -521,6 +686,18 @@ export class TuiWorkbenchSession {
     return null;
   }
 
+  /** 查找当前活跃会话中首条待回答的结构化提问记录。 */
+  getActiveThreadPendingQuestion(): UserQuestionRecord | null {
+    const activeThreadId = this.store.activeThreadId;
+    if (!activeThreadId) return null;
+    for (const qst of this.store.pendingQuestions.values()) {
+      if (qst.threadId === activeThreadId && qst.status === "pending") {
+        return qst;
+      }
+    }
+    return null;
+  }
+
   /**
    * 渲染纯文本终端工作台快照（用于非 TTY 降级输出及单元测试断言）。
    */
@@ -534,8 +711,11 @@ export class TuiWorkbenchSession {
     const worktree = activeThread ? this.store.getThreadWorktree(activeThread.threadId) : null;
 
     const wtTag = worktree ? ` | wt=${worktree.branchName}` : "";
+    const execMode = activeThread
+      ? normalizeAgentExecutionMode(activeThread.preferredAgentMode, "supervised")
+      : "supervised";
     const header = activeThread
-      ? `[Ollie TUI] repo=${project?.slug ?? "unbound"}${wtTag} | thread=${activeThread.title} (${activeThread.threadId}) | agent=${activeThread.preferredAgent}/${activeThread.preferredModel}${activeThread.preferredReasoningEffort ? ` (${activeThread.preferredReasoningEffort})` : ""} | mode=${this.viewportMode} | seq=${this.store.lastSeenSeq}`
+      ? `[Ollie TUI] repo=${project?.slug ?? "unbound"}${wtTag} | thread=${activeThread.title} (${activeThread.threadId}) | agent=${activeThread.preferredAgent}/${activeThread.preferredModel}${activeThread.preferredReasoningEffort ? ` (${activeThread.preferredReasoningEffort})` : ""} | exec=${execMode} | mode=${this.viewportMode} | seq=${this.store.lastSeenSeq}`
       : `[Ollie TUI] No active thread | seq=${this.store.lastSeenSeq}`;
 
     const lines: string[] = [header, "─".repeat(78)];
@@ -579,8 +759,18 @@ export class TuiWorkbenchSession {
       if (pending) {
         lines.push("─".repeat(78));
         lines.push(
-          `⚠️ [待审批 #${pending.shortCode}] ${pending.toolName}: ${pending.targetSummary}  -->  [Y] 允许  [N] 拒绝`,
+          `⚠️ [待审批 #${pending.shortCode}] ${pending.toolName}: ${pending.targetSummary}  -->  [Y] 允许  [A] 允许并记住  [N] 拒绝`,
         );
+      }
+
+      const pendingQ = this.getActiveThreadPendingQuestion();
+      if (pendingQ) {
+        const q = pendingQ.questions[0];
+        lines.push("─".repeat(78));
+        lines.push(`❓ [待回答 #${pendingQ.shortCode}] ${q?.question ?? "Agent question"}`);
+        q?.options.forEach((opt, idx) => {
+          lines.push(`   [${idx + 1}] ${opt.label}${opt.description ? ` — ${opt.description}` : ""}`);
+        });
       }
     }
 

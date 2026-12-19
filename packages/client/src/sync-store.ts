@@ -14,6 +14,7 @@ import type {
   ApprovalRecord,
   CommandEnvelope,
   CompactionCheckpointRecord,
+  CustomAgentConfig,
   EventEnvelope,
   OllieCommand,
   ProjectRecord,
@@ -23,17 +24,22 @@ import type {
   ThreadDetailView,
   ThreadRecord,
   TurnArtifactFootprint,
+  TurnPlanStep,
   TurnRecord,
   TurnToolActivity,
+  UserQuestionRecord,
   WorkbenchBootstrapView,
   WorktreeRecord,
 } from "@ollie/contracts";
 import {
+  buildAnswerQuestionCommand,
   buildApprovalDecisionCommand,
   buildCancelTurnCommand,
   buildDeleteAccountCommand,
   buildInputCommand,
   buildRegisterAccountCommand,
+  buildRegisterCustomAgentCommand,
+  buildRemoveCustomAgentCommand,
   buildSubscribeFrame,
   buildUpdateAccountCommand,
   buildUpdateApprovalAllowlistCommand,
@@ -41,11 +47,14 @@ import {
   buildWorktreeCommitCommand,
   buildWorktreeMergeCommand,
   buildWorktreeRevertFileCommand,
+  type BuildAnswerQuestionCommandOptions,
   type BuildApprovalDecisionCommandOptions,
   type BuildCancelTurnCommandOptions,
   type BuildDeleteAccountCommandOptions,
   type BuildInputCommandOptions,
   type BuildRegisterAccountCommandOptions,
+  type BuildRegisterCustomAgentCommandOptions,
+  type BuildRemoveCustomAgentCommandOptions,
   type BuildUpdateAccountCommandOptions,
   type BuildUpdateApprovalAllowlistCommandOptions,
   type BuildWorktreeApplyToMainCommandOptions,
@@ -71,6 +80,9 @@ export class OllieClientSyncStore {
   readonly turnsByThread = new Map<string, TurnRecord[]>();
   readonly footprintsByTurn = new Map<string, TurnArtifactFootprint>();
   readonly pendingApprovals = new Map<string, ApprovalRecord>();
+  readonly pendingQuestions = new Map<string, UserQuestionRecord>();
+  readonly customAgents = new Map<string, CustomAgentConfig>();
+  readonly planStepsByTurn = new Map<string, TurnPlanStep[]>();
   readonly checkpointsByThread = new Map<string, CompactionCheckpointRecord[]>();
   readonly toolActivitiesByTurn = new Map<string, TurnToolActivity[]>();
   readonly accounts = new Map<string, AgentAccountRecord>();
@@ -130,6 +142,18 @@ export class OllieClientSyncStore {
         this.pendingApprovals.set(apr.approvalId, apr);
       }
     }
+    this.pendingQuestions.clear();
+    for (const qst of view.pendingQuestions ?? []) {
+      if (qst.status === "pending") {
+        this.pendingQuestions.set(qst.questionId, qst);
+      }
+    }
+    if (view.customAgents) {
+      this.customAgents.clear();
+      for (const cfg of view.customAgents) {
+        this.customAgents.set(cfg.agentId, cfg);
+      }
+    }
     if (view.checkpoints) {
       this.checkpointsByThread.clear();
       for (const ckpt of view.checkpoints) {
@@ -170,6 +194,9 @@ export class OllieClientSyncStore {
       if (turn.toolActivities && turn.toolActivities.length > 0) {
         this.toolActivitiesByTurn.set(turn.turnId, [...turn.toolActivities]);
       }
+      if (turn.planSteps && turn.planSteps.length > 0) {
+        this.planStepsByTurn.set(turn.turnId, [...turn.planSteps]);
+      }
     }
     for (const [turnId, fp] of Object.entries(detail.footprints)) {
       this.footprintsByTurn.set(turnId, fp);
@@ -179,6 +206,17 @@ export class OllieClientSyncStore {
         this.pendingApprovals.set(apr.approvalId, apr);
       }
     }
+    for (const qst of detail.pendingQuestions ?? []) {
+      if (qst.status === "pending") {
+        this.pendingQuestions.set(qst.questionId, qst);
+      }
+    }
+    for (const child of detail.childThreads ?? []) {
+      this.threads.set(child.threadId, child);
+      if (!this.turnsByThread.has(child.threadId)) {
+        this.turnsByThread.set(child.threadId, []);
+      }
+    }
     if (detail.checkpoints) {
       this.checkpointsByThread.set(detail.thread.threadId, [...detail.checkpoints]);
     }
@@ -186,6 +224,11 @@ export class OllieClientSyncStore {
       this.worktrees.set(detail.worktree.worktreeId, detail.worktree);
     }
     this.notify();
+  }
+
+  /** 获取指定父会话派生的所有委托子会话列表。 */
+  getChildThreads(parentThreadId: string): ThreadRecord[] {
+    return [...this.threads.values()].filter((t) => t.parentThreadId === parentThreadId);
   }
 
   /** 获取指定会话当前绑定的 Git Worktree 记录（未绑定时返回 `null`）。 */
@@ -242,6 +285,27 @@ export class OllieClientSyncStore {
     options: BuildApprovalDecisionCommandOptions,
   ): CommandEnvelope<OllieCommand> {
     return buildApprovalDecisionCommand(options);
+  }
+
+  /** 构造结构化用户追问作答命令（`question.answer`）。 */
+  buildAnswerQuestionCommand(
+    options: BuildAnswerQuestionCommandOptions,
+  ): CommandEnvelope<Extract<OllieCommand, { type: "question.answer" }>> {
+    return buildAnswerQuestionCommand(options);
+  }
+
+  /** 构造注册自定义本地 Agent 命令（`agent.register_custom`）。 */
+  buildRegisterCustomAgentCommand(
+    options: BuildRegisterCustomAgentCommandOptions,
+  ): CommandEnvelope<Extract<OllieCommand, { type: "agent.register_custom" }>> {
+    return buildRegisterCustomAgentCommand(options);
+  }
+
+  /** 构造移除自定义本地 Agent 命令（`agent.remove_custom`）。 */
+  buildRemoveCustomAgentCommand(
+    options: BuildRemoveCustomAgentCommandOptions,
+  ): CommandEnvelope<Extract<OllieCommand, { type: "agent.remove_custom" }>> {
+    return buildRemoveCustomAgentCommand(options);
   }
 
   /** 构造 BYOS 账号注册命令（`account.register`）。 */
@@ -372,6 +436,9 @@ export class OllieClientSyncStore {
               ? { preferredReasoningEffort: event.reasoningEffort }
               : {}),
             ...(event.agentMode !== undefined ? { preferredAgentMode: event.agentMode } : {}),
+            ...(event.previousBuildMode !== undefined
+              ? { previousBuildMode: event.previousBuildMode }
+              : {}),
             version: event.version,
             updatedAt: createdAt,
           });
@@ -412,10 +479,16 @@ export class OllieClientSyncStore {
         for (const turn of removedTurns) {
           this.footprintsByTurn.delete(turn.turnId);
           this.toolActivitiesByTurn.delete(turn.turnId);
+          this.planStepsByTurn.delete(turn.turnId);
         }
         for (const [approvalId, apr] of this.pendingApprovals) {
           if (apr.threadId === event.threadId) {
             this.pendingApprovals.delete(approvalId);
+          }
+        }
+        for (const [questionId, qst] of this.pendingQuestions) {
+          if (qst.threadId === event.threadId) {
+            this.pendingQuestions.delete(questionId);
           }
         }
         for (const [worktreeId, wt] of this.worktrees) {
@@ -608,6 +681,56 @@ export class OllieClientSyncStore {
         break;
       }
 
+      case "turn.tool_output_delta": {
+        const current = [...(this.toolActivitiesByTurn.get(event.turnId) ?? [])];
+        const idx = current.findIndex((a) => a.callId === event.callId);
+        if (idx >= 0) {
+          const prev = current[idx]!;
+          current[idx] = {
+            ...prev,
+            outputPreview: `${prev.outputPreview ?? ""}${event.deltaText}`.slice(-4000),
+          };
+          this.toolActivitiesByTurn.set(event.turnId, current);
+        }
+        break;
+      }
+
+      case "turn.plan_updated": {
+        this.planStepsByTurn.set(event.turnId, [...event.steps]);
+        this.updateTurn(event.threadId, event.turnId, (turn) => ({
+          ...turn,
+          planSteps: [...event.steps],
+        }));
+        break;
+      }
+
+      case "turn.question_requested": {
+        this.pendingQuestions.set(event.question.questionId, event.question);
+        this.updateTurn(event.question.threadId, event.question.turnId, (turn) => ({
+          ...turn,
+          state: "awaiting_question",
+        }));
+        break;
+      }
+
+      case "turn.question_answered": {
+        this.pendingQuestions.delete(event.questionId);
+        this.updateTurn(event.threadId, event.turnId, (turn) =>
+          turn.state === "awaiting_question" ? { ...turn, state: "running" } : turn,
+        );
+        break;
+      }
+
+      case "turn.cooldown_waiting": {
+        this.updateTurn(event.threadId, event.turnId, (turn) => ({
+          ...turn,
+          state: "cooldown_waiting",
+          cooldownResetAt: event.resetAt,
+          failureReason: event.reason,
+        }));
+        break;
+      }
+
       case "turn.approval_requested": {
         this.pendingApprovals.set(event.approval.approvalId, event.approval);
         this.updateTurn(event.approval.threadId, event.approval.turnId, (turn) => ({
@@ -630,7 +753,11 @@ export class OllieClientSyncStore {
         if (event.toolActivities !== undefined) {
           this.toolActivitiesByTurn.set(event.turnId, [...event.toolActivities]);
         }
+        if (event.planSteps !== undefined) {
+          this.planStepsByTurn.set(event.turnId, [...event.planSteps]);
+        }
         const finalActivities = event.toolActivities ?? this.toolActivitiesByTurn.get(event.turnId);
+        const finalPlanSteps = event.planSteps ?? this.planStepsByTurn.get(event.turnId);
         this.updateTurn(event.threadId, event.turnId, (turn) => ({
           ...turn,
           state: "completed",
@@ -639,6 +766,8 @@ export class OllieClientSyncStore {
           postGitRef: event.postGitRef,
           usage: event.usage,
           ...(finalActivities !== undefined ? { toolActivities: [...finalActivities] } : {}),
+          ...(finalPlanSteps !== undefined ? { planSteps: [...finalPlanSteps] } : {}),
+          cooldownResetAt: null,
           completedAt: createdAt,
         }));
         if (event.footprint) {
@@ -655,7 +784,11 @@ export class OllieClientSyncStore {
         if (event.toolActivities !== undefined) {
           this.toolActivitiesByTurn.set(event.turnId, [...event.toolActivities]);
         }
+        if (event.planSteps !== undefined) {
+          this.planStepsByTurn.set(event.turnId, [...event.planSteps]);
+        }
         const finalActivities = event.toolActivities ?? this.toolActivitiesByTurn.get(event.turnId);
+        const finalPlanSteps = event.planSteps ?? this.planStepsByTurn.get(event.turnId);
         this.updateTurn(event.threadId, event.turnId, (turn) => ({
           ...turn,
           state: "failed",
@@ -663,6 +796,8 @@ export class OllieClientSyncStore {
           ...(event.thinkingText !== undefined ? { thinkingText: event.thinkingText } : {}),
           postGitRef: event.postGitRef,
           ...(finalActivities !== undefined ? { toolActivities: [...finalActivities] } : {}),
+          ...(finalPlanSteps !== undefined ? { planSteps: [...finalPlanSteps] } : {}),
+          cooldownResetAt: null,
           completedAt: createdAt,
         }));
         const th = this.threads.get(event.threadId);
@@ -673,10 +808,21 @@ export class OllieClientSyncStore {
       }
 
       case "turn.cancelled": {
+        for (const [approvalId, apr] of this.pendingApprovals) {
+          if (apr.turnId === event.turnId) {
+            this.pendingApprovals.delete(approvalId);
+          }
+        }
+        for (const [questionId, qst] of this.pendingQuestions) {
+          if (qst.turnId === event.turnId) {
+            this.pendingQuestions.delete(questionId);
+          }
+        }
         this.updateTurn(event.threadId, event.turnId, (turn) => ({
           ...turn,
           state: "cancelled",
           failureReason: event.reason,
+          cooldownResetAt: null,
           completedAt: createdAt,
         }));
         const th = this.threads.get(event.threadId);
@@ -685,6 +831,14 @@ export class OllieClientSyncStore {
         }
         break;
       }
+
+      case "agent.custom_registered":
+        this.customAgents.set(event.agent.agentId, event.agent);
+        break;
+
+      case "agent.custom_removed":
+        this.customAgents.delete(event.agentId);
+        break;
 
       case "account.registered":
       case "account.updated":

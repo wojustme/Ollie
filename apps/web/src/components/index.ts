@@ -66,7 +66,28 @@ export type { MarkdownFormat } from "./composer/composerDocument.ts";
 export {
   ApprovalCard,
   type ApprovalCardProps,
+  type ApprovalDecisionExtras,
 } from "./conversation/ApprovalCard.tsx";
+
+export {
+  QuestionCard,
+  type QuestionCardProps,
+} from "./conversation/QuestionCard.tsx";
+
+export {
+  TurnPlanDrawer,
+  type TurnPlanDrawerProps,
+} from "./conversation/TurnPlanDrawer.tsx";
+
+export {
+  ThreadSearchModal,
+  type ThreadSearchModalProps,
+} from "./search/ThreadSearchModal.tsx";
+
+export {
+  CustomAgentsModal,
+  type CustomAgentsModalProps,
+} from "./agents/CustomAgentsModal.tsx";
 
 export {
   TurnProcessDrawers,

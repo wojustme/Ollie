@@ -1,30 +1,37 @@
 /**
  * @file 高风险工具调用审批卡片（对应 Fail-Closed 多端协同审批机制）。
  *
- * 增强特性：
- * - 实时倒计时进度条与紧迫态提示（`computeApprovalCountdown`）；
- * - 展开审阅完整 `riskDetail` 命令与 JSON 参数（`formatRiskDetailPreview`）；
- * - 支持「Allow」、「Allow for Session（记住同类自动放行）」与「Deny」三态操作及键盘快捷键提示。
+ * 支持倒计时进度条、会话级记忆白名单、拒绝原因反馈与协议原生审批多选项。
  */
 import { useEffect, useState } from "react";
+import type { ApprovalOption } from "@ollie/contracts";
 import { ShieldAlertIcon } from "../icons/Icons.tsx";
 import {
   computeApprovalCountdown,
   formatRiskDetailPreview,
 } from "../../workbench/approvalUtils.ts";
 
+export interface ApprovalDecisionExtras {
+  rememberForSession?: boolean;
+  reason?: string;
+  optionId?: string;
+}
+
 export interface ApprovalCardProps {
   shortCode: string;
   toolName: string;
   targetSummary: string;
+  threadId?: string | undefined;
   riskDetail?: Record<string, unknown> | undefined;
+  options?: readonly ApprovalOption[] | undefined;
   createdAt?: string | undefined;
   expiresAt?: string | undefined;
-  threadId?: string | undefined;
+  /** 紧凑横幅态（对话顶部）vs 完整卡片态（审批中心） */
   compact?: boolean | undefined;
+  /** 审批决策提交中，禁用按钮防止重复提交 */
   busy?: boolean | undefined;
-  onAllow(options?: { rememberForSession?: boolean }): void;
-  onDeny(): void;
+  onAllow(extras?: ApprovalDecisionExtras): void;
+  onDeny(extras?: ApprovalDecisionExtras): void;
 }
 
 /** 暖陶土色系待审批操作卡片 */
@@ -32,15 +39,18 @@ export function ApprovalCard({
   shortCode,
   toolName,
   targetSummary,
+  threadId,
   riskDetail,
+  options,
   createdAt,
   expiresAt,
-  threadId,
   compact = false,
   busy = false,
   onAllow,
   onDeny,
 }: ApprovalCardProps) {
+  const [rememberForSession, setRememberForSession] = useState(false);
+  const [denyReason, setDenyReason] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -105,34 +115,87 @@ export function ApprovalCard({
         )}
       </details>
 
-      <div className="approval-actions">
-        <button
-          type="button"
-          className="btn approval-allow"
-          disabled={busy || countdown?.expired}
-          title="Allow once (⌘Enter)"
-          onClick={() => onAllow({ rememberForSession: false })}
-        >
-          Allow <kbd className="approval-kbd">⌘↵</kbd>
-        </button>
-        <button
-          type="button"
-          className="btn btn-secondary approval-allow-session"
-          disabled={busy || countdown?.expired}
-          title="Allow this request and auto-allow similar commands in this thread"
-          onClick={() => onAllow({ rememberForSession: true })}
-        >
-          Allow for Session
-        </button>
-        <button
-          type="button"
-          className="btn approval-deny"
+      <div className="approval-controls-row">
+        <label className="approval-remember-toggle">
+          <input
+            type="checkbox"
+            checked={rememberForSession}
+            disabled={busy}
+            onChange={(e) => setRememberForSession(e.target.checked)}
+          />
+          <span>Remember safe pattern for this thread</span>
+        </label>
+        <input
+          type="text"
+          className="approval-reason-input"
+          placeholder="Optional feedback when denying…"
+          value={denyReason}
           disabled={busy}
-          title="Deny (⌘⌫)"
-          onClick={onDeny}
-        >
-          Deny <kbd className="approval-kbd">⌘⌫</kbd>
-        </button>
+          onChange={(e) => setDenyReason(e.target.value)}
+        />
+      </div>
+
+      <div className="approval-actions">
+        {options && options.length > 0 ? (
+          options.map((opt) => {
+            const isAllow = opt.kind === "allow_once" || opt.kind === "allow_always";
+            return (
+              <button
+                key={opt.optionId}
+                type="button"
+                className={`btn ${isAllow ? "approval-allow" : "approval-deny"}`}
+                disabled={busy || (isAllow && countdown?.expired)}
+                onClick={() =>
+                  isAllow
+                    ? onAllow({
+                        optionId: opt.optionId,
+                        rememberForSession: rememberForSession || opt.kind === "allow_always",
+                      })
+                    : onDeny({
+                        optionId: opt.optionId,
+                        ...(denyReason.trim() ? { reason: denyReason.trim() } : {}),
+                      })
+                }
+              >
+                {opt.label}
+              </button>
+            );
+          })
+        ) : (
+          <>
+            <button
+              type="button"
+              className="btn approval-allow"
+              disabled={busy || countdown?.expired}
+              title="Allow (⌘Enter)"
+              onClick={() => onAllow({ rememberForSession })}
+            >
+              Allow <kbd className="approval-kbd">⌘↵</kbd>
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary approval-allow-session"
+              disabled={busy || countdown?.expired}
+              title="Allow this request and auto-allow similar commands in this thread"
+              onClick={() => onAllow({ rememberForSession: true })}
+            >
+              Allow for Session
+            </button>
+            <button
+              type="button"
+              className="btn approval-deny"
+              disabled={busy}
+              title="Deny (⌘⌫)"
+              onClick={() =>
+                onDeny({
+                  ...(denyReason.trim() ? { reason: denyReason.trim() } : {}),
+                })
+              }
+            >
+              Deny <kbd className="approval-kbd">⌘⌫</kbd>
+            </button>
+          </>
+        )}
       </div>
     </section>
   );

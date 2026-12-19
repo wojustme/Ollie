@@ -8,7 +8,7 @@
  */
 
 import type { DatabaseSync } from "node:sqlite";
-import type { ThreadRecord, ThreadSearchHit } from "@ollie/contracts";
+import type { AgentBuildExecutionMode, ThreadRecord, ThreadSearchHit } from "@ollie/contracts";
 
 function parseAllowlistJson(raw: string | null | undefined): string[] {
   if (!raw) return [];
@@ -28,9 +28,10 @@ export function upsertThread(db: DatabaseSync, thread: ThreadRecord): void {
     `INSERT INTO threads (
       thread_id, project_id, worktree_id, title, source_surface, active_turn_id, running_turn_id,
       preferred_agent, preferred_model, preferred_reasoning_effort, preferred_agent_mode,
-      history_epoch, native_session_ref, native_session_key, approval_allowlist_json,
+      previous_build_mode, approval_allowlist_json, parent_thread_id, delegated_by_turn_id, delegation_depth,
+      history_epoch, native_session_ref, native_session_key,
       version, created_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(thread_id) DO UPDATE SET
       project_id = excluded.project_id,
       worktree_id = excluded.worktree_id,
@@ -41,10 +42,14 @@ export function upsertThread(db: DatabaseSync, thread: ThreadRecord): void {
       preferred_model = excluded.preferred_model,
       preferred_reasoning_effort = excluded.preferred_reasoning_effort,
       preferred_agent_mode = excluded.preferred_agent_mode,
+      previous_build_mode = excluded.previous_build_mode,
+      approval_allowlist_json = excluded.approval_allowlist_json,
+      parent_thread_id = excluded.parent_thread_id,
+      delegated_by_turn_id = excluded.delegated_by_turn_id,
+      delegation_depth = excluded.delegation_depth,
       history_epoch = excluded.history_epoch,
       native_session_ref = excluded.native_session_ref,
       native_session_key = excluded.native_session_key,
-      approval_allowlist_json = excluded.approval_allowlist_json,
       version = excluded.version,
       updated_at = excluded.updated_at`,
   ).run(
@@ -59,10 +64,14 @@ export function upsertThread(db: DatabaseSync, thread: ThreadRecord): void {
     thread.preferredModel,
     thread.preferredReasoningEffort ?? null,
     thread.preferredAgentMode ?? null,
+    thread.previousBuildMode ?? null,
+    allowlistJson,
+    thread.parentThreadId ?? null,
+    thread.delegatedByTurnId ?? null,
+    thread.delegationDepth ?? 0,
     thread.historyEpoch,
     thread.nativeSessionRef,
     thread.nativeSessionKey,
-    allowlistJson,
     thread.version,
     thread.createdBy,
     thread.createdAt,
@@ -76,7 +85,8 @@ export function listThreads(db: DatabaseSync): ThreadRecord[] {
     .prepare(
       `SELECT thread_id, project_id, worktree_id, title, source_surface, active_turn_id, running_turn_id,
               preferred_agent, preferred_model, preferred_reasoning_effort, preferred_agent_mode,
-              history_epoch, native_session_ref, native_session_key, approval_allowlist_json,
+              previous_build_mode, approval_allowlist_json, parent_thread_id, delegated_by_turn_id, delegation_depth,
+              history_epoch, native_session_ref, native_session_key,
               version, created_by, created_at, updated_at
        FROM threads ORDER BY updated_at DESC`,
     )
@@ -92,10 +102,14 @@ export function listThreads(db: DatabaseSync): ThreadRecord[] {
     preferred_model: string;
     preferred_reasoning_effort: string | null;
     preferred_agent_mode: string | null;
+    previous_build_mode: string | null;
+    approval_allowlist_json: string | null;
+    parent_thread_id: string | null;
+    delegated_by_turn_id: string | null;
+    delegation_depth: number | null;
     history_epoch: number;
     native_session_ref: string | null;
     native_session_key: string | null;
-    approval_allowlist_json: string | null;
     version: number;
     created_by: string;
     created_at: string;
@@ -116,10 +130,14 @@ export function listThreads(db: DatabaseSync): ThreadRecord[] {
       preferredModel: r.preferred_model,
       preferredReasoningEffort: r.preferred_reasoning_effort,
       preferredAgentMode: r.preferred_agent_mode,
+      previousBuildMode: (r.previous_build_mode as AgentBuildExecutionMode | null) ?? null,
+      approvalAllowlist: allowlist,
+      parentThreadId: r.parent_thread_id ?? null,
+      delegatedByTurnId: r.delegated_by_turn_id ?? null,
+      delegationDepth: Number(r.delegation_depth ?? 0),
       historyEpoch: Number(r.history_epoch),
       nativeSessionRef: r.native_session_ref,
       nativeSessionKey: r.native_session_key,
-      ...(allowlist.length > 0 ? { approvalAllowlist: allowlist } : {}),
       version: Number(r.version),
       createdBy: r.created_by,
       createdAt: r.created_at,
@@ -281,6 +299,9 @@ export function deleteThread(db: DatabaseSync, threadId: string): void {
   try {
     db.prepare(
       "DELETE FROM approvals WHERE thread_id = ? OR turn_id IN (SELECT turn_id FROM turns WHERE thread_id = ?)",
+    ).run(threadId, threadId);
+    db.prepare(
+      "DELETE FROM questions WHERE thread_id = ? OR turn_id IN (SELECT turn_id FROM turns WHERE thread_id = ?)",
     ).run(threadId, threadId);
     db.prepare(
       "DELETE FROM turn_footprints WHERE turn_id IN (SELECT turn_id FROM turns WHERE thread_id = ?)",

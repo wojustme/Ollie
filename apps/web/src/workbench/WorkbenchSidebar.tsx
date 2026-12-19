@@ -67,6 +67,10 @@ export interface WorkbenchSidebarProps {
   onOpenCreateProject: () => void;
   /** 打开指定项目的设置与危险区删除弹窗。 */
   onOpenProjectSettings: (projectId: string) => void;
+  /** 打开全局全文搜索弹窗（Cmd/Ctrl + K）。 */
+  onOpenGlobalSearch?: () => void;
+  /** 打开自定义本地 ACP / Stdio Agent 注册弹窗。 */
+  onOpenCustomAgents?: () => void;
 }
 
 export function WorkbenchSidebar({
@@ -87,6 +91,8 @@ export function WorkbenchSidebar({
   onDeleteThread,
   onOpenCreateProject,
   onOpenProjectSettings,
+  onOpenGlobalSearch,
+  onOpenCustomAgents,
 }: WorkbenchSidebarProps) {
   const [sidebarQuery, setSidebarQuery] = useState("");
   const [showAgentStatusDrawer, setShowAgentStatusDrawer] = useState(false);
@@ -110,9 +116,21 @@ export function WorkbenchSidebar({
   }, [accounts]);
   const normalizedQuery = sidebarQuery.trim().toLowerCase();
 
-  // Scratch 会话过滤：仅展示未绑定项目的会话
+  // 按父会话聚合委托子会话（用于树状缩进渲染）
+  const childThreadsByParent = useMemo(() => {
+    const map = new Map<string, ThreadRecord[]>();
+    for (const t of threads) {
+      if (!t.parentThreadId) continue;
+      const list = map.get(t.parentThreadId) ?? [];
+      list.push(t);
+      map.set(t.parentThreadId, list);
+    }
+    return map;
+  }, [threads]);
+
+  // Scratch 会话过滤：仅展示未绑定项目的顶层会话（子会话挂在父会话下方）
   const scratchThreads = useMemo(() => {
-    const list = threads.filter((t) => !t.projectId);
+    const list = threads.filter((t) => !t.projectId && !t.parentThreadId);
     if (!normalizedQuery) return list;
     return list.filter(
       (t) =>
@@ -121,11 +139,13 @@ export function WorkbenchSidebar({
     );
   }, [threads, normalizedQuery]);
 
-  // 项目树过滤：匹配项目名/路径时展示项目下全部会话，否则仅保留命中关键词的子会话
+  // 项目树过滤：匹配项目名/路径时展示项目下全部顶层会话，否则仅保留命中关键词的会话
   const projectGroups = useMemo<ProjectThreadGroup[]>(() => {
     return projects
       .map((project) => {
-        const allProjectThreads = threads.filter((t) => t.projectId === project.projectId);
+        const allProjectThreads = threads.filter(
+          (t) => t.projectId === project.projectId && !t.parentThreadId,
+        );
         if (!normalizedQuery) {
           return { project, threads: allProjectThreads };
         }
@@ -191,13 +211,14 @@ export function WorkbenchSidebar({
     }
   };
 
-  /** 渲染单条会话行（Scratch 与项目子会话复用同一套悬停编辑/删除交互）。 */
-  const renderThreadRow = (th: ThreadRecord) => {
+  /** 渲染单条会话行（含递归渲染缩进的委托子任务树）。 */
+  const renderThreadRow = (th: ThreadRecord, depth = 0) => {
     const isActive = th.threadId === activeThreadId;
     const isRenaming = renamingThreadId === th.threadId;
     const isConfirmingDelete = confirmDeleteThreadId === th.threadId;
     const isDeleting = deletingThreadId === th.threadId;
     const agentDisplay = getAgentDisplayName(displayedDoctorAgents, th.preferredAgent);
+    const children = childThreadsByParent.get(th.threadId) ?? [];
 
     if (isRenaming) {
       return (
@@ -283,52 +304,59 @@ export function WorkbenchSidebar({
     }
 
     return (
-      <div key={th.threadId} className={`thread-row ${isActive ? "active" : ""}`}>
-        <button
-          type="button"
-          className="thread-row-main"
-          onClick={() => {
-            setConfirmDeleteThreadId(null);
-            onSelectThread(th.threadId);
-          }}
+      <div key={th.threadId} className={depth > 0 ? "thread-child-branch" : undefined}>
+        <div
+          className={`thread-row ${isActive ? "active" : ""} ${depth > 0 ? "is-child-thread" : ""}`}
+          style={depth > 0 ? { paddingLeft: `${Math.min(depth, 2) * 14 + 8}px` } : undefined}
         >
-          <AgentAvatar agentId={th.preferredAgent} size="xs" title={agentDisplay} />
-          <span className="thread-row-body">
-            <span className="thread-row-title">
-              {th.runningTurnId && <span className="running-pulse" />}
-              <span>{th.title}</span>
+          <button
+            type="button"
+            className="thread-row-main"
+            onClick={() => {
+              setConfirmDeleteThreadId(null);
+              onSelectThread(th.threadId);
+            }}
+          >
+            {depth > 0 && <span className="thread-child-glyph" aria-hidden="true">↳</span>}
+            <AgentAvatar agentId={th.preferredAgent} size="xs" title={agentDisplay} />
+            <span className="thread-row-body">
+              <span className="thread-row-title">
+                {th.runningTurnId && <span className="running-pulse" />}
+                <span>{th.title}</span>
+              </span>
+              <span className="thread-row-meta">{agentDisplay}</span>
             </span>
-            <span className="thread-row-meta">{agentDisplay}</span>
-          </span>
-        </button>
+          </button>
 
-        <div className="thread-row-actions">
-          <button
-            type="button"
-            className="thread-action-btn"
-            title={`Rename ${th.title}`}
-            aria-label={`Rename ${th.title}`}
-            onClick={(event) => {
-              event.stopPropagation();
-              handleStartRename(th);
-            }}
-          >
-            <PencilIcon size={12} />
-          </button>
-          <button
-            type="button"
-            className="thread-action-btn is-danger"
-            title={`Delete ${th.title}`}
-            aria-label={`Delete ${th.title}`}
-            onClick={(event) => {
-              event.stopPropagation();
-              setRenamingThreadId(null);
-              setConfirmDeleteThreadId(th.threadId);
-            }}
-          >
-            <Trash2Icon size={12} />
-          </button>
+          <div className="thread-row-actions">
+            <button
+              type="button"
+              className="thread-action-btn"
+              title={`Rename ${th.title}`}
+              aria-label={`Rename ${th.title}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                handleStartRename(th);
+              }}
+            >
+              <PencilIcon size={12} />
+            </button>
+            <button
+              type="button"
+              className="thread-action-btn is-danger"
+              title={`Delete ${th.title}`}
+              aria-label={`Delete ${th.title}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                setRenamingThreadId(null);
+                setConfirmDeleteThreadId(th.threadId);
+              }}
+            >
+              <Trash2Icon size={12} />
+            </button>
+          </div>
         </div>
+        {children.map((child) => renderThreadRow(child, depth + 1))}
       </div>
     );
   };
@@ -381,7 +409,7 @@ export function WorkbenchSidebar({
             onChange={(e) => setSidebarQuery(e.target.value)}
             aria-label="Search projects and chats"
           />
-          {sidebarQuery && (
+          {sidebarQuery ? (
             <button
               type="button"
               className="sidebar-search-clear"
@@ -390,7 +418,16 @@ export function WorkbenchSidebar({
             >
               <XIcon size={12} />
             </button>
-          )}
+          ) : onOpenGlobalSearch ? (
+            <button
+              type="button"
+              className="sidebar-search-clear"
+              title="Full-text search across all turns (⌘K)"
+              onClick={onOpenGlobalSearch}
+            >
+              <kbd className="kbd-hint">⌘K</kbd>
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -410,7 +447,7 @@ export function WorkbenchSidebar({
                 {normalizedQuery ? "No matching scratch chats." : "No scratch chats yet."}
               </div>
             ) : (
-              scratchThreads.map(renderThreadRow)
+              scratchThreads.map((th) => renderThreadRow(th, 0))
             )}
           </div>
         </div>
@@ -478,7 +515,7 @@ export function WorkbenchSidebar({
 
                   {projThreads.length > 0 && (
                     <div className="project-thread-list">
-                      {projThreads.map(renderThreadRow)}
+                      {projThreads.map((th) => renderThreadRow(th, 0))}
                     </div>
                   )}
                 </div>
@@ -510,6 +547,16 @@ export function WorkbenchSidebar({
                 </span>
               </div>
             ))}
+            {onOpenCustomAgents && (
+              <button
+                type="button"
+                className="btn btn-ghost sidebar-custom-agent-btn"
+                onClick={onOpenCustomAgents}
+              >
+                <PlusIcon size={12} />
+                <span>Manage Custom ACP Agents…</span>
+              </button>
+            )}
           </div>
         )}
 

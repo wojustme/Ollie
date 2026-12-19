@@ -12,17 +12,18 @@
  *    `tool_use` 与 `tool_result` 配对，自动补全工具名、参数摘要及跨 Agent 文件/命令足迹。
  */
 
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type {
   AgentEventSink,
   AgentManifest,
   AgentPermissionOutcome,
+  AgentQuestionOutcome,
   AgentSessionOptions,
   AgentTurnInput,
   NativeSessionRef,
 } from "@ollie/agent-sdk";
-import type { TokenUsage } from "@ollie/contracts";
+import type { ApprovalOption, TokenUsage, TurnPlanStep, UserQuestionItem } from "@ollie/contracts";
 
 /** 工具完成事件 `outputPreview` 的默认最大字符数（兼顾信息密度与卡片排版） */
 const DEFAULT_OUTPUT_PREVIEW_LIMIT = 400;
@@ -39,8 +40,11 @@ export interface ParsedProtocolEvent {
     | "text_delta"
     | "thinking_delta"
     | "tool_started"
+    | "tool_output_delta"
     | "tool_completed"
+    | "plan_updated"
     | "permission_request"
+    | "question_request"
     | "rate_limited"
     | "usage"
     | "final_answer"
@@ -74,6 +78,14 @@ export interface ParsedProtocolEvent {
   readonly permissionFrameType?: "control_request" | "permission_request" | "jsonrpc";
   /** 透传给多端审批卡片的原始风险明细（含 ACP 审批 `options`） */
   readonly riskDetail?: Record<string, unknown>;
+  /** 协议原生提供的结构化审批选项列表 */
+  readonly approvalOptions?: ApprovalOption[];
+  /** 流式工具输出所属流通道 */
+  readonly stream?: "stdout" | "stderr";
+  /** 协议上报的结构化执行计划步骤快照 */
+  readonly planSteps?: TurnPlanStep[];
+  /** 协议上报的结构化交互提问条目 */
+  readonly questions?: UserQuestionItem[];
   /** 触发限流时协议返回的配额恢复时间戳 */
   readonly resetAt?: string | null;
   /** 解析出的标准化 Token 消耗统计 */
@@ -94,13 +106,21 @@ export interface ActiveSessionState {
   /** Ollie 分配或已对齐的会话引用句柄 */
   readonly ref: NativeSessionRef;
   /** 创建会话时的工作区根目录、账号与用途配置 */
-  readonly options: AgentSessionOptions;
+  options: AgentSessionOptions;
   /** 当前正在执行轮次的子进程句柄（供 `steer()` 与 `abort()` 操作） */
   activeChild: ChildProcessWithoutNullStreams | null;
   /** 底层 CLI 真实返回的会话/线程 ID；为 `null` 时表示尚未建立原生会话 */
   nativeThreadId: string | null;
   /** 用户是否已主动触发中止，防止子进程非零退出被误判为 `"failed"` */
   aborted: boolean;
+  /** 最近活跃时间戳（用于常驻暖会话池空闲回收） */
+  lastActivityAt?: number;
+  /** 活跃轮次中止钩子（常驻进程优先协议内取消而非强杀进程） */
+  abortCurrentTurn?: (() => Promise<void>) | undefined;
+  /** 活跃轮次实时插话钩子 */
+  steerCurrentTurn?: ((steeringText: string) => Promise<void>) | undefined;
+  /** 彻底销毁当前会话持有的常驻暖进程 */
+  disposeWarm?: (() => Promise<void>) | undefined;
 }
 
 /** 轮次内按 `callId` 缓存的进行中工具调用上下文 */
@@ -116,6 +136,126 @@ export interface DriverExecutionContext {
   readonly manifest: AgentManifest;
   readonly baseEnv: NodeJS.ProcessEnv;
   readonly permissionTimeoutMs: number;
+  /** 常驻暖会话空闲超时时间（默认 10 分钟） */
+  readonly idleTimeoutMs: number;
+  /** 单轮无输出静默超时看门狗阈值（默认 15 分钟；审批/提问期间暂停计时） */
+  readonly silenceTimeoutMs: number;
+}
+
+/**
+ * 可暂停的静默活跃看门狗：只要收到任意 stdout/stderr/事件就刷新倒计时；
+ * 等待人类审批或提问期间调用 `pause()` 暂停计时，裁决完成后 `resume()` 恢复。
+ */
+export interface ActivityWatchdog {
+  touch(): void;
+  pause(): void;
+  resume(): void;
+  stop(): void;
+}
+
+export function createActivityWatchdog(timeoutMs: number, onTimeout: () => void): ActivityWatchdog {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let paused = false;
+  let stopped = false;
+
+  const arm = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (paused || stopped || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      return;
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      if (!paused && !stopped) {
+        onTimeout();
+      }
+    }, timeoutMs);
+    timer.unref();
+  };
+
+  arm();
+
+  return {
+    touch() {
+      if (!paused && !stopped) {
+        arm();
+      }
+    },
+    pause() {
+      paused = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+    resume() {
+      if (stopped) return;
+      paused = false;
+      arm();
+    },
+    stop() {
+      stopped = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
+}
+
+/**
+ * POSIX 进程组安全终止：先向整个进程组发送 `SIGTERM`，2 秒后仍存活则发送 `SIGKILL`。
+ * Windows 下回退使用 `taskkill /PID <pid> /T /F`，避免终端测试或构建子进程成为孤儿。
+ */
+export function terminateProcessTree(child: ChildProcessWithoutNullStreams | null | undefined, graceMs = 2000): void {
+  if (!child || child.killed || child.exitCode !== null) {
+    return;
+  }
+  const pid = child.pid;
+  if (process.platform === "win32" && pid) {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
+      killer.unref();
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+
+  const sendSignal = (sig: NodeJS.Signals) => {
+    if (pid) {
+      try {
+        process.kill(-pid, sig);
+        return;
+      } catch {
+        // 进程非独立进程组长时回退直接发给子进程
+      }
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      // ignore
+    }
+  };
+
+  sendSignal("SIGTERM");
+  const timer = setTimeout(() => {
+    if (child.exitCode === null && !child.killed) {
+      sendSignal("SIGKILL");
+    }
+  }, graceMs);
+  timer.unref();
+}
+
+/** 判断当前平台是否应使用 `detached: true` 创建独立进程组以便整树回收 */
+export function spawnProcessGroupOptions(): { detached?: boolean } {
+  return process.platform !== "win32" ? { detached: true } : {};
 }
 
 /**
@@ -367,7 +507,9 @@ export async function runPermissionCheck(
   input: AgentTurnInput,
   parsed: ParsedProtocolEvent,
   sink: AgentEventSink,
+  watchdog?: ActivityWatchdog,
 ): Promise<AgentPermissionOutcome> {
+  watchdog?.pause();
   let outcome: AgentPermissionOutcome;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -379,6 +521,7 @@ export async function runPermissionCheck(
         targetSummary: parsed.summary ?? "Tool execution",
         cwd: session.options.workspaceRoot,
         ...(parsed.riskDetail ? { riskDetail: parsed.riskDetail } : {}),
+        ...(parsed.approvalOptions && parsed.approvalOptions.length > 0 ? { options: parsed.approvalOptions } : {}),
       }),
       new Promise<AgentPermissionOutcome>((resolve) => {
         timer = setTimeout(
@@ -394,14 +537,53 @@ export async function runPermissionCheck(
     if (timer !== undefined) {
       clearTimeout(timer);
     }
+    watchdog?.resume();
   }
   if (!outcome || outcome.decision !== "allow") {
     return {
       decision: "deny",
       reason: outcome?.reason || "Permission denied (fail-closed)",
+      ...(outcome?.optionId ? { optionId: outcome.optionId } : {}),
     };
   }
   return outcome;
+}
+
+/**
+ * 执行 Fail-Closed 结构化提问交互：等待用户在 UI/TUI 中回答，超时或通道不可用时收敛为 `cancelled`。
+ */
+export async function runQuestionCheck(
+  timeoutMs: number,
+  input: AgentTurnInput,
+  parsed: ParsedProtocolEvent,
+  sink: AgentEventSink,
+  watchdog?: ActivityWatchdog,
+): Promise<AgentQuestionOutcome> {
+  if (!sink.requestQuestion || !parsed.questions || parsed.questions.length === 0) {
+    return { status: "cancelled", answers: {} };
+  }
+  watchdog?.pause();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      sink.requestQuestion({
+        requestId: parsed.permissionId ?? randomUUID(),
+        turnId: input.turnId,
+        questions: parsed.questions,
+      }),
+      new Promise<AgentQuestionOutcome>((resolve) => {
+        timer = setTimeout(() => resolve({ status: "cancelled", answers: {} }), timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } catch {
+    return { status: "cancelled", answers: {} };
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    watchdog?.resume();
+  }
 }
 
 /**

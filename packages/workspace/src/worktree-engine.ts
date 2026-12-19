@@ -104,6 +104,16 @@ export interface RemoveIsolatedWorktreeResult {
   readonly branchDeleted: boolean;
 }
 
+/** Worktree 实时分支与脏文件状态摘要 */
+export interface WorktreeGitStatusResult {
+  readonly branchName: string | null;
+  readonly headCommitSha: string | null;
+  readonly dirtyFiles: number;
+  readonly aheadCount: number;
+  readonly behindCount: number;
+  readonly hasChanges: boolean;
+}
+
 /** 清理孤儿线程快照引用与过期恢复备份引用的结果 */
 export interface PruneOrphanHiddenRefsResult {
   readonly deletedRefs: readonly string[];

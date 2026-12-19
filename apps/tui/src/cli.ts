@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { OllieRpcWebSocketClient } from "@ollie/client";
 import { runAccountsCliCommand } from "./accounts-cli.ts";
 import { parseOllieCliArgs } from "./cli-router.ts";
+import { runTaskCliCommand } from "./task-cli.ts";
 import {
   buildWebLaunchUrl,
   ensureDaemonRunning,
@@ -64,6 +65,8 @@ export async function runOllieCli(argv = process.argv.slice(2)): Promise<number>
         "  ollie accounts login <accountId>",
         "  ollie accounts probe [accountId] [--json]",
         "  ollie accounts remove <accountId>",
+        "  ollie task spawn [--agent <id>] [--mode plan|supervised|accept_edits|auto] [--wait] [--json] <prompt>",
+        "  ollie task list | status <id> | wait <id> | cancel <id>",
         "  ollie doctor                 Detect local Git, SQLite, and 5 CLI agents",
         "",
         "Options (TUI & run modes):",
@@ -98,6 +101,11 @@ export async function runOllieCli(argv = process.argv.slice(2)): Promise<number>
   // `ollie accounts list | add | remove | login | probe`
   if (route.mode === "accounts") {
     return runAccountsCliCommand(route);
+  }
+
+  // `ollie task spawn | list | status | wait | cancel`：非交互式任务编排
+  if (route.mode === "task") {
+    return runTaskCliCommand(route);
   }
 
   // 守护进程生命周期子命令：start / stop / restart / status / logs [-f]

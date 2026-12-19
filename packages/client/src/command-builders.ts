@@ -11,6 +11,7 @@ import type {
   AgentAccountStatus,
   AgentId,
   CommandEnvelope,
+  CustomAgentConfig,
   DecisionSurface,
   OllieCommand,
   RpcClientFrame,
@@ -50,6 +51,35 @@ export interface BuildApprovalDecisionCommandOptions {
   reason?: string;
   rememberForSession?: boolean;
   allowPattern?: string;
+  optionId?: string;
+  now?: string;
+}
+
+/** 构造结构化用户追问作答命令（`question.answer`）的参数。 */
+export interface BuildAnswerQuestionCommandOptions {
+  idempotencyKey: string;
+  actorUserId?: string;
+  questionRef: string;
+  threadId?: string;
+  answers?: Record<string, string | string[]> | null;
+  cancelled?: boolean;
+  surface: DecisionSurface;
+  now?: string;
+}
+
+/** 构造注册自定义本地 Agent 命令（`agent.register_custom`）的参数。 */
+export interface BuildRegisterCustomAgentCommandOptions {
+  idempotencyKey: string;
+  actorUserId?: string;
+  agent: CustomAgentConfig;
+  now?: string;
+}
+
+/** 构造移除自定义本地 Agent 命令（`agent.remove_custom`）的参数。 */
+export interface BuildRemoveCustomAgentCommandOptions {
+  idempotencyKey: string;
+  actorUserId?: string;
+  agentId: string;
   now?: string;
 }
 
@@ -245,6 +275,56 @@ export function buildApprovalDecisionCommand(
         ? { rememberForSession: options.rememberForSession }
         : {}),
       ...(options.allowPattern ? { allowPattern: options.allowPattern } : {}),
+      ...(options.optionId ? { optionId: options.optionId } : {}),
+    },
+  };
+}
+
+/** 构造结构化用户追问作答（`question.answer`）标准命令信封。 */
+export function buildAnswerQuestionCommand(
+  options: BuildAnswerQuestionCommandOptions,
+): CommandEnvelope<Extract<OllieCommand, { type: "question.answer" }>> {
+  return {
+    idempotencyKey: options.idempotencyKey,
+    actorUserId: options.actorUserId ?? "",
+    issuedAt: options.now ?? new Date().toISOString(),
+    command: {
+      type: "question.answer",
+      questionRef: options.questionRef,
+      ...(options.threadId ? { threadId: options.threadId } : {}),
+      answers: options.answers ?? {},
+      ...(options.cancelled !== undefined ? { cancelled: options.cancelled } : {}),
+      surface: options.surface,
+    },
+  };
+}
+
+/** 构造注册自定义本地 Agent（`agent.register_custom`）标准命令信封。 */
+export function buildRegisterCustomAgentCommand(
+  options: BuildRegisterCustomAgentCommandOptions,
+): CommandEnvelope<Extract<OllieCommand, { type: "agent.register_custom" }>> {
+  return {
+    idempotencyKey: options.idempotencyKey,
+    actorUserId: options.actorUserId ?? "",
+    issuedAt: options.now ?? new Date().toISOString(),
+    command: {
+      type: "agent.register_custom",
+      agent: options.agent,
+    },
+  };
+}
+
+/** 构造移除自定义本地 Agent（`agent.remove_custom`）标准命令信封。 */
+export function buildRemoveCustomAgentCommand(
+  options: BuildRemoveCustomAgentCommandOptions,
+): CommandEnvelope<Extract<OllieCommand, { type: "agent.remove_custom" }>> {
+  return {
+    idempotencyKey: options.idempotencyKey,
+    actorUserId: options.actorUserId ?? "",
+    issuedAt: options.now ?? new Date().toISOString(),
+    command: {
+      type: "agent.remove_custom",
+      agentId: options.agentId,
     },
   };
 }

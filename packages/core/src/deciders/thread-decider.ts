@@ -10,21 +10,26 @@
  */
 
 import {
+  normalizeAgentExecutionMode,
   OllieError,
   requireInvariant,
+  type AgentBuildExecutionMode,
   type ApprovalRecord,
   type CommandEnvelope,
   type DomainEvent,
   type OllieCommand,
   type ThreadRecord,
   type TurnRecord,
+  type UserQuestionRecord,
 } from "@ollie/contracts";
+import { deriveSafeApprovalPattern } from "../security/approval-allowlist.ts";
 
 /** 会话聚合决策所需的最小内存只读快照。 */
 export interface ThreadAggregateState {
   thread: ThreadRecord | null;
   turns: TurnRecord[];
   pendingApprovals: ApprovalRecord[];
+  pendingQuestions?: UserQuestionRecord[];
 }
 
 /**
@@ -133,6 +138,12 @@ export function decideThreadCommand(
   switch (command.type) {
     case "thread.create": {
       requireInvariant(!state.thread, "conflict", `Thread ${command.threadId} already exists`);
+      const normalizedMode =
+        command.preferredAgentMode !== undefined && command.preferredAgentMode !== null
+          ? normalizeAgentExecutionMode(command.preferredAgentMode)
+          : null;
+      const previousBuildMode: AgentBuildExecutionMode | null =
+        normalizedMode && normalizedMode !== "plan" ? normalizedMode : null;
       const thread: ThreadRecord = {
         threadId: command.threadId,
         projectId: command.projectId ?? null,
@@ -144,10 +155,17 @@ export function decideThreadCommand(
         preferredAgent: command.preferredAgent ?? "codex",
         preferredModel: command.preferredModel ?? "default",
         preferredReasoningEffort: command.preferredReasoningEffort ?? null,
-        preferredAgentMode: command.preferredAgentMode ?? null,
+        preferredAgentMode: normalizedMode,
+        previousBuildMode,
+        ...(command.parentThreadId !== undefined ? { parentThreadId: command.parentThreadId } : {}),
+        ...(command.delegatedByTurnId !== undefined
+          ? { delegatedByTurnId: command.delegatedByTurnId }
+          : {}),
+        ...(command.delegationDepth !== undefined ? { delegationDepth: command.delegationDepth } : {}),
         historyEpoch: 1,
         nativeSessionRef: null,
         nativeSessionKey: null,
+        approvalAllowlist: [],
         version: 1,
         createdBy: actorUserId,
         createdAt: issuedAt,
@@ -158,6 +176,22 @@ export function decideThreadCommand(
 
     case "thread.switch_agent": {
       requireInvariant(state.thread, "not_found", "Thread does not exist");
+      const currentMode = normalizeAgentExecutionMode(state.thread.preferredAgentMode);
+      const nextMode =
+        command.agentMode !== undefined
+          ? command.agentMode === null
+            ? null
+            : normalizeAgentExecutionMode(command.agentMode)
+          : undefined;
+      let nextPreviousBuildMode: AgentBuildExecutionMode | null | undefined;
+      if (nextMode === "plan") {
+        nextPreviousBuildMode =
+          currentMode !== "plan"
+            ? currentMode
+            : state.thread.previousBuildMode ?? "supervised";
+      } else if (nextMode) {
+        nextPreviousBuildMode = nextMode;
+      }
       return [
         {
           type: "thread.agent_switched",
@@ -167,7 +201,25 @@ export function decideThreadCommand(
           ...(command.reasoningEffort !== undefined
             ? { reasoningEffort: command.reasoningEffort }
             : {}),
-          ...(command.agentMode !== undefined ? { agentMode: command.agentMode } : {}),
+          ...(nextMode !== undefined ? { agentMode: nextMode } : {}),
+          ...(nextPreviousBuildMode !== undefined
+            ? { previousBuildMode: nextPreviousBuildMode }
+            : {}),
+          version: state.thread.version + 1,
+        },
+      ];
+    }
+
+    case "thread.update_approval_allowlist": {
+      requireInvariant(state.thread, "not_found", "Thread does not exist");
+      const normalizedPatterns = [
+        ...new Set(command.patterns.map((p) => p.trim()).filter((p) => p.length > 0)),
+      ];
+      return [
+        {
+          type: "thread.approval_allowlist_updated",
+          threadId: state.thread.threadId,
+          patterns: normalizedPatterns,
           version: state.thread.version + 1,
         },
       ];
@@ -326,15 +378,76 @@ export function decideThreadCommand(
         toolName: command.toolName,
         targetSummary: command.targetSummary,
         riskDetail: command.riskDetail,
+        ...(command.options && command.options.length > 0 ? { options: command.options } : {}),
         status: "pending",
         decidedBy: null,
         decisionSurface: null,
         decisionReason: null,
+        selectedOptionId: null,
         expiresAt: command.expiresAt,
         createdAt: issuedAt,
         decidedAt: null,
       };
       return [{ type: "turn.approval_requested", approval }];
+    }
+
+    case "turn.request_question": {
+      requireInvariant(state.thread, "not_found", "Thread does not exist");
+      requireInvariant(command.questions.length > 0, "invalid_input", "Question list cannot be empty");
+      const question: UserQuestionRecord = {
+        questionId: command.questionId,
+        shortCode: command.shortCode,
+        threadId: command.threadId,
+        turnId: command.turnId,
+        ...(command.title ? { title: command.title } : {}),
+        questions: command.questions,
+        status: "pending",
+        answers: null,
+        answeredBy: null,
+        decisionSurface: null,
+        expiresAt: command.expiresAt,
+        createdAt: issuedAt,
+        answeredAt: null,
+      };
+      return [{ type: "turn.question_requested", question }];
+    }
+
+    case "question.answer": {
+      const refUpper = command.questionRef.toUpperCase();
+      const pending = (state.pendingQuestions ?? []).find(
+        (q) =>
+          q.status === "pending" &&
+          (q.questionId === command.questionRef || q.shortCode.toUpperCase() === refUpper),
+      );
+      requireInvariant(pending, "not_found", `Pending question ${command.questionRef} not found`);
+      return [
+        {
+          type: "turn.question_answered",
+          questionId: pending.questionId,
+          shortCode: pending.shortCode,
+          threadId: pending.threadId,
+          turnId: pending.turnId,
+          answers: command.cancelled ? null : command.answers,
+          cancelled: Boolean(command.cancelled),
+          answeredBy: actorUserId,
+          surface: command.surface,
+        },
+      ];
+    }
+
+    case "turn.mark_cooldown_waiting": {
+      requireInvariant(state.thread, "not_found", "Thread does not exist");
+      const target = state.turns.find((t) => t.turnId === command.turnId);
+      requireInvariant(target, "not_found", `Turn ${command.turnId} not found`);
+      return [
+        {
+          type: "turn.cooldown_waiting",
+          threadId: state.thread.threadId,
+          turnId: command.turnId,
+          resetAt: command.resetAt,
+          reason: command.reason,
+        },
+      ];
     }
 
     case "turn.complete": {
@@ -354,6 +467,7 @@ export function decideThreadCommand(
           ...(command.toolActivities !== undefined
             ? { toolActivities: command.toolActivities }
             : {}),
+          ...(command.planSteps !== undefined ? { planSteps: command.planSteps } : {}),
         },
       ];
     }
@@ -373,6 +487,7 @@ export function decideThreadCommand(
           ...(command.toolActivities !== undefined
             ? { toolActivities: command.toolActivities }
             : {}),
+          ...(command.planSteps !== undefined ? { planSteps: command.planSteps } : {}),
         },
       ];
     }
@@ -424,13 +539,13 @@ export function decideThreadCommand(
           decidedBy: actorUserId,
           surface: command.surface,
           reason: command.reason ?? null,
+          ...(command.optionId !== undefined ? { selectedOptionId: command.optionId } : {}),
         },
       ];
-
       if (command.decision === "allowed" && command.rememberForSession && state.thread) {
         const candidate =
           command.allowPattern?.trim() ||
-          deriveApprovalAllowPattern(pending.toolName, pending.targetSummary);
+          deriveSafeApprovalPattern(pending.toolName, pending.targetSummary);
         const existing = state.thread.approvalAllowlist ?? [];
         const nextPatterns = normalizeApprovalAllowlist([...existing, candidate]);
         if (nextPatterns.length !== existing.length) {

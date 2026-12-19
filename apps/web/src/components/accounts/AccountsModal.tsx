@@ -588,7 +588,6 @@ export function AccountsModal({
                           <span>Reset at {new Date(acc.cooldownUntil).toLocaleString()}</span>
                         </div>
                       )}
-
                       {probeMap[acc.accountId] && (
                         <div
                           className={`account-probe-note ${probeMap[acc.accountId]!.authenticated ? "is-ok" : "is-missing"}`}

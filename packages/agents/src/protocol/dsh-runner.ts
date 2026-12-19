@@ -16,9 +16,19 @@ import type {
   AgentTurnOutcome,
   ContextHandoffBlock,
 } from "@ollie/agent-sdk";
+import { normalizeAgentExecutionMode } from "@ollie/contracts";
 import { collectAttachmentDirs } from "../env.ts";
 import type { ActiveSessionState, DriverExecutionContext, ParsedProtocolEvent } from "./shared.ts";
 import { runStreamPromptTurn } from "./stdio-runner.ts";
+
+function mapModeToDshHeadless(agentMode: string | undefined): string | null {
+  if (!agentMode || agentMode === "default" || agentMode === "supervised") return null;
+  if (agentMode === "workspace-write" || agentMode === "read-only") return agentMode;
+  const unified = normalizeAgentExecutionMode(agentMode, "supervised");
+  if (unified === "plan") return "read-only";
+  if (unified === "accept_edits" || unified === "auto") return "workspace-write";
+  return null;
+}
 
 /**
  * 构建确定性的 DeepSeek Harness headless 模式启动参数数组（末尾固定追加 `"-"` 从 stdin 读任务）。
@@ -32,8 +42,9 @@ export function buildDshSpawnArgs(
   if (nativeSessionId) {
     args.push("--session-id", nativeSessionId);
   }
-  if (input.agentMode && input.agentMode !== "default") {
-    args.push("--permission-mode", input.agentMode);
+  const dshPermMode = mapModeToDshHeadless(input.agentMode);
+  if (dshPermMode) {
+    args.push("--permission-mode", dshPermMode);
   }
   for (const dir of collectAttachmentDirs(input.attachments)) {
     args.push("--add-dir", dir);

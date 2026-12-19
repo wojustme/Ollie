@@ -8,7 +8,12 @@
  */
 
 import {
+  clampExecutionModeToCeiling,
+  executionModeToLegacyApprovalPolicy,
+  normalizeAgentExecutionMode,
   requireInvariant,
+  resolveProjectDefaultExecutionMode,
+  type AgentExecutionMode,
   type CommandEnvelope,
   type CompactionPolicy,
   type DomainEvent,
@@ -70,13 +75,38 @@ export function decideProjectUpdate(
       }
     : project.compaction;
 
+  const nextMaxExecutionMode: AgentExecutionMode | null =
+    command.maxExecutionMode !== undefined
+      ? command.maxExecutionMode === null
+        ? null
+        : normalizeAgentExecutionMode(command.maxExecutionMode)
+      : project.maxExecutionMode ?? null;
+
+  const requestedDefaultMode: AgentExecutionMode =
+    command.defaultExecutionMode !== undefined
+      ? normalizeAgentExecutionMode(command.defaultExecutionMode)
+      : command.approvalPolicy !== undefined
+        ? normalizeAgentExecutionMode(command.approvalPolicy)
+        : resolveProjectDefaultExecutionMode(project);
+
+  const nextDefaultExecutionMode = clampExecutionModeToCeiling(
+    requestedDefaultMode,
+    nextMaxExecutionMode,
+  );
+  const nextApprovalPolicy =
+    command.defaultExecutionMode !== undefined || command.maxExecutionMode !== undefined
+      ? executionModeToLegacyApprovalPolicy(nextDefaultExecutionMode)
+      : command.approvalPolicy ?? project.approvalPolicy;
+
   const updated: ProjectRecord = {
     ...project,
     name: nextName,
     defaultAgent: command.defaultAgent ?? project.defaultAgent,
     defaultModel: nextDefaultModel,
     worktreePolicy: command.worktreePolicy ?? project.worktreePolicy,
-    approvalPolicy: command.approvalPolicy ?? project.approvalPolicy,
+    approvalPolicy: nextApprovalPolicy,
+    defaultExecutionMode: nextDefaultExecutionMode,
+    maxExecutionMode: nextMaxExecutionMode,
     systemPrompt: command.systemPrompt ?? project.systemPrompt,
     compaction: mergedCompaction,
     version: project.version + 1,

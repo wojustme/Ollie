@@ -13,7 +13,9 @@
 import { resolve } from "node:path";
 import {
   AGENT_ACCOUNT_STATUSES,
+  normalizeAgentExecutionMode,
   type AgentAccountStatus,
+  type AgentExecutionMode,
   type AgentId,
 } from "@ollie/contracts";
 
@@ -90,6 +92,23 @@ export type CliCommandRoute =
       json: boolean;
     }
   | {
+      /** 非交互式任务编排子命令（`ollie task spawn|list|status|wait|cancel`） */
+      mode: "task";
+      action: "spawn" | "list" | "status" | "wait" | "cancel";
+      threadId: string | null;
+      agentId: AgentId | null;
+      modelId: string | null;
+      execMode: AgentExecutionMode | null;
+      title: string | null;
+      prompt: string | null;
+      reason: string | null;
+      projectDir: string;
+      wait: boolean;
+      timeoutSec: number;
+      serverUrl: string | null;
+      json: boolean;
+    }
+  | {
       /** 帮助文档或版本号输出模式 */
       mode: "help" | "version";
     };
@@ -119,6 +138,10 @@ export function parseOllieCliArgs(
 
   if (first === "run") {
     return parseRunCliArgs(argv.slice(1), cwd);
+  }
+
+  if (first === "task" || first === "tasks") {
+    return parseTaskCliArgs(argv.slice(1), cwd);
   }
 
   const portIdx = argv.indexOf("--port");
@@ -324,6 +347,98 @@ function parseAccountsCliArgs(
     homePath,
     priority,
     status,
+    serverUrl,
+    json,
+  };
+}
+
+function parseTaskCliArgs(
+  args: readonly string[],
+  cwd: string,
+): Extract<CliCommandRoute, { mode: "task" }> {
+  let action: "spawn" | "list" | "status" | "wait" | "cancel" = "list";
+  let startIdx = 0;
+  const sub = args[0];
+  if (sub === "spawn" || sub === "run" || sub === "start") {
+    action = "spawn";
+    startIdx = 1;
+  } else if (sub === "list" || sub === "ls") {
+    action = "list";
+    startIdx = 1;
+  } else if (sub === "status" || sub === "show" || sub === "get") {
+    action = "status";
+    startIdx = 1;
+  } else if (sub === "wait") {
+    action = "wait";
+    startIdx = 1;
+  } else if (sub === "cancel" || sub === "stop") {
+    action = "cancel";
+    startIdx = 1;
+  }
+
+  let threadId: string | null = null;
+  let agentId: AgentId | null = null;
+  let modelId: string | null = null;
+  let execMode: AgentExecutionMode | null = null;
+  let title: string | null = null;
+  let reason: string | null = null;
+  let dirArg = ".";
+  let wait = false;
+  let timeoutSec = 600;
+  let serverUrl: string | null = null;
+  let json = false;
+  const positionals: string[] = [];
+
+  for (let i = startIdx; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--json") {
+      json = true;
+    } else if (arg === "--wait" || arg === "-w") {
+      wait = true;
+    } else if (arg === "--agent" && args[i + 1]) {
+      agentId = args[++i]!;
+    } else if (arg === "--model" && args[i + 1]) {
+      modelId = args[++i]!;
+    } else if (arg === "--mode" && args[i + 1]) {
+      execMode = normalizeAgentExecutionMode(args[++i]!, "supervised");
+    } else if (arg === "--title" && args[i + 1]) {
+      title = args[++i]!;
+    } else if (arg === "--dir" && args[i + 1]) {
+      dirArg = args[++i]!;
+    } else if (arg === "--thread" && args[i + 1]) {
+      threadId = args[++i]!;
+    } else if (arg === "--reason" && args[i + 1]) {
+      reason = args[++i]!;
+    } else if (arg === "--timeout" && args[i + 1]) {
+      const parsed = Number.parseInt(args[++i]!, 10);
+      if (Number.isFinite(parsed) && parsed > 0) timeoutSec = parsed;
+    } else if (arg === "--server" && args[i + 1]) {
+      serverUrl = args[++i]!;
+    } else if (!arg.startsWith("-")) {
+      positionals.push(arg);
+    }
+  }
+
+  let prompt: string | null = null;
+  if (action === "spawn") {
+    prompt = positionals.length > 0 ? positionals.join(" ") : null;
+  } else if ((action === "status" || action === "wait" || action === "cancel") && !threadId && positionals[0]) {
+    threadId = positionals[0]!;
+  }
+
+  return {
+    mode: "task",
+    action,
+    threadId,
+    agentId,
+    modelId,
+    execMode,
+    title,
+    prompt,
+    reason,
+    projectDir: resolve(cwd, dirArg),
+    wait,
+    timeoutSec,
     serverUrl,
     json,
   };

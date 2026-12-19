@@ -14,16 +14,25 @@
  *    避免已被用户中止或删除的回合回写僵尸事件或把 `"cancelled"` 覆盖为 `"failed"`。
  */
 
-import type { AgentPermissionRequest, AgentRuntimeEvent } from "@ollie/agent-sdk";
+import { randomUUID } from "node:crypto";
+import type {
+  AgentMcpServerConfig,
+  AgentPermissionRequest,
+  AgentQuestionRequest,
+  AgentRuntimeEvent,
+} from "@ollie/agent-sdk";
 import { BUILTIN_AGENT_MODELS } from "@ollie/agents";
 import {
+  clampExecutionModeToCeiling,
   DEFAULT_COMPACTION_POLICY,
+  normalizeAgentExecutionMode,
   type AgentId,
   type BuiltinAgentId,
   type CompactionCheckpointRecord,
   type ReactorJobRecord,
   type TokenUsage,
   type TurnArtifactFootprint,
+  type TurnPlanStep,
   type TurnRecord,
   type TurnToolActivity,
 } from "@ollie/contracts";
@@ -31,6 +40,8 @@ import { estimateTextTokens, formatTurnFootprint, planTurnContext } from "@ollie
 import { LOCAL_OWNER_USER_ID } from "@ollie/storage";
 import type { ApprovalGate } from "./approval-gate.ts";
 import { applyMemoryProjections } from "./projections.ts";
+import type { QuestionGate } from "./question-gate.ts";
+import { TurnStreamCoalescer } from "./stream-coalescer.ts";
 import { upsertToolActivityList, type DaemonRuntimeContext } from "./types.ts";
 import { materializeTurnAttachments, resolveWorkspacePath } from "./workspace-resolver.ts";
 
@@ -153,11 +164,83 @@ async function waitForInFlightCompaction(
 }
 
 /**
+ * 当子委托线程回合收敛后，自动唤醒父线程（若父线程仍在运行且支持 steer 则实时注入，否则排队续跑通知）。
+ */
+function notifyParentOfChildTurnSettled(
+  ctx: DaemonRuntimeContext,
+  childThreadId: string,
+  childTitle: string,
+  childAgentId: string,
+  outcomeStatus: "completed" | "failed" | "cancelled",
+  answerText: string,
+  failureReason: string | null,
+  filesChanged: readonly { path: string }[],
+): void {
+  const childThread = ctx.state.threads.get(childThreadId);
+  const parentThreadId = childThread?.parentThreadId;
+  if (!parentThreadId) return;
+  const parentThread = ctx.state.threads.get(parentThreadId);
+  if (!parentThread) return;
+
+  const filesLine =
+    filesChanged.length > 0
+      ? `\nChanged files (${filesChanged.length}): ${filesChanged
+          .slice(0, 12)
+          .map((f) => f.path)
+          .join(", ")}`
+      : "";
+  const summaryBody =
+    outcomeStatus === "completed"
+      ? (answerText || "(no text output)").slice(0, 1200)
+      : `Failure/Cancel reason: ${failureReason ?? outcomeStatus}`;
+  const notification = [
+    `<ollie_subtask_result threadId="${childThreadId}" agent="${childAgentId}" status="${outcomeStatus}" title="${childTitle}">`,
+    summaryBody + filesLine,
+    "</ollie_subtask_result>",
+  ].join("\n");
+
+  const runningParentTurnId = parentThread.runningTurnId;
+  if (runningParentTurnId) {
+    const activeParent = ctx.state.activeTurnExecutions.get(runningParentTurnId);
+    if (activeParent && activeParent.driver.manifest.capabilities.steer) {
+      ctx.dispatchInternalCommand(
+        {
+          type: "turn.steer",
+          threadId: parentThreadId,
+          turnId: runningParentTurnId,
+          steeringText: notification,
+        },
+        `subtask-steer-${childThreadId}-${randomUUID().slice(0, 6)}`,
+      );
+      return;
+    }
+  }
+
+  const nextTurnId = `turn_subcb_${randomUUID().slice(0, 10)}`;
+  ctx.dispatchInternalCommand(
+    {
+      type: "turn.submit",
+      threadId: parentThreadId,
+      turnId: nextTurnId,
+      promptText: notification,
+      agentOverride: parentThread.preferredAgent,
+      modelOverride: parentThread.preferredModel,
+      ...(parentThread.preferredAgentMode ? { agentModeOverride: parentThread.preferredAgentMode } : {}),
+      ...(parentThread.preferredReasoningEffort
+        ? { reasoningEffortOverride: parentThread.preferredReasoningEffort }
+        : {}),
+    },
+    `subtask-resume-${childThreadId}-${nextTurnId}`,
+  );
+}
+
+/**
  * 执行一条已租约的 `agent_run` Reactor 任务。
  */
 export async function executeAgentRunJob(
   ctx: DaemonRuntimeContext,
   approvalGate: ApprovalGate,
+  questionGate: QuestionGate,
   job: ReactorJobRecord,
 ): Promise<void> {
   const threadId = String(job.payload.threadId ?? "");
@@ -172,8 +255,8 @@ export async function executeAgentRunJob(
     return;
   }
 
-  // 若回合在排队阶段已被取消、完成或丢弃，则幂等结束任务
-  if (turn.state !== "queued") {
+  // 若回合在排队或冷却等待阶段已被取消、完成或丢弃，则幂等结束任务
+  if (turn.state !== "queued" && turn.state !== "cooldown_waiting") {
     ctx.store.completeReactorJob(job.jobId);
     return;
   }
@@ -187,7 +270,9 @@ export async function executeAgentRunJob(
   heartbeat.unref();
 
   let latestToolActivities: TurnToolActivity[] = [];
+  let latestPlanSteps: TurnPlanStep[] | undefined;
   let latestThinkingText = "";
+  let issuedMcpToken: string | null = null;
 
   try {
     const driver = ctx.drivers.get(turn.agentId);
@@ -320,6 +405,45 @@ export async function executeAgentRunJob(
         contextWindowTokens,
       });
 
+      const effectiveMode = clampExecutionModeToCeiling(
+        normalizeAgentExecutionMode(
+          turn.agentMode ?? planningThread.preferredAgentMode ?? project?.defaultExecutionMode,
+          "supervised",
+        ),
+        project?.maxExecutionMode,
+      );
+
+      // 若本机回环 HTTP MCP 网关已启动，为本轮签发受控短期会话令牌并注入给支持 MCP 的 Agent
+      let mcpServers: AgentMcpServerConfig[] | undefined;
+      let extraEnv: Record<string, string> | undefined;
+      const mcpBaseUrl = ctx.getMcpBaseUrl();
+      if (mcpBaseUrl) {
+        if (issuedMcpToken) {
+          ctx.revokeMcpSessionToken(issuedMcpToken);
+        }
+        issuedMcpToken = ctx.issueMcpSessionToken({
+          threadId,
+          turnId,
+          projectId: project?.projectId ?? null,
+          depth: planningThread.delegationDepth ?? 0,
+          parentMode: effectiveMode,
+        });
+        const mcpUrl = `${mcpBaseUrl}/v2/mcp`;
+        mcpServers = [
+          {
+            name: "ollie",
+            transport: "http",
+            url: mcpUrl,
+            headers: { Authorization: `Bearer ${issuedMcpToken}` },
+          },
+        ];
+        extraEnv = {
+          OLLIE_MCP_URL: mcpUrl,
+          OLLIE_MCP_TOKEN: issuedMcpToken,
+          OLLIE_THREAD_ID: threadId,
+        };
+      }
+
       const sessionRef = await driver.ensureSession(
         plan.mode === "native_resume" ? currentThread.nativeSessionRef : null,
         {
@@ -327,6 +451,8 @@ export async function executeAgentRunJob(
           projectId: project?.projectId ?? null,
           workspaceRoot: workspacePath,
           ...(selectedAccount ? { account: selectedAccount } : {}),
+          ...(mcpServers ? { mcpServers } : {}),
+          ...(extraEnv ? { extraEnv } : {}),
           modelId: turn.modelId,
           purpose: "coding",
         },
@@ -370,14 +496,16 @@ export async function executeAgentRunJob(
       const commandsRun: { command: string; exitCode: number }[] = [];
       let toolActivities: TurnToolActivity[] = [];
       latestToolActivities = toolActivities;
+      let planSteps: TurnPlanStep[] | undefined;
       let thinkingText = "";
       latestThinkingText = "";
       const turnStartedAtMs = Date.now();
       let streamedUsage: TokenUsage | null = null;
-      let streamRevision = 0;
       let resolvedSessionRef = sessionRef;
+      const coalescer = new TurnStreamCoalescer(ctx, threadId, turnId, 50);
 
       const emitToolActivity = (activity: TurnToolActivity, now: string) => {
+        coalescer.flush();
         toolActivities = upsertToolActivityList(toolActivities, activity);
         latestToolActivities = toolActivities;
         if (ctx.isClosed() || !ctx.state.threads.has(threadId)) return;
@@ -404,7 +532,7 @@ export async function executeAgentRunJob(
           promptText: turn.promptText,
           modelId: turn.modelId,
           ...(turn.reasoningEffort ? { reasoningEffort: turn.reasoningEffort } : {}),
-          ...(turn.agentMode ? { agentMode: turn.agentMode } : {}),
+          agentMode: effectiveMode,
           ...(mountedAttachments.length > 0 ? { attachments: mountedAttachments } : {}),
         },
         plan.blocks,
@@ -420,42 +548,52 @@ export async function executeAgentRunJob(
                 ctx.store.upsertThread(updated);
               }
             } else if (ev.type === "text.delta") {
-              streamRevision += 1;
-              const now = new Date().toISOString();
-              const envelope = ctx.store.appendEphemeralEvent({
-                streamScope: `thread:${threadId}`,
-                actorId: LOCAL_OWNER_USER_ID,
-                causationKey: `stream-${turnId}`,
-                now,
-                event: {
-                  type: "turn.stream_delta",
-                  turnId,
-                  threadId,
-                  deltaText: ev.delta,
-                  revision: streamRevision,
-                },
-              });
-              applyMemoryProjections(ctx.state, [envelope.event], LOCAL_OWNER_USER_ID, now);
-              ctx.broadcast([envelope]);
+              coalescer.pushText(ev.delta);
             } else if (ev.type === "thinking.delta") {
               if (!ev.delta) return;
               thinkingText += ev.delta;
               latestThinkingText = thinkingText;
+              coalescer.pushThinking(ev.delta);
+            } else if (ev.type === "tool.output_delta") {
+              coalescer.pushToolOutput(ev.callId, ev.delta, ev.stream ?? "stdout");
+            } else if (ev.type === "plan.updated") {
+              coalescer.flush();
+              planSteps = [...ev.steps];
+              latestPlanSteps = planSteps;
               const now = new Date().toISOString();
               const envelope = ctx.store.appendEphemeralEvent({
                 streamScope: `thread:${threadId}`,
                 actorId: LOCAL_OWNER_USER_ID,
-                causationKey: `thinking-${turnId}`,
+                causationKey: `plan-${turnId}`,
                 now,
                 event: {
-                  type: "turn.thinking_delta",
+                  type: "turn.plan_updated",
                   threadId,
                   turnId,
-                  deltaText: ev.delta,
+                  steps: planSteps,
                 },
               });
               applyMemoryProjections(ctx.state, [envelope.event], LOCAL_OWNER_USER_ID, now);
               ctx.broadcast([envelope]);
+            } else if (ev.type === "models.discovered") {
+              if (ev.models.length > 0) {
+                ctx.store.upsertAgentModelCatalog(
+                  turn.agentId,
+                  ev.models.map((m) => ({
+                    id: m.id,
+                    displayName: m.displayName,
+                    contextWindow: m.contextWindow,
+                    ...(m.isDefault ? { isDefault: true } : {}),
+                    ...(m.supportedReasoningEfforts
+                      ? { supportedReasoningEfforts: [...m.supportedReasoningEfforts] }
+                      : {}),
+                    ...(m.defaultReasoningEffort
+                      ? { defaultReasoningEffort: m.defaultReasoningEffort }
+                      : {}),
+                  })),
+                  ev.source,
+                );
+              }
             } else if (ev.type === "tool.started") {
               const now = new Date().toISOString();
               emitToolActivity(
@@ -509,11 +647,20 @@ export async function executeAgentRunJob(
             }
           },
           requestPermission: async (req: AgentPermissionRequest) => {
-            return approvalGate.requestApproval(ctx, threadId, turnId, req);
+            coalescer.flush();
+            return approvalGate.requestApproval(ctx, threadId, turnId, req, {
+              effectiveMode,
+              workspaceRoot: workspacePath,
+            });
+          },
+          requestQuestion: async (req: AgentQuestionRequest) => {
+            coalescer.flush();
+            return questionGate.requestQuestion(ctx, threadId, turnId, req);
           },
         },
       );
 
+      coalescer.dispose();
       ctx.state.activeTurnExecutions.delete(turnId);
       if (ctx.isClosed()) return;
 
@@ -531,30 +678,54 @@ export async function executeAgentRunJob(
         return;
       }
 
-      if (outcome.status === "rate_limited" && selectedAccount) {
+      if (outcome.status === "rate_limited") {
         const rateLimitNow = new Date().toISOString();
         const resetAt =
           outcome.rateLimitResetAt ?? new Date(Date.now() + 15 * 60 * 1000).toISOString();
-        ctx.accountPool.markRateLimited(selectedAccount.accountId, resetAt, rateLimitNow);
-        // 将 429 限流冷却状态持久化回 SQLite 并通过事件流同步至在线客户端
-        if (ctx.state.accounts.has(selectedAccount.accountId)) {
+        if (selectedAccount) {
+          ctx.accountPool.markRateLimited(selectedAccount.accountId, resetAt, rateLimitNow);
+          if (ctx.state.accounts.has(selectedAccount.accountId)) {
+            ctx.dispatchInternalCommand(
+              {
+                type: "account.update",
+                accountId: selectedAccount.accountId,
+                status: "cooldown",
+                cooldownUntil: resetAt,
+              },
+              `rate-limit-${selectedAccount.accountId}-${turnId}-${attempt}`,
+              rateLimitNow,
+            );
+          } else {
+            ctx.store.updateAccountStatus(selectedAccount.accountId, "cooldown", resetAt, rateLimitNow);
+          }
+          const nextAccount = ctx.accountPool.selectAccount(turn.agentId, null);
+          if (nextAccount && nextAccount.accountId !== selectedAccount.accountId && attempt === 0) {
+            selectedAccount = nextAccount;
+            continue;
+          }
+        }
+        // 全账号均进入冷却且存在合法的未来恢复时间戳（<= 24h）：切入 cooldown_waiting 并投递延迟续跑任务
+        const resetMs = Date.parse(resetAt);
+        const nowMs = Date.now();
+        if (
+          outcome.rateLimitResetAt &&
+          Number.isFinite(resetMs) &&
+          resetMs > nowMs &&
+          resetMs - nowMs <= 24 * 60 * 60 * 1000
+        ) {
           ctx.dispatchInternalCommand(
             {
-              type: "account.update",
-              accountId: selectedAccount.accountId,
-              status: "cooldown",
-              cooldownUntil: resetAt,
+              type: "turn.mark_cooldown_waiting",
+              threadId,
+              turnId,
+              resetAt,
+              reason: outcome.failureReason ?? "All accounts rate-limited; waiting for cooldown reset",
             },
-            `rate-limit-${selectedAccount.accountId}-${turnId}-${attempt}`,
+            `cooldown-wait-${turnId}-${resetAt}`,
             rateLimitNow,
           );
-        } else {
-          ctx.store.updateAccountStatus(selectedAccount.accountId, "cooldown", resetAt, rateLimitNow);
-        }
-        const nextAccount = ctx.accountPool.selectAccount(turn.agentId, null);
-        if (nextAccount && nextAccount.accountId !== selectedAccount.accountId && attempt === 0) {
-          selectedAccount = nextAccount;
-          continue;
+          ctx.store.completeReactorJob(job.jobId);
+          return;
         }
       }
 
@@ -634,9 +805,20 @@ export async function executeAgentRunJob(
             ...(finalizedToolActivities.length > 0
               ? { toolActivities: finalizedToolActivities }
               : {}),
+            ...(planSteps && planSteps.length > 0 ? { planSteps } : {}),
             ...(thinkingText ? { thinkingText } : {}),
           },
           `complete-${turnId}`,
+        );
+        notifyParentOfChildTurnSettled(
+          ctx,
+          threadId,
+          thread.title,
+          turn.agentId,
+          "completed",
+          outcome.answerText,
+          null,
+          filesChanged,
         );
       } else if (outcome.status === "cancelled") {
         ctx.dispatchInternalCommand(
@@ -647,6 +829,16 @@ export async function executeAgentRunJob(
             reason: outcome.failureReason ?? "Turn cancelled",
           },
           `cancel-${turnId}`,
+        );
+        notifyParentOfChildTurnSettled(
+          ctx,
+          threadId,
+          thread.title,
+          turn.agentId,
+          "cancelled",
+          outcome.answerText,
+          outcome.failureReason,
+          filesChanged,
         );
       } else {
         ctx.dispatchInternalCommand(
@@ -659,9 +851,20 @@ export async function executeAgentRunJob(
             ...(finalizedToolActivities.length > 0
               ? { toolActivities: finalizedToolActivities }
               : {}),
+            ...(planSteps && planSteps.length > 0 ? { planSteps } : {}),
             ...(thinkingText ? { thinkingText } : {}),
           },
           `fail-${turnId}`,
+        );
+        notifyParentOfChildTurnSettled(
+          ctx,
+          threadId,
+          thread.title,
+          turn.agentId,
+          "failed",
+          outcome.answerText,
+          outcome.failureReason,
+          filesChanged,
         );
       }
 
@@ -698,6 +901,7 @@ export async function executeAgentRunJob(
           ...(finalizedToolActivities.length > 0
             ? { toolActivities: finalizedToolActivities }
             : {}),
+          ...(latestPlanSteps && latestPlanSteps.length > 0 ? { planSteps: latestPlanSteps } : {}),
           ...(latestThinkingText ? { thinkingText: latestThinkingText } : {}),
         },
         `fail-exc-${turnId}`,
@@ -705,6 +909,9 @@ export async function executeAgentRunJob(
     }
     ctx.store.failReactorJob(job.jobId, message);
   } finally {
+    if (issuedMcpToken) {
+      ctx.revokeMcpSessionToken(issuedMcpToken);
+    }
     clearInterval(heartbeat);
   }
 }

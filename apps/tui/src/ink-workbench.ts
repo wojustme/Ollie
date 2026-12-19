@@ -23,6 +23,8 @@ import {
   TuiComposerBar,
   TuiDiffViewport,
   TuiHeaderBar,
+  TuiPlanBar,
+  TuiQuestionBanner,
   TuiThreadsSidebar,
 } from "./ink/views.ts";
 import { SLASH_COMMAND_COMPLETIONS } from "./slash-commands.ts";
@@ -323,13 +325,29 @@ function OllieInkApp({ session, client, options }: InkWorkbenchProps) {
       return;
     }
 
-    // 输入框为空且当前会话存在待审批记录时，支持单键 [Y]/[N] 快速放行或拒绝
-    if (input.length === 0 && (ch === "y" || ch === "Y" || ch === "n" || ch === "N")) {
-      const decisionKey = ch.toLowerCase() as "y" | "n";
+    // 输入框为空且当前会话存在待审批记录时，支持单键 [Y]/[A]/[N] 快速放行、记住或拒绝
+    if (
+      input.length === 0 &&
+      (ch === "y" || ch === "Y" || ch === "a" || ch === "A" || ch === "n" || ch === "N")
+    ) {
+      const decisionKey = ch.toLowerCase() as "y" | "a" | "n";
       if (session.handleApprovalHotkey(decisionKey)) {
         setStatusMessage(
-          decisionKey === "y" ? "Approved pending tool action." : "Denied pending tool action.",
+          decisionKey === "a"
+            ? "Approved & remembered pattern for this thread."
+            : decisionKey === "y"
+              ? "Approved pending tool action."
+              : "Denied pending tool action.",
         );
+        rerender();
+        return;
+      }
+    }
+
+    // 输入框为空且当前会话存在待回答提问时，支持数字键 1..9 快速选答
+    if (input.length === 0 && /^[1-9]$/.test(ch)) {
+      if (session.handleQuestionHotkey(Number.parseInt(ch, 10))) {
+        setStatusMessage(`Submitted option #${ch} for pending question.`);
         rerender();
         return;
       }
@@ -412,7 +430,11 @@ function OllieInkApp({ session, client, options }: InkWorkbenchProps) {
       )
     : [];
   const pendingApproval = session.getActiveThreadPendingApproval();
+  const pendingQuestion = session.getActiveThreadPendingQuestion();
   const latestTurn = turns[turns.length - 1];
+  const latestPlanSteps = latestTurn
+    ? session.store.planStepsByTurn.get(latestTurn.turnId) ?? latestTurn.planSteps ?? []
+    : [];
   const execModeBadge =
     latestTurn?.executionMode === "native_resume" ? "Native Resume" : "Platform Replay";
 
@@ -451,7 +473,9 @@ function OllieInkApp({ session, client, options }: InkWorkbenchProps) {
             scrollOffset: chatScrollOffset,
           }),
     ),
+    latestPlanSteps.length > 0 ? h(TuiPlanBar, { steps: latestPlanSteps }) : null,
     pendingApproval ? h(TuiApprovalBanner, { approval: pendingApproval }) : null,
+    pendingQuestion ? h(TuiQuestionBanner, { question: pendingQuestion }) : null,
     statusMessage ? h(Text, { color: "yellow" }, ` ${statusMessage}`) : null,
     h(TuiComposerBar, {
       input,

@@ -16,11 +16,13 @@ import type { AgentDriver } from "@ollie/agent-sdk";
 import {
   BUILTIN_AGENT_MANIFESTS,
   ByosAccountPool,
+  createCustomAgentDriver,
   createDefaultDriverRegistry,
 } from "@ollie/agents";
 import type { ChannelPlugin } from "@ollie/channel-sdk";
 import type {
   AgentId,
+  CustomAgentConfig,
   EventEnvelope,
   OllieCommand,
   RpcClientFrame,
@@ -29,11 +31,17 @@ import type {
 import { LOCAL_OWNER_USER_ID, SqliteStateStore } from "@ollie/storage";
 import { LocalGitWorkspaceEngine, type WorkspaceEngine } from "@ollie/workspace";
 import { resolveOllieHome } from "../home.ts";
+import {
+  handleMcpJsonRpcRequest,
+  McpSessionTokenRegistry,
+  type McpSessionScope,
+} from "../mcp/mcp-gateway.ts";
 import { executeAgentRunJob } from "./agent-runner.ts";
 import { ApprovalGate } from "./approval-gate.ts";
 import { executeCompactionJob } from "./compaction-worker.ts";
 import { enqueueStartupGitGcJobs, executeGitSnapshotJob } from "./git-gc-worker.ts";
 import { hydrateStateFromStorage } from "./projections.ts";
+import { QuestionGate } from "./question-gate.ts";
 import { handleRpcFrame } from "./rpc-handler.ts";
 import {
   createEmptyDaemonState,
@@ -58,6 +66,9 @@ export class OllieDaemon {
   private readonly subscribers = new Set<EventSubscriber>();
   private readonly state: DaemonState = createEmptyDaemonState();
   private readonly approvalGate = new ApprovalGate();
+  private readonly questionGate = new QuestionGate();
+  private readonly mcpTokens = new McpSessionTokenRegistry();
+  private mcpBaseUrl: string | null = null;
   private readonly workerId = `ollied-${randomUUID().slice(0, 8)}`;
   private readonly inflightJobs = new Set<Promise<void>>();
   private readonly runtimeCtx: DaemonRuntimeContext;
@@ -77,7 +88,16 @@ export class OllieDaemon {
     this.store = new SqliteStateStore(this.config.databasePath);
     this.workspace = deps?.workspace ?? new LocalGitWorkspaceEngine();
     this.accountPool = new ByosAccountPool();
-    this.drivers = deps?.drivers ?? createDefaultDriverRegistry();
+    this.drivers =
+      deps?.drivers ??
+      createDefaultDriverRegistry({
+        ...(this.config.poolIdleTimeoutMs !== undefined
+          ? { idleTimeoutMs: this.config.poolIdleTimeoutMs }
+          : {}),
+        ...(this.config.poolSilenceTimeoutMs !== undefined
+          ? { silenceTimeoutMs: this.config.poolSilenceTimeoutMs }
+          : {}),
+      });
 
     this.runtimeCtx = {
       config: this.config,
@@ -99,19 +119,44 @@ export class OllieDaemon {
       abortActiveTurnExecution: (turnId) => this.abortActiveTurnExecution(turnId),
       abortActiveTurnExecutionsForThread: (threadId) =>
         this.abortActiveTurnExecutionsForThread(threadId),
+      getMcpBaseUrl: () => this.mcpBaseUrl,
+      issueMcpSessionToken: (scope) => this.mcpTokens.issue(scope),
+      revokeMcpSessionToken: (token) => this.mcpTokens.revoke(token),
+      registerCustomAgentDriver: (cfg) => this.registerCustomAgentDriver(cfg),
+      unregisterCustomAgentDriver: (agentId) => this.unregisterCustomAgentDriver(agentId),
     };
 
     if (this.config.mode === "local_solo") {
       this.store.ensureLocalOwner();
     }
 
-    const nextApprovalSeq = hydrateStateFromStorage(
+    const hydratedSeqs = hydrateStateFromStorage(
       this.store,
       this.state,
       100,
       this.accountPool,
     );
-    this.approvalGate.setNextShortCodeSeq(nextApprovalSeq);
+    this.approvalGate.setNextShortCodeSeq(hydratedSeqs.nextApprovalSeq);
+    this.questionGate.setNextShortCodeSeq(hydratedSeqs.nextQuestionSeq);
+
+    // 注册配置文件与 SQLite 中持久化的自定义本地 ACP / Stdio Agent
+    for (const cfg of this.config.customAgents ?? []) {
+      if (!this.state.customAgents.has(cfg.agentId)) {
+        this.state.customAgents.set(cfg.agentId, cfg);
+      }
+    }
+    for (const cfg of this.state.customAgents.values()) {
+      this.registerCustomAgentDriver(cfg);
+    }
+
+    // 使用上次会话被动学到的模型目录预热各 Agent 驱动缓存
+    for (const cached of this.store.listAgentModelCatalogs()) {
+      const driver = this.drivers.get(cached.agentId);
+      if (driver?.setCachedModels && cached.models.length > 0) {
+        driver.setCachedModels(cached.models);
+      }
+    }
+
     this.recoverInterruptedRuns();
     enqueueStartupGitGcJobs(this.runtimeCtx);
 
@@ -152,9 +197,58 @@ export class OllieDaemon {
     this.state.channelPlugins.set(botId, plugin);
   }
 
-  /** 返回当前支持的内置 CLI Agent 清单列表 */
+  /** 设置本机回环 MCP 服务基地址（由 `OllieHttpServer.listen()` 注入） */
+  setMcpBaseUrl(baseUrl: string | null): void {
+    this.mcpBaseUrl = baseUrl;
+  }
+
+  /** 校验短期会话 Bearer 令牌并返回对应 MCP 作用域 */
+  verifyMcpToken(token: string | null | undefined): McpSessionScope | null {
+    return this.mcpTokens.verify(token);
+  }
+
+  /** 处理来自 `POST /v2/mcp` 的单条 MCP JSON-RPC 2.0 请求 */
+  async handleMcpRequest(scope: McpSessionScope, body: unknown): Promise<Record<string, unknown> | null> {
+    return handleMcpJsonRpcRequest(this.runtimeCtx, scope, body);
+  }
+
+  private registerCustomAgentDriver(cfg: CustomAgentConfig): void {
+    try {
+      const driver = createCustomAgentDriver(cfg, {
+        ...(this.config.poolIdleTimeoutMs !== undefined
+          ? { idleTimeoutMs: this.config.poolIdleTimeoutMs }
+          : {}),
+        ...(this.config.poolSilenceTimeoutMs !== undefined
+          ? { silenceTimeoutMs: this.config.poolSilenceTimeoutMs }
+          : {}),
+      });
+      if (cfg.models && cfg.models.length > 0) {
+        driver.setCachedModels(
+          cfg.models.map((m, idx) => ({
+            id: m.id,
+            displayName: m.displayName,
+            contextWindow: m.contextWindow ?? null,
+            ...(idx === 0 || m.id === cfg.defaultModel ? { isDefault: true } : {}),
+          })),
+        );
+      }
+      this.drivers.set(driver.manifest.id, driver);
+    } catch {
+      // 忽略无效自定义 Agent 配置，避免影响内置 Agent 启动
+    }
+  }
+
+  private unregisterCustomAgentDriver(agentId: string): void {
+    const driver = this.drivers.get(agentId);
+    if (driver?.manifest.custom) {
+      void driver.shutdown?.();
+      this.drivers.delete(agentId);
+    }
+  }
+
+  /** 返回当前支持的全部 CLI Agent 清单列表（内置 + 自定义） */
   listSupportedAgents() {
-    return Object.values(BUILTIN_AGENT_MANIFESTS);
+    return [...this.drivers.values()].map((d) => d.manifest);
   }
 
   /** 返回 `/healthz` 健康检查与全局运行指标快照 */
@@ -173,8 +267,10 @@ export class OllieDaemon {
       accountsCount: this.state.accounts.size,
       runningTurns,
       pendingApprovals: this.state.pendingApprovals.size,
+      pendingQuestions: this.state.pendingQuestions.size,
+      customAgentsCount: this.state.customAgents.size,
       reactorRunning: this.reactorRunning,
-      supportedAgents: Object.keys(BUILTIN_AGENT_MANIFESTS),
+      supportedAgents: [...this.drivers.keys()],
     };
   }
 
@@ -229,7 +325,7 @@ export class OllieDaemon {
           ? executeCompactionJob(this.runtimeCtx, job)
           : job.queueKind === "git_snapshot"
             ? executeGitSnapshotJob(this.runtimeCtx, job)
-            : executeAgentRunJob(this.runtimeCtx, this.approvalGate, job)
+            : executeAgentRunJob(this.runtimeCtx, this.approvalGate, this.questionGate, job)
       ).finally(() => {
         this.inflightJobs.delete(runPromise);
         if (this.reactorRunning && !this.closed) {
@@ -254,7 +350,7 @@ export class OllieDaemon {
     emitToClient: (serverFrame: RpcServerFrame) => void,
     now = new Date().toISOString(),
   ): void {
-    handleRpcFrame(this.runtimeCtx, this.approvalGate, frame, emitToClient, now);
+    handleRpcFrame(this.runtimeCtx, this.approvalGate, this.questionGate, frame, emitToClient, now);
   }
 
   private dispatchInternalCommand(
@@ -309,6 +405,8 @@ export class OllieDaemon {
     this.closed = true;
     this.stopReactor();
     this.approvalGate.shutdownAll();
+    this.questionGate.shutdownAll();
+    this.mcpTokens.clear();
     for (const driver of this.drivers.values()) {
       void driver.shutdown?.();
     }

@@ -10,16 +10,18 @@
  *    上下文占比、`上下文 ↗` 详情浮层及 `···` 溢出菜单（含回滚到此轮与重试此轮）。
  */
 
-import type {
-  CompactionCheckpointRecord,
-  ThreadRecord,
-  TurnArtifactFootprint,
-  TurnRecord,
-  TurnToolActivity,
+import {
+  normalizeAgentExecutionMode,
+  type CompactionCheckpointRecord,
+  type ThreadRecord,
+  type TurnArtifactFootprint,
+  type TurnRecord,
+  type TurnToolActivity,
 } from "@ollie/contracts";
 import {
   AgentAvatar,
   MarkdownContent,
+  SparklesIcon,
   TurnAttachmentList,
   TurnFooterBar,
   TurnFootprintPill,
@@ -47,6 +49,8 @@ export interface ConversationPaneProps {
   onRetryTurn: (turn: TurnRecord) => void;
   /** 从足迹胶囊点击变更文件时直跳该轮次该文件的 Git Diff 视图。 */
   onInspectTurnFileDiff?: (turnSeq: number, filePath: string) => void;
+  /** 一键从 Plan 规划结果恢复并执行实施（恢复 previousBuildMode）。 */
+  onExecutePlan?: (turn: TurnRecord) => void;
 }
 
 export function ConversationPane({
@@ -61,6 +65,7 @@ export function ConversationPane({
   onRollback,
   onRetryTurn,
   onInspectTurnFileDiff,
+  onExecutePlan,
 }: ConversationPaneProps) {
   const isThreadIdle = !activeThread?.runningTurnId;
 
@@ -80,8 +85,13 @@ export function ConversationPane({
         const isTurnActive =
           turn.state === "running" ||
           turn.state === "queued" ||
-          turn.state === "awaiting_approval";
+          turn.state === "awaiting_approval" ||
+          turn.state === "awaiting_question" ||
+          turn.state === "cooldown_waiting";
         const isTurnError = turn.state === "failed" || turn.state === "cancelled";
+        const isCompletedPlanTurn =
+          turn.state === "completed" &&
+          normalizeAgentExecutionMode(turn.agentMode, "supervised") === "plan";
 
         return (
           <article key={turn.turnId} className="turn-block" data-status={turn.state}>
@@ -156,7 +166,11 @@ export function ConversationPane({
                     <span>
                       {turn.state === "awaiting_approval"
                         ? "等待权限审批…"
-                        : `正在等待 ${agentDisplay} 响应…`}
+                        : turn.state === "awaiting_question"
+                          ? "等待补充回答…"
+                          : turn.state === "cooldown_waiting"
+                            ? `触发限流，将于 ${turn.cooldownResetAt ? new Date(turn.cooldownResetAt).toLocaleTimeString() : "稍后"} 自动续跑…`
+                            : `正在等待 ${agentDisplay} 响应…`}
                     </span>
                   </div>
                 ) : null}
@@ -180,6 +194,23 @@ export function ConversationPane({
                       : undefined
                   }
                 />
+
+                {isCompletedPlanTurn && isThreadIdle && onExecutePlan && (
+                  <div className="execute-plan-cta-bar">
+                    <span className="execute-plan-cta-copy">
+                      Plan ready — switch back to{" "}
+                      <strong>{activeThread?.previousBuildMode ?? "supervised"}</strong> and execute?
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => onExecutePlan(turn)}
+                    >
+                      <SparklesIcon size={13} />
+                      <span>Execute Plan</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* 区域 3：底部通栏（复制、重试、耗时、Token 消耗、上下文占比与更多菜单） */}

@@ -8,6 +8,7 @@ import {
   BUILTIN_AGENT_MANIFESTS,
   BUILTIN_AGENT_MODELS,
   BUILTIN_AGENT_MODES,
+  DSH_HEADLESS_COMMAND,
   buildClaudeSpawnArgs,
   buildDshSpawnArgs,
   buildPromptWithContext,
@@ -108,7 +109,7 @@ test("buildSanitizedAgentEnv enforces strict allowlists for Claude, Traex, and D
   );
   assert.equal(claudeEnv.ANTHROPIC_API_KEY, "sk-ant-test");
   assert.equal(claudeEnv.CLAUDE_CONFIG_DIR, "/tmp/ollie-byos/claude/acc_1");
-  assert.equal(claudeEnv.HOME, "/tmp/ollie-byos/claude/acc_1");
+  assert.equal(claudeEnv.HOME, "/Users/alice");
   assert.equal(claudeEnv.OPENAI_API_KEY, undefined);
   assert.equal(claudeEnv.FEISHU_APP_SECRET, undefined);
 
@@ -178,7 +179,7 @@ test("buildPromptWithContext and CLI spawn args include mounted attachment paths
     "/tmp/ollie/mounted-attachments/t1",
   ]);
 
-  const dshArgs = buildDshSpawnArgs(BUILTIN_AGENT_MANIFESTS.dsh.command, "dsh-sess-42", {
+  const dshArgs = buildDshSpawnArgs(DSH_HEADLESS_COMMAND, "dsh-sess-42", {
     turnId: "t1",
     promptText: "Review",
     modelId: "deepseek-flash",
@@ -472,6 +473,7 @@ test("CliProcessAgentDriver correlates Claude stream-json tool_use/tool_result, 
   const driver = new CliProcessAgentDriver({
     ...BUILTIN_AGENT_MANIFESTS.claude,
     command: [process.execPath, "-e", mockClaudeScript],
+    protocol: "generic-stdio",
   });
 
   const sessionRef = await driver.ensureSession(null, {

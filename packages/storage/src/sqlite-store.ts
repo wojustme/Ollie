@@ -14,6 +14,7 @@ import type {
   AgentId,
   ApprovalRecord,
   CompactionCheckpointRecord,
+  CustomAgentConfig,
   DomainEvent,
   EventEnvelope,
   ProjectRecord,
@@ -24,6 +25,7 @@ import type {
   ThreadSearchHit,
   TurnArtifactFootprint,
   TurnRecord,
+  UserQuestionRecord,
   UserRecord,
   WorktreeRecord,
 } from "@ollie/contracts";
@@ -35,10 +37,19 @@ import {
   upsertAccount,
 } from "./repositories/account-repo.ts";
 import {
+  deleteCustomAgent,
+  listAgentModelCatalogs,
+  listCustomAgents,
+  upsertAgentModelCatalog,
+  upsertCustomAgent,
+  type CachedModelCatalogRecord,
+} from "./repositories/custom-agent-repo.ts";
+import {
   appendEphemeralEvent,
   commitDecision,
   ensureLocalOwner,
   getCurrentSeq,
+  pruneTurnEphemeralEvents,
   readEventsAfter,
   type AtomicDecisionCommitResult,
   type AtomicDecisionInput,
@@ -60,17 +71,24 @@ import {
   recoverStaleLeasedJobs,
   renewReactorLease,
 } from "./repositories/reactor-queue.ts";
-import { deleteThread, listThreads, searchThreads, upsertThread } from "./repositories/thread-repo.ts";
+import {
+  deleteThread,
+  listThreads,
+  searchThreads,
+  upsertThread,
+} from "./repositories/thread-repo.ts";
 import {
   listActiveCheckpoints,
   listAllFootprints,
   listAllTurns,
   listPendingApprovals,
+  listPendingQuestions,
   listTurnsByThread,
   supersedeCheckpoints,
   upsertApproval,
   upsertCheckpoint,
   upsertFootprint,
+  upsertQuestion,
   upsertTurn,
 } from "./repositories/turn-repo.ts";
 import { configureSqlitePragmas } from "./schema/baseline.ts";
@@ -123,6 +141,11 @@ export class SqliteStateStore {
   /** 读取 `seq > afterSeq` 的增量事件，支撑 WebSocket 重连零丢失对账。 */
   readEventsAfter(afterSeq: number, limit = 500): EventEnvelope[] {
     return readEventsAfter(this.db, afterSeq, limit);
+  }
+
+  /** 清理已完成/失败/取消轮次的临时流式增量事件行，防止撑爆重连窗口。 */
+  pruneTurnEphemeralEvents(turnId: string, db: DatabaseSync = this.db): number {
+    return pruneTurnEphemeralEvents(db, turnId);
   }
 
   // ---------------------------------------------------------------------------
@@ -251,6 +274,50 @@ export class SqliteStateStore {
   /** 加载所有处于待审批态（`pending`）的审批单。 */
   listPendingApprovals(): ApprovalRecord[] {
     return listPendingApprovals(this.db);
+  }
+
+  /** 新增或更新结构化用户追问投影记录。 */
+  upsertQuestion(question: UserQuestionRecord, db: DatabaseSync = this.db): void {
+    upsertQuestion(db, question);
+  }
+
+  /** 加载所有待作答的结构化用户追问。 */
+  listPendingQuestions(): UserQuestionRecord[] {
+    return listPendingQuestions(this.db);
+  }
+
+  /** 注册或更新自定义本地 Agent 配置。 */
+  upsertCustomAgent(
+    agent: CustomAgentConfig,
+    updatedAt = new Date().toISOString(),
+    db: DatabaseSync = this.db,
+  ): void {
+    upsertCustomAgent(db, agent, updatedAt);
+  }
+
+  /** 列出已持久化的自定义本地 Agent 配置。 */
+  listCustomAgents(): CustomAgentConfig[] {
+    return listCustomAgents(this.db);
+  }
+
+  /** 移除自定义本地 Agent 配置。 */
+  deleteCustomAgent(agentId: string, db: DatabaseSync = this.db): boolean {
+    return deleteCustomAgent(db, agentId);
+  }
+
+  /** 持久化被动式会话学习到的 Agent 模型目录缓存。 */
+  upsertAgentModelCatalog(
+    agentId: string,
+    models: CachedModelCatalogRecord["models"],
+    updatedAt = new Date().toISOString(),
+    db: DatabaseSync = this.db,
+  ): void {
+    upsertAgentModelCatalog(db, agentId, models, updatedAt);
+  }
+
+  /** 加载已持久化的 Agent 动态模型目录缓存。 */
+  listAgentModelCatalogs(): CachedModelCatalogRecord[] {
+    return listAgentModelCatalogs(this.db);
   }
 
   /** 新增或更新 Cold L1 历史摘要检查点。 */

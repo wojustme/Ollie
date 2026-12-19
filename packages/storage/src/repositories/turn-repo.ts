@@ -13,13 +13,18 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
   AmbientMessage,
+  ApprovalOption,
   ApprovalRecord,
   CompactionCheckpointRecord,
+  DecisionSurface,
   TokenUsage,
   TurnArtifactFootprint,
   TurnAttachmentRef,
+  TurnPlanStep,
   TurnRecord,
   TurnToolActivity,
+  UserQuestionItem,
+  UserQuestionRecord,
 } from "@ollie/contracts";
 
 /** SQLite `turns` 表原始行结构。 */
@@ -40,6 +45,8 @@ type TurnRow = {
   ambient_json: string;
   attachments_json: string | null;
   tool_activities_json: string | null;
+  plan_steps_json: string | null;
+  cooldown_reset_at: string | null;
   thinking_text: string | null;
   answer_text: string;
   pre_git_ref: string | null;
@@ -56,6 +63,7 @@ const TURN_SELECT_COLUMNS = `
   turn_id, thread_id, parent_turn_id, seq, state, agent_id, account_id, model_id,
   reasoning_effort, agent_mode,
   execution_mode, prompt_text, steering_json, ambient_json, attachments_json, tool_activities_json,
+  plan_steps_json, cooldown_reset_at,
   thinking_text, answer_text, pre_git_ref, post_git_ref, usage_json, failure_reason,
   created_by, created_at, started_at, completed_at
 `;
@@ -64,6 +72,7 @@ const TURN_SELECT_COLUMNS = `
 function mapTurnRow(r: TurnRow): TurnRecord {
   const attachments = JSON.parse(r.attachments_json || "[]") as TurnAttachmentRef[];
   const toolActivities = JSON.parse(r.tool_activities_json || "[]") as TurnToolActivity[];
+  const planSteps = JSON.parse(r.plan_steps_json || "[]") as TurnPlanStep[];
   return {
     turnId: r.turn_id,
     threadId: r.thread_id,
@@ -81,6 +90,8 @@ function mapTurnRow(r: TurnRow): TurnRecord {
     ambientMessages: JSON.parse(r.ambient_json) as AmbientMessage[],
     attachments,
     toolActivities,
+    ...(planSteps.length > 0 ? { planSteps } : {}),
+    ...(r.cooldown_reset_at ? { cooldownResetAt: r.cooldown_reset_at } : {}),
     thinkingText: r.thinking_text ?? "",
     answerText: r.answer_text,
     preGitRef: r.pre_git_ref,
@@ -94,15 +105,16 @@ function mapTurnRow(r: TurnRow): TurnRecord {
   };
 }
 
-/** 新增或按 `turn_id` 幂等更新对话轮次投影（完整持久化附件、工具活动与思考过程）。 */
+/** 新增或按 `turn_id` 幂等更新对话轮次投影（完整持久化附件、工具活动、计划步骤与思考过程）。 */
 export function upsertTurn(db: DatabaseSync, turn: TurnRecord): void {
   db.prepare(
     `INSERT INTO turns (
       turn_id, thread_id, parent_turn_id, seq, state, agent_id, account_id, model_id,
       reasoning_effort, agent_mode,
       execution_mode, prompt_text, steering_json, ambient_json, attachments_json, tool_activities_json,
+      plan_steps_json, cooldown_reset_at,
       thinking_text, answer_text, pre_git_ref, post_git_ref, usage_json, failure_reason, created_by, created_at, started_at, completed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(turn_id) DO UPDATE SET
       state = excluded.state,
       account_id = excluded.account_id,
@@ -112,6 +124,8 @@ export function upsertTurn(db: DatabaseSync, turn: TurnRecord): void {
       steering_json = excluded.steering_json,
       attachments_json = excluded.attachments_json,
       tool_activities_json = excluded.tool_activities_json,
+      plan_steps_json = excluded.plan_steps_json,
+      cooldown_reset_at = excluded.cooldown_reset_at,
       thinking_text = excluded.thinking_text,
       answer_text = excluded.answer_text,
       pre_git_ref = excluded.pre_git_ref,
@@ -137,6 +151,8 @@ export function upsertTurn(db: DatabaseSync, turn: TurnRecord): void {
     JSON.stringify(turn.ambientMessages),
     JSON.stringify(turn.attachments ?? []),
     JSON.stringify(turn.toolActivities ?? []),
+    JSON.stringify(turn.planSteps ?? []),
+    turn.cooldownResetAt ?? null,
     turn.thinkingText ?? "",
     turn.answerText,
     turn.preGitRef,
@@ -214,13 +230,14 @@ export function upsertApproval(db: DatabaseSync, approval: ApprovalRecord): void
   db.prepare(
     `INSERT INTO approvals (
       approval_id, short_code, thread_id, turn_id, tool_name, target_summary, risk_detail_json,
-      status, decided_by, decision_surface, decision_reason, expires_at, created_at, decided_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      options_json, status, decided_by, decision_surface, decision_reason, selected_option_id, expires_at, created_at, decided_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(approval_id) DO UPDATE SET
       status = excluded.status,
       decided_by = excluded.decided_by,
       decision_surface = excluded.decision_surface,
       decision_reason = excluded.decision_reason,
+      selected_option_id = excluded.selected_option_id,
       decided_at = excluded.decided_at`,
   ).run(
     approval.approvalId,
@@ -230,10 +247,12 @@ export function upsertApproval(db: DatabaseSync, approval: ApprovalRecord): void
     approval.toolName,
     approval.targetSummary,
     JSON.stringify(approval.riskDetail),
+    JSON.stringify(approval.options ?? []),
     approval.status,
     approval.decidedBy,
     approval.decisionSurface,
     approval.decisionReason,
+    approval.selectedOptionId ?? null,
     approval.expiresAt,
     approval.createdAt,
     approval.decidedAt,
@@ -245,7 +264,7 @@ export function listPendingApprovals(db: DatabaseSync): ApprovalRecord[] {
   const rows = db
     .prepare(
       `SELECT approval_id, short_code, thread_id, turn_id, tool_name, target_summary, risk_detail_json,
-              status, decided_by, decision_surface, decision_reason, expires_at, created_at, decided_at
+              options_json, status, decided_by, decision_surface, decision_reason, selected_option_id, expires_at, created_at, decided_at
        FROM approvals WHERE status = 'pending' ORDER BY created_at ASC`,
     )
     .all() as {
@@ -256,30 +275,110 @@ export function listPendingApprovals(db: DatabaseSync): ApprovalRecord[] {
     tool_name: string;
     target_summary: string;
     risk_detail_json: string;
+    options_json: string | null;
     status: ApprovalRecord["status"];
     decided_by: string | null;
     decision_surface: ApprovalRecord["decisionSurface"];
     decision_reason: string | null;
+    selected_option_id: string | null;
     expires_at: string;
     created_at: string;
     decided_at: string | null;
   }[];
 
+  return rows.map((r) => {
+    const options = JSON.parse(r.options_json || "[]") as ApprovalOption[];
+    return {
+      approvalId: r.approval_id,
+      shortCode: r.short_code,
+      threadId: r.thread_id,
+      turnId: r.turn_id,
+      toolName: r.tool_name,
+      targetSummary: r.target_summary,
+      riskDetail: JSON.parse(r.risk_detail_json) as Record<string, unknown>,
+      ...(options.length > 0 ? { options } : {}),
+      status: r.status,
+      decidedBy: r.decided_by,
+      decisionSurface: r.decision_surface,
+      decisionReason: r.decision_reason,
+      selectedOptionId: r.selected_option_id ?? null,
+      expiresAt: r.expires_at,
+      createdAt: r.created_at,
+      decidedAt: r.decided_at,
+    };
+  });
+}
+
+/** 新增或更新结构化用户追问投影记录。 */
+export function upsertQuestion(db: DatabaseSync, question: UserQuestionRecord): void {
+  db.prepare(
+    `INSERT INTO questions (
+      question_id, short_code, thread_id, turn_id, title, questions_json,
+      status, answers_json, answered_by, decision_surface, expires_at, created_at, answered_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(question_id) DO UPDATE SET
+      status = excluded.status,
+      answers_json = excluded.answers_json,
+      answered_by = excluded.answered_by,
+      decision_surface = excluded.decision_surface,
+      answered_at = excluded.answered_at`,
+  ).run(
+    question.questionId,
+    question.shortCode,
+    question.threadId,
+    question.turnId,
+    question.title ?? null,
+    JSON.stringify(question.questions),
+    question.status,
+    question.answers ? JSON.stringify(question.answers) : null,
+    question.answeredBy ?? null,
+    question.decisionSurface ?? null,
+    question.expiresAt,
+    question.createdAt,
+    question.answeredAt ?? null,
+  );
+}
+
+/** 按创建时间升序加载所有待作答的结构化用户追问。 */
+export function listPendingQuestions(db: DatabaseSync): UserQuestionRecord[] {
+  const rows = db
+    .prepare(
+      `SELECT question_id, short_code, thread_id, turn_id, title, questions_json,
+              status, answers_json, answered_by, decision_surface, expires_at, created_at, answered_at
+       FROM questions WHERE status = 'pending' ORDER BY created_at ASC`,
+    )
+    .all() as {
+    question_id: string;
+    short_code: string;
+    thread_id: string;
+    turn_id: string;
+    title: string | null;
+    questions_json: string;
+    status: UserQuestionRecord["status"];
+    answers_json: string | null;
+    answered_by: string | null;
+    decision_surface: DecisionSurface | null;
+    expires_at: string;
+    created_at: string;
+    answered_at: string | null;
+  }[];
+
   return rows.map((r) => ({
-    approvalId: r.approval_id,
+    questionId: r.question_id,
     shortCode: r.short_code,
     threadId: r.thread_id,
     turnId: r.turn_id,
-    toolName: r.tool_name,
-    targetSummary: r.target_summary,
-    riskDetail: JSON.parse(r.risk_detail_json) as Record<string, unknown>,
+    ...(r.title ? { title: r.title } : {}),
+    questions: JSON.parse(r.questions_json) as UserQuestionItem[],
     status: r.status,
-    decidedBy: r.decided_by,
+    answers: r.answers_json
+      ? (JSON.parse(r.answers_json) as Record<string, string | string[]>)
+      : null,
+    answeredBy: r.answered_by,
     decisionSurface: r.decision_surface,
-    decisionReason: r.decision_reason,
     expiresAt: r.expires_at,
     createdAt: r.created_at,
-    decidedAt: r.decided_at,
+    answeredAt: r.answered_at,
   }));
 }
 

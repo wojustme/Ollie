@@ -59,3 +59,12 @@ export {
   sniffBlobContentType,
   type OllieHttpServerOptions,
 } from "./server.ts";
+export {
+  handleMcpJsonRpcRequest,
+  McpSessionTokenRegistry,
+  type McpSessionScope,
+} from "./mcp/mcp-gateway.ts";
+export { runMcpStdioBridge } from "./mcp/stdio-bridge.ts";
+export { isPathConfinedToWorkspace } from "./daemon/approval-gate.ts";
+export { QuestionGate } from "./daemon/question-gate.ts";
+export { TurnStreamCoalescer } from "./daemon/stream-coalescer.ts";

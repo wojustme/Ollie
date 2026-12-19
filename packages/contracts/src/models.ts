@@ -14,8 +14,150 @@ export const BUILTIN_AGENT_IDS = ["codex", "claude", "traex", "antigravity", "ds
 /** 内置 CLI Agent ID 联合类型。 */
 export type BuiltinAgentId = (typeof BUILTIN_AGENT_IDS)[number];
 
-/** 可扩展 Agent 标识符：在 5 款内置 Agent 基础上允许第三方插件注册自定义 ID。 */
+/** 可扩展 Agent 标识符：在 5 款内置 Agent 基础上允许第三方插件或本地 ACP 配置注册自定义 ID。 */
 export type AgentId = BuiltinAgentId | (string & {});
+
+/** CLI Agent 底层传输协议类型（解耦协议实现与 Agent ID 硬编码分支）。 */
+export type AgentProtocolKind =
+  | "codex-app-server"
+  | "claude-stream-json"
+  | "acp"
+  | "dsh-headless"
+  | "generic-stdio";
+
+/** 全平台统一四档执行模式（严格有序：`plan < supervised < accept_edits < auto`）。 */
+export const AGENT_EXECUTION_MODES = ["plan", "supervised", "accept_edits", "auto"] as const;
+
+/** 面向用户与跨 Agent 统一的执行模式联合类型。 */
+export type AgentExecutionMode = (typeof AGENT_EXECUTION_MODES)[number];
+
+/** 非只读的执行态档位集合（用于在退出 `plan` 时恢复此前执行模式）。 */
+export type AgentBuildExecutionMode = Exclude<AgentExecutionMode, "plan">;
+
+/** 统一四档执行模式描述元信息（供 Web / Desktop / TUI 全三端共享渲染）。 */
+export interface UnifiedExecutionModeDescriptor {
+  readonly id: AgentExecutionMode;
+  readonly displayName: string;
+  readonly description: string;
+  readonly isDefault?: boolean;
+}
+
+/** 全平台所有 Agent 共享的唯一标准四档 Execution Mode 列表。 */
+export const UNIFIED_AGENT_EXECUTION_MODES: readonly UnifiedExecutionModeDescriptor[] = [
+  {
+    id: "plan",
+    displayName: "Plan",
+    description: "Read-only research and structured planning without editing files",
+  },
+  {
+    id: "supervised",
+    displayName: "Supervised",
+    description: "Ask for approval before editing files or running commands",
+    isDefault: true,
+  },
+  {
+    id: "accept_edits",
+    displayName: "Accept Edits",
+    description: "Auto-approve workspace file edits; still ask before shell commands",
+  },
+  {
+    id: "auto",
+    displayName: "Auto",
+    description: "Auto-approve edits and routine commands inside the current workspace",
+  },
+] as const;
+
+const EXECUTION_MODE_RANK: Readonly<Record<AgentExecutionMode, number>> = {
+  plan: 0,
+  supervised: 1,
+  accept_edits: 2,
+  auto: 3,
+};
+
+/** 返回统一执行模式的权限等级序数（`0 = plan` .. `3 = auto`）。 */
+export function executionModeRank(mode: AgentExecutionMode): number {
+  return EXECUTION_MODE_RANK[mode];
+}
+
+/**
+ * 将历史或异构模式字符串规范化为统一四档 {@link AgentExecutionMode}。
+ *
+ * 兼容历史持久化值：
+ * - `plan` / `read-only` / `readonly` -> `plan`
+ * - `supervised` / `default` / `on_request` / `strict` / `manual` / `ask` -> `supervised`
+ * - `accept_edits` / `acceptEdits` / `accept-edits` / `workspace-write` -> `accept_edits`
+ * - `auto` / `workspace_auto` / `full-access` / `full_access` / `yolo` -> `auto`
+ */
+export function normalizeAgentExecutionMode(
+  raw: string | null | undefined,
+  fallback: AgentExecutionMode = "supervised",
+): AgentExecutionMode {
+  if (!raw) return fallback;
+  const key = raw.trim().toLowerCase();
+  if (!key) return fallback;
+  switch (key) {
+    case "plan":
+    case "read-only":
+    case "readonly":
+      return "plan";
+    case "supervised":
+    case "default":
+    case "on_request":
+    case "strict":
+    case "manual":
+    case "ask":
+    case "approval-required":
+      return "supervised";
+    case "accept_edits":
+    case "acceptedits":
+    case "accept-edits":
+    case "auto-accept-edits":
+    case "workspace-write":
+      return "accept_edits";
+    case "auto":
+    case "workspace_auto":
+    case "full-access":
+    case "full_access":
+    case "full_auto":
+    case "yolo":
+      return "auto";
+    default:
+      return fallback;
+  }
+}
+
+/** 将请求执行模式裁剪到不超过给定上限 `ceiling`（`ceiling` 为空时不限制）。 */
+export function clampExecutionModeToCeiling(
+  requested: AgentExecutionMode,
+  ceiling: AgentExecutionMode | null | undefined,
+): AgentExecutionMode {
+  if (!ceiling) return requested;
+  return executionModeRank(requested) <= executionModeRank(ceiling) ? requested : ceiling;
+}
+
+/** 将统一执行模式映射回旧版 `ApprovalPolicy` 字段，保证存量读方与旧测试向后兼容。 */
+export function executionModeToLegacyApprovalPolicy(mode: AgentExecutionMode): ApprovalPolicy {
+  switch (mode) {
+    case "plan":
+      return "strict";
+    case "supervised":
+    case "accept_edits":
+      return "on_request";
+    case "auto":
+      return "workspace_auto";
+  }
+}
+
+/** 从项目记录解析有效默认执行模式（优先 `defaultExecutionMode`，平滑回落旧 `approvalPolicy`）。 */
+export function resolveProjectDefaultExecutionMode(
+  project: Pick<ProjectRecord, "defaultExecutionMode" | "approvalPolicy" | "maxExecutionMode"> | null | undefined,
+): AgentExecutionMode {
+  if (!project) return "supervised";
+  const base = project.defaultExecutionMode
+    ? normalizeAgentExecutionMode(project.defaultExecutionMode)
+    : normalizeAgentExecutionMode(project.approvalPolicy);
+  return clampExecutionModeToCeiling(base, project.maxExecutionMode ?? null);
+}
 
 /** Phase 2 预留的多 Bot IM 平台标识列表。 */
 export const BOT_PLATFORMS = ["feishu", "dingtalk", "wecom"] as const;
@@ -69,7 +211,13 @@ export const TERMINAL_TURN_STATES = ["completed", "failed", "cancelled", "discar
 export type TerminalTurnState = (typeof TERMINAL_TURN_STATES)[number];
 
 /** 轮次完整生命周期状态机。 */
-export type TurnState = "queued" | "running" | "awaiting_approval" | TerminalTurnState;
+export type TurnState =
+  | "queued"
+  | "running"
+  | "awaiting_approval"
+  | "awaiting_question"
+  | "cooldown_waiting"
+  | TerminalTurnState;
 
 /**
  * Queue-Backed Reactor 异步任务队列分类（参见 `docs/02-storage-and-event-engine.md`）：
@@ -187,7 +335,12 @@ export interface ProjectRecord {
   worktreePolicy: WorktreePolicy;
   defaultAgent: AgentId;
   defaultModel: string;
+  /** 兼容旧版审批策略字段（新建/更新项目时由 `defaultExecutionMode` 自动双向同步）。 */
   approvalPolicy: ApprovalPolicy;
+  /** 项目级默认统一四档执行模式（新建会话默认继承，缺省时从 `approvalPolicy` 平滑推导）。 */
+  defaultExecutionMode?: AgentExecutionMode;
+  /** 可选：项目允许的最高执行模式上限（同时约束会话手动切换与子 Agent 委派上限）。 */
+  maxExecutionMode?: AgentExecutionMode | null;
   systemPrompt: string;
   compaction: CompactionPolicy;
   /** 可选：用于 Phase 2 外部 IM 值班群自动认领项目的群名正则列表。 */
@@ -233,7 +386,16 @@ export interface ThreadRecord {
   preferredAgent: AgentId;
   preferredModel: string;
   preferredReasoningEffort?: string | null;
-  preferredAgentMode?: string | null;
+  /** 会话级统一四档执行模式（`plan` | `supervised` | `accept_edits` | `auto`；兼容旧字符串归一化）。 */
+  preferredAgentMode?: AgentExecutionMode | string | null;
+  /** 切入 `plan` 模式前所处的执行档位，用于「Execute Plan」一键恢复执行态。 */
+  previousBuildMode?: AgentBuildExecutionMode | null;
+  /** 由主会话通过 `ollie_delegate_task` 派生时指向父会话 ID。 */
+  parentThreadId?: string | null;
+  /** 派生本子会话的父轮次 ID。 */
+  delegatedByTurnId?: string | null;
+  /** 委派嵌套深度（顶层用户会话为 `0`，受 `maxDelegationDepth = 2` 限制防循环派生）。 */
+  delegationDepth?: number;
   /**
    * 历史纪元号（Anti-Ghost Reflow 防幽灵回流核心不变式）：
    * 每当会话发生回滚、历史编辑或删改时递增，立即令旧 `nativeSessionKey` 与旧 L1 检查点失效。
@@ -312,6 +474,10 @@ export interface TurnRecord {
   attachments?: TurnAttachmentRef[];
   /** 本轮执行期间记录的工具调用活动明细列表。 */
   toolActivities?: TurnToolActivity[];
+  /** 本轮实时任务计划清单（归一化 Claude `TodoWrite` / Codex `update_plan` / ACP `plan`）。 */
+  planSteps?: TurnPlanStep[];
+  /** 当轮次处于 `cooldown_waiting` 时，记录最早预计恢复自动续跑的 ISO 时间戳。 */
+  cooldownResetAt?: string | null;
   /** 助手思考与过程记录文本（流式增量经 `turn.thinking_delta` 推送，终态落库）。 */
   thinkingText?: string;
   answerText: string;
@@ -341,6 +507,64 @@ export interface TurnArtifactFootprint {
   summaryLine: string;
 }
 
+/** 底层协议透传的可选审批选项元数据（保留原生 `optionId` 以支持精确回传）。 */
+export interface ApprovalOption {
+  optionId: string;
+  label: string;
+  kind: "allow_once" | "allow_always" | "deny" | "other";
+}
+
+/** 实时任务计划单步条目（供 Composer 上方折叠进度条与 TUI 渲染）。 */
+export interface TurnPlanStep {
+  id?: string;
+  title: string;
+  status: "pending" | "in_progress" | "completed" | "skipped";
+}
+
+/** 结构化用户追问选项（用于 Claude `AskUserQuestion` / Codex / ACP 交互式提问卡片）。 */
+export interface UserQuestionOption {
+  label: string;
+  description?: string;
+}
+
+/** 单条结构化追问条目。 */
+export interface UserQuestionItem {
+  id: string;
+  header?: string;
+  question: string;
+  multiSelect?: boolean;
+  options: UserQuestionOption[];
+}
+
+/** 挂起或已作答的结构化用户追问记录（跨 Web / Desktop / TUI / IM 同步，短码如 `Q100`）。 */
+export interface UserQuestionRecord {
+  questionId: string;
+  shortCode: string;
+  threadId: string;
+  turnId: string;
+  title?: string;
+  questions: UserQuestionItem[];
+  status: "pending" | "answered" | "cancelled" | "expired";
+  answers?: Record<string, string | string[]> | null;
+  answeredBy?: string | null;
+  decisionSurface?: DecisionSurface | null;
+  expiresAt: string;
+  createdAt: string;
+  answeredAt?: string | null;
+}
+
+/** 用户自定义本地 ACP / Stdio Agent 注册配置（支持 `config.toml` 与 RPC/UI 双入口）。 */
+export interface CustomAgentConfig {
+  agentId: string;
+  displayName: string;
+  protocol: AgentProtocolKind;
+  command: string[];
+  envAllowlist?: string[];
+  defaultModel?: string;
+  models?: { id: string; displayName: string; contextWindow?: number | null }[];
+  source?: "config" | "registered";
+}
+
 /** 工具执行权限审批记录（支持 TUI、Web、桌面通知、IM 卡片按钮与短码文本多端联动审批）。 */
 export interface ApprovalRecord {
   approvalId: string;
@@ -351,10 +575,13 @@ export interface ApprovalRecord {
   toolName: string;
   targetSummary: string;
   riskDetail: Record<string, unknown>;
+  /** 可选：底层协议上报的原生审批选项列表。 */
+  options?: ApprovalOption[];
   status: "pending" | "allowed" | "denied" | "expired";
   decidedBy: string | null;
   decisionSurface: DecisionSurface | null;
   decisionReason: string | null;
+  selectedOptionId?: string | null;
   expiresAt: string;
   createdAt: string;
   decidedAt: string | null;

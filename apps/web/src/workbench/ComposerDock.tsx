@@ -11,7 +11,7 @@
  */
 
 import { useState, type ChangeEvent } from "react";
-import type { AgentId, ThreadRecord } from "@ollie/contracts";
+import type { AgentId, ThreadRecord, TurnPlanStep } from "@ollie/contracts";
 import {
   ComposerFormatMenu,
   ComposerSendGroup,
@@ -21,6 +21,7 @@ import {
   Minimize2Icon,
   ModelSettingsPopover,
   PaperclipIcon,
+  TurnPlanDrawer,
   type DraftAttachmentItem,
   type MarkdownComposerHandle,
   type ModelSettingsAgentItem,
@@ -42,6 +43,9 @@ export interface ComposerDockProps {
   onSelectModel: (modelId: string) => void;
   onSelectEffort: (effort: string) => void;
   onSelectMode: (mode: string) => void;
+  refreshingModels?: boolean;
+  onRefreshModels?: () => void;
+  activePlanSteps?: readonly TurnPlanStep[];
   sendShortcut: SendShortcut;
   onSendShortcutChange: (next: SendShortcut) => void;
   canSubmit: boolean;
@@ -72,6 +76,9 @@ export function ComposerDock({
   onSelectModel,
   onSelectEffort,
   onSelectMode,
+  refreshingModels = false,
+  onRefreshModels,
+  activePlanSteps = [],
   sendShortcut,
   onSendShortcutChange,
   canSubmit,
@@ -107,6 +114,7 @@ export function ComposerDock({
 
   return (
     <footer className="compose-dock">
+      {activePlanSteps.length > 0 && <TurnPlanDrawer steps={activePlanSteps} />}
       <div
         className={`composer-shell ${composerExpanded ? "composer-expanded" : ""} ${
           isDragOverComposer ? "is-drag-over" : ""
@@ -166,6 +174,9 @@ export function ComposerDock({
               effortLabel={formatEffortLabel}
               agentMode={agentConfig.mode}
               availableModes={agentConfig.availableModes}
+              maxExecutionMode={agentConfig.maxExecutionMode}
+              refreshingModels={refreshingModels}
+              {...(onRefreshModels ? { onRefreshModels } : {})}
               side="top"
               title={activeThread ? "Session Model Settings" : "New Scratch Session"}
               hint={

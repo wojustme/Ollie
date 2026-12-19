@@ -12,12 +12,14 @@
 
 import type {
   AgentAccountRecord,
+  AgentBuildExecutionMode,
   AgentId,
   AmbientMessage,
   ApprovalRecord,
   BotInstanceRecord,
   ChannelBindingRecord,
   CompactionCheckpointRecord,
+  CustomAgentConfig,
   DecisionSurface,
   ExecutionMode,
   ProjectRecord,
@@ -25,7 +27,9 @@ import type {
   TokenUsage,
   TurnArtifactFootprint,
   TurnAttachmentRef,
+  TurnPlanStep,
   TurnToolActivity,
+  UserQuestionRecord,
   WorktreeRecord,
 } from "./models.ts";
 
@@ -65,6 +69,7 @@ export type DomainEvent =
       modelId: string;
       reasoningEffort?: string | null;
       agentMode?: string | null;
+      previousBuildMode?: AgentBuildExecutionMode | null;
       version: number;
     }
   /** 会话所属项目绑定关系已变更（同时清空旧 Worktree 引用）。 */
@@ -168,6 +173,21 @@ export type DomainEvent =
       turnId: string;
       activity: TurnToolActivity;
     }
+  /** 流式增量事件：Shell 命令或工具执行的实时滚动输出增量（经 50ms 合并器节拍下发）。 */
+  | {
+      type: "turn.tool_output_delta";
+      threadId: string;
+      turnId: string;
+      callId: string;
+      deltaText: string;
+    }
+  /** 实时任务计划清单更新（归一化 TodoWrite / update_plan / ACP plan）。 */
+  | {
+      type: "turn.plan_updated";
+      threadId: string;
+      turnId: string;
+      steps: TurnPlanStep[];
+    }
   /** 轮次进入等待审批态，已创建多端同步审批单。 */
   | {
       type: "turn.approval_requested";
@@ -184,8 +204,34 @@ export type DomainEvent =
       decidedBy: string;
       surface: DecisionSurface;
       reason: string | null;
+      selectedOptionId?: string | null;
     }
-  /** 轮次执行完成：携带权威终态回复、思考过程、Git `post` 引用、Token 遥测、足迹与工具列表。 */
+  /** 轮次进入等待结构化提问作答态（`AskUserQuestion` / ACP question）。 */
+  | {
+      type: "turn.question_requested";
+      question: UserQuestionRecord;
+    }
+  /** 结构化追问已作答或被取消，唤醒底层 Agent 继续执行。 */
+  | {
+      type: "turn.question_answered";
+      questionId: string;
+      shortCode: string;
+      threadId: string;
+      turnId: string;
+      answers: Record<string, string | string[]> | null;
+      cancelled: boolean;
+      answeredBy: string;
+      surface: DecisionSurface;
+    }
+  /** 全池账号触发 429 冷却且已知恢复时间，轮次已进入延时自动续跑等待态。 */
+  | {
+      type: "turn.cooldown_waiting";
+      threadId: string;
+      turnId: string;
+      resetAt: string;
+      reason: string;
+    }
+  /** 轮次执行完成：携带权威终态回复、思考过程、Git `post` 引用、Token 遥测、足迹、工具列表与计划清单。 */
   | {
       type: "turn.completed";
       turnId: string;
@@ -196,6 +242,7 @@ export type DomainEvent =
       usage: TokenUsage | null;
       footprint: TurnArtifactFootprint | null;
       toolActivities?: TurnToolActivity[];
+      planSteps?: TurnPlanStep[];
     }
   /** 轮次执行失败或重启中断：记录失败原因及已产生的思考与工具轨迹，前端可一键重试。 */
   | {
@@ -206,6 +253,7 @@ export type DomainEvent =
       thinkingText?: string;
       postGitRef: string | null;
       toolActivities?: TurnToolActivity[];
+      planSteps?: TurnPlanStep[];
     }
   /** 轮次已被用户或系统主动取消。 */
   | {
@@ -245,4 +293,14 @@ export type DomainEvent =
   | {
       type: "account.deleted";
       accountId: string;
+    }
+  /** 自定义本地 Agent 已注册或更新。 */
+  | {
+      type: "agent.custom_registered";
+      agent: CustomAgentConfig;
+    }
+  /** 自定义本地 Agent 已移除。 */
+  | {
+      type: "agent.custom_removed";
+      agentId: string;
     };

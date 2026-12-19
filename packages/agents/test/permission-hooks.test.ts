@@ -6,6 +6,7 @@ import test from "node:test";
 import { validateAgentDriver, type AgentPermissionRequest, type AgentRuntimeEvent } from "@ollie/agent-sdk";
 import {
   BUILTIN_AGENT_MANIFESTS,
+  DSH_HEADLESS_COMMAND,
   buildClaudeSpawnArgs,
   CliProcessAgentDriver,
   createDefaultDriverRegistry,
@@ -317,10 +318,17 @@ rl.on("line", (raw) => {
     await writeFile(fakeDshPath, fakeDshScript, "utf8");
     await chmod(fakeDshPath, 0o755);
 
-    const driver = new CliProcessAgentDriver(BUILTIN_AGENT_MANIFESTS.dsh, {
-      baseEnv: { PATH: fakeBinDir },
-      permissionTimeoutMs: 60,
-    });
+    const driver = new CliProcessAgentDriver(
+      {
+        ...BUILTIN_AGENT_MANIFESTS.dsh,
+        command: [...DSH_HEADLESS_COMMAND],
+        protocol: "dsh-headless",
+      },
+      {
+        baseEnv: { PATH: fakeBinDir },
+        permissionTimeoutMs: 60,
+      },
+    );
 
     const sessionRef = await driver.ensureSession(null, {
       threadId: "th_dperm",

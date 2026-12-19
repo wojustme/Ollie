@@ -11,11 +11,17 @@
  */
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type {
-  AgentId,
-  ApprovalPolicy,
-  ProjectRecord,
-  WorktreePolicy,
+import {
+  clampExecutionModeToCeiling,
+  executionModeToLegacyApprovalPolicy,
+  normalizeAgentExecutionMode,
+  resolveProjectDefaultExecutionMode,
+  UNIFIED_AGENT_EXECUTION_MODES,
+  type AgentExecutionMode,
+  type AgentId,
+  type ApprovalPolicy,
+  type ProjectRecord,
+  type WorktreePolicy,
 } from "@ollie/contracts";
 import { AgentAvatar } from "../primitives/AgentAvatar.tsx";
 import { FolderGitIcon, Trash2Icon, XIcon } from "../icons/Icons.tsx";
@@ -42,6 +48,8 @@ export interface ProjectSettingsUpdatePayload {
   defaultModel: string;
   worktreePolicy: WorktreePolicy;
   approvalPolicy: ApprovalPolicy;
+  defaultExecutionMode: AgentExecutionMode;
+  maxExecutionMode: AgentExecutionMode | null;
   systemPrompt: string;
 }
 
@@ -69,22 +77,25 @@ const WORKTREE_OPTIONS: readonly UiSelectOption[] = [
   },
 ];
 
-const APPROVAL_OPTIONS: readonly UiSelectOption[] = [
+const EXECUTION_MODE_OPTIONS: readonly UiSelectOption[] = UNIFIED_AGENT_EXECUTION_MODES.map(
+  (m) => ({
+    value: m.id,
+    label: m.displayName,
+    description: m.description,
+  }),
+);
+
+const MAX_EXECUTION_MODE_OPTIONS: readonly UiSelectOption[] = [
   {
-    value: "on_request",
-    label: "On Request",
-    description: "Ask before risky edits or shell commands",
+    value: "none",
+    label: "No Ceiling (Allow Auto)",
+    description: "Threads may select any execution mode up to Auto",
   },
-  {
-    value: "strict",
-    label: "Strict",
-    description: "Require explicit approval for every tool call",
-  },
-  {
-    value: "workspace_auto",
-    label: "Workspace Auto",
-    description: "Auto-approve safe operations inside this repo",
-  },
+  ...UNIFIED_AGENT_EXECUTION_MODES.map((m) => ({
+    value: m.id,
+    label: `Max: ${m.displayName}`,
+    description: `Prevent threads in this project from exceeding ${m.displayName}`,
+  })),
 ];
 
 /** 项目设置编辑与删除弹窗 */
@@ -104,8 +115,10 @@ export function ProjectSettingsModal({
   const [defaultModel, setDefaultModel] = useState("default");
   const [worktreePolicy, setWorktreePolicy] =
     useState<WorktreePolicy>("isolated_worktree");
-  const [approvalPolicy, setApprovalPolicy] =
-    useState<ApprovalPolicy>("on_request");
+  const [defaultExecutionMode, setDefaultExecutionMode] =
+    useState<AgentExecutionMode>("supervised");
+  const [maxExecutionMode, setMaxExecutionMode] =
+    useState<AgentExecutionMode | null>(null);
   const [systemPrompt, setSystemPrompt] = useState("");
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -124,7 +137,8 @@ export function ProjectSettingsModal({
     setDefaultAgent(project.defaultAgent);
     setDefaultModel(project.defaultModel || "default");
     setWorktreePolicy(project.worktreePolicy);
-    setApprovalPolicy(project.approvalPolicy);
+    setDefaultExecutionMode(resolveProjectDefaultExecutionMode(project));
+    setMaxExecutionMode(project.maxExecutionMode ?? null);
     setSystemPrompt(project.systemPrompt ?? "");
     setConfirmingDelete(false);
     setErrorMessage(null);
@@ -229,6 +243,7 @@ export function ProjectSettingsModal({
   const handleSave = async () => {
     if (!canSave) return;
     setErrorMessage(null);
+    const clampedDefault = clampExecutionModeToCeiling(defaultExecutionMode, maxExecutionMode);
     try {
       await onSave({
         projectId: project.projectId,
@@ -236,7 +251,9 @@ export function ProjectSettingsModal({
         defaultAgent,
         defaultModel: defaultModel.trim() || "default",
         worktreePolicy,
-        approvalPolicy,
+        approvalPolicy: executionModeToLegacyApprovalPolicy(clampedDefault),
+        defaultExecutionMode: clampedDefault,
+        maxExecutionMode,
         systemPrompt,
       });
     } catch (err) {
@@ -363,19 +380,31 @@ export function ProjectSettingsModal({
             </div>
 
             <div className="project-config-field">
-              <span className="project-config-label">Approval Policy</span>
+              <span className="project-config-label">Default Execution Mode</span>
               <UiSelect
-                label="Approval Policy"
-                value={approvalPolicy}
-                options={APPROVAL_OPTIONS}
+                label="Default Execution Mode"
+                value={clampExecutionModeToCeiling(defaultExecutionMode, maxExecutionMode)}
+                options={EXECUTION_MODE_OPTIONS}
                 onValueChange={(next) => {
-                  if (
-                    next === "on_request" ||
-                    next === "strict" ||
-                    next === "workspace_auto"
-                  ) {
-                    setApprovalPolicy(next);
-                  }
+                  const normalized = normalizeAgentExecutionMode(next, "supervised");
+                  setDefaultExecutionMode(clampExecutionModeToCeiling(normalized, maxExecutionMode));
+                }}
+                disabled={busy}
+                size="compact"
+                side="bottom"
+              />
+            </div>
+
+            <div className="project-config-field">
+              <span className="project-config-label">Max Execution Mode Ceiling</span>
+              <UiSelect
+                label="Max Execution Mode Ceiling"
+                value={maxExecutionMode ?? "none"}
+                options={MAX_EXECUTION_MODE_OPTIONS}
+                onValueChange={(next) => {
+                  const nextMax = next === "none" ? null : normalizeAgentExecutionMode(next, "auto");
+                  setMaxExecutionMode(nextMax);
+                  setDefaultExecutionMode((prev) => clampExecutionModeToCeiling(prev, nextMax));
                 }}
                 disabled={busy}
                 size="compact"

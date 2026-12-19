@@ -8,15 +8,27 @@
  */
 
 import type { DatabaseSync } from "node:sqlite";
-import type { CompactionPolicy, ProjectRecord, WorktreeRecord } from "@ollie/contracts";
+import {
+  normalizeAgentExecutionMode,
+  type AgentExecutionMode,
+  type CompactionPolicy,
+  type ProjectRecord,
+  type WorktreeRecord,
+} from "@ollie/contracts";
 
 /** 新增或按 `project_id` 幂等覆盖项目投影记录。 */
 export function upsertProject(db: DatabaseSync, project: ProjectRecord): void {
+  const defaultExecMode: AgentExecutionMode = project.defaultExecutionMode
+    ? normalizeAgentExecutionMode(project.defaultExecutionMode)
+    : normalizeAgentExecutionMode(project.approvalPolicy);
+  const maxExecMode: AgentExecutionMode | null =
+    project.maxExecutionMode ? normalizeAgentExecutionMode(project.maxExecutionMode) : null;
+
   db.prepare(
     `INSERT INTO projects (
       project_id, slug, name, repo_root_path, worktree_policy, default_agent, default_model,
-      approval_policy, system_prompt, compaction_json, auto_claim_json, version, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      approval_policy, default_execution_mode, max_execution_mode, system_prompt, compaction_json, auto_claim_json, version, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(project_id) DO UPDATE SET
       slug = excluded.slug,
       name = excluded.name,
@@ -25,6 +37,8 @@ export function upsertProject(db: DatabaseSync, project: ProjectRecord): void {
       default_agent = excluded.default_agent,
       default_model = excluded.default_model,
       approval_policy = excluded.approval_policy,
+      default_execution_mode = excluded.default_execution_mode,
+      max_execution_mode = excluded.max_execution_mode,
       system_prompt = excluded.system_prompt,
       compaction_json = excluded.compaction_json,
       auto_claim_json = excluded.auto_claim_json,
@@ -39,6 +53,8 @@ export function upsertProject(db: DatabaseSync, project: ProjectRecord): void {
     project.defaultAgent,
     project.defaultModel,
     project.approvalPolicy,
+    defaultExecMode,
+    maxExecMode,
     project.systemPrompt,
     JSON.stringify(project.compaction),
     JSON.stringify(project.autoClaimPatterns),
@@ -53,7 +69,7 @@ export function listProjects(db: DatabaseSync): ProjectRecord[] {
   const rows = db
     .prepare(
       `SELECT project_id, slug, name, repo_root_path, worktree_policy, default_agent, default_model,
-              approval_policy, system_prompt, compaction_json, auto_claim_json, version, created_at, updated_at
+              approval_policy, default_execution_mode, max_execution_mode, system_prompt, compaction_json, auto_claim_json, version, created_at, updated_at
        FROM projects ORDER BY created_at ASC`,
     )
     .all() as {
@@ -65,6 +81,8 @@ export function listProjects(db: DatabaseSync): ProjectRecord[] {
     default_agent: string;
     default_model: string;
     approval_policy: ProjectRecord["approvalPolicy"];
+    default_execution_mode: string | null;
+    max_execution_mode: string | null;
     system_prompt: string;
     compaction_json: string;
     auto_claim_json: string;
@@ -82,6 +100,12 @@ export function listProjects(db: DatabaseSync): ProjectRecord[] {
     defaultAgent: r.default_agent,
     defaultModel: r.default_model,
     approvalPolicy: r.approval_policy,
+    defaultExecutionMode: r.default_execution_mode
+      ? normalizeAgentExecutionMode(r.default_execution_mode)
+      : normalizeAgentExecutionMode(r.approval_policy),
+    maxExecutionMode: r.max_execution_mode
+      ? normalizeAgentExecutionMode(r.max_execution_mode)
+      : null,
     systemPrompt: r.system_prompt,
     compaction: JSON.parse(r.compaction_json) as CompactionPolicy,
     autoClaimPatterns: JSON.parse(r.auto_claim_json) as string[],

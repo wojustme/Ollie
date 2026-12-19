@@ -81,7 +81,8 @@ test("buildSanitizedAgentEnv strips secrets and isolates BYOS account directorie
   assert.equal(env.FEISHU_APP_SECRET, undefined);
   assert.equal(env.ANTHROPIC_API_KEY, undefined);
   assert.equal(env.CODEX_HOME, "/tmp/ollie-byos/codex/acc_1");
-  assert.equal(env.HOME, "/tmp/ollie-byos/codex/acc_1");
+  // BYOS isolation must NOT override $HOME (preserves ~/.gitconfig, ~/.ssh, caches)
+  assert.equal(env.HOME, undefined);
 });
 
 test("parseCliProtocolLine normalizes Claude stream-json and Codex/ACP JSON-RPC frames", () => {
@@ -172,6 +173,7 @@ test("CliProcessAgentDriver spawns child process, streams deltas, and enforces F
   const driver = new CliProcessAgentDriver({
     ...BUILTIN_AGENT_MANIFESTS.codex,
     command: [process.execPath, "-e", mockScript],
+    protocol: "generic-stdio",
   });
   const ref = await driver.ensureSession(null, {
     threadId: "th_proc",

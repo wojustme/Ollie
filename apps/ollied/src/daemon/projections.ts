@@ -23,8 +23,9 @@ export function hydrateStateFromStorage(
   state: DaemonState,
   initialApprovalSeq = 100,
   accountPool?: ByosAccountPool,
-): number {
+): { nextApprovalSeq: number; nextQuestionSeq: number } {
   let nextApprovalSeq = initialApprovalSeq;
+  let nextQuestionSeq = 100;
 
   for (const project of store.listProjects()) {
     state.projects.set(project.projectId, project);
@@ -51,6 +52,16 @@ export function hydrateStateFromStorage(
       nextApprovalSeq = numeric + 1;
     }
   }
+  for (const qst of store.listPendingQuestions()) {
+    state.pendingQuestions.set(qst.questionId, qst);
+    const numeric = Number.parseInt(qst.shortCode.replace(/^Q/i, ""), 10);
+    if (Number.isFinite(numeric) && numeric >= nextQuestionSeq) {
+      nextQuestionSeq = numeric + 1;
+    }
+  }
+  for (const cfg of store.listCustomAgents()) {
+    state.customAgents.set(cfg.agentId, cfg);
+  }
   for (const ckpt of store.listActiveCheckpoints()) {
     const list = state.checkpointsByThread.get(ckpt.threadId) ?? [];
     list.push(ckpt);
@@ -61,7 +72,7 @@ export function hydrateStateFromStorage(
     accountPool?.register(account);
   }
 
-  return nextApprovalSeq;
+  return { nextApprovalSeq, nextQuestionSeq };
 }
 
 /**
@@ -204,6 +215,24 @@ export function persistEventProjections(
                 ? { preferredReasoningEffort: ev.reasoningEffort }
                 : {}),
               ...(ev.agentMode !== undefined ? { preferredAgentMode: ev.agentMode } : {}),
+              ...(ev.previousBuildMode !== undefined
+                ? { previousBuildMode: ev.previousBuildMode }
+                : {}),
+              version: ev.version,
+              updatedAt: now,
+            },
+            db,
+          );
+        }
+        break;
+      }
+      case "thread.approval_allowlist_updated": {
+        const th = state.threads.get(ev.threadId);
+        if (th) {
+          store.upsertThread(
+            {
+              ...th,
+              approvalAllowlist: ev.patterns,
               version: ev.version,
               updatedAt: now,
             },
@@ -333,6 +362,7 @@ export function persistEventProjections(
               decidedBy: ev.decidedBy,
               decisionSurface: ev.surface,
               decisionReason: ev.reason,
+              ...(ev.selectedOptionId !== undefined ? { selectedOptionId: ev.selectedOptionId } : {}),
               decidedAt: now,
             },
             db,
@@ -343,6 +373,56 @@ export function persistEventProjections(
         );
         if (turn) {
           store.upsertTurn({ ...turn, state: "running" }, db);
+        }
+        break;
+      }
+      case "turn.question_requested": {
+        store.upsertQuestion(ev.question, db);
+        const turn = (state.turnsByThread.get(ev.question.threadId) ?? []).find(
+          (t) => t.turnId === ev.question.turnId,
+        );
+        if (turn) {
+          store.upsertTurn({ ...turn, state: "awaiting_question" }, db);
+        }
+        break;
+      }
+      case "turn.question_answered": {
+        const qst = state.pendingQuestions.get(ev.questionId);
+        if (qst) {
+          store.upsertQuestion(
+            {
+              ...qst,
+              status: ev.cancelled ? "cancelled" : "answered",
+              answers: ev.answers,
+              answeredBy: ev.answeredBy,
+              decisionSurface: ev.surface,
+              answeredAt: now,
+            },
+            db,
+          );
+        }
+        const turn = (state.turnsByThread.get(ev.threadId) ?? []).find(
+          (t) => t.turnId === ev.turnId,
+        );
+        if (turn && turn.state === "awaiting_question") {
+          store.upsertTurn({ ...turn, state: "running" }, db);
+        }
+        break;
+      }
+      case "turn.cooldown_waiting": {
+        const turn = (state.turnsByThread.get(ev.threadId) ?? []).find(
+          (t) => t.turnId === ev.turnId,
+        );
+        if (turn) {
+          store.upsertTurn(
+            {
+              ...turn,
+              state: "cooldown_waiting",
+              cooldownResetAt: ev.resetAt,
+              failureReason: ev.reason,
+            },
+            db,
+          );
         }
         break;
       }
@@ -359,7 +439,9 @@ export function persistEventProjections(
               postGitRef: ev.postGitRef,
               usage: ev.usage,
               ...(ev.toolActivities !== undefined ? { toolActivities: ev.toolActivities } : {}),
+              ...(ev.planSteps !== undefined ? { planSteps: ev.planSteps } : {}),
               ...(ev.thinkingText !== undefined ? { thinkingText: ev.thinkingText } : {}),
+              cooldownResetAt: null,
               completedAt: now,
             },
             db,
@@ -368,6 +450,7 @@ export function persistEventProjections(
         if (ev.footprint) {
           store.upsertFootprint(ev.footprint, db);
         }
+        store.pruneTurnEphemeralEvents(ev.turnId, db);
         const th = state.threads.get(ev.threadId);
         if (th && th.runningTurnId === ev.turnId) {
           store.upsertThread({ ...th, runningTurnId: null, updatedAt: now }, db);
@@ -386,12 +469,15 @@ export function persistEventProjections(
               failureReason: ev.failureReason,
               postGitRef: ev.postGitRef,
               ...(ev.toolActivities !== undefined ? { toolActivities: ev.toolActivities } : {}),
+              ...(ev.planSteps !== undefined ? { planSteps: ev.planSteps } : {}),
               ...(ev.thinkingText !== undefined ? { thinkingText: ev.thinkingText } : {}),
+              cooldownResetAt: null,
               completedAt: now,
             },
             db,
           );
         }
+        store.pruneTurnEphemeralEvents(ev.turnId, db);
         const th = state.threads.get(ev.threadId);
         if (th && th.runningTurnId === ev.turnId) {
           store.upsertThread({ ...th, runningTurnId: null, updatedAt: now }, db);
@@ -414,6 +500,21 @@ export function persistEventProjections(
             );
           }
         }
+        for (const qst of state.pendingQuestions.values()) {
+          if (qst.turnId === ev.turnId && qst.status === "pending") {
+            store.upsertQuestion(
+              {
+                ...qst,
+                status: "cancelled",
+                answers: null,
+                answeredBy: actorId,
+                decisionSurface: null,
+                answeredAt: now,
+              },
+              db,
+            );
+          }
+        }
         const turn = (state.turnsByThread.get(ev.threadId) ?? []).find(
           (t) => t.turnId === ev.turnId,
         );
@@ -423,17 +524,25 @@ export function persistEventProjections(
               ...turn,
               state: "cancelled",
               failureReason: ev.reason,
+              cooldownResetAt: null,
               completedAt: now,
             },
             db,
           );
         }
+        store.pruneTurnEphemeralEvents(ev.turnId, db);
         const th = state.threads.get(ev.threadId);
         if (th && th.runningTurnId === ev.turnId) {
           store.upsertThread({ ...th, runningTurnId: null, updatedAt: now }, db);
         }
         break;
       }
+      case "agent.custom_registered":
+        store.upsertCustomAgent(ev.agent, now, db);
+        break;
+      case "agent.custom_removed":
+        store.deleteCustomAgent(ev.agentId, db);
+        break;
       case "account.registered":
       case "account.updated":
         store.upsertAccount(ev.account, db);
@@ -509,6 +618,11 @@ export function applyMemoryProjections(
             state.pendingApprovals.delete(approvalId);
           }
         }
+        for (const [questionId, qst] of state.pendingQuestions) {
+          if (qst.threadId === ev.threadId) {
+            state.pendingQuestions.delete(questionId);
+          }
+        }
         for (const [worktreeId, wt] of state.worktrees) {
           if (wt.threadId === ev.threadId) {
             state.worktrees.set(worktreeId, { ...wt, threadId: null, updatedAt: now });
@@ -580,6 +694,21 @@ export function applyMemoryProjections(
               ? { preferredReasoningEffort: ev.reasoningEffort }
               : {}),
             ...(ev.agentMode !== undefined ? { preferredAgentMode: ev.agentMode } : {}),
+            ...(ev.previousBuildMode !== undefined
+              ? { previousBuildMode: ev.previousBuildMode }
+              : {}),
+            version: ev.version,
+            updatedAt: now,
+          });
+        }
+        break;
+      }
+      case "thread.approval_allowlist_updated": {
+        const th = state.threads.get(ev.threadId);
+        if (th) {
+          state.threads.set(ev.threadId, {
+            ...th,
+            approvalAllowlist: ev.patterns,
             version: ev.version,
             updatedAt: now,
           });
@@ -701,6 +830,50 @@ export function applyMemoryProjections(
         }));
         break;
       }
+      case "turn.tool_output_delta": {
+        updateMemoryTurn(state, ev.threadId, ev.turnId, (turn) => {
+          const list = turn.toolActivities ?? [];
+          const idx = list.findIndex((a) => a.callId === ev.callId);
+          if (idx < 0) return turn;
+          const prev = list[idx]!;
+          const nextPreview = `${prev.outputPreview ?? ""}${ev.deltaText}`.slice(-4000);
+          const nextList = [...list];
+          nextList[idx] = { ...prev, outputPreview: nextPreview };
+          return { ...turn, toolActivities: nextList };
+        });
+        break;
+      }
+      case "turn.plan_updated": {
+        updateMemoryTurn(state, ev.threadId, ev.turnId, (turn) => ({
+          ...turn,
+          planSteps: ev.steps,
+        }));
+        break;
+      }
+      case "turn.question_requested": {
+        state.pendingQuestions.set(ev.question.questionId, ev.question);
+        updateMemoryTurn(state, ev.question.threadId, ev.question.turnId, (turn) => ({
+          ...turn,
+          state: "awaiting_question",
+        }));
+        break;
+      }
+      case "turn.question_answered": {
+        state.pendingQuestions.delete(ev.questionId);
+        updateMemoryTurn(state, ev.threadId, ev.turnId, (turn) =>
+          turn.state === "awaiting_question" ? { ...turn, state: "running" } : turn,
+        );
+        break;
+      }
+      case "turn.cooldown_waiting": {
+        updateMemoryTurn(state, ev.threadId, ev.turnId, (turn) => ({
+          ...turn,
+          state: "cooldown_waiting",
+          cooldownResetAt: ev.resetAt,
+          failureReason: ev.reason,
+        }));
+        break;
+      }
       case "turn.approval_requested": {
         state.pendingApprovals.set(ev.approval.approvalId, ev.approval);
         updateMemoryTurn(state, ev.approval.threadId, ev.approval.turnId, (turn) => ({
@@ -725,7 +898,9 @@ export function applyMemoryProjections(
           postGitRef: ev.postGitRef,
           usage: ev.usage,
           ...(ev.toolActivities !== undefined ? { toolActivities: ev.toolActivities } : {}),
+          ...(ev.planSteps !== undefined ? { planSteps: ev.planSteps } : {}),
           ...(ev.thinkingText !== undefined ? { thinkingText: ev.thinkingText } : {}),
+          cooldownResetAt: null,
           completedAt: now,
         }));
         if (ev.footprint) {
@@ -744,7 +919,9 @@ export function applyMemoryProjections(
           failureReason: ev.failureReason,
           postGitRef: ev.postGitRef,
           ...(ev.toolActivities !== undefined ? { toolActivities: ev.toolActivities } : {}),
+          ...(ev.planSteps !== undefined ? { planSteps: ev.planSteps } : {}),
           ...(ev.thinkingText !== undefined ? { thinkingText: ev.thinkingText } : {}),
+          cooldownResetAt: null,
           completedAt: now,
         }));
         const th = state.threads.get(ev.threadId);
@@ -759,10 +936,16 @@ export function applyMemoryProjections(
             state.pendingApprovals.delete(approvalId);
           }
         }
+        for (const [questionId, qst] of state.pendingQuestions) {
+          if (qst.turnId === ev.turnId) {
+            state.pendingQuestions.delete(questionId);
+          }
+        }
         updateMemoryTurn(state, ev.threadId, ev.turnId, (turn) => ({
           ...turn,
           state: "cancelled",
           failureReason: ev.reason,
+          cooldownResetAt: null,
           completedAt: now,
         }));
         const th = state.threads.get(ev.threadId);
@@ -771,6 +954,12 @@ export function applyMemoryProjections(
         }
         break;
       }
+      case "agent.custom_registered":
+        state.customAgents.set(ev.agent.agentId, ev.agent);
+        break;
+      case "agent.custom_removed":
+        state.customAgents.delete(ev.agentId);
+        break;
       case "account.registered":
       case "account.updated":
         state.accounts.set(ev.account.accountId, ev.account);

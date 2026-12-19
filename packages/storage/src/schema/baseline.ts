@@ -78,6 +78,8 @@ CREATE TABLE IF NOT EXISTS projects (
   default_agent   TEXT NOT NULL,
   default_model   TEXT NOT NULL,
   approval_policy TEXT NOT NULL,
+  default_execution_mode TEXT,
+  max_execution_mode     TEXT,
   system_prompt   TEXT NOT NULL DEFAULT '',
   compaction_json TEXT NOT NULL,
   auto_claim_json TEXT NOT NULL DEFAULT '[]',
@@ -112,10 +114,14 @@ CREATE TABLE IF NOT EXISTS threads (
   preferred_model    TEXT NOT NULL,
   preferred_reasoning_effort TEXT,
   preferred_agent_mode       TEXT,
+  previous_build_mode        TEXT,
+  approval_allowlist_json    TEXT NOT NULL DEFAULT '[]',
+  parent_thread_id           TEXT,
+  delegated_by_turn_id       TEXT,
+  delegation_depth           INTEGER NOT NULL DEFAULT 0,
   history_epoch      INTEGER NOT NULL DEFAULT 1,
   native_session_ref TEXT,
   native_session_key TEXT,
-  approval_allowlist_json TEXT NOT NULL DEFAULT '[]',
   version            INTEGER NOT NULL DEFAULT 1,
   created_by         TEXT NOT NULL REFERENCES users(user_id),
   created_at         TEXT NOT NULL,
@@ -139,6 +145,8 @@ CREATE TABLE IF NOT EXISTS turns (
   ambient_json         TEXT NOT NULL DEFAULT '[]',
   attachments_json     TEXT NOT NULL DEFAULT '[]',
   tool_activities_json TEXT NOT NULL DEFAULT '[]',
+  plan_steps_json      TEXT NOT NULL DEFAULT '[]',
+  cooldown_reset_at    TEXT,
   thinking_text        TEXT NOT NULL DEFAULT '',
   answer_text          TEXT NOT NULL DEFAULT '',
   pre_git_ref          TEXT,
@@ -168,10 +176,12 @@ CREATE TABLE IF NOT EXISTS approvals (
   tool_name          TEXT NOT NULL,
   target_summary     TEXT NOT NULL,
   risk_detail_json   TEXT NOT NULL,
+  options_json       TEXT NOT NULL DEFAULT '[]',
   status             TEXT NOT NULL,
   decided_by         TEXT REFERENCES users(user_id),
   decision_surface   TEXT,
   decision_reason    TEXT,
+  selected_option_id TEXT,
   expires_at         TEXT NOT NULL,
   created_at         TEXT NOT NULL,
   decided_at         TEXT
@@ -249,6 +259,35 @@ CREATE TABLE IF NOT EXISTS agent_accounts (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_accounts_agent_priority
   ON agent_accounts(agent_id, priority, account_id);
+
+CREATE TABLE IF NOT EXISTS questions (
+  question_id        TEXT PRIMARY KEY,
+  short_code         TEXT NOT NULL UNIQUE,
+  thread_id          TEXT NOT NULL REFERENCES threads(thread_id),
+  turn_id            TEXT NOT NULL REFERENCES turns(turn_id),
+  title              TEXT,
+  questions_json     TEXT NOT NULL,
+  status             TEXT NOT NULL,
+  answers_json       TEXT,
+  answered_by        TEXT REFERENCES users(user_id),
+  decision_surface   TEXT,
+  expires_at         TEXT NOT NULL,
+  created_at         TEXT NOT NULL,
+  answered_at        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_questions_status ON questions(status, thread_id);
+
+CREATE TABLE IF NOT EXISTS custom_agents (
+  agent_id           TEXT PRIMARY KEY,
+  config_json        TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_model_catalogs (
+  agent_id           TEXT PRIMARY KEY,
+  models_json        TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
 `;
 
 /**

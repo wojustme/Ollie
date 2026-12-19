@@ -18,12 +18,14 @@ import type {
   ApprovalRecord,
   BotInstanceRecord,
   CompactionCheckpointRecord,
+  CustomAgentConfig,
   OllieErrorCode,
   ProjectRecord,
   ThreadRecord,
   ThreadSearchHit,
   TurnArtifactFootprint,
   TurnRecord,
+  UserQuestionRecord,
   WorktreeRecord,
 } from "./models.ts";
 
@@ -46,7 +48,13 @@ export type OllieQuery =
   /** 查询会话关联 Git Worktree 的实时分支状态（脏文件数、领先/落后提交数）。 */
   | { type: "worktree.status"; threadId: string }
   /** 实时探测 BYOS 账号隔离 HOME 凭据目录的鉴权就绪状态。 */
-  | { type: "account.probe"; accountId?: string };
+  | { type: "account.probe"; accountId?: string }
+  /** 列出待作答的结构化用户追问卡片（可选按 `threadId` 过滤）。 */
+  | { type: "questions.list_pending"; threadId?: string }
+  /** 列出已注册的自定义本地 Agent 清单（含 `config.toml` 与动态注册项）。 */
+  | { type: "agents.list_custom" }
+  /** 显式刷新指定 Agent 的动态模型目录（按需触发，绝不在启动期静默拉起）。 */
+  | { type: "agents.refresh_models"; agentId: AgentId };
 
 /** 工作台初始化引导视图（`workbench.bootstrap` 查询返回载荷）。 */
 export interface WorkbenchBootstrapView {
@@ -62,6 +70,10 @@ export interface WorkbenchBootstrapView {
   accounts?: AgentAccountRecord[];
   /** 可选：已持久化的 Git Worktree 记录列表。 */
   worktrees?: WorktreeRecord[];
+  /** 可选：待作答的结构化追问记录列表。 */
+  pendingQuestions?: UserQuestionRecord[];
+  /** 可选：已注册的自定义本地 ACP / Stdio Agent 列表。 */
+  customAgents?: CustomAgentConfig[];
 }
 
 /** 单个会话详情读模型视图（`thread.get` 查询返回载荷）。 */
@@ -70,6 +82,10 @@ export interface ThreadDetailView {
   turns: TurnRecord[];
   footprints: Record<string, TurnArtifactFootprint>;
   pendingApprovals: ApprovalRecord[];
+  /** 可选：该会话待作答的结构化追问列表。 */
+  pendingQuestions?: UserQuestionRecord[];
+  /** 可选：由本会话派生的子 Agent 会话列表。 */
+  childThreads?: ThreadRecord[];
   /** 可选：该会话当前活跃的 Cold L1 压缩检查点列表。 */
   checkpoints?: CompactionCheckpointRecord[];
   /** 可选：该会话当前绑定的 Git Worktree 记录。 */

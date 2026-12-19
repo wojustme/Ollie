@@ -22,6 +22,7 @@ import {
   OllieHttpServer,
   removeRuntimeMeta,
   resolveOllieHome,
+  runMcpStdioBridge,
   writeRuntimeMeta,
   type DaemonRuntimeMeta,
   type OllieFileConfig,
@@ -91,6 +92,15 @@ export async function startCliDaemon(
     databasePath,
     homeDir: layout.homeDir,
     autoStartReactor: true,
+    ...(fileConfig.pool?.idleTimeoutMs !== undefined
+      ? { poolIdleTimeoutMs: fileConfig.pool.idleTimeoutMs }
+      : {}),
+    ...(fileConfig.pool?.silenceTimeoutMs !== undefined
+      ? { poolSilenceTimeoutMs: fileConfig.pool.silenceTimeoutMs }
+      : {}),
+    ...(fileConfig.customAgents && fileConfig.customAgents.length > 0
+      ? { customAgents: fileConfig.customAgents }
+      : {}),
   });
 
   const server = new OllieHttpServer(daemon, {
@@ -195,21 +205,29 @@ const isDirectExecution =
   process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
-  startCliDaemon(process.argv.slice(2), {
-    onGracefulStop: () => process.exit(0),
-  })
-    .then(({ server, stop }) => {
-      process.stdout.write(
-        `ollied listening on ${server.httpBaseUrl} (WS RPC: ${server.wsRpcUrl})\n`,
-      );
-      const handleSignal = () => {
-        void stop().finally(() => process.exit(0));
-      };
-      process.once("SIGINT", handleSignal);
-      process.once("SIGTERM", handleSignal);
-    })
-    .catch((err) => {
-      process.stderr.write(`ollied failed to start: ${err instanceof Error ? err.message : String(err)}\n`);
+  const cliArgs = process.argv.slice(2);
+  if (cliArgs[0] === "mcp-stdio") {
+    void runMcpStdioBridge().catch((err) => {
+      process.stderr.write(`ollied mcp-stdio failed: ${err instanceof Error ? err.message : String(err)}\n`);
       process.exit(1);
     });
+  } else {
+    startCliDaemon(cliArgs, {
+      onGracefulStop: () => process.exit(0),
+    })
+      .then(({ server, stop }) => {
+        process.stdout.write(
+          `ollied listening on ${server.httpBaseUrl} (WS RPC: ${server.wsRpcUrl})\n`,
+        );
+        const handleSignal = () => {
+          void stop().finally(() => process.exit(0));
+        };
+        process.once("SIGINT", handleSignal);
+        process.once("SIGTERM", handleSignal);
+      })
+      .catch((err) => {
+        process.stderr.write(`ollied failed to start: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.exit(1);
+      });
+  }
 }

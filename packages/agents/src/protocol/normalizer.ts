@@ -12,6 +12,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import type { ApprovalOption, TurnPlanStep, UserQuestionItem } from "@ollie/contracts";
 import {
   extractTextContent,
   extractUsageRecord,
@@ -20,6 +21,88 @@ import {
   truncateSummary,
   type ParsedProtocolEvent,
 } from "./shared.ts";
+
+function normalizePlanStepStatus(raw: unknown): TurnPlanStep["status"] {
+  const s = String(raw ?? "").toLowerCase().trim();
+  if (s === "completed" || s === "done" || s === "finished") return "completed";
+  if (s === "in_progress" || s === "in-progress" || s === "running" || s === "active") return "in_progress";
+  if (s === "skipped" || s === "cancelled" || s === "canceled" || s === "failed" || s === "error") return "skipped";
+  return "pending";
+}
+
+function normalizePlanSteps(rawItems: unknown): TurnPlanStep[] {
+  if (!Array.isArray(rawItems)) return [];
+  const steps: TurnPlanStep[] = [];
+  rawItems.forEach((item, idx) => {
+    if (!item || typeof item !== "object") return;
+    const rec = item as Record<string, unknown>;
+    const title = String(rec.content ?? rec.step ?? rec.title ?? rec.text ?? rec.description ?? "").trim();
+    if (!title) return;
+    const id = String(rec.id ?? `step_${idx + 1}`).trim() || `step_${idx + 1}`;
+    steps.push({
+      id,
+      title,
+      status: normalizePlanStepStatus(rec.status),
+    });
+  });
+  return steps;
+}
+
+function normalizeQuestionItems(rawQuestions: unknown): UserQuestionItem[] {
+  if (!Array.isArray(rawQuestions)) return [];
+  const items: UserQuestionItem[] = [];
+  rawQuestions.forEach((raw, idx) => {
+    if (!raw || typeof raw !== "object") return;
+    const rec = raw as Record<string, unknown>;
+    const question = String(rec.question ?? rec.prompt ?? rec.text ?? "").trim();
+    if (!question) return;
+    const id = String(rec.id ?? rec.header ?? `q_${idx + 1}`).trim() || `q_${idx + 1}`;
+    const header = typeof rec.header === "string" && rec.header.trim() ? rec.header.trim() : undefined;
+    const multiSelect = Boolean(rec.multiSelect ?? rec.multi_select);
+    const rawOpts = Array.isArray(rec.options) ? rec.options : [];
+    const options = rawOpts
+      .map((opt) => {
+        if (typeof opt === "string") return { label: opt };
+        if (opt && typeof opt === "object") {
+          const o = opt as Record<string, unknown>;
+          const label = String(o.label ?? o.value ?? o.name ?? "").trim();
+          if (!label) return null;
+          const desc = typeof o.description === "string" && o.description.trim() ? o.description.trim() : undefined;
+          return { label, ...(desc ? { description: desc } : {}) };
+        }
+        return null;
+      })
+      .filter((x): x is { label: string; description?: string } => x !== null);
+    items.push({
+      id,
+      ...(header ? { header } : {}),
+      question,
+      options,
+      ...(multiSelect ? { multiSelect: true } : {}),
+    });
+  });
+  return items;
+}
+
+function extractApprovalOptions(params: Record<string, unknown>): ApprovalOption[] | undefined {
+  const rawOptions = Array.isArray(params.options) ? params.options : [];
+  if (rawOptions.length === 0) return undefined;
+  const options: ApprovalOption[] = [];
+  for (const raw of rawOptions) {
+    if (!raw || typeof raw !== "object") continue;
+    const o = raw as Record<string, unknown>;
+    const id = String(o.optionId ?? o.id ?? "").trim();
+    if (!id) continue;
+    const label = String(o.name ?? o.label ?? o.title ?? id).trim() || id;
+    const rawKind = String(o.kind ?? "").toLowerCase();
+    let kind: ApprovalOption["kind"] = "other";
+    if (rawKind.includes("allow_always") || rawKind.includes("always")) kind = "allow_always";
+    else if (rawKind.includes("allow")) kind = "allow_once";
+    else if (rawKind.includes("reject") || rawKind.includes("deny")) kind = "deny";
+    options.push({ optionId: id, label, kind });
+  }
+  return options.length > 0 ? options : undefined;
+}
 
 /** 从 Codex `item/started` / `item/completed` 中提取语义化工具名（MCP 工具拼装为 `server.tool`） */
 function extractCodexToolName(params: Record<string, unknown>, item?: Record<string, unknown>): string {
@@ -222,7 +305,24 @@ function parseJsonProtocolObject(obj: Record<string, unknown>): ParsedProtocolEv
               },
             ];
           }
+          if (status === "in_progress" || status === "running") {
+            const text = extractTextContent(update.content ?? update.delta ?? update.output);
+            if (text.trim()) {
+              return [
+                {
+                  kind: "tool_output_delta",
+                  callId: String(update.toolCallId ?? ""),
+                  text,
+                  stream: "stdout",
+                },
+              ];
+            }
+          }
           return [];
+        }
+        if (su === "plan") {
+          const steps = normalizePlanSteps(update.entries ?? update.steps ?? update.plan);
+          return steps.length > 0 ? [{ kind: "plan_updated", planSteps: steps }] : [];
         }
         if (su === "usage_update") {
           const meta = update._meta as { antigravity?: { turnUsage?: unknown } } | undefined;
@@ -236,6 +336,31 @@ function parseJsonProtocolObject(obj: Record<string, unknown>): ParsedProtocolEv
       return delta ? [{ kind: "text_delta", text: delta }] : [];
     }
 
+    if (method === "item/commandExecution/outputDelta" || method === "tool/outputDelta") {
+      const callId = String(params.itemId ?? params.callId ?? params.id ?? "");
+      const delta = typeof params.delta === "string" ? params.delta : typeof params.text === "string" ? params.text : "";
+      const stream = params.stream === "stderr" ? "stderr" : "stdout";
+      return callId && delta ? [{ kind: "tool_output_delta", callId, text: delta, stream }] : [];
+    }
+    if (method === "turn/plan/updated" || method === "plan/updated") {
+      const steps = normalizePlanSteps(params.plan ?? params.steps ?? params.entries);
+      return steps.length > 0 ? [{ kind: "plan_updated", planSteps: steps }] : [];
+    }
+    if (method === "item/tool/requestUserInput" || method === "session/request_user_input") {
+      const questions = normalizeQuestionItems(params.questions);
+      if (questions.length > 0) {
+        return [
+          {
+            kind: "question_request",
+            permissionId: String(obj.id ?? params.requestId ?? randomUUID()),
+            permissionFrameType: "jsonrpc",
+            questions,
+            riskDetail: params,
+          },
+        ];
+      }
+      return [];
+    }
     if (method === "item/agentMessage/delta" || method === "text/delta") {
       const delta = String(params.delta ?? params.text ?? "");
       return delta ? [{ kind: "text_delta", text: delta }] : [];
@@ -343,6 +468,7 @@ function parseJsonProtocolObject(obj: Record<string, unknown>): ParsedProtocolEv
       method === "permission/request"
     ) {
       const toolCall = params.toolCall as Record<string, unknown> | undefined;
+      const approvalOptions = extractApprovalOptions(params);
       return [
         {
           kind: "permission_request",
@@ -358,6 +484,7 @@ function parseJsonProtocolObject(obj: Record<string, unknown>): ParsedProtocolEv
               "Tool execution",
           ),
           riskDetail: params,
+          ...(approvalOptions ? { approvalOptions } : {}),
         },
       ];
     }
@@ -460,6 +587,18 @@ function parseJsonProtocolObject(obj: Record<string, unknown>): ParsedProtocolEv
           summary: summarizeToolInput(toolName, b.input),
           ...(b.input !== undefined ? { toolInput: b.input } : {}),
         });
+        // 识别 Claude `TodoWrite` 或 `update_plan` 工具调用，实时提炼结构化计划步骤
+        if (
+          (toolName === "TodoWrite" || toolName === "update_plan") &&
+          b.input &&
+          typeof b.input === "object"
+        ) {
+          const inp = b.input as Record<string, unknown>;
+          const steps = normalizePlanSteps(inp.todos ?? inp.plan ?? inp.steps);
+          if (steps.length > 0) {
+            events.push({ kind: "plan_updated", planSteps: steps });
+          }
+        }
       }
     }
     const usage = extractUsageRecord(msg.usage ?? obj.usage);
@@ -559,6 +698,35 @@ function parseJsonProtocolObject(obj: Record<string, unknown>): ParsedProtocolEv
       req.tool_name ?? req.toolName ?? req.tool ?? obj.tool_name ?? obj.toolName ?? obj.tool ?? "tool",
     );
     const toolInput = req.input ?? req.arguments ?? obj.input ?? obj.arguments;
+    const reqId = String(
+      obj.request_id ??
+        obj.requestId ??
+        req.request_id ??
+        req.requestId ??
+        obj.id ??
+        req.id ??
+        randomUUID(),
+    );
+    // 识别 Claude Code `AskUserQuestion` 结构化提问控制帧
+    if (
+      (toolName === "AskUserQuestion" || req.subtype === "ask_user_question") &&
+      toolInput &&
+      typeof toolInput === "object"
+    ) {
+      const questions = normalizeQuestionItems((toolInput as Record<string, unknown>).questions);
+      if (questions.length > 0) {
+        return [
+          {
+            kind: "question_request",
+            permissionId: reqId,
+            permissionFrameType: type,
+            toolName,
+            questions,
+            riskDetail: req,
+          },
+        ];
+      }
+    }
     const summary =
       typeof req.summary === "string" && req.summary.trim()
         ? truncateSummary(req.summary)
@@ -569,15 +737,7 @@ function parseJsonProtocolObject(obj: Record<string, unknown>): ParsedProtocolEv
     return [
       {
         kind: "permission_request",
-        permissionId: String(
-          obj.request_id ??
-            obj.requestId ??
-            req.request_id ??
-            req.requestId ??
-            obj.id ??
-            req.id ??
-            randomUUID(),
-        ),
+        permissionId: reqId,
         permissionFrameType: type,
         toolName,
         summary,

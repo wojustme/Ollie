@@ -9,19 +9,24 @@
 
 import type {
   AgentAccountStatus,
+  AgentExecutionMode,
   AgentId,
   AmbientMessage,
+  ApprovalOption,
   ApprovalPolicy,
   BotAdapterMode,
   BotPlatform,
   CompactionPolicy,
+  CustomAgentConfig,
   DecisionSurface,
   ExecutionMode,
   SurfaceKind,
   TokenUsage,
   TurnArtifactFootprint,
   TurnAttachmentRef,
+  TurnPlanStep,
   TurnToolActivity,
+  UserQuestionItem,
   WorktreePolicy,
 } from "./models.ts";
 
@@ -57,11 +62,13 @@ export type OllieCommand =
       defaultAgent: AgentId;
       defaultModel: string;
       approvalPolicy?: ApprovalPolicy;
+      defaultExecutionMode?: AgentExecutionMode;
+      maxExecutionMode?: AgentExecutionMode | null;
       systemPrompt?: string;
       compaction?: Partial<CompactionPolicy>;
       autoClaimPatterns?: string[];
     }
-  /** 更新项目可变配置（名称、默认 Agent/模型、Worktree/审批策略、系统提示词及压缩策略）。 */
+  /** 更新项目可变配置（名称、默认 Agent/模型、Worktree/统一四档执行策略、系统提示词及压缩策略）。 */
   | {
       type: "project.update";
       projectId: string;
@@ -70,6 +77,8 @@ export type OllieCommand =
       defaultModel?: string;
       worktreePolicy?: WorktreePolicy;
       approvalPolicy?: ApprovalPolicy;
+      defaultExecutionMode?: AgentExecutionMode;
+      maxExecutionMode?: AgentExecutionMode | null;
       systemPrompt?: string;
       compaction?: Partial<CompactionPolicy>;
     }
@@ -88,8 +97,11 @@ export type OllieCommand =
       preferredAgent?: AgentId;
       preferredModel?: string;
       preferredReasoningEffort?: string | null;
-      preferredAgentMode?: string | null;
+      preferredAgentMode?: AgentExecutionMode | string | null;
       worktreeId?: string | null;
+      parentThreadId?: string | null;
+      delegatedByTurnId?: string | null;
+      delegationDepth?: number;
     }
   /** 热切换会话首选 CLI Agent、模型、推理深度或运行模式。 */
   | {
@@ -196,6 +208,7 @@ export type OllieCommand =
       toolName: string;
       targetSummary: string;
       riskDetail: Record<string, unknown>;
+      options?: ApprovalOption[];
       expiresAt: string;
     }
   /** 人工或超时围栏提交审批裁决（允许使用完整 `approvalId` 或不区分大小写的短码 `shortCode`）。 */
@@ -207,12 +220,43 @@ export type OllieCommand =
       decision: "allowed" | "denied";
       surface: DecisionSurface;
       reason?: string;
+      /** 可选：用户显式选择的原生审批选项 ID（如 ACP `optionId`）。 */
+      optionId?: string;
       /** 放行时是否在本会话内记住同类工具/命令自动放行规则。 */
       rememberForSession?: boolean;
       /** 可选显式白名单匹配模式（省略时由服务端按工具名与目标摘要安全派生）。 */
       allowPattern?: string;
     }
-  /** 由 `agent_run` Reactor 回写：提交轮次最终回复、思考文本、工具活动、足迹与 Token 遥测。 */
+  /** 由运行中 Agent 发起结构化用户追问（`AskUserQuestion` / ACP question），挂起等待任意端作答。 */
+  | {
+      type: "turn.request_question";
+      questionId: string;
+      shortCode: string;
+      threadId: string;
+      turnId: string;
+      title?: string;
+      questions: UserQuestionItem[];
+      expiresAt: string;
+    }
+  /** 提交结构化追问答案（或取消/超时退出）。 */
+  | {
+      type: "question.answer";
+      /** 接受完整 `questionId` 或短码（如 `Q100`）。 */
+      questionRef: string;
+      threadId?: string;
+      answers: Record<string, string | string[]>;
+      surface: DecisionSurface;
+      cancelled?: boolean;
+    }
+  /** 当目标 Agent 全池账号处于 429 冷却且存在确定恢复时间时，将轮次置为延时自动续跑等待态。 */
+  | {
+      type: "turn.mark_cooldown_waiting";
+      threadId: string;
+      turnId: string;
+      resetAt: string;
+      reason: string;
+    }
+  /** 由 `agent_run` Reactor 回写：提交轮次最终回复、思考文本、工具活动、计划步骤、足迹与 Token 遥测。 */
   | {
       type: "turn.complete";
       threadId: string;
@@ -223,6 +267,7 @@ export type OllieCommand =
       usage: TokenUsage | null;
       footprint?: TurnArtifactFootprint;
       toolActivities?: TurnToolActivity[];
+      planSteps?: TurnPlanStep[];
     }
   /** 由 `agent_run` Reactor 或重启崩溃自愈围栏回写：标记轮次失败并保留已记录的思考与工具轨迹。 */
   | {
@@ -233,6 +278,7 @@ export type OllieCommand =
       thinkingText?: string;
       postGitRef?: string | null;
       toolActivities?: TurnToolActivity[];
+      planSteps?: TurnPlanStep[];
     }
   /** 主动中止排队或运行中的轮次，释放底层 CLI 子进程与挂起审批。 */
   | {
@@ -290,6 +336,16 @@ export type OllieCommand =
   | {
       type: "account.delete";
       accountId: string;
+    }
+  /** 注册或更新自定义本地 ACP / Stdio Agent 配置（零代码扩展任意本地 CLI Agent）。 */
+  | {
+      type: "agent.register_custom";
+      agent: CustomAgentConfig;
+    }
+  /** 移除已注册的自定义 Agent 配置。 */
+  | {
+      type: "agent.remove_custom";
+      agentId: string;
     };
 
 /** 已提交命令的幂等回执（持久化在 `command_receipts` 表中，供重复请求原样返回）。 */

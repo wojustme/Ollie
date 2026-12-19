@@ -17,6 +17,12 @@ import {
   type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
+import {
+  executionModeRank,
+  normalizeAgentExecutionMode,
+  type AgentExecutionMode,
+} from "@ollie/contracts";
+import { RefreshCwIcon } from "../icons/Icons.tsx";
 import { AgentAvatar } from "../primitives/AgentAvatar.tsx";
 import { UiSelect, type UiSelectOption } from "../primitives/UiSelect.tsx";
 
@@ -51,6 +57,9 @@ export interface ModelSettingsPopoverProps {
   effortLabel?: (effort: string) => string;
   agentMode: string;
   availableModes: readonly ModelSettingsModeItem[];
+  maxExecutionMode?: AgentExecutionMode | null;
+  refreshingModels?: boolean;
+  onRefreshModels?: () => void;
   disabled?: boolean;
   side?: "top" | "bottom";
   title?: string;
@@ -99,6 +108,9 @@ export function ModelSettingsPopover({
   effortLabel = defaultEffortLabel,
   agentMode,
   availableModes,
+  maxExecutionMode = null,
+  refreshingModels = false,
+  onRefreshModels,
   disabled = false,
   side = "top",
   title = "Session Model Settings",
@@ -110,6 +122,8 @@ export function ModelSettingsPopover({
 }: ModelSettingsPopoverProps) {
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState<PopoverPosition | null>(null);
+  const [customModelDraft, setCustomModelDraft] = useState("");
+  const [showCustomModelInput, setShowCustomModelInput] = useState(false);
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -265,16 +279,24 @@ export function ModelSettingsPopover({
   const modeOptions = useMemo<UiSelectOption[]>(
     () =>
       availableModes.map((mode) => {
+        const capped =
+          Boolean(maxExecutionMode) &&
+          executionModeRank(normalizeAgentExecutionMode(mode.id, "supervised")) >
+            executionModeRank(maxExecutionMode!);
         const option: UiSelectOption = {
           value: mode.id,
           label: mode.displayName,
+          ...(capped ? { disabled: true } : {}),
         };
-        if (mode.description) {
+        if (capped) {
+          option.description = `Capped by project max mode (${maxExecutionMode})`;
+          option.badge = { label: "capped", tone: "muted" };
+        } else if (mode.description) {
           option.description = mode.description;
         }
         return option;
       }),
-    [availableModes],
+    [availableModes, maxExecutionMode],
   );
 
   const activeModeDisplay = useMemo(() => {
@@ -387,16 +409,73 @@ export function ModelSettingsPopover({
               </div>
 
               <div className="model-settings-field">
-                <span className="model-settings-field-label">Model</span>
-                <UiSelect
-                  label="Model"
-                  value={modelId}
-                  options={modelOptions}
-                  onValueChange={onSelectModel}
-                  disabled={disabled || models.length === 0}
-                  placeholder={modelDisplayName || "Default model"}
-                  side="bottom"
-                />
+                <div className="model-settings-field-row">
+                  <span className="model-settings-field-label">Model</span>
+                  <div className="model-settings-inline-actions">
+                    <button
+                      type="button"
+                      className="model-settings-link-btn"
+                      disabled={disabled}
+                      onClick={() => {
+                        setCustomModelDraft(modelId !== "default" ? modelId : "");
+                        setShowCustomModelInput((v) => !v);
+                      }}
+                    >
+                      {showCustomModelInput ? "Pick list" : "Custom ID"}
+                    </button>
+                    {onRefreshModels && (
+                      <button
+                        type="button"
+                        className="model-settings-link-btn"
+                        disabled={disabled || refreshingModels}
+                        title="Refresh available models from CLI"
+                        onClick={onRefreshModels}
+                      >
+                        <RefreshCwIcon size={11} />
+                        <span>{refreshingModels ? "Refreshing…" : "Refresh"}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {showCustomModelInput ? (
+                  <form
+                    className="custom-model-inline-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const val = customModelDraft.trim();
+                      if (val) {
+                        onSelectModel(val);
+                        setShowCustomModelInput(false);
+                      }
+                    }}
+                  >
+                    <input
+                      type="text"
+                      className="project-config-input project-settings-mono"
+                      placeholder="Enter model ID (e.g. gpt-6.1-sol)"
+                      value={customModelDraft}
+                      disabled={disabled}
+                      onChange={(e) => setCustomModelDraft(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-secondary"
+                      disabled={disabled || !customModelDraft.trim()}
+                    >
+                      Apply
+                    </button>
+                  </form>
+                ) : (
+                  <UiSelect
+                    label="Model"
+                    value={modelId}
+                    options={modelOptions}
+                    onValueChange={onSelectModel}
+                    disabled={disabled || models.length === 0}
+                    placeholder={modelDisplayName || "Default model"}
+                    side="bottom"
+                  />
+                )}
               </div>
 
               <div className="model-parameters">

@@ -14,4 +14,5 @@ export type {
   AtomicDecisionInput,
   ReactorJobDraft,
 } from "./repositories/event-store.ts";
+export type { CachedModelCatalogRecord } from "./repositories/custom-agent-repo.ts";
 export { SqliteStateStore } from "./sqlite-store.ts";

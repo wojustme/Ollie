@@ -10,19 +10,24 @@
 
 import { useState, type RefObject } from "react";
 import type { OllieClientSyncStore, OllieRpcWebSocketClient } from "@ollie/client";
-import type {
-  AccountProbeResult,
-  AgentId,
-  DesktopBridge,
-  ExternalEditorId,
-  ProjectRecord,
-  ThreadRecord,
-  ThreadSearchHit,
-  TurnRecord,
-  WorktreePolicy,
-  WorktreeRecord,
+import {
+  clampExecutionModeToCeiling,
+  normalizeAgentExecutionMode,
+  resolveProjectDefaultExecutionMode,
+  type AccountProbeResult,
+  type AgentId,
+  type CustomAgentConfig,
+  type DesktopBridge,
+  type ExternalEditorId,
+  type ProjectRecord,
+  type ThreadRecord,
+  type ThreadSearchHit,
+  type TurnRecord,
+  type WorktreePolicy,
+  type WorktreeRecord,
 } from "@ollie/contracts";
 import type {
+  ApprovalDecisionExtras,
   CreateProjectSubmission,
   MarkdownComposerHandle,
   ProjectSettingsUpdatePayload,
@@ -62,6 +67,7 @@ export interface UseWorkbenchCommandsOptions {
   refreshWorktreeStatus: () => void;
   onProjectCreated: () => void;
   onProjectModalClosed: () => void;
+  refreshDoctor: () => Promise<void>;
 }
 
 export function useWorkbenchCommands({
@@ -93,13 +99,20 @@ export function useWorkbenchCommands({
   refreshWorktreeStatus,
   onProjectCreated,
   onProjectModalClosed,
+  refreshDoctor,
 }: UseWorkbenchCommandsOptions) {
   const [creatingProject, setCreatingProject] = useState(false);
   const [savingProjectSettings, setSavingProjectSettings] = useState(false);
   const [deletingProject, setDeletingProject] = useState(false);
   const [registeringAccount, setRegisteringAccount] = useState(false);
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
+  const [probingAccounts, setProbingAccounts] = useState(false);
+  const [probeResults, setProbeResults] = useState<Map<string, AccountProbeResult>>(() => new Map());
   const [busyApprovalRef, setBusyApprovalRef] = useState<string | null>(null);
+  const [busyQuestionRef, setBusyQuestionRef] = useState<string | null>(null);
+  const [busyCustomAgent, setBusyCustomAgent] = useState(false);
+  const [busyWorktreeAction, setBusyWorktreeAction] = useState(false);
+  const [refreshingModels, setRefreshingModels] = useState(false);
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
 
   /** 选中并切换会话，同时按需拉取完整回合与检查点详情。 */
@@ -164,6 +177,8 @@ export function useWorkbenchCommands({
           defaultModel: payload.defaultModel,
           worktreePolicy: payload.worktreePolicy,
           approvalPolicy: payload.approvalPolicy,
+          defaultExecutionMode: payload.defaultExecutionMode,
+          maxExecutionMode: payload.maxExecutionMode,
           systemPrompt: payload.systemPrompt,
         },
       });
@@ -218,8 +233,8 @@ export function useWorkbenchCommands({
       ? defaultModelEntry?.defaultReasoningEffort ?? null
       : agentConfig.effort || defaultModelEntry?.defaultReasoningEffort || null;
     const preferredAgentMode = project
-      ? defaultModeEntry?.id ?? null
-      : agentConfig.mode || defaultModeEntry?.id || null;
+      ? resolveProjectDefaultExecutionMode(project)
+      : agentConfig.mode || defaultModeEntry?.id || "supervised";
 
     const threadId = randomId("th");
     const title = project
@@ -347,10 +362,10 @@ export function useWorkbenchCommands({
   const handleSwitchAgent = async (agentId: AgentId) => {
     const docEntry = displayedDoctorAgents.find((a) => a.agentId === agentId);
     const defaultModelEntry = docEntry?.models.find((m) => m.isDefault) ?? docEntry?.models[0];
-    const defaultModeEntry = docEntry?.modes?.find((m) => m.isDefault) ?? docEntry?.modes?.[0];
     const nextModelId = defaultModelEntry?.id ?? "default";
     const nextEffort = defaultModelEntry?.defaultReasoningEffort ?? null;
-    const nextMode = defaultModeEntry?.id ?? "default";
+    // 切换 Agent 时保持当前统一 4 档执行模式不变，避免不同 Agent 选项突变
+    const nextMode = clampExecutionModeToCeiling(agentConfig.mode, activeProject?.maxExecutionMode);
 
     if (!activeThread) {
       setDraftAgentId(agentId);
@@ -409,24 +424,51 @@ export function useWorkbenchCommands({
   };
 
   const handleSwitchMode = async (mode: string) => {
+    const clamped = clampExecutionModeToCeiling(
+      normalizeAgentExecutionMode(mode, "supervised"),
+      activeProject?.maxExecutionMode,
+    );
     if (!activeThread) {
-      setDraftMode(mode || "default");
+      setDraftMode(clamped);
       return;
     }
     await updateThreadAgentConfig({
       agentId: activeThread.preferredAgent,
       modelId: agentConfig.modelEntry?.id ?? activeThread.preferredModel,
       reasoningEffort: agentConfig.effort || null,
-      agentMode: mode || "default",
+      agentMode: clamped,
     });
   };
 
-  /** 提交新回合或向运行中的回合追加 Live Steer 指令（支持纯附件提交）。 */
+  /** 提交新回合或向运行中的回合追加 Live Steer 指令（支持 `/plan [prompt]`、`/mode <mode>` 快捷指令与纯附件提交）。 */
   const handleSubmitPrompt = async () => {
     const client = clientRef.current;
     const rawMarkdown = composerRef.current?.getMarkdown() ?? composerText;
-    const text = rawMarkdown.trim();
+    let text = rawMarkdown.trim();
     if (!client) return;
+
+    // 支持前端 Composer 快捷斜杠指令：`/mode <plan|supervised|accept_edits|auto>` 与 `/plan [prompt]`
+    let modeOverrideForTurn: string | null = null;
+    if (!activeThread?.runningTurnId && text.startsWith("/")) {
+      const modeMatch = /^\/mode\s+(\S+)\s*$/i.exec(text);
+      if (modeMatch) {
+        await handleSwitchMode(modeMatch[1]!);
+        setComposerText("");
+        return;
+      }
+      const planMatch = /^\/plan(?:\s+([\s\S]*))?$/i.exec(text);
+      if (planMatch) {
+        const rest = (planMatch[1] ?? "").trim();
+        await handleSwitchMode("plan");
+        if (!rest && attachments.readyAttachments.length === 0) {
+          setComposerText("");
+          return;
+        }
+        text = rest;
+        modeOverrideForTurn = "plan";
+      }
+    }
+
     if (activeThread?.runningTurnId) {
       if (!text) return;
     } else if (
@@ -457,10 +499,11 @@ export function useWorkbenchCommands({
           threadId: targetThreadId,
           turnIdForNewTurn: turnId,
           text,
-          modelOverride: agentConfig.modelEntry?.id ?? targetThread?.preferredModel ?? "default",
+          modelOverride: agentConfig.modelId || targetThread?.preferredModel || "default",
           reasoningEffortOverride:
             agentConfig.effort || targetThread?.preferredReasoningEffort || null,
-          agentModeOverride: agentConfig.mode || targetThread?.preferredAgentMode || null,
+          agentModeOverride:
+            modeOverrideForTurn ?? agentConfig.mode ?? targetThread?.preferredAgentMode ?? "supervised",
           ...(readyList.length > 0 ? { attachments: readyList } : {}),
         }),
       );
@@ -529,11 +572,39 @@ export function useWorkbenchCommands({
     }
   };
 
-  /** 审批裁决（`approval.decide`，支持勾选本会话自动放行白名单）。 */
+  /** 一键从 Plan 模式恢复构建模式并立即执行方案。 */
+  const handleExecutePlan = async (_planTurn: TurnRecord) => {
+    const client = clientRef.current;
+    if (!client || !activeThread || activeThread.runningTurnId) return;
+    const targetMode = clampExecutionModeToCeiling(
+      normalizeAgentExecutionMode(activeThread.previousBuildMode ?? "supervised", "supervised"),
+      activeProject?.maxExecutionMode,
+    );
+    await handleSwitchMode(targetMode);
+    const turnId = randomId("turn");
+    try {
+      await client.sendCommand(
+        store.buildInputCommand({
+          idempotencyKey: `web-exec-plan-${turnId}`,
+          threadId: activeThread.threadId,
+          turnIdForNewTurn: turnId,
+          text: "Proceed and implement the approved plan above.",
+          modelOverride: agentConfig.modelId || activeThread.preferredModel || "default",
+          reasoningEffortOverride: agentConfig.effort || activeThread.preferredReasoningEffort || null,
+          agentModeOverride: targetMode,
+        }),
+      );
+      setErrorBanner(null);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  /** 审批裁决（`approval.decide`，支持会话记忆白名单、拒绝原因与协议原生 optionId）。 */
   const handleApproval = async (
     approvalRef: string,
     decision: "allowed" | "denied",
-    options?: { rememberForSession?: boolean; allowPattern?: string },
+    extras?: ApprovalDecisionExtras & { allowPattern?: string },
   ) => {
     const client = clientRef.current;
     if (!client) return;
@@ -546,14 +617,118 @@ export function useWorkbenchCommands({
           ...(activeThread ? { threadId: activeThread.threadId } : {}),
           decision,
           surface: bridge ? "desktop_toast" : "web",
-          ...(options?.rememberForSession ? { rememberForSession: true } : {}),
-          ...(options?.allowPattern ? { allowPattern: options.allowPattern } : {}),
+          ...(extras?.reason ? { reason: extras.reason } : {}),
+          ...(extras?.rememberForSession ? { rememberForSession: true } : {}),
+          ...(extras?.allowPattern ? { allowPattern: extras.allowPattern } : {}),
+          ...(extras?.optionId ? { optionId: extras.optionId } : {}),
         }),
       );
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyApprovalRef((current) => (current === approvalRef ? null : current));
+    }
+  };
+
+  /** 结构化用户追问作答（`question.answer`）。 */
+  const handleAnswerQuestion = async (
+    questionRef: string,
+    answers: Record<string, string | string[]> | null,
+    cancelled = false,
+  ) => {
+    const client = clientRef.current;
+    if (!client) return;
+    setBusyQuestionRef(questionRef);
+    try {
+      await client.sendCommand(
+        store.buildAnswerQuestionCommand({
+          idempotencyKey: `web-qst-${randomId("ans")}`,
+          questionRef,
+          answers,
+          cancelled,
+          surface: bridge ? "desktop_toast" : "web",
+        }),
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyQuestionRef((curr) => (curr === questionRef ? null : curr));
+    }
+  };
+
+  /** 从当前会话的自动审批白名单中移除单条规则。 */
+  const handleRemoveAllowlistPattern = async (pattern: string) => {
+    const client = clientRef.current;
+    if (!client || !activeThread) return;
+    const next = (activeThread.approvalAllowlist ?? []).filter((p) => p !== pattern);
+    try {
+      await client.sendCommand(
+        store.buildUpdateApprovalAllowlistCommand({
+          idempotencyKey: `web-allow-${randomId("alw")}`,
+          threadId: activeThread.threadId,
+          patterns: next,
+        }),
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  /** 显式刷新当前 Agent 的模型目录并同步更新 Doctor 列表。 */
+  const handleRefreshModels = async () => {
+    const client = clientRef.current;
+    if (!client) return;
+    setRefreshingModels(true);
+    try {
+      await client.sendQuery({ type: "agents.refresh_models", agentId: agentConfig.agentId });
+      await refreshDoctor();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
+
+  /** 注册自定义本地 ACP / Stdio Agent。 */
+  const handleRegisterCustomAgent = async (agent: CustomAgentConfig) => {
+    const client = clientRef.current;
+    if (!client) return;
+    setBusyCustomAgent(true);
+    try {
+      await client.sendCommand(
+        store.buildRegisterCustomAgentCommand({
+          idempotencyKey: `web-cag-reg-${agent.agentId}-${randomId("reg")}`,
+          agent,
+        }),
+      );
+      await refreshDoctor();
+      setErrorBanner(null);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+      throw err;
+    } finally {
+      setBusyCustomAgent(false);
+    }
+  };
+
+  /** 移除自定义本地 Agent。 */
+  const handleRemoveCustomAgent = async (agentId: string) => {
+    const client = clientRef.current;
+    if (!client) return;
+    setBusyCustomAgent(true);
+    try {
+      await client.sendCommand(
+        store.buildRemoveCustomAgentCommand({
+          idempotencyKey: `web-cag-del-${agentId}-${randomId("del")}`,
+          agentId,
+        }),
+      );
+      await refreshDoctor();
+      setErrorBanner(null);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyCustomAgent(false);
     }
   };
 
@@ -805,7 +980,13 @@ export function useWorkbenchCommands({
     deletingProject,
     registeringAccount,
     busyAccountId,
+    probingAccounts,
+    probeResults,
     busyApprovalRef,
+    busyQuestionRef,
+    busyCustomAgent,
+    busyWorktreeAction,
+    refreshingModels,
     stoppingTurnId,
     selectThread,
     handleCreateProjectSubmit,
@@ -825,9 +1006,15 @@ export function useWorkbenchCommands({
     handleSwitchEffort,
     handleSwitchMode,
     handleSubmitPrompt,
+    handleExecutePlan,
     handleCancelTurn,
     handleRetryTurn,
     handleApproval,
+    handleAnswerQuestion,
+    handleRemoveAllowlistPattern,
+    handleRefreshModels,
+    handleRegisterCustomAgent,
+    handleRemoveCustomAgent,
     handleRollback,
     handleOpenExternalIde,
     handleWorktreeApply,

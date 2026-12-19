@@ -7,7 +7,17 @@
  * 3. 提供回合状态中文徽标文案、推理强度标签格式化及前端幂等 ID 生成。
  */
 
-import { BUILTIN_AGENT_IDS, type AgentId, type ThreadRecord, type TurnState } from "@ollie/contracts";
+import {
+  BUILTIN_AGENT_IDS,
+  clampExecutionModeToCeiling,
+  normalizeAgentExecutionMode,
+  UNIFIED_AGENT_EXECUTION_MODES,
+  type AgentExecutionMode,
+  type AgentId,
+  type ProjectRecord,
+  type ThreadRecord,
+  type TurnState,
+} from "@ollie/contracts";
 import type { DoctorAgentEntry, DoctorModeEntry, DoctorModelEntry } from "./types.ts";
 
 /** 5 大内置 CLI Agent 的标准回退展示名称表（与 `@ollie/agents` manifest 保持一致）。 */
@@ -50,6 +60,10 @@ export function formatTurnStatusLabel(state: TurnState | "interrupted"): string 
       return "排队中";
     case "awaiting_approval":
       return "等待审批";
+    case "awaiting_question":
+      return "等待回答";
+    case "cooldown_waiting":
+      return "限流等待";
     case "cancelled":
       return "已取消";
     case "failed":
@@ -114,19 +128,31 @@ export function getAgentDisplayName(
   );
 }
 
+/** 统一 4 档执行模式前端下拉项（全 Agent 严格一致） */
+export const UNIFIED_MODE_OPTIONS: readonly DoctorModeEntry[] = UNIFIED_AGENT_EXECUTION_MODES.map(
+  (m) => ({
+    id: m.id,
+    displayName: m.displayName,
+    description: m.description,
+    ...(m.isDefault ? { isDefault: true } : {}),
+  }),
+);
+
 /**
- * 根据 `agentId` 与 `modeId` 解析执行模式展示名。
- * 当模式为空或为 `"default"` 时返回 `null`，避免在元信息行冗余显示默认模式。
+ * 解析统一执行模式展示名。
  */
 export function getModeDisplayName(
-  agents: readonly DoctorAgentEntry[],
-  agentId: string,
+  _agents: readonly DoctorAgentEntry[],
+  _agentId: string,
   modeId?: string | null,
 ): string | null {
-  if (!modeId || modeId === "default") return null;
-  const entry = agents.find((a) => a.agentId === agentId);
-  const matched = entry?.modes?.find((m) => m.id === modeId);
-  return matched?.displayName ?? modeId;
+  if (!modeId) return null;
+  const normalized = normalizeAgentExecutionMode(modeId, "supervised");
+  if (normalized === "supervised" && (modeId === "default" || modeId === "supervised")) {
+    return "Supervised";
+  }
+  const found = UNIFIED_AGENT_EXECUTION_MODES.find((m) => m.id === normalized);
+  return found?.displayName ?? modeId;
 }
 
 /** 当前工作台生效的 Agent/Model/Effort/Mode 解析结果。 */
@@ -141,16 +167,16 @@ export interface ResolvedAgentConfig {
   availableEfforts: string[];
   effort: string;
   availableModes: DoctorModeEntry[];
-  mode: string;
+  mode: AgentExecutionMode;
+  maxExecutionMode: AgentExecutionMode | null;
 }
 
 /**
- * 统一解析当前工作台生效的模型配置：
- * - 若已选中会话，则以 `activeThread` 持久化偏好为准；
- * - 若尚未创建会话（零摩擦 Scratch 草稿态），则以草稿选择态为准，并自动回退至首个已安装的 CLI Agent。
+ * 统一解析当前工作台生效的模型与统一 4 档执行模式配置。
  */
 export function resolveEffectiveAgentConfig(options: {
   activeThread: ThreadRecord | null;
+  activeProject?: ProjectRecord | null;
   displayedDoctorAgents: readonly DoctorAgentEntry[];
   draftAgentId: AgentId | null;
   draftModelId: string | null;
@@ -159,6 +185,7 @@ export function resolveEffectiveAgentConfig(options: {
 }): ResolvedAgentConfig {
   const {
     activeThread,
+    activeProject = null,
     displayedDoctorAgents,
     draftAgentId,
     draftModelId,
@@ -179,9 +206,9 @@ export function resolveEffectiveAgentConfig(options: {
     availableModels.length === 0
       ? null
       : availableModels.find((m) => m.id === currentModelId) ??
-        availableModels.find((m) => m.isDefault) ??
-        availableModels[0] ??
-        null;
+        (currentModelId && currentModelId !== "default"
+          ? null
+          : availableModels.find((m) => m.isDefault) ?? availableModels[0] ?? null);
 
   const availableEfforts = modelEntry?.supportedReasoningEfforts ?? [];
   const rawEffort = activeThread ? activeThread.preferredReasoningEffort ?? "" : draftEffort ?? "";
@@ -192,14 +219,15 @@ export function resolveEffectiveAgentConfig(options: {
         ? rawEffort
         : modelEntry?.defaultReasoningEffort ?? availableEfforts[0] ?? "";
 
-  const availableModes = agentEntry?.modes ?? [];
-  const rawMode = activeThread ? activeThread.preferredAgentMode ?? "" : draftMode ?? "";
-  const mode =
-    availableModes.length === 0
-      ? "default"
-      : rawMode && availableModes.some((m) => m.id === rawMode)
-        ? rawMode
-        : availableModes.find((m) => m.isDefault)?.id ?? availableModes[0]?.id ?? "default";
+  const availableModes: DoctorModeEntry[] = [...UNIFIED_MODE_OPTIONS];
+  const rawMode = activeThread
+    ? activeThread.preferredAgentMode ?? activeProject?.defaultExecutionMode ?? "supervised"
+    : draftMode ?? activeProject?.defaultExecutionMode ?? "supervised";
+  const maxExecutionMode = activeProject?.maxExecutionMode ?? null;
+  const mode = clampExecutionModeToCeiling(
+    normalizeAgentExecutionMode(rawMode, "supervised"),
+    maxExecutionMode,
+  );
 
   const agentDisplayName = agentEntry?.displayName ?? getAgentDisplayName(displayedDoctorAgents, agentId);
   const modelId = modelEntry?.id ?? activeThread?.preferredModel ?? draftModelId ?? "default";
@@ -218,5 +246,6 @@ export function resolveEffectiveAgentConfig(options: {
     effort,
     availableModes,
     mode,
+    maxExecutionMode,
   };
 }

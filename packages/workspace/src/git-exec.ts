@@ -68,7 +68,23 @@ export async function runGit(
 }
 
 /**
- * 以原始 Buffer 形式向 `git` 命令的 stdin 喂入数据（如 `git apply` 补丁），避免创建中间临时补丁文件。
+ * 保留原始空白符（用于 `git diff` 补丁原文，避免 `.trim()` 破坏末尾换行导致 `git apply` 失败）。
+ */
+export async function runGitRaw(
+  cwd: string,
+  args: readonly string[],
+  extraEnv?: NodeJS.ProcessEnv,
+): Promise<string> {
+  const { stdout } = await execFileAsync("git", [...args], {
+    cwd,
+    env: { ...process.env, ...extraEnv },
+    maxBuffer: GIT_MAX_BUFFER_BYTES,
+  });
+  return stdout;
+}
+
+/**
+ * 以原始 Buffer 或字符串形式向 `git` 命令的 stdin 喂入数据（如 `git apply` 补丁），避免创建中间临时补丁文件。
  */
 export async function runGitWithInput(
   cwd: string,

@@ -3,11 +3,12 @@
  *
  * 子进程安全环境隔离、BYOS 目录覆写与确定性 Prompt 上下文编译工具。
  *
- * 安全设计（对应 `docs/05-agent-runtime-and-desktop.md` 1.1 & 2 节）：
+ * 安全设计：
  * 1. `buildSanitizedAgentEnv()` 严格按 `manifest.envAllowlist` 裁剪宿主机 `process.env`，
  *    从根源阻断飞书/钉钉/企微 `AppSecret` 或跨模型供应商 API Key 泄漏给无关 CLI 子进程；
- * 2. 若本轮命中 BYOS 账号池记录且配置了 `isolatedHomePath`，自动覆写 `accountHomeEnvKeys`
- *    （如 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`DSH_HOME`、`HOME`），实现多订阅账号物理隔离；
+ * 2. 若本轮命中 BYOS 账号池记录且配置了 `isolatedHomePath`，仅覆写厂商专属配置目录键
+ *    （如 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`GEMINI_CLI_HOME`、`TRAE_HOME`、`DSH_HOME`），
+ *    保留宿主机 `$HOME` 完整可用；对 Antigravity 自动注入 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`；
  * 3. `buildPromptWithContext()` 将双模上下文块与本地挂载附件路径确定性编译进提示词载荷。
  */
 
@@ -22,6 +23,7 @@ export function buildSanitizedAgentEnv(
   manifest: AgentManifest,
   baseEnv: NodeJS.ProcessEnv = process.env,
   account?: AgentAccountRecord,
+  extraEnv?: Readonly<Record<string, string>>,
 ): NodeJS.ProcessEnv {
   const sanitized: NodeJS.ProcessEnv = {};
   for (const key of manifest.envAllowlist) {
@@ -30,10 +32,21 @@ export function buildSanitizedAgentEnv(
       sanitized[key] = val;
     }
   }
-  // BYOS 多账号隔离：统一将当前 Agent 的配置根目录指向独立账号目录，避免 OAuth 凭据互相覆盖
+  // BYOS 多账号隔离：仅覆写当前 Agent 专属配置根目录，绝不覆写 $HOME 破坏 git/ssh/缓存
   if (account?.isolatedHomePath) {
     for (const homeKey of manifest.accountHomeEnvKeys) {
       sanitized[homeKey] = account.isolatedHomePath;
+    }
+    if (manifest.accountHomeEnvKeys.includes("GEMINI_CLI_HOME")) {
+      sanitized.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+    }
+  }
+  // 注入宿主机受控的短期会话环境变量（如单会话 OLLIE_MCP_URL / OLLIE_MCP_TOKEN）
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (v !== undefined) {
+        sanitized[k] = v;
+      }
     }
   }
   return sanitized;
@@ -68,6 +81,25 @@ export function buildPromptWithContext(
     sections.push(input.promptText);
   }
   return sections.join("\n\n");
+}
+
+/**
+ * 当目标 Agent 协议不支持原生 Plan 模式时，构造确定性的只读规划策略上下文块。
+ * 结合宿主机 `ApprovalGate` 在 `plan` 模式下对一切写入/变更操作的强拒拦截，形成双层兜底。
+ */
+export function buildPlanModeFallbackBlock(): ContextHandoffBlock {
+  return {
+    blockId: "ollie-plan-mode-policy",
+    kind: "system_policy",
+    content: [
+      `<ollie_mode_policy mode="plan">`,
+      "You are operating in PLAN (read-only) execution mode.",
+      "- Inspect the codebase, run read-only diagnostics, and produce a concrete, actionable implementation plan.",
+      "- Do NOT edit files, write patches, or execute mutating commands in this turn.",
+      "- When ready, clearly summarize the proposed steps so the user can approve and trigger Execute Plan.",
+      "</ollie_mode_policy>",
+    ].join("\n"),
+  };
 }
 
 /**
