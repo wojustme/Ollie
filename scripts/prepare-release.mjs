@@ -47,15 +47,15 @@ Usage:
   node scripts/prepare-release.mjs --help
 
 Options:
-  <version>   Target SemVer version (e.g. 2.0.0-alpha.1 or v2.0.0-alpha.1)
+  <version>   Target SemVer version (e.g. 0.0.2 or v0.0.2)
   --dry-run   Preview manifest changes without modifying any files
   --check     Verify all workspace, Tauri, and Cargo manifests share one version
   -h, --help  Show this help message
 
 Examples:
   pnpm run release:check
-  pnpm run release:prepare -- 2.0.0-alpha.1 --dry-run
-  pnpm run release:prepare -- 2.0.0-alpha.1
+  pnpm run release:prepare -- 0.0.2 --dry-run
+  pnpm run release:prepare -- 0.0.2
 `;
 
 /**
@@ -77,7 +77,7 @@ export function normalizeVersion(raw) {
   }
   if (!SEMVER_RE.test(stripped)) {
     throw new Error(
-      `Invalid SemVer version "${raw}". Expected MAJOR.MINOR.PATCH[-prerelease] (e.g. 2.0.0-alpha.1 or v2.0.0).`,
+      `Invalid SemVer version "${raw}". Expected MAJOR.MINOR.PATCH[-prerelease] (e.g. 0.0.2 or v0.0.1).`,
     );
   }
   return stripped;

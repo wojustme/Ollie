@@ -121,7 +121,7 @@ export async function discoverCodexAppServerModels(
           id: 1,
           method: "initialize",
           params: {
-            clientInfo: { name: "ollie", version: "2.0.0" },
+            clientInfo: { name: "ollie", version: "0.0.1" },
             capabilities: { experimentalApi: true },
           },
         })}\n`,
@@ -316,7 +316,7 @@ export async function runCodexAppServerTurn(
     await callRpc(
       "initialize",
       {
-        clientInfo: { name: "ollie", version: "2.0.0" },
+        clientInfo: { name: "ollie", version: "0.0.1" },
         capabilities: { experimentalApi: true },
       },
       20_000,

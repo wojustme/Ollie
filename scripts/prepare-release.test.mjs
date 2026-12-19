@@ -15,7 +15,7 @@ import {
   updateJsonManifestVersion,
 } from "./prepare-release.mjs";
 
-function createFixtureMonorepo(version = "2.0.0-alpha.0", options = {}) {
+function createFixtureMonorepo(version = "0.0.1", options = {}) {
   const { includeCargoLock = true } = options;
   const root = mkdtempSync(join(tmpdir(), "ollie-release-test-"));
 
@@ -99,11 +99,11 @@ function createFixtureMonorepo(version = "2.0.0-alpha.0", options = {}) {
 }
 
 test("normalizeVersion validates SemVer and strips optional leading v", () => {
-  assert.equal(normalizeVersion("2.0.0"), "2.0.0");
-  assert.equal(normalizeVersion("v2.0.0-alpha.1"), "2.0.0-alpha.1");
+  assert.equal(normalizeVersion("0.0.1"), "0.0.1");
+  assert.equal(normalizeVersion("v0.0.2-alpha.1"), "0.0.2-alpha.1");
   assert.equal(normalizeVersion(" 1.2.3-rc.0 "), "1.2.3-rc.0");
 
-  for (const invalid of ["", "v", "2.0", "01.0.0", "2.0.0+build.1", "v2.0.0+1", "latest"]) {
+  for (const invalid of ["", "v", "0.1", "01.0.0", "0.0.1+build.1", "v0.0.1+1", "latest"]) {
     assert.throws(() => normalizeVersion(invalid), /Invalid|empty/i);
   }
 });
@@ -111,43 +111,43 @@ test("normalizeVersion validates SemVer and strips optional leading v", () => {
 test("parseCliArgs handles --check, --dry-run, pnpm -- separator, and invalid combinations", () => {
   assert.deepEqual(parseCliArgs(["--check"]), { mode: "check" });
   assert.deepEqual(parseCliArgs(["--help"]), { mode: "help" });
-  assert.deepEqual(parseCliArgs(["--", "v2.0.0-alpha.1", "--dry-run"]), {
+  assert.deepEqual(parseCliArgs(["--", "v0.0.2-alpha.1", "--dry-run"]), {
     mode: "prepare",
-    version: "2.0.0-alpha.1",
+    version: "0.0.2-alpha.1",
     dryRun: true,
   });
-  assert.deepEqual(parseCliArgs(["2.1.0"]), {
+  assert.deepEqual(parseCliArgs(["0.1.0"]), {
     mode: "prepare",
-    version: "2.1.0",
+    version: "0.1.0",
     dryRun: false,
   });
 
   assert.throws(() => parseCliArgs([]), /Missing target version/);
-  assert.throws(() => parseCliArgs(["--check", "2.0.0"]), /Unexpected version argument/);
+  assert.throws(() => parseCliArgs(["--check", "0.0.1"]), /Unexpected version argument/);
   assert.throws(() => parseCliArgs(["--check", "--dry-run"]), /Cannot combine/);
   assert.throws(() => parseCliArgs(["--unknown"]), /Unknown option/);
-  assert.throws(() => parseCliArgs(["2.0.0", "2.0.1"]), /single version/);
+  assert.throws(() => parseCliArgs(["0.0.1", "0.0.2"]), /single version/);
 });
 
 test("updateJsonManifestVersion preserves formatting and ignores nested version keys", () => {
   const raw = [
     "{",
-    '  "meta": { "version": "0.0.1" },',
+    '  "meta": { "version": "0.0.0" },',
     '  "description": "version",',
-    '  "version": "2.0.0-alpha.0",',
+    '  "version": "0.0.1",',
     '  "targets": ["app", "dmg"]',
     "}",
     "",
   ].join("\r\n");
 
-  const updated = updateJsonManifestVersion(raw, "2.0.0-alpha.1", "fixture.json");
-  assert.equal(updated.currentVersion, "2.0.0-alpha.0");
+  const updated = updateJsonManifestVersion(raw, "0.0.2", "fixture.json");
+  assert.equal(updated.currentVersion, "0.0.1");
   assert.equal(updated.changed, true);
   assert.equal(
     updated.updatedContent,
-    raw.replace('"version": "2.0.0-alpha.0"', '"version": "2.0.0-alpha.1"'),
+    raw.replace('"version": "0.0.1"', '"version": "0.0.2"'),
   );
-  assert.ok(updated.updatedContent.includes('"meta": { "version": "0.0.1" }'));
+  assert.ok(updated.updatedContent.includes('"meta": { "version": "0.0.0" }'));
   assert.ok(updated.updatedContent.includes('"targets": ["app", "dmg"]'));
 });
 
@@ -155,43 +155,43 @@ test("updateCargoTomlVersion and updateCargoLockPackageVersion only touch the lo
   const toml = [
     "[package]",
     'name = "ollie-desktop"',
-    'version = "2.0.0-alpha.0" # current',
+    'version = "0.0.1" # current',
     "",
     "[dependencies]",
-    'tauri = { version = "2.0.0-alpha.0" }',
+    'tauri = { version = "0.0.1" }',
     "",
   ].join("\n");
 
-  const tomlResult = updateCargoTomlVersion(toml, "2.0.0-alpha.2");
+  const tomlResult = updateCargoTomlVersion(toml, "0.0.2");
   assert.equal(tomlResult.packageName, "ollie-desktop");
   assert.equal(tomlResult.changed, true);
-  assert.ok(tomlResult.updatedContent.includes('version = "2.0.0-alpha.2" # current'));
-  assert.ok(tomlResult.updatedContent.includes('tauri = { version = "2.0.0-alpha.0" }'));
+  assert.ok(tomlResult.updatedContent.includes('version = "0.0.2" # current'));
+  assert.ok(tomlResult.updatedContent.includes('tauri = { version = "0.0.1" }'));
 
   const lock = [
     "[[package]]",
     'name = "ollie-desktop"',
-    'version = "2.0.0-alpha.0"',
+    'version = "0.0.1"',
     'source = "registry+https://example.invalid"',
     "",
     "[[package]]",
     'name = "ollie-desktop"',
-    'version = "2.0.0-alpha.0"',
+    'version = "0.0.1"',
     "",
   ].join("\n");
 
-  const lockResult = updateCargoLockPackageVersion(lock, "ollie-desktop", "2.0.0-alpha.2");
+  const lockResult = updateCargoLockPackageVersion(lock, "ollie-desktop", "0.0.2");
   assert.equal(lockResult.changed, true);
   assert.ok(
     lockResult.updatedContent.includes(
-      'name = "ollie-desktop"\nversion = "2.0.0-alpha.0"\nsource = "registry+https://example.invalid"',
+      'name = "ollie-desktop"\nversion = "0.0.1"\nsource = "registry+https://example.invalid"',
     ),
   );
-  assert.ok(lockResult.updatedContent.endsWith('name = "ollie-desktop"\nversion = "2.0.0-alpha.2"\n'));
+  assert.ok(lockResult.updatedContent.endsWith('name = "ollie-desktop"\nversion = "0.0.2"\n'));
 });
 
 test("prepareRelease dry-run, apply, drift detection, and idempotency work end-to-end", () => {
-  const root = createFixtureMonorepo("2.0.0-alpha.0");
+  const root = createFixtureMonorepo("0.0.1");
   try {
     // 1. Initial --check passes
     assert.equal(checkReleaseVersions(root).ok, true);
@@ -199,7 +199,7 @@ test("prepareRelease dry-run, apply, drift detection, and idempotency work end-t
     // 2. --dry-run prints URL & CLI instructions without modifying disk
     const dryOut = [];
     const dryErr = [];
-    const dryCode = runCli(["v2.0.0-alpha.1", "--dry-run"], {
+    const dryCode = runCli(["v0.0.2", "--dry-run"], {
       repoRoot: root,
       stdout: (line) => dryOut.push(line),
       stderr: (line) => dryErr.push(line),
@@ -209,16 +209,16 @@ test("prepareRelease dry-run, apply, drift detection, and idempotency work end-t
     assert.match(dryOut.join("\n"), /DRY RUN/);
     assert.match(
       dryOut.join("\n"),
-      /https:\/\/github\.com\/wojustme\/Ollie\/releases\/new\?tag=v2\.0\.0-alpha\.1/,
+      /https:\/\/github\.com\/wojustme\/Ollie\/releases\/new\?tag=v0\.0\.2/,
     );
-    assert.match(dryOut.join("\n"), /git tag -a v2\.0\.0-alpha\.1/);
-    assert.equal(checkReleaseVersions(root).expectedVersion, "2.0.0-alpha.0");
+    assert.match(dryOut.join("\n"), /git tag -a v0\.0\.2/);
+    assert.equal(checkReleaseVersions(root).expectedVersion, "0.0.1");
 
     // 3. Apply updates all 7 fixture manifests while preserving formatting
-    const applied = prepareRelease("2.0.0-alpha.1", { repoRoot: root });
+    const applied = prepareRelease("0.0.2", { repoRoot: root });
     assert.equal(applied.changedCount, 7);
     assert.equal(checkReleaseVersions(root).ok, true);
-    assert.equal(checkReleaseVersions(root).expectedVersion, "2.0.0-alpha.1");
+    assert.equal(checkReleaseVersions(root).expectedVersion, "0.0.2");
 
     const tauriAfter = readFileSync(join(root, "apps/desktop/src-tauri/tauri.conf.json"), "utf8");
     assert.ok(tauriAfter.includes('"targets": ["app", "dmg"]'));
@@ -226,20 +226,20 @@ test("prepareRelease dry-run, apply, drift detection, and idempotency work end-t
     const lockAfter = readFileSync(join(root, "apps/desktop/src-tauri/Cargo.lock"), "utf8");
     assert.ok(
       lockAfter.includes(
-        'name = "external-crate"\nversion = "2.0.0-alpha.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"',
+        'name = "external-crate"\nversion = "0.0.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"',
       ),
     );
-    assert.ok(lockAfter.includes('name = "ollie-desktop"\nversion = "2.0.0-alpha.1"'));
+    assert.ok(lockAfter.includes('name = "ollie-desktop"\nversion = "0.0.2"'));
 
     // 4. Re-running with same version is idempotent
-    const secondRun = prepareRelease("v2.0.0-alpha.1", { repoRoot: root });
+    const secondRun = prepareRelease("v0.0.2", { repoRoot: root });
     assert.equal(secondRun.changedCount, 0);
 
     // 5. Mutating one manifest causes --check to fail with mismatch details
     const driftedPath = join(root, "apps/desktop/src-tauri/tauri.conf.json");
     writeFileSync(
       driftedPath,
-      readFileSync(driftedPath, "utf8").replace("2.0.0-alpha.1", "2.0.0-alpha.9"),
+      readFileSync(driftedPath, "utf8").replace("0.0.2", "0.0.9"),
       "utf8",
     );
     const checkErr = [];
@@ -256,9 +256,9 @@ test("prepareRelease dry-run, apply, drift detection, and idempotency work end-t
 });
 
 test("prepareRelease handles workspace without Cargo.lock", () => {
-  const root = createFixtureMonorepo("2.0.0-alpha.0", { includeCargoLock: false });
+  const root = createFixtureMonorepo("0.0.1", { includeCargoLock: false });
   try {
-    const result = prepareRelease("2.0.0", { repoRoot: root });
+    const result = prepareRelease("0.1.0", { repoRoot: root });
     assert.equal(result.manifests.length, 6);
     assert.equal(result.changedCount, 6);
     assert.equal(checkReleaseVersions(root).ok, true);

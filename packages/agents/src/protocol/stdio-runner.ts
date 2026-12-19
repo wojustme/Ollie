@@ -394,7 +394,7 @@ export async function runGenericStdioTurn(
         jsonrpc: "2.0",
         id: "ollie-init",
         method: "initialize",
-        params: { clientInfo: { name: "ollie", version: "2.0.0" } },
+        params: { clientInfo: { name: "ollie", version: "0.0.1" } },
       })}\n`,
     );
     child.stdin.write(

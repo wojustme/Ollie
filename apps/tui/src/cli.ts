@@ -33,7 +33,7 @@ export async function runOllieCli(argv = process.argv.slice(2)): Promise<number>
   const route = parseOllieCliArgs(argv);
 
   if (route.mode === "version") {
-    process.stdout.write("ollie v2.0.0-alpha.0\n");
+    process.stdout.write("ollie v0.0.1\n");
     return 0;
   }
 

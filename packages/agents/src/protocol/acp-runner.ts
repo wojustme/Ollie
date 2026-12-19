@@ -188,7 +188,7 @@ export async function runAcpTurn(
       {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: "ollie", version: "2.0.0" },
+        clientInfo: { name: "ollie", version: "0.0.1" },
       },
       20_000,
     );

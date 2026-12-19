@@ -1,7 +1,7 @@
 # Ollie Tauri v2 Desktop build & GitHub Releases workflow.
 #
 # Supported release & build flows:
-# 1. Push tag `v*` (`git push origin v2.0.0-alpha.0`):
+# 1. Push tag `v*` (`git push origin v0.0.1`):
 #    Builds macOS arm64 + x64 bundles (.dmg & .app.tar.gz), computes SHA256SUMS.txt,
 #    and creates a draft GitHub Release with auto-generated notes (`.github/release.yml`),
 #    or attaches/updates assets if a release for the tag already exists (preserving its
@@ -14,7 +14,7 @@
 # 3. Manual `workflow_dispatch` (blank `tag` input):
 #    Builds desktop bundles + per-architecture checksums from the selected ref and
 #    uploads them as workflow artifacts only (no GitHub Release created/modified).
-# 4. Manual `workflow_dispatch` (with `tag` input, e.g. `v2.0.0-alpha.0`):
+# 4. Manual `workflow_dispatch` (with `tag` input, e.g. `v0.0.1`):
 #    Force-rebuilds desktop bundles from that existing git tag and attaches/overwrites
 #    assets on its GitHub Release (or creates a draft release if none exists yet).
 #
@@ -38,7 +38,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional existing git tag (e.g. v2.0.0-alpha.0) to build and attach assets to its GitHub Release; leave blank for artifact-only build'
+        description: 'Optional existing git tag (e.g. v0.0.1) to build and attach assets to its GitHub Release; leave blank for artifact-only build'
         required: false
         type: string
         default: ''

@@ -2279,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-desktop"
-version = "2.0.0-alpha.0"
+version = "0.0.1"
 dependencies = [
  "keyring",
  "serde",
