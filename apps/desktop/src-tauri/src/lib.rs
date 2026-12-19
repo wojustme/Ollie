@@ -307,7 +307,7 @@ fn build_enriched_path() -> String {
     let home_dir = std::env::var("HOME").unwrap_or_default();
     let current_path = std::env::var("PATH").unwrap_or_default();
     format!(
-        "{home_dir}/.local/bin:{home_dir}/.local/node/bin:/opt/homebrew/bin:/usr/local/bin:{current_path}"
+        "{home_dir}/.local/bin/node/bin:{home_dir}/.local/bin:{home_dir}/.local/node/bin:{home_dir}/.volta/bin:{home_dir}/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:{current_path}"
     )
 }
 
