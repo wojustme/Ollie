@@ -11,7 +11,7 @@
  */
 
 import type { ByosAccountPool } from "@ollie/agents";
-import type { EventEnvelope, TurnRecord } from "@ollie/contracts";
+import type { EventEnvelope, TurnRecord, WorktreeRecord } from "@ollie/contracts";
 import type { SqliteStateStore } from "@ollie/storage";
 import { upsertToolActivityList, type DaemonState } from "./types.ts";
 
@@ -62,6 +62,34 @@ export function hydrateStateFromStorage(
   }
 
   return nextApprovalSeq;
+}
+
+/**
+ * 同步更新指定 Worktree 在 SQLite 与内存投影中的生命周期状态（例如 `cleanup_worktree` 完成后置为 `cleaned`）。
+ */
+export function markWorktreeStatus(
+  store: SqliteStateStore,
+  state: DaemonState,
+  worktreeId: string,
+  status: WorktreeRecord["status"],
+  now = new Date().toISOString(),
+): WorktreeRecord | null {
+  if (!worktreeId) return null;
+  const existing =
+    state.worktrees.get(worktreeId) ??
+    store.listWorktrees().find((w) => w.worktreeId === worktreeId) ??
+    null;
+  if (!existing) return null;
+
+  const updated: WorktreeRecord = {
+    ...existing,
+    threadId: status === "cleaned" ? null : existing.threadId,
+    status,
+    updatedAt: now,
+  };
+  store.upsertWorktree(updated);
+  state.worktrees.set(worktreeId, updated);
+  return updated;
 }
 
 /**

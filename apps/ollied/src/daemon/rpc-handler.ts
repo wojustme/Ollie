@@ -34,6 +34,10 @@ import {
 } from "./account-handler.ts";
 import type { ApprovalGate } from "./approval-gate.ts";
 import { maybeBuildCompactionJobDraft } from "./compaction-worker.ts";
+import {
+  buildThreadDeleteGitSnapshotJobs,
+  resolveAgentRunConcurrencyKey,
+} from "./git-gc-worker.ts";
 import { applyMemoryProjections, persistEventProjections } from "./projections.ts";
 import type { DaemonRuntimeContext } from "./types.ts";
 import { cleanupScratchDirectory } from "./workspace-resolver.ts";
@@ -276,12 +280,12 @@ export function handleRpcFrame(
         }
       }
 
-      // 构造随事件同事务落盘的 Outbox Reactor 任务（agent_run 或 compaction）
+      // 构造随事件同事务落盘的 Outbox Reactor 任务（agent_run / compaction / git_snapshot）
       const reactorJobs: ReactorJobDraft[] = [];
       if (cmd.type === "turn.submit") {
         reactorJobs.push({
           queueKind: "agent_run",
-          concurrencyKey: `thread:${targetThreadId}`,
+          concurrencyKey: resolveAgentRunConcurrencyKey(ctx, targetThreadId),
           payload: { threadId: targetThreadId, turnId: cmd.turnId },
         });
       } else if (cmd.type === "turn.complete") {
@@ -293,6 +297,8 @@ export function handleRpcFrame(
         if (compactionJob) {
           reactorJobs.push(compactionJob);
         }
+      } else if (cmd.type === "thread.delete") {
+        reactorJobs.push(...buildThreadDeleteGitSnapshotJobs(ctx, targetThreadId));
       }
 
       const committed = ctx.store.commitDecision({
@@ -583,6 +589,9 @@ function triggerPostCommitSideEffects(
         "Thread deleted while awaiting approval",
       );
       cleanupScratchDirectory(ctx.config.homeDir, ev.threadId);
+      if (ctx.isReactorRunning()) {
+        ctx.scheduleReactorPump();
+      }
     } else if (ev.type === "turn.approval_decided") {
       approvalGate.resolveDecision(
         ev.approvalId,

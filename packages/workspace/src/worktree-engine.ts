@@ -14,11 +14,58 @@
  *    再借临时 `GIT_INDEX_FILE` 精确还原目标快照并清理多余文件，同样不触动 `HEAD` 与用户暂存区。
  */
 
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type { GitDiffFileEntry } from "@ollie/contracts";
 import { buildHiddenSnapshotRef, mapGitStatusCode, runGit, type SnapshotPhase } from "./git-exec.ts";
+
+/** 默认回滚安全备份引用（`refs/ollie/recovery/*`）最大保留时长（7 天） */
+export const DEFAULT_MAX_RECOVERY_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** 隐藏引用前缀常量（所有枚举与清理操作严格限定在此命名空间内） */
+const HIDDEN_REFS_ROOT = "refs/ollie";
+const HIDDEN_REFS_PREFIX = `${HIDDEN_REFS_ROOT}/`;
+const THREAD_REFS_PATTERN = /^refs\/ollie\/threads\/([^/]+)\//;
+const RECOVERY_REFS_PATTERN = /^refs\/ollie\/recovery\/(.+)$/;
+
+/** 校验分支名是否为安全的 Ollie 托管隔离分支（严格限定 `ollie/*`） */
+function isSafeOllieBranchName(branchName: string): boolean {
+  if (!branchName.startsWith("ollie/")) return false;
+  if (!/^ollie\/[A-Za-z0-9._/-]+$/.test(branchName)) return false;
+  if (
+    branchName.includes("..") ||
+    branchName.includes("//") ||
+    branchName.includes("@{") ||
+    branchName.endsWith("/") ||
+    branchName.endsWith(".lock")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** 校验并归一化隐藏引用前缀，严禁越界枚举常规分支或标签 */
+function normalizeHiddenRefPrefix(prefix?: string): string {
+  const raw = (prefix ?? HIDDEN_REFS_PREFIX).trim();
+  if (
+    (raw !== HIDDEN_REFS_ROOT && !raw.startsWith(HIDDEN_REFS_PREFIX)) ||
+    raw.includes("..") ||
+    /\s/.test(raw)
+  ) {
+    throw new Error(`Invalid hidden ref prefix "${raw}": must be within ${HIDDEN_REFS_PREFIX}`);
+  }
+  return raw;
+}
+
+async function pathExists(targetPath: string): Promise<boolean> {
+  try {
+    await access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** 单次隐藏引用快照采集结果 */
 export interface SnapshotCaptureResult {
@@ -36,6 +83,25 @@ export interface RollbackResult {
   readonly recoveryRef: string;
   /** 实际检出恢复的目标隐藏引用 */
   readonly restoredRef: string;
+}
+
+/** `refs/ollie/*` 隐藏引用条目元数据 */
+export interface HiddenRefEntry {
+  readonly refName: string;
+  readonly commitSha: string;
+  readonly committedAtMs: number;
+}
+
+/** 移除隔离 Worktree 及关联 `ollie/*` 分支的结果 */
+export interface RemoveIsolatedWorktreeResult {
+  readonly worktreeRemoved: boolean;
+  readonly branchDeleted: boolean;
+}
+
+/** 清理孤儿线程快照引用与过期恢复备份引用的结果 */
+export interface PruneOrphanHiddenRefsResult {
+  readonly deletedRefs: readonly string[];
+  readonly preservedRefs: readonly string[];
 }
 
 /**
@@ -56,11 +122,29 @@ export interface WorkspaceEngine {
     branchName: string;
   }): Promise<{ headCommitSha: string }>;
 
-  /** 强制移除并清理已归档或删除会话对应的 `git worktree` */
+  /** 强制移除并清理已归档或删除会话对应的 `git worktree` 及安全 `ollie/*` 分支 */
+  removeIsolatedWorktree(options: {
+    repoRootPath: string;
+    worktreePath: string;
+    branchName?: string | null;
+  }): Promise<RemoveIsolatedWorktreeResult>;
+
+  /** @deprecated 兼容别名，内部委托至 {@link removeIsolatedWorktree} */
   removeWorktree?(options: {
     repoRootPath: string;
     worktreePath: string;
   }): Promise<void>;
+
+  /** 列出 `refs/ollie/*` 命名空间下的隐藏引用（默认全量列出 `refs/ollie/`） */
+  listHiddenRefs(workspacePath: string, prefix?: string): Promise<readonly HiddenRefEntry[]>;
+
+  /** 清理已删除会话的孤儿 `refs/ollie/threads/*` 与过期 `refs/ollie/recovery/*` 引用 */
+  pruneOrphanHiddenRefs(options: {
+    workspacePath: string;
+    activeThreadIds: Iterable<string>;
+    maxRecoveryAgeMs?: number;
+    nowMs?: number;
+  }): Promise<PruneOrphanHiddenRefsResult>;
 
   /** 在指定轮次 `pre` / `post` 阶段无侵入捕获当前工作区快照至 Git Hidden Ref */
   captureHiddenSnapshot(options: {
@@ -124,11 +208,163 @@ export class LocalGitWorkspaceEngine implements WorkspaceEngine {
     return { headCommitSha };
   }
 
+  async removeIsolatedWorktree(options: {
+    repoRootPath: string;
+    worktreePath: string;
+    branchName?: string | null;
+  }): Promise<RemoveIsolatedWorktreeResult> {
+    if (!options.repoRootPath.trim() || !options.worktreePath.trim()) {
+      throw new Error("removeIsolatedWorktree requires non-empty repoRootPath and worktreePath");
+    }
+
+    const resolvedRepo = resolve(options.repoRootPath);
+    const resolvedWorktree = resolve(options.worktreePath);
+    if (resolvedWorktree === resolvedRepo || resolvedRepo.startsWith(`${resolvedWorktree}${sep}`)) {
+      throw new Error(
+        `Refusing to remove main repository root or ancestor path: ${resolvedWorktree}`,
+      );
+    }
+
+    let worktreeRemoved = false;
+    try {
+      await runGit(options.repoRootPath, ["worktree", "remove", "--force", options.worktreePath]);
+      worktreeRemoved = true;
+    } catch {
+      // 若 worktree 已被外部删除或处于陈旧未注册状态，回落到安全目录清理 + worktree prune
+      if (await pathExists(resolvedWorktree)) {
+        await rm(resolvedWorktree, { recursive: true, force: true });
+        worktreeRemoved = true;
+      }
+    }
+
+    // 兜底清除可能残留的孤立目录
+    if (await pathExists(resolvedWorktree)) {
+      await rm(resolvedWorktree, { recursive: true, force: true });
+      worktreeRemoved = true;
+    }
+
+    await runGit(options.repoRootPath, ["worktree", "prune"]);
+
+    let branchDeleted = false;
+    if (options.branchName) {
+      const normalizedBranch = options.branchName.trim().replace(/^refs\/heads\//, "");
+      if (isSafeOllieBranchName(normalizedBranch)) {
+        try {
+          await runGit(options.repoRootPath, [
+            "show-ref",
+            "--verify",
+            "--quiet",
+            `refs/heads/${normalizedBranch}`,
+          ]);
+          await runGit(options.repoRootPath, ["branch", "-D", "--", normalizedBranch]);
+          branchDeleted = true;
+        } catch {
+          // 分支不存在或仍被其他活跃 worktree 检出时安全跳过
+          branchDeleted = false;
+        }
+      }
+    }
+
+    return { worktreeRemoved, branchDeleted };
+  }
+
   async removeWorktree(options: {
     repoRootPath: string;
     worktreePath: string;
   }): Promise<void> {
-    await runGit(options.repoRootPath, ["worktree", "remove", "--force", options.worktreePath]);
+    await this.removeIsolatedWorktree(options);
+  }
+
+  async listHiddenRefs(
+    workspacePath: string,
+    prefix: string = HIDDEN_REFS_PREFIX,
+  ): Promise<readonly HiddenRefEntry[]> {
+    const normalizedPrefix = normalizeHiddenRefPrefix(prefix);
+    const out = await runGit(workspacePath, [
+      "for-each-ref",
+      "--format=%(refname)\t%(objectname)\t%(committerdate:unix)",
+      normalizedPrefix,
+    ]);
+    if (!out) {
+      return [];
+    }
+
+    const entries: HiddenRefEntry[] = [];
+    for (const line of out.split("\n")) {
+      if (!line.trim()) continue;
+      const [refName, commitSha, unixRaw] = line.split("\t");
+      if (!refName || !commitSha || !refName.startsWith(HIDDEN_REFS_PREFIX)) {
+        continue;
+      }
+      const unixSec = Number.parseInt(unixRaw ?? "", 10);
+      entries.push({
+        refName,
+        commitSha,
+        committedAtMs: Number.isFinite(unixSec) ? unixSec * 1000 : 0,
+      });
+    }
+    return entries;
+  }
+
+  async pruneOrphanHiddenRefs(options: {
+    workspacePath: string;
+    activeThreadIds: Iterable<string>;
+    maxRecoveryAgeMs?: number;
+    nowMs?: number;
+  }): Promise<PruneOrphanHiddenRefsResult> {
+    const activeSet = new Set(options.activeThreadIds);
+    const maxRecoveryAgeMs = options.maxRecoveryAgeMs ?? DEFAULT_MAX_RECOVERY_AGE_MS;
+    const nowMs = options.nowMs ?? Date.now();
+    const entries = await this.listHiddenRefs(options.workspacePath, HIDDEN_REFS_PREFIX);
+
+    const deletedRefs: string[] = [];
+    const preservedRefs: string[] = [];
+
+    for (const entry of entries) {
+      let shouldDelete = false;
+      const threadMatch = THREAD_REFS_PATTERN.exec(entry.refName);
+      if (threadMatch) {
+        const threadId = threadMatch[1]!;
+        shouldDelete = !activeSet.has(threadId);
+      } else {
+        const recoveryMatch = RECOVERY_REFS_PATTERN.exec(entry.refName);
+        if (recoveryMatch && Number.isFinite(maxRecoveryAgeMs)) {
+          const tag = recoveryMatch[1]!;
+          const tagTimestampMs = /^\d{12,15}$/.test(tag) ? Number(tag) : null;
+          const effectiveTimestampMs =
+            tagTimestampMs !== null
+              ? entry.committedAtMs > 0
+                ? Math.min(tagTimestampMs, entry.committedAtMs)
+                : tagTimestampMs
+              : entry.committedAtMs;
+          const ageMs = nowMs - effectiveTimestampMs;
+          shouldDelete = ageMs >= Math.max(0, maxRecoveryAgeMs);
+        }
+      }
+
+      if (
+        shouldDelete &&
+        (entry.refName.startsWith("refs/ollie/threads/") ||
+          entry.refName.startsWith("refs/ollie/recovery/"))
+      ) {
+        try {
+          await runGit(options.workspacePath, [
+            "update-ref",
+            "-d",
+            entry.refName,
+            entry.commitSha,
+          ]);
+          deletedRefs.push(entry.refName);
+        } catch {
+          // 并发已被删除或更新时忽略本次删除，保持幂等安全
+          preservedRefs.push(entry.refName);
+        }
+      } else {
+        preservedRefs.push(entry.refName);
+      }
+    }
+
+    return { deletedRefs, preservedRefs };
   }
 
   /**

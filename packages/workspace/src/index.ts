@@ -7,7 +7,11 @@
 
 export { buildHiddenSnapshotRef, type SnapshotPhase } from "./git-exec.ts";
 export {
+  DEFAULT_MAX_RECOVERY_AGE_MS,
   LocalGitWorkspaceEngine,
+  type HiddenRefEntry,
+  type PruneOrphanHiddenRefsResult,
+  type RemoveIsolatedWorktreeResult,
   type RollbackResult,
   type SnapshotCaptureResult,
   type WorkspaceEngine,

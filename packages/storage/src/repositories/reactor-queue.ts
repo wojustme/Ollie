@@ -10,8 +10,10 @@
  *   将孤儿或过期租约任务标记为 `failed`，配合守护进程发出中断事件，彻底避免队列永久死锁。
  */
 
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { ReactorJobRecord, ReactorJobStatus, ReactorQueueKind } from "@ollie/contracts";
+import type { ReactorJobDraft } from "./event-store.ts";
 
 type ReactorJobRow = {
   job_id: string;
@@ -50,10 +52,64 @@ function mapReactorJobRow(row: ReactorJobRow): ReactorJobRecord {
 }
 
 /**
+ * 向 `reactor_jobs` 入队一条独立后台任务（如守护进程启动时的 `git_snapshot` 维护任务）。
+ * 传 `deduplicateActive = true` 时，若同 `(queueKind, concurrencyKey)` 已存在 `pending`/`leased` 任务则跳过入队。
+ */
+export function enqueueReactorJob(
+  db: DatabaseSync,
+  job: ReactorJobDraft,
+  nowIso = new Date().toISOString(),
+  deduplicateActive = false,
+): string | null {
+  db.exec("SAVEPOINT sp_enqueue_reactor_job");
+  try {
+    if (deduplicateActive) {
+      const existing = db
+        .prepare(
+          `SELECT 1 FROM reactor_jobs
+           WHERE queue_kind = ?
+             AND concurrency_key = ?
+             AND status IN ('pending', 'leased')
+           LIMIT 1`,
+        )
+        .get(job.queueKind, job.concurrencyKey);
+      if (existing) {
+        db.exec("RELEASE SAVEPOINT sp_enqueue_reactor_job");
+        return null;
+      }
+    }
+
+    const jobId = `job_${randomUUID()}`;
+    db.prepare(
+      `INSERT INTO reactor_jobs (
+        job_id, queue_kind, concurrency_key, status, priority, max_attempts, run_after, payload_json, created_at, updated_at
+      ) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      jobId,
+      job.queueKind,
+      job.concurrencyKey,
+      job.priority ?? 100,
+      job.maxAttempts ?? 3,
+      job.runAfter ?? nowIso,
+      JSON.stringify(job.payload),
+      nowIso,
+      nowIso,
+    );
+    db.exec("RELEASE SAVEPOINT sp_enqueue_reactor_job");
+    return jobId;
+  } catch (error) {
+    db.exec("ROLLBACK TO SAVEPOINT sp_enqueue_reactor_job");
+    db.exec("RELEASE SAVEPOINT sp_enqueue_reactor_job");
+    throw error;
+  }
+}
+
+/**
  * 原子抢占一条符合调度条件且满足 `concurrency_key` 互斥约束的待执行任务。
  *
- * 按 `priority ASC, created_at ASC` 选择最高优先级且到达 `run_after` 时间的任务，
- * 在 `BEGIN IMMEDIATE` 写锁保护下置为 `leased`、递增 `attempts` 并签发租约截止时间 `leaseUntil`。
+ * 按 `priority ASC, julianday(created_at) ASC, rowid ASC` 选择最高优先级且到达 `run_after` 时间的任务，
+ * 在 `BEGIN IMMEDIATE` 写锁保护下校验所有同 `concurrency_key` 的活跃 `leased` 任务均已释放，
+ * 随后置为 `leased`、递增 `attempts` 并签发租约截止时间 `leaseUntil`。
  */
 export function leaseNextReactorJob(
   db: DatabaseSync,
@@ -70,14 +126,14 @@ export function leaseNextReactorJob(
         `SELECT * FROM reactor_jobs j
          WHERE j.status = 'pending'
            AND j.queue_kind = ?
-           AND j.run_after <= ?
+           AND julianday(j.run_after) <= julianday(?)
            AND NOT EXISTS (
              SELECT 1 FROM reactor_jobs active
              WHERE active.concurrency_key = j.concurrency_key
                AND active.status = 'leased'
-               AND active.lease_until > ?
+               AND (active.lease_until IS NULL OR julianday(active.lease_until) > julianday(?))
            )
-         ORDER BY j.priority ASC, j.created_at ASC
+         ORDER BY j.priority ASC, julianday(j.created_at) ASC, j.rowid ASC
          LIMIT 1`,
       )
       .get(queueKind, nowIso, nowIso) as ReactorJobRow | undefined;
@@ -87,15 +143,22 @@ export function leaseNextReactorJob(
       return null;
     }
 
-    db.prepare(
-      `UPDATE reactor_jobs
-       SET status = 'leased',
-           attempts = attempts + 1,
-           lease_owner = ?,
-           lease_until = ?,
-           updated_at = ?
-       WHERE job_id = ?`,
-    ).run(leaseOwner, leaseUntilIso, nowIso, candidate.job_id);
+    const updatedInfo = db
+      .prepare(
+        `UPDATE reactor_jobs
+         SET status = 'leased',
+             attempts = attempts + 1,
+             lease_owner = ?,
+             lease_until = ?,
+             updated_at = ?
+         WHERE job_id = ? AND status = 'pending'`,
+      )
+      .run(leaseOwner, leaseUntilIso, nowIso, candidate.job_id);
+
+    if (Number(updatedInfo.changes) === 0) {
+      db.exec("COMMIT");
+      return null;
+    }
 
     const updated = db
       .prepare("SELECT * FROM reactor_jobs WHERE job_id = ?")
@@ -186,7 +249,7 @@ export function recoverStaleLeasedJobs(
         ? db.prepare("SELECT * FROM reactor_jobs WHERE status = 'leased'").all()
         : db
             .prepare(
-              "SELECT * FROM reactor_jobs WHERE status = 'leased' AND (lease_until IS NULL OR lease_until <= ?)",
+              "SELECT * FROM reactor_jobs WHERE status = 'leased' AND (lease_until IS NULL OR julianday(lease_until) <= julianday(?))",
             )
             .all(nowIso)
     ) as ReactorJobRow[];

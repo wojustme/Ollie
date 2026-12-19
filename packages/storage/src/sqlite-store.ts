@@ -41,6 +41,7 @@ import {
   readEventsAfter,
   type AtomicDecisionCommitResult,
   type AtomicDecisionInput,
+  type ReactorJobDraft,
 } from "./repositories/event-store.ts";
 import {
   deleteProject,
@@ -51,6 +52,7 @@ import {
 } from "./repositories/project-repo.ts";
 import {
   completeReactorJob,
+  enqueueReactorJob,
   failReactorJob,
   leaseNextReactorJob,
   listReactorJobs,
@@ -271,6 +273,15 @@ export class SqliteStateStore {
   // ---------------------------------------------------------------------------
   // Queue-Backed Reactor 租约调度与崩溃自愈
   // ---------------------------------------------------------------------------
+
+  /** 入队一条独立后台 Reactor 任务（可选按 `(queueKind, concurrencyKey)` 去重）。 */
+  enqueueReactorJob(
+    job: ReactorJobDraft,
+    nowIso = new Date().toISOString(),
+    deduplicateActive = false,
+  ): string | null {
+    return enqueueReactorJob(this.db, job, nowIso, deduplicateActive);
+  }
 
   /** 按 `concurrency_key` 互斥约束原子抢占下一条可执行 Reactor 任务。 */
   leaseNextReactorJob(

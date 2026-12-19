@@ -32,6 +32,7 @@ import { resolveOllieHome } from "../home.ts";
 import { executeAgentRunJob } from "./agent-runner.ts";
 import { ApprovalGate } from "./approval-gate.ts";
 import { executeCompactionJob } from "./compaction-worker.ts";
+import { enqueueStartupGitGcJobs, executeGitSnapshotJob } from "./git-gc-worker.ts";
 import { hydrateStateFromStorage } from "./projections.ts";
 import { handleRpcFrame } from "./rpc-handler.ts";
 import {
@@ -112,6 +113,7 @@ export class OllieDaemon {
     );
     this.approvalGate.setNextShortCodeSeq(nextApprovalSeq);
     this.recoverInterruptedRuns();
+    enqueueStartupGitGcJobs(this.runtimeCtx);
 
     if (this.config.autoStartReactor) {
       this.startReactor();
@@ -209,8 +211,8 @@ export class OllieDaemon {
   }
 
   /**
-   * 批量租约并派发最多 `maxBatch` 条待执行的 `agent_run` 或 `compaction` 任务。
-   * 优先调度交互响应敏感的 `agent_run`，空闲时再执行后台 `compaction`；同时便于测试确定性驱动。
+   * 批量租约并派发最多 `maxBatch` 条待执行的 `agent_run`、`git_snapshot` 或 `compaction` 任务。
+   * 优先调度交互响应敏感的 `agent_run`，空闲时再执行后台 `git_snapshot` 与 `compaction`；同时便于测试确定性驱动。
    */
   async pumpReactor(maxBatch = 4): Promise<number> {
     if (this.closed) return 0;
@@ -218,13 +220,16 @@ export class OllieDaemon {
     for (let i = 0; i < maxBatch; i++) {
       const job =
         this.store.leaseNextReactorJob("agent_run", this.workerId, 15_000) ??
+        this.store.leaseNextReactorJob("git_snapshot", this.workerId, 15_000) ??
         this.store.leaseNextReactorJob("compaction", this.workerId, 15_000);
       if (!job) break;
       launched += 1;
       const runPromise = (
         job.queueKind === "compaction"
           ? executeCompactionJob(this.runtimeCtx, job)
-          : executeAgentRunJob(this.runtimeCtx, this.approvalGate, job)
+          : job.queueKind === "git_snapshot"
+            ? executeGitSnapshotJob(this.runtimeCtx, job)
+            : executeAgentRunJob(this.runtimeCtx, this.approvalGate, job)
       ).finally(() => {
         this.inflightJobs.delete(runPromise);
         if (this.reactorRunning && !this.closed) {
