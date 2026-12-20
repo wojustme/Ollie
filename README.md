@@ -2,7 +2,7 @@
 
 [下载最新版 macOS 安装包](https://github.com/wojustme/Ollie/releases/latest) · [发布流程](#发布-macos-安装包)
 
-支持 macOS 13 及以上版本。Apple Silicon 请选择 `aarch64.dmg`，Intel 请选择 `x64.dmg`。将 Ollie 拖入「应用程序」。内置的 `ollied` 需要本机安装 Node.js 26.15.0 或更高版本。未配置开发者证书时，安装包使用临时签名，macOS 可能会阻止首次打开。
+支持 macOS 13.5 及以上版本。Apple Silicon 请选择 `aarch64.dmg`，Intel 请选择 `x64.dmg`。将 Ollie 拖入「应用程序」即可使用。自 v0.0.3 起，桌面版内置 Node.js 运行时，无需单独安装 Node.js、npm 或 pnpm。未配置开发者证书时，安装包使用临时签名，macOS 可能会阻止首次打开。
 
 > **新一代本地优先（Local-First）、三端同构（本地 TUI 终端 + 本地 Web 工作台 + Tauri v2 桌面端）并预留多 Bot 协同扩展的多 Agent 编程指挥台。**
 
@@ -187,7 +187,7 @@ flowchart LR
 
 ## 六、开发与验证命令
 
-要求 **Node.js `>=26.15.0`**（原生启用 `node:sqlite` 与 `node:test`）与 **pnpm `>=10`**。
+从源码构建要求 **Node.js `>=26.15.0`**（原生启用 `node:sqlite` 与 `node:test`）与 **pnpm `>=10`**。
 
 ```bash
 # 全仓 TypeScript 严格类型检查与编译
@@ -201,6 +201,8 @@ pnpm run check
 ```
 
 ## 发布 macOS 安装包
+
+构建时，`build:sidecar` 按目标架构下载 `.node-version` 指定的官方 Node.js，校验 SHA-256 并将运行时与许可证打入应用。升级 Node.js 时，请同时更新 `scripts/bundle-macos-node.sh` 中两个架构的校验值并核对最低 macOS 版本。
 
 在已同步的 `main` 上执行 `pnpm run release:prepare next`，将所有清单的 `0.0.N` 递增一位。加上 `--dry-run` 可预览变更。检查差异，执行 `pnpm run release:check && pnpm run check`，提交并推送版本变更后，选择一种发布方式。
 

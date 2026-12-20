@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/node"],
+    "macOS": { "entitlements": "binaries/Entitlements.plist" },
+    "resources": {
+      "binaries/ollied.cjs": "ollied.cjs",
+      "binaries/node-LICENSE.txt": "node-LICENSE.txt"
+    }
+  }
+}

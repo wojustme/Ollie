@@ -1,6 +1,6 @@
 {
   "name": "ollie",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "private": true,
   "type": "module",
   "description": "Next-generation multi-agent coding workbench with Web, Tauri v2 Desktop, and Multi-Bot Gateway (Feishu, DingTalk, WeCom)",

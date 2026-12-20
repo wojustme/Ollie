@@ -6,14 +6,13 @@
  * 1. **零新增依赖打包**：复用工作区 `@ollie/web` 中 Vite 8 自带的 `rolldown`，将
  *    `apps/ollied/src/cli.ts`、全部 `@ollie/*` 源码包以及 `ws` 合并为单文件 CommonJS 可执行产物，
  *    仅外部化 Node.js 内置模块与 `ws` 的可选原生扩展（`bufferutil` / `utf-8-validate`）。
- * 2. **无后缀可执行兼容**：Node.js 执行无扩展名的 `#!/usr/bin/env node` 脚本时默认按 CommonJS 解析，
- *    因此输出 `format: "cjs"` 可直接作为 `apps/desktop/src-tauri/binaries/ollied-<target-triple>` 运行。
+ * 2. macOS 使用内置 Node.js 执行资源目录中的 ollied.cjs，其他平台保留原有的可执行脚本。
  * 3. **跨符号链接 `import.meta.url` 兼容**：在 macOS 下 `/tmp` 指向 `/private/tmp`，若直接用
  *    `__filename` 替换 `import.meta.url`，会导致 `cli.ts` 的直接执行判断失效；通过
  *    `require.main === module` 结合 `resolve(process.argv[1])` 定义 `import.meta.url`，
  *    保证在 `.app` 包、符号链接目录和相对路径启动时均能稳定进入守护进程主流程。
  * 4. **本地仓库路径防泄漏**：构建完成后强制校验产物不包含本地 `REPO_ROOT` 绝对路径，
- *    并通过临时文件 + `chmod 0o755` + 原子重命名写出最终 Sidecar 二进制。
+ *    并通过临时文件和原子重命名写出最终 Sidecar 文件。
  */
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -163,13 +162,16 @@ function formatBytes(bytes) {
  * 执行完整 Sidecar 打包流程：
  * 1. 使用 `conditionNames: ["development", ...]` 直接从最新 TypeScript 源码打包，避免消费过期 `dist/`；
  * 2. 替换 CJS 环境下的 `import.meta.url` 以兼容符号链接与 `.app` 相对路径启动；
- * 3. 统一输出单个 `#!/usr/bin/env node` 头并校验零本地仓库路径泄漏；
- * 4. 原子写入 `apps/desktop/src-tauri/binaries/ollied-<target-triple>` 并赋予 `0755` 可执行权限。
+ * 3. 校验零本地仓库路径泄漏，按目标平台写入脚本和运行时。
  */
 async function buildSidecar() {
   const targetTriple = detectTargetTriple();
   const ext = targetTriple.includes("windows") ? ".exe" : "";
-  const outFile = resolve(BINARIES_DIR, `ollied-${targetTriple}${ext}`);
+  const macOS = targetTriple.endsWith("-apple-darwin");
+  if (macOS) {
+    execFileSync(resolve(__dirname, "bundle-macos-node.sh"), [targetTriple], { stdio: "inherit" });
+  }
+  const outFile = resolve(BINARIES_DIR, macOS ? "ollied.cjs" : `ollied-${targetTriple}${ext}`);
   const tempFile = `${outFile}.tmp-${process.pid}`;
 
   const rolldown = await loadRolldown();
@@ -213,9 +215,10 @@ async function buildSidecar() {
     await bundle.close();
   }
 
-  // 剥离源码可能残留的前置 shebang，确保最终产物头部仅包含唯一一行 `#!/usr/bin/env node`。
+  // macOS 由宿主显式指定解释器，资源文件不依赖 PATH。
   const body = generatedCode.replace(/^(?:#![^\n]*\r?\n)+/, "");
-  const finalCode = `#!/usr/bin/env node\n${body}`;
+  const mode = macOS ? 0o644 : 0o755;
+  const finalCode = macOS ? body : `#!/usr/bin/env node\n${body}`;
 
   // 强校验守卫：禁止任何本机绝对仓库路径（如 `/Users/.../MeOllie`）泄漏进可分发 Sidecar 产物。
   if (finalCode.includes(REPO_ROOT)) {
@@ -226,8 +229,8 @@ async function buildSidecar() {
 
   mkdirSync(BINARIES_DIR, { recursive: true });
   try {
-    writeFileSync(tempFile, finalCode, { encoding: "utf8", mode: 0o755 });
-    chmodSync(tempFile, 0o755);
+    writeFileSync(tempFile, finalCode, { encoding: "utf8", mode });
+    chmodSync(tempFile, mode);
     renameSync(tempFile, outFile);
   } catch (err) {
     rmSync(tempFile, { force: true });

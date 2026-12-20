@@ -311,10 +311,50 @@ fn build_enriched_path() -> String {
     )
 }
 
+// Resolve both files inside this installation, even when Finder supplies a minimal PATH.
+#[cfg(target_os = "macos")]
+fn sidecar_command(app: &AppHandle) -> Result<tauri_plugin_shell::process::Command, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let node = exe.with_file_name("node");
+    let script = app
+        .path()
+        .resource_dir()
+        .map_err(|e| e.to_string())?
+        .join("ollied.cjs");
+    if !node.is_file() || !script.is_file() {
+        return Err(format!(
+            "Missing bundled runtime or daemon: {node:?}, {script:?}"
+        ));
+    }
+
+    // Child tools with an env-node shebang can also use the bundled runtime.
+    let path = build_enriched_path();
+    let dirs = exe
+        .parent()
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(std::env::split_paths(&path));
+    let child_path = std::env::join_paths(dirs).unwrap_or_else(|_| path.into());
+    Ok(app
+        .shell()
+        .command(node)
+        .arg(script)
+        .env("NODE_OPTIONS", "")
+        .env("NODE_PATH", "")
+        .env("PATH", child_path))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sidecar_command(app: &AppHandle) -> Result<tauri_plugin_shell::process::Command, String> {
+    app.shell()
+        .sidecar("ollied")
+        .map(|cmd| cmd.env("PATH", build_enriched_path()))
+        .map_err(|e| e.to_string())
+}
+
 /// 派生受管 Sidecar 并附着异步日志收集与崩溃自动重启 Watchdog。
 fn spawn_managed_sidecar(app: &AppHandle, port: u16, token: String, restart_attempt: u32) {
-    let enriched_path = build_enriched_path();
-    let sidecar_cmd = match app.shell().sidecar("ollied") {
+    let sidecar_cmd = match sidecar_command(app) {
         Ok(cmd) => cmd,
         Err(err) => {
             let state = app.state::<DesktopRuntimeState>();
@@ -324,7 +364,6 @@ fn spawn_managed_sidecar(app: &AppHandle, port: u16, token: String, restart_atte
     };
 
     match sidecar_cmd
-        .env("PATH", enriched_path)
         .args([
             "--host",
             "127.0.0.1",

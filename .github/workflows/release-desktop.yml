@@ -133,17 +133,15 @@ jobs:
         run: |
           set -euo pipefail
           pnpm --filter @ollie/desktop run build:sidecar
-          sidecar="apps/desktop/src-tauri/binaries/ollied-${OLLIE_SIDECAR_TARGET}"
-          test -f "$sidecar"
-          test -x "$sidecar"
-          node --check "$sidecar"
-          ls -lh "$sidecar"
+          dir=apps/desktop/src-tauri/binaries
+          test -x "$dir/node-$OLLIE_SIDECAR_TARGET"
+          node --check "$dir/ollied.cjs"
 
       - name: Build Tauri v2 desktop bundle
         shell: bash
         env:
           CI: true
-          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          MACOSX_DEPLOYMENT_TARGET: '13.5'
           TARGET_TRIPLE: ${{ matrix.target }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -273,7 +271,7 @@ jobs:
             gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"
           else
             url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
-            printf '## macOS 13+\n\n[Apple Silicon](%s/%s) · [Intel](%s/%s)\n\nOllie 需要本机安装 Node.js 26.15.0 或更高版本。打开 DMG 后，将 Ollie 拖入「应用程序」。\n' \
+            printf '## macOS 13.5+\n\n[Apple Silicon](%s/%s) · [Intel](%s/%s)\n\n已内置 Node.js 运行时，无需单独安装。打开 DMG 后，将 Ollie 拖入「应用程序」。\n' \
               "$url" "${files[0]}" "$url" "${files[1]}" > "$RUNNER_TEMP/notes.md"
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag \
               --title "Ollie $TAG" --generate-notes --notes "$(cat "$RUNNER_TEMP/notes.md")" "${files[@]}"
