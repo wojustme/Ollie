@@ -1,6 +1,6 @@
 # GitHub automatically generated release notes configuration.
 # Used by both the GitHub Web UI ("Generate release notes" on /releases/new)
-# and automated draft release creation in `.github/workflows/release-desktop.yml`.
+# and automated release creation in `.github/workflows/release-desktop.yml`.
 
 changelog:
   exclude:

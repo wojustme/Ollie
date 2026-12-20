@@ -11,6 +11,7 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import {
+  OLLIE_VERSION,
   clampExecutionModeToCeiling,
   normalizeAgentExecutionMode,
   type AgentExecutionMode,
@@ -150,7 +151,7 @@ export async function handleMcpJsonRpcRequest(
       result: {
         protocolVersion: "2024-11-05",
         capabilities: { tools: {} },
-        serverInfo: { name: "ollie-mcp", version: "0.0.1" },
+        serverInfo: { name: "ollie-mcp", version: OLLIE_VERSION },
       },
     };
   }

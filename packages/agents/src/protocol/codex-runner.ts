@@ -21,7 +21,7 @@ import type {
   AgentTurnOutcome,
   ContextHandoffBlock,
 } from "@ollie/agent-sdk";
-import { normalizeAgentExecutionMode, type AgentExecutionMode, type TokenUsage } from "@ollie/contracts";
+import { OLLIE_VERSION, normalizeAgentExecutionMode, type AgentExecutionMode, type TokenUsage } from "@ollie/contracts";
 import {
   BUILTIN_AGENT_MODELS,
   parseCodexModelListResponse,
@@ -179,7 +179,7 @@ class WarmCodexServer {
     await this.callRpc(
       "initialize",
       {
-        clientInfo: { name: "ollie", version: "0.0.1" },
+        clientInfo: { name: "ollie", version: OLLIE_VERSION },
         capabilities: { experimentalApi: true },
       },
       20_000,
@@ -524,7 +524,7 @@ export async function discoverCodexAppServerModels(
           id: 1,
           method: "initialize",
           params: {
-            clientInfo: { name: "ollie", version: "0.0.1" },
+            clientInfo: { name: "ollie", version: OLLIE_VERSION },
             capabilities: { experimentalApi: true },
           },
         })}\n`,

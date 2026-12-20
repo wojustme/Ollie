@@ -272,3 +272,23 @@ test("real Ollie monorepo manifests currently pass --check", () => {
   assert.equal(report.ok, true, `Mismatches: ${JSON.stringify(report.mismatches)}`);
   assert.ok(report.manifests.length >= 16);
 });
+
+test("next increments 0.0.N, supports previews, and refuses version drift", () => {
+  const root = createFixtureMonorepo("0.0.9");
+  try {
+    const output = [];
+    const io = { repoRoot: root, stdout: (line) => output.push(line) };
+    assert.equal(runCli(["next", "--dry-run"], io), 0);
+    assert.match(output.join("\n"), /v0\.0\.10/);
+    assert.equal(checkReleaseVersions(root).expectedVersion, "0.0.9");
+    assert.equal(runCli(["next"], io), 0);
+    assert.equal(checkReleaseVersions(root).expectedVersion, "0.0.10");
+    assert.equal(prepareRelease("next", { repoRoot: root }).tag, "v0.0.11");
+    writeFileSync(join(root, "package.json"), '{"version":"0.0.12"}');
+    assert.throws(() => prepareRelease("next", { repoRoot: root }), /synchronized/);
+    prepareRelease("0.1.0", { repoRoot: root });
+    assert.throws(() => prepareRelease("next", { repoRoot: root }), /0\.0\.N/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

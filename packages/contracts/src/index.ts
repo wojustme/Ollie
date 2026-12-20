@@ -6,6 +6,10 @@
  * 为全仓前后端各包提供单一事实类型来源。
  */
 
+import manifest from "../package.json" with { type: "json" };
+
+export const OLLIE_VERSION = manifest.version;
+
 export * from "./models.ts";
 export * from "./commands.ts";
 export * from "./events.ts";

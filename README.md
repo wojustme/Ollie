@@ -1,5 +1,9 @@
 # Ollie
 
+[下载最新版 macOS 安装包](https://github.com/wojustme/Ollie/releases/latest) · [发布流程](#发布-macos-安装包)
+
+支持 macOS 13 及以上版本。Apple Silicon 请选择 `aarch64.dmg`，Intel 请选择 `x64.dmg`。将 Ollie 拖入「应用程序」。内置的 `ollied` 需要本机安装 Node.js 26.15.0 或更高版本。未配置开发者证书时，安装包使用临时签名，macOS 可能会阻止首次打开。
+
 > **新一代本地优先（Local-First）、三端同构（本地 TUI 终端 + 本地 Web 工作台 + Tauri v2 桌面端）并预留多 Bot 协同扩展的多 Agent 编程指挥台。**
 
 本仓库是从零设计的新一代 **Ollie（v2）**。它保留了初代 Ollie 在**跨异构 Agent 会话接力、可审计三温区上下文压缩与权限审批治理**上的核心优势，同时深度吸收了 `stablyai/orca` 与 `pingdotgg/t3code` 的工程精华，将原本 11 万行重耦合单体精简为一套边界清晰、零重型 ORM 依赖、**开箱免配 `.env` / 免 OAuth 即可本地直启**的现代化模块化架构。
@@ -195,3 +199,19 @@ pnpm test
 # 一键执行类型检查 + 全量测试
 pnpm run check
 ```
+
+## 发布 macOS 安装包
+
+在已同步的 `main` 上执行 `pnpm run release:prepare next`，将所有清单的 `0.0.N` 递增一位。加上 `--dry-run` 可预览变更。检查差异，执行 `pnpm run release:check && pnpm run check`，提交并推送版本变更后，选择一种发布方式。
+
+- **推送标签**。执行以下命令。[Release Desktop](https://github.com/wojustme/Ollie/actions/workflows/release-desktop.yml) 会校验版本，构建并挂载验证两种架构的 DMG，全部通过后自动发布。
+
+  ```sh
+  tag="v$(node -p 'require("./package.json").version')"
+  git tag -a "$tag" -m "Release $tag"
+  git push origin "$tag"
+  ```
+
+- **网页发布**。在 [New release](https://github.com/wojustme/Ollie/releases/new) 选择更新后的提交，创建对应的 `v0.0.N` 标签并发布。构建完成后，工作流将两个 DMG 加入该版本的 Assets，保留手写说明。
+
+仅需试构建时，可在 Release Desktop 手动运行并留空 `tag`。填写已有标签会重新构建并替换该版本的 DMG。

@@ -21,7 +21,7 @@ import type {
   AgentTurnOutcome,
   ContextHandoffBlock,
 } from "@ollie/agent-sdk";
-import type { TokenUsage } from "@ollie/contracts";
+import { OLLIE_VERSION, type TokenUsage } from "@ollie/contracts";
 import { buildPlanModeFallbackBlock, buildPromptWithContext, buildSanitizedAgentEnv } from "../env.ts";
 import { extractAcpConfigCatalog, getAcpDialect, mapExecutionModeToAcp } from "./acp-dialects.ts";
 import { parseCliProtocolLineEvents } from "./normalizer.ts";
@@ -451,7 +451,7 @@ export async function runAcpTurn(
         {
           protocolVersion: 1,
           clientCapabilities: {},
-          clientInfo: { name: "ollie", version: "0.0.1" },
+          clientInfo: { name: "ollie", version: OLLIE_VERSION },
         },
         20_000,
       );

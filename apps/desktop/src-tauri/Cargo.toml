@@ -1,6 +1,6 @@
 [package]
 name = "ollie-desktop"
-version = "0.0.1"
+version = "0.0.2"
 description = "Ollie v2 Tauri v2 Desktop Shell (Sidecar ollied, Tray Host, Keychain, External IDE Bridge)"
 edition = "2021"
 

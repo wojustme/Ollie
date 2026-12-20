@@ -42,11 +42,12 @@ const SEMVER_RE =
 const HELP_TEXT = `Ollie Release Preparation & Version Consistency Tool
 
 Usage:
-  node scripts/prepare-release.mjs <version> [--dry-run]
+  node scripts/prepare-release.mjs <version|next> [--dry-run]
   node scripts/prepare-release.mjs --check
   node scripts/prepare-release.mjs --help
 
 Options:
+  next        Increment 0.0.N by one after checking version consistency
   <version>   Target SemVer version (e.g. 0.0.2 or v0.0.2)
   --dry-run   Preview manifest changes without modifying any files
   --check     Verify all workspace, Tauri, and Cargo manifests share one version
@@ -54,8 +55,8 @@ Options:
 
 Examples:
   pnpm run release:check
-  pnpm run release:prepare -- 0.0.2 --dry-run
-  pnpm run release:prepare -- 0.0.2
+  pnpm run release:prepare next --dry-run
+  pnpm run release:prepare next
 `;
 
 /**
@@ -138,7 +139,7 @@ export function parseCliArgs(argv) {
 
   return {
     mode: "prepare",
-    version: normalizeVersion(positional[0]),
+    version: positional[0] === "next" ? "next" : normalizeVersion(positional[0]),
     dryRun,
   };
 }
@@ -653,7 +654,16 @@ function writeFileAtomic(filePath, content) {
  */
 export function prepareRelease(versionInput, options = {}) {
   const { repoRoot = REPO_ROOT, dryRun = false } = options;
-  const targetVersion = normalizeVersion(versionInput);
+  let targetVersion;
+  if (versionInput === "next") {
+    const { ok, expectedVersion } = checkReleaseVersions(repoRoot);
+    if (!ok || !/^0\.0\.\d+$/.test(expectedVersion)) {
+      throw new Error("Expected synchronized 0.0.N versions before incrementing. Run release:check.");
+    }
+    targetVersion = `0.0.${BigInt(expectedVersion.slice(4)) + 1n}`;
+  } else {
+    targetVersion = normalizeVersion(versionInput);
+  }
   const plans = planManifestUpdates(repoRoot, targetVersion);
 
   if (!dryRun) {
@@ -711,7 +721,7 @@ export function formatNextSteps(version, repoSlug = DEFAULT_GITHUB_REPO, dryRun 
     "  2. Commit and push the version bump to main:",
     `       git add -A && git commit -m "chore(release): prepare ${tag}" && git push origin main`,
     "  3. Create the GitHub Release via EITHER option:",
-    "     - Option A (CLI tag push — triggers Release Desktop workflow & draft release):",
+    "     - Option A (CLI tag push — automatically publishes the macOS DMGs):",
     `       git tag -a ${tag} -m "Release ${tag}" && git push origin ${tag}`,
     "     - Option B (GitHub Releases Web UI — auto-categorized release notes + builds):",
     `       ${releaseUrl}`,

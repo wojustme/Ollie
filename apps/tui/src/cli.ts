@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { OllieRpcWebSocketClient } from "@ollie/client";
+import { OLLIE_VERSION } from "@ollie/contracts";
 import { runAccountsCliCommand } from "./accounts-cli.ts";
 import { parseOllieCliArgs } from "./cli-router.ts";
 import { runTaskCliCommand } from "./task-cli.ts";
@@ -45,7 +46,7 @@ export async function runOllieCli(argv = process.argv.slice(2)): Promise<number>
   const route = parseOllieCliArgs(argv);
 
   if (route.mode === "version") {
-    process.stdout.write("ollie v0.0.1\n");
+    process.stdout.write(`ollie v${OLLIE_VERSION}\n`);
     return 0;
   }
 

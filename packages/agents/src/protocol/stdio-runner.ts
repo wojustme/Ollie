@@ -19,7 +19,7 @@ import type {
   AgentTurnOutcome,
   ContextHandoffBlock,
 } from "@ollie/agent-sdk";
-import type { TokenUsage } from "@ollie/contracts";
+import { OLLIE_VERSION, type TokenUsage } from "@ollie/contracts";
 import { buildPromptWithContext, buildSanitizedAgentEnv } from "../env.ts";
 import { parseCliProtocolLineEvents } from "./normalizer.ts";
 import {
@@ -424,7 +424,7 @@ export async function runGenericStdioTurn(
         jsonrpc: "2.0",
         id: "ollie-init",
         method: "initialize",
-        params: { clientInfo: { name: "ollie", version: "0.0.1" } },
+        params: { clientInfo: { name: "ollie", version: OLLIE_VERSION } },
       })}\n`,
     );
     child.stdin.write(
