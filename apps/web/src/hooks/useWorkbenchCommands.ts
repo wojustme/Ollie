@@ -8,7 +8,7 @@
  * - 客户端永不直接改写本地存储或调用 CLI 进程，UI 状态更新完全由事件流回推驱动。
  */
 
-import { useState, type RefObject } from "react";
+import { useRef, useState, type RefObject } from "react";
 import type { OllieClientSyncStore, OllieRpcWebSocketClient } from "@ollie/client";
 import {
   clampExecutionModeToCeiling,
@@ -34,7 +34,7 @@ import type {
   RegisterAccountPayload,
   UpdateAccountPayload,
 } from "../components/index.ts";
-import { randomId, type ResolvedAgentConfig } from "../workbench/helpers.ts";
+import { randomId, resolveNewChatAction, type ResolvedAgentConfig } from "../workbench/helpers.ts";
 import type { DoctorAgentEntry, WorkbenchTab } from "../workbench/types.ts";
 import type { UseAttachmentUploadResult } from "./useAttachmentUpload.ts";
 
@@ -44,13 +44,16 @@ export interface UseWorkbenchCommandsOptions {
   clientRef: RefObject<OllieRpcWebSocketClient | null>;
   composerRef: RefObject<MarkdownComposerHandle | null>;
   activeThread: ThreadRecord | null;
+  activeTurns: readonly TurnRecord[];
   activeProject: ProjectRecord | null;
   activeWorktree: WorktreeRecord | null;
   threadsCount: number;
   displayedDoctorAgents: readonly DoctorAgentEntry[];
   agentConfig: ResolvedAgentConfig;
+  draftProjectId: string | null;
   draftModelId: string | null;
   draftEffort: string | null;
+  setDraftProjectId: (projectId: string | null) => void;
   setDraftAgentId: (id: AgentId | null) => void;
   setDraftModelId: (id: string | null) => void;
   setDraftEffort: (effort: string | null) => void;
@@ -76,13 +79,16 @@ export function useWorkbenchCommands({
   clientRef,
   composerRef,
   activeThread,
+  activeTurns,
   activeProject,
   activeWorktree,
   threadsCount,
   displayedDoctorAgents,
   agentConfig,
+  draftProjectId,
   draftModelId,
   draftEffort,
+  setDraftProjectId,
   setDraftAgentId,
   setDraftModelId,
   setDraftEffort,
@@ -114,9 +120,11 @@ export function useWorkbenchCommands({
   const [busyWorktreeAction, setBusyWorktreeAction] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
+  const creatingThreadRef = useRef(false);
 
   /** 选中并切换会话，同时按需拉取完整回合与检查点详情。 */
   const selectThread = async (threadId: string) => {
+    setDraftProjectId(null);
     store.setActiveThread(threadId);
     setActiveTab("chat");
     await loadThreadDetail(threadId);
@@ -214,27 +222,38 @@ export function useWorkbenchCommands({
     }
   };
 
-  /** 新建 Scratch 会话或归属指定项目的会话（`thread.create`）。 */
-  const handleCreateThread = async (projectId: string | null): Promise<string | null> => {
+  /** 实际向守护进程持久化创建会话（仅在用户首次提交内容时按需触发 `thread.create`）。 */
+  const createPersistedThread = async (
+    projectId: string | null,
+    overrides?: { modeOverride?: string | null },
+  ): Promise<string | null> => {
     const client = clientRef.current;
     if (!client) return null;
     const project = projectId ? store.projects.get(projectId) ?? null : null;
     if (projectId && !project) return null;
 
-    const preferredAgent: AgentId = project ? project.defaultAgent : agentConfig.agentId;
+    const preferredAgent: AgentId = agentConfig.agentId;
     const docEntry = displayedDoctorAgents.find((a) => a.agentId === preferredAgent);
     const defaultModelEntry = docEntry?.models.find((m) => m.isDefault) ?? docEntry?.models[0];
     const defaultModeEntry = docEntry?.modes?.find((m) => m.isDefault) ?? docEntry?.modes?.[0];
 
-    const preferredModel = project
-      ? project.defaultModel ?? defaultModelEntry?.id ?? "default"
-      : agentConfig.modelEntry?.id ?? draftModelId ?? defaultModelEntry?.id ?? "default";
-    const preferredReasoningEffort = project
-      ? defaultModelEntry?.defaultReasoningEffort ?? null
-      : agentConfig.effort || defaultModelEntry?.defaultReasoningEffort || null;
-    const preferredAgentMode = project
-      ? resolveProjectDefaultExecutionMode(project)
-      : agentConfig.mode || defaultModeEntry?.id || "supervised";
+    const preferredModel =
+      agentConfig.modelEntry?.id ??
+      (agentConfig.modelId && agentConfig.modelId !== "default" ? agentConfig.modelId : null) ??
+      draftModelId ??
+      project?.defaultModel ??
+      defaultModelEntry?.id ??
+      "default";
+    const preferredReasoningEffort =
+      agentConfig.effort || defaultModelEntry?.defaultReasoningEffort || null;
+    const rawMode =
+      overrides?.modeOverride ??
+      agentConfig.mode ??
+      (project ? resolveProjectDefaultExecutionMode(project) : defaultModeEntry?.id ?? "supervised");
+    const preferredAgentMode = clampExecutionModeToCeiling(
+      normalizeAgentExecutionMode(rawMode, "supervised"),
+      project?.maxExecutionMode,
+    );
 
     const threadId = randomId("th");
     const title = project
@@ -259,15 +278,50 @@ export function useWorkbenchCommands({
         },
       });
       markThreadLoaded(threadId);
+      setDraftProjectId(null);
       store.setActiveThread(threadId);
       setActiveTab("chat");
       setErrorBanner(null);
-      requestAnimationFrame(() => composerRef.current?.focus());
       return threadId;
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : String(err));
       return null;
     }
+  };
+
+  /**
+   * 发起新对话（`New Chat` / 项目 `+`）：
+   * 若当前已处于同作用域空会话则直接复用，否则切入本地未落盘草稿态，
+   * 仅在真正提交首条内容时才创建持久化会话记录。
+   */
+  const handleCreateThread = (projectId: string | null): void => {
+    if (projectId && !store.projects.has(projectId)) return;
+    const action = resolveNewChatAction({
+      activeThread,
+      activeThreadTurns: activeTurns,
+      targetProjectId: projectId,
+      currentDraftProjectId: draftProjectId,
+    });
+
+    if (action.kind === "keep_empty_thread") {
+      setDraftProjectId(null);
+      setActiveTab("chat");
+      setErrorBanner(null);
+      requestAnimationFrame(() => composerRef.current?.focus());
+      return;
+    }
+
+    store.setActiveThread(null);
+    setDraftProjectId(action.projectId);
+    if (action.resetDraftConfig) {
+      setDraftAgentId(null);
+      setDraftModelId(null);
+      setDraftEffort(null);
+      setDraftMode(null);
+    }
+    setActiveTab("chat");
+    setErrorBanner(null);
+    requestAnimationFrame(() => composerRef.current?.focus());
   };
 
   /** 会话行内重命名（`thread.rename`）。 */
@@ -313,10 +367,16 @@ export function useWorkbenchCommands({
     }
   };
 
-  /** 将 Scratch 会话升级绑定至目标项目（`thread.assign_project`）。 */
+  /** 将 Scratch 会话（或草稿态）升级绑定至目标项目（`thread.assign_project`）。 */
   const handleAssignProject = async (projectId: string) => {
+    if (!activeThread) {
+      if (!store.projects.has(projectId)) return;
+      setDraftProjectId(projectId);
+      setErrorBanner(null);
+      return;
+    }
     const client = clientRef.current;
-    if (!client || !activeThread) return;
+    if (!client) return;
     try {
       await client.sendCommand({
         idempotencyKey: `web-assign-${randomId("asg")}`,
@@ -478,10 +538,18 @@ export function useWorkbenchCommands({
       return;
     }
 
-    // 零摩擦启动：无当前会话时自动创建一条 Scratch 会话后再发起回合
+    // 零摩擦启动：无当前持久化会话时，在首次提交内容时才创建会话记录
     let targetThreadId = activeThread?.threadId ?? null;
     if (!targetThreadId) {
-      targetThreadId = await handleCreateThread(null);
+      if (creatingThreadRef.current) return;
+      creatingThreadRef.current = true;
+      try {
+        targetThreadId = await createPersistedThread(draftProjectId, {
+          modeOverride: modeOverrideForTurn,
+        });
+      } finally {
+        creatingThreadRef.current = false;
+      }
       if (!targetThreadId) return;
     }
 

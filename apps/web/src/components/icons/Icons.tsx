@@ -309,6 +309,17 @@ export function PaperclipIcon({ size, strokeWidth, ...rest }: IconProps) {
   );
 }
 
+/** 地球语言切换图标（用于中英文切换按钮） */
+export function GlobeIcon({ size, strokeWidth, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size, strokeWidth, rest)}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18" />
+      <path d="M12 3a14 14 0 0 1 3.6 9A14 14 0 0 1 12 21a14 14 0 0 1-3.6-9A14 14 0 0 1 12 3Z" />
+    </svg>
+  );
+}
+
 /** 垃圾桶删除图标（用于会话删除与项目危险区删除） */
 export function Trash2Icon({ size, strokeWidth, ...rest }: IconProps) {
   return (

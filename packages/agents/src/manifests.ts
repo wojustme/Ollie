@@ -46,7 +46,7 @@ export const BUILTIN_AGENT_MANIFESTS: Readonly<Record<BuiltinAgentId, AgentManif
   /** OpenAI Codex CLI：采用 App-Server JSON-RPC 协议，支持共享进程多路复用、原生线程续接、插话与审批回调 */
   codex: {
     id: "codex",
-    displayName: "OpenAI Codex",
+    displayName: "Codex",
     command: ["codex", "app-server"],
     protocol: "codex-app-server",
     processModel: "shared",
@@ -131,7 +131,7 @@ export const BUILTIN_AGENT_MANIFESTS: Readonly<Record<BuiltinAgentId, AgentManif
   /** Antigravity (AGY) CLI：采用标准 ACP v1 (`agy acp`) 协议，支持原生会话加载、常驻暖会话与结构化审批 */
   antigravity: {
     id: "antigravity",
-    displayName: "Antigravity (AGY)",
+    displayName: "Antigravity",
     command: ["agy", "acp"],
     protocol: "acp",
     dialectId: "antigravity",
@@ -161,7 +161,7 @@ export const BUILTIN_AGENT_MANIFESTS: Readonly<Record<BuiltinAgentId, AgentManif
   /** DeepSeek Harness (DSH) CLI：默认采用标准 ACP v1 (`dsh --profile acp`) 协议；同时保留 headless 解析器兼容 */
   dsh: {
     id: "dsh",
-    displayName: "DSH",
+    displayName: "DeepSeek Harness",
     command: ["dsh", "--profile", "acp"],
     protocol: "acp",
     dialectId: "dsh",

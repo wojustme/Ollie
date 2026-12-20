@@ -2,7 +2,7 @@
  * Ollie Web / Desktop 共享工作台顶层协调器（App）。
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import type { AgentId } from "@ollie/contracts";
 import {
   AccountsModal,
@@ -14,6 +14,7 @@ import {
   ProjectSettingsModal,
   QuestionCard,
   ThreadSearchModal,
+  TurnNavigator,
   useSendShortcut,
   type CommandPaletteAction,
   type MarkdownComposerHandle,
@@ -24,6 +25,7 @@ import {
 import { useAttachmentUpload } from "./hooks/useAttachmentUpload.ts";
 import { useOllieConnection } from "./hooks/useOllieConnection.ts";
 import { useWorkbenchCommands } from "./hooks/useWorkbenchCommands.ts";
+import { useI18n } from "./i18n/index.tsx";
 import { ApprovalsPane } from "./workbench/ApprovalsPane.tsx";
 import { ArenaSplitPane } from "./workbench/ArenaSplitPane.tsx";
 import { ComposerDock } from "./workbench/ComposerDock.tsx";
@@ -32,18 +34,39 @@ import { EmptyThreadHero } from "./workbench/EmptyThreadHero.tsx";
 import { GitDiffPane } from "./workbench/GitDiffPane.tsx";
 import {
   buildDisplayedDoctorAgents,
+  formatTurnStatusLabel,
   resolveEffectiveAgentConfig,
 } from "./workbench/helpers.ts";
+import {
+  clampSidebarWidth,
+  DEFAULT_SIDEBAR_WIDTH,
+  MIN_SIDEBAR_WIDTH,
+  readStoredSidebarWidth,
+  resolveMaxSidebarWidth,
+  writeStoredSidebarWidth,
+} from "./workbench/sidebarResize.ts";
 import type { WorkbenchTab } from "./workbench/types.ts";
 import { WorkbenchHeader } from "./workbench/WorkbenchHeader.tsx";
 import { WorkbenchSidebar } from "./workbench/WorkbenchSidebar.tsx";
 
 export function App() {
+  const { locale, toggleLocale, t } = useI18n();
   const composerRef = useRef<MarkdownComposerHandle | null>(null);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
 
   // 工作台壳层与弹窗本地 UI 状态
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("chat");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
+    readStoredSidebarWidth(
+      typeof window !== "undefined" ? window.localStorage : null,
+      typeof window !== "undefined" ? window.innerWidth : null,
+    ),
+  );
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const sidebarResizeStartRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
   const [composerText, setComposerText] = useState("");
   const [showCreateProjectModal, setShowCreateProjectModal] = useState(false);
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
@@ -61,7 +84,8 @@ export function App() {
   const [arenaLeftThreadId, setArenaLeftThreadId] = useState<string | null>(null);
   const [arenaRightThreadId, setArenaRightThreadId] = useState<string | null>(null);
 
-  // 零摩擦 Scratch 草稿态（未创建会话前）的 Agent / 模型 / 推理档位 / 模式偏好
+  // 零摩擦新建草稿态（未发送首条消息落盘前）的项目归属与 Agent / 模型 / 推理档位 / 模式偏好
+  const [draftProjectId, setDraftProjectId] = useState<string | null>(null);
   const [draftAgentId, setDraftAgentId] = useState<AgentId | null>(null);
   const [draftModelId, setDraftModelId] = useState<string | null>(null);
   const [draftEffort, setDraftEffort] = useState<string | null>(null);
@@ -90,9 +114,15 @@ export function App() {
   const customAgents = [...store.customAgents.values()];
   const accounts = [...store.accounts.values()];
   const activeThread = store.activeThreadId ? store.threads.get(store.activeThreadId) ?? null : null;
+  const resolvedDraftProjectId =
+    !activeThread && draftProjectId && store.projects.has(draftProjectId)
+      ? draftProjectId
+      : null;
   const activeProject = activeThread?.projectId
     ? store.projects.get(activeThread.projectId) ?? null
-    : null;
+    : resolvedDraftProjectId
+      ? store.projects.get(resolvedDraftProjectId) ?? null
+      : null;
   const activeWorktree = activeThread ? store.getThreadWorktree(activeThread.threadId) : null;
   const editingProject = editingProjectId ? store.projects.get(editingProjectId) ?? null : null;
 
@@ -101,6 +131,86 @@ export function App() {
     setDiffTurnSeq(null);
     setSelectedDiffFile(null);
   }, [activeThread?.threadId]);
+
+  // 侧栏分割线左右拖拽调宽与窗口尺寸变化自适应夹紧
+  useEffect(() => {
+    if (!isResizingSidebar) return;
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const handlePointerMove = (event: PointerEvent) => {
+      const origin = sidebarResizeStartRef.current;
+      if (!origin) return;
+      const nextWidth = clampSidebarWidth(
+        origin.startWidth + (event.clientX - origin.startX),
+        window.innerWidth,
+      );
+      setSidebarWidth(nextWidth);
+    };
+
+    const finishResize = () => {
+      sidebarResizeStartRef.current = null;
+      setIsResizingSidebar(false);
+      writeStoredSidebarWidth(window.localStorage, sidebarWidthRef.current, window.innerWidth);
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", finishResize);
+    window.addEventListener("pointercancel", finishResize);
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", finishResize);
+      window.removeEventListener("pointercancel", finishResize);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+    };
+  }, [isResizingSidebar]);
+
+  useEffect(() => {
+    const handleWindowResize = () => {
+      setSidebarWidth((prev) => clampSidebarWidth(prev, window.innerWidth));
+    };
+    window.addEventListener("resize", handleWindowResize);
+    return () => window.removeEventListener("resize", handleWindowResize);
+  }, []);
+
+  const handleSidebarResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || sidebarCollapsed) return;
+    event.preventDefault();
+    sidebarResizeStartRef.current = {
+      startX: event.clientX,
+      startWidth: sidebarWidthRef.current,
+    };
+    setIsResizingSidebar(true);
+  };
+
+  const handleSidebarResizeReset = () => {
+    const nextWidth = writeStoredSidebarWidth(
+      typeof window !== "undefined" ? window.localStorage : null,
+      DEFAULT_SIDEBAR_WIDTH,
+      typeof window !== "undefined" ? window.innerWidth : null,
+    );
+    setSidebarWidth(nextWidth);
+  };
+
+  const handleSidebarResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = event.shiftKey ? 40 : 16;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      const delta = event.key === "ArrowLeft" ? -step : step;
+      const nextWidth = writeStoredSidebarWidth(
+        typeof window !== "undefined" ? window.localStorage : null,
+        sidebarWidthRef.current + delta,
+        typeof window !== "undefined" ? window.innerWidth : null,
+      );
+      setSidebarWidth(nextWidth);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      handleSidebarResizeReset();
+    }
+  };
 
   const turns = useMemo(() => {
     if (!activeThread) return [];
@@ -167,10 +277,10 @@ export function App() {
     () =>
       projects.map((p) => ({
         value: p.projectId,
-        label: `Bind: ${p.name}`,
+        label: t("header.bindOption", { name: p.name }),
         description: p.repoRootPath,
       })),
-    [projects],
+    [projects, t],
   );
 
   // 3. 领域命令派发器
@@ -180,13 +290,16 @@ export function App() {
     clientRef: conn.clientRef,
     composerRef,
     activeThread,
+    activeTurns: turns,
     activeProject,
     activeWorktree,
     threadsCount: threads.length,
     displayedDoctorAgents,
     agentConfig,
+    draftProjectId: resolvedDraftProjectId,
     draftModelId,
     draftEffort,
+    setDraftProjectId,
     setDraftAgentId,
     setDraftModelId,
     setDraftEffort,
@@ -257,7 +370,7 @@ export function App() {
       if (e.target instanceof HTMLElement && e.target.closest(".thread-rename-form")) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
-        void cmds.handleCreateThread(null);
+        cmds.handleCreateThread(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -292,45 +405,60 @@ export function App() {
     () => [
       {
         id: "new-chat",
-        label: "New Scratch Chat",
+        label: t("palette.newChat"),
         hint: "⌘N",
         icon: "new",
-        onRun: () => void cmds.handleCreateThread(null),
+        onRun: () => cmds.handleCreateThread(null),
       },
       {
         id: "open-arena",
-        label: "Open Multi-Agent Arena (Parallel Split Compare)",
-        hint: "Compare two agents side by side in isolated worktrees",
+        label: t("palette.openArena"),
+        hint: t("palette.openArenaHint"),
         icon: "arena",
         onRun: () => setActiveTab("arena"),
       },
       {
         id: "open-diff",
-        label: "Review Git Hidden Refs Diff",
-        hint: "Per-turn diff, file tree, apply & merge",
+        label: t("palette.openDiff"),
+        hint: t("palette.openDiffHint"),
         icon: "diff",
         onRun: () => setActiveTab("diff"),
       },
       {
         id: "open-accounts",
-        label: "Manage BYOS Agent Accounts",
-        hint: "Probe credentials, launch login terminal, manage 429 cooldown",
+        label: t("palette.openAccounts"),
+        hint: t("palette.openAccountsHint"),
         icon: "accounts",
         onRun: () => setShowAccountsModal(true),
       },
       {
         id: "open-profiles",
-        label: "Daemon Connection Profiles & Sidecar Logs",
+        label: t("palette.openProfiles"),
         hint: conn.profileLabel,
         icon: "profile",
         onRun: () => setShowDaemonProfiles(true),
       },
+      {
+        id: "switch-language",
+        label: t("palette.switchLanguage"),
+        hint: t("palette.switchLanguageHint"),
+        icon: "language",
+        onRun: () => toggleLocale(),
+      },
     ],
-    [cmds, conn.profileLabel],
+    [cmds, conn.profileLabel, t, toggleLocale],
   );
 
+  const maxSidebarWidth = resolveMaxSidebarWidth(
+    typeof window !== "undefined" ? window.innerWidth : null,
+  );
+  const shellStyle = { "--sidebar-width": `${sidebarWidth}px` } as CSSProperties;
+
   return (
-    <div className={`ollie-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+    <div
+      className={`ollie-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${isResizingSidebar ? "is-resizing" : ""}`}
+      style={shellStyle}
+    >
       <WorkbenchSidebar
         collapsed={sidebarCollapsed}
         connState={conn.connState}
@@ -344,7 +472,7 @@ export function App() {
         onOpenAccounts={() => setShowAccountsModal(true)}
         onOpenDaemonProfiles={() => setShowDaemonProfiles(true)}
         onSelectThread={(id) => void cmds.selectThread(id)}
-        onCreateThread={(projectId) => void cmds.handleCreateThread(projectId)}
+        onCreateThread={(projectId) => cmds.handleCreateThread(projectId)}
         onRenameThread={cmds.handleRenameThread}
         onDeleteThread={cmds.handleDeleteThread}
         onOpenCreateProject={() => setShowCreateProjectModal(true)}
@@ -352,6 +480,23 @@ export function App() {
         onOpenGlobalSearch={() => setShowSearchModal(true)}
         onOpenCustomAgents={() => setShowCustomAgentsModal(true)}
       />
+
+      {!sidebarCollapsed && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t("sidebar.resizeAria")}
+          aria-valuemin={MIN_SIDEBAR_WIDTH}
+          aria-valuemax={maxSidebarWidth}
+          aria-valuenow={sidebarWidth}
+          tabIndex={0}
+          title={t("sidebar.resizeTooltip")}
+          className={`sidebar-resizer ${isResizingSidebar ? "is-dragging" : ""}`}
+          onPointerDown={handleSidebarResizeStart}
+          onDoubleClick={handleSidebarResizeReset}
+          onKeyDown={handleSidebarResizeKeyDown}
+        />
+      )}
 
       <main className="ollie-main">
         <WorkbenchHeader
@@ -382,7 +527,7 @@ export function App() {
               className="btn btn-secondary"
               onClick={() => conn.setErrorBanner(null)}
             >
-              Dismiss
+              {t("common.dismiss")}
             </button>
           </div>
         )}
@@ -425,94 +570,109 @@ export function App() {
           </div>
         )}
 
-        <section className={`main-scroll ${isEmptyChatStage ? "is-empty-stage" : ""}`}>
-          <div className="main-scroll-inner">
-            {activeTab === "chat" &&
-              (isEmptyChatStage ? (
-                <EmptyThreadHero
-                  activeProject={activeProject}
-                  activeAgentDisplayName={agentConfig.agentDisplayName}
-                  onApplyStarterPrompt={applyStarterPrompt}
-                  onOpenCreateProject={() => setShowCreateProjectModal(true)}
-                />
-              ) : (
-                <ConversationPane
+        <div className="main-stage">
+          {activeTab === "chat" && turns.length > 0 && (
+            <TurnNavigator
+              turns={turns}
+              scrollContainerRef={mainScrollRef}
+              formatStatusLabel={(state) => formatTurnStatusLabel(state, locale)}
+            />
+          )}
+
+          <section
+            ref={mainScrollRef}
+            className={`main-scroll ${isEmptyChatStage ? "is-empty-stage" : ""} ${
+              activeTab === "chat" && turns.length > 0 ? "has-turn-navigation" : ""
+            }`}
+          >
+            <div className="main-scroll-inner">
+              {activeTab === "chat" &&
+                (isEmptyChatStage ? (
+                  <EmptyThreadHero
+                    activeProject={activeProject}
+                    activeAgentDisplayName={agentConfig.agentDisplayName}
+                    onApplyStarterPrompt={applyStarterPrompt}
+                    onOpenCreateProject={() => setShowCreateProjectModal(true)}
+                  />
+                ) : (
+                  <ConversationPane
+                    activeThread={activeThread}
+                    turns={turns}
+                    footprintsByTurn={store.footprintsByTurn}
+                    toolActivitiesByTurn={store.toolActivitiesByTurn}
+                    activeThreadCheckpoint={activeThreadCheckpoint}
+                    displayedDoctorAgents={displayedDoctorAgents}
+                    httpBaseUrl={conn.httpBaseUrl}
+                    authToken={conn.authToken}
+                    onRollback={(turnId) => void cmds.handleRollback(turnId)}
+                    onRetryTurn={(turn) => void cmds.handleRetryTurn(turn)}
+                    onInspectTurnFileDiff={handleInspectTurnFileDiff}
+                    onExecutePlan={(turn) => void cmds.handleExecutePlan(turn)}
+                  />
+                ))}
+
+              {activeTab === "diff" && (
+                <GitDiffPane
                   activeThread={activeThread}
                   turns={turns}
-                  footprintsByTurn={store.footprintsByTurn}
-                  toolActivitiesByTurn={store.toolActivitiesByTurn}
-                  activeThreadCheckpoint={activeThreadCheckpoint}
-                  displayedDoctorAgents={displayedDoctorAgents}
-                  httpBaseUrl={conn.httpBaseUrl}
-                  authToken={conn.authToken}
-                  onRollback={(turnId) => void cmds.handleRollback(turnId)}
-                  onRetryTurn={(turn) => void cmds.handleRetryTurn(turn)}
-                  onInspectTurnFileDiff={handleInspectTurnFileDiff}
-                  onExecutePlan={(turn) => void cmds.handleExecutePlan(turn)}
+                  diffView={conn.diffView}
+                  loadingDiff={conn.loadingDiff}
+                  diffTurnSeq={diffTurnSeq}
+                  selectedFilePath={selectedDiffFile}
+                  worktreeStatus={conn.worktreeStatus}
+                  bridge={bridge}
+                  onSelectDiffTurnSeq={setDiffTurnSeq}
+                  onSelectFilePath={setSelectedDiffFile}
+                  onQuoteDiffLine={handleQuoteDiffLine}
+                  onOpenFileInIde={(editor, filePath, line) =>
+                    void cmds.handleOpenExternalIde(editor, {
+                      filePath,
+                      ...(line !== undefined ? { line } : {}),
+                    })
+                  }
+                  onWorktreeApply={cmds.handleWorktreeApply}
+                  onWorktreeCommit={cmds.handleWorktreeCommit}
+                  onWorktreeMerge={cmds.handleWorktreeMerge}
+                  onRevertFile={cmds.handleRevertFile}
+                  onOpenCreateProject={() => setShowCreateProjectModal(true)}
                 />
-              ))}
+              )}
 
-            {activeTab === "diff" && (
-              <GitDiffPane
-                activeThread={activeThread}
-                turns={turns}
-                diffView={conn.diffView}
-                loadingDiff={conn.loadingDiff}
-                diffTurnSeq={diffTurnSeq}
-                selectedFilePath={selectedDiffFile}
-                worktreeStatus={conn.worktreeStatus}
-                bridge={bridge}
-                onSelectDiffTurnSeq={setDiffTurnSeq}
-                onSelectFilePath={setSelectedDiffFile}
-                onQuoteDiffLine={handleQuoteDiffLine}
-                onOpenFileInIde={(editor, filePath, line) =>
-                  void cmds.handleOpenExternalIde(editor, {
-                    filePath,
-                    ...(line !== undefined ? { line } : {}),
-                  })
-                }
-                onWorktreeApply={cmds.handleWorktreeApply}
-                onWorktreeCommit={cmds.handleWorktreeCommit}
-                onWorktreeMerge={cmds.handleWorktreeMerge}
-                onRevertFile={cmds.handleRevertFile}
-                onOpenCreateProject={() => setShowCreateProjectModal(true)}
-              />
-            )}
+              {activeTab === "approvals" && (
+                <ApprovalsPane
+                  pendingApprovals={pendingApprovals}
+                  activeThread={activeThread}
+                  busyApprovalRef={cmds.busyApprovalRef}
+                  onDecideApproval={(ref, decision, extras) =>
+                    void cmds.handleApproval(ref, decision, extras)
+                  }
+                  onRemoveAllowlistPattern={(pat) => void cmds.handleRemoveAllowlistPattern(pat)}
+                />
+              )}
 
-            {activeTab === "approvals" && (
-              <ApprovalsPane
-                pendingApprovals={pendingApprovals}
-                activeThread={activeThread}
-                busyApprovalRef={cmds.busyApprovalRef}
-                onDecideApproval={(ref, decision, extras) =>
-                  void cmds.handleApproval(ref, decision, extras)
-                }
-                onRemoveAllowlistPattern={(pat) => void cmds.handleRemoveAllowlistPattern(pat)}
-              />
-            )}
-
-            {activeTab === "arena" && (
-              <ArenaSplitPane
-                store={store}
-                storeVersion={storeVersion}
-                displayedDoctorAgents={displayedDoctorAgents}
-                activeProject={activeProject}
-                leftThreadId={arenaLeftThreadId}
-                rightThreadId={arenaRightThreadId}
-                onLaunchArena={cmds.handleLaunchArena}
-                onArenaThreadsChange={(leftId, rightId) => {
-                  setArenaLeftThreadId(leftId);
-                  setArenaRightThreadId(rightId);
-                }}
-                onAdoptThread={(threadId, openDiff) => {
-                  void cmds.selectThread(threadId).then(() => {
-                    if (openDiff) setActiveTab("diff");
-                  });
-                }}
-              />
-            )}
-          </div>
-        </section>
+              {activeTab === "arena" && (
+                <ArenaSplitPane
+                  store={store}
+                  storeVersion={storeVersion}
+                  displayedDoctorAgents={displayedDoctorAgents}
+                  activeProject={activeProject}
+                  leftThreadId={arenaLeftThreadId}
+                  rightThreadId={arenaRightThreadId}
+                  onLaunchArena={cmds.handleLaunchArena}
+                  onArenaThreadsChange={(leftId, rightId) => {
+                    setArenaLeftThreadId(leftId);
+                    setArenaRightThreadId(rightId);
+                  }}
+                  onAdoptThread={(threadId, openDiff) => {
+                    void cmds.selectThread(threadId).then(() => {
+                      if (openDiff) setActiveTab("diff");
+                    });
+                  }}
+                />
+              )}
+            </div>
+          </section>
+        </div>
 
         {activeTab !== "arena" && (
           <ComposerDock
@@ -520,6 +680,7 @@ export function App() {
             composerText={composerText}
             onComposerTextChange={setComposerText}
             activeThread={activeThread}
+            activeProject={activeProject}
             agentConfig={agentConfig}
             agentItems={agentItems}
             onSelectAgent={(id) => void cmds.handleSwitchAgent(id)}

@@ -24,6 +24,7 @@ import {
   GitCompareIcon,
   RefreshCwIcon,
 } from "../components/index.ts";
+import { useI18n } from "../i18n/index.tsx";
 import {
   buildDiffLineQuote,
   buildSplitDiffRows,
@@ -89,6 +90,7 @@ export function GitDiffPane({
   onRevertFile,
   onOpenCreateProject,
 }: GitDiffPaneProps) {
+  const { t } = useI18n();
   const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
   const [showFileTree, setShowFileTree] = useState(true);
   const [commitMessage, setCommitMessage] = useState("");
@@ -130,8 +132,8 @@ export function GitDiffPane({
         <div className="empty-panel-icon">
           <GitCompareIcon size={20} />
         </div>
-        <h3>Computing diff…</h3>
-        <p>Inspecting recorded changes for this thread.</p>
+        <h3>{t("diff.computing")}</h3>
+        <p>{t("diff.computingDesc")}</p>
       </div>
     );
   }
@@ -150,16 +152,16 @@ export function GitDiffPane({
                 className={`diff-scope-pill${diffTurnSeq === null ? " active" : ""}`}
                 onClick={() => onSelectDiffTurnSeq(null)}
               >
-                All Turns
+                {t("diff.allTurns")}
               </button>
-              {turnsWithDiff.map((t) => (
+              {turnsWithDiff.map((turn) => (
                 <button
-                  key={t.turnId}
+                  key={turn.turnId}
                   type="button"
-                  className={`diff-scope-pill${diffTurnSeq === t.seq ? " active" : ""}`}
-                  onClick={() => onSelectDiffTurnSeq(t.seq)}
+                  className={`diff-scope-pill${diffTurnSeq === turn.seq ? " active" : ""}`}
+                  onClick={() => onSelectDiffTurnSeq(turn.seq)}
                 >
-                  Turn #{t.seq}
+                  {t("conv.turnLabel", { seq: turn.seq })}
                 </button>
               ))}
             </div>
@@ -170,21 +172,21 @@ export function GitDiffPane({
                 className={`btn btn-secondary diff-ctrl-btn${showFileTree ? " is-active" : ""}`}
                 onClick={() => setShowFileTree((v) => !v)}
               >
-                Files ({files.length})
+                {t("diff.filesCount", { count: files.length })}
               </button>
               <button
                 type="button"
                 className={`btn btn-secondary diff-ctrl-btn${viewMode === "unified" ? " is-active" : ""}`}
                 onClick={() => setViewMode("unified")}
               >
-                Unified
+                {t("diff.unified")}
               </button>
               <button
                 type="button"
                 className={`btn btn-secondary diff-ctrl-btn${viewMode === "split" ? " is-active" : ""}`}
                 onClick={() => setViewMode("split")}
               >
-                Split
+                {t("diff.split")}
               </button>
             </div>
           </div>
@@ -194,11 +196,14 @@ export function GitDiffPane({
               <div className="diff-wt-meta">
                 <FolderGitIcon size={13} />
                 <code className="diff-wt-branch">
-                  {worktreeStatus.branchName ?? "working tree"}
+                  {worktreeStatus.branchName ?? t("diff.workingTree")}
                 </code>
                 <span className="diff-wt-stat">
-                  {worktreeStatus.dirtyFiles} dirty · +{worktreeStatus.aheadCount}/-
-                  {worktreeStatus.behindCount} commits
+                  {t("diff.wtStats", {
+                    dirty: worktreeStatus.dirtyFiles,
+                    ahead: worktreeStatus.aheadCount,
+                    behind: worktreeStatus.behindCount,
+                  })}
                 </span>
               </div>
 
@@ -208,10 +213,10 @@ export function GitDiffPane({
                     type="button"
                     className="btn btn-secondary diff-ctrl-btn"
                     disabled={Boolean(busyOp) || isThreadBusy}
-                    title="Apply worktree diff patch onto main repository working tree"
+                    title={t("diff.applyTitle")}
                     onClick={() => void runAction("apply", onWorktreeApply)}
                   >
-                    {busyOp === "apply" ? "Applying…" : "Apply to Main"}
+                    {busyOp === "apply" ? t("diff.applying") : t("diff.applyToMain")}
                   </button>
                 )}
                 <button
@@ -220,7 +225,7 @@ export function GitDiffPane({
                   disabled={Boolean(busyOp) || isThreadBusy || worktreeStatus.dirtyFiles === 0}
                   onClick={() => setShowCommitInput((v) => !v)}
                 >
-                  Commit
+                  {t("diff.commit")}
                 </button>
                 {hasIsolatedWorktree && (
                   <>
@@ -228,19 +233,19 @@ export function GitDiffPane({
                       type="button"
                       className="btn btn-secondary diff-ctrl-btn"
                       disabled={Boolean(busyOp) || isThreadBusy || worktreeStatus.dirtyFiles > 0}
-                      title="Merge committed ollie/* branch into main branch"
+                      title={t("diff.mergeTitle")}
                       onClick={() => void runAction("merge", () => onWorktreeMerge("merge"))}
                     >
-                      {busyOp === "merge" ? "Merging…" : "Merge"}
+                      {busyOp === "merge" ? t("diff.merging") : t("diff.merge")}
                     </button>
                     <button
                       type="button"
                       className="btn btn-secondary diff-ctrl-btn"
                       disabled={Boolean(busyOp) || isThreadBusy || worktreeStatus.dirtyFiles > 0}
-                      title="Squash-merge committed ollie/* branch into main branch"
+                      title={t("diff.squashTitle")}
                       onClick={() => void runAction("squash", () => onWorktreeMerge("squash"))}
                     >
-                      {busyOp === "squash" ? "Squashing…" : "Squash"}
+                      {busyOp === "squash" ? t("diff.squashing") : t("diff.squash")}
                     </button>
                   </>
                 )}
@@ -265,7 +270,7 @@ export function GitDiffPane({
               <input
                 type="text"
                 className="project-config-input"
-                placeholder="Commit message for worktree changes…"
+                placeholder={t("diff.commitPlaceholder")}
                 value={commitMessage}
                 disabled={busyOp === "commit"}
                 onChange={(e) => setCommitMessage(e.target.value)}
@@ -275,7 +280,7 @@ export function GitDiffPane({
                 className="btn btn-primary diff-ctrl-btn"
                 disabled={busyOp === "commit" || !commitMessage.trim()}
               >
-                {busyOp === "commit" ? "Committing…" : "Commit Changes"}
+                {busyOp === "commit" ? t("diff.committing") : t("diff.commitChanges")}
               </button>
             </form>
           )}
@@ -294,13 +299,13 @@ export function GitDiffPane({
           <div className="empty-panel-icon">
             <GitCompareIcon size={20} />
           </div>
-          <h3>No code changes yet</h3>
+          <h3>{t("diff.noChanges")}</h3>
           <p>
             {isUnboundScratch
-              ? "This scratch session is not bound to a Git repository. Bind a local project to track worktree diffs."
+              ? t("diff.scratchHint")
               : diffTurnSeq !== null
-                ? `No recorded file changes in Turn #${diffTurnSeq}.`
-                : "Modified files from agent turns will appear here with line-by-line diffs."}
+                ? t("diff.turnEmpty", { seq: diffTurnSeq })
+                : t("diff.defaultEmpty")}
           </p>
           {isUnboundScratch && (
             <button
@@ -310,7 +315,7 @@ export function GitDiffPane({
               onClick={onOpenCreateProject}
             >
               <FolderGitIcon size={14} />
-              <span>Bind a Local Project</span>
+              <span>{t("diff.bindProject")}</span>
             </button>
           )}
         </div>
@@ -323,7 +328,9 @@ export function GitDiffPane({
                 className={`diff-tree-item${selectedFilePath === null ? " active" : ""}`}
                 onClick={() => onSelectFilePath(null)}
               >
-                <span className="diff-tree-path">All changed files ({files.length})</span>
+                <span className="diff-tree-path">
+                  {t("diff.allChangedFiles", { count: files.length })}
+                </span>
               </button>
               {files.map((file) => (
                 <button
@@ -371,18 +378,18 @@ export function GitDiffPane({
                         <button
                           type="button"
                           className="btn btn-secondary diff-file-btn"
-                          title={`Open ${file.path} in Cursor`}
+                          title={t("header.openPathInCursor", { path: file.path })}
                           onClick={() => onOpenFileInIde("cursor", file.path)}
                         >
                           <CodeIcon size={12} />
-                          <span>Open</span>
+                          <span>{t("diff.openFile")}</span>
                         </button>
                       )}
                       <button
                         type="button"
                         className="btn btn-secondary diff-file-btn"
                         disabled={Boolean(busyOp) || isThreadBusy}
-                        title={`Revert ${file.path} to baseline`}
+                        title={t("diff.revertFileTitle", { path: file.path })}
                         onClick={() =>
                           void runAction(`rv:${file.path}`, () =>
                             onRevertFile(file.path, diffTurnSeq ?? undefined),
@@ -390,7 +397,7 @@ export function GitDiffPane({
                         }
                       >
                         <RefreshCwIcon size={11} />
-                        <span>{busyOp === `rv:${file.path}` ? "…" : "Revert"}</span>
+                        <span>{busyOp === `rv:${file.path}` ? "…" : t("diff.revertFile")}</span>
                       </button>
                     </div>
                   </div>
@@ -415,7 +422,7 @@ export function GitDiffPane({
                           <div
                             key={line.index}
                             className={`${cls}${canQuote ? " is-quotable" : ""}`}
-                            title={canQuote ? "Click to quote line into composer" : undefined}
+                            title={canQuote ? t("diff.quoteLine") : undefined}
                             onClick={
                               canQuote
                                 ? () =>

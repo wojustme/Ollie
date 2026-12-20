@@ -14,6 +14,7 @@ import {
 } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { useI18n } from "../../i18n/index.tsx";
 
 export interface MarkdownContentProps {
   content: string;
@@ -54,6 +55,7 @@ function CodeBlock({
   children: ReactNode;
   showCopyButton: boolean;
 }) {
+  const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const language = extractCodeLanguage(children);
 
@@ -78,7 +80,7 @@ function CodeBlock({
             className="code-copy"
             onClick={() => void handleCopy()}
           >
-            {copied ? "Copied" : "Copy"}
+            {copied ? t("common.copied") : t("common.copy")}
           </button>
         )}
       </div>

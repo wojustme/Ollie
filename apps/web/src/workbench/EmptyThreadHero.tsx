@@ -15,6 +15,7 @@ import {
   SparklesIcon,
   TerminalIcon,
 } from "../components/index.ts";
+import { useI18n } from "../i18n/index.tsx";
 
 export interface EmptyThreadHeroProps {
   /** 当前会话关联的项目；Scratch 模式下为 `null`。 */
@@ -33,6 +34,7 @@ export function EmptyThreadHero({
   onApplyStarterPrompt,
   onOpenCreateProject,
 }: EmptyThreadHeroProps) {
+  const { t } = useI18n();
   return (
     <div className="conversation-empty">
       <div className="empty-symbol">
@@ -52,80 +54,62 @@ export function EmptyThreadHero({
         ) : (
           <>
             <SparklesIcon size={13} />
-            <span>Scratch Workspace</span>
+            <span>{t("hero.scratchWorkspace")}</span>
           </>
         )}
       </span>
 
       <h1>
         {activeProject
-          ? `What would you like to build in ${activeProject.name}?`
-          : "What would you like to work on?"}
+          ? t("hero.projectTitle", { project: activeProject.name })
+          : t("hero.scratchTitle")}
       </h1>
       <p className="conversation-empty-subtitle">
         {activeProject
-          ? `Running with ${activeAgentDisplayName} in an isolated workspace. Choose a quick start below or type your task.`
-          : `Start chatting right away with ${activeAgentDisplayName}, or bind a local repository for Git worktrees and live diff tracking.`}
+          ? t("hero.projectSubtitle", { agent: activeAgentDisplayName })
+          : t("hero.scratchSubtitle", { agent: activeAgentDisplayName })}
       </p>
 
       <div className="conversation-starters">
         <button
           type="button"
           className="starter-card"
-          onClick={() =>
-            onApplyStarterPrompt(
-              "Explore the repository structure, key modules, and main entry points, then summarize the architecture.",
-            )
-          }
+          onClick={() => onApplyStarterPrompt(t("hero.starterExplorePrompt"))}
         >
           <span className="starter-card-icon">
             <CodeIcon size={16} />
           </span>
           <span className="starter-card-copy">
-            <span className="starter-card-title">Explore codebase</span>
-            <span className="starter-card-desc">
-              Summarize architecture &amp; entry points
-            </span>
+            <span className="starter-card-title">{t("hero.starterExploreTitle")}</span>
+            <span className="starter-card-desc">{t("hero.starterExploreDesc")}</span>
           </span>
         </button>
 
         <button
           type="button"
           className="starter-card"
-          onClick={() =>
-            onApplyStarterPrompt(
-              "Review the current Git status and uncommitted changes, identify any bugs or edge cases, and suggest concrete improvements.",
-            )
-          }
+          onClick={() => onApplyStarterPrompt(t("hero.starterDiffPrompt"))}
         >
           <span className="starter-card-icon">
             <GitCompareIcon size={16} />
           </span>
           <span className="starter-card-copy">
-            <span className="starter-card-title">Review Git diff</span>
-            <span className="starter-card-desc">
-              Inspect uncommitted changes &amp; suggest fixes
-            </span>
+            <span className="starter-card-title">{t("hero.starterDiffTitle")}</span>
+            <span className="starter-card-desc">{t("hero.starterDiffDesc")}</span>
           </span>
         </button>
 
         <button
           type="button"
           className="starter-card"
-          onClick={() =>
-            onApplyStarterPrompt(
-              "Help me plan a clean, step-by-step refactor before editing any files. Ask clarifying questions if anything is ambiguous.",
-            )
-          }
+          onClick={() => onApplyStarterPrompt(t("hero.starterPlanPrompt"))}
         >
           <span className="starter-card-icon">
             <LayersIcon size={16} />
           </span>
           <span className="starter-card-copy">
-            <span className="starter-card-title">Plan a refactor</span>
-            <span className="starter-card-desc">
-              Break down a task step-by-step first
-            </span>
+            <span className="starter-card-title">{t("hero.starterPlanTitle")}</span>
+            <span className="starter-card-desc">{t("hero.starterPlanDesc")}</span>
           </span>
         </button>
 
@@ -139,30 +123,22 @@ export function EmptyThreadHero({
               <FolderGitIcon size={16} />
             </span>
             <span className="starter-card-copy">
-              <span className="starter-card-title">Bind a local project</span>
-              <span className="starter-card-desc">
-                Pick a folder for Git worktrees &amp; diffs
-              </span>
+              <span className="starter-card-title">{t("hero.starterBindTitle")}</span>
+              <span className="starter-card-desc">{t("hero.starterBindDesc")}</span>
             </span>
           </button>
         ) : (
           <button
             type="button"
             className="starter-card is-project-cta"
-            onClick={() =>
-              onApplyStarterPrompt(
-                "Run the project test suite and typechecker, then diagnose and fix any failures.",
-              )
-            }
+            onClick={() => onApplyStarterPrompt(t("hero.starterTestPrompt"))}
           >
             <span className="starter-card-icon">
               <TerminalIcon size={16} />
             </span>
             <span className="starter-card-copy">
-              <span className="starter-card-title">Run &amp; verify tests</span>
-              <span className="starter-card-desc">
-                Execute test suite and diagnose failures
-              </span>
+              <span className="starter-card-title">{t("hero.starterTestTitle")}</span>
+              <span className="starter-card-desc">{t("hero.starterTestDesc")}</span>
             </span>
           </button>
         )}

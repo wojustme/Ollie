@@ -6,6 +6,7 @@
  */
 import { useId, useState } from "react";
 import type { TurnArtifactFootprint } from "@ollie/contracts";
+import { useI18n, type TranslateFn } from "../../i18n/index.tsx";
 import { ChevronRightIcon, FileTextIcon, TerminalIcon } from "../icons/Icons.tsx";
 
 export interface TurnFootprintPillProps {
@@ -15,30 +16,35 @@ export interface TurnFootprintPillProps {
   onInspectChangedFile?: ((filePath: string) => void) | undefined;
 }
 
-/** 按“变更文件 > 读取文件 > 执行命令 > 文本摘要”优先级生成简洁的中文胶囊摘要 */
-function buildFootprintLabel(footprint: TurnArtifactFootprint): string {
+function buildFootprintLabel(footprint: TurnArtifactFootprint, t: TranslateFn): string {
   const filesChanged = footprint.filesChanged ?? [];
   const filesRead = footprint.filesRead ?? [];
   const commandsRun = footprint.commandsRun ?? [];
   const summaryLine = footprint.summaryLine?.trim() ?? "";
 
   if (filesChanged.length > 0) {
+    const base =
+      filesChanged.length === 1
+        ? t("footprint.changedFilesSingle")
+        : t("footprint.changedFiles", { count: filesChanged.length });
     const extras: string[] = [];
-    if (commandsRun.length > 0) extras.push(`命令 ${commandsRun.length} 条`);
-    else if (filesRead.length > 0) extras.push(`读取 ${filesRead.length} 篇`);
-    return extras.length > 0
-      ? `变更文件 ${filesChanged.length} 篇（${extras.join(" · ")}）`
-      : `变更文件 ${filesChanged.length} 篇`;
+    if (commandsRun.length > 0) extras.push(t("footprint.commandsShort", { count: commandsRun.length }));
+    else if (filesRead.length > 0) extras.push(t("footprint.readShort", { count: filesRead.length }));
+    return extras.length > 0 ? `${base} (${extras.join(" · ")})` : base;
   }
   if (filesRead.length > 0) {
+    const base =
+      filesRead.length === 1
+        ? t("footprint.readFilesSingle")
+        : t("footprint.readFiles", { count: filesRead.length });
     return commandsRun.length > 0
-      ? `读取文件 ${filesRead.length} 篇（命令 ${commandsRun.length} 条）`
-      : `读取文件 ${filesRead.length} 篇`;
+      ? `${base} (${t("footprint.commandsShort", { count: commandsRun.length })})`
+      : base;
   }
   if (commandsRun.length > 0) {
-    return `过程足迹 · 执行命令 ${commandsRun.length} 条`;
+    return t("footprint.commandsRun", { count: commandsRun.length });
   }
-  return `过程足迹 · ${summaryLine}`;
+  return t("footprint.summaryPrefix", { summary: summaryLine });
 }
 
 /** 渲染回复正文底部的过程足迹折叠胶囊 */
@@ -47,6 +53,7 @@ export function TurnFootprintPill({
   defaultOpen = false,
   onInspectChangedFile,
 }: TurnFootprintPillProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
   const panelId = useId();
 
@@ -65,7 +72,7 @@ export function TurnFootprintPill({
     return null;
   }
 
-  const pillLabel = buildFootprintLabel(footprint);
+  const pillLabel = buildFootprintLabel(footprint, t);
 
   return (
     <div className="turn-footprint-wrap" data-open={open ? "true" : "false"}>
@@ -87,7 +94,7 @@ export function TurnFootprintPill({
 
           {filesChanged.length > 0 && (
             <div className="turn-footprint-section">
-              <span className="turn-footprint-section-title">变更文件</span>
+              <span className="turn-footprint-section-title">{t("footprint.sectionChanged")}</span>
               <div className="turn-footprint-chips">
                 {filesChanged.map((file) =>
                   onInspectChangedFile ? (
@@ -95,7 +102,7 @@ export function TurnFootprintPill({
                       key={file.path}
                       type="button"
                       className="turn-footprint-file is-changed is-clickable"
-                      title={`Inspect diff for ${file.path}`}
+                      title={t("footprint.inspectDiff", { path: file.path })}
                       onClick={() => onInspectChangedFile(file.path)}
                     >
                       <code>{file.path}</code>
@@ -120,7 +127,7 @@ export function TurnFootprintPill({
 
           {filesRead.length > 0 && (
             <div className="turn-footprint-section">
-              <span className="turn-footprint-section-title">读取文件</span>
+              <span className="turn-footprint-section-title">{t("footprint.sectionRead")}</span>
               <div className="turn-footprint-chips">
                 {filesRead.map((filePath) => (
                   <span key={filePath} className="turn-footprint-file">
@@ -133,7 +140,7 @@ export function TurnFootprintPill({
 
           {commandsRun.length > 0 && (
             <div className="turn-footprint-section">
-              <span className="turn-footprint-section-title">执行命令</span>
+              <span className="turn-footprint-section-title">{t("footprint.sectionCommands")}</span>
               <div className="turn-footprint-commands">
                 {commandsRun.map((cmd, idx) => (
                   <div key={`${cmd.command}-${idx}`} className="turn-footprint-cmd">

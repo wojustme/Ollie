@@ -286,3 +286,66 @@ test("OllieClientSyncStore handles Phase 1 CRUD, tool activities, attachments, c
   assert.equal(store.toolActivitiesByTurn.has("t_1"), false);
   assert.equal(store.activeThreadId, "th_2");
 });
+
+test("OllieClientSyncStore preserves explicit blank draft selection across thread.created and reconnect bootstrap", () => {
+  const store = new OllieClientSyncStore("web");
+  const existingThread: ThreadRecord = {
+    threadId: "th_existing",
+    projectId: null,
+    worktreeId: null,
+    title: "Existing Chat",
+    sourceSurface: "web",
+    activeTurnId: "t_1",
+    runningTurnId: null,
+    preferredAgent: "codex",
+    preferredModel: "gpt-5",
+    historyEpoch: 1,
+    nativeSessionRef: null,
+    nativeSessionKey: null,
+    version: 1,
+    createdBy: "usr_local_owner",
+    createdAt: "2026-12-19T09:00:00.000Z",
+    updatedAt: "2026-12-19T09:00:00.000Z",
+  };
+
+  store.applyBootstrap({
+    currentSeq: 2,
+    projects: [],
+    recentThreads: [existingThread],
+    pendingApprovals: [],
+    bots: [],
+  });
+  assert.equal(store.activeThreadId, "th_existing");
+
+  // Entering draft mode explicitly clears activeThreadId
+  store.setActiveThread(null);
+  assert.equal(store.activeThreadId, null);
+
+  // An unrelated thread.created event from another surface/Arena does not steal draft focus
+  const remoteThread: ThreadRecord = {
+    ...existingThread,
+    threadId: "th_remote",
+    title: "Remote Thread",
+    activeTurnId: null,
+  };
+  store.applyServerFrame({
+    type: "evt",
+    envelope: makeEnvelope(3, { type: "thread.created", thread: remoteThread }),
+  });
+  assert.equal(store.threads.has("th_remote"), true);
+  assert.equal(store.activeThreadId, null);
+
+  // Reconnect bootstrap also keeps the explicit blank draft state
+  store.applyBootstrap({
+    currentSeq: 3,
+    projects: [],
+    recentThreads: [existingThread, remoteThread],
+    pendingApprovals: [],
+    bots: [],
+  });
+  assert.equal(store.activeThreadId, null);
+
+  // Selecting a real thread exits blank draft mode
+  store.setActiveThread("th_remote");
+  assert.equal(store.activeThreadId, "th_remote");
+});

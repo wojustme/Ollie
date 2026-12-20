@@ -9,6 +9,7 @@ import {
   Trash2Icon,
   type ApprovalDecisionExtras,
 } from "../components/index.ts";
+import { useI18n } from "../i18n/index.tsx";
 
 export interface ApprovalsPaneProps {
   pendingApprovals: readonly ApprovalRecord[];
@@ -30,6 +31,7 @@ export function ApprovalsPane({
   onDecideApproval,
   onRemoveAllowlistPattern,
 }: ApprovalsPaneProps) {
+  const { t } = useI18n();
   const allowlist = activeThread?.approvalAllowlist ?? [];
 
   return (
@@ -39,8 +41,8 @@ export function ApprovalsPane({
           <div className="empty-panel-icon">
             <ShieldAlertIcon size={20} />
           </div>
-          <h3>All clear</h3>
-          <p>No pending tool approvals across your active threads.</p>
+          <h3>{t("approval.allClear")}</h3>
+          <p>{t("approval.nonePending")}</p>
         </div>
       ) : (
         pendingApprovals.map((apr) => (
@@ -64,8 +66,8 @@ export function ApprovalsPane({
       {activeThread && allowlist.length > 0 && (
         <section className="allowlist-panel">
           <header className="allowlist-panel-head">
-            <strong>Session Approval Allowlist ({allowlist.length})</strong>
-            <span>Auto-approved safe patterns for &ldquo;{activeThread.title}&rdquo;</span>
+            <strong>{t("approval.allowlistTitle", { count: allowlist.length })}</strong>
+            <span>{t("approval.allowlistDesc", { title: activeThread.title })}</span>
           </header>
           <div className="allowlist-chips">
             {allowlist.map((pat) => (
@@ -75,7 +77,7 @@ export function ApprovalsPane({
                   <button
                     type="button"
                     className="allowlist-chip-remove"
-                    title={`Remove ${pat}`}
+                    title={t("approval.removePattern", { pattern: pat })}
                     onClick={() => onRemoveAllowlistPattern(pat)}
                   >
                     <Trash2Icon size={11} />

@@ -48,6 +48,7 @@ import {
 } from "./git-gc-worker.ts";
 import { applyMemoryProjections, persistEventProjections } from "./projections.ts";
 import type { QuestionGate } from "./question-gate.ts";
+import { maybeBuildTitleGenJobDraft } from "./title-worker.ts";
 import type { DaemonRuntimeContext } from "./types.ts";
 import { cleanupScratchDirectory, resolveWorkspacePath } from "./workspace-resolver.ts";
 
@@ -473,7 +474,7 @@ export function handleRpcFrame(
         }
       }
 
-      // 构造随事件同事务落盘的 Outbox Reactor 任务（agent_run / compaction / git_snapshot）
+      // 构造随事件同事务落盘的 Outbox Reactor 任务（agent_run / title_gen / compaction / git_snapshot）
       const reactorJobs: ReactorJobDraft[] = [];
       if (cmd.type === "turn.submit") {
         reactorJobs.push({
@@ -481,6 +482,16 @@ export function handleRpcFrame(
           concurrencyKey: resolveAgentRunConcurrencyKey(ctx, targetThreadId),
           payload: { threadId: targetThreadId, turnId: cmd.turnId },
         });
+        const titleJob = maybeBuildTitleGenJobDraft(ctx, targetThreadId, {
+          turnId: cmd.turnId,
+          promptText: cmd.promptText,
+          ...(cmd.attachments ? { attachments: cmd.attachments } : {}),
+          ...(cmd.agentOverride ? { agentOverride: cmd.agentOverride } : {}),
+          ...(cmd.modelOverride ? { modelOverride: cmd.modelOverride } : {}),
+        });
+        if (titleJob) {
+          reactorJobs.push(titleJob);
+        }
       } else if (cmd.type === "turn.mark_cooldown_waiting") {
         reactorJobs.push({
           queueKind: "agent_run",

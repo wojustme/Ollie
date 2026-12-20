@@ -18,6 +18,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "../icons/Icons.tsx";
+import { useI18n } from "../../i18n/index.tsx";
 
 export interface DaemonProfileModalProps {
   open: boolean;
@@ -38,6 +39,7 @@ export function DaemonProfileModal({
   onSwitchProfile,
   onUpdateKeepAwake,
 }: DaemonProfileModalProps) {
+  const { t } = useI18n();
   const headingId = useId();
   const [profiles, setProfiles] = useState<DaemonConnectionProfile[]>([]);
   const [logs, setLogs] = useState<string[]>([]);
@@ -154,13 +156,13 @@ export function DaemonProfileModal({
       >
         <header className="directory-dialog-heading">
           <div>
-            <span className="directory-dialog-eyebrow">DAEMON HOST & PROFILES</span>
-            <h2 id={headingId}>Connection Profiles</h2>
+            <span className="directory-dialog-eyebrow">{t("daemon.eyebrow")}</span>
+            <h2 id={headingId}>{t("daemon.title")}</h2>
           </div>
           <button
             type="button"
             className="directory-dialog-close"
-            aria-label="Close Connection Profiles"
+            aria-label={t("daemon.close")}
             disabled={busy}
             onClick={onClose}
           >
@@ -173,21 +175,21 @@ export function DaemonProfileModal({
           {bridge && (
             <div className="profile-awake-bar">
               <div>
-                <strong>System Keep-Awake</strong>
+                <strong>{t("daemon.keepAwake")}</strong>
                 <p className="profile-sub-hint">
-                  Prevent system sleep while agent turns are running.
+                  {t("daemon.keepAwakeDesc")}
                 </p>
               </div>
-              <div className="profile-awake-pills" role="group" aria-label="Keep awake mode">
+              <div className="profile-awake-pills" role="group" aria-label={t("daemon.keepAwakeAria")}>
                 {(
                   [
-                    { label: "Auto", val: null },
-                    { label: "Force On", val: true },
-                    { label: "Off", val: false },
+                    { label: t("common.auto"), val: null },
+                    { label: t("daemon.keepAwakeForceOn"), val: true },
+                    { label: t("common.off"), val: false },
                   ] as const
                 ).map((opt) => (
                   <button
-                    key={opt.label}
+                    key={String(opt.val)}
                     type="button"
                     className={`diff-scope-pill${keepAwakeOverride === opt.val ? " active" : ""}`}
                     onClick={() => void onUpdateKeepAwake(opt.val)}
@@ -201,7 +203,7 @@ export function DaemonProfileModal({
 
           {/* Profile 列表 */}
           <div className="accounts-toolbar">
-            <strong>Saved Daemon Endpoints ({profiles.length})</strong>
+            <strong>{t("daemon.savedEndpoints", { count: profiles.length })}</strong>
             <div className="accounts-toolbar-actions">
               {bridge?.getSidecarLogs && (
                 <button
@@ -213,7 +215,7 @@ export function DaemonProfileModal({
                   }}
                 >
                   <TerminalIcon size={13} />
-                  <span>{showLogs ? "Hide Logs" : "Sidecar Logs"}</span>
+                  <span>{showLogs ? t("daemon.hideLogs") : t("daemon.sidecarLogs")}</span>
                 </button>
               )}
               <button
@@ -222,7 +224,7 @@ export function DaemonProfileModal({
                 onClick={() => setShowAddForm((v) => !v)}
               >
                 <PlusIcon size={13} />
-                <span>{showAddForm ? "Hide Form" : "Add Remote Server"}</span>
+                <span>{showAddForm ? t("daemon.hideForm") : t("daemon.addRemote")}</span>
               </button>
             </div>
           </div>
@@ -231,17 +233,17 @@ export function DaemonProfileModal({
             <form className="accounts-register-card" onSubmit={(e) => void handleSaveAndSwitch(e)}>
               <div className="project-settings-grid">
                 <label className="project-config-field">
-                  <span className="project-config-label">Profile Label</span>
+                  <span className="project-config-label">{t("daemon.profileLabel")}</span>
                   <input
                     type="text"
                     className="project-config-input"
-                    placeholder="e.g. Devbox Team ollied"
+                    placeholder={t("daemon.profileLabelPlaceholder")}
                     value={label}
                     onChange={(e) => setLabel(e.target.value)}
                   />
                 </label>
                 <label className="project-config-field">
-                  <span className="project-config-label">Daemon HTTP URL</span>
+                  <span className="project-config-label">{t("daemon.httpUrl")}</span>
                   <input
                     type="text"
                     className="project-config-input project-settings-mono"
@@ -253,12 +255,12 @@ export function DaemonProfileModal({
               </div>
               <label className="project-config-field">
                 <span className="project-config-label">
-                  Bearer Token {bridge ? "(stored encrypted in OS Keychain)" : "(session only)"}
+                  {bridge ? t("daemon.bearerTokenKeychain") : t("daemon.bearerTokenSession")}
                 </span>
                 <input
                   type="password"
                   className="project-config-input project-settings-mono"
-                  placeholder="Optional access token"
+                  placeholder={t("daemon.tokenPlaceholder")}
                   value={remoteToken}
                   onChange={(e) => setRemoteToken(e.target.value)}
                 />
@@ -269,14 +271,14 @@ export function DaemonProfileModal({
                   className="btn btn-secondary"
                   onClick={() => setShowAddForm(false)}
                 >
-                  Cancel
+                  {t("common.cancel")}
                 </button>
                 <button
                   type="submit"
                   className="btn btn-primary"
                   disabled={busy || !httpBaseUrl.trim()}
                 >
-                  {busy ? "Connecting…" : "Save & Connect"}
+                  {busy ? t("daemon.connecting") : t("daemon.saveConnect")}
                 </button>
               </div>
             </form>
@@ -285,6 +287,10 @@ export function DaemonProfileModal({
           <div className="accounts-list">
             {profiles.map((prof) => {
               const isActive = activeProfile?.profileId === prof.profileId;
+              const modeLabel =
+                prof.mode === "local_sidecar"
+                  ? t("daemon.modeLocalSidecar")
+                  : t("daemon.modeRemoteServer");
               return (
                 <div key={prof.profileId} className="account-card">
                   <div className="account-card-main">
@@ -292,7 +298,7 @@ export function DaemonProfileModal({
                       <strong>{prof.label}</strong>
                       <span className={`account-status-badge tone-${isActive ? "success" : "muted"}`}>
                         <i />
-                        {isActive ? "Active" : prof.mode}
+                        {isActive ? t("daemon.active") : modeLabel}
                       </span>
                     </div>
                     <div className="account-home-strip">
@@ -316,7 +322,7 @@ export function DaemonProfileModal({
                         }}
                       >
                         <CheckIcon size={12} />
-                        <span>Connect</span>
+                        <span>{t("daemon.connect")}</span>
                       </button>
                     )}
                     {prof.mode !== "local_sidecar" && (
@@ -324,7 +330,7 @@ export function DaemonProfileModal({
                         type="button"
                         className="btn btn-icon account-delete-icon-btn"
                         disabled={busy}
-                        title={`Delete ${prof.label}`}
+                        title={t("daemon.deleteTitle", { label: prof.label })}
                         onClick={() => void handleDelete(prof)}
                       >
                         <Trash2Icon size={13} />
@@ -339,18 +345,18 @@ export function DaemonProfileModal({
           {showLogs && (
             <div className="sidecar-logs-box">
               <div className="sidecar-logs-head">
-                <span>Sidecar Diagnostic Logs ({logs.length} lines)</span>
+                <span>{t("daemon.logsTitle", { count: logs.length })}</span>
                 <button
                   type="button"
                   className="btn btn-secondary diff-file-btn"
                   onClick={() => void loadProfilesAndLogs()}
                 >
                   <RefreshCwIcon size={11} />
-                  <span>Refresh</span>
+                  <span>{t("common.refresh")}</span>
                 </button>
               </div>
               <pre className="sidecar-logs-pre">
-                {logs.length > 0 ? logs.join("\n") : "No sidecar log output captured yet."}
+                {logs.length > 0 ? logs.join("\n") : t("daemon.noLogs")}
               </pre>
             </div>
           )}
@@ -364,10 +370,10 @@ export function DaemonProfileModal({
 
         <footer className="directory-dialog-footer">
           <span className="accounts-footer-hint">
-            Desktop attaches to an existing local daemon automatically to prevent split-brain state.
+            {t("daemon.footerHint")}
           </span>
           <button type="button" className="btn btn-secondary" onClick={onClose}>
-            Done
+            {t("common.done")}
           </button>
         </footer>
       </section>

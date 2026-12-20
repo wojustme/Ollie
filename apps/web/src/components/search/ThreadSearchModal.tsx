@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ThreadSearchHit } from "@ollie/contracts";
+import { useI18n } from "../../i18n/index.tsx";
 import { MessageSquareIcon, SearchIcon, XIcon } from "../icons/Icons.tsx";
 
 export interface ThreadSearchModalProps {
@@ -19,6 +20,7 @@ export function ThreadSearchModal({
   onSearch,
   onSelectThread,
 }: ThreadSearchModalProps) {
+  const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<ThreadSearchHit[]>([]);
   const [loading, setLoading] = useState(false);
@@ -80,29 +82,31 @@ export function ThreadSearchModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <section className="project-modal search-modal" role="dialog" aria-modal="true" aria-label="Search threads">
+      <section className="project-modal search-modal" role="dialog" aria-modal="true" aria-label={t("search.aria")}>
         <div className="search-modal-bar">
           <SearchIcon size={16} />
           <input
             ref={inputRef}
             type="text"
             className="search-modal-input"
-            placeholder="Search across all threads, prompts, answers, and footprints…"
+            placeholder={t("search.placeholder")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
-          <button type="button" className="directory-dialog-close" onClick={onClose} aria-label="Close search">
+          <button type="button" className="directory-dialog-close" onClick={onClose} aria-label={t("search.close")}>
             <XIcon size={16} />
           </button>
         </div>
 
         <div className="search-modal-results">
           {!query.trim() ? (
-            <div className="list-empty-hint">Type keywords to search across thread history.</div>
+            <div className="list-empty-hint">{t("search.emptyHint")}</div>
           ) : loading ? (
-            <div className="list-empty-hint">Searching…</div>
+            <div className="list-empty-hint">{t("palette.searching")}</div>
           ) : hits.length === 0 ? (
-            <div className="list-empty-hint">No matches found for &ldquo;{query.trim()}&rdquo;.</div>
+            <div className="list-empty-hint">
+              {t("search.noResults", { query: query.trim() })}
+            </div>
           ) : (
             hits.map((hit, idx) => (
               <button

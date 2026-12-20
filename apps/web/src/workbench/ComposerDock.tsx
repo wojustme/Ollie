@@ -5,13 +5,20 @@
  * - 拖拽文件上传虚线蒙层（`isDragOverComposer`）与隐藏多文件选择器；
  * - 草稿附件预览条（`DraftAttachmentList`，支持图片缩略图、进度条、移除与单文件重试）；
  * - 实时所见即所得 Markdown 富文本编辑器（`MarkdownComposer`，支持粘贴图片自动上传）；
- * - 底部工具栏：左侧为 `ModelSettingsPopover`（切换 Agent / 模型 / 推理档位 / 模式）、
- *   `ComposerFormatMenu`（`Aa` 格式浮层）与曲别针附件按钮；右侧为输入区展开切换与
- *   `ComposerSendGroup`（运行中同时提供暖红 `Stop` 中断按钮与 `Live Steer` 分裂发送按钮）。
+ * - 底部工具栏：左侧为 `ModelSettingsPopover`（切换 Agent / 模型 / 推理档位）、
+ *   `ComposerFormatMenu`（`Aa` 格式浮层）与曲别针附件按钮；右侧为执行模式下拉（受项目最高模式上限约束）、
+ *   输入区展开切换与 `ComposerSendGroup`（运行中同时提供暖红 `Stop` 中断按钮与 `Live Steer` 分裂发送按钮）。
  */
 
-import { useState, type ChangeEvent } from "react";
-import type { AgentId, ThreadRecord, TurnPlanStep } from "@ollie/contracts";
+import { useMemo, useState, type ChangeEvent } from "react";
+import {
+  executionModeRank,
+  normalizeAgentExecutionMode,
+  type AgentId,
+  type ProjectRecord,
+  type ThreadRecord,
+  type TurnPlanStep,
+} from "@ollie/contracts";
 import {
   ComposerFormatMenu,
   ComposerSendGroup,
@@ -22,19 +29,27 @@ import {
   ModelSettingsPopover,
   PaperclipIcon,
   TurnPlanDrawer,
+  UiSelect,
   type DraftAttachmentItem,
   type MarkdownComposerHandle,
   type ModelSettingsAgentItem,
   type SendShortcut,
+  type UiSelectOption,
 } from "../components/index.ts";
 import type { ComposerDragHandlers } from "../hooks/useAttachmentUpload.ts";
-import { formatEffortLabel, type ResolvedAgentConfig } from "./helpers.ts";
+import { useI18n } from "../i18n/index.tsx";
+import {
+  formatEffortLabel,
+  getLocalizedModeOptions,
+  type ResolvedAgentConfig,
+} from "./helpers.ts";
 
 export interface ComposerDockProps {
   composerRef: React.RefObject<MarkdownComposerHandle | null>;
   composerText: string;
   onComposerTextChange: (markdown: string) => void;
   activeThread: ThreadRecord | null;
+  activeProject?: ProjectRecord | null;
   /** 已解析的当前生效 Agent / 模型 / 推理档位 / 模式配置。 */
   agentConfig: ResolvedAgentConfig;
   /** 供模型配置浮层展示的 5 大内置 CLI Agent 选项列表。 */
@@ -70,6 +85,7 @@ export function ComposerDock({
   composerText,
   onComposerTextChange,
   activeThread,
+  activeProject = null,
   agentConfig,
   agentItems,
   onSelectAgent,
@@ -96,21 +112,58 @@ export function ComposerDock({
   onRemoveDraftAttachment,
   onRetryDraftAttachment,
 }: ComposerDockProps) {
+  const { locale, t } = useI18n();
   const [composerExpanded, setComposerExpanded] = useState(false);
 
   const isRunning = Boolean(activeThread?.runningTurnId);
-  const shortcutHint = sendShortcut === "enter" ? "Enter" : "Cmd/Ctrl+Enter";
+  const shortcutHint = sendShortcut === "enter" ? "Enter" : "⌘↵ / Ctrl+Enter";
   const submitLabel = isRunning
-    ? "Live Steer"
-    : activeThread
-      ? "Run Turn"
-      : "Start Scratch";
+    ? t("composer.liveSteer")
+    : activeThread || activeProject
+      ? t("composer.runTurn")
+      : t("composer.startScratch");
 
   const placeholder = isRunning
-    ? `Agent is running — type live steering guidance and press ${shortcutHint}...`
+    ? t("composer.placeholderRunning", { shortcut: shortcutHint })
     : activeThread
-      ? `Describe a task for ${agentConfig.agentDisplayName} (${shortcutHint} to send)...`
-      : `Ask ${agentConfig.agentDisplayName} anything to start a Scratch session (${shortcutHint})...`;
+      ? t("composer.placeholderThread", { agent: agentConfig.agentDisplayName, shortcut: shortcutHint })
+      : activeProject
+        ? t("composer.placeholderProject", {
+            agent: agentConfig.agentDisplayName,
+            project: activeProject.name,
+            shortcut: shortcutHint,
+          })
+        : t("composer.placeholderScratch", {
+            agent: agentConfig.agentDisplayName,
+            shortcut: shortcutHint,
+          });
+
+  /** 按当前界面语言与项目最高执行模式上限，组装输入栏右侧「执行模式」下拉选项。 */
+  const modeOptions = useMemo<UiSelectOption[]>(() => {
+    const localizedModes = getLocalizedModeOptions(locale);
+    const maxMode = agentConfig.maxExecutionMode;
+    const maxModeDisplay = maxMode
+      ? (localizedModes.find((m) => m.id === maxMode)?.displayName ?? maxMode)
+      : "";
+    return localizedModes.map((mode) => {
+      const capped =
+        Boolean(maxMode) &&
+        executionModeRank(normalizeAgentExecutionMode(mode.id, "supervised")) >
+          executionModeRank(maxMode!);
+      const option: UiSelectOption = {
+        value: mode.id,
+        label: mode.displayName,
+        ...(capped ? { disabled: true } : {}),
+      };
+      if (capped) {
+        option.description = t("modelSettings.cappedDesc", { mode: maxModeDisplay });
+        option.badge = { label: t("modelSettings.capped"), tone: "muted" };
+      } else if (mode.description) {
+        option.description = mode.description;
+      }
+      return option;
+    });
+  }, [agentConfig.maxExecutionMode, locale, t]);
 
   return (
     <footer className="compose-dock">
@@ -124,7 +177,7 @@ export function ComposerDock({
         {isDragOverComposer && (
           <div className="composer-drop-overlay" aria-hidden="true">
             <PaperclipIcon size={18} />
-            <span>Drop files or images to attach</span>
+            <span>{t("composer.dropOverlay")}</span>
           </div>
         )}
 
@@ -155,8 +208,13 @@ export function ComposerDock({
           placeholder={placeholder}
           label={
             activeThread
-              ? `Message ${agentConfig.agentDisplayName}`
-              : "Start a Scratch session"
+              ? t("composer.ariaThread", { agent: agentConfig.agentDisplayName })
+              : activeProject
+                ? t("composer.ariaProject", {
+                    agent: agentConfig.agentDisplayName,
+                    project: activeProject.name,
+                  })
+                : t("composer.ariaScratch")
           }
         />
 
@@ -171,23 +229,27 @@ export function ComposerDock({
               models={agentConfig.availableModels}
               reasoningEffort={agentConfig.effort}
               availableEfforts={agentConfig.availableEfforts}
-              effortLabel={formatEffortLabel}
-              agentMode={agentConfig.mode}
-              availableModes={agentConfig.availableModes}
-              maxExecutionMode={agentConfig.maxExecutionMode}
+              effortLabel={(effort) => formatEffortLabel(effort, locale)}
               refreshingModels={refreshingModels}
               {...(onRefreshModels ? { onRefreshModels } : {})}
               side="top"
-              title={activeThread ? "Session Model Settings" : "New Scratch Session"}
+              title={
+                activeThread
+                  ? t("composer.settingsThreadTitle")
+                  : activeProject
+                    ? t("composer.settingsProjectTitle", { project: activeProject.name })
+                    : t("composer.settingsScratchTitle")
+              }
               hint={
                 activeThread
-                  ? "Applies to this thread and subsequent turns"
-                  : "Applies when your Scratch session starts"
+                  ? t("composer.settingsThreadHint")
+                  : activeProject
+                    ? t("composer.settingsProjectHint", { project: activeProject.name })
+                    : t("composer.settingsScratchHint")
               }
               onSelectAgent={(id) => onSelectAgent(id as AgentId)}
               onSelectModel={onSelectModel}
               onSelectEffort={onSelectEffort}
-              onSelectMode={onSelectMode}
             />
 
             <ComposerFormatMenu
@@ -198,8 +260,8 @@ export function ComposerDock({
             <button
               type="button"
               className="composer-tool composer-attach-btn"
-              aria-label="Attach files or images"
-              title="Attach files or images (or paste / drag & drop)"
+              aria-label={t("composer.attachAria")}
+              title={t("composer.attachTitle")}
               onClick={() => fileInputRef.current?.click()}
             >
               <PaperclipIcon size={15} />
@@ -210,12 +272,27 @@ export function ComposerDock({
           </div>
 
           <div className="composer-actions">
+            <UiSelect
+              label={t("modelSettings.executionMode")}
+              ariaLabel={t("modelSettings.executionMode")}
+              value={agentConfig.mode}
+              options={modeOptions}
+              onValueChange={onSelectMode}
+              disabled={modeOptions.length === 0}
+              placeholder={t("common.default")}
+              size="compact"
+              side="top"
+              align="end"
+              className="composer-mode-select"
+              menuClassName="composer-mode-menu"
+            />
+
             <button
               type="button"
               className="composer-tool"
               aria-expanded={composerExpanded}
-              aria-label={composerExpanded ? "Collapse composer" : "Expand composer"}
-              title={composerExpanded ? "Collapse composer" : "Expand composer"}
+              aria-label={composerExpanded ? t("composer.collapse") : t("composer.expand")}
+              title={composerExpanded ? t("composer.collapse") : t("composer.expand")}
               onClick={() => setComposerExpanded((v) => !v)}
             >
               {composerExpanded ? <Minimize2Icon size={15} /> : <Maximize2Icon size={15} />}

@@ -35,6 +35,7 @@ import {
   XIcon,
 } from "../icons/Icons.tsx";
 import { UiSelect, type UiSelectOption } from "../primitives/UiSelect.tsx";
+import { useI18n } from "../../i18n/index.tsx";
 
 /** 创建项目弹窗内部使用的工作区策略字面量（由外层映射至 `@ollie/contracts` `WorktreePolicy`） */
 export type ProjectWorktreePolicy = "isolated_worktree" | "shared_workspace";
@@ -86,19 +87,6 @@ export interface CreateProjectModalProps {
   onSubmit(payload: CreateProjectSubmission): Promise<void> | void;
 }
 
-const WORKTREE_OPTIONS: readonly UiSelectOption[] = [
-  {
-    value: "isolated_worktree",
-    label: "Isolated Worktree",
-    description: "Dedicated Git worktree per thread",
-  },
-  {
-    value: "shared_workspace",
-    label: "Shared In-Place",
-    description: "Run directly in the repository root",
-  },
-];
-
 /** 提取路径末段作为默认项目名 */
 function pathBasename(rawPath: string): string {
   const parts = rawPath.split(/[\\/]/).filter(Boolean);
@@ -118,6 +106,7 @@ export function CreateProjectModal({
   onClose,
   onSubmit,
 }: CreateProjectModalProps) {
+  const { t } = useI18n();
   const headingId = useId();
   const [listing, setListing] = useState<FsDirectoryListing | null>(null);
   const [manualPath, setManualPath] = useState(initialPath ?? "");
@@ -177,7 +166,7 @@ export function CreateProjectModal({
           const msg =
             "error" in payload && payload.error
               ? payload.error
-              : `Failed to list directory (HTTP ${res.status})`;
+              : t("projectCreate.errListDir", { status: res.status });
           setError(msg);
           return;
         }
@@ -190,14 +179,14 @@ export function CreateProjectModal({
         }
       } catch (err) {
         if (reqId !== requestIdRef.current) return;
-        setError(err instanceof Error ? err.message : "Unable to browse local folders");
+        setError(err instanceof Error ? err.message : t("projectCreate.errBrowse"));
       } finally {
         if (reqId === requestIdRef.current) {
           setLoading(false);
         }
       }
     },
-    [authToken, httpBaseUrl],
+    [authToken, httpBaseUrl, t],
   );
 
   // 打开生命周期：重置表单并加载初始目录；关闭时使在途请求失效并恢复之前焦点
@@ -250,6 +239,22 @@ export function CreateProjectModal({
     return entries.filter((entry) => entry.name.toLowerCase().includes(needle));
   }, [filterText, listing?.entries]);
 
+  const worktreeOptions = useMemo<UiSelectOption[]>(
+    () => [
+      {
+        value: "isolated_worktree",
+        label: t("projectCreate.wtIsolated"),
+        description: t("projectCreate.wtIsolatedDesc"),
+      },
+      {
+        value: "shared_workspace",
+        label: t("projectCreate.wtShared"),
+        description: t("projectCreate.wtSharedDesc"),
+      },
+    ],
+    [t],
+  );
+
   const agentOptions = useMemo<UiSelectOption[]>(
     () =>
       agents.map((agent) => ({
@@ -257,11 +262,11 @@ export function CreateProjectModal({
         label: agent.displayName,
         prefix: <AgentAvatar agentId={agent.id} size="xs" />,
         badge: {
-          label: agent.installed ? "ready" : "missing",
+          label: agent.installed ? t("common.ready") : t("common.missing"),
           tone: agent.installed ? "success" : "muted",
         },
       })),
-    [agents],
+    [agents, t],
   );
 
   const handleToggleHidden = () => {
@@ -302,7 +307,7 @@ export function CreateProjectModal({
       }
       void fetchDirectories(picked, showHidden);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to open system folder picker");
+      setError(err instanceof Error ? err.message : t("projectCreate.errNativePick"));
     }
   };
 
@@ -327,7 +332,7 @@ export function CreateProjectModal({
         worktreePolicy,
       });
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : "Failed to create project");
+      setSubmitError(err instanceof Error ? err.message : t("projectCreate.errCreate"));
     }
   };
 
@@ -351,13 +356,13 @@ export function CreateProjectModal({
       >
         <header className="directory-dialog-heading">
           <div>
-            <span className="directory-dialog-eyebrow">LOCAL REPOSITORY</span>
-            <h2 id={headingId}>Add Project</h2>
+            <span className="directory-dialog-eyebrow">{t("projectCreate.eyebrow")}</span>
+            <h2 id={headingId}>{t("projectCreate.title")}</h2>
           </div>
           <button
             type="button"
             className="directory-dialog-close"
-            aria-label="Close Add Project dialog"
+            aria-label={t("projectCreate.close")}
             disabled={submitting}
             onClick={onClose}
           >
@@ -368,7 +373,7 @@ export function CreateProjectModal({
         <div className="project-modal-body">
           {/* 快捷目录胶囊 + 可选桌面原生 Finder 选择器 */}
           <div className="directory-shortcuts-bar">
-            <div className="directory-shortcuts-list" role="navigation" aria-label="Quick folders">
+            <div className="directory-shortcuts-list" role="navigation" aria-label={t("projectCreate.quickFolders")}>
               {(listing?.shortcuts ?? []).map((shortcut) => {
                 const isActive = listing?.currentPath === shortcut.path;
                 const isHome = shortcut.path === listing?.homePath || shortcut.label === "Home";
@@ -395,7 +400,7 @@ export function CreateProjectModal({
                 onClick={() => void handleNativePick()}
               >
                 <FolderOpenIcon size={14} />
-                <span>System Finder…</span>
+                <span>{t("projectCreate.systemFinder")}</span>
               </button>
             )}
           </div>
@@ -411,21 +416,21 @@ export function CreateProjectModal({
                   handleNavigateInto(listing.parentPath);
                 }
               }}
-              title="Go to parent directory"
-              aria-label="Go to parent directory"
+              title={t("projectCreate.upTitle")}
+              aria-label={t("projectCreate.upTitle")}
             >
               <ArrowUpIcon size={14} />
-              <span>Up</span>
+              <span>{t("projectCreate.up")}</span>
             </button>
 
             <input
               type="text"
               className="directory-path-input"
-              aria-label="Directory path"
+              aria-label={t("projectCreate.pathAria")}
               value={manualPath}
               autoComplete="off"
               spellCheck={false}
-              placeholder="/path/to/repository"
+              placeholder={t("projectCreate.pathPlaceholder")}
               onChange={(event) => {
                 setManualPath(event.target.value);
                 setSelectedPath(null);
@@ -437,7 +442,7 @@ export function CreateProjectModal({
               className="btn btn-secondary directory-go-btn"
               disabled={!manualPath.trim() || loading}
             >
-              Go
+              {t("projectCreate.go")}
             </button>
           </form>
 
@@ -448,8 +453,8 @@ export function CreateProjectModal({
               <input
                 type="text"
                 className="directory-filter-input"
-                aria-label="Filter folders"
-                placeholder="Filter folders in current directory…"
+                aria-label={t("projectCreate.filterAria")}
+                placeholder={t("projectCreate.filterPlaceholder")}
                 value={filterText}
                 onChange={(event) => setFilterText(event.target.value)}
               />
@@ -457,7 +462,7 @@ export function CreateProjectModal({
                 <button
                   type="button"
                   className="directory-filter-clear"
-                  aria-label="Clear filter"
+                  aria-label={t("projectCreate.clearFilter")}
                   onClick={() => setFilterText("")}
                 >
                   <XIcon size={13} />
@@ -471,15 +476,15 @@ export function CreateProjectModal({
                 checked={showHidden}
                 onChange={handleToggleHidden}
               />
-              <span>Show hidden</span>
+              <span>{t("projectCreate.showHidden")}</span>
             </label>
 
             <button
               type="button"
               className="btn btn-ghost directory-refresh-btn"
               disabled={loading}
-              title="Refresh directory listing"
-              aria-label="Refresh directory listing"
+              title={t("projectCreate.refreshTitle")}
+              aria-label={t("projectCreate.refreshTitle")}
               onClick={() =>
                 void fetchDirectories(listing?.currentPath ?? lastTargetRef.current, showHidden)
               }
@@ -496,14 +501,14 @@ export function CreateProjectModal({
                 disabled={loading}
                 onClick={() => void fetchDirectories(lastTargetRef.current, showHidden)}
               >
-                Retry
+                {t("common.retry")}
               </button>
             </div>
           )}
 
           {unlocatedPath && !error && !loading && (
             <p className="directory-locate-hint">
-              Path edited — press Enter or click Go to navigate before creating.
+              {t("projectCreate.unlocatedHint")}
             </p>
           )}
 
@@ -511,13 +516,13 @@ export function CreateProjectModal({
           <div
             className="directory-list"
             role="list"
-            aria-label="Subdirectories"
+            aria-label={t("projectCreate.filterAria")}
             aria-busy={loading}
           >
             {loading && !listing ? (
               <div className="directory-empty" role="status">
                 <FolderOpenIcon size={28} />
-                <strong>Loading local directories…</strong>
+                <strong>{t("projectCreate.loading")}</strong>
               </div>
             ) : filteredEntries.length > 0 ? (
               filteredEntries.map((entry) => {
@@ -553,8 +558,8 @@ export function CreateProjectModal({
                     <button
                       type="button"
                       className="directory-entry-open"
-                      aria-label={`Open ${entry.name}`}
-                      title={`Open ${entry.name}`}
+                      aria-label={t("projectCreate.openFolder", { name: entry.name })}
+                      title={t("projectCreate.openFolder", { name: entry.name })}
                       onClick={() => handleNavigateInto(entry.path)}
                     >
                       <ChevronRightIcon size={15} />
@@ -566,12 +571,14 @@ export function CreateProjectModal({
               <div className="directory-empty">
                 <FolderOpenIcon size={28} />
                 <strong>
-                  {filterText.trim() ? "No matching folders" : "No subfolders here"}
+                  {filterText.trim()
+                    ? t("projectCreate.noMatching")
+                    : t("projectCreate.noSubfolders")}
                 </strong>
                 <span>
                   {filterText.trim()
-                    ? "Try clearing the filter to see all folders."
-                    : "You can bind this folder directly or go up."}
+                    ? t("projectCreate.clearFilterHint")
+                    : t("projectCreate.bindDirectlyHint")}
                 </span>
               </div>
             )}
@@ -580,12 +587,12 @@ export function CreateProjectModal({
           {/* 项目基础元数据配置条 */}
           <div className="project-modal-config">
             <label className="project-config-field project-config-name">
-              <span className="project-config-label">Project Name</span>
+              <span className="project-config-label">{t("projectCreate.projectName")}</span>
               <input
                 type="text"
                 className="project-config-input"
                 value={projectName}
-                placeholder="Auto-filled from folder"
+                placeholder={t("projectCreate.namePlaceholder")}
                 disabled={submitting}
                 onChange={(event) => {
                   const val = event.target.value;
@@ -596,9 +603,9 @@ export function CreateProjectModal({
             </label>
 
             <div className="project-config-field">
-              <span className="project-config-label">Default Agent</span>
+              <span className="project-config-label">{t("projectCreate.defaultAgent")}</span>
               <UiSelect
-                label="Default Agent"
+                label={t("projectCreate.defaultAgent")}
                 value={selectedAgent}
                 options={agentOptions}
                 onValueChange={setSelectedAgent}
@@ -609,11 +616,11 @@ export function CreateProjectModal({
             </div>
 
             <div className="project-config-field">
-              <span className="project-config-label">Worktree Policy</span>
+              <span className="project-config-label">{t("projectCreate.worktreePolicy")}</span>
               <UiSelect
-                label="Worktree Policy"
+                label={t("projectCreate.worktreePolicy")}
                 value={worktreePolicy}
-                options={WORKTREE_OPTIONS}
+                options={worktreeOptions}
                 onValueChange={(next) => {
                   if (next === "isolated_worktree" || next === "shared_workspace") {
                     setWorktreePolicy(next);
@@ -635,9 +642,9 @@ export function CreateProjectModal({
 
         <footer className="directory-dialog-footer">
           <div className="directory-selection-summary" aria-live="polite">
-            <span className="directory-selection-label">Selected folder</span>
+            <span className="directory-selection-label">{t("projectCreate.selectedFolder")}</span>
             <code title={chosenPath || undefined}>
-              {chosenPath || "Choose a local directory"}
+              {chosenPath || t("projectCreate.chooseDir")}
             </code>
           </div>
           <div className="directory-footer-actions">
@@ -647,7 +654,7 @@ export function CreateProjectModal({
               disabled={submitting}
               onClick={onClose}
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             <button
               type="button"
@@ -655,7 +662,7 @@ export function CreateProjectModal({
               disabled={!canCreate}
               onClick={() => void handleCreate()}
             >
-              {submitting ? "Creating…" : "Create Project"}
+              {submitting ? t("projectCreate.creating") : t("projectCreate.createBtn")}
             </button>
           </div>
         </footer>

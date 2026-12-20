@@ -16,7 +16,6 @@ import {
   executionModeToLegacyApprovalPolicy,
   normalizeAgentExecutionMode,
   resolveProjectDefaultExecutionMode,
-  UNIFIED_AGENT_EXECUTION_MODES,
   type AgentExecutionMode,
   type AgentId,
   type ApprovalPolicy,
@@ -26,6 +25,8 @@ import {
 import { AgentAvatar } from "../primitives/AgentAvatar.tsx";
 import { FolderGitIcon, Trash2Icon, XIcon } from "../icons/Icons.tsx";
 import { UiSelect, type UiSelectOption } from "../primitives/UiSelect.tsx";
+import { useI18n } from "../../i18n/index.tsx";
+import { getLocalizedModeOptions } from "../../workbench/helpers.ts";
 
 export interface ProjectSettingsModelOption {
   id: string;
@@ -64,40 +65,6 @@ export interface ProjectSettingsModalProps {
   onDelete(projectId: string): Promise<void> | void;
 }
 
-const WORKTREE_OPTIONS: readonly UiSelectOption[] = [
-  {
-    value: "isolated_worktree",
-    label: "Isolated Worktree",
-    description: "Dedicated Git worktree per thread",
-  },
-  {
-    value: "shared_in_place",
-    label: "Shared In-Place",
-    description: "Run directly in the repository root",
-  },
-];
-
-const EXECUTION_MODE_OPTIONS: readonly UiSelectOption[] = UNIFIED_AGENT_EXECUTION_MODES.map(
-  (m) => ({
-    value: m.id,
-    label: m.displayName,
-    description: m.description,
-  }),
-);
-
-const MAX_EXECUTION_MODE_OPTIONS: readonly UiSelectOption[] = [
-  {
-    value: "none",
-    label: "No Ceiling (Allow Auto)",
-    description: "Threads may select any execution mode up to Auto",
-  },
-  ...UNIFIED_AGENT_EXECUTION_MODES.map((m) => ({
-    value: m.id,
-    label: `Max: ${m.displayName}`,
-    description: `Prevent threads in this project from exceeding ${m.displayName}`,
-  })),
-];
-
 /** 项目设置编辑与删除弹窗 */
 export function ProjectSettingsModal({
   open,
@@ -109,6 +76,7 @@ export function ProjectSettingsModal({
   onSave,
   onDelete,
 }: ProjectSettingsModalProps) {
+  const { locale, t } = useI18n();
   const headingId = useId();
   const [name, setName] = useState("");
   const [defaultAgent, setDefaultAgent] = useState<AgentId>("codex");
@@ -164,6 +132,48 @@ export function ProjectSettingsModal({
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [busy, onClose, open]);
 
+  const worktreeOptions = useMemo<UiSelectOption[]>(
+    () => [
+      {
+        value: "isolated_worktree",
+        label: t("projectCreate.wtIsolated"),
+        description: t("projectCreate.wtIsolatedDesc"),
+      },
+      {
+        value: "shared_in_place",
+        label: t("projectCreate.wtShared"),
+        description: t("projectCreate.wtSharedDesc"),
+      },
+    ],
+    [t],
+  );
+
+  const executionModeOptions = useMemo<UiSelectOption[]>(
+    () =>
+      getLocalizedModeOptions(locale).map((m) => ({
+        value: m.id,
+        label: m.displayName,
+        ...(m.description ? { description: m.description } : {}),
+      })),
+    [locale],
+  );
+
+  const maxExecutionModeOptions = useMemo<UiSelectOption[]>(
+    () => [
+      {
+        value: "none",
+        label: t("projectSettings.noCeiling"),
+        description: t("projectSettings.noCeilingDesc"),
+      },
+      ...getLocalizedModeOptions(locale).map((m) => ({
+        value: m.id,
+        label: t("projectSettings.maxPrefix", { name: m.displayName }),
+        description: t("projectSettings.maxDesc", { name: m.displayName }),
+      })),
+    ],
+    [locale, t],
+  );
+
   const agentOptions = useMemo<UiSelectOption[]>(
     () =>
       agents.map((agent) => ({
@@ -171,11 +181,11 @@ export function ProjectSettingsModal({
         label: agent.displayName,
         prefix: <AgentAvatar agentId={agent.id} size="xs" />,
         badge: {
-          label: agent.installed ? "ready" : "missing",
+          label: agent.installed ? t("common.ready") : t("common.missing"),
           tone: agent.installed ? "success" : "muted",
         },
       })),
-    [agents],
+    [agents, t],
   );
 
   const selectedAgentEntry = useMemo(
@@ -189,8 +199,8 @@ export function ProjectSettingsModal({
     const options: UiSelectOption[] = [
       {
         value: "default",
-        label: "Agent Default",
-        description: "Use the CLI agent's configured default model",
+        label: t("projectSettings.agentDefault"),
+        description: t("projectSettings.agentDefaultDesc"),
       },
     ];
     for (const model of models) {
@@ -202,7 +212,7 @@ export function ProjectSettingsModal({
         opt.description = model.id;
       }
       if (model.isDefault) {
-        opt.badge = { label: "default", tone: "success" };
+        opt.badge = { label: t("common.default"), tone: "success" };
       }
       options.push(opt);
     }
@@ -215,11 +225,11 @@ export function ProjectSettingsModal({
       options.push({
         value: defaultModel,
         label: defaultModel,
-        description: "Current saved model",
+        description: t("projectSettings.currentSavedModel"),
       });
     }
     return options;
-  }, [defaultModel, selectedAgentEntry?.models]);
+  }, [defaultModel, selectedAgentEntry?.models, t]);
 
   /** 切换默认 Agent 时自动联动校验模型有效性 */
   const handleAgentChange = (nextAgentId: string) => {
@@ -258,7 +268,7 @@ export function ProjectSettingsModal({
       });
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : "Failed to save project settings",
+        err instanceof Error ? err.message : t("projectSettings.errSave"),
       );
     }
   };
@@ -270,7 +280,7 @@ export function ProjectSettingsModal({
       await onDelete(project.projectId);
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : "Failed to delete project",
+        err instanceof Error ? err.message : t("projectSettings.errDelete"),
       );
     }
   };
@@ -292,13 +302,13 @@ export function ProjectSettingsModal({
       >
         <header className="directory-dialog-heading">
           <div>
-            <span className="directory-dialog-eyebrow">PROJECT SETTINGS</span>
+            <span className="directory-dialog-eyebrow">{t("projectSettings.eyebrow")}</span>
             <h2 id={headingId}>{project.name}</h2>
           </div>
           <button
             type="button"
             className="directory-dialog-close"
-            aria-label="Close Project Settings"
+            aria-label={t("projectSettings.close")}
             disabled={busy}
             onClick={onClose}
           >
@@ -313,22 +323,22 @@ export function ProjectSettingsModal({
           </div>
 
           <label className="project-config-field">
-            <span className="project-config-label">Project Name</span>
+            <span className="project-config-label">{t("projectSettings.name")}</span>
             <input
               type="text"
               className="project-config-input"
               value={name}
               disabled={busy}
-              placeholder="My Repository"
+              placeholder={t("projectSettings.namePlaceholder")}
               onChange={(event) => setName(event.target.value)}
             />
           </label>
 
           <div className="project-settings-grid">
             <div className="project-config-field">
-              <span className="project-config-label">Default Agent</span>
+              <span className="project-config-label">{t("projectSettings.defaultAgent")}</span>
               <UiSelect
-                label="Default Agent"
+                label={t("projectSettings.defaultAgent")}
                 value={defaultAgent}
                 options={agentOptions}
                 onValueChange={handleAgentChange}
@@ -339,10 +349,10 @@ export function ProjectSettingsModal({
             </div>
 
             <div className="project-config-field">
-              <span className="project-config-label">Default Model</span>
+              <span className="project-config-label">{t("projectSettings.defaultModel")}</span>
               {modelOptions.length > 0 ? (
                 <UiSelect
-                  label="Default Model"
+                  label={t("projectSettings.defaultModel")}
                   value={defaultModel || "default"}
                   options={modelOptions}
                   onValueChange={setDefaultModel}
@@ -363,11 +373,11 @@ export function ProjectSettingsModal({
             </div>
 
             <div className="project-config-field">
-              <span className="project-config-label">Worktree Policy</span>
+              <span className="project-config-label">{t("projectSettings.worktreePolicy")}</span>
               <UiSelect
-                label="Worktree Policy"
+                label={t("projectSettings.worktreePolicy")}
                 value={worktreePolicy}
-                options={WORKTREE_OPTIONS}
+                options={worktreeOptions}
                 onValueChange={(next) => {
                   if (next === "isolated_worktree" || next === "shared_in_place") {
                     setWorktreePolicy(next);
@@ -380,11 +390,11 @@ export function ProjectSettingsModal({
             </div>
 
             <div className="project-config-field">
-              <span className="project-config-label">Default Execution Mode</span>
+              <span className="project-config-label">{t("projectSettings.defaultMode")}</span>
               <UiSelect
-                label="Default Execution Mode"
+                label={t("projectSettings.defaultMode")}
                 value={clampExecutionModeToCeiling(defaultExecutionMode, maxExecutionMode)}
-                options={EXECUTION_MODE_OPTIONS}
+                options={executionModeOptions}
                 onValueChange={(next) => {
                   const normalized = normalizeAgentExecutionMode(next, "supervised");
                   setDefaultExecutionMode(clampExecutionModeToCeiling(normalized, maxExecutionMode));
@@ -396,11 +406,11 @@ export function ProjectSettingsModal({
             </div>
 
             <div className="project-config-field">
-              <span className="project-config-label">Max Execution Mode Ceiling</span>
+              <span className="project-config-label">{t("projectSettings.maxMode")}</span>
               <UiSelect
-                label="Max Execution Mode Ceiling"
+                label={t("projectSettings.maxMode")}
                 value={maxExecutionMode ?? "none"}
-                options={MAX_EXECUTION_MODE_OPTIONS}
+                options={maxExecutionModeOptions}
                 onValueChange={(next) => {
                   const nextMax = next === "none" ? null : normalizeAgentExecutionMode(next, "auto");
                   setMaxExecutionMode(nextMax);
@@ -414,13 +424,13 @@ export function ProjectSettingsModal({
           </div>
 
           <label className="project-config-field">
-            <span className="project-config-label">System Prompt</span>
+            <span className="project-config-label">{t("projectSettings.systemPrompt")}</span>
             <textarea
               className="project-settings-textarea"
               rows={4}
               value={systemPrompt}
               disabled={busy}
-              placeholder="Optional project-level instructions injected into agent turns (coding conventions, test commands, architectural guardrails)…"
+              placeholder={t("projectSettings.systemPromptPlaceholder")}
               onChange={(event) => setSystemPrompt(event.target.value)}
             />
           </label>
@@ -429,11 +439,8 @@ export function ProjectSettingsModal({
           {confirmingDelete && (
             <div className="project-danger-confirm" role="alert">
               <div className="project-danger-confirm-copy">
-                <strong>Delete &ldquo;{project.name}&rdquo;?</strong>
-                <p>
-                  This removes the project binding and worktree metadata. All
-                  existing chats are preserved safely as Scratch threads.
-                </p>
+                <strong>{t("projectSettings.deleteTitle", { name: project.name })}</strong>
+                <p>{t("projectSettings.deleteDesc")}</p>
               </div>
               <div className="project-danger-confirm-actions">
                 <button
@@ -442,7 +449,7 @@ export function ProjectSettingsModal({
                   disabled={busy}
                   onClick={() => setConfirmingDelete(false)}
                 >
-                  Keep Project
+                  {t("projectSettings.keepProject")}
                 </button>
                 <button
                   type="button"
@@ -451,7 +458,7 @@ export function ProjectSettingsModal({
                   onClick={() => void handleConfirmDelete()}
                 >
                   <Trash2Icon size={13} />
-                  <span>{deleting ? "Deleting…" : "Confirm Delete"}</span>
+                  <span>{deleting ? t("common.deleting") : t("projectSettings.confirmDelete")}</span>
                 </button>
               </div>
             </div>
@@ -474,7 +481,7 @@ export function ProjectSettingsModal({
                 onClick={() => setConfirmingDelete(true)}
               >
                 <Trash2Icon size={13} />
-                <span>Delete Project</span>
+                <span>{t("projectSettings.deleteProject")}</span>
               </button>
             )}
           </div>
@@ -486,7 +493,7 @@ export function ProjectSettingsModal({
               disabled={busy}
               onClick={onClose}
             >
-              Cancel
+              {t("common.cancel")}
             </button>
             <button
               type="button"
@@ -494,7 +501,7 @@ export function ProjectSettingsModal({
               disabled={!canSave}
               onClick={() => void handleSave()}
             >
-              {submitting ? "Saving…" : "Save Changes"}
+              {submitting ? t("common.saving") : t("projectSettings.saveChanges")}
             </button>
           </div>
         </footer>

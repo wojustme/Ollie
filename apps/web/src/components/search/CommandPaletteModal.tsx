@@ -9,8 +9,10 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ThreadSearchHit } from "@ollie/contracts";
+import { useI18n } from "../../i18n/index.tsx";
 import {
   GitCompareIcon,
+  GlobeIcon,
   KeyRoundIcon,
   MessageSquareIcon,
   PlusIcon,
@@ -24,7 +26,7 @@ export interface CommandPaletteAction {
   id: string;
   label: string;
   hint?: string;
-  icon: "new" | "diff" | "arena" | "accounts" | "profile" | "chat";
+  icon: "new" | "diff" | "arena" | "accounts" | "profile" | "chat" | "language";
   onRun(): void;
 }
 
@@ -43,6 +45,7 @@ export function CommandPaletteModal({
   onSelectHit,
   actions,
 }: CommandPaletteModalProps) {
+  const { t } = useI18n();
   const headingId = useId();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState("");
@@ -122,6 +125,8 @@ export function CommandPaletteModal({
         return <SettingsIcon size={14} />;
       case "chat":
         return <MessageSquareIcon size={14} />;
+      case "language":
+        return <GlobeIcon size={14} />;
     }
   };
 
@@ -145,14 +150,14 @@ export function CommandPaletteModal({
             id={headingId}
             type="text"
             className="palette-search-input"
-            placeholder="Search all threads, prompts, answers, footprints, or run a command…"
+            placeholder={t("palette.placeholder")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
           <button
             type="button"
             className="directory-dialog-close"
-            aria-label="Close command palette"
+            aria-label={t("palette.close")}
             onClick={onClose}
           >
             <XIcon size={15} />
@@ -163,11 +168,13 @@ export function CommandPaletteModal({
           {query.trim().length > 0 && (
             <div className="palette-section">
               <div className="palette-section-title">
-                <span>Full-Text Thread Matches</span>
-                <span>{searching ? "Searching…" : `${hits.length} hit(s)`}</span>
+                <span>{t("palette.matchesTitle")}</span>
+                <span>
+                  {searching ? t("palette.searching") : t("palette.hitsCount", { count: hits.length })}
+                </span>
               </div>
               {hits.length === 0 && !searching ? (
-                <div className="palette-empty">No matching threads or turns found.</div>
+                <div className="palette-empty">{t("palette.noMatches")}</div>
               ) : (
                 hits.map((hit) => (
                   <button
@@ -199,7 +206,7 @@ export function CommandPaletteModal({
           {filteredActions.length > 0 && (
             <div className="palette-section">
               <div className="palette-section-title">
-                <span>Quick Commands</span>
+                <span>{t("palette.quickCommands")}</span>
               </div>
               {filteredActions.map((act) => (
                 <button

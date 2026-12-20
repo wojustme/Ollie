@@ -224,9 +224,15 @@ export type TurnState =
  * - `agent_run`：按 `thread:<id>` 互斥串行调度 CLI Agent 执行；
  * - `channel_outbound`：外部 IM 通道卡片/消息出站投递；
  * - `git_snapshot`：Worktree 创建、回滚与隐藏引用清理；
- * - `compaction`：后台异步生成 Cold L1 历史摘要检查点。
+ * - `compaction`：后台异步生成 Cold L1 历史摘要检查点；
+ * - `title_gen`：首轮提问触发的后台语义自动命名任务。
  */
-export type ReactorQueueKind = "agent_run" | "channel_outbound" | "git_snapshot" | "compaction";
+export type ReactorQueueKind =
+  | "agent_run"
+  | "channel_outbound"
+  | "git_snapshot"
+  | "compaction"
+  | "title_gen";
 
 /** Reactor 队列任务状态机。 */
 export type ReactorJobStatus = "pending" | "leased" | "completed" | "failed" | "cancelled";

@@ -7,6 +7,7 @@
  * - 草稿态支持本地 Object URL 即时预览、不确定/确定上传进度条、失败原地重试与单条移除。
  */
 import type { TurnAttachmentRef } from "@ollie/contracts";
+import { useI18n } from "../../i18n/index.tsx";
 import { FileTextIcon, ImageIcon, RotateCcwIcon, XIcon } from "../icons/Icons.tsx";
 
 export type DraftAttachmentStatus = "uploading" | "ready" | "error";
@@ -80,10 +81,11 @@ export function DraftAttachmentList({
   onRemove,
   onRetry,
 }: DraftAttachmentListProps) {
+  const { t } = useI18n();
   if (items.length === 0) return null;
 
   return (
-    <div className="draft-attachment-strip" role="list" aria-label="Pending attachments">
+    <div className="draft-attachment-strip" role="list" aria-label={t("attachments.pendingAria")}>
       {items.map((item) => {
         const isImg = isImageMime(item.mime);
         const thumbSrc =
@@ -121,10 +123,10 @@ export function DraftAttachmentList({
               <span className="draft-attachment-meta">
                 {item.status === "uploading"
                   ? progressPct !== null
-                    ? `Uploading ${progressPct}%…`
-                    : "Uploading…"
+                    ? t("attachments.uploadingPct", { pct: progressPct })
+                    : t("attachments.uploading")
                   : item.status === "error"
-                    ? item.errorMessage || "Upload failed"
+                    ? item.errorMessage || t("attachments.uploadFailed")
                     : formatAttachmentSize(item.sizeBytes)}
               </span>
             </div>

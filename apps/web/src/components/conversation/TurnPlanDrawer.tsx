@@ -3,6 +3,7 @@
  */
 import { useState } from "react";
 import type { TurnPlanStep } from "@ollie/contracts";
+import { useI18n } from "../../i18n/index.tsx";
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon } from "../icons/Icons.tsx";
 
 export interface TurnPlanDrawerProps {
@@ -11,6 +12,7 @@ export interface TurnPlanDrawerProps {
 }
 
 export function TurnPlanDrawer({ steps, defaultOpen = false }: TurnPlanDrawerProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
   if (steps.length === 0) return null;
 
@@ -27,7 +29,7 @@ export function TurnPlanDrawer({ steps, defaultOpen = false }: TurnPlanDrawerPro
       >
         <span className="turn-plan-toggle-left">
           {open ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
-          <strong>Plan</strong>
+          <strong>{t("plan.title")}</strong>
           <span className="turn-plan-progress">
             {doneCount}/{steps.length}
           </span>

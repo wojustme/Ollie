@@ -46,6 +46,20 @@ export interface CompactionLlmConfig {
 }
 
 /**
+ * 首轮语义自动命名配置（默认启用；优先经只读 `purpose: "utility"` 会话总结语义标题，不可用或超时回落至确定性摘录）。
+ */
+export interface AutoTitleConfig {
+  /** 是否在首轮提问时自动按语义更新默认占位标题（默认 `true`） */
+  readonly enabled?: boolean;
+  /** 可选：指定用于标题生成的已注册 Agent 驱动 ID，默认沿用首轮所用 Agent（若为 `dsh` 则回落至首个可用非 DSH 驱动） */
+  readonly agentId?: AgentId;
+  /** 可选：指定轻量标题生成模型 ID，默认沿用首轮模型 */
+  readonly modelId?: string;
+  /** 辅助 LLM 单次标题生成超时上限（毫秒，默认 `20_000`），超时自动中止并回落至确定性语义摘录 */
+  readonly timeoutMs?: number;
+}
+
+/**
  * `ollied` 无头守护进程启动配置。
  * 支持「本机单人随身模式 (`local_solo`)」与「团队服务器模式 (`team_server`)」统一运行。
  */
@@ -68,6 +82,8 @@ export interface OllieDaemonConfig {
   readonly approvalTimeoutMs?: number;
   /** 可选：Cold L1 后台压缩使用的轻量辅助 LLM 驱动配置 */
   readonly compactionLlm?: CompactionLlmConfig;
+  /** 可选：首轮消息语义自动命名配置（默认启用） */
+  readonly autoTitle?: AutoTitleConfig;
   /** 90% 同步保护水位前等待在途 `compaction` 任务完成的最长耗时（毫秒，默认 2000ms） */
   readonly syncCompactionWaitMs?: number;
   /** 常驻暖会话空闲回收超时时间（毫秒，默认 10 分钟） */

@@ -4,8 +4,8 @@
  * 增强特性：
  * - 展示当前会话隔离 Worktree 分支徽标（`wt:ollie/...`）；
  * - 提供「Resume in TUI」一键复制 `ollie --thread <id>` 命令，打通 Web/Desktop -> TUI 接力；
- * - 桌面壳开放全部 5 款白名单外部工具（Cursor / VS Code / AGY / Zed / Terminal）；
- * - 提供 `⌘K` 全局命令与跨会话搜索快捷入口，以及四态主标签页（Conversation / Git Diff / Approvals / Arena）。
+ * - 桌面壳开放全部 5 款白名单外部工具（Cursor / VS Code / Antigravity / Zed / Terminal）；
+ * - 提供英文/简体中文一键切换按钮、`⌘K` 全局命令与跨会话搜索入口，以及四态主标签页（对话 / 代码变更 / 审批 / 对比）。
  */
 
 import { useState } from "react";
@@ -23,6 +23,7 @@ import {
   CodeIcon,
   FolderGitIcon,
   GitCompareIcon,
+  GlobeIcon,
   KeyRoundIcon,
   MessageSquareIcon,
   PanelLeftIcon,
@@ -34,6 +35,7 @@ import {
   formatCompactTokens,
   type UiSelectOption,
 } from "../components/index.ts";
+import { useI18n } from "../i18n/index.tsx";
 import type { WorkbenchTab } from "./types.ts";
 import { buildResumeInTuiCommand } from "./urlAuth.ts";
 
@@ -57,14 +59,6 @@ export interface WorkbenchHeaderProps {
   onOpenCommandPalette: () => void;
 }
 
-const IDE_EDITOR_OPTIONS: readonly UiSelectOption[] = [
-  { value: "cursor", label: "Open in Cursor" },
-  { value: "vscode", label: "Open in VS Code" },
-  { value: "antigravity", label: "Open in AGY" },
-  { value: "zed", label: "Open in Zed" },
-  { value: "terminal", label: "Open in Terminal" },
-];
-
 export function WorkbenchHeader({
   sidebarCollapsed,
   onExpandSidebar,
@@ -84,7 +78,16 @@ export function WorkbenchHeader({
   onOpenAccounts,
   onOpenCommandPalette,
 }: WorkbenchHeaderProps) {
+  const { toggleLocale, t } = useI18n();
   const [copiedTuiCmd, setCopiedTuiCmd] = useState(false);
+
+  const ideEditorOptions: readonly UiSelectOption[] = [
+    { value: "cursor", label: t("header.openInCursor") },
+    { value: "vscode", label: t("header.openInVsCode") },
+    { value: "antigravity", label: t("header.openInAgy") },
+    { value: "zed", label: t("header.openInZed") },
+    { value: "terminal", label: t("header.openInTerminal") },
+  ];
 
   const handleCopyTuiCommand = () => {
     if (!activeThread) return;
@@ -103,15 +106,15 @@ export function WorkbenchHeader({
             type="button"
             className="btn btn-icon"
             onClick={onExpandSidebar}
-            title="Expand sidebar"
-            aria-label="Expand sidebar"
+            title={t("sidebar.expand")}
+            aria-label={t("sidebar.expand")}
           >
             <PanelLeftIcon size={16} />
           </button>
         )}
 
         <strong className="header-thread-title">
-          {activeThread ? activeThread.title : "New Session"}
+          {activeThread ? activeThread.title : t("header.newSession")}
         </strong>
 
         {activeProject ? (
@@ -125,18 +128,18 @@ export function WorkbenchHeader({
               <code className="header-wt-branch">{activeWorktree.branchName}</code>
             )}
           </span>
-        ) : activeThread ? (
+        ) : (
           <>
             <span className="header-context-pill">
               <SparklesIcon size={12} />
-              <span>Scratch</span>
+              <span>{t("header.scratch")}</span>
             </span>
-            {projectsCount > 0 && !activeThread.runningTurnId && (
+            {projectsCount > 0 && !activeThread?.runningTurnId && (
               <UiSelect
-                label="Promote to project"
-                ariaLabel="Promote scratch thread to project"
+                label={t("header.promoteToProject")}
+                ariaLabel={t("header.promoteAria")}
                 value=""
-                placeholder="Promote to project…"
+                placeholder={t("header.promoteToProject")}
                 size="compact"
                 side="bottom"
                 align="start"
@@ -148,15 +151,18 @@ export function WorkbenchHeader({
               />
             )}
           </>
-        ) : null}
+        )}
 
         {activeThreadCheckpoint && (
           <span
             className="header-compaction-pill"
-            title={`Cold L1 checkpoint · covers ${activeThreadCheckpoint.coveredTurnCount} turns · saved ${formatCompactTokens(activeThreadCheckpoint.savedTokens)} tokens`}
+            title={t("header.compactedTitle", {
+              turns: activeThreadCheckpoint.coveredTurnCount,
+              tokens: formatCompactTokens(activeThreadCheckpoint.savedTokens),
+            })}
           >
             <ArchiveIcon size={12} />
-            <span>L1 Compacted</span>
+            <span>{t("header.compacted")}</span>
             <span className="header-compaction-meta">
               {activeThreadCheckpoint.coveredTurnCount}t
             </span>
@@ -170,10 +176,22 @@ export function WorkbenchHeader({
           type="button"
           className="btn btn-secondary header-palette-btn"
           onClick={onOpenCommandPalette}
-          title="Search all threads & quick commands (⌘K)"
+          title={t("header.searchTitle")}
         >
           <SearchIcon size={13} />
           <kbd className="kbd-hint">⌘K</kbd>
+        </button>
+
+        {/* 中 / EN 语言切换快捷按钮 */}
+        <button
+          type="button"
+          className="btn btn-secondary header-lang-btn"
+          onClick={toggleLocale}
+          title={t("common.languageSwitchTo")}
+          aria-label={t("common.languageSwitchTo")}
+        >
+          <GlobeIcon size={13} />
+          <span>{t("common.languageShort")}</span>
         </button>
 
         {/* 一键复制在 TUI 中续接该会话的命令 */}
@@ -182,10 +200,10 @@ export function WorkbenchHeader({
             type="button"
             className="btn btn-secondary header-tui-btn"
             onClick={handleCopyTuiCommand}
-            title={`Copy: ${buildResumeInTuiCommand(activeThread.threadId)}`}
+            title={t("header.tuiTitle", { cmd: buildResumeInTuiCommand(activeThread.threadId) })}
           >
             {copiedTuiCmd ? <CheckIcon size={13} /> : <TerminalIcon size={13} />}
-            <span>{copiedTuiCmd ? "Copied" : "TUI"}</span>
+            <span>{copiedTuiCmd ? t("header.tuiCopied") : t("header.tuiLabel")}</span>
           </button>
         )}
 
@@ -195,21 +213,23 @@ export function WorkbenchHeader({
             <button
               type="button"
               className="btn btn-secondary"
-              title={`Open ${activeWorktree?.path ?? activeProject.repoRootPath} in Cursor`}
+              title={t("header.openPathInCursor", {
+                path: activeWorktree?.path ?? activeProject.repoRootPath,
+              })}
               onClick={() => onOpenExternalIde("cursor")}
             >
               <CodeIcon size={13} />
               <span>Cursor</span>
             </button>
             <UiSelect
-              label="Open in external tool"
-              ariaLabel="Open worktree in external editor or terminal"
+              label={t("header.openInExternal")}
+              ariaLabel={t("header.openInExternalAria")}
               value=""
-              placeholder="Open in…"
+              placeholder={t("header.openIn")}
               size="compact"
               side="bottom"
               align="end"
-              options={IDE_EDITOR_OPTIONS}
+              options={ideEditorOptions}
               onValueChange={(value) => {
                 if (value) onOpenExternalIde(value as ExternalEditorId);
               }}
@@ -221,14 +241,14 @@ export function WorkbenchHeader({
           type="button"
           className="header-accounts-btn"
           onClick={onOpenAccounts}
-          title="Manage BYOS agent accounts"
+          title={t("header.accountsTitle")}
         >
           <KeyRoundIcon size={13} />
-          <span>Accounts</span>
+          <span>{t("header.accounts")}</span>
           {accountsCount > 0 && <span className="tab-count">{accountsCount}</span>}
         </button>
 
-        <div className="tabs" role="tablist" aria-label="Workbench views">
+        <div className="tabs" role="tablist" aria-label={t("header.tabsAria")}>
           <button
             type="button"
             role="tab"
@@ -237,7 +257,7 @@ export function WorkbenchHeader({
             onClick={() => onSelectTab("chat")}
           >
             <MessageSquareIcon size={14} />
-            <span>Chat</span>
+            <span>{t("header.tabChat")}</span>
           </button>
           <button
             type="button"
@@ -247,7 +267,7 @@ export function WorkbenchHeader({
             onClick={() => onSelectTab("diff")}
           >
             <GitCompareIcon size={14} />
-            <span>Diff</span>
+            <span>{t("header.tabDiff")}</span>
           </button>
           <button
             type="button"
@@ -257,7 +277,7 @@ export function WorkbenchHeader({
             onClick={() => onSelectTab("approvals")}
           >
             <ShieldAlertIcon size={14} />
-            <span>Approvals</span>
+            <span>{t("header.tabApprovals")}</span>
             <span className={`tab-count ${pendingApprovalsCount > 0 ? "has-pending" : ""}`}>
               {pendingApprovalsCount}
             </span>
@@ -270,7 +290,7 @@ export function WorkbenchHeader({
             onClick={() => onSelectTab("arena")}
           >
             <SparklesIcon size={14} />
-            <span>Arena</span>
+            <span>{t("header.tabArena")}</span>
           </button>
         </div>
       </div>

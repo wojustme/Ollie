@@ -20,6 +20,8 @@ import {
   UiSelect,
   type UiSelectOption,
 } from "../components/index.ts";
+import { useI18n } from "../i18n/index.tsx";
+import { formatTurnStatusLabel, getAgentDisplayName } from "./helpers.ts";
 import type { DoctorAgentEntry } from "./types.ts";
 
 export interface ArenaSplitPaneProps {
@@ -49,6 +51,7 @@ export function ArenaSplitPane({
   onArenaThreadsChange,
   onAdoptThread,
 }: ArenaSplitPaneProps) {
+  const { locale, t } = useI18n();
   const defaultLeft = displayedDoctorAgents[0]?.agentId ?? "claude";
   const defaultRight = displayedDoctorAgents[1]?.agentId ?? "codex";
 
@@ -61,7 +64,10 @@ export function ArenaSplitPane({
     value: a.agentId,
     label: a.displayName,
     prefix: <AgentAvatar agentId={a.agentId} size="xs" />,
-    badge: { label: a.installed ? "ready" : "missing", tone: a.installed ? "success" : "muted" },
+    badge: {
+      label: a.installed ? t("common.ready") : t("common.missing"),
+      tone: a.installed ? "success" : "muted",
+    },
   }));
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -103,7 +109,10 @@ export function ArenaSplitPane({
             {thread && <AgentAvatar agentId={thread.preferredAgent} size="sm" />}
             <div>
               <strong>
-                {sideLabel} · {thread ? thread.preferredAgent : "Waiting"}
+                {sideLabel} ·{" "}
+                {thread
+                  ? getAgentDisplayName(displayedDoctorAgents, thread.preferredAgent)
+                  : t("arena.waiting")}
               </strong>
               {worktree && <code className="arena-wt-chip">{worktree.branchName}</code>}
             </div>
@@ -116,7 +125,7 @@ export function ArenaSplitPane({
                 onClick={() => onAdoptThread(thread.threadId, false)}
               >
                 <MessageSquareIcon size={12} />
-                <span>Open Chat</span>
+                <span>{t("arena.openChat")}</span>
               </button>
               <button
                 type="button"
@@ -124,7 +133,7 @@ export function ArenaSplitPane({
                 onClick={() => onAdoptThread(thread.threadId, true)}
               >
                 <GitCompareIcon size={12} />
-                <span>Review Diff</span>
+                <span>{t("arena.reviewDiff")}</span>
               </button>
             </div>
           )}
@@ -132,9 +141,7 @@ export function ArenaSplitPane({
 
         <div className="arena-column-body">
           {!latest ? (
-            <div className="arena-empty-col">
-              Launch a prompt above to compare two agents in parallel isolated worktrees.
-            </div>
+            <div className="arena-empty-col">{t("arena.emptyCol")}</div>
           ) : (
             <>
               <TurnProcessDrawers
@@ -153,7 +160,10 @@ export function ArenaSplitPane({
               ) : (
                 <div className="turn-waiting">
                   <span className="running-pulse" />
-                  <span>{latest.failureReason ?? `Running (${latest.state})…`}</span>
+                  <span>
+                    {latest.failureReason ??
+                      t("arena.runningState", { state: formatTurnStatusLabel(latest.state, locale) })}
+                  </span>
                 </div>
               )}
               <TurnFootprintPill footprint={footprint} />
@@ -169,9 +179,9 @@ export function ArenaSplitPane({
       <form className="arena-launch-bar" onSubmit={(e) => void handleSubmit(e)}>
         <div className="arena-selectors">
           <div className="arena-agent-pick">
-            <span className="project-config-label">Contender A</span>
+            <span className="project-config-label">{t("arena.contenderA")}</span>
             <UiSelect
-              label="Contender A"
+              label={t("arena.contenderA")}
               value={leftAgent}
               options={agentOptions}
               onValueChange={(v) => setLeftAgent(v as AgentId)}
@@ -181,9 +191,9 @@ export function ArenaSplitPane({
           </div>
           <span className="arena-vs-badge">VS</span>
           <div className="arena-agent-pick">
-            <span className="project-config-label">Contender B</span>
+            <span className="project-config-label">{t("arena.contenderB")}</span>
             <UiSelect
-              label="Contender B"
+              label={t("arena.contenderB")}
               value={rightAgent}
               options={agentOptions}
               onValueChange={(v) => setRightAgent(v as AgentId)}
@@ -192,7 +202,9 @@ export function ArenaSplitPane({
             />
           </div>
           <span className="arena-scope-hint">
-            Scope: {activeProject ? `${activeProject.name} (isolated worktrees)` : "Scratch"}
+            {activeProject
+              ? t("arena.scopeProject", { name: activeProject.name })
+              : t("arena.scopeScratch")}
           </span>
         </div>
 
@@ -200,7 +212,7 @@ export function ArenaSplitPane({
           <input
             type="text"
             className="project-config-input arena-prompt-input"
-            placeholder="Send one prompt to both agents simultaneously in isolated worktrees…"
+            placeholder={t("arena.promptPlaceholder")}
             value={prompt}
             disabled={launching}
             onChange={(e) => setPrompt(e.target.value)}
@@ -211,14 +223,14 @@ export function ArenaSplitPane({
             disabled={launching || !prompt.trim()}
           >
             <SparklesIcon size={14} />
-            <span>{launching ? "Dispatching…" : "Run Parallel"}</span>
+            <span>{launching ? t("arena.dispatching") : t("arena.runParallel")}</span>
           </button>
         </div>
       </form>
 
       <div className="arena-split-grid">
-        {renderColumn("Agent A", leftThreadId)}
-        {renderColumn("Agent B", rightThreadId)}
+        {renderColumn(t("arena.agentA"), leftThreadId)}
+        {renderColumn(t("arena.agentB"), rightThreadId)}
       </div>
     </div>
   );

@@ -88,6 +88,8 @@ export class OllieClientSyncStore {
   readonly accounts = new Map<string, AgentAccountRecord>();
   readonly worktrees = new Map<string, WorktreeRecord>();
   activeThreadId: string | null = null;
+  /** 是否由用户显式进入「新建草稿态」（`setActiveThread(null)`），防止远端事件或重连快照抢占焦点。 */
+  private explicitBlankSelection = false;
   private readonly listeners = new Set<() => void>();
 
   constructor(surface: SurfaceKind = "web") {
@@ -113,8 +115,9 @@ export class OllieClientSyncStore {
     }
   }
 
-  /** 切换当前激活会话并通知视图刷新。 */
+  /** 切换当前激活会话并通知视图刷新（传 `null` 表示显式进入未落盘草稿会话态）。 */
   setActiveThread(threadId: string | null): void {
+    this.explicitBlankSelection = threadId === null;
     if (this.activeThreadId !== threadId) {
       this.activeThreadId = threadId;
       this.notify();
@@ -174,7 +177,9 @@ export class OllieClientSyncStore {
         this.worktrees.set(wt.worktreeId, wt);
       }
     }
-    if (!this.activeThreadId || !this.threads.has(this.activeThreadId)) {
+    if (this.explicitBlankSelection) {
+      this.activeThreadId = null;
+    } else if (!this.activeThreadId || !this.threads.has(this.activeThreadId)) {
       this.activeThreadId = view.recentThreads[0]?.threadId ?? null;
     }
     if (view.currentSeq > this.cursorSeq) {
@@ -420,7 +425,7 @@ export class OllieClientSyncStore {
         if (!this.turnsByThread.has(event.thread.threadId)) {
           this.turnsByThread.set(event.thread.threadId, []);
         }
-        if (!this.activeThreadId) {
+        if (!this.activeThreadId && !this.explicitBlankSelection) {
           this.activeThreadId = event.thread.threadId;
         }
         break;

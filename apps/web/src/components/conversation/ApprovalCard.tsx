@@ -5,6 +5,7 @@
  */
 import { useEffect, useState } from "react";
 import type { ApprovalOption } from "@ollie/contracts";
+import { useI18n } from "../../i18n/index.tsx";
 import { ShieldAlertIcon } from "../icons/Icons.tsx";
 import {
   computeApprovalCountdown,
@@ -49,6 +50,7 @@ export function ApprovalCard({
   onAllow,
   onDeny,
 }: ApprovalCardProps) {
+  const { t } = useI18n();
   const [rememberForSession, setRememberForSession] = useState(false);
   const [denyReason, setDenyReason] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -75,9 +77,9 @@ export function ApprovalCard({
           </span>
           <div className="approval-heading-copy">
             <strong className="approval-label">
-              Approval Required · #{shortCode}
+              {t("approval.required", { code: shortCode })}
             </strong>
-            <span className="approval-tool">Tool · {toolName}</span>
+            <span className="approval-tool">{t("approval.tool", { name: toolName })}</span>
           </div>
         </div>
         <div className="approval-heading-meta">
@@ -107,7 +109,7 @@ export function ApprovalCard({
 
       <details className="approval-details" open={!compact}>
         <summary>
-          Request details <code>{commandPreview ?? targetSummary}</code>
+          {t("approval.requestDetails")} <code>{commandPreview ?? targetSummary}</code>
         </summary>
         <pre className="approval-card-code">{targetSummary}</pre>
         {jsonText && (
@@ -123,12 +125,12 @@ export function ApprovalCard({
             disabled={busy}
             onChange={(e) => setRememberForSession(e.target.checked)}
           />
-          <span>Remember safe pattern for this thread</span>
+          <span>{t("approval.rememberPattern")}</span>
         </label>
         <input
           type="text"
           className="approval-reason-input"
-          placeholder="Optional feedback when denying…"
+          placeholder={t("approval.denyPlaceholder")}
           value={denyReason}
           disabled={busy}
           onChange={(e) => setDenyReason(e.target.value)}
@@ -167,32 +169,32 @@ export function ApprovalCard({
               type="button"
               className="btn approval-allow"
               disabled={busy || countdown?.expired}
-              title="Allow (⌘Enter)"
+              title={t("approval.allowTitle")}
               onClick={() => onAllow({ rememberForSession })}
             >
-              Allow <kbd className="approval-kbd">⌘↵</kbd>
+              {t("approval.allow")} <kbd className="approval-kbd">⌘↵</kbd>
             </button>
             <button
               type="button"
               className="btn btn-secondary approval-allow-session"
               disabled={busy || countdown?.expired}
-              title="Allow this request and auto-allow similar commands in this thread"
+              title={t("approval.allowSessionTitle")}
               onClick={() => onAllow({ rememberForSession: true })}
             >
-              Allow for Session
+              {t("approval.allowSession")}
             </button>
             <button
               type="button"
               className="btn approval-deny"
               disabled={busy}
-              title="Deny (⌘⌫)"
+              title={t("approval.denyTitle")}
               onClick={() =>
                 onDeny({
                   ...(denyReason.trim() ? { reason: denyReason.trim() } : {}),
                 })
               }
             >
-              Deny <kbd className="approval-kbd">⌘⌫</kbd>
+              {t("approval.deny")} <kbd className="approval-kbd">⌘⌫</kbd>
             </button>
           </>
         )}

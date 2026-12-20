@@ -109,6 +109,17 @@ export {
 } from "./conversation/TurnFooterBar.tsx";
 
 export {
+  TurnNavigator,
+  type TurnNavigatorProps,
+} from "./conversation/TurnNavigator.tsx";
+
+export {
+  extractTurnPreviewExcerpt,
+  resolveActiveTurnIndex,
+} from "./conversation/turnNavigationUtils.ts";
+
+export {
+  copyTextToClipboard,
   formatCompactTokens,
   formatContextPercent,
   formatDurationZh,
@@ -179,6 +190,7 @@ export {
   FolderIcon,
   FolderOpenIcon,
   GitCompareIcon,
+  GlobeIcon,
   HomeIcon,
   ImageIcon,
   KeyRoundIcon,

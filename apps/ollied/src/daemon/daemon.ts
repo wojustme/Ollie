@@ -43,6 +43,7 @@ import { enqueueStartupGitGcJobs, executeGitSnapshotJob } from "./git-gc-worker.
 import { hydrateStateFromStorage } from "./projections.ts";
 import { QuestionGate } from "./question-gate.ts";
 import { handleRpcFrame } from "./rpc-handler.ts";
+import { executeTitleGenJob } from "./title-worker.ts";
 import {
   createEmptyDaemonState,
   DEFAULT_LOCAL_DAEMON_CONFIG,
@@ -307,8 +308,8 @@ export class OllieDaemon {
   }
 
   /**
-   * 批量租约并派发最多 `maxBatch` 条待执行的 `agent_run`、`git_snapshot` 或 `compaction` 任务。
-   * 优先调度交互响应敏感的 `agent_run`，空闲时再执行后台 `git_snapshot` 与 `compaction`；同时便于测试确定性驱动。
+   * 批量租约并派发最多 `maxBatch` 条待执行的 `agent_run`、`title_gen`、`git_snapshot` 或 `compaction` 任务。
+   * 优先调度交互响应敏感的 `agent_run` 与首轮语义命名 `title_gen`，空闲时再执行后台 `git_snapshot` 与 `compaction`；同时便于测试确定性驱动。
    */
   async pumpReactor(maxBatch = 4): Promise<number> {
     if (this.closed) return 0;
@@ -316,6 +317,7 @@ export class OllieDaemon {
     for (let i = 0; i < maxBatch; i++) {
       const job =
         this.store.leaseNextReactorJob("agent_run", this.workerId, 15_000) ??
+        this.store.leaseNextReactorJob("title_gen", this.workerId, 15_000) ??
         this.store.leaseNextReactorJob("git_snapshot", this.workerId, 15_000) ??
         this.store.leaseNextReactorJob("compaction", this.workerId, 15_000);
       if (!job) break;
@@ -323,9 +325,11 @@ export class OllieDaemon {
       const runPromise = (
         job.queueKind === "compaction"
           ? executeCompactionJob(this.runtimeCtx, job)
-          : job.queueKind === "git_snapshot"
-            ? executeGitSnapshotJob(this.runtimeCtx, job)
-            : executeAgentRunJob(this.runtimeCtx, this.approvalGate, this.questionGate, job)
+          : job.queueKind === "title_gen"
+            ? executeTitleGenJob(this.runtimeCtx, job)
+            : job.queueKind === "git_snapshot"
+              ? executeGitSnapshotJob(this.runtimeCtx, job)
+              : executeAgentRunJob(this.runtimeCtx, this.approvalGate, this.questionGate, job)
       ).finally(() => {
         this.inflightJobs.delete(runPromise);
         if (this.reactorRunning && !this.closed) {

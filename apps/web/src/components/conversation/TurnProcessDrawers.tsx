@@ -11,6 +11,7 @@
  */
 import { useId, useState } from "react";
 import type { TurnToolActivity } from "@ollie/contracts";
+import { useI18n } from "../../i18n/index.tsx";
 import { CheckIcon, ChevronRightIcon, XIcon } from "../icons/Icons.tsx";
 import { formatActivityElapsed } from "./turnFormatters.ts";
 
@@ -44,8 +45,9 @@ export function TurnThinkingDrawer({
   thinkingText,
   isRunning = false,
   defaultOpen = false,
-  statusLabel = "过程记录",
+  statusLabel,
 }: TurnThinkingDrawerProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
   const bodyId = useId();
   const trimmed = thinkingText?.trim() ?? "";
@@ -64,9 +66,9 @@ export function TurnThinkingDrawer({
         <span className="turn-drawer-left">
           <ChevronRightIcon size={14} className="turn-drawer-chevron" />
           {isRunning && <span className="turn-drawer-pulse" aria-hidden="true" />}
-          <span className="turn-drawer-title">思考与进展</span>
+          <span className="turn-drawer-title">{t("drawers.thinkingTitle")}</span>
         </span>
-        <span className="turn-drawer-meta">{statusLabel}</span>
+        <span className="turn-drawer-meta">{statusLabel ?? t("drawers.processLog")}</span>
       </button>
 
       {open && (
@@ -76,7 +78,7 @@ export function TurnThinkingDrawer({
           ) : (
             <div className="turn-thinking-placeholder">
               <span className="running-pulse" />
-              <span>正在分析上下文并推进任务…</span>
+              <span>{t("drawers.thinkingPlaceholder")}</span>
             </div>
           )}
         </div>
@@ -91,6 +93,7 @@ export function TurnToolsDrawer({
   isRunning = false,
   defaultOpen = false,
 }: TurnToolsDrawerProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(defaultOpen);
   const bodyId = useId();
 
@@ -108,14 +111,16 @@ export function TurnToolsDrawer({
   const activeRunning = isRunning && runningCount > 0;
   const activeStep = Math.min(activities.length, completedCount + failedCount + 1);
   const titleText = activeRunning
-    ? `正在执行工具 (${activeStep}/${activities.length})…`
-    : `${activities.length} 项工具操作`;
+    ? t("drawers.toolsRunning", { step: activeStep, total: activities.length })
+    : activities.length === 1
+      ? t("drawers.toolsCountSingle")
+      : t("drawers.toolsCount", { count: activities.length });
 
   const rightStatus = activeRunning
-    ? "执行中"
+    ? t("drawers.toolsStatusRunning")
     : failedCount > 0
-      ? `${failedCount} 项失败`
-      : "已完成";
+      ? t("drawers.toolsStatusFailed", { count: failedCount })
+      : t("drawers.toolsStatusDone");
 
   return (
     <div
@@ -178,7 +183,7 @@ export function TurnToolsDrawer({
 
                   {preview && (
                     <details className="turn-tool-output">
-                      <summary>查看输出预览</summary>
+                      <summary>{t("drawers.viewOutput")}</summary>
                       <pre className="turn-tool-output-pre">{preview}</pre>
                     </details>
                   )}

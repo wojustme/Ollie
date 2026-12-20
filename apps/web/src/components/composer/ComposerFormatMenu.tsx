@@ -17,6 +17,7 @@ import {
   type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
+import { useI18n, type MessageKey } from "../../i18n/index.tsx";
 import { safeComposerLink, type MarkdownFormat } from "./composerDocument.ts";
 import type { SendShortcut } from "./ComposerSendGroup.tsx";
 
@@ -30,21 +31,21 @@ export interface ComposerFormatMenuProps {
 interface FormatItem {
   format: MarkdownFormat;
   icon: string;
-  label: string;
+  labelKey: MessageKey;
   syntax: string;
 }
 
 const FORMAT_ITEMS: readonly FormatItem[] = [
-  { format: "heading", icon: "H", label: "Heading", syntax: "## Space" },
-  { format: "bold", icon: "B", label: "Bold", syntax: "**text**" },
-  { format: "italic", icon: "I", label: "Italic", syntax: "*text*" },
-  { format: "code", icon: "‹›", label: "Inline code", syntax: "`code`" },
-  { format: "list", icon: "•", label: "Bullet list", syntax: "- Space" },
-  { format: "orderedList", icon: "1.", label: "Numbered", syntax: "1. Space" },
-  { format: "taskList", icon: "☑", label: "Task list", syntax: "[ ] Space" },
-  { format: "quote", icon: "❯", label: "Quote", syntax: "> Space" },
-  { format: "codeBlock", icon: "{ }", label: "Code block", syntax: "``` Enter" },
-  { format: "link", icon: "↗", label: "Link", syntax: "[text](url)" },
+  { format: "heading", icon: "H", labelKey: "format.heading", syntax: "## Space" },
+  { format: "bold", icon: "B", labelKey: "format.bold", syntax: "**text**" },
+  { format: "italic", icon: "I", labelKey: "format.italic", syntax: "*text*" },
+  { format: "code", icon: "‹›", labelKey: "format.code", syntax: "`code`" },
+  { format: "list", icon: "•", labelKey: "format.list", syntax: "- Space" },
+  { format: "orderedList", icon: "1.", labelKey: "format.orderedList", syntax: "1. Space" },
+  { format: "taskList", icon: "☑", labelKey: "format.taskList", syntax: "[ ] Space" },
+  { format: "quote", icon: "❯", labelKey: "format.quote", syntax: "> Space" },
+  { format: "codeBlock", icon: "{ }", labelKey: "format.codeBlock", syntax: "``` Enter" },
+  { format: "link", icon: "↗", labelKey: "format.link", syntax: "[text](url)" },
 ];
 
 interface PanelPosition {
@@ -62,6 +63,7 @@ export function ComposerFormatMenu({
   sendShortcut = "mod-enter",
   onFormat,
 }: ComposerFormatMenuProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   /** 非 null 时切换到链接 URL 输入子视图 */
   const [linkDraft, setLinkDraft] = useState<string | null>(null);
@@ -186,8 +188,8 @@ export function ComposerFormatMenu({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        aria-label="Markdown formatting & shortcuts"
-        title="Markdown formatting & shortcuts"
+        aria-label={t("format.title")}
+        title={t("format.title")}
         onMouseDown={(event) => event.preventDefault()}
         onClick={() => {
           if (open) closePanel(false);
@@ -204,23 +206,23 @@ export function ComposerFormatMenu({
             ref={panelRef}
             id={panelId}
             role="dialog"
-            aria-label="Markdown formatting"
+            aria-label={t("format.title")}
             className="composer-format-panel"
             style={panelStyle}
           >
             <div className="composer-format-heading">
               <strong>Markdown</strong>
-              <span>Type syntax to format live</span>
+              <span>{t("format.liveHint")}</span>
             </div>
 
             <div className="composer-format-body">
               {linkDraft !== null ? (
                 <div className="composer-link-entry">
                   <label>
-                    <span>Link URL</span>
+                    <span>{t("format.linkUrl")}</span>
                     <input
                       type="url"
-                      aria-label="Link URL"
+                      aria-label={t("format.linkUrl")}
                       placeholder="https://example.com"
                       value={linkDraft}
                       autoFocus
@@ -241,7 +243,7 @@ export function ComposerFormatMenu({
                       className="btn btn-secondary"
                       onClick={() => setLinkDraft(null)}
                     >
-                      Back
+                      {t("common.back")}
                     </button>
                     <button
                       type="button"
@@ -249,13 +251,14 @@ export function ComposerFormatMenu({
                       disabled={!safeComposerLink(linkDraft)}
                       onClick={() => applyFormat("link", linkDraft.trim())}
                     >
-                      Insert Link
+                      {t("format.insertLink")}
                     </button>
                   </div>
                 </div>
               ) : (
                 <div className="composer-format-grid">
                   {FORMAT_ITEMS.map((item) => {
+                    const label = t(item.labelKey);
                     const syntax =
                       item.format === "codeBlock"
                         ? `\`\`\` ${newlineHint}`
@@ -264,7 +267,7 @@ export function ComposerFormatMenu({
                       <button
                         key={item.format}
                         type="button"
-                        title={`${item.label} · ${syntax}`}
+                        title={`${label} · ${syntax}`}
                         onMouseDown={(event) => event.preventDefault()}
                         onClick={() => {
                           if (item.format === "link") {
@@ -281,7 +284,7 @@ export function ComposerFormatMenu({
                           {item.icon}
                         </span>
                         <span>
-                          {item.label}
+                          {label}
                           <small>{syntax}</small>
                         </span>
                       </button>
@@ -291,7 +294,7 @@ export function ComposerFormatMenu({
               )}
 
               <p className="composer-format-hint">
-                {newlineHint} newline · Tab / Shift+Tab indent lists
+                {t("format.footerHint", { key: newlineHint })}
               </p>
             </div>
           </div>,

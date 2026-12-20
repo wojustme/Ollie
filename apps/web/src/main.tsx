@@ -18,6 +18,7 @@ import type {
   TrayStatusPayload,
 } from "@ollie/contracts";
 import { App } from "./App.tsx";
+import { I18nProvider } from "./i18n/index.tsx";
 import "./styles.css";
 
 /** Tauri v2 注入到 WebView 全局上下文的最小 `invoke` 接口定义。 */
@@ -182,7 +183,9 @@ async function mountApp() {
   if (rootEl) {
     createRoot(rootEl).render(
       <StrictMode>
-        <App />
+        <I18nProvider>
+          <App />
+        </I18nProvider>
       </StrictMode>,
     );
   }

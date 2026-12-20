@@ -1,9 +1,9 @@
 /**
- * @file 会话级 `Agent -> Model -> 推理强度 / 执行模式` 级联设置浮层。
+ * @file 会话级 `Agent -> Model -> 推理强度` 级联设置浮层。
  *
  * 架构与交互要点：
- * - 触发器以单行紧凑胶囊嵌入输入框工具栏左侧，直观呈现当前 Agent 头像、模型名与推理/模式摘要；
- * - 浮层通过 `createPortal(..., document.body)` 渲染在 `z-index: 80`，内部嵌套 4 个 `UiSelect`（`z-index: 120`）；
+ * - 触发器以单行紧凑胶囊嵌入输入框工具栏左侧，直观呈现当前 Agent 头像、模型名与推理强度摘要；
+ * - 浮层通过 `createPortal(..., document.body)` 渲染在 `z-index: 80`，内部嵌套 3 个 `UiSelect`（`z-index: 120`）；
  * - 外部点击与 Escape 关闭逻辑均显式放行 `[data-ui-select-menu="true"]`，确保先关闭内层下拉而非连带关闭整个浮层。
  */
 import {
@@ -17,11 +17,7 @@ import {
   type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
-import {
-  executionModeRank,
-  normalizeAgentExecutionMode,
-  type AgentExecutionMode,
-} from "@ollie/contracts";
+import { useI18n } from "../../i18n/index.tsx";
 import { RefreshCwIcon } from "../icons/Icons.tsx";
 import { AgentAvatar } from "../primitives/AgentAvatar.tsx";
 import { UiSelect, type UiSelectOption } from "../primitives/UiSelect.tsx";
@@ -55,9 +51,6 @@ export interface ModelSettingsPopoverProps {
   reasoningEffort: string;
   availableEfforts: readonly string[];
   effortLabel?: (effort: string) => string;
-  agentMode: string;
-  availableModes: readonly ModelSettingsModeItem[];
-  maxExecutionMode?: AgentExecutionMode | null;
   refreshingModels?: boolean;
   onRefreshModels?: () => void;
   disabled?: boolean;
@@ -67,7 +60,6 @@ export interface ModelSettingsPopoverProps {
   onSelectAgent(agentId: string): void;
   onSelectModel(modelId: string): void;
   onSelectEffort(effort: string): void;
-  onSelectMode(mode: string): void;
 }
 
 interface PopoverPosition {
@@ -106,9 +98,6 @@ export function ModelSettingsPopover({
   reasoningEffort,
   availableEfforts,
   effortLabel = defaultEffortLabel,
-  agentMode,
-  availableModes,
-  maxExecutionMode = null,
   refreshingModels = false,
   onRefreshModels,
   disabled = false,
@@ -118,8 +107,8 @@ export function ModelSettingsPopover({
   onSelectAgent,
   onSelectModel,
   onSelectEffort,
-  onSelectMode,
 }: ModelSettingsPopoverProps) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState<PopoverPosition | null>(null);
   const [customModelDraft, setCustomModelDraft] = useState("");
@@ -186,7 +175,7 @@ export function ModelSettingsPopover({
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
     };
-  }, [open, updatePosition, agentId, models.length, availableEfforts.length, availableModes.length]);
+  }, [open, updatePosition, agentId, models.length, availableEfforts.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -225,12 +214,12 @@ export function ModelSettingsPopover({
         label: agent.displayName,
         prefix: <AgentAvatar agentId={agent.id} size="xs" />,
         badge: {
-          label: agent.installed ? "ready" : "missing",
+          label: agent.installed ? t("common.ready") : t("common.missing"),
           tone: agent.installed ? "success" : "muted",
-          title: agent.installed ? "CLI installed" : "CLI not detected locally",
+          title: agent.installed ? t("modelSettings.cliInstalled") : t("modelSettings.cliMissing"),
         },
       })),
-    [agents],
+    [agents, t],
   );
 
   const modelOptions = useMemo<UiSelectOption[]>(() => {
@@ -238,7 +227,7 @@ export function ModelSettingsPopover({
       return [
         {
           value: modelId,
-          label: modelDisplayName || modelId || "default",
+          label: modelDisplayName || modelId || t("common.default"),
         },
       ];
     }
@@ -255,17 +244,17 @@ export function ModelSettingsPopover({
         option.badge = {
           label: ctxBadge,
           tone: "muted",
-          title: `Context window: ${ctxBadge} tokens`,
+          title: t("modelSettings.contextWindowTitle", { size: ctxBadge }),
         };
       } else if (model.isDefault) {
         option.badge = {
-          label: "default",
+          label: t("modelSettings.defaultBadge"),
           tone: "success",
         };
       }
       return option;
     });
-  }, [modelDisplayName, modelId, models]);
+  }, [modelDisplayName, modelId, models, t]);
 
   const effortOptions = useMemo<UiSelectOption[]>(
     () =>
@@ -276,48 +265,12 @@ export function ModelSettingsPopover({
     [availableEfforts, effortLabel],
   );
 
-  const modeOptions = useMemo<UiSelectOption[]>(
-    () =>
-      availableModes.map((mode) => {
-        const capped =
-          Boolean(maxExecutionMode) &&
-          executionModeRank(normalizeAgentExecutionMode(mode.id, "supervised")) >
-            executionModeRank(maxExecutionMode!);
-        const option: UiSelectOption = {
-          value: mode.id,
-          label: mode.displayName,
-          ...(capped ? { disabled: true } : {}),
-        };
-        if (capped) {
-          option.description = `Capped by project max mode (${maxExecutionMode})`;
-          option.badge = { label: "capped", tone: "muted" };
-        } else if (mode.description) {
-          option.description = mode.description;
-        }
-        return option;
-      }),
-    [availableModes, maxExecutionMode],
-  );
-
-  const activeModeDisplay = useMemo(() => {
-    const found = availableModes.find((m) => m.id === agentMode);
-    if (found) return found.displayName;
-    if (!agentMode || agentMode === "default") return "Default";
-    return agentMode;
-  }, [agentMode, availableModes]);
-
   const summaryText = useMemo(() => {
-    const parts: string[] = [];
     if (reasoningEffort) {
-      parts.push(effortLabel(reasoningEffort));
-    } else if (availableEfforts.length > 0) {
-      parts.push("Auto");
+      return effortLabel(reasoningEffort);
     }
-    if (availableModes.length > 0 || (agentMode && agentMode !== "default")) {
-      parts.push(activeModeDisplay);
-    }
-    return parts.length > 0 ? parts.join(" · ") : "Auto";
-  }, [activeModeDisplay, agentMode, availableEfforts.length, availableModes.length, effortLabel, reasoningEffort]);
+    return t("common.auto");
+  }, [effortLabel, reasoningEffort, t]);
 
   const popoverStyle: CSSProperties = position
     ? {
@@ -344,14 +297,14 @@ export function ModelSettingsPopover({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? dialogId : undefined}
-        aria-label="Configure agent, model, reasoning effort, and mode"
+        aria-label={t("modelSettings.triggerAria")}
         onClick={() => setOpen((prev) => !prev)}
       >
         <AgentAvatar agentId={agentId} size="sm" />
         <span className="composer-agent-name">{agentDisplayName}</span>
         <span className="composer-model-divider" aria-hidden="true" />
         <span className="composer-model-name" title={modelDisplayName || modelId}>
-          {modelDisplayName || modelId || "default"}
+          {modelDisplayName || modelId || t("common.default")}
         </span>
         <span className="composer-model-summary" title={summaryText}>
           {summaryText}
@@ -383,12 +336,12 @@ export function ModelSettingsPopover({
             <header className="model-settings-heading">
               <div>
                 <strong>{title}</strong>
-                <p>Agent → Model → Reasoning / Mode</p>
+                <p>{t("modelSettings.subtitle")}</p>
               </div>
               <button
                 type="button"
                 className="model-settings-close"
-                aria-label={`Close ${title}`}
+                aria-label={t("common.close")}
                 onClick={() => closePopover(true)}
               >
                 ×
@@ -397,9 +350,9 @@ export function ModelSettingsPopover({
 
             <div className="model-settings-body">
               <div className="model-settings-field">
-                <span className="model-settings-field-label">Agent</span>
+                <span className="model-settings-field-label">{t("modelSettings.agent")}</span>
                 <UiSelect
-                  label="Agent"
+                  label={t("modelSettings.agent")}
                   value={agentId}
                   options={agentOptions}
                   onValueChange={onSelectAgent}
@@ -410,7 +363,7 @@ export function ModelSettingsPopover({
 
               <div className="model-settings-field">
                 <div className="model-settings-field-row">
-                  <span className="model-settings-field-label">Model</span>
+                  <span className="model-settings-field-label">{t("modelSettings.model")}</span>
                   <div className="model-settings-inline-actions">
                     <button
                       type="button"
@@ -421,18 +374,22 @@ export function ModelSettingsPopover({
                         setShowCustomModelInput((v) => !v);
                       }}
                     >
-                      {showCustomModelInput ? "Pick list" : "Custom ID"}
+                      {showCustomModelInput
+                        ? t("modelSettings.pickList")
+                        : t("modelSettings.customId")}
                     </button>
                     {onRefreshModels && (
                       <button
                         type="button"
                         className="model-settings-link-btn"
                         disabled={disabled || refreshingModels}
-                        title="Refresh available models from CLI"
+                        title={t("modelSettings.refreshTitle")}
                         onClick={onRefreshModels}
                       >
                         <RefreshCwIcon size={11} />
-                        <span>{refreshingModels ? "Refreshing…" : "Refresh"}</span>
+                        <span>
+                          {refreshingModels ? t("common.refreshing") : t("common.refresh")}
+                        </span>
                       </button>
                     )}
                   </div>
@@ -452,7 +409,7 @@ export function ModelSettingsPopover({
                     <input
                       type="text"
                       className="project-config-input project-settings-mono"
-                      placeholder="Enter model ID (e.g. gpt-6.1-sol)"
+                      placeholder={t("modelSettings.customPlaceholder")}
                       value={customModelDraft}
                       disabled={disabled}
                       onChange={(e) => setCustomModelDraft(e.target.value)}
@@ -462,48 +419,35 @@ export function ModelSettingsPopover({
                       className="btn btn-secondary"
                       disabled={disabled || !customModelDraft.trim()}
                     >
-                      Apply
+                      {t("common.apply")}
                     </button>
                   </form>
                 ) : (
                   <UiSelect
-                    label="Model"
+                    label={t("modelSettings.model")}
                     value={modelId}
                     options={modelOptions}
                     onValueChange={onSelectModel}
                     disabled={disabled || models.length === 0}
-                    placeholder={modelDisplayName || "Default model"}
+                    placeholder={modelDisplayName || t("modelSettings.defaultModel")}
                     side="bottom"
                   />
                 )}
               </div>
 
-              <div className="model-parameters">
-                <div className="model-settings-field">
-                  <span className="model-settings-field-label">Reasoning Effort</span>
-                  <UiSelect
-                    label="Reasoning Effort"
-                    value={reasoningEffort}
-                    options={effortOptions}
-                    onValueChange={onSelectEffort}
-                    disabled={disabled || effortOptions.length === 0}
-                    placeholder="Auto"
-                    side="bottom"
-                  />
-                </div>
-
-                <div className="model-settings-field">
-                  <span className="model-settings-field-label">Execution Mode</span>
-                  <UiSelect
-                    label="Execution Mode"
-                    value={agentMode}
-                    options={modeOptions}
-                    onValueChange={onSelectMode}
-                    disabled={disabled || modeOptions.length === 0}
-                    placeholder="Default"
-                    side="bottom"
-                  />
-                </div>
+              <div className="model-settings-field">
+                <span className="model-settings-field-label">
+                  {t("modelSettings.reasoningEffort")}
+                </span>
+                <UiSelect
+                  label={t("modelSettings.reasoningEffort")}
+                  value={reasoningEffort}
+                  options={effortOptions}
+                  onValueChange={onSelectEffort}
+                  disabled={disabled || effortOptions.length === 0}
+                  placeholder={t("common.auto")}
+                  side="bottom"
+                />
               </div>
             </div>
 
@@ -514,7 +458,7 @@ export function ModelSettingsPopover({
                 className="btn btn-primary"
                 onClick={() => closePopover(true)}
               >
-                Done
+                {t("common.done")}
               </button>
             </footer>
           </div>,

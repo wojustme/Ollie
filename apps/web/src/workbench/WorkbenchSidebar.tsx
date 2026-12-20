@@ -29,6 +29,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "../components/index.ts";
+import { useI18n } from "../i18n/index.tsx";
 import { getAgentDisplayName } from "./helpers.ts";
 import type { DoctorAgentEntry, ProjectThreadGroup } from "./types.ts";
 
@@ -94,6 +95,7 @@ export function WorkbenchSidebar({
   onOpenGlobalSearch,
   onOpenCustomAgents,
 }: WorkbenchSidebarProps) {
+  const { t } = useI18n();
   const [sidebarQuery, setSidebarQuery] = useState("");
   const [showAgentStatusDrawer, setShowAgentStatusDrawer] = useState(false);
 
@@ -237,7 +239,7 @@ export function WorkbenchSidebar({
               value={renameDraft}
               disabled={savingRename}
               autoFocus
-              aria-label="Rename chat title"
+              aria-label={t("sidebar.renameAria")}
               onChange={(event) => setRenameDraft(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Escape") {
@@ -250,8 +252,8 @@ export function WorkbenchSidebar({
               type="submit"
               className="thread-action-btn is-confirm"
               disabled={savingRename || !renameDraft.trim()}
-              title="Save title"
-              aria-label="Save title"
+              title={t("sidebar.saveTitle")}
+              aria-label={t("sidebar.saveTitle")}
             >
               <CheckIcon size={12} />
             </button>
@@ -259,8 +261,8 @@ export function WorkbenchSidebar({
               type="button"
               className="thread-action-btn"
               disabled={savingRename}
-              title="Cancel rename"
-              aria-label="Cancel rename"
+              title={t("sidebar.cancelRename")}
+              aria-label={t("sidebar.cancelRename")}
               onClick={handleCancelRename}
             >
               <XIcon size={12} />
@@ -278,7 +280,7 @@ export function WorkbenchSidebar({
         >
           <div className="thread-delete-confirm" role="alert">
             <span className="thread-delete-label" title={th.title}>
-              Delete &ldquo;{th.title}&rdquo;?
+              {t("sidebar.deleteConfirm", { title: th.title })}
             </span>
             <div className="thread-delete-actions">
               <button
@@ -287,7 +289,7 @@ export function WorkbenchSidebar({
                 disabled={isDeleting}
                 onClick={() => void handleConfirmDelete(th)}
               >
-                {isDeleting ? "…" : "Delete"}
+                {isDeleting ? "…" : t("common.delete")}
               </button>
               <button
                 type="button"
@@ -295,7 +297,7 @@ export function WorkbenchSidebar({
                 disabled={isDeleting}
                 onClick={() => setConfirmDeleteThreadId(null)}
               >
-                Cancel
+                {t("common.cancel")}
               </button>
             </div>
           </div>
@@ -332,8 +334,8 @@ export function WorkbenchSidebar({
             <button
               type="button"
               className="thread-action-btn"
-              title={`Rename ${th.title}`}
-              aria-label={`Rename ${th.title}`}
+              title={t("sidebar.renameTitle", { title: th.title })}
+              aria-label={t("sidebar.renameTitle", { title: th.title })}
               onClick={(event) => {
                 event.stopPropagation();
                 handleStartRename(th);
@@ -344,8 +346,8 @@ export function WorkbenchSidebar({
             <button
               type="button"
               className="thread-action-btn is-danger"
-              title={`Delete ${th.title}`}
-              aria-label={`Delete ${th.title}`}
+              title={t("sidebar.deleteTitle", { title: th.title })}
+              aria-label={t("sidebar.deleteTitle", { title: th.title })}
               onClick={(event) => {
                 event.stopPropagation();
                 setRenamingThreadId(null);
@@ -370,7 +372,7 @@ export function WorkbenchSidebar({
             <span>Ollie</span>
             <span
               className={`status-dot ${connState}`}
-              title={`${connState === "connected" ? "Connected" : connState} · ${profileLabel}`}
+              title={`${connState === "connected" ? t("sidebar.connected") : connState} · ${profileLabel}`}
             />
           </div>
         </div>
@@ -378,8 +380,8 @@ export function WorkbenchSidebar({
           type="button"
           className="btn btn-icon"
           onClick={onCollapse}
-          title="Collapse sidebar"
-          aria-label="Collapse sidebar"
+          title={t("sidebar.collapse")}
+          aria-label={t("sidebar.collapse")}
         >
           <PanelLeftIcon size={16} />
         </button>
@@ -390,11 +392,11 @@ export function WorkbenchSidebar({
           type="button"
           className="sidebar-new-chat-btn"
           onClick={() => onCreateThread(null)}
-          title="Start a new scratch chat (⌘N)"
+          title={t("sidebar.newChatTitle")}
         >
           <span className="sidebar-new-chat-label">
             <PlusIcon size={15} />
-            <span>New Chat</span>
+            <span>{t("sidebar.newChat")}</span>
           </span>
           <kbd className="kbd-hint">⌘N</kbd>
         </button>
@@ -404,25 +406,26 @@ export function WorkbenchSidebar({
           <input
             type="text"
             className="sidebar-search-input"
-            placeholder="Search projects & chats…"
+            placeholder={t("sidebar.searchPlaceholder")}
             value={sidebarQuery}
             onChange={(e) => setSidebarQuery(e.target.value)}
-            aria-label="Search projects and chats"
+            aria-label={t("sidebar.searchAria")}
           />
           {sidebarQuery ? (
             <button
               type="button"
               className="sidebar-search-clear"
               onClick={() => setSidebarQuery("")}
-              aria-label="Clear search"
+              aria-label={t("sidebar.clearSearch")}
             >
               <XIcon size={12} />
             </button>
           ) : onOpenGlobalSearch ? (
             <button
               type="button"
-              className="sidebar-search-clear"
-              title="Full-text search across all turns (⌘K)"
+              className="sidebar-search-kbd-btn"
+              title={t("sidebar.globalSearchTitle")}
+              aria-label={t("sidebar.globalSearchAria")}
               onClick={onOpenGlobalSearch}
             >
               <kbd className="kbd-hint">⌘K</kbd>
@@ -437,14 +440,14 @@ export function WorkbenchSidebar({
           <div className="section-header">
             <span className="section-header-title">
               <MessageSquareIcon size={13} />
-              <span>Scratch Chats</span>
+              <span>{t("sidebar.scratchChats")}</span>
               <span className="section-count">{scratchThreads.length}</span>
             </span>
           </div>
           <div className="item-list">
             {scratchThreads.length === 0 ? (
               <div className="list-empty-hint">
-                {normalizedQuery ? "No matching scratch chats." : "No scratch chats yet."}
+                {normalizedQuery ? t("sidebar.noMatchingScratch") : t("sidebar.noScratchYet")}
               </div>
             ) : (
               scratchThreads.map((th) => renderThreadRow(th, 0))
@@ -457,17 +460,17 @@ export function WorkbenchSidebar({
           <div className="section-header">
             <span className="section-header-title">
               <FolderGitIcon size={13} />
-              <span>Projects</span>
+              <span>{t("sidebar.projects")}</span>
               <span className="section-count">{projects.length}</span>
             </span>
             <button
               type="button"
               className="btn btn-ghost"
               onClick={onOpenCreateProject}
-              title="Bind a local Git repository"
+              title={t("sidebar.bindRepoTitle")}
             >
               <PlusIcon size={13} />
-              <span>Add</span>
+              <span>{t("sidebar.addProject")}</span>
             </button>
           </div>
 
@@ -478,10 +481,10 @@ export function WorkbenchSidebar({
               onClick={onOpenCreateProject}
             >
               <FolderGitIcon size={16} />
-              <span>Bind a local Git repository…</span>
+              <span>{t("sidebar.bindRepoCta")}</span>
             </button>
           ) : projectGroups.length === 0 ? (
-            <div className="list-empty-hint">No matching projects.</div>
+            <div className="list-empty-hint">{t("sidebar.noMatchingProjects")}</div>
           ) : (
             <div className="item-list">
               {projectGroups.map(({ project, threads: projThreads }) => (
@@ -496,8 +499,8 @@ export function WorkbenchSidebar({
                         type="button"
                         className="btn btn-icon project-header-action-btn"
                         onClick={() => onOpenProjectSettings(project.projectId)}
-                        title={`Project settings for ${project.name}`}
-                        aria-label={`Project settings for ${project.name}`}
+                        title={t("sidebar.projectSettings", { name: project.name })}
+                        aria-label={t("sidebar.projectSettings", { name: project.name })}
                       >
                         <SettingsIcon size={13} />
                       </button>
@@ -505,8 +508,8 @@ export function WorkbenchSidebar({
                         type="button"
                         className="btn btn-icon project-header-action-btn"
                         onClick={() => onCreateThread(project.projectId)}
-                        title={`New thread in ${project.name}`}
-                        aria-label={`New thread in ${project.name}`}
+                        title={t("sidebar.newThreadInProject", { name: project.name })}
+                        aria-label={t("sidebar.newThreadInProject", { name: project.name })}
                       >
                         <PlusIcon size={14} />
                       </button>
@@ -528,11 +531,14 @@ export function WorkbenchSidebar({
       {/* 侧栏底部守护进程与 5 大 CLI Agent 就绪状态抽屉 */}
       <div className="sidebar-footer">
         {showAgentStatusDrawer && (
-          <div className="sidebar-agents-drawer" role="region" aria-label="CLI Agents status">
+          <div className="sidebar-agents-drawer" role="region" aria-label={t("sidebar.cliAgents")}>
             <div className="sidebar-agents-drawer-title">
-              <span>CLI Agents</span>
+              <span>{t("sidebar.cliAgents")}</span>
               <span>
-                {readyAgentsCount}/{displayedDoctorAgents.length} ready
+                {t("sidebar.agentsReady", {
+                  ready: readyAgentsCount,
+                  total: displayedDoctorAgents.length,
+                })}
               </span>
             </div>
             {displayedDoctorAgents.map((agent) => (
@@ -543,7 +549,7 @@ export function WorkbenchSidebar({
                 </span>
                 <span className={`badge ${agent.installed ? "success" : "muted"}`}>
                   <i />
-                  {agent.installed ? "ready" : "missing"}
+                  {agent.installed ? t("common.ready") : t("common.missing")}
                 </span>
               </div>
             ))}
@@ -554,7 +560,7 @@ export function WorkbenchSidebar({
                 onClick={onOpenCustomAgents}
               >
                 <PlusIcon size={12} />
-                <span>Manage Custom ACP Agents…</span>
+                <span>{t("sidebar.manageCustomAgents")}</span>
               </button>
             )}
           </div>
@@ -565,17 +571,17 @@ export function WorkbenchSidebar({
             type="button"
             className="sidebar-accounts-btn"
             onClick={onOpenAccounts}
-            title="Manage BYOS multi-account pool and cooldown rotation"
+            title={t("sidebar.byosAccountsTitle")}
           >
             <span className="sidebar-accounts-left">
               <KeyRoundIcon size={13} />
-              <span>BYOS Accounts</span>
+              <span>{t("sidebar.byosAccounts")}</span>
             </span>
             <span
               className={`sidebar-accounts-badge ${activeCooldownCount > 0 ? "has-cooldown" : ""}`}
             >
               {activeCooldownCount > 0
-                ? `${activeCooldownCount} cooldown`
+                ? t("sidebar.cooldownCount", { count: activeCooldownCount })
                 : `${accounts.length}`}
             </span>
           </button>
@@ -584,7 +590,7 @@ export function WorkbenchSidebar({
             <button
               type="button"
               className="sidebar-status-trigger"
-              title="Switch daemon profile, manage Keychain tokens, or inspect sidecar logs"
+              title={t("sidebar.daemonStatusTitle")}
               onClick={onOpenDaemonProfiles}
             >
               <span className="sidebar-status-left">
@@ -593,7 +599,10 @@ export function WorkbenchSidebar({
               </span>
               <span className="sidebar-status-right">
                 <span>
-                  {readyAgentsCount}/{displayedDoctorAgents.length} agents
+                  {t("sidebar.agentsCount", {
+                    ready: readyAgentsCount,
+                    total: displayedDoctorAgents.length,
+                  })}
                 </span>
               </span>
             </button>
@@ -601,7 +610,7 @@ export function WorkbenchSidebar({
               type="button"
               className="btn btn-icon sidebar-drawer-toggle"
               aria-expanded={showAgentStatusDrawer}
-              title="Toggle CLI agents status drawer"
+              title={t("sidebar.toggleAgentsDrawer")}
               onClick={() => setShowAgentStatusDrawer((v) => !v)}
             >
               {showAgentStatusDrawer ? <ChevronDownIcon size={13} /> : <ChevronUpIcon size={13} />}

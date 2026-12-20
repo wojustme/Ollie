@@ -10,6 +10,7 @@
  *    上下文占比、`上下文 ↗` 详情浮层及 `···` 溢出菜单（含回滚到此轮与重试此轮）。
  */
 
+import { useEffect, useRef, useState } from "react";
 import {
   normalizeAgentExecutionMode,
   type CompactionCheckpointRecord,
@@ -20,6 +21,9 @@ import {
 } from "@ollie/contracts";
 import {
   AgentAvatar,
+  CheckIcon,
+  CopyIcon,
+  copyTextToClipboard,
   MarkdownContent,
   SparklesIcon,
   TurnAttachmentList,
@@ -27,6 +31,7 @@ import {
   TurnFootprintPill,
   TurnProcessDrawers,
 } from "../components/index.ts";
+import { useI18n } from "../i18n/index.tsx";
 import {
   formatTurnStatusLabel,
   getAgentDisplayName,
@@ -67,7 +72,28 @@ export function ConversationPane({
   onInspectTurnFileDiff,
   onExecutePlan,
 }: ConversationPaneProps) {
+  const { locale, t } = useI18n();
   const isThreadIdle = !activeThread?.runningTurnId;
+  /** 记录刚刚成功复制提问文本的回合 ID，用于展示 1.5s「已复制」状态反馈。 */
+  const [copiedPromptTurnId, setCopiedPromptTurnId] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  /** 复制指定轮次的用户提问正文至系统剪贴板，并在 1.5 秒后自动还原按钮文案。 */
+  const handleCopyPrompt = async (turnId: string, promptText: string) => {
+    const ok = await copyTextToClipboard(promptText);
+    if (!ok) return;
+    setCopiedPromptTurnId(turnId);
+    clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedPromptTurnId((curr) => (curr === turnId ? null : curr));
+    }, 1500);
+  };
 
   return (
     <>
@@ -81,6 +107,7 @@ export function ConversationPane({
           displayedDoctorAgents,
           turn.agentId,
           turn.agentMode,
+          locale,
         );
         const isTurnActive =
           turn.state === "running" ||
@@ -94,17 +121,23 @@ export function ConversationPane({
           normalizeAgentExecutionMode(turn.agentMode, "supervised") === "plan";
 
         return (
-          <article key={turn.turnId} className="turn-block" data-status={turn.state}>
+          <article
+            key={turn.turnId}
+            id={`turn-${turn.turnId}`}
+            data-turn-id={turn.turnId}
+            className="turn-block"
+            data-status={turn.state}
+          >
             {/* 极简轮次分割线：操作项已统一收纳到卡片底部 `TurnFooterBar` 中 */}
             <div className="turn-divider">
-              <span>Turn #{turn.seq}</span>
+              <span>{t("conv.turnLabel", { seq: turn.seq })}</span>
               <span className="turn-divider-line" />
             </div>
 
             {/* 用户提问气泡 + 随本轮提交的图片/文件附件 */}
             <div className="user-message">
               <div className="user-message-heading">
-                <span className="message-label">You</span>
+                <span className="message-label">{t("conv.you")}</span>
               </div>
               {turn.promptText && (
                 <div className="user-prompt">
@@ -116,12 +149,41 @@ export function ConversationPane({
                 httpBaseUrl={httpBaseUrl}
                 authToken={authToken}
               />
+              {turn.promptText && (
+                <div className="user-message-footer">
+                  <button
+                    type="button"
+                    className={`user-message-copy-btn${
+                      copiedPromptTurnId === turn.turnId ? " is-copied" : ""
+                    }`}
+                    title={
+                      copiedPromptTurnId === turn.turnId
+                        ? t("common.copied")
+                        : t("conv.copyPromptTitle")
+                    }
+                    aria-label={t("conv.copyPromptTitle")}
+                    onClick={() => void handleCopyPrompt(turn.turnId, turn.promptText)}
+                  >
+                    {copiedPromptTurnId === turn.turnId ? (
+                      <>
+                        <CheckIcon size={12} />
+                        <span>{t("common.copied")}</span>
+                      </>
+                    ) : (
+                      <>
+                        <CopyIcon size={12} />
+                        <span>{t("conv.copyPrompt")}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* 运行期间追加的受保护 Live Steer 引导指令 */}
             {turn.steering.map((s, idx) => (
               <div key={idx} className="steer-note">
-                ↳ Live Steer: {s}
+                {t("conv.liveSteer", { text: s })}
               </div>
             ))}
 
@@ -136,15 +198,17 @@ export function ConversationPane({
                     <span>
                       {turn.modelId && turn.modelId !== "default"
                         ? turn.modelId
-                        : "default model"}
+                        : t("conv.defaultModel")}
                     </span>
-                    {turn.reasoningEffort && <span>推理 {turn.reasoningEffort}</span>}
+                    {turn.reasoningEffort && (
+                      <span>{t("conv.reasoning", { effort: turn.reasoningEffort })}</span>
+                    )}
                     {turnModeLabel && <span>{turnModeLabel}</span>}
                   </div>
                 </div>
                 <span className="turn-status" data-status={turn.state}>
                   <i />
-                  {formatTurnStatusLabel(turn.state)}
+                  {formatTurnStatusLabel(turn.state, locale)}
                 </span>
               </div>
 
@@ -165,12 +229,16 @@ export function ConversationPane({
                     {isTurnActive && <span className="running-pulse" />}
                     <span>
                       {turn.state === "awaiting_approval"
-                        ? "等待权限审批…"
+                        ? t("conv.waitingApproval")
                         : turn.state === "awaiting_question"
-                          ? "等待补充回答…"
+                          ? t("conv.waitingQuestion")
                           : turn.state === "cooldown_waiting"
-                            ? `触发限流，将于 ${turn.cooldownResetAt ? new Date(turn.cooldownResetAt).toLocaleTimeString() : "稍后"} 自动续跑…`
-                            : `正在等待 ${agentDisplay} 响应…`}
+                            ? t("conv.waitingCooldown", {
+                                time: turn.cooldownResetAt
+                                  ? new Date(turn.cooldownResetAt).toLocaleTimeString()
+                                  : t("conv.waitingLater"),
+                              })
+                            : t("conv.waitingAgent", { agent: agentDisplay })}
                     </span>
                   </div>
                 ) : null}
@@ -182,7 +250,9 @@ export function ConversationPane({
                     }`}
                   >
                     {turn.failureReason ??
-                      (turn.state === "cancelled" ? "本轮已取消。" : "执行失败，未返回内容。")}
+                      (turn.state === "cancelled"
+                        ? t("conv.cancelledFallback")
+                        : t("conv.failedFallback"))}
                   </div>
                 )}
 
@@ -198,8 +268,17 @@ export function ConversationPane({
                 {isCompletedPlanTurn && isThreadIdle && onExecutePlan && (
                   <div className="execute-plan-cta-bar">
                     <span className="execute-plan-cta-copy">
-                      Plan ready — switch back to{" "}
-                      <strong>{activeThread?.previousBuildMode ?? "supervised"}</strong> and execute?
+                      {t("conv.executePlanPrompt", {
+                        mode:
+                          getModeDisplayName(
+                            displayedDoctorAgents,
+                            turn.agentId,
+                            activeThread?.previousBuildMode ?? "supervised",
+                            locale,
+                          ) ??
+                          activeThread?.previousBuildMode ??
+                          "supervised",
+                      })}
                     </span>
                     <button
                       type="button"
@@ -207,7 +286,7 @@ export function ConversationPane({
                       onClick={() => onExecutePlan(turn)}
                     >
                       <SparklesIcon size={13} />
-                      <span>Execute Plan</span>
+                      <span>{t("conv.executePlanBtn")}</span>
                     </button>
                   </div>
                 )}

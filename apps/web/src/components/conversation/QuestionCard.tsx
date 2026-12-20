@@ -3,6 +3,7 @@
  */
 import { useState } from "react";
 import type { UserQuestionRecord } from "@ollie/contracts";
+import { useI18n } from "../../i18n/index.tsx";
 import { MessageSquareIcon } from "../icons/Icons.tsx";
 
 export interface QuestionCardProps {
@@ -13,6 +14,7 @@ export interface QuestionCardProps {
 }
 
 export function QuestionCard({ question, busy = false, onSubmit, onCancel }: QuestionCardProps) {
+  const { t } = useI18n();
   const [selected, setSelected] = useState<Record<string, string[]>>({});
   const [customInputs, setCustomInputs] = useState<Record<string, string>>({});
 
@@ -57,10 +59,10 @@ export function QuestionCard({ question, busy = false, onSubmit, onCancel }: Que
           </span>
           <div className="approval-heading-copy">
             <strong className="approval-label">
-              Input Requested · #{question.shortCode}
+              {t("question.requested", { code: question.shortCode })}
             </strong>
             <span className="approval-tool">
-              {question.title || "Answer the agent's question to continue"}
+              {question.title || t("question.defaultSubtitle")}
             </span>
           </div>
         </div>
@@ -95,7 +97,7 @@ export function QuestionCard({ question, busy = false, onSubmit, onCancel }: Que
               <input
                 type="text"
                 className="project-config-input question-custom-input"
-                placeholder="Or type a custom answer…"
+                placeholder={t("question.customPlaceholder")}
                 value={customInputs[item.id] ?? ""}
                 disabled={busy}
                 onChange={(e) =>
@@ -114,7 +116,7 @@ export function QuestionCard({ question, busy = false, onSubmit, onCancel }: Que
           disabled={busy}
           onClick={handleSubmit}
         >
-          {busy ? "Submitting…" : "Submit Answer"}
+          {busy ? t("question.submitting") : t("question.submit")}
         </button>
         <button
           type="button"
@@ -122,7 +124,7 @@ export function QuestionCard({ question, busy = false, onSubmit, onCancel }: Que
           disabled={busy}
           onClick={onCancel}
         >
-          Skip / Cancel
+          {t("question.skip")}
         </button>
       </div>
     </section>

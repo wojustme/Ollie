@@ -4,7 +4,7 @@
  * 职责：
  * 1. 维护 5 大内置 CLI Agent 的标准展示名与回退补齐逻辑（即使 `/api/doctor` 尚未返回也保证 5 个 Agent 完整可见）；
  * 2. 解析当前会话或草稿态下生效的 Agent / Model / ReasoningEffort / Mode 组合；
- * 3. 提供回合状态中文徽标文案、推理强度标签格式化及前端幂等 ID 生成。
+ * 3. 提供双语回合状态徽标、执行模式与推理强度格式化、新建会话空态复用/草稿态决策及前端幂等 ID 生成。
  */
 
 import {
@@ -16,17 +16,24 @@ import {
   type AgentId,
   type ProjectRecord,
   type ThreadRecord,
+  type TurnRecord,
   type TurnState,
 } from "@ollie/contracts";
+import {
+  formatLocalizedTurnStatus,
+  translateMessage,
+  type Locale,
+  type MessageKey,
+} from "../i18n/messages.ts";
 import type { DoctorAgentEntry, DoctorModeEntry, DoctorModelEntry } from "./types.ts";
 
 /** 5 大内置 CLI Agent 的标准回退展示名称表（与 `@ollie/agents` manifest 保持一致）。 */
 export const BUILTIN_AGENT_DISPLAY_NAMES: Readonly<Record<string, string>> = {
-  codex: "OpenAI Codex",
+  codex: "Codex",
   claude: "Claude Code",
   traex: "Traex",
-  antigravity: "Antigravity (AGY)",
-  dsh: "DSH",
+  antigravity: "Antigravity",
+  dsh: "DeepSeek Harness",
 };
 
 /** 推理强度档位的可读英文标签映射，用于模型配置浮层展示。 */
@@ -40,39 +47,36 @@ const EFFORT_LABELS: Readonly<Record<string, string>> = {
   persistent: "Persistent",
 };
 
-/** 将推理强度档位代码格式化为简洁的展示文案（空值回退为 `Auto`）。 */
-export function formatEffortLabel(effort: string): string {
-  if (!effort) return "Auto";
+/** 将推理强度档位代码格式化为简洁的展示文案（空值回退为 `Auto` / `自动`）。 */
+export function formatEffortLabel(effort: string, locale: Locale = "en"): string {
+  if (!effort) return translateMessage(locale, "effort.auto");
+  const key = `effort.${effort.toLowerCase()}` as MessageKey;
+  if (key in EFFORT_MESSAGE_KEYS) {
+    return translateMessage(locale, key);
+  }
   return EFFORT_LABELS[effort] ?? effort.charAt(0).toUpperCase() + effort.slice(1);
 }
 
+/** 受 i18n 字典覆盖的标准推理强度 Key 集合，用于安全判定是否存在本地化翻译。 */
+const EFFORT_MESSAGE_KEYS: Readonly<Record<string, true>> = {
+  "effort.auto": true,
+  "effort.low": true,
+  "effort.medium": true,
+  "effort.high": true,
+  "effort.xhigh": true,
+  "effort.max": true,
+  "effort.ultra": true,
+  "effort.persistent": true,
+};
+
 /**
  * 将领域层的 `TurnState` 映射为助手回复卡片右上角状态徽标文案。
- * 与参考截图中的软胶囊徽标（如 `• 已完成`、`• 运行中`）一一对应。
  */
-export function formatTurnStatusLabel(state: TurnState | "interrupted"): string {
-  switch (state) {
-    case "completed":
-      return "已完成";
-    case "running":
-      return "运行中";
-    case "queued":
-      return "排队中";
-    case "awaiting_approval":
-      return "等待审批";
-    case "awaiting_question":
-      return "等待回答";
-    case "cooldown_waiting":
-      return "限流等待";
-    case "cancelled":
-      return "已取消";
-    case "failed":
-      return "执行失败";
-    case "interrupted":
-      return "已中断";
-    case "discarded":
-      return "已回滚";
-  }
+export function formatTurnStatusLabel(
+  state: TurnState | "interrupted",
+  locale: Locale = "zh-CN",
+): string {
+  return formatLocalizedTurnStatus(state, locale);
 }
 
 /** 生成带前缀的轻量前端临时标识（用于项目、会话、回合、幂等键与附件草稿）。 */
@@ -138,6 +142,16 @@ export const UNIFIED_MODE_OPTIONS: readonly DoctorModeEntry[] = UNIFIED_AGENT_EX
   }),
 );
 
+/** 按当前语言解析统一执行模式展示名。 */
+export function getLocalizedModeOptions(locale: Locale): DoctorModeEntry[] {
+  return UNIFIED_AGENT_EXECUTION_MODES.map((m) => ({
+    id: m.id,
+    displayName: translateMessage(locale, `mode.${m.id}` as MessageKey),
+    description: translateMessage(locale, `mode.${m.id}Desc` as MessageKey),
+    ...(m.isDefault ? { isDefault: true } : {}),
+  }));
+}
+
 /**
  * 解析统一执行模式展示名。
  */
@@ -145,11 +159,18 @@ export function getModeDisplayName(
   _agents: readonly DoctorAgentEntry[],
   _agentId: string,
   modeId?: string | null,
+  locale: Locale = "en",
 ): string | null {
   if (!modeId) return null;
   const normalized = normalizeAgentExecutionMode(modeId, "supervised");
-  if (normalized === "supervised" && (modeId === "default" || modeId === "supervised")) {
-    return "Supervised";
+  const key = `mode.${normalized}` as MessageKey;
+  if (
+    normalized === "plan" ||
+    normalized === "supervised" ||
+    normalized === "accept_edits" ||
+    normalized === "auto"
+  ) {
+    return translateMessage(locale, key);
   }
   const found = UNIFIED_AGENT_EXECUTION_MODES.find((m) => m.id === normalized);
   return found?.displayName ?? modeId;
@@ -196,12 +217,18 @@ export function resolveEffectiveAgentConfig(options: {
   const agentId: AgentId = activeThread
     ? activeThread.preferredAgent
     : draftAgentId ??
+      activeProject?.defaultAgent ??
       ((displayedDoctorAgents.find((a) => a.installed)?.agentId as AgentId | undefined) ?? "codex");
 
   const agentEntry = displayedDoctorAgents.find((a) => a.agentId === agentId) ?? null;
   const availableModels = agentEntry?.models ?? [];
 
-  const currentModelId = activeThread ? activeThread.preferredModel : draftModelId;
+  const currentModelId = activeThread
+    ? activeThread.preferredModel
+    : draftModelId ??
+      (!draftAgentId || draftAgentId === activeProject?.defaultAgent
+        ? activeProject?.defaultModel ?? null
+        : null);
   const modelEntry =
     availableModels.length === 0
       ? null
@@ -247,5 +274,60 @@ export function resolveEffectiveAgentConfig(options: {
     availableModes,
     mode,
     maxExecutionMode,
+  };
+}
+
+/**
+ * 判断会话是否尚未产生任何有效内容（无活跃/运行中回合，且无未丢弃的历史回合）。
+ */
+export function isThreadEmpty(
+  thread: ThreadRecord,
+  turns?: readonly TurnRecord[] | null,
+): boolean {
+  if (thread.activeTurnId || thread.runningTurnId) {
+    return false;
+  }
+  if (turns && turns.some((turn) => turn.state !== "discarded")) {
+    return false;
+  }
+  return true;
+}
+
+/** 点击「New Chat」或项目新建会话按钮时的状态迁移决策。 */
+export type NewChatAction =
+  | { kind: "keep_empty_thread" }
+  | { kind: "enter_draft"; projectId: string | null; resetDraftConfig: boolean };
+
+/**
+ * 决策「新建会话」交互动作，避免未发送内容时反复新增空会话记录：
+ * - 若当前激活会话本身就是同一作用域下的空顶层会话，直接复用并聚焦输入框；
+ * - 否则切入本地未落盘草稿态（不发送 `thread.create`），直到用户首次提交内容再持久化。
+ */
+export function resolveNewChatAction(options: {
+  activeThread: ThreadRecord | null;
+  activeThreadTurns?: readonly TurnRecord[] | null;
+  targetProjectId: string | null;
+  currentDraftProjectId: string | null;
+}): NewChatAction {
+  const { activeThread, activeThreadTurns, targetProjectId, currentDraftProjectId } = options;
+
+  if (
+    activeThread &&
+    !activeThread.parentThreadId &&
+    (activeThread.projectId ?? null) === targetProjectId &&
+    isThreadEmpty(activeThread, activeThreadTurns)
+  ) {
+    return { kind: "keep_empty_thread" };
+  }
+
+  const sameDraftScope = activeThread === null && currentDraftProjectId === targetProjectId;
+  const switchingProjectBoundary =
+    !sameDraftScope &&
+    (targetProjectId !== null || (activeThread === null && currentDraftProjectId !== null));
+
+  return {
+    kind: "enter_draft",
+    projectId: targetProjectId,
+    resetDraftConfig: switchingProjectBoundary,
   };
 }

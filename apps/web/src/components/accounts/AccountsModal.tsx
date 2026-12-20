@@ -26,6 +26,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "../icons/Icons.tsx";
+import { useI18n } from "../../i18n/index.tsx";
 import { AgentAvatar } from "../primitives/AgentAvatar.tsx";
 import { UiSelect, type UiSelectOption } from "../primitives/UiSelect.tsx";
 
@@ -65,37 +66,44 @@ export interface AccountsModalProps {
   onLaunchAccountLogin?: ((account: AgentAccountRecord) => Promise<void> | void) | undefined;
 }
 
-function formatCooldownBadge(cooldownUntil: string | null, nowMs: number): string {
-  if (!cooldownUntil) return "Cooldown";
+function formatCooldownBadge(
+  cooldownUntil: string | null,
+  nowMs: number,
+  t: (key: import("../../i18n/index.tsx").MessageKey, params?: Readonly<Record<string, string | number>>) => string,
+): string {
+  if (!cooldownUntil) return t("accounts.statusCooldown");
   const targetMs = Date.parse(cooldownUntil);
-  if (Number.isNaN(targetMs)) return "Cooldown";
+  if (Number.isNaN(targetMs)) return t("accounts.statusCooldown");
   const remainingMs = targetMs - nowMs;
-  if (remainingMs <= 0) return "Cooldown expired";
+  if (remainingMs <= 0) return t("accounts.statusCooldownExpired");
   const mins = Math.ceil(remainingMs / 60_000);
-  if (mins < 60) return `Cooldown · ${mins}m left`;
+  if (mins < 60) return t("accounts.statusCooldownMins", { mins });
   const hrs = Math.floor(mins / 60);
   const remMins = mins % 60;
-  return remMins > 0 ? `Cooldown · ${hrs}h ${remMins}m` : `Cooldown · ${hrs}h`;
+  return remMins > 0
+    ? t("accounts.statusCooldownHrsMins", { hrs, mins: remMins })
+    : t("accounts.statusCooldownHrs", { hrs });
 }
 
 function getStatusMeta(
   account: AgentAccountRecord,
   nowMs: number,
+  t: (key: import("../../i18n/index.tsx").MessageKey, params?: Readonly<Record<string, string | number>>) => string,
 ): { label: string; tone: "success" | "warning" | "danger" | "muted" } {
   if (account.status === "healthy") {
-    return { label: "Healthy", tone: "success" };
+    return { label: t("accounts.statusHealthy"), tone: "success" };
   }
   if (account.status === "cooldown") {
     const expired = account.cooldownUntil ? Date.parse(account.cooldownUntil) <= nowMs : false;
     return {
-      label: formatCooldownBadge(account.cooldownUntil, nowMs),
+      label: formatCooldownBadge(account.cooldownUntil, nowMs, t),
       tone: expired ? "success" : "warning",
     };
   }
   if (account.status === "auth_expired") {
-    return { label: "Auth expired", tone: "danger" };
+    return { label: t("accounts.statusAuthExpired"), tone: "danger" };
   }
-  return { label: "Disabled", tone: "muted" };
+  return { label: t("accounts.statusDisabled"), tone: "muted" };
 }
 
 /** BYOS 多账号池管理弹窗 */
@@ -112,6 +120,7 @@ export function AccountsModal({
   onProbeAccounts,
   onLaunchAccountLogin,
 }: AccountsModalProps) {
+  const { t } = useI18n();
   const headingId = useId();
   const [filterAgent, setFilterAgent] = useState<string>("all");
   const [showRegisterForm, setShowRegisterForm] = useState(false);
@@ -174,11 +183,11 @@ export function AccountsModal({
         label: agent.displayName,
         prefix: <AgentAvatar agentId={agent.id} size="xs" />,
         badge: {
-          label: agent.installed ? "ready" : "missing",
+          label: agent.installed ? t("common.ready") : t("common.missing"),
           tone: agent.installed ? "success" : "muted",
         },
       })),
-    [agents],
+    [agents, t],
   );
 
   const sortedAccounts = useMemo(
@@ -344,13 +353,13 @@ export function AccountsModal({
       >
         <header className="directory-dialog-heading">
           <div>
-            <span className="directory-dialog-eyebrow">BYOS ACCOUNT POOL</span>
-            <h2 id={headingId}>Agent Accounts</h2>
+            <span className="directory-dialog-eyebrow">{t("accounts.eyebrow")}</span>
+            <h2 id={headingId}>{t("accounts.title")}</h2>
           </div>
           <button
             type="button"
             className="directory-dialog-close"
-            aria-label="Close Agent Accounts"
+            aria-label={t("accounts.close")}
             disabled={busy}
             onClick={onClose}
           >
@@ -363,20 +372,20 @@ export function AccountsModal({
           <div className="accounts-toolbar">
             <div className="accounts-summary-pills">
               <span className="accounts-stat-pill">
-                <strong>{summary.total}</strong> total
+                <strong>{summary.total}</strong> {t("accounts.total")}
               </span>
               <span className="accounts-stat-pill is-success">
-                <strong>{summary.healthy}</strong> healthy
+                <strong>{summary.healthy}</strong> {t("accounts.healthy")}
               </span>
               {summary.cooldown > 0 && (
                 <span className="accounts-stat-pill is-warning">
                   <ClockIcon size={11} />
-                  <strong>{summary.cooldown}</strong> cooldown
+                  <strong>{summary.cooldown}</strong> {t("accounts.cooldown")}
                 </span>
               )}
               {summary.disabled > 0 && (
                 <span className="accounts-stat-pill is-muted">
-                  <strong>{summary.disabled}</strong> disabled
+                  <strong>{summary.disabled}</strong> {t("accounts.disabled")}
                 </span>
               )}
             </div>
@@ -390,7 +399,7 @@ export function AccountsModal({
                   onClick={() => void handleProbeAll()}
                 >
                   <RefreshCwIcon size={13} />
-                  <span>{probing ? "Probing…" : "Probe Auth"}</span>
+                  <span>{probing ? t("accounts.probing") : t("accounts.probeAuth")}</span>
                 </button>
               )}
               <button
@@ -403,7 +412,9 @@ export function AccountsModal({
                 }}
               >
                 <PlusIcon size={13} />
-                <span>{showRegisterForm ? "Hide Form" : "Register Account"}</span>
+                <span>
+                  {showRegisterForm ? t("accounts.hideForm") : t("accounts.registerAccount")}
+                </span>
               </button>
             </div>
           </div>
@@ -413,14 +424,14 @@ export function AccountsModal({
             <form className="accounts-register-card" onSubmit={(e) => void handleRegisterSubmit(e)}>
               <div className="accounts-register-title">
                 <KeyRoundIcon size={14} />
-                <span>Register BYOS Account</span>
+                <span>{t("accounts.registerTitle")}</span>
               </div>
 
               <div className="project-settings-grid">
                 <div className="project-config-field">
-                  <span className="project-config-label">CLI Agent</span>
+                  <span className="project-config-label">{t("accounts.cliAgent")}</span>
                   <UiSelect
-                    label="CLI Agent"
+                    label={t("accounts.cliAgent")}
                     value={agentId}
                     options={agentOptions}
                     onValueChange={(next) => setAgentId(next as AgentId)}
@@ -431,31 +442,31 @@ export function AccountsModal({
                 </div>
 
                 <label className="project-config-field">
-                  <span className="project-config-label">Label</span>
+                  <span className="project-config-label">{t("accounts.label")}</span>
                   <input
                     type="text"
                     className="project-config-input"
                     value={label}
                     disabled={busy}
-                    placeholder="e.g. Personal Pro #1"
+                    placeholder={t("accounts.labelPlaceholder")}
                     onChange={(event) => setLabel(event.target.value)}
                   />
                 </label>
 
                 <label className="project-config-field">
-                  <span className="project-config-label">Account ID (optional)</span>
+                  <span className="project-config-label">{t("accounts.accountId")}</span>
                   <input
                     type="text"
                     className="project-config-input project-settings-mono"
                     value={accountId}
                     disabled={busy}
-                    placeholder="Auto-generated"
+                    placeholder={t("accounts.autoGenerated")}
                     onChange={(event) => setAccountId(event.target.value)}
                   />
                 </label>
 
                 <label className="project-config-field">
-                  <span className="project-config-label">Priority (lower runs first)</span>
+                  <span className="project-config-label">{t("accounts.priority")}</span>
                   <input
                     type="number"
                     className="project-config-input project-settings-mono"
@@ -468,13 +479,13 @@ export function AccountsModal({
               </div>
 
               <label className="project-config-field">
-                <span className="project-config-label">Isolated HOME Path (optional)</span>
+                <span className="project-config-label">{t("accounts.isolatedHome")}</span>
                 <input
                   type="text"
                   className="project-config-input project-settings-mono"
                   value={isolatedHomePath}
                   disabled={busy}
-                  placeholder="Leave empty to auto-create ~/.ollie/accounts/<agent>/<id>/"
+                  placeholder={t("accounts.isolatedHomePlaceholder")}
                   onChange={(event) => setIsolatedHomePath(event.target.value)}
                 />
               </label>
@@ -486,10 +497,10 @@ export function AccountsModal({
                   disabled={busy}
                   onClick={() => setShowRegisterForm(false)}
                 >
-                  Cancel
+                  {t("common.cancel")}
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={!canRegister}>
-                  {registering ? "Registering…" : "Add to Pool"}
+                  {registering ? t("accounts.registering") : t("accounts.addToPool")}
                 </button>
               </div>
             </form>
@@ -497,7 +508,7 @@ export function AccountsModal({
 
           {/* 按 Agent 筛选条 */}
           {sortedAccounts.length > 0 && (
-            <div className="accounts-filter-bar" role="tablist" aria-label="Filter accounts by agent">
+            <div className="accounts-filter-bar" role="tablist" aria-label={t("accounts.filterAria")}>
               <button
                 type="button"
                 role="tab"
@@ -505,7 +516,7 @@ export function AccountsModal({
                 className={`accounts-filter-chip ${filterAgent === "all" ? "active" : ""}`}
                 onClick={() => setFilterAgent("all")}
               >
-                All ({sortedAccounts.length})
+                {t("common.all")} ({sortedAccounts.length})
               </button>
               {agents.map((agent) => {
                 const count = sortedAccounts.filter((a) => a.agentId === agent.id).length;
@@ -532,16 +543,13 @@ export function AccountsModal({
           {filteredAccounts.length === 0 ? (
             <div className="accounts-empty-state">
               <KeyRoundIcon size={22} />
-              <strong>No BYOS accounts registered</strong>
-              <p>
-                Add multiple CLI subscription profiles so <code>ollied</code> can keep isolated HOME
-                directories and rotate automatically on 429 rate limits.
-              </p>
+              <strong>{t("accounts.emptyTitle")}</strong>
+              <p>{t("accounts.emptyDesc")}</p>
             </div>
           ) : (
             <div className="accounts-list">
               {filteredAccounts.map((acc) => {
-                const statusMeta = getStatusMeta(acc, nowMs);
+                const statusMeta = getStatusMeta(acc, nowMs, t);
                 const isRowBusy = busyAccountId === acc.accountId;
                 const isConfirmingDelete = confirmDeleteId === acc.accountId;
                 const isDisabled = acc.status === "disabled";
@@ -561,7 +569,10 @@ export function AccountsModal({
                         <div className="account-card-identity">
                           <div className="account-card-title-row">
                             <strong className="account-card-label">{acc.label}</strong>
-                            <span className="account-priority-badge" title="Scheduling priority">
+                            <span
+                              className="account-priority-badge"
+                              title={t("accounts.priorityTitle")}
+                            >
                               P{acc.priority}
                             </span>
                             <span className={`account-status-badge tone-${statusMeta.tone}`}>
@@ -585,7 +596,11 @@ export function AccountsModal({
                       {acc.status === "cooldown" && acc.cooldownUntil && (
                         <div className="account-cooldown-note">
                           <ClockIcon size={11} />
-                          <span>Reset at {new Date(acc.cooldownUntil).toLocaleString()}</span>
+                          <span>
+                            {t("accounts.resetAt", {
+                              time: new Date(acc.cooldownUntil).toLocaleString(),
+                            })}
+                          </span>
                         </div>
                       )}
                       {probeMap[acc.accountId] && (
@@ -593,7 +608,9 @@ export function AccountsModal({
                           className={`account-probe-note ${probeMap[acc.accountId]!.authenticated ? "is-ok" : "is-missing"}`}
                         >
                           <span>
-                            {probeMap[acc.accountId]!.authenticated ? "✓ Auth ready:" : "✗ Not signed in:"}{" "}
+                            {probeMap[acc.accountId]!.authenticated
+                              ? t("accounts.authReady")
+                              : t("accounts.notSignedIn")}{" "}
                             {probeMap[acc.accountId]!.detail}
                           </span>
                         </div>
@@ -609,7 +626,7 @@ export function AccountsModal({
                             disabled={busy}
                             onClick={() => void handleConfirmDelete(acc.accountId)}
                           >
-                            {isRowBusy ? "…" : "Confirm"}
+                            {isRowBusy ? "…" : t("common.confirm")}
                           </button>
                           <button
                             type="button"
@@ -617,7 +634,7 @@ export function AccountsModal({
                             disabled={busy}
                             onClick={() => setConfirmDeleteId(null)}
                           >
-                            Cancel
+                            {t("common.cancel")}
                           </button>
                         </div>
                       ) : (
@@ -628,20 +645,24 @@ export function AccountsModal({
                             disabled={busy}
                             title={
                               onLaunchAccountLogin
-                                ? `Launch isolated terminal to sign in ${acc.label}`
-                                : `Copy 'ollie accounts login ${acc.accountId}'`
+                                ? `${t("accounts.login")} · ${acc.label}`
+                                : `ollie accounts login ${acc.accountId}`
                             }
                             onClick={() => void handleLoginClick(acc)}
                           >
                             {loginHintId === acc.accountId ? (
                               <>
                                 <CheckIcon size={12} />
-                                <span>{onLaunchAccountLogin ? "Launched" : "Copied CLI"}</span>
+                                <span>
+                                  {onLaunchAccountLogin
+                                    ? t("accounts.launched")
+                                    : t("accounts.copiedCli")}
+                                </span>
                               </>
                             ) : (
                               <>
                                 <TerminalIcon size={12} />
-                                <span>Login</span>
+                                <span>{t("accounts.login")}</span>
                               </>
                             )}
                           </button>
@@ -650,11 +671,11 @@ export function AccountsModal({
                               type="button"
                               className="btn btn-secondary account-action-btn"
                               disabled={busy}
-                              title="Mark account healthy and clear cooldown"
+                              title={t("accounts.resetTitle")}
                               onClick={() => void handleClearCooldown(acc)}
                             >
                               <RefreshCwIcon size={12} />
-                              <span>Reset</span>
+                              <span>{t("accounts.reset")}</span>
                             </button>
                           )}
                           <button
@@ -663,14 +684,18 @@ export function AccountsModal({
                             disabled={busy}
                             onClick={() => void handleToggleEnabled(acc)}
                           >
-                            {isRowBusy ? "…" : isDisabled ? "Enable" : "Disable"}
+                            {isRowBusy
+                              ? "…"
+                              : isDisabled
+                                ? t("accounts.enable")
+                                : t("accounts.disable")}
                           </button>
                           <button
                             type="button"
                             className="btn btn-icon account-delete-icon-btn"
                             disabled={busy}
-                            title={`Remove ${acc.label}`}
-                            aria-label={`Remove ${acc.label}`}
+                            title={t("accounts.remove", { label: acc.label })}
+                            aria-label={t("accounts.remove", { label: acc.label })}
                             onClick={() => setConfirmDeleteId(acc.accountId)}
                           >
                             <Trash2Icon size={13} />
@@ -692,9 +717,7 @@ export function AccountsModal({
         </div>
 
         <footer className="directory-dialog-footer">
-          <span className="accounts-footer-hint">
-            Daemon auto-creates isolated HOME directories and rotates on 429 rate limits.
-          </span>
+          <span className="accounts-footer-hint">{t("accounts.footerHint")}</span>
           <div className="directory-footer-actions">
             <button
               type="button"
@@ -702,7 +725,7 @@ export function AccountsModal({
               disabled={busy}
               onClick={onClose}
             >
-              Done
+              {t("common.done")}
             </button>
           </div>
         </footer>

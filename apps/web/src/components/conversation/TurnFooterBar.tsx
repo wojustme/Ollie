@@ -40,12 +40,12 @@ import {
   WrenchIcon,
   XIcon,
 } from "../icons/Icons.tsx";
+import { formatLocalizedDuration, useI18n } from "../../i18n/index.tsx";
 import {
   computeElapsedMs,
   copyTextToClipboard,
   formatCompactTokens,
   formatContextPercent,
-  formatDurationZh,
   useAnchoredFloat,
 } from "./turnFormatters.ts";
 
@@ -84,6 +84,7 @@ export function TurnFooterBar({
   onRollback,
   onRetry,
 }: TurnFooterBarProps) {
+  const { locale, t } = useI18n();
   const [copied, setCopied] = useState(false);
   const [contextOpen, setContextOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -185,7 +186,9 @@ export function TurnFooterBar({
     return computeElapsedMs(startedAt, completedAt);
   }, [completedAt, startedAt, usage]);
 
-  const durationLabel = resolvedDurationMs ? formatDurationZh(resolvedDurationMs) : "";
+  const durationLabel = resolvedDurationMs
+    ? formatLocalizedDuration(resolvedDurationMs, locale)
+    : "";
 
   const totalTokens = usage ? usage.inputTokens + usage.outputTokens : 0;
   const hasUsageTokens = Boolean(
@@ -199,16 +202,21 @@ export function TurnFooterBar({
 
   const tokenTooltip = useMemo(() => {
     if (!usage || !hasUsageTokens) return undefined;
-    const cachedPart =
+    const parts = [
+      t("footer.input", { count: usage.inputTokens.toLocaleString() }),
       usage.cachedInputTokens > 0
-        ? `（含缓存 ${usage.cachedInputTokens.toLocaleString()}）`
-        : "";
-    const ctxPart =
+        ? t("footer.cached", { count: usage.cachedInputTokens.toLocaleString() })
+        : null,
+      t("footer.output", { count: usage.outputTokens.toLocaleString() }),
+      t("footer.total", { count: totalTokens.toLocaleString() }),
       usage.contextWindow && usage.contextWindow > 0
-        ? ` · 窗口 ${formatCompactTokens(usage.contextWindow)}`
-        : "";
-    return `输入 ${usage.inputTokens.toLocaleString()}${cachedPart} · 输出 ${usage.outputTokens.toLocaleString()} · 合计 ${totalTokens.toLocaleString()} tokens${ctxPart}`;
-  }, [hasUsageTokens, totalTokens, usage]);
+        ? t("footer.contextPct", {
+            pct: `${formatCompactTokens(usage.contextWindow)} (${contextPctLabel ?? "0%"})`,
+          })
+        : null,
+    ].filter(Boolean);
+    return parts.join(" · ");
+  }, [contextPctLabel, hasUsageTokens, t, totalTokens, usage]);
 
   const showRetryInline =
     Boolean(onRetry) &&
@@ -252,7 +260,7 @@ export function TurnFooterBar({
           onClick={() => void handleCopy()}
         >
           {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-          <span>{copied ? "已复制" : "复制回复"}</span>
+          <span>{copied ? t("footer.copied") : t("footer.copyReply")}</span>
         </button>
 
         {showRetryInline && onRetry && (
@@ -262,7 +270,7 @@ export function TurnFooterBar({
             onClick={onRetry}
           >
             <RotateCcwIcon size={13} />
-            <span>重试</span>
+            <span>{t("footer.retry")}</span>
           </button>
         )}
       </div>
@@ -271,26 +279,28 @@ export function TurnFooterBar({
         {(durationLabel || hasUsageTokens) && (
           <div className="turn-footer-metrics">
             {durationLabel && (
-              <span className="turn-footer-duration">耗时 {durationLabel}</span>
+              <span className="turn-footer-duration">
+                {t("footer.elapsed", { duration: durationLabel })}
+              </span>
             )}
 
             {hasUsageTokens && usage && (
               <span className="turn-footer-tokens" title={tokenTooltip}>
-                <span>输入 {formatCompactTokens(usage.inputTokens)}</span>
+                <span>{t("footer.input", { count: formatCompactTokens(usage.inputTokens) })}</span>
                 {usage.cachedInputTokens > 0 && (
                   <span className="turn-footer-cached">
-                    (缓存 {formatCompactTokens(usage.cachedInputTokens)})
+                    {t("footer.cached", { count: formatCompactTokens(usage.cachedInputTokens) })}
                   </span>
                 )}
                 <span className="turn-footer-dot" aria-hidden="true">
                   ·
                 </span>
-                <span>输出 {formatCompactTokens(usage.outputTokens)}</span>
+                <span>{t("footer.output", { count: formatCompactTokens(usage.outputTokens) })}</span>
                 <span className="turn-footer-dot" aria-hidden="true">
                   ·
                 </span>
                 <strong className="turn-footer-total">
-                  合计 {formatCompactTokens(totalTokens)} tokens
+                  {t("footer.total", { count: formatCompactTokens(totalTokens) })}
                 </strong>
                 {contextPctLabel && (
                   <>
@@ -298,7 +308,7 @@ export function TurnFooterBar({
                       ·
                     </span>
                     <span className="turn-footer-context-pct">
-                      上下文 {contextPctLabel}
+                      {t("footer.contextPct", { pct: contextPctLabel })}
                     </span>
                   </>
                 )}
@@ -321,7 +331,7 @@ export function TurnFooterBar({
               setContextOpen((prev) => !prev);
             }}
           >
-            <span>上下文</span>
+            <span>{t("footer.contextBtn")}</span>
             <ArrowUpRightIcon size={13} />
           </button>
 
@@ -333,8 +343,8 @@ export function TurnFooterBar({
             aria-haspopup="menu"
             aria-expanded={menuOpen}
             aria-controls={menuOpen ? menuId : undefined}
-            aria-label="更多本轮操作"
-            title="更多本轮操作"
+            aria-label={t("footer.moreActions")}
+            title={t("footer.moreActions")}
             onClick={() => {
               setContextOpen(false);
               setMenuOpen((prev) => !prev);
@@ -351,13 +361,13 @@ export function TurnFooterBar({
             ref={contextPopoverRef}
             id={contextDialogId}
             role="dialog"
-            aria-label="本轮上下文详情"
+            aria-label={t("footer.contextTitle")}
             className="turn-context-popover"
             style={contextPopoverStyle}
           >
             <header className="turn-context-heading">
               <div className="turn-context-heading-main">
-                <strong>本轮上下文</strong>
+                <strong>{t("footer.contextTitle")}</strong>
                 <span
                   className={`turn-context-mode-pill ${
                     executionMode === "native_resume" ? "is-native" : "is-replay"
@@ -371,7 +381,7 @@ export function TurnFooterBar({
               <button
                 type="button"
                 className="turn-context-close"
-                aria-label="关闭上下文详情"
+                aria-label={t("footer.contextClose")}
                 onClick={() => setContextOpen(false)}
               >
                 <XIcon size={14} />
@@ -382,12 +392,12 @@ export function TurnFooterBar({
               <div className="turn-context-kv-grid">
                 <div className="turn-context-kv">
                   <span>
-                    <CpuIcon size={12} /> 模型配置
+                    <CpuIcon size={12} /> {t("footer.modelConfig")}
                   </span>
                   <code>
                     {[
-                      modelId && modelId !== "default" ? modelId : "default",
-                      reasoningEffort ? `推理 ${reasoningEffort}` : null,
+                      modelId && modelId !== "default" ? modelId : t("conv.defaultModel"),
+                      reasoningEffort ? t("conv.reasoning", { effort: reasoningEffort }) : null,
                       agentMode && agentMode !== "default" ? agentMode : null,
                     ]
                       .filter(Boolean)
@@ -397,7 +407,7 @@ export function TurnFooterBar({
                 {durationLabel && (
                   <div className="turn-context-kv">
                     <span>
-                      <ClockIcon size={12} /> 耗时
+                      <ClockIcon size={12} /> {t("footer.elapsedLabel")}
                     </span>
                     <strong>{durationLabel}</strong>
                   </div>
@@ -407,21 +417,21 @@ export function TurnFooterBar({
               {usage && (
                 <div className="turn-context-usage-card">
                   <div className="turn-context-usage-row">
-                    <span>输入 Tokens</span>
+                    <span>{t("footer.inputTokens")}</span>
                     <strong>{usage.inputTokens.toLocaleString()}</strong>
                   </div>
                   {usage.cachedInputTokens > 0 && (
                     <div className="turn-context-usage-row">
-                      <span>命中缓存</span>
+                      <span>{t("footer.cachedTokens")}</span>
                       <strong>{usage.cachedInputTokens.toLocaleString()}</strong>
                     </div>
                   )}
                   <div className="turn-context-usage-row">
-                    <span>输出 Tokens</span>
+                    <span>{t("footer.outputTokens")}</span>
                     <strong>{usage.outputTokens.toLocaleString()}</strong>
                   </div>
                   <div className="turn-context-usage-row is-total">
-                    <span>合计消耗</span>
+                    <span>{t("footer.totalUsage")}</span>
                     <strong>
                       {totalTokens.toLocaleString()} tokens
                       {usage.contextWindow && usage.contextWindow > 0
@@ -436,10 +446,12 @@ export function TurnFooterBar({
                 <div className="turn-context-section">
                   <div className="turn-context-section-head">
                     <ArchiveIcon size={13} />
-                    <span>L1 压缩检查点</span>
+                    <span>{t("footer.l1Checkpoint")}</span>
                     <span className="turn-context-badge">
-                      覆盖 {activeCheckpoint.coveredTurnCount} 轮 · 节省{" "}
-                      {formatCompactTokens(activeCheckpoint.savedTokens)}
+                      {t("footer.l1Coverage", {
+                        turns: activeCheckpoint.coveredTurnCount,
+                        tokens: formatCompactTokens(activeCheckpoint.savedTokens),
+                      })}
                     </span>
                   </div>
                   <div className="turn-context-checkpoint-body">
@@ -455,12 +467,14 @@ export function TurnFooterBar({
                   <div className="turn-context-section">
                     <div className="turn-context-section-head">
                       <WrenchIcon size={13} />
-                      <span>本轮文件与命令足迹</span>
+                      <span>{t("footer.turnFootprint")}</span>
                     </div>
 
                     {footprint.filesChanged.length > 0 && (
                       <div className="turn-context-sublist">
-                        <span className="turn-context-sublabel">变更文件</span>
+                        <span className="turn-context-sublabel">
+                          {t("footprint.sectionChanged")}
+                        </span>
                         {footprint.filesChanged.map((f) => (
                           <div key={f.path} className="turn-context-file-row">
                             <code>{f.path}</code>
@@ -475,7 +489,9 @@ export function TurnFooterBar({
 
                     {footprint.filesRead.length > 0 && (
                       <div className="turn-context-sublist">
-                        <span className="turn-context-sublabel">读取文件</span>
+                        <span className="turn-context-sublabel">
+                          {t("footprint.sectionRead")}
+                        </span>
                         <div className="turn-footprint-chips">
                           {footprint.filesRead.map((p) => (
                             <span key={p} className="turn-footprint-file">
@@ -488,7 +504,9 @@ export function TurnFooterBar({
 
                     {footprint.commandsRun.length > 0 && (
                       <div className="turn-context-sublist">
-                        <span className="turn-context-sublabel">执行命令</span>
+                        <span className="turn-context-sublabel">
+                          {t("footprint.sectionCommands")}
+                        </span>
                         {footprint.commandsRun.map((c, idx) => (
                           <div key={`${c.command}-${idx}`} className="turn-footprint-cmd">
                             <TerminalIcon size={12} />
@@ -515,7 +533,7 @@ export function TurnFooterBar({
             ref={menuPopoverRef}
             id={menuId}
             role="menu"
-            aria-label="本轮更多操作"
+            aria-label={t("footer.moreActions")}
             className="turn-more-menu"
             style={menuPopoverStyle}
           >
@@ -530,7 +548,7 @@ export function TurnFooterBar({
                 }}
               >
                 <RotateCcwIcon size={13} />
-                <span>回滚到此轮</span>
+                <span>{t("footer.rollbackToTurn")}</span>
               </button>
             )}
 
@@ -545,7 +563,7 @@ export function TurnFooterBar({
                 }}
               >
                 <RefreshCwIcon size={13} />
-                <span>重试此轮</span>
+                <span>{t("footer.retryTurn")}</span>
               </button>
             )}
 
@@ -560,7 +578,7 @@ export function TurnFooterBar({
               }}
             >
               <CopyIcon size={13} />
-              <span>复制回复</span>
+              <span>{t("footer.copyReply")}</span>
             </button>
           </div>,
           document.body,

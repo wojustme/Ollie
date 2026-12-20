@@ -1,10 +1,12 @@
 /**
  * @file 自定义本地 ACP / Stdio Agent 注册与管理弹窗（CustomAgentsModal）。
  */
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AgentProtocolKind, CustomAgentConfig } from "@ollie/contracts";
+import { useI18n } from "../../i18n/index.tsx";
 import { PlusIcon, TerminalIcon, Trash2Icon, XIcon } from "../icons/Icons.tsx";
+import { UiSelect, type UiSelectOption } from "../primitives/UiSelect.tsx";
 
 export interface CustomAgentsModalProps {
   open: boolean;
@@ -23,6 +25,7 @@ export function CustomAgentsModal({
   onRegister,
   onRemove,
 }: CustomAgentsModalProps) {
+  const { t } = useI18n();
   const headingId = useId();
   const [agentId, setAgentId] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -31,17 +34,37 @@ export function CustomAgentsModal({
   const [envKeysText, setEnvKeysText] = useState("");
   const [error, setError] = useState<string | null>(null);
 
+  const protocolOptions = useMemo<readonly UiSelectOption[]>(
+    () => [
+      {
+        value: "acp",
+        label: t("customAgents.protocolAcp"),
+        description: t("customAgents.protocolAcpDesc"),
+        badge: { label: t("customAgents.protocolRecommended"), tone: "success" },
+      },
+      {
+        value: "generic-stdio",
+        label: t("customAgents.protocolStdio"),
+        description: t("customAgents.protocolStdioDesc"),
+      },
+    ],
+    [t],
+  );
+
   useEffect(() => {
     if (!open) return;
     setError(null);
+    // Escape 关闭弹窗（避让 z-index 120 的内层 UiSelect 下拉菜单）
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (document.querySelector('[data-ui-select-menu="true"]')) return;
+      if (!busy) {
         e.preventDefault();
         onClose();
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
   }, [open, busy, onClose]);
 
   if (!open) return null;
@@ -54,11 +77,11 @@ export function CustomAgentsModal({
       .split(/\s+/)
       .filter(Boolean);
     if (!/^[a-z][a-z0-9-]*$/.test(id)) {
-      setError("Agent ID must start with a lowercase letter and contain only a-z, 0-9, or '-'.");
+      setError(t("customAgents.errId"));
       return;
     }
     if (command.length === 0) {
-      setError("Command is required (e.g. `opencode acp`).");
+      setError(t("customAgents.errCmd"));
       return;
     }
     const envAllowlist = envKeysText
@@ -94,10 +117,16 @@ export function CustomAgentsModal({
       <section className="project-modal accounts-modal" role="dialog" aria-modal="true" aria-labelledby={headingId}>
         <header className="directory-dialog-heading">
           <div>
-            <span className="directory-dialog-eyebrow">CUSTOM LOCAL AGENTS</span>
-            <h2 id={headingId}>ACP &amp; Stdio CLI Agents</h2>
+            <span className="directory-dialog-eyebrow">{t("customAgents.eyebrow")}</span>
+            <h2 id={headingId}>{t("customAgents.title")}</h2>
           </div>
-          <button type="button" className="directory-dialog-close" disabled={busy} onClick={onClose}>
+          <button
+            type="button"
+            className="directory-dialog-close"
+            aria-label={t("common.close")}
+            disabled={busy}
+            onClick={onClose}
+          >
             <XIcon size={17} />
           </button>
         </header>
@@ -106,11 +135,11 @@ export function CustomAgentsModal({
           <form className="accounts-register-card" onSubmit={(e) => void handleSubmit(e)}>
             <div className="accounts-register-title">
               <TerminalIcon size={14} />
-              <span>Register Custom Local CLI Agent</span>
+              <span>{t("customAgents.registerTitle")}</span>
             </div>
             <div className="project-settings-grid">
               <label className="project-config-field">
-                <span className="project-config-label">Agent ID</span>
+                <span className="project-config-label">{t("customAgents.agentId")}</span>
                 <input
                   type="text"
                   className="project-config-input project-settings-mono"
@@ -121,7 +150,7 @@ export function CustomAgentsModal({
                 />
               </label>
               <label className="project-config-field">
-                <span className="project-config-label">Display Name</span>
+                <span className="project-config-label">{t("customAgents.displayName")}</span>
                 <input
                   type="text"
                   className="project-config-input"
@@ -131,20 +160,24 @@ export function CustomAgentsModal({
                   onChange={(e) => setDisplayName(e.target.value)}
                 />
               </label>
-              <label className="project-config-field">
-                <span className="project-config-label">Protocol</span>
-                <select
-                  className="project-config-input"
+              <div className="project-config-field">
+                <span className="project-config-label">{t("customAgents.protocol")}</span>
+                <UiSelect
+                  label={t("customAgents.protocol")}
                   value={protocol}
+                  options={protocolOptions}
                   disabled={busy}
-                  onChange={(e) => setProtocol(e.target.value as AgentProtocolKind)}
-                >
-                  <option value="acp">ACP v1 (Recommended)</option>
-                  <option value="generic-stdio">Generic JSON-RPC Stdio</option>
-                </select>
-              </label>
+                  size="compact"
+                  side="bottom"
+                  onValueChange={(next) => {
+                    if (next === "acp" || next === "generic-stdio") {
+                      setProtocol(next);
+                    }
+                  }}
+                />
+              </div>
               <label className="project-config-field">
-                <span className="project-config-label">Env Allowlist (optional)</span>
+                <span className="project-config-label">{t("customAgents.envAllowlist")}</span>
                 <input
                   type="text"
                   className="project-config-input project-settings-mono"
@@ -156,7 +189,7 @@ export function CustomAgentsModal({
               </label>
             </div>
             <label className="project-config-field">
-              <span className="project-config-label">Command (argv)</span>
+              <span className="project-config-label">{t("customAgents.command")}</span>
               <input
                 type="text"
                 className="project-config-input project-settings-mono"
@@ -170,7 +203,7 @@ export function CustomAgentsModal({
             <div className="accounts-register-actions">
               <button type="submit" className="btn btn-primary" disabled={busy}>
                 <PlusIcon size={13} />
-                <span>Register Agent</span>
+                <span>{t("customAgents.registerBtn")}</span>
               </button>
             </div>
           </form>
@@ -178,8 +211,8 @@ export function CustomAgentsModal({
           {customAgents.length === 0 ? (
             <div className="accounts-empty-state">
               <TerminalIcon size={20} />
-              <strong>No custom agents registered</strong>
-              <p>Add any ACP-compatible local CLI above or under <code>[agents.&lt;id&gt;]</code> in <code>~/.ollie/config.toml</code>.</p>
+              <strong>{t("customAgents.emptyTitle")}</strong>
+              <p>{t("customAgents.emptyDesc")}</p>
             </div>
           ) : (
             <div className="accounts-list">
@@ -201,7 +234,7 @@ export function CustomAgentsModal({
                       type="button"
                       className="btn btn-icon account-delete-icon-btn"
                       disabled={busy}
-                      title={`Remove ${cfg.displayName}`}
+                      title={t("customAgents.remove", { name: cfg.displayName })}
                       onClick={() => void onRemove(cfg.agentId)}
                     >
                       <Trash2Icon size={13} />
@@ -214,9 +247,9 @@ export function CustomAgentsModal({
         </div>
 
         <footer className="directory-dialog-footer">
-          <span className="accounts-footer-hint">Registered custom agents appear immediately in the Agent selector.</span>
+          <span className="accounts-footer-hint">{t("customAgents.footerHint")}</span>
           <button type="button" className="btn btn-secondary" disabled={busy} onClick={onClose}>
-            Done
+            {t("common.done")}
           </button>
         </footer>
       </section>

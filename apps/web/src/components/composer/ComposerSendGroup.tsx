@@ -6,7 +6,8 @@
  *   允许用户在不丢失已输入引导文本的情况下随时中止当前回合；
  * - 提供 `useSendShortcut` Hook 将用户快捷键偏好持久化到 `localStorage`。
  */
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
+import { useI18n } from "../../i18n/index.tsx";
 import { SquareIcon } from "../icons/Icons.tsx";
 import { UiSelect, type UiSelectOption } from "../primitives/UiSelect.tsx";
 
@@ -55,20 +56,6 @@ export function useSendShortcut(): [SendShortcut, (next: SendShortcut) => void] 
   return [shortcut, setShortcut];
 }
 
-const SHORTCUT_OPTIONS: readonly UiSelectOption[] = [
-  {
-    value: "mod-enter",
-    label: "⌘↵ / Ctrl+Enter to send",
-    description: "Enter inserts a newline",
-  },
-  {
-    value: "enter",
-    label: "↵ Enter to send",
-    description: "Shift+Enter inserts a newline",
-  },
-];
-
-/** 发送分体按钮组（运行态附带 Stop 中止按钮） */
 export function ComposerSendGroup({
   label,
   disabled = false,
@@ -79,6 +66,23 @@ export function ComposerSendGroup({
   onSubmit,
   onStop,
 }: ComposerSendGroupProps) {
+  const { t } = useI18n();
+  const shortcutOptions = useMemo<readonly UiSelectOption[]>(
+    () => [
+      {
+        value: "mod-enter",
+        label: t("composer.shortcutModEnter"),
+        description: t("composer.shortcutModEnterDesc"),
+      },
+      {
+        value: "enter",
+        label: t("composer.shortcutEnter"),
+        description: t("composer.shortcutEnterDesc"),
+      },
+    ],
+    [t],
+  );
+
   return (
     <div className="composer-send-wrap">
       {isRunning && onStop && (
@@ -87,11 +91,11 @@ export function ComposerSendGroup({
           className="btn composer-stop-btn"
           disabled={stopping}
           onClick={onStop}
-          aria-label="Stop running turn"
-          title="Stop running turn"
+          aria-label={t("composer.stopTitle")}
+          title={t("composer.stopTitle")}
         >
           <SquareIcon size={11} fill="currentColor" strokeWidth={1.6} />
-          <span>{stopping ? "Stopping…" : "Stop"}</span>
+          <span>{stopping ? t("composer.stopping") : t("composer.stop")}</span>
         </button>
       )}
 
@@ -112,10 +116,10 @@ export function ComposerSendGroup({
         </button>
 
         <UiSelect
-          label="Send shortcut"
-          ariaLabel="Choose send keyboard shortcut"
+          label={t("composer.shortcutPickerLabel")}
+          ariaLabel={t("composer.shortcutPickerAria")}
           value={shortcut}
-          options={SHORTCUT_OPTIONS}
+          options={shortcutOptions}
           onValueChange={(next) => {
             if (next === "enter" || next === "mod-enter") {
               onShortcutChange(next);

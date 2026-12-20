@@ -22,6 +22,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { useI18n } from "../../i18n/index.tsx";
 
 export type UiSelectBadgeTone = "success" | "warning" | "danger" | "muted";
 
@@ -106,7 +107,7 @@ export function UiSelect({
   value,
   onValueChange,
   options,
-  placeholder = "Select...",
+  placeholder,
   disabled = false,
   size = "default",
   side = "bottom",
@@ -116,6 +117,8 @@ export function UiSelect({
   hideValue = false,
   ariaLabel,
 }: UiSelectProps) {
+  const { t } = useI18n();
+  const resolvedPlaceholder = placeholder ?? t("common.selectPlaceholder");
   const [open, setOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const [position, setPosition] = useState<MenuPosition | null>(null);
@@ -380,7 +383,7 @@ export function UiSelect({
               <span className="ui-select-prefix">{selectedOption.prefix}</span>
             )}
             <span className={`ui-select-value${!selectedOption ? " is-placeholder" : ""}`}>
-              {selectedOption?.label ?? (value || placeholder)}
+              {selectedOption?.label ?? (value || resolvedPlaceholder)}
             </span>
           </span>
         )}
@@ -417,7 +420,7 @@ export function UiSelect({
           >
             <div className="ui-select-viewport">
               {options.length === 0 ? (
-                <div className="ui-dropdown-empty">No options available</div>
+                <div className="ui-dropdown-empty">{t("common.noOptions")}</div>
               ) : (
                 options.map((opt, index) => {
                   const isSelected = opt.value === value;
