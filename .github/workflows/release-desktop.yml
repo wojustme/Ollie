@@ -104,7 +104,7 @@ jobs:
   build-macos:
     name: Build macOS DMGs (Apple Silicon + Intel)
     needs: [prepare]
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 55
     env:
       CARGO_TERM_COLOR: always
@@ -136,7 +136,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-macos-universal
+          key: release-macos-15-intel
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -232,6 +232,21 @@ jobs:
             echo "Verified Mach-O binary: $main_bin ($archs)"
             if [[ " $archs " != *" ${lipo_arch} "* ]]; then
               echo "::error::Expected architecture ${lipo_arch}, got: ${archs}"
+              exit 1
+            fi
+
+            local minos
+            minos=$(otool -l "$main_bin" | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')
+            echo "Verified macOS minimum version (minos): ${minos:-unknown}"
+            if [[ -z "$minos" ]]; then
+              echo "::error::Failed to read LC_BUILD_VERSION minos from $main_bin"
+              exit 1
+            fi
+            local major minor
+            IFS=. read -r major minor _ <<< "$minos"
+            minor="${minor:-0}"
+            if (( major > 13 || (major == 13 && minor > 5) )); then
+              echo "::error::Binary requires macOS ${minos}, exceeding target 13.5 (must run on macOS 13.7.8+)"
               exit 1
             fi
 

@@ -25,11 +25,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS Apple Silicon + Intel cross-check
-            runner: macos-15
-            cache-key: macos-arm64-x64
-            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
-            cross-check-target: x86_64-apple-darwin
+          - label: macOS Intel + Apple Silicon cross-check
+            runner: macos-15-intel
+            cache-key: macos-15-intel-x64-arm64
+            rust-targets: x86_64-apple-darwin,aarch64-apple-darwin
+            cross-check-target: aarch64-apple-darwin
             macosx-deployment-target: '13.5'
           - label: Windows 11 x64
             runner: windows-latest
@@ -101,7 +101,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx-deployment-target }}
         run: cargo test --workspace
 
-      - name: Cross-check macOS Intel (x86_64-apple-darwin)
+      - name: Cross-check macOS (${{ matrix.cross-check-target }})
         if: matrix.cross-check-target != ''
         env:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx-deployment-target }}
