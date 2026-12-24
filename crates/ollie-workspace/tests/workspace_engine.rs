@@ -19,6 +19,9 @@ async fn init_test_repo(dir: &Path) {
     run_git(dir, &["config", "commit.gpgsign", "false"])
         .await
         .unwrap();
+    run_git(dir, &["config", "core.autocrlf", "false"])
+        .await
+        .unwrap();
 }
 
 async fn commit_file(dir: &Path, rel_path: &str, content: &str, msg: &str) -> String {

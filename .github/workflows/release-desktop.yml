@@ -65,7 +65,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Checkout target commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.resolve.outputs.ref }}
 
@@ -102,62 +102,49 @@ jobs:
           echo "Verified release version: $version (tag=${TAG:-none})"
 
   build-macos:
-    name: Build macOS DMG (${{ matrix.label }})
+    name: Build macOS DMGs (Apple Silicon + Intel)
     needs: [prepare]
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 55
     env:
       CARGO_TERM_COLOR: always
       MACOSX_DEPLOYMENT_TARGET: '13.5'
       VERSION: ${{ needs.prepare.outputs.version }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Apple Silicon (arm64)
-            target: aarch64-apple-darwin
-            arch: aarch64
-            lipo_arch: arm64
-          - label: Intel (x64)
-            target: x86_64-apple-darwin
-            arch: x64
-            lipo_arch: x86_64
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.ref }}
 
       - name: Setup pnpm 10
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: '10'
 
       - name: Setup Node.js 22 (Vite build only)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'pnpm'
 
-      - name: Setup Rust stable
+      - name: Setup Rust stable (arm64 + x64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-macos-universal
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build Tauri v2 macOS DMG
+      - name: Build & verify macOS DMGs (aarch64 + x64)
         shell: bash
         env:
           CI: true
-          TARGET_TRIPLE: ${{ matrix.target }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -169,6 +156,7 @@ jobs:
           APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
 
           # Unset blank secret env vars so unsigned/ad-hoc builds succeed cleanly.
           for var in \
@@ -218,56 +206,52 @@ jobs:
             export APPLE_SIGNING_IDENTITY="-"
           fi
 
-          rm -rf "target/${TARGET_TRIPLE}/release/bundle"
-
-          pnpm exec tauri build \
-            --ci \
-            --bundles dmg \
-            --target "$TARGET_TRIPLE"
-
-      - name: Verify and stage macOS DMG
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          ARCH: ${{ matrix.arch }}
-          LIPO_ARCH: ${{ matrix.lipo_arch }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-
-          app_bundle="target/${TARGET}/release/bundle/macos/Ollie.app"
-          if [[ ! -d "$app_bundle" ]]; then
-            echo "::error::Expected macOS app bundle at $app_bundle"
-            exit 1
-          fi
-
-          main_bin=$(find "${app_bundle}/Contents/MacOS" -maxdepth 1 -type f -perm -111 | head -n 1)
-          if [[ -z "$main_bin" ]]; then
-            echo "::error::No executable binary found inside ${app_bundle}/Contents/MacOS"
-            exit 1
-          fi
-
-          archs=$(lipo -archs "$main_bin")
-          echo "Verified Mach-O binary: $main_bin ($archs)"
-          if [[ " $archs " != *" ${LIPO_ARCH} "* ]]; then
-            echo "::error::Expected architecture ${LIPO_ARCH}, got: ${archs}"
-            exit 1
-          fi
-
-          images=(target/"$TARGET"/release/bundle/dmg/*.dmg)
-          if [[ ${#images[@]} -ne 1 ]]; then
-            echo "::error::Expected exactly one DMG in target/${TARGET}/release/bundle/dmg, found ${#images[@]}"
-            exit 1
-          fi
-
           mkdir -p release-artifacts
-          cp "${images[0]}" "release-artifacts/Ollie_${VERSION}_macos_${ARCH}.dmg"
-          ls -lh "release-artifacts/Ollie_${VERSION}_macos_${ARCH}.dmg"
 
-      - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v4
+          build_arch() {
+            local target="$1"
+            local arch="$2"
+            local lipo_arch="$3"
+
+            echo "=== Building macOS DMG for ${target} (${arch}) ==="
+            rm -rf "target/${target}/release/bundle"
+
+            pnpm exec tauri build \
+              --ci \
+              --bundles app,dmg \
+              --target "$target"
+
+            local main_bin="target/${target}/release/ollie-desktop"
+            if [[ ! -x "$main_bin" ]]; then
+              echo "::error::Expected compiled executable at $main_bin"
+              exit 1
+            fi
+
+            local archs
+            archs=$(lipo -archs "$main_bin")
+            echo "Verified Mach-O binary: $main_bin ($archs)"
+            if [[ " $archs " != *" ${lipo_arch} "* ]]; then
+              echo "::error::Expected architecture ${lipo_arch}, got: ${archs}"
+              exit 1
+            fi
+
+            local images=(target/"$target"/release/bundle/dmg/*.dmg)
+            if [[ ${#images[@]} -ne 1 ]]; then
+              echo "::error::Expected exactly one DMG in target/${target}/release/bundle/dmg, found ${#images[@]}"
+              exit 1
+            fi
+
+            cp "${images[0]}" "release-artifacts/Ollie_${VERSION}_macos_${arch}.dmg"
+            ls -lh "release-artifacts/Ollie_${VERSION}_macos_${arch}.dmg"
+          }
+
+          build_arch "aarch64-apple-darwin" "aarch64" "arm64"
+          build_arch "x86_64-apple-darwin" "x64" "x86_64"
+
+      - name: Upload macOS DMG artifacts
+        uses: actions/upload-artifact@v7
         with:
-          name: ollie-desktop-macos-${{ matrix.arch }}
+          name: ollie-desktop-macos
           path: release-artifacts/*.dmg
           if-no-files-found: error
           retention-days: 14
@@ -283,17 +267,17 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.ref }}
 
       - name: Setup pnpm 10
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: '10'
 
       - name: Setup Node.js 22 (Vite build only)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'pnpm'
@@ -340,7 +324,7 @@ jobs:
           ls -lh "release-artifacts/Ollie_${VERSION}_windows_x64-setup.exe"
 
       - name: Upload Windows EXE installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ollie-desktop-windows-x64
           path: release-artifacts/*.exe
@@ -357,7 +341,7 @@ jobs:
       contents: write
     steps:
       - name: Download all platform installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: ollie-desktop-*
           path: release-assets
