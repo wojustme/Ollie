@@ -1,0 +1,1445 @@
+import type {
+  AgentDoctorItem,
+  AppSettings,
+  ApprovalDecision,
+  ApprovalRequest,
+  AttachmentRef,
+  BootstrapState,
+  ByosAccount,
+  CreateAccountInput,
+  CreateProjectInput,
+  CreateThreadInput,
+  CustomAgentConfig,
+  EngineEvent,
+  KeepAwakeMode,
+  LandWorktreeResult,
+  ProjectRecord,
+  QuestionRequest,
+  SearchHit,
+  SendMessageInput,
+  ThreadRecord,
+  TurnRecord,
+  UpdateProjectInput,
+  UpdateThreadInput,
+  WorktreeDiffResponse,
+} from "./types";
+
+type EventListener = (event: EngineEvent) => void;
+
+const listeners = new Set<EventListener>();
+const activeStreams = new Map<string, { cancelled: boolean; turnId: string }>();
+
+function emit(event: EngineEvent) {
+  for (const fn of listeners) {
+    fn(event);
+  }
+}
+
+function nowIso(offsetMs = 0): string {
+  return new Date(Date.now() + offsetMs).toISOString();
+}
+
+function uid(prefix: string): string {
+  return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+const sampleDiffPatchMain = `@@ -14,11 +14,19 @@ export function createEngine(opts: EngineOptions) {
+   const registry = new Map<string, AgentAdapter>();
+-  let activeTurn: string | null = null;
++  const activeTurns = new Map<string, RunningTurn>();
++  const deltaQueue = new DeltaCoalescer(16);
+ 
+   function dispatch(event: EngineEvent) {
+-    opts.onEvent(event);
++    if (event.type === "turn_delta") {
++      deltaQueue.enqueue(event);
++      return;
++    }
++    deltaQueue.flushNow(event.type === "turn_finished" ? event.turn.turnId : undefined);
++    opts.onEvent(event);
+   }
+ 
+   return {
+     registry,
+-    activeTurn,
++    activeTurns,
+     dispatch,
+   };
+ }`;
+
+const sampleDiffPatchSnapshot = `@@ -1,6 +1,22 @@
++use git2::{Repository, Oid};
++use anyhow::Result;
++
++pub fn create_hidden_snapshot(repo: &Repository, label: &str) -> Result<Oid> {
++    let mut index = repo.index()?;
++    index.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)?;
++    let tree_id = index.write_tree()?;
++    let tree = repo.find_tree(tree_id)?;
++    let sig = repo.signature()?;
++    let parent = repo.head()?.peel_to_commit()?;
++    let oid = repo.commit(
++        Some(&format!("refs/ollie/snapshots/{label}")),
++        &sig,
++        &sig,
++        &format!("ollie snapshot: {label}"),
++        &tree,
++        &[&parent],
++    )?;
++    Ok(oid)
++}`;
+
+const sampleDiffPatchRemoved = `@@ -1,9 +0,0 @@
+-// Legacy HTTP loopback bridge removed in native Tauri v2 architecture.
+-export async function pollLoopbackEvents(port: number) {
+-  const res = await fetch(\`http://127.0.0.1:\${port}/events\`);
+-  return res.json();
+-}`;
+
+interface PreviewDb {
+  settings: AppSettings;
+  keepAwakeActive: boolean;
+  projects: ProjectRecord[];
+  threads: ThreadRecord[];
+  turnsByThread: Record<string, TurnRecord[]>;
+  pendingApprovals: ApprovalRequest[];
+  pendingQuestions: QuestionRequest[];
+  accounts: ByosAccount[];
+  customAgents: CustomAgentConfig[];
+  doctorItems: AgentDoctorItem[];
+}
+
+function createInitialDb(): PreviewDb {
+  const proj1: ProjectRecord = {
+    projectId: "proj_ollie",
+    name: "ollie-desktop",
+    repoRootPath: "/Users/dev/workspace/ollie-desktop",
+    isGitRepo: true,
+    defaultBranch: "main",
+    defaultAgentId: "codex",
+    defaultModelId: "gpt-5.3-codex",
+    defaultExecutionMode: "supervised",
+    maxExecutionMode: "accept_edits",
+    worktreePolicy: "isolated_worktree",
+    systemPrompt: "Prefer clean Rust and strict TypeScript with zero warnings.",
+    createdAt: nowIso(-86400_000 * 5),
+    updatedAt: nowIso(-180_000),
+  };
+
+  const proj2: ProjectRecord = {
+    projectId: "proj_atlas",
+    name: "atlas-query-engine",
+    repoRootPath: "/Users/dev/workspace/atlas-query-engine",
+    isGitRepo: true,
+    defaultBranch: "main",
+    defaultAgentId: "claude",
+    defaultModelId: "claude-sonnet-4-5",
+    defaultExecutionMode: "accept_edits",
+    maxExecutionMode: null,
+    worktreePolicy: "isolated_worktree",
+    systemPrompt: null,
+    createdAt: nowIso(-86400_000 * 12),
+    updatedAt: nowIso(-3600_000 * 3),
+  };
+
+  const t1: ThreadRecord = {
+    threadId: "thr_perf",
+    projectId: proj1.projectId,
+    title: "60fps rAF delta coalescing & hidden-ref snapshots",
+    status: "awaiting_approval",
+    activeAgentId: "codex",
+    activeModelId: "gpt-5.3-codex",
+    reasoningEffort: "high",
+    executionMode: "supervised",
+    nativeSessionId: "sess_codex_91a8",
+    nativeSessionAgentId: "codex",
+    historyEpoch: 1,
+    pinned: true,
+    archived: false,
+    worktreePath: "/Users/dev/.ollie/worktrees/thr_perf",
+    worktreeBranch: "ollie/thr-perf-raf",
+    totalInputTokens: 28410,
+    totalOutputTokens: 6920,
+    createdAt: nowIso(-7200_000),
+    updatedAt: nowIso(-120_000),
+  };
+
+  const t2: ThreadRecord = {
+    threadId: "thr_claude_review",
+    projectId: proj1.projectId,
+    title: "Audit Fail-Closed approval gate state transitions",
+    status: "idle",
+    activeAgentId: "claude",
+    activeModelId: "claude-sonnet-4-5",
+    reasoningEffort: "medium",
+    executionMode: "plan",
+    nativeSessionId: "sess_claude_44c2",
+    nativeSessionAgentId: "claude",
+    historyEpoch: 1,
+    pinned: false,
+    archived: false,
+    worktreePath: "/Users/dev/.ollie/worktrees/thr_claude_review",
+    worktreeBranch: "ollie/thr-approval-audit",
+    totalInputTokens: 16200,
+    totalOutputTokens: 4310,
+    createdAt: nowIso(-14400_000),
+    updatedAt: nowIso(-900_000),
+  };
+
+  const t3: ThreadRecord = {
+    threadId: "thr_traex_sql",
+    projectId: proj2.projectId,
+    title: "Optimize SQLite FTS5 trigram tokenizer for CJK search",
+    status: "idle",
+    activeAgentId: "traex",
+    activeModelId: "traex-coder-pro",
+    reasoningEffort: "high",
+    executionMode: "accept_edits",
+    nativeSessionId: "sess_traex_781f",
+    nativeSessionAgentId: "traex",
+    historyEpoch: 2,
+    pinned: false,
+    archived: false,
+    worktreePath: "/Users/dev/.ollie/worktrees/thr_traex_sql",
+    worktreeBranch: "ollie/fts5-cjk",
+    totalInputTokens: 11850,
+    totalOutputTokens: 3180,
+    createdAt: nowIso(-86400_000),
+    updatedAt: nowIso(-3600_000 * 2),
+  };
+
+  const t4: ThreadRecord = {
+    threadId: "thr_ag_bench",
+    projectId: proj2.projectId,
+    title: "Benchmark parallel worktree creation on macOS APFS",
+    status: "idle",
+    activeAgentId: "antigravity",
+    activeModelId: "gemini-2.5-pro",
+    reasoningEffort: "medium",
+    executionMode: "auto",
+    nativeSessionId: "sess_ag_501d",
+    nativeSessionAgentId: "antigravity",
+    historyEpoch: 1,
+    pinned: false,
+    archived: false,
+    worktreePath: "/Users/dev/.ollie/worktrees/thr_ag_bench",
+    worktreeBranch: "ollie/apfs-clone",
+    totalInputTokens: 9400,
+    totalOutputTokens: 2540,
+    createdAt: nowIso(-86400_000 * 2),
+    updatedAt: nowIso(-3600_000 * 5),
+  };
+
+  const turnsT1: TurnRecord[] = [
+    {
+      turnId: "turn_1",
+      threadId: t1.threadId,
+      seq: 1,
+      agentId: "codex",
+      modelId: "gpt-5.3-codex",
+      reasoningEffort: "high",
+      executionMode: "supervised",
+      prompt:
+        "Design a requestAnimationFrame delta coalescer for `turn_delta` events and wire hidden-ref Git snapshots before/after each turn.",
+      attachments: [
+        {
+          attachmentId: "att_1",
+          name: "ipc-contract.md",
+          mimeType: "text/markdown",
+          path: "/Users/dev/workspace/ollie-desktop/docs/ipc-contract.md",
+          sizeBytes: 2480,
+        },
+      ],
+      steeringNotes: ["Ensure turn_finished flushes any buffered delta first."],
+      reasoningText:
+        "1. High-throughput LLM streams can emit 150-300 `turn_delta` events/sec.\n2. Updating React state per IPC frame wastes main-thread layout time.\n3. Accumulate deltas in a Map keyed by `turnId`, schedule a single `requestAnimationFrame` flush, and bypass/drop stale deltas immediately on `turn_finished`.",
+      toolCalls: [
+        {
+          callId: "tc_1",
+          name: "read_file",
+          kind: "read",
+          inputSummary: "src/ipc/types.ts (lines 1-404)",
+          outputPreview: "export type EngineEvent = | { type: 'turn_delta'; ... }",
+          status: "completed",
+          startedAt: nowIso(-600_000),
+          completedAt: nowIso(-598_000),
+        },
+        {
+          callId: "tc_2",
+          name: "edit_file",
+          kind: "edit",
+          inputSummary: "crates/ollie-git/src/snapshot.rs (+22/-0)",
+          outputPreview: "Created hidden ref helper `refs/ollie/snapshots/<label>`.",
+          status: "completed",
+          startedAt: nowIso(-590_000),
+          completedAt: nowIso(-584_000),
+        },
+      ],
+      planItems: [
+        { id: "p1", title: "Inspect EngineEvent payload contract", status: "completed" },
+        { id: "p2", title: "Implement rAF coalescer in external store", status: "completed" },
+        { id: "p3", title: "Verify zero dropped characters on turn_finished", status: "completed" },
+      ],
+      assistantText:
+        "I implemented the **rAF delta coalescing layer** and wired hidden-ref snapshots cleanly:\n\n" +
+        "### Key Changes\n" +
+        "- **Coalesced Streaming (`src/ipc/store.ts`)**: `turn_delta` chunks buffer in a lightweight `Map<turnId, DeltaBuffer>` and commit once per animation frame (~16.6ms).\n" +
+        "- **Ordering Guarantee**: When `turn_finished` arrives, any queued delta for that `turnId` is cleared before committing the canonical `TurnRecord`.\n" +
+        "- **Hidden Ref Snapshots (`crates/ollie-git/src/snapshot.rs`)**: Snapshots write to `refs/ollie/snapshots/*` without polluting user branches.\n\n" +
+        "```ts\nfunction scheduleDeltaFlush() {\n  if (rafHandle !== null) return;\n  rafHandle = requestAnimationFrame(() => {\n    rafHandle = null;\n    flushPendingDeltas();\n  });\n}\n```\n\n" +
+        "Next, I can run the workspace test suite and benchmark frame times if you approve the shell command below.",
+      status: "completed",
+      errorMessage: null,
+      preSnapshotRef: "refs/ollie/snapshots/t1-pre-8a2f",
+      postSnapshotRef: "refs/ollie/snapshots/t1-post-4c91",
+      footprint: {
+        filesRead: ["src/ipc/types.ts", "docs/ipc-contract.md"],
+        filesModified: ["src/ipc/store.ts", "crates/ollie-git/src/snapshot.rs"],
+        commandsRun: ["cargo check --workspace"],
+        summary: "Added rAF delta coalescing and hidden-ref Git snapshots",
+      },
+      usage: {
+        inputTokens: 15200,
+        outputTokens: 3810,
+        cacheReadTokens: 6400,
+        cacheWriteTokens: 1200,
+        totalCostUsd: 0.0412,
+      },
+      contextMode: "native_resume",
+      startedAt: nowIso(-610_000),
+      completedAt: nowIso(-570_000),
+    },
+    {
+      turnId: "turn_2",
+      threadId: t1.threadId,
+      seq: 2,
+      agentId: "claude",
+      modelId: "claude-sonnet-4-5",
+      reasoningEffort: "medium",
+      executionMode: "supervised",
+      prompt:
+        "Switch to Claude to double-check edge cases in snapshot revert and run the full integration check.",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText:
+        "Switching from Codex to Claude on the same thread triggers Replay Folded context handoff so prior tool footprints remain concise and deterministic.",
+      toolCalls: [
+        {
+          callId: "tc_3",
+          name: "grep_search",
+          kind: "search",
+          inputSummary: "revert_thread_to_turn across crates/",
+          outputPreview: "crates/ollie-git/src/worktree.rs:142: pub fn revert_to_ref(...)",
+          status: "completed",
+          startedAt: nowIso(-150_000),
+          completedAt: nowIso(-148_000),
+        },
+        {
+          callId: "tc_4",
+          name: "run_shell",
+          kind: "shell",
+          inputSummary: "cargo test --workspace && pnpm run build",
+          outputPreview: "Awaiting user approval (Fail-Closed Supervised Mode)…",
+          status: "running",
+          startedAt: nowIso(-130_000),
+          completedAt: null,
+        },
+      ],
+      planItems: [
+        { id: "p4", title: "Audit revert_to_ref clean-tree handling", status: "completed" },
+        { id: "p5", title: "Execute cargo test & production Vite build", status: "in_progress" },
+      ],
+      assistantText:
+        "I reviewed `revert_to_ref` via **Replay Folded** context handoff. Untracked file cleanup looks safe when scoped to the isolated worktree.\n\n" +
+        "Before running the verification build and test suite, please confirm the pending approval gate below.",
+      status: "running",
+      errorMessage: null,
+      preSnapshotRef: "refs/ollie/snapshots/t2-pre-4c91",
+      postSnapshotRef: null,
+      footprint: null,
+      usage: {
+        inputTokens: 13210,
+        outputTokens: 3110,
+        cacheReadTokens: 4100,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.0318,
+      },
+      contextMode: "replay_folded",
+      startedAt: nowIso(-160_000),
+      completedAt: null,
+    },
+  ];
+
+  const turnsT2: TurnRecord[] = [
+    {
+      turnId: "turn_201",
+      threadId: t2.threadId,
+      seq: 1,
+      agentId: "claude",
+      modelId: "claude-sonnet-4-5",
+      reasoningEffort: "medium",
+      executionMode: "plan",
+      prompt: "Summarize the Fail-Closed approval guarantees for Supervised and Accept Edits modes.",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText: "Reviewing execution policy matrix across all 4 tiers.",
+      toolCalls: [
+        {
+          callId: "tc_201",
+          name: "read_file",
+          kind: "read",
+          inputSummary: "crates/ollie-core/src/policy.rs",
+          outputPreview: "pub enum AgentExecutionMode { Plan, Supervised, AcceptEdits, Auto }",
+          status: "completed",
+          startedAt: nowIso(-1000_000),
+          completedAt: nowIso(-995_000),
+        },
+      ],
+      planItems: [],
+      assistantText:
+        "### Fail-Closed Execution Matrix\n\n" +
+        "| Mode | File Reads | File Edits | Shell / Network |\n" +
+        "| --- | --- | --- | --- |\n" +
+        "| **Plan** | Allowed | Blocked | Blocked |\n" +
+        "| **Supervised** | Allowed | Approval required | Approval required |\n" +
+        "| **Accept Edits** | Allowed | Auto-allowed in worktree | Approval required |\n" +
+        "| **Auto** | Allowed | Allowed | Allowed (unless capped by project ceiling) |\n\n" +
+        "If the approval channel drops or times out, the runtime **always defaults to Deny**.",
+      status: "completed",
+      errorMessage: null,
+      preSnapshotRef: "refs/ollie/snapshots/t201-pre",
+      postSnapshotRef: "refs/ollie/snapshots/t201-post",
+      footprint: null,
+      usage: {
+        inputTokens: 16200,
+        outputTokens: 4310,
+        cacheReadTokens: 8900,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.0285,
+      },
+      contextMode: "native_resume",
+      startedAt: nowIso(-1010_000),
+      completedAt: nowIso(-900_000),
+    },
+  ];
+
+  const turnsT3: TurnRecord[] = [
+    {
+      turnId: "turn_301",
+      threadId: t3.threadId,
+      seq: 1,
+      agentId: "traex",
+      modelId: "traex-coder-pro",
+      reasoningEffort: "high",
+      executionMode: "accept_edits",
+      prompt: "Configure SQLite FTS5 with the trigram tokenizer so Chinese & English queries both match substrings instantly.",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText: "SQLite 3.34+ ships built-in trigram tokenizer; paired with porter fallback for short terms.",
+      toolCalls: [],
+      planItems: [],
+      assistantText:
+        "Enabled `tokenize = 'trigram'` on `turns_fts` and added a `LIKE` fallback for 1-2 character CJK queries.\n\n" +
+        "```sql\nCREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(\n  thread_id UNINDEXED,\n  turn_id UNINDEXED,\n  content,\n  tokenize = 'trigram'\n);\n```",
+      status: "completed",
+      errorMessage: null,
+      preSnapshotRef: "refs/ollie/snapshots/t301-pre",
+      postSnapshotRef: "refs/ollie/snapshots/t301-post",
+      footprint: null,
+      usage: {
+        inputTokens: 11850,
+        outputTokens: 3180,
+        cacheReadTokens: 2100,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.014,
+      },
+      contextMode: "native_resume",
+      startedAt: nowIso(-7400_000),
+      completedAt: nowIso(-7200_000),
+    },
+  ];
+
+  const turnsT4: TurnRecord[] = [
+    {
+      turnId: "turn_401",
+      threadId: t4.threadId,
+      seq: 1,
+      agentId: "antigravity",
+      modelId: "gemini-2.5-pro",
+      reasoningEffort: "medium",
+      executionMode: "auto",
+      prompt: "Compare `git worktree add` latency vs APFS copy-on-write clonefile on macOS.",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText: "",
+      toolCalls: [],
+      planItems: [],
+      assistantText:
+        "`git worktree add --detach` completes in **~38ms** on a 2,400-file repository on Apple Silicon APFS while sharing the object store cleanly.",
+      status: "completed",
+      errorMessage: null,
+      preSnapshotRef: null,
+      postSnapshotRef: null,
+      footprint: null,
+      usage: {
+        inputTokens: 9400,
+        outputTokens: 2540,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.0112,
+      },
+      contextMode: "native_resume",
+      startedAt: nowIso(-18100_000),
+      completedAt: nowIso(-18000_000),
+    },
+  ];
+
+  const pendingApprovals: ApprovalRequest[] = [
+    {
+      approvalId: "appr_1",
+      shortCode: "A-742",
+      threadId: t1.threadId,
+      turnId: "turn_2",
+      agentId: "claude",
+      toolName: "run_shell",
+      riskLevel: "high",
+      targetSummary: "cargo test --workspace && pnpm run build",
+      detail: {
+        cwd: "/Users/dev/.ollie/worktrees/thr_perf",
+        command: "cargo test --workspace && pnpm run build",
+        networkAccess: false,
+        timeoutSec: 180,
+      },
+      status: "pending",
+      createdAt: nowIso(-125_000),
+      decidedAt: null,
+    },
+  ];
+
+  const pendingQuestions: QuestionRequest[] = [
+    {
+      questionId: "ques_1",
+      threadId: t1.threadId,
+      turnId: "turn_2",
+      agentId: "claude",
+      prompt: "When landing the isolated worktree back to `main`, which merge strategy should Ollie default to?",
+      options: [
+        {
+          id: "squash",
+          label: "Squash merge (single clean commit)",
+          description: "Keeps main history concise with a generated commit summary.",
+        },
+        {
+          id: "ff_only",
+          label: "Fast-forward / Rebase onto main",
+          description: "Preserves individual turn commits without merge bubbles.",
+        },
+        {
+          id: "merge_commit",
+          label: "Standard --no-ff merge commit",
+          description: "Records the exact branch boundary for auditing.",
+        },
+      ],
+      allowMultiple: false,
+      allowFreeText: true,
+      status: "pending",
+      answer: null,
+      createdAt: nowIso(-120_000),
+      answeredAt: null,
+    },
+  ];
+
+  const accounts: ByosAccount[] = [
+    {
+      accountId: "acc_codex_primary",
+      agentId: "codex",
+      label: "Work Pro (Primary)",
+      homeDir: "/Users/dev/.ollie/homes/acc_codex_primary",
+      priority: 100,
+      enabled: true,
+      cooldownUntil: null,
+      lastError: null,
+      lastUsedAt: nowIso(-180_000),
+      createdAt: nowIso(-86400_000 * 10),
+    },
+    {
+      accountId: "acc_claude_backup",
+      agentId: "claude",
+      label: "Claude Max Pool #1",
+      homeDir: "/Users/dev/.ollie/homes/acc_claude_backup",
+      priority: 90,
+      enabled: true,
+      cooldownUntil: nowIso(900_000),
+      lastError: "429 rate_limit_error: retry-after 15m",
+      lastUsedAt: nowIso(-600_000),
+      createdAt: nowIso(-86400_000 * 7),
+    },
+    {
+      accountId: "acc_dsh_team",
+      agentId: "dsh",
+      label: "ByteDance DSH Internal",
+      homeDir: "/Users/dev/.ollie/homes/acc_dsh_team",
+      priority: 80,
+      enabled: true,
+      cooldownUntil: null,
+      lastError: null,
+      lastUsedAt: nowIso(-86400_000),
+      createdAt: nowIso(-86400_000 * 4),
+    },
+  ];
+
+  const customAgents: CustomAgentConfig[] = [
+    {
+      agentId: "kimi-acp",
+      displayName: "Kimi CLI (ACP)",
+      command: ["kimi", "--acp"],
+      protocol: "acp",
+      envAllowlist: ["KIMI_API_KEY", "HTTPS_PROXY"],
+      enabled: true,
+      createdAt: nowIso(-86400_000 * 3),
+    },
+  ];
+
+  const doctorItems: AgentDoctorItem[] = [
+    {
+      agentId: "codex",
+      displayName: "Codex",
+      protocol: "codex-app-server",
+      custom: false,
+      installed: true,
+      binaryPath: "/opt/homebrew/bin/codex",
+      version: "0.42.0",
+      models: [
+        { id: "gpt-5.3-codex", displayName: "GPT-5.3 Codex", contextWindow: 256000, isDefault: true },
+        { id: "gpt-5.2-codex", displayName: "GPT-5.2 Codex", contextWindow: 200000 },
+        { id: "o3", displayName: "o3", contextWindow: 200000 },
+      ],
+      supportedEfforts: ["low", "medium", "high", "xhigh"],
+      error: null,
+    },
+    {
+      agentId: "claude",
+      displayName: "Claude",
+      protocol: "claude-stream-json",
+      custom: false,
+      installed: true,
+      binaryPath: "/usr/local/bin/claude",
+      version: "2.1.14",
+      models: [
+        { id: "claude-sonnet-4-5", displayName: "Claude Sonnet 4.5", contextWindow: 200000, isDefault: true },
+        { id: "claude-opus-4-1", displayName: "Claude Opus 4.1", contextWindow: 200000 },
+        { id: "claude-haiku-4-5", displayName: "Claude Haiku 4.5", contextWindow: 200000 },
+      ],
+      supportedEfforts: ["low", "medium", "high"],
+      error: null,
+    },
+    {
+      agentId: "traex",
+      displayName: "Traex",
+      protocol: "acp",
+      custom: false,
+      installed: true,
+      binaryPath: "/opt/homebrew/bin/traex",
+      version: "1.4.2",
+      models: [
+        { id: "traex-coder-pro", displayName: "Traex Coder Pro", contextWindow: 128000, isDefault: true },
+        { id: "traex-fast", displayName: "Traex Fast", contextWindow: 128000 },
+      ],
+      supportedEfforts: ["low", "medium", "high"],
+      error: null,
+    },
+    {
+      agentId: "antigravity",
+      displayName: "Antigravity",
+      protocol: "acp",
+      custom: false,
+      installed: true,
+      binaryPath: "/opt/homebrew/bin/agy",
+      version: "1.9.0",
+      models: [
+        { id: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro", contextWindow: 1000000, isDefault: true },
+        { id: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash", contextWindow: 1000000 },
+      ],
+      supportedEfforts: ["low", "medium", "high"],
+      error: null,
+    },
+    {
+      agentId: "dsh",
+      displayName: "DSH",
+      protocol: "dsh-headless",
+      custom: false,
+      installed: false,
+      binaryPath: null,
+      version: null,
+      models: [
+        { id: "doubao-seed-code", displayName: "Doubao Seed Code", contextWindow: 256000, isDefault: true },
+      ],
+      supportedEfforts: ["medium", "high"],
+      error: "Binary `dsh` not found in PATH",
+    },
+    {
+      agentId: "kimi-acp",
+      displayName: "Kimi CLI (ACP)",
+      protocol: "acp",
+      custom: true,
+      installed: true,
+      binaryPath: "/Users/dev/.local/bin/kimi",
+      version: "0.9.3",
+      models: [{ id: "kimi-k2", displayName: "Kimi K2", contextWindow: 128000, isDefault: true }],
+      supportedEfforts: ["medium", "high"],
+      error: null,
+    },
+  ];
+
+  return {
+    settings: {
+      locale: "zh-CN",
+      theme: "light",
+      sendShortcut: "enter",
+      keepAwakeMode: "auto",
+      preferredIde: "cursor",
+      defaultAgentId: "codex",
+      sidebarWidth: 276,
+      minimizeToTray: true,
+    },
+    keepAwakeActive: true,
+    projects: [proj1, proj2],
+    threads: [t1, t2, t3, t4],
+    turnsByThread: {
+      [t1.threadId]: turnsT1,
+      [t2.threadId]: turnsT2,
+      [t3.threadId]: turnsT3,
+      [t4.threadId]: turnsT4,
+    },
+    pendingApprovals,
+    pendingQuestions,
+    accounts,
+    customAgents,
+    doctorItems,
+  };
+}
+
+const db = createInitialDb();
+
+function clone<T>(val: T): T {
+  return structuredClone(val);
+}
+
+export const previewBackend = {
+  subscribe(listener: EventListener): () => void {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  },
+
+  async bootstrapState(): Promise<BootstrapState> {
+    return clone({
+      platform: "macos",
+      arch: "aarch64",
+      appVersion: "1.0.0-preview",
+      settings: db.settings,
+      projects: db.projects,
+      threads: db.threads,
+      pendingApprovals: db.pendingApprovals,
+      pendingQuestions: db.pendingQuestions,
+      accounts: db.accounts,
+      customAgents: db.customAgents,
+      keepAwakeActive: db.keepAwakeActive,
+      availableIdes: [
+        { id: "cursor", name: "Cursor", installed: true },
+        { id: "vscode", name: "VS Code", installed: true },
+        { id: "zed", name: "Zed", installed: true },
+        { id: "windsurf", name: "Windsurf", installed: false },
+      ],
+    });
+  },
+
+  async updateSettings(settings: AppSettings): Promise<AppSettings> {
+    db.settings = clone(settings);
+    emit({ type: "settings_updated", settings: clone(db.settings) });
+    return clone(db.settings);
+  },
+
+  async setKeepAwakeMode(
+    mode: KeepAwakeMode
+  ): Promise<{ active: boolean; mode: KeepAwakeMode }> {
+    db.settings.keepAwakeMode = mode;
+    db.keepAwakeActive =
+      mode === "on" ||
+      (mode === "auto" && db.threads.some((t) => t.status === "running"));
+    emit({
+      type: "keep_awake_changed",
+      active: db.keepAwakeActive,
+      mode,
+    });
+    return { active: db.keepAwakeActive, mode };
+  },
+
+  async createProject(input: CreateProjectInput): Promise<ProjectRecord> {
+    const project: ProjectRecord = {
+      projectId: uid("proj"),
+      name: input.name,
+      repoRootPath: input.repoRootPath,
+      isGitRepo: true,
+      defaultBranch: "main",
+      defaultAgentId: input.defaultAgentId ?? db.settings.defaultAgentId,
+      defaultModelId: input.defaultModelId ?? null,
+      defaultExecutionMode: input.defaultExecutionMode ?? "supervised",
+      maxExecutionMode: input.maxExecutionMode ?? null,
+      worktreePolicy: input.worktreePolicy ?? "isolated_worktree",
+      systemPrompt: input.systemPrompt ?? null,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+    db.projects.unshift(project);
+    emit({ type: "project_updated", project: clone(project) });
+    return clone(project);
+  },
+
+  async updateProject(input: UpdateProjectInput): Promise<ProjectRecord> {
+    const found = db.projects.find((p) => p.projectId === input.projectId);
+    if (!found) throw new Error("Project not found");
+    if (input.name !== undefined) found.name = input.name;
+    if (input.defaultAgentId !== undefined) found.defaultAgentId = input.defaultAgentId;
+    if (input.defaultModelId !== undefined) found.defaultModelId = input.defaultModelId;
+    if (input.defaultExecutionMode !== undefined) {
+      found.defaultExecutionMode = input.defaultExecutionMode;
+    }
+    if (input.maxExecutionMode !== undefined) {
+      found.maxExecutionMode = input.maxExecutionMode;
+    }
+    if (input.worktreePolicy !== undefined) found.worktreePolicy = input.worktreePolicy;
+    if (input.systemPrompt !== undefined) found.systemPrompt = input.systemPrompt;
+    found.updatedAt = nowIso();
+    emit({ type: "project_updated", project: clone(found) });
+    return clone(found);
+  },
+
+  async deleteProject(projectId: string): Promise<void> {
+    db.projects = db.projects.filter((p) => p.projectId !== projectId);
+    const removedThreads = db.threads
+      .filter((t) => t.projectId === projectId)
+      .map((t) => t.threadId);
+    db.threads = db.threads.filter((t) => t.projectId !== projectId);
+    for (const tid of removedThreads) {
+      delete db.turnsByThread[tid];
+      emit({ type: "thread_deleted", threadId: tid });
+    }
+    emit({ type: "project_deleted", projectId });
+  },
+
+  async createThread(input: CreateThreadInput): Promise<ThreadRecord> {
+    const proj = db.projects.find((p) => p.projectId === input.projectId);
+    const threadId = uid("thr");
+    const thread: ThreadRecord = {
+      threadId,
+      projectId: input.projectId,
+      title: input.title?.trim() || "New Thread",
+      status: "idle",
+      activeAgentId: input.agentId ?? proj?.defaultAgentId ?? db.settings.defaultAgentId,
+      activeModelId: input.modelId ?? proj?.defaultModelId ?? null,
+      reasoningEffort: input.reasoningEffort ?? "medium",
+      executionMode: input.executionMode ?? proj?.defaultExecutionMode ?? "supervised",
+      nativeSessionId: null,
+      nativeSessionAgentId: null,
+      historyEpoch: 1,
+      pinned: false,
+      archived: false,
+      worktreePath:
+        proj?.worktreePolicy === "isolated_worktree"
+          ? `/Users/dev/.ollie/worktrees/${threadId}`
+          : proj?.repoRootPath ?? null,
+      worktreeBranch:
+        proj?.worktreePolicy === "isolated_worktree"
+          ? `ollie/${threadId.slice(-6)}`
+          : proj?.defaultBranch ?? null,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+    db.threads.unshift(thread);
+    db.turnsByThread[threadId] = [];
+    emit({ type: "thread_updated", thread: clone(thread) });
+    return clone(thread);
+  },
+
+  async updateThread(input: UpdateThreadInput): Promise<ThreadRecord> {
+    const thread = db.threads.find((t) => t.threadId === input.threadId);
+    if (!thread) throw new Error("Thread not found");
+    if (input.title !== undefined) thread.title = input.title;
+    if (input.activeAgentId !== undefined) thread.activeAgentId = input.activeAgentId;
+    if (input.activeModelId !== undefined) thread.activeModelId = input.activeModelId;
+    if (input.reasoningEffort !== undefined) thread.reasoningEffort = input.reasoningEffort;
+    if (input.executionMode !== undefined) thread.executionMode = input.executionMode;
+    if (input.pinned !== undefined) thread.pinned = input.pinned;
+    if (input.archived !== undefined) {
+      thread.archived = input.archived;
+      thread.status = input.archived ? "archived" : "idle";
+    }
+    thread.updatedAt = nowIso();
+    emit({ type: "thread_updated", thread: clone(thread) });
+    return clone(thread);
+  },
+
+  async deleteThread(threadId: string): Promise<void> {
+    db.threads = db.threads.filter((t) => t.threadId !== threadId);
+    delete db.turnsByThread[threadId];
+    db.pendingApprovals = db.pendingApprovals.filter((a) => a.threadId !== threadId);
+    db.pendingQuestions = db.pendingQuestions.filter((q) => q.threadId !== threadId);
+    emit({ type: "thread_deleted", threadId });
+  },
+
+  async forkThread(threadId: string, throughSeq?: number | null): Promise<ThreadRecord> {
+    const src = db.threads.find((t) => t.threadId === threadId);
+    if (!src) throw new Error("Thread not found");
+    const newId = uid("thr");
+    const srcTurns = db.turnsByThread[threadId] ?? [];
+    const copiedTurns = srcTurns
+      .filter((t) => (throughSeq != null ? t.seq <= throughSeq : true))
+      .map((t) => ({ ...clone(t), turnId: uid("turn"), threadId: newId }));
+    const forked: ThreadRecord = {
+      ...clone(src),
+      threadId: newId,
+      title: `${src.title} (Fork #${throughSeq ?? srcTurns.length})`,
+      status: "idle",
+      pinned: false,
+      worktreeBranch: `ollie/fork-${newId.slice(-5)}`,
+      worktreePath: `/Users/dev/.ollie/worktrees/${newId}`,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+    db.threads.unshift(forked);
+    db.turnsByThread[newId] = copiedTurns;
+    emit({ type: "thread_updated", thread: clone(forked) });
+    return clone(forked);
+  },
+
+  async listTurns(threadId: string): Promise<TurnRecord[]> {
+    return clone(db.turnsByThread[threadId] ?? []);
+  },
+
+  async sendMessage(input: SendMessageInput): Promise<TurnRecord> {
+    const thread = db.threads.find((t) => t.threadId === input.threadId);
+    if (!thread) throw new Error("Thread not found");
+    const existing = db.turnsByThread[thread.threadId] ?? [];
+    const nextSeq = existing.length + 1;
+    const agentId = input.agentId ?? thread.activeAgentId;
+    const contextMode =
+      thread.nativeSessionAgentId && thread.nativeSessionAgentId !== agentId
+        ? "replay_folded"
+        : "native_resume";
+
+    if (thread.title === "New Thread") {
+      thread.title = input.prompt.slice(0, 48);
+    }
+    thread.activeAgentId = agentId;
+    if (input.modelId !== undefined) thread.activeModelId = input.modelId;
+    if (input.reasoningEffort !== undefined) thread.reasoningEffort = input.reasoningEffort;
+    if (input.executionMode !== undefined) thread.executionMode = input.executionMode;
+    thread.status = "running";
+    thread.updatedAt = nowIso();
+
+    const turn: TurnRecord = {
+      turnId: uid("turn"),
+      threadId: thread.threadId,
+      seq: nextSeq,
+      agentId,
+      modelId: input.modelId ?? thread.activeModelId,
+      reasoningEffort: input.reasoningEffort ?? thread.reasoningEffort,
+      executionMode: input.executionMode ?? thread.executionMode,
+      prompt: input.prompt,
+      attachments: input.attachments ?? [],
+      steeringNotes: [],
+      assistantText: "",
+      reasoningText: "",
+      toolCalls: [],
+      planItems: [],
+      status: "running",
+      errorMessage: null,
+      preSnapshotRef: `refs/ollie/snapshots/t${nextSeq}-pre-${Math.random().toString(16).slice(2, 6)}`,
+      postSnapshotRef: null,
+      footprint: null,
+      usage: null,
+      contextMode,
+      startedAt: nowIso(),
+      completedAt: null,
+    };
+
+    existing.push(turn);
+    db.turnsByThread[thread.threadId] = existing;
+    emit({ type: "thread_updated", thread: clone(thread) });
+    emit({ type: "turn_started", turn: clone(turn) });
+
+    // Simulate realistic streaming with reasoning + tool call + plan + markdown tokens
+    const streamToken = { cancelled: false, turnId: turn.turnId };
+    activeStreams.set(thread.threadId, streamToken);
+
+    const reasoningChunks = [
+      "Inspecting worktree state and repository symbols…\n",
+      `Selected ${agentId} (${turn.modelId ?? "default"}) in ${turn.executionMode} mode.\n`,
+      "Planning minimal, well-typed edits with snapshot protection.",
+    ];
+
+    const responseText =
+      `Completed analysis for **"${input.prompt.slice(0, 80)}"** using \`${agentId}\`.\n\n` +
+      "### Summary of Proposed Changes\n" +
+      "1. Verified worktree isolation and created pre-turn hidden snapshot.\n" +
+      "2. Scanned affected modules with zero breaking IPC changes.\n" +
+      "3. Ready to apply or verify in the Diff tab.\n\n" +
+      "```ts\nexport const previewStreaming = {\n" +
+      `  agent: "${agentId}",\n` +
+      `  mode: "${turn.executionMode}",\n` +
+      `  contextMode: "${contextMode}",\n` +
+      "  fpsTarget: 60,\n" +
+      "};\n```\n";
+
+    void (async () => {
+      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      for (const rc of reasoningChunks) {
+        if (streamToken.cancelled) return;
+        turn.reasoningText += rc;
+        emit({
+          type: "turn_delta",
+          threadId: thread.threadId,
+          turnId: turn.turnId,
+          reasoningDelta: rc,
+        });
+        await sleep(110);
+      }
+
+      if (streamToken.cancelled) return;
+      const toolCall: TurnRecord["toolCalls"][number] = {
+        callId: uid("tc"),
+        name: "search_workspace",
+        kind: "search",
+        inputSummary: `rg --files "${input.prompt.slice(0, 28)}"`,
+        outputPreview: "Found 4 relevant files in src/ and crates/.",
+        status: "running",
+        startedAt: nowIso(),
+        completedAt: null,
+      };
+      turn.toolCalls.push(toolCall);
+      emit({
+        type: "tool_call_updated",
+        threadId: thread.threadId,
+        turnId: turn.turnId,
+        toolCall: clone(toolCall),
+      });
+      emit({
+        type: "plan_updated",
+        threadId: thread.threadId,
+        turnId: turn.turnId,
+        planItems: [
+          { id: "s1", title: "Analyze prompt & workspace context", status: "completed" },
+          { id: "s2", title: "Draft verified implementation response", status: "in_progress" },
+        ],
+      });
+      await sleep(220);
+
+      if (streamToken.cancelled) return;
+      toolCall.status = "completed";
+      toolCall.completedAt = nowIso();
+      emit({
+        type: "tool_call_updated",
+        threadId: thread.threadId,
+        turnId: turn.turnId,
+        toolCall: clone(toolCall),
+      });
+
+      for (let i = 0; i < responseText.length; i += 10) {
+        if (streamToken.cancelled) return;
+        const slice = responseText.slice(i, i + 10);
+        turn.assistantText += slice;
+        emit({
+          type: "turn_delta",
+          threadId: thread.threadId,
+          turnId: turn.turnId,
+          textDelta: slice,
+        });
+        await sleep(24);
+      }
+
+      if (streamToken.cancelled) return;
+      turn.planItems = [
+        { id: "s1", title: "Analyze prompt & workspace context", status: "completed" },
+        { id: "s2", title: "Draft verified implementation response", status: "completed" },
+      ];
+      turn.status = "completed";
+      turn.completedAt = nowIso();
+      turn.postSnapshotRef = `refs/ollie/snapshots/t${nextSeq}-post-${Math.random().toString(16).slice(2, 6)}`;
+      turn.usage = {
+        inputTokens: 1840,
+        outputTokens: 420,
+        cacheReadTokens: 600,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.0046,
+      };
+      thread.status = "idle";
+      thread.nativeSessionAgentId = agentId;
+      thread.nativeSessionId = thread.nativeSessionId ?? uid("sess");
+      thread.totalInputTokens += turn.usage.inputTokens;
+      thread.totalOutputTokens += turn.usage.outputTokens;
+      thread.updatedAt = nowIso();
+
+      activeStreams.delete(thread.threadId);
+      emit({ type: "turn_finished", turn: clone(turn) });
+      emit({ type: "thread_updated", thread: clone(thread) });
+    })();
+
+    return clone(turn);
+  },
+
+  async steerTurn(threadId: string, note: string): Promise<void> {
+    const turns = db.turnsByThread[threadId] ?? [];
+    const active = turns[turns.length - 1];
+    if (active && active.status === "running") {
+      active.steeringNotes.push(note);
+      emit({ type: "turn_started", turn: clone(active) });
+      emit({
+        type: "system_notice",
+        level: "info",
+        message: `Steering note injected: "${note}"`,
+      });
+    }
+  },
+
+  async cancelTurn(threadId: string): Promise<void> {
+    const stream = activeStreams.get(threadId);
+    if (stream) {
+      stream.cancelled = true;
+      activeStreams.delete(threadId);
+    }
+    const turns = db.turnsByThread[threadId] ?? [];
+    const active = turns[turns.length - 1];
+    if (active && active.status === "running") {
+      active.status = "cancelled";
+      active.completedAt = nowIso();
+      emit({ type: "turn_finished", turn: clone(active) });
+    }
+    const thread = db.threads.find((t) => t.threadId === threadId);
+    if (thread) {
+      thread.status = "idle";
+      thread.updatedAt = nowIso();
+      emit({ type: "thread_updated", thread: clone(thread) });
+    }
+  },
+
+  async stageAttachment(sourcePath: string): Promise<AttachmentRef> {
+    const parts = sourcePath.split(/[\\/]/);
+    const name = parts[parts.length - 1] || "attachment.txt";
+    return {
+      attachmentId: uid("att"),
+      name,
+      mimeType: "text/plain",
+      path: sourcePath,
+      sizeBytes: 4096,
+    };
+  },
+
+  async resolveApproval(
+    approvalId: string,
+    decision: ApprovalDecision,
+    _reason?: string | null
+  ): Promise<ApprovalRequest> {
+    const idx = db.pendingApprovals.findIndex((a) => a.approvalId === approvalId);
+    if (idx === -1) throw new Error("Approval not found");
+    const target = db.pendingApprovals[idx]!;
+    target.status = decision === "deny" ? "denied" : "allowed";
+    target.decidedAt = nowIso();
+    db.pendingApprovals.splice(idx, 1);
+    emit({ type: "approval_resolved", approval: clone(target) });
+
+    // Complete running turn in preview when resolved
+    const turns = db.turnsByThread[target.threadId] ?? [];
+    const turn = turns.find((t) => t.turnId === target.turnId);
+    if (turn && turn.status === "running") {
+      for (const tc of turn.toolCalls) {
+        if (tc.status === "running") {
+          tc.status = decision === "deny" ? "denied" : "completed";
+          tc.outputPreview =
+            decision === "deny"
+              ? "Denied by user via Fail-Closed approval gate."
+              : "test result: ok. 42 passed; 0 failed.\n✓ built in 1.18s";
+          tc.completedAt = nowIso();
+        }
+      }
+      turn.status = "completed";
+      turn.completedAt = nowIso();
+      turn.postSnapshotRef = "refs/ollie/snapshots/t2-post-9e12";
+      turn.assistantText +=
+        decision === "deny"
+          ? "\n\n> Command execution was denied. No changes were executed."
+          : "\n\n**Verification passed**: `cargo test --workspace` (42/42 green) and `pnpm run build` completed cleanly.";
+      emit({ type: "turn_finished", turn: clone(turn) });
+    }
+
+    const thread = db.threads.find((t) => t.threadId === target.threadId);
+    if (thread) {
+      const stillHasQuestion = db.pendingQuestions.some(
+        (q) => q.threadId === thread.threadId
+      );
+      thread.status = stillHasQuestion ? "awaiting_question" : "idle";
+      emit({ type: "thread_updated", thread: clone(thread) });
+    }
+    return clone(target);
+  },
+
+  async answerQuestion(
+    questionId: string,
+    answer: string
+  ): Promise<QuestionRequest> {
+    const idx = db.pendingQuestions.findIndex((q) => q.questionId === questionId);
+    if (idx === -1) throw new Error("Question not found");
+    const target = db.pendingQuestions[idx]!;
+    target.status = "answered";
+    target.answer = answer;
+    target.answeredAt = nowIso();
+    db.pendingQuestions.splice(idx, 1);
+    emit({ type: "question_resolved", question: clone(target) });
+
+    const thread = db.threads.find((t) => t.threadId === target.threadId);
+    if (thread && thread.status === "awaiting_question") {
+      thread.status = "idle";
+      emit({ type: "thread_updated", thread: clone(thread) });
+    }
+    return clone(target);
+  },
+
+  async getThreadDiff(
+    threadId: string,
+    turnSeq?: number | null
+  ): Promise<WorktreeDiffResponse> {
+    if (threadId === "thr_ag_bench") {
+      return {
+        threadId,
+        baseRef: "HEAD",
+        headRef: "WORKTREE",
+        files: [],
+        rawDiff: "",
+        totalAdditions: 0,
+        totalDeletions: 0,
+      };
+    }
+
+    const files = [
+      {
+        path: "src/ipc/store.ts",
+        oldPath: null,
+        status: "modified" as const,
+        additions: 11,
+        deletions: 3,
+        patch: sampleDiffPatchMain,
+      },
+      {
+        path: "crates/ollie-git/src/snapshot.rs",
+        oldPath: null,
+        status: "added" as const,
+        additions: 22,
+        deletions: 0,
+        patch: sampleDiffPatchSnapshot,
+      },
+      {
+        path: "src/legacy/loopback.ts",
+        oldPath: null,
+        status: "deleted" as const,
+        additions: 0,
+        deletions: 5,
+        patch: sampleDiffPatchRemoved,
+      },
+    ];
+
+    const filtered = turnSeq === 1 ? files.slice(0, 2) : files;
+    const totalAdditions = filtered.reduce((acc, f) => acc + f.additions, 0);
+    const totalDeletions = filtered.reduce((acc, f) => acc + f.deletions, 0);
+    return {
+      threadId,
+      baseRef: turnSeq != null ? `refs/ollie/snapshots/t${turnSeq}-pre` : "main",
+      headRef: turnSeq != null ? `refs/ollie/snapshots/t${turnSeq}-post` : "WORKTREE",
+      files: filtered,
+      rawDiff: filtered.map((f) => f.patch).join("\n\n"),
+      totalAdditions,
+      totalDeletions,
+    };
+  },
+
+  async revertThreadToTurn(
+    threadId: string,
+    turnSeq: number
+  ): Promise<ThreadRecord> {
+    const thread = db.threads.find((t) => t.threadId === threadId);
+    if (!thread) throw new Error("Thread not found");
+    const turns = db.turnsByThread[threadId] ?? [];
+    db.turnsByThread[threadId] = turns.filter((t) => t.seq <= turnSeq);
+    thread.historyEpoch += 1;
+    thread.updatedAt = nowIso();
+    emit({ type: "thread_updated", thread: clone(thread) });
+    emit({
+      type: "system_notice",
+      level: "info",
+      message: `Reverted worktree and thread history to Turn #${turnSeq}.`,
+    });
+    return clone(thread);
+  },
+
+  async landWorktree(
+    threadId: string,
+    targetBranch?: string | null,
+    _commitMessage?: string | null
+  ): Promise<LandWorktreeResult> {
+    const branch = targetBranch?.trim() || "main";
+    emit({
+      type: "system_notice",
+      level: "info",
+      message: `Merged worktree into ${branch} (commit 7f3c91a).`,
+    });
+    return {
+      threadId,
+      targetBranch: branch,
+      mergedCommit: "7f3c91a2e8b0",
+      filesChanged: 3,
+    };
+  },
+
+  async searchThreads(query: string, limit = 20): Promise<SearchHit[]> {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const hits: SearchHit[] = [];
+    for (const thread of db.threads) {
+      if (thread.title.toLowerCase().includes(q)) {
+        hits.push({
+          threadId: thread.threadId,
+          threadTitle: thread.title,
+          projectId: thread.projectId,
+          turnId: null,
+          turnSeq: null,
+          snippet: thread.title,
+          updatedAt: thread.updatedAt,
+        });
+      }
+      const turns = db.turnsByThread[thread.threadId] ?? [];
+      for (const turn of turns) {
+        const hay = `${turn.prompt}\n${turn.assistantText}`;
+        const pos = hay.toLowerCase().indexOf(q);
+        if (pos !== -1) {
+          const start = Math.max(0, pos - 36);
+          const snippet = hay.slice(start, start + 120).replace(/\s+/g, " ");
+          hits.push({
+            threadId: thread.threadId,
+            threadTitle: thread.title,
+            projectId: thread.projectId,
+            turnId: turn.turnId,
+            turnSeq: turn.seq,
+            snippet,
+            updatedAt: turn.completedAt ?? turn.startedAt,
+          });
+        }
+      }
+    }
+    return hits.slice(0, limit ?? 20);
+  },
+
+  async runAgentDoctor(): Promise<AgentDoctorItem[]> {
+    return clone(db.doctorItems);
+  },
+
+  async upsertCustomAgent(config: CustomAgentConfig): Promise<CustomAgentConfig> {
+    const idx = db.customAgents.findIndex((c) => c.agentId === config.agentId);
+    const saved = { ...clone(config), createdAt: config.createdAt || nowIso() };
+    if (idx === -1) db.customAgents.push(saved);
+    else db.customAgents[idx] = saved;
+    const dIdx = db.doctorItems.findIndex((d) => d.agentId === config.agentId);
+    const docEntry: AgentDoctorItem = {
+      agentId: saved.agentId,
+      displayName: saved.displayName,
+      protocol: saved.protocol,
+      custom: true,
+      installed: true,
+      binaryPath: saved.command[0] ?? null,
+      version: "custom",
+      models: [],
+      supportedEfforts: ["medium", "high"],
+      error: null,
+    };
+    if (dIdx === -1) db.doctorItems.push(docEntry);
+    else db.doctorItems[dIdx] = docEntry;
+    return clone(saved);
+  },
+
+  async deleteCustomAgent(agentId: string): Promise<void> {
+    db.customAgents = db.customAgents.filter((c) => c.agentId !== agentId);
+    db.doctorItems = db.doctorItems.filter((d) => d.agentId !== agentId);
+  },
+
+  async createAccount(input: CreateAccountInput): Promise<ByosAccount> {
+    const acc: ByosAccount = {
+      accountId: uid("acc"),
+      agentId: input.agentId,
+      label: input.label,
+      homeDir: `/Users/dev/.ollie/homes/${uid("home")}`,
+      priority: input.priority ?? 50,
+      enabled: true,
+      cooldownUntil: null,
+      lastError: null,
+      lastUsedAt: null,
+      createdAt: nowIso(),
+    };
+    db.accounts.push(acc);
+    emit({ type: "account_updated", account: clone(acc) });
+    return clone(acc);
+  },
+
+  async updateAccount(
+    accountId: string,
+    label?: string | null,
+    priority?: number | null,
+    enabled?: boolean | null
+  ): Promise<ByosAccount> {
+    const acc = db.accounts.find((a) => a.accountId === accountId);
+    if (!acc) throw new Error("Account not found");
+    if (label != null) acc.label = label;
+    if (priority != null) acc.priority = priority;
+    if (enabled != null) acc.enabled = enabled;
+    emit({ type: "account_updated", account: clone(acc) });
+    return clone(acc);
+  },
+
+  async clearAccountCooldown(accountId: string): Promise<ByosAccount> {
+    const acc = db.accounts.find((a) => a.accountId === accountId);
+    if (!acc) throw new Error("Account not found");
+    acc.cooldownUntil = null;
+    acc.lastError = null;
+    emit({ type: "account_updated", account: clone(acc) });
+    return clone(acc);
+  },
+
+  async deleteAccount(accountId: string): Promise<void> {
+    db.accounts = db.accounts.filter((a) => a.accountId !== accountId);
+    emit({ type: "account_deleted", accountId });
+  },
+
+  async launchAccountLoginTerminal(accountId: string): Promise<void> {
+    emit({
+      type: "system_notice",
+      level: "info",
+      message: `Preview: would launch isolated login terminal for ${accountId}.`,
+    });
+  },
+
+  async openInIde(path: string, ideId?: string | null): Promise<void> {
+    emit({
+      type: "system_notice",
+      level: "info",
+      message: `Preview: open ${path} in ${ideId ?? db.settings.preferredIde}.`,
+    });
+  },
+
+  async revealInFileManager(path: string): Promise<void> {
+    emit({
+      type: "system_notice",
+      level: "info",
+      message: `Preview: reveal ${path} in Finder/Explorer.`,
+    });
+  },
+};

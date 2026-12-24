@@ -5,8 +5,6 @@ on:
     branches:
       - main
   pull_request:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
@@ -17,104 +15,94 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  verify:
-    name: Typecheck, Web UI, Tests & Sidecar
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: '10'
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version-file: '.node-version'
-          cache: 'pnpm'
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Verify release version consistency
-        run: |
-          pnpm run release:check
-          node --test scripts/prepare-release.test.mjs
-
-      - name: Typecheck workspace
-        run: pnpm run typecheck
-
-      - name: Build Web UI
-        run: pnpm --filter @ollie/web run build:ui
-
-      - name: Run unit & integration tests
-        run: pnpm test
-
-      - name: Build & verify desktop sidecar
-        run: |
-          pnpm --filter @ollie/desktop run build:sidecar
-          set -- apps/desktop/src-tauri/binaries/ollied-*
-          test "$#" -eq 1
-          test -f "$1"
-          test -x "$1"
-          node --check "$1"
-
-  desktop-rust:
-    name: Desktop Rust / Tauri Check
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+  check:
+    name: Build & Test (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon + Intel cross-check
+            runner: macos-15
+            cache-key: macos-arm64-x64
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            cross-check-target: x86_64-apple-darwin
+            macosx-deployment-target: '13.5'
+          - label: Windows 11 x64
+            runner: windows-latest
+            cache-key: windows-x64
+            rust-targets: x86_64-pc-windows-msvc
+            cross-check-target: ''
+            macosx-deployment-target: ''
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
-      - name: Install Tauri v2 Linux system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libgtk-3-dev \
-            libdbus-1-dev \
-            libsecret-1-dev \
-            libxdo-dev \
-            libssl-dev \
-            pkg-config \
-            patchelf
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
         with:
           version: '10'
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - name: Setup Node.js 22 (Vite build only)
+        uses: actions/setup-node@v4
         with:
-          node-version-file: '.node-version'
+          node-version: '22'
           cache: 'pnpm'
 
-      - name: Setup Rust stable toolchain
+      - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: ${{ matrix.rust-targets }}
 
-      - name: Cache Cargo dependencies & build artifacts
+      - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: './apps/desktop/src-tauri -> target'
+          key: ${{ matrix.cache-key }}
 
-      - name: Install dependencies
+      - name: Verify manifest version consistency
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const cargoToml = fs.readFileSync("Cargo.toml", "utf8");
+            const m = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+            if (!m) throw new Error("Failed to read [workspace.package].version from Cargo.toml");
+            const cargo = m[1];
+            if (pkg !== cargo || pkg !== tauri) {
+              throw new Error(`Version mismatch: package.json=${pkg}, Cargo.toml=${cargo}, tauri.conf.json=${tauri}`);
+            }
+            console.log(`Manifest versions match: ${pkg}`);
+          '
+
+      - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build Web UI (frontendDist prerequisite)
-        run: pnpm --filter @ollie/web run build:ui
+      - name: Typecheck frontend
+        run: pnpm run typecheck
 
-      - name: Build desktop sidecar (externalBin prerequisite)
-        run: pnpm --filter @ollie/desktop run build:sidecar
+      - name: Build frontend bundle
+        run: pnpm run build
 
-      - name: Check Tauri desktop Rust crate
-        working-directory: apps/desktop/src-tauri
-        run: cargo check --locked --all-targets
+      - name: Run Rust Clippy
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx-deployment-target }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx-deployment-target }}
+        run: cargo test --workspace
+
+      - name: Cross-check macOS Intel (x86_64-apple-darwin)
+        if: matrix.cross-check-target != ''
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx-deployment-target }}
+        run: cargo check --workspace --all-targets --target ${{ matrix.cross-check-target }}

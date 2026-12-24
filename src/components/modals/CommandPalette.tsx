@@ -1,0 +1,203 @@
+import React, { useMemo, useState } from "react";
+import { Command } from "lucide-react";
+import { useI18n } from "../../i18n";
+import { storeActions, useStoreSelector } from "../../ipc/store";
+
+interface PaletteAction {
+  id: string;
+  label: string;
+  group: string;
+  shortcut?: string;
+  run: () => void;
+}
+
+export const CommandPalette: React.FC = () => {
+  const { t, locale } = useI18n();
+  const threads = useStoreSelector((s) => s.threads);
+  const projects = useStoreSelector((s) => s.projects);
+  const activeThreadId = useStoreSelector((s) => s.activeThreadId);
+  const [query, setQuery] = useState("");
+  const [selectedIdx, setSelectedIdx] = useState(0);
+
+  const actions = useMemo<PaletteAction[]>(() => {
+    const activeProjId =
+      threads.find((th) => th.threadId === activeThreadId)?.projectId ??
+      projects[0]?.projectId;
+
+    const base: PaletteAction[] = [
+      {
+        id: "new-thread",
+        label: t("newThread"),
+        group: "Action",
+        shortcut: "⌘N",
+        run: () => {
+          if (activeProjId) {
+            void storeActions.createThread({ projectId: activeProjId });
+          } else {
+            storeActions.openModal("project", null);
+          }
+        },
+      },
+      {
+        id: "new-project",
+        label: t("newProject"),
+        group: "Action",
+        run: () => storeActions.openModal("project", null),
+      },
+      {
+        id: "tab-chat",
+        label: `View: ${t("tabChat")}`,
+        group: "View",
+        run: () => storeActions.setActiveTab("chat"),
+      },
+      {
+        id: "tab-diff",
+        label: `View: ${t("tabDiff")}`,
+        group: "View",
+        run: () => storeActions.setActiveTab("diff"),
+      },
+      {
+        id: "tab-approvals",
+        label: `View: ${t("tabApprovals")}`,
+        group: "View",
+        run: () => storeActions.setActiveTab("approvals"),
+      },
+      {
+        id: "tab-arena",
+        label: `View: ${t("tabArena")}`,
+        group: "View",
+        run: () => storeActions.setActiveTab("arena"),
+      },
+      {
+        id: "open-search",
+        label: t("search"),
+        group: "Modal",
+        shortcut: "⌘⇧F",
+        run: () => storeActions.openModal("search"),
+      },
+      {
+        id: "open-accounts",
+        label: t("accounts"),
+        group: "Modal",
+        run: () => storeActions.openModal("accounts"),
+      },
+      {
+        id: "open-agents",
+        label: t("agentsManageTitle"),
+        group: "View",
+        run: () => storeActions.setActiveTab("agents"),
+      },
+      {
+        id: "open-settings",
+        label: t("settings"),
+        group: "Modal",
+        run: () => storeActions.openModal("settings"),
+      },
+      {
+        id: "toggle-theme",
+        label: `${t("theme")}: Light / Dark`,
+        group: "Preference",
+        run: () => {
+          const isDark = document.documentElement.dataset.theme === "dark";
+          void storeActions.updateSettings({ theme: isDark ? "light" : "dark" });
+        },
+      },
+      {
+        id: "toggle-lang",
+        label: `${t("language")}: 中文 / English`,
+        group: "Preference",
+        run: () =>
+          void storeActions.updateSettings({
+            locale: locale === "zh-CN" ? "en-US" : "zh-CN",
+          }),
+      },
+    ];
+
+    for (const th of threads.filter((x) => !x.archived)) {
+      base.push({
+        id: `thread_${th.threadId}`,
+        label: th.title,
+        group: "Thread",
+        run: () => storeActions.selectThread(th.threadId, { tab: "chat" }),
+      });
+    }
+
+    return base;
+  }, [threads, projects, activeThreadId, t, locale]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return actions;
+    return actions.filter(
+      (a) =>
+        a.label.toLowerCase().includes(q) || a.group.toLowerCase().includes(q)
+    );
+  }, [actions, query]);
+
+  const execute = (act: PaletteAction) => {
+    storeActions.closeModal();
+    act.run();
+  };
+
+  const handleKeyDown = (ev: React.KeyboardEvent) => {
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      setSelectedIdx((i) => Math.min(Math.max(0, filtered.length - 1), i + 1));
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      setSelectedIdx((i) => Math.max(0, i - 1));
+    } else if (ev.key === "Enter" && filtered[selectedIdx]) {
+      ev.preventDefault();
+      execute(filtered[selectedIdx]!);
+    }
+  };
+
+  return (
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) storeActions.closeModal();
+      }}
+    >
+      <div className="palette-dialog" onKeyDown={handleKeyDown}>
+        <div className="palette-input-row">
+          <Command size={16} style={{ color: "var(--accent)" }} />
+          <input
+            type="text"
+            className="palette-input"
+            autoFocus
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setSelectedIdx(0);
+            }}
+            placeholder={t("commandPlaceholder")}
+          />
+          <span className="kbd">ESC</span>
+        </div>
+
+        <div className="palette-list">
+          {filtered.map((act, idx) => (
+            <button
+              key={act.id}
+              type="button"
+              className={`palette-item${idx === selectedIdx ? " selected" : ""}`}
+              onMouseEnter={() => setSelectedIdx(idx)}
+              onClick={() => execute(act)}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <span className="badge badge-neutral">{act.group}</span>
+                <span style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {act.label}
+                </span>
+              </div>
+              {act.shortcut && <span className="kbd">{act.shortcut}</span>}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};

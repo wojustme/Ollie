@@ -1,0 +1,505 @@
+import React, { useMemo, useState } from "react";
+import { FolderOpen, FolderGit2, Trash2, Cpu, Gauge, Zap } from "lucide-react";
+import { useI18n } from "../../i18n";
+import * as cmd from "../../ipc/commands";
+import { storeActions, useStoreSelector } from "../../ipc/store";
+import {
+  BUILTIN_AGENT_IDS,
+  type AgentExecutionMode,
+  type WorktreePolicy,
+} from "../../ipc/types";
+import {
+  EXECUTION_MODE_ORDER,
+  formatEffortLabel,
+  formatModeDescription,
+  formatModeLabel,
+  formatSpeedLabel,
+  getAgentMeta,
+  getEffortsForModel,
+  getModelsForAgent,
+  getSpeedsForAgent,
+  isAgentEnabled,
+} from "../../utils/agents";
+import { ModalShell } from "./ModalShell";
+import { Select, type SelectOption } from "../Select";
+
+const CUSTOM_MODEL_SENTINEL = "__custom__";
+
+export const ProjectModal: React.FC = () => {
+  const { t } = useI18n();
+  const editingProjectId = useStoreSelector((s) => s.editingProjectId);
+  const projects = useStoreSelector((s) => s.projects);
+  const customAgents = useStoreSelector((s) => s.customAgents);
+  const doctorItems = useStoreSelector((s) => s.doctorItems);
+  const discoveredModels = useStoreSelector((s) => s.discoveredModels);
+  const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
+  const defaultAgentSetting = useStoreSelector((s) => s.settings.defaultAgentId);
+
+  const existing = useMemo(
+    () => projects.find((p) => p.projectId === editingProjectId) ?? null,
+    [projects, editingProjectId]
+  );
+
+  const initialAgentId = existing?.defaultAgentId ?? defaultAgentSetting ?? "codex";
+  const initialModels = getModelsForAgent(
+    initialAgentId,
+    doctorItems,
+    discoveredModels,
+    agentOverrides
+  );
+  const initialModelId = existing?.defaultModelId ?? "";
+  const initialIsCustomModel =
+    Boolean(initialModelId) && !initialModels.some((m) => m.id === initialModelId);
+
+  const [name, setName] = useState(existing?.name ?? "");
+  const [repoRootPath, setRepoRootPath] = useState(existing?.repoRootPath ?? "");
+  const [defaultAgentId, setDefaultAgentId] = useState(initialAgentId);
+  const [defaultModelId, setDefaultModelId] = useState(initialModelId);
+  const [customModelMode, setCustomModelMode] = useState(initialIsCustomModel);
+  const [defaultReasoningEffort, setDefaultReasoningEffort] = useState(
+    existing?.defaultReasoningEffort ?? ""
+  );
+  const [defaultInferenceSpeed, setDefaultInferenceSpeed] = useState(
+    existing?.defaultInferenceSpeed ?? ""
+  );
+  const [defaultExecutionMode, setDefaultExecutionMode] =
+    useState<AgentExecutionMode>(existing?.defaultExecutionMode ?? "supervised");
+  const [maxExecutionMode, setMaxExecutionMode] = useState<string>(
+    existing?.maxExecutionMode ?? ""
+  );
+  const [worktreePolicy, setWorktreePolicy] = useState<WorktreePolicy>(
+    existing?.worktreePolicy ?? "isolated_worktree"
+  );
+  const [systemPrompt, setSystemPrompt] = useState(existing?.systemPrompt ?? "");
+  const [saving, setSaving] = useState(false);
+
+  const agentIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const id of BUILTIN_AGENT_IDS) {
+      if (isAgentEnabled(id, { agentOverrides }, customAgents) || id === defaultAgentId) {
+        ids.push(id);
+      }
+    }
+    for (const c of customAgents) {
+      if ((c.enabled || c.agentId === defaultAgentId) && !ids.includes(c.agentId)) {
+        ids.push(c.agentId);
+      }
+    }
+    return ids;
+  }, [agentOverrides, customAgents, defaultAgentId]);
+
+  const models = useMemo(
+    () => getModelsForAgent(defaultAgentId, doctorItems, discoveredModels, agentOverrides),
+    [defaultAgentId, doctorItems, discoveredModels, agentOverrides]
+  );
+
+  const effortProfile = useMemo(
+    () =>
+      getEffortsForModel(
+        defaultAgentId,
+        defaultModelId || null,
+        doctorItems,
+        discoveredModels
+      ),
+    [defaultAgentId, defaultModelId, doctorItems, discoveredModels]
+  );
+  const efforts = effortProfile.efforts;
+
+  const speeds = useMemo(
+    () => getSpeedsForAgent(defaultAgentId, doctorItems),
+    [defaultAgentId, doctorItems]
+  );
+
+  // Cascade model, thinking effort, and inference speed when switching Agent
+  const handleAgentChange = (nextAgentId: string) => {
+    setDefaultAgentId(nextAgentId);
+
+    const nextModels = getModelsForAgent(
+      nextAgentId,
+      doctorItems,
+      discoveredModels,
+      agentOverrides
+    );
+    const nextDefaultModel =
+      nextModels.find((m) => m.isDefault)?.id ?? nextModels[0]?.id ?? "";
+    setDefaultModelId(nextDefaultModel);
+    setCustomModelMode(false);
+
+    const nextEffortProfile = getEffortsForModel(
+      nextAgentId,
+      nextDefaultModel || null,
+      doctorItems,
+      discoveredModels
+    );
+    if (
+      defaultReasoningEffort &&
+      !nextEffortProfile.efforts.includes(defaultReasoningEffort)
+    ) {
+      setDefaultReasoningEffort("");
+    } else if (nextEffortProfile.efforts.length === 0) {
+      setDefaultReasoningEffort("");
+    }
+
+    const nextSpeeds = getSpeedsForAgent(nextAgentId, doctorItems);
+    if (
+      nextSpeeds.length === 0 ||
+      (defaultInferenceSpeed && !nextSpeeds.includes(defaultInferenceSpeed))
+    ) {
+      setDefaultInferenceSpeed("");
+    }
+  };
+
+  // Cascade thinking effort whenever Model changes
+  const handleModelChange = (val: string) => {
+    if (val === CUSTOM_MODEL_SENTINEL) {
+      setCustomModelMode(true);
+      if (models.some((m) => m.id === defaultModelId)) {
+        setDefaultModelId("");
+      }
+      return;
+    }
+    setCustomModelMode(false);
+    setDefaultModelId(val);
+
+    const nextEffortProfile = getEffortsForModel(
+      defaultAgentId,
+      val || null,
+      doctorItems,
+      discoveredModels
+    );
+    if (
+      nextEffortProfile.efforts.length === 0 ||
+      (defaultReasoningEffort &&
+        !nextEffortProfile.efforts.includes(defaultReasoningEffort))
+    ) {
+      setDefaultReasoningEffort("");
+    }
+  };
+
+  const modelOptions = useMemo<SelectOption[]>(() => {
+    const opts: SelectOption[] = [
+      { value: "", label: t("modelFollowAgent") },
+      ...models.map((m) => ({
+        value: m.id,
+        label: m.displayName,
+        badge: m.isDefault ? "Default" : undefined,
+        description: m.contextWindow
+          ? `${Math.round(m.contextWindow / 1000)}k ctx`
+          : undefined,
+      })),
+      { value: CUSTOM_MODEL_SENTINEL, label: t("customModelOption") },
+    ];
+    return opts;
+  }, [models, t]);
+
+  const effortOptions = useMemo<SelectOption[]>(() => {
+    const defaultHint = effortProfile.defaultEffort
+      ? `${t("effortDefault")} · ${formatEffortLabel(effortProfile.defaultEffort, t)}`
+      : t("effortDefault");
+    return [
+      { value: "", label: defaultHint },
+      ...efforts.map((ef) => ({
+        value: ef,
+        label: formatEffortLabel(ef, t),
+        badge: ef === effortProfile.defaultEffort ? "Default" : undefined,
+      })),
+    ];
+  }, [efforts, effortProfile.defaultEffort, t]);
+
+  const speedOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: "", label: t("speedDefault") },
+      ...speeds.map((sp) => ({
+        value: sp,
+        label: formatSpeedLabel(sp, t),
+      })),
+    ],
+    [speeds, t]
+  );
+
+  const modeOptions = useMemo<SelectOption<AgentExecutionMode>[]>(
+    () =>
+      EXECUTION_MODE_ORDER.map((m) => ({
+        value: m,
+        label: formatModeLabel(m, t),
+        description: formatModeDescription(m, t),
+      })),
+    [t]
+  );
+
+  const handlePickFolder = async () => {
+    const picked = await cmd.pickDirectory(repoRootPath || undefined);
+    if (!picked) return;
+    setRepoRootPath(picked);
+    if (!name.trim()) {
+      const parts = picked.split(/[\\/]/).filter(Boolean);
+      setName(parts[parts.length - 1] ?? "Project");
+    }
+  };
+
+  const handleSave = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    if (!name.trim() || (!existing && !repoRootPath.trim())) return;
+    setSaving(true);
+    try {
+      const ceiling = maxExecutionMode
+        ? (maxExecutionMode as AgentExecutionMode)
+        : null;
+      const modelVal = defaultModelId.trim() || null;
+      const effortVal =
+        efforts.length > 0 && defaultReasoningEffort.trim()
+          ? defaultReasoningEffort.trim()
+          : null;
+      const speedVal =
+        speeds.length > 0 && defaultInferenceSpeed.trim()
+          ? defaultInferenceSpeed.trim()
+          : null;
+
+      if (existing) {
+        await storeActions.updateProject({
+          projectId: existing.projectId,
+          name: name.trim(),
+          defaultAgentId,
+          defaultModelId: modelVal,
+          defaultReasoningEffort: effortVal,
+          defaultInferenceSpeed: speedVal,
+          defaultExecutionMode,
+          maxExecutionMode: ceiling,
+          worktreePolicy,
+          systemPrompt: systemPrompt.trim() || null,
+        });
+      } else {
+        const created = await storeActions.createProject({
+          name: name.trim(),
+          repoRootPath: repoRootPath.trim(),
+          defaultAgentId,
+          defaultModelId: modelVal,
+          defaultReasoningEffort: effortVal,
+          defaultInferenceSpeed: speedVal,
+          defaultExecutionMode,
+          maxExecutionMode: ceiling,
+          worktreePolicy,
+          systemPrompt: systemPrompt.trim() || null,
+        });
+        if (created) {
+          await storeActions.createThread({ projectId: created.projectId });
+        }
+      }
+      storeActions.closeModal();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!existing) return;
+    await storeActions.deleteProject(existing.projectId);
+    storeActions.closeModal();
+  };
+
+  const selectModelValue = customModelMode
+    ? CUSTOM_MODEL_SENTINEL
+    : models.some((m) => m.id === defaultModelId) || defaultModelId === ""
+      ? defaultModelId
+      : CUSTOM_MODEL_SENTINEL;
+
+  return (
+    <form onSubmit={(e) => void handleSave(e)}>
+      <ModalShell
+        title={
+          <>
+            <FolderGit2 size={16} />
+            <span>{existing ? t("editProject") : t("createProject")}</span>
+          </>
+        }
+        onClose={() => storeActions.closeModal()}
+        footer={
+          <>
+            <div>
+              {existing && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={() => void handleDelete()}
+                >
+                  <Trash2 size={13} />
+                  <span>{t("deleteProject")}</span>
+                </button>
+              )}
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => storeActions.closeModal()}
+              >
+                {t("cancel")}
+              </button>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={saving || !name.trim() || (!existing && !repoRootPath.trim())}
+              >
+                {t("saveChanges")}
+              </button>
+            </div>
+          </>
+        }
+      >
+        <div className="field-group">
+          <label className="field-label">{t("repoPath")}</label>
+          <div style={{ display: "flex", gap: 8 }}>
+            <input
+              className="input mono"
+              value={repoRootPath}
+              onChange={(e) => setRepoRootPath(e.target.value)}
+              disabled={!!existing}
+              placeholder="/path/to/repository"
+              required
+            />
+            {!existing && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handlePickFolder()}
+              >
+                <FolderOpen size={14} />
+                <span>{t("browseFolder")}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="field-group">
+          <label className="field-label">{t("projectName")}</label>
+          <input
+            className="input"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="my-project"
+            required
+          />
+        </div>
+
+        {/* Cascading Agent + Model */}
+        <div className="form-grid-2">
+          <div className="field-group">
+            <label className="field-label">{t("defaultAgent")}</label>
+            <Select
+              value={defaultAgentId}
+              onChange={handleAgentChange}
+              options={agentIds.map((id) => {
+                const meta = getAgentMeta(id, customAgents);
+                return { value: id, label: meta.name, dotColor: meta.colorVar };
+              })}
+            />
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">{t("defaultModel")}</label>
+            <Select
+              prefix={<Cpu size={13} />}
+              value={selectModelValue}
+              onChange={handleModelChange}
+              options={modelOptions}
+              menuMinWidth={240}
+            />
+          </div>
+        </div>
+
+        {customModelMode && (
+          <div className="field-group">
+            <input
+              className="input mono"
+              value={defaultModelId}
+              onChange={(e) => setDefaultModelId(e.target.value)}
+              placeholder={t("customModelPlaceholder")}
+              autoFocus
+            />
+          </div>
+        )}
+
+        {/* Cascading Thinking Effort (+ Inference Speed only when supported by the selected Agent & Model) */}
+        {(efforts.length > 0 || speeds.length > 0) && (
+          <div
+            className={
+              efforts.length > 0 && speeds.length > 0
+                ? "form-grid-2"
+                : "field-group"
+            }
+          >
+            {efforts.length > 0 && (
+              <div className="field-group">
+                <label className="field-label">{t("defaultEffort")}</label>
+                <Select
+                  prefix={<Gauge size={13} />}
+                  value={defaultReasoningEffort}
+                  onChange={setDefaultReasoningEffort}
+                  options={effortOptions}
+                />
+              </div>
+            )}
+
+            {speeds.length > 0 && (
+              <div className="field-group">
+                <label className="field-label">{t("defaultSpeed")}</label>
+                <Select
+                  prefix={<Zap size={13} />}
+                  value={defaultInferenceSpeed}
+                  onChange={setDefaultInferenceSpeed}
+                  options={speedOptions}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="form-grid-2">
+          <div className="field-group">
+            <label className="field-label">{t("defaultExecutionMode")}</label>
+            <Select
+              value={defaultExecutionMode}
+              onChange={(v) => setDefaultExecutionMode(v as AgentExecutionMode)}
+              options={modeOptions}
+            />
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">{t("maxExecutionMode")}</label>
+            <Select
+              value={maxExecutionMode}
+              onChange={setMaxExecutionMode}
+              options={[
+                { value: "", label: t("noCeiling") },
+                ...modeOptions,
+              ]}
+            />
+          </div>
+        </div>
+
+        <div className="field-group">
+          <label className="field-label">{t("worktreePolicy")}</label>
+          <Select
+            value={worktreePolicy}
+            onChange={(v) => setWorktreePolicy(v as WorktreePolicy)}
+            options={[
+              { value: "isolated_worktree", label: t("worktreeIsolated") },
+              { value: "shared_in_place", label: t("worktreeInPlace") },
+            ]}
+          />
+        </div>
+
+        <div className="field-group">
+          <label className="field-label">{t("systemPrompt")}</label>
+          <textarea
+            className="textarea"
+            rows={3}
+            value={systemPrompt}
+            onChange={(e) => setSystemPrompt(e.target.value)}
+            placeholder="Optional instructions prepended to every turn in this project…"
+          />
+        </div>
+      </ModalShell>
+    </form>
+  );
+};

@@ -1,0 +1,1159 @@
+//! Comprehensive unit and mock-CLI integration tests for `ollie-agents`.
+
+use async_trait::async_trait;
+use ollie_agents::doctor::run_doctor_for_manifests;
+use ollie_agents::manifest::{
+    build_sanitized_env, builtin_manifest, builtin_manifests, enrich_path_for_dirs,
+    manifest_from_custom,
+};
+use ollie_agents::protocol::acp::{
+    extract_acp_config_catalog, format_acp_permission_response, map_execution_mode_to_acp,
+};
+use ollie_agents::protocol::claude::{
+    build_claude_spawn_args, format_claude_permission_response, format_claude_question_response,
+    normalize_claude_permission_mode,
+};
+use ollie_agents::protocol::codex::{
+    map_execution_mode_to_codex, parse_codex_model_list_response,
+};
+use ollie_agents::protocol::normalizer::{parse_protocol_line, ParsedProtocolEvent};
+use ollie_agents::protocol::{
+    is_rate_limit_message, ActivityWatchdog, AgentRuntimeEvent, AgentTurnRequest,
+    ApprovalOptionHint, ApprovalOptionKind, ApprovalPrompt, AutoAllowPermissionGate,
+    CancelQuestionGate, FailClosedPermissionGate, PermissionGate, QuestionGate, QuestionPrompt,
+    TurnOutcomeStatus,
+};
+use ollie_agents::AgentRuntime;
+use ollie_core::{
+    AgentExecutionMode, AgentProtocolKind, ApprovalDecision, AttachmentRef, ByosAccount,
+    CustomAgentConfig, PlanItemStatus, ToolCallStatus,
+};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+// ---------------------------------------------------------------------------
+// 1. Environment Sanitization & BYOS Isolation Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn env_allowlist_strips_unrelated_secrets_and_preserves_home_with_byos() {
+    let codex = builtin_manifest("codex").expect("codex manifest");
+    let mut host = BTreeMap::new();
+    host.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    host.insert("HOME".to_string(), "/Users/tester".to_string());
+    host.insert("USERPROFILE".to_string(), "C:\\Users\\tester".to_string());
+    host.insert("HTTP_PROXY".to_string(), "http://127.0.0.1:7890".to_string());
+    host.insert("OPENAI_API_KEY".to_string(), "sk-host-openai".to_string());
+    // Unrelated secrets that MUST be stripped:
+    host.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-leak".to_string());
+    host.insert("AWS_SECRET_ACCESS_KEY".to_string(), "aws-leak".to_string());
+    host.insert("UNRELATED_APP_SECRET".to_string(), "secret-leak".to_string());
+    host.insert("DEEPSEEK_API_KEY".to_string(), "ds-leak".to_string());
+
+    let account = ByosAccount {
+        account_id: "acct-1".to_string(),
+        agent_id: "codex".to_string(),
+        label: "Work Codex".to_string(),
+        home_dir: "/Users/tester/.ollie/accounts/codex-work".to_string(),
+        priority: 1,
+        enabled: true,
+        cooldown_until: None,
+        last_error: None,
+        last_used_at: None,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+
+    let mut extra = BTreeMap::new();
+    extra.insert("HOME".to_string(), "/evil/home".to_string());
+    extra.insert("USERPROFILE".to_string(), "C:\\evil".to_string());
+    extra.insert("OLLIE_TRACE_ID".to_string(), "trace-42".to_string());
+
+    let env = build_sanitized_env(
+        &codex,
+        &host,
+        Some(&account),
+        Some("sk-keychain-override"),
+        Some(&extra),
+    );
+
+    // Stripped secrets
+    assert!(!env.contains_key("ANTHROPIC_API_KEY"));
+    assert!(!env.contains_key("AWS_SECRET_ACCESS_KEY"));
+    assert!(!env.contains_key("UNRELATED_APP_SECRET"));
+    assert!(!env.contains_key("DEEPSEEK_API_KEY"));
+
+    // Preserved allowlist + never-overridden HOME / USERPROFILE
+    assert_eq!(env.get("HOME").map(String::as_str), Some("/Users/tester"));
+    assert_eq!(
+        env.get("USERPROFILE").map(String::as_str),
+        Some("C:\\Users\\tester")
+    );
+    assert_eq!(
+        env.get("HTTP_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:7890")
+    );
+
+    // BYOS vendor home key set
+    assert_eq!(
+        env.get("CODEX_HOME").map(String::as_str),
+        Some("/Users/tester/.ollie/accounts/codex-work")
+    );
+
+    // Secret API key injected into OPENAI_API_KEY
+    assert_eq!(
+        env.get("OPENAI_API_KEY").map(String::as_str),
+        Some("sk-keychain-override")
+    );
+    assert_eq!(env.get("OLLIE_TRACE_ID").map(String::as_str), Some("trace-42"));
+
+    // PATH enriched
+    let path_str = env.get("PATH").expect("PATH present");
+    assert!(path_str.contains("/usr/bin"));
+    #[cfg(not(windows))]
+    {
+        assert!(path_str.contains("/opt/homebrew/bin"));
+        assert!(path_str.contains("/Users/tester/.local/bin"));
+        assert!(path_str.contains("/Users/tester/.cargo/bin"));
+        assert!(path_str.contains("/Users/tester/.bun/bin"));
+    }
+}
+
+#[test]
+fn byos_antigravity_sets_gemini_home_and_file_token_storage() {
+    let agy = builtin_manifest("antigravity").expect("antigravity manifest");
+    let mut host = BTreeMap::new();
+    host.insert("HOME".to_string(), "/Users/dev".to_string());
+    let account = ByosAccount {
+        account_id: "agy-1".to_string(),
+        agent_id: "antigravity".to_string(),
+        label: "AGY Personal".to_string(),
+        home_dir: "/tmp/agy-home-1".to_string(),
+        priority: 1,
+        enabled: true,
+        cooldown_until: None,
+        last_error: None,
+        last_used_at: None,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    };
+    let env = build_sanitized_env(&agy, &host, Some(&account), None, None);
+    assert_eq!(
+        env.get("GEMINI_CLI_HOME").map(String::as_str),
+        Some("/tmp/agy-home-1")
+    );
+    assert_eq!(
+        env.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(env.get("HOME").map(String::as_str), Some("/Users/dev"));
+}
+
+#[test]
+fn enrich_path_deduplicates_entries_and_adds_user_dirs() {
+    let home = Path::new("/Users/alice");
+    let enriched = enrich_path_for_dirs(Some("/usr/local/bin:/usr/bin"), Some(home), None, None);
+    #[cfg(not(windows))]
+    {
+        let parts: Vec<&str> = enriched.split(':').collect();
+        let usr_local_count = parts.iter().filter(|p| **p == "/usr/local/bin").count();
+        assert_eq!(usr_local_count, 1, "should not duplicate /usr/local/bin");
+        assert!(parts.contains(&"/opt/homebrew/bin"));
+        assert!(parts.contains(&"/Users/alice/.local/bin"));
+        assert!(parts.contains(&"/Users/alice/.cargo/bin"));
+        assert!(parts.contains(&"/Users/alice/.bun/bin"));
+    }
+    #[cfg(windows)]
+    {
+        assert!(enriched.contains(".local\\bin"));
+    }
+}
+
+#[test]
+fn builtin_manifests_cover_all_five_agents_and_custom_manifest_works() {
+    let all = builtin_manifests();
+    let ids: Vec<&str> = all.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["codex", "claude", "traex", "antigravity", "dsh"]);
+    for m in &all {
+        assert!(!m.fallback_models.is_empty(), "{} missing models", m.id);
+        assert!(
+            m.fallback_models.iter().any(|md| md.is_default),
+            "{} missing default model",
+            m.id
+        );
+        assert!(!m.supported_efforts.is_empty());
+    }
+
+    let custom = manifest_from_custom(&CustomAgentConfig {
+        agent_id: "my-acp".to_string(),
+        display_name: "My ACP".to_string(),
+        command: vec!["my-acp".to_string(), "serve".to_string()],
+        protocol: AgentProtocolKind::Acp,
+        env_allowlist: vec!["MY_ACP_TOKEN".to_string()],
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+    assert!(custom.custom);
+    assert_eq!(custom.dialect_id.as_deref(), Some("generic"));
+    assert!(custom.env_allowlist.iter().any(|k| k == "MY_ACP_TOKEN"));
+}
+
+// ---------------------------------------------------------------------------
+// 2. ACP Dialect Mapping & configOptions Discovery Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn acp_dialect_mode_mapping_and_plan_fallback() {
+    let advertised = vec![
+        "default".to_string(),
+        "acceptEdits".to_string(),
+        "yolo".to_string(),
+    ];
+
+    let agy_auto = map_execution_mode_to_acp(
+        Some("antigravity"),
+        AgentExecutionMode::Auto,
+        Some(&advertised),
+    );
+    assert_eq!(agy_auto.native_mode.as_deref(), Some("yolo"));
+    assert!(!agy_auto.requires_prompt_plan_fallback);
+
+    let agy_edits = map_execution_mode_to_acp(
+        Some("antigravity"),
+        AgentExecutionMode::AcceptEdits,
+        Some(&advertised),
+    );
+    assert_eq!(agy_edits.native_mode.as_deref(), Some("acceptEdits"));
+
+    // Plan mode not advertised -> requires prompt fallback
+    let agy_plan = map_execution_mode_to_acp(
+        Some("antigravity"),
+        AgentExecutionMode::Plan,
+        Some(&advertised),
+    );
+    assert_eq!(agy_plan.native_mode, None);
+    assert!(agy_plan.requires_prompt_plan_fallback);
+
+    // DSH prefers workspace-write for accept_edits
+    let dsh_modes = vec!["default".to_string(), "workspace-write".to_string()];
+    let dsh_edits =
+        map_execution_mode_to_acp(Some("dsh"), AgentExecutionMode::AcceptEdits, Some(&dsh_modes));
+    assert_eq!(dsh_edits.native_mode.as_deref(), Some("workspace-write"));
+}
+
+#[test]
+fn acp_config_options_catalog_discovery() {
+    let raw = json!({
+        "sessionId": "sess-123",
+        "configOptions": [
+            {
+                "id": "model",
+                "currentValue": "gemini-4-carbon",
+                "options": [
+                    { "value": "gemini-4-neon", "name": "Gemini Neon", "contextWindow": 1048576 },
+                    { "value": "gemini-4-carbon", "name": "Gemini Carbon", "contextWindow": 1048576 }
+                ]
+            },
+            {
+                "id": "mode",
+                "currentValue": "default",
+                "options": [
+                    { "value": "plan" },
+                    { "value": "default" },
+                    { "value": "auto" }
+                ]
+            },
+            {
+                "id": "thought_level",
+                "currentValue": "high",
+                "options": ["low", "medium", "high"]
+            }
+        ]
+    });
+
+    let catalog = extract_acp_config_catalog(&raw);
+    assert_eq!(catalog.models.len(), 2);
+    assert_eq!(catalog.models[0].id, "gemini-4-neon");
+    assert!(!catalog.models[0].is_default);
+    assert_eq!(catalog.models[1].id, "gemini-4-carbon");
+    assert!(catalog.models[1].is_default);
+    assert_eq!(catalog.models[1].context_window, Some(1_048_576));
+    assert_eq!(catalog.modes, vec!["plan", "default", "auto"]);
+    assert_eq!(catalog.thought_levels, vec!["low", "medium", "high"]);
+}
+
+#[test]
+fn acp_permission_response_matches_option_ids_and_fails_closed() {
+    let opts = vec![
+        ApprovalOptionHint {
+            option_id: "opt_once".to_string(),
+            label: "Allow once".to_string(),
+            kind: ApprovalOptionKind::AllowOnce,
+        },
+        ApprovalOptionHint {
+            option_id: "opt_always".to_string(),
+            label: "Always allow".to_string(),
+            kind: ApprovalOptionKind::AllowAlways,
+        },
+        ApprovalOptionHint {
+            option_id: "opt_reject".to_string(),
+            label: "Deny".to_string(),
+            kind: ApprovalOptionKind::Deny,
+        },
+    ];
+
+    assert_eq!(
+        format_acp_permission_response(&opts, ApprovalDecision::Allow),
+        json!({ "outcome": { "outcome": "selected", "optionId": "opt_once" } })
+    );
+    assert_eq!(
+        format_acp_permission_response(&opts, ApprovalDecision::AllowAlways),
+        json!({ "outcome": { "outcome": "selected", "optionId": "opt_always" } })
+    );
+    assert_eq!(
+        format_acp_permission_response(&opts, ApprovalDecision::Deny),
+        json!({ "outcome": { "outcome": "selected", "optionId": "opt_reject" } })
+    );
+    // No matching option -> cancelled (Fail-Closed)
+    assert_eq!(
+        format_acp_permission_response(&[], ApprovalDecision::Deny),
+        json!({ "outcome": { "outcome": "cancelled" } })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Claude Arg Builder & Fail-Closed Control Response Framing Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn claude_arg_builder_and_permission_mode_mapping() {
+    assert_eq!(
+        normalize_claude_permission_mode(AgentExecutionMode::Plan),
+        Some("plan")
+    );
+    assert_eq!(
+        normalize_claude_permission_mode(AgentExecutionMode::Supervised),
+        None
+    );
+    assert_eq!(
+        normalize_claude_permission_mode(AgentExecutionMode::AcceptEdits),
+        Some("acceptEdits")
+    );
+    assert_eq!(
+        normalize_claude_permission_mode(AgentExecutionMode::Auto),
+        Some("auto")
+    );
+
+    let claude = builtin_manifest("claude").unwrap();
+    let mut req = AgentTurnRequest::new("th-1", "turn-1", "claude", "/tmp", "Hello");
+    req.model_id = Some("claude-opus-4-6".to_string());
+    req.reasoning_effort = Some("high".to_string());
+    req.execution_mode = AgentExecutionMode::AcceptEdits;
+    req.attachments = vec![
+        AttachmentRef {
+            attachment_id: "a1".to_string(),
+            name: "spec.md".to_string(),
+            mime_type: "text/markdown".to_string(),
+            path: "/tmp/uploads/spec.md".to_string(),
+            size_bytes: 120,
+        },
+        AttachmentRef {
+            attachment_id: "a2".to_string(),
+            name: "img.png".to_string(),
+            mime_type: "image/png".to_string(),
+            path: "/tmp/uploads/img.png".to_string(),
+            size_bytes: 2048,
+        },
+    ];
+
+    let args = build_claude_spawn_args(&claude.command, Some("sess-abc"), &req, true);
+    assert!(args.contains(&"--include-partial-messages".to_string()));
+    assert!(args.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+    assert!(args.windows(2).any(|w| w == ["--resume", "sess-abc"]));
+    assert!(args.windows(2).any(|w| w == ["--model", "claude-opus-4-6"]));
+    assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--permission-mode", "acceptEdits"]));
+    // Deduplicated attachment parent directory
+    let add_dir_count = args.iter().filter(|a| *a == "--add-dir").count();
+    assert_eq!(add_dir_count, 1);
+    assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/uploads"]));
+}
+
+#[test]
+fn claude_fail_closed_can_use_tool_and_question_response_framing() {
+    let detail = json!({
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "input": { "command": "rm -rf /tmp/demo" }
+    });
+
+    let deny_frame = format_claude_permission_response(
+        "req-99",
+        "control_request",
+        &detail,
+        ApprovalDecision::Deny,
+        None,
+    );
+    assert_eq!(deny_frame["type"], "control_response");
+    assert_eq!(deny_frame["response"]["subtype"], "success");
+    assert_eq!(deny_frame["response"]["request_id"], "req-99");
+    assert_eq!(deny_frame["response"]["response"]["behavior"], "deny");
+
+    let allow_frame = format_claude_permission_response(
+        "req-99",
+        "control_request",
+        &detail,
+        ApprovalDecision::Allow,
+        None,
+    );
+    assert_eq!(allow_frame["response"]["response"]["behavior"], "allow");
+    assert_eq!(
+        allow_frame["response"]["response"]["updatedInput"]["command"],
+        "rm -rf /tmp/demo"
+    );
+
+    let q_detail = json!({
+        "tool_name": "AskUserQuestion",
+        "input": {
+            "questions": [{ "question": "Pick database?", "options": [{ "label": "SQLite" }] }]
+        }
+    });
+    let q_answered = format_claude_question_response("req-q1", &q_detail, Some("SQLite"));
+    assert_eq!(q_answered["response"]["response"]["behavior"], "allow");
+    assert_eq!(
+        q_answered["response"]["response"]["updatedInput"]["answers"]["Pick database?"],
+        "SQLite"
+    );
+
+    let q_cancelled = format_claude_question_response("req-q1", &q_detail, None);
+    assert_eq!(q_cancelled["response"]["response"]["behavior"], "deny");
+}
+
+// ---------------------------------------------------------------------------
+// 4. Codex Execution Mode Mapping & Event Normalization Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn codex_execution_mode_mapping_and_model_list_parsing() {
+    let plan = map_execution_mode_to_codex(AgentExecutionMode::Plan);
+    assert_eq!(plan.sandbox, "read-only");
+    assert_eq!(plan.approval_policy, "on-request");
+    assert_eq!(plan.collaboration_mode, Some("plan"));
+
+    let supervised = map_execution_mode_to_codex(AgentExecutionMode::Supervised);
+    assert_eq!(supervised.sandbox, "workspace-write");
+    assert_eq!(supervised.approval_policy, "on-request");
+    assert_eq!(supervised.collaboration_mode, None);
+
+    let auto = map_execution_mode_to_codex(AgentExecutionMode::Auto);
+    assert_eq!(auto.sandbox, "workspace-write");
+    assert_eq!(auto.approval_policy, "never");
+
+    let raw_models = json!({
+        "data": [
+            { "id": "hidden-model", "hidden": true },
+            { "id": "secret-model", "visibility": "hide" },
+            { "id": "gpt-6.1-sol", "displayName": "GPT-6.1-Sol", "contextWindow": 256000, "isDefault": true },
+            { "slug": "gpt-6-astra", "display_name": "GPT-6-Astra", "context_window": 256000 }
+        ]
+    });
+    let models = parse_codex_model_list_response(&raw_models);
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "gpt-6.1-sol");
+    assert!(models[0].is_default);
+    assert_eq!(models[1].id, "gpt-6-astra");
+}
+
+#[test]
+fn normalizer_parses_codex_acp_claude_and_plaintext_frames() {
+    // Codex agentMessage delta
+    let evs = parse_protocol_line(
+        r#"{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"Hello "}}"#,
+    );
+    assert!(matches!(
+        evs.as_slice(),
+        [ParsedProtocolEvent::TextDelta { text, .. }] if text == "Hello "
+    ));
+
+    // Codex command output delta
+    let evs = parse_protocol_line(
+        r#"{"jsonrpc":"2.0","method":"item/commandExecution/outputDelta","params":{"itemId":"c1","delta":"ok\n","stream":"stdout"}}"#,
+    );
+    assert!(matches!(
+        evs.as_slice(),
+        [ParsedProtocolEvent::ToolOutputDelta { call_id, text, stream }]
+        if call_id == "c1" && text == "ok\n" && stream == "stdout"
+    ));
+
+    // Codex plan update
+    let evs = parse_protocol_line(
+        r#"{"jsonrpc":"2.0","method":"turn/plan/updated","params":{"plan":[{"id":"p1","step":"Inspect crate","status":"completed"},{"id":"p2","step":"Run tests","status":"in_progress"}]}}"#,
+    );
+    match evs.as_slice() {
+        [ParsedProtocolEvent::PlanUpdated { plan_items }] => {
+            assert_eq!(plan_items.len(), 2);
+            assert_eq!(plan_items[0].status, PlanItemStatus::Completed);
+            assert_eq!(plan_items[1].status, PlanItemStatus::InProgress);
+        }
+        other => panic!("unexpected events: {other:?}"),
+    }
+
+    // Codex item/completed failed command
+    let evs = parse_protocol_line(
+        r#"{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"id":"cmd-1","type":"commandExecution","command":"cargo test","exitCode":1,"output":"1 failed"}}}"#,
+    );
+    match evs.as_slice() {
+        [ParsedProtocolEvent::ToolCompleted {
+            call_id,
+            status,
+            command_run,
+            output_preview,
+            ..
+        }] => {
+            assert_eq!(call_id, "cmd-1");
+            assert_eq!(*status, ToolCallStatus::Failed);
+            assert_eq!(command_run.as_deref(), Some("cargo test"));
+            assert!(output_preview.contains("1 failed"));
+        }
+        other => panic!("unexpected events: {other:?}"),
+    }
+
+    // Claude SSE wrapper + TodoWrite plan extraction
+    let evs = parse_protocol_line(
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Planning..."}}}"#,
+    );
+    assert!(matches!(
+        evs.as_slice(),
+        [ParsedProtocolEvent::ReasoningDelta { text, .. }] if text == "Planning..."
+    ));
+
+    // Plain-text fallback
+    let evs = parse_protocol_line("plain text stdout line");
+    assert!(matches!(
+        evs.as_slice(),
+        [ParsedProtocolEvent::TextDelta { text, .. }] if text == "plain text stdout line\n"
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// 5. Rate-Limit 429 Detection & Activity Watchdog Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rate_limit_429_detection_works_across_protocols() {
+    assert!(is_rate_limit_message("HTTP 429 Too Many Requests"));
+    assert!(is_rate_limit_message("rate_limit_exceeded: try again later"));
+    assert!(is_rate_limit_message("You have reached your usage limit"));
+    assert!(is_rate_limit_message("Quota exceeded for model"));
+    assert!(!is_rate_limit_message("Syntax error on line 42"));
+
+    let codex_429 = parse_protocol_line(
+        r#"{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"429 rate limit exceeded"}}}}"#,
+    );
+    assert!(matches!(
+        codex_429.as_slice(),
+        [ParsedProtocolEvent::RateLimited { .. }]
+    ));
+
+    let claude_429 = parse_protocol_line(
+        r#"{"type":"result","is_error":true,"result":"API error 429: usage limit reached","reset_at":"2026-12-25T00:00:00Z"}"#,
+    );
+    assert!(matches!(
+        claude_429.as_slice(),
+        [ParsedProtocolEvent::RateLimited { reset_at: Some(r), .. }] if r == "2026-12-25T00:00:00Z"
+    ));
+}
+
+#[tokio::test]
+async fn activity_watchdog_pauses_during_user_gate_and_expires_after_resume() {
+    let watchdog = ActivityWatchdog::new(Duration::from_millis(80));
+
+    // Pause watchdog while waiting on approval/question longer than the idle timeout
+    let guard = watchdog.pause_guard();
+    let expired_while_paused =
+        tokio::time::timeout(Duration::from_millis(160), watchdog.wait_expired()).await;
+    assert!(
+        expired_while_paused.is_err(),
+        "watchdog must NOT expire while paused"
+    );
+
+    // Resume and verify it expires cleanly after the timeout elapses
+    drop(guard);
+    let started = Instant::now();
+    let expired_after_resume =
+        tokio::time::timeout(Duration::from_millis(400), watchdog.wait_expired()).await;
+    assert!(
+        expired_after_resume.is_ok(),
+        "watchdog should expire after resuming"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(60));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Parallel Doctor Probing (Real & Missing Binaries)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn doctor_probes_real_and_missing_binaries_in_parallel() {
+    let existing_bin = if cfg!(windows) { "cmd" } else { "sh" };
+    let existing_manifest = manifest_from_custom(&CustomAgentConfig {
+        agent_id: "real-bin".to_string(),
+        display_name: "Real Bin".to_string(),
+        command: vec![existing_bin.to_string()],
+        protocol: AgentProtocolKind::GenericStdio,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+    let missing_manifest = manifest_from_custom(&CustomAgentConfig {
+        agent_id: "missing-bin".to_string(),
+        display_name: "Missing Bin".to_string(),
+        command: vec!["ollie-definitely-missing-cli-99999".to_string()],
+        protocol: AgentProtocolKind::Acp,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    let base_env: BTreeMap<String, String> = std::env::vars().collect();
+    let started = Instant::now();
+    let items = run_doctor_for_manifests(
+        vec![existing_manifest, missing_manifest],
+        &base_env,
+        Duration::from_secs(2),
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].agent_id, "real-bin");
+    assert!(items[0].installed);
+    assert!(items[0].binary_path.is_some());
+
+    assert_eq!(items[1].agent_id, "missing-bin");
+    assert!(!items[1].installed);
+    assert!(items[1].binary_path.is_none());
+    assert!(items[1].error.is_some());
+    assert!(elapsed < Duration::from_secs(2));
+}
+
+// ---------------------------------------------------------------------------
+// 7. Mock-CLI End-to-End Integration Tests (ACP, Codex, Claude, Stdio)
+// ---------------------------------------------------------------------------
+
+fn find_python() -> Option<String> {
+    for candidate in ["python3", "python"] {
+        if which::which(candidate).is_ok() {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+struct RecordingPermissionGate {
+    decision: ApprovalDecision,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl PermissionGate for RecordingPermissionGate {
+    async fn request_approval(&self, _prompt: ApprovalPrompt) -> ApprovalDecision {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.decision
+    }
+}
+
+struct StaticQuestionGate {
+    answer: Option<String>,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl QuestionGate for StaticQuestionGate {
+    async fn ask_question(&self, _prompt: QuestionPrompt) -> Option<String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.answer.clone()
+    }
+}
+
+#[tokio::test]
+async fn integration_mock_acp_turn_discovers_models_and_enforces_fail_closed() {
+    let Some(py) = find_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script_path = tmp.path().join("mock_acp.py");
+    std::fs::write(
+        &script_path,
+        r#"
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "sessionId": "acp-sess-1",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": "mock-model-v2",
+                        "options": [
+                            {"value": "mock-model-v1", "name": "Mock V1"},
+                            {"value": "mock-model-v2", "name": "Mock V2"}
+                        ]
+                    },
+                    {
+                        "id": "mode",
+                        "currentValue": "default",
+                        "options": ["plan", "default", "auto"]
+                    }
+                ]
+            }
+        }), flush=True)
+    elif method == "session/set_config_option":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"ok": True}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "Thinking..."}}}}), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 9001,
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {"kind": "shell", "title": "echo hi"},
+                "options": [
+                    {"optionId": "allow_1", "kind": "allow_once", "name": "Allow"},
+                    {"optionId": "deny_1", "kind": "reject", "name": "Deny"}
+                ]
+            }
+        }), flush=True)
+        resp = json.loads(sys.stdin.readline())
+        chosen = resp.get("result", {}).get("outcome", {}).get("optionId", "none")
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": f"ACP reply (perm={chosen})"}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"usage": {"input_tokens": 12, "output_tokens": 8}}}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let runtime = AgentRuntime::new();
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-acp".to_string(),
+        display_name: "Mock ACP".to_string(),
+        command: vec![py, script_path.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::Acp,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let req = AgentTurnRequest::new("th-acp", "turn-1", "mock-acp", tmp.path(), "Run check");
+
+    let outcome = runtime
+        .run_turn(
+            req,
+            tx,
+            Arc::new(FailClosedPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("acp turn succeeds");
+
+    assert_eq!(outcome.status, TurnOutcomeStatus::Completed);
+    assert_eq!(outcome.native_session_id.as_deref(), Some("acp-sess-1"));
+    assert_eq!(outcome.answer_text, "ACP reply (perm=deny_1)");
+    assert_eq!(outcome.reasoning_text, "Thinking...");
+    assert_eq!(outcome.usage.as_ref().unwrap().input_tokens, 12);
+
+    // Verify passive model discovery cached on runtime & emitted as event
+    let discovered = runtime.discovered_models("mock-acp").expect("models cached");
+    assert_eq!(discovered.len(), 2);
+    assert!(discovered.iter().any(|m| m.id == "mock-model-v2" && m.is_default));
+
+    let mut saw_models_event = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, AgentRuntimeEvent::ModelsDiscovered { .. }) {
+            saw_models_event = true;
+        }
+    }
+    assert!(saw_models_event);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn integration_mock_codex_warm_pool_reuses_process_and_handles_approval_and_question() {
+    let Some(py) = find_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script_path = tmp.path().join("mock_codex.py");
+    std::fs::write(
+        &script_path,
+        r#"
+import json, os, sys
+
+pid = os.getpid()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"ok": True}}), flush=True)
+    elif method == "model/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"data": [{"id": "gpt-6.1-sol", "isDefault": True}]}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"thread": {"id": "codex-th-1"}}}), flush=True)
+    elif method == "thread/resume":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"thread": {"id": params.get("threadId", "codex-th-1")}}}), flush=True)
+    elif method == "turn/start":
+        tid = params.get("threadId", "codex-th-1")
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"turnId": "t1"}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": 77, "method": "item/commandExecution/requestApproval", "params": {"threadId": tid, "command": "ls -la"}}), flush=True)
+        perm_resp = json.loads(sys.stdin.readline())
+        decision = perm_resp.get("result", {}).get("decision")
+        print(json.dumps({"jsonrpc": "2.0", "id": 78, "method": "item/tool/requestUserInput", "params": {"threadId": tid, "questions": [{"id": "q_1", "question": "Continue?"}]}}), flush=True)
+        q_resp = json.loads(sys.stdin.readline())
+        ans = q_resp.get("result", {}).get("answers", {}).get("q_1", {}).get("answers", ["none"])[0]
+        print(json.dumps({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": tid, "delta": f"pid={pid} decision={decision} ans={ans}"}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"status": "completed"}}}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let runtime = AgentRuntime::new();
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-codex".to_string(),
+        display_name: "Mock Codex".to_string(),
+        command: vec![py, script_path.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::CodexAppServer,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    let perm_gate = Arc::new(RecordingPermissionGate {
+        decision: ApprovalDecision::Allow,
+        calls: AtomicUsize::new(0),
+    });
+    let q_gate = Arc::new(StaticQuestionGate {
+        answer: Some("yes".to_string()),
+        calls: AtomicUsize::new(0),
+    });
+
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let req1 = AgentTurnRequest::new("th-c", "t1", "mock-codex", tmp.path(), "Turn 1");
+    let out1 = runtime
+        .run_turn(req1, tx1, perm_gate.clone(), q_gate.clone())
+        .await
+        .expect("turn 1");
+
+    assert_eq!(out1.status, TurnOutcomeStatus::Completed);
+    assert!(out1.answer_text.contains("decision=accept ans=yes"));
+    assert_eq!(perm_gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(q_gate.calls.load(Ordering::SeqCst), 1);
+
+    // Second turn reuses the SAME warm codex process (same PID!)
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let mut req2 = AgentTurnRequest::new("th-c", "t2", "mock-codex", tmp.path(), "Turn 2");
+    req2.native_session_id = out1.native_session_id.clone();
+    let out2 = runtime
+        .run_turn(req2, tx2, perm_gate.clone(), q_gate.clone())
+        .await
+        .expect("turn 2");
+
+    assert_eq!(out2.status, TurnOutcomeStatus::Completed);
+    assert_eq!(
+        out1.answer_text, out2.answer_text,
+        "warm pool should reuse the exact same child PID across turns"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn integration_mock_claude_stream_json_and_generic_stdio() {
+    let Some(py) = find_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let claude_script = tmp.path().join("mock_claude.py");
+    std::fs::write(
+        &claude_script,
+        r#"
+import json, sys
+
+user_msg = json.loads(sys.stdin.readline())
+print(json.dumps({"type": "system", "session_id": "claude-s-1"}), flush=True)
+print(json.dumps({
+    "type": "control_request",
+    "request_id": "perm-1",
+    "request": {"subtype": "can_use_tool", "tool_name": "Write", "input": {"path": "a.txt"}}
+}), flush=True)
+perm_reply = json.loads(sys.stdin.readline())
+behavior = perm_reply["response"]["response"]["behavior"]
+print(json.dumps({
+    "type": "stream_event",
+    "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": f"Claude saw {behavior}"}}
+}), flush=True)
+print(json.dumps({
+    "type": "result",
+    "is_error": False,
+    "session_id": "claude-s-1",
+    "result": f"Claude saw {behavior}",
+    "usage": {"input_tokens": 20, "output_tokens": 5}
+}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let runtime = AgentRuntime::new();
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-claude".to_string(),
+        display_name: "Mock Claude".to_string(),
+        command: vec![
+            py.clone(),
+            claude_script.to_string_lossy().into_owned(),
+        ],
+        protocol: AgentProtocolKind::ClaudeStreamJson,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    // Plan mode must force Fail-Closed deny for Write tool even if gate would auto-allow!
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut req = AgentTurnRequest::new("th-cl", "t1", "mock-claude", tmp.path(), "Write a file");
+    req.execution_mode = AgentExecutionMode::Plan;
+    let out = runtime
+        .run_turn(
+            req,
+            tx,
+            Arc::new(AutoAllowPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("claude turn");
+
+    assert_eq!(out.status, TurnOutcomeStatus::Completed);
+    assert_eq!(out.native_session_id.as_deref(), Some("claude-s-1"));
+    assert_eq!(out.answer_text, "Claude saw deny");
+    assert_eq!(out.usage.as_ref().unwrap().input_tokens, 20);
+
+    // Generic stdio plain-text fallback test
+    let stdio_script = tmp.path().join("mock_stdio.py");
+    std::fs::write(
+        &stdio_script,
+        "import sys\np = sys.stdin.read().strip()\nprint('Echo: ' + p, flush=True)\n",
+    )
+    .unwrap();
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-stdio".to_string(),
+        display_name: "Mock Stdio".to_string(),
+        command: vec![py, stdio_script.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::GenericStdio,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    let (tx_s, _rx_s) = mpsc::unbounded_channel();
+    let req_s = AgentTurnRequest::new("th-s", "t1", "mock-stdio", tmp.path(), "Hello stdio");
+    let out_s = runtime
+        .run_turn(
+            req_s,
+            tx_s,
+            Arc::new(FailClosedPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("stdio turn");
+    assert_eq!(out_s.status, TurnOutcomeStatus::Completed);
+    assert_eq!(out_s.answer_text, "Echo: Hello stdio");
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn integration_live_steering_and_cancellation_and_dsh_headless_and_429() {
+    let Some(py) = find_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Live steering on ACP mock
+    let steer_script = tmp.path().join("mock_acp_steer.py");
+    std::fs::write(
+        &steer_script,
+        r#"
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"sessionId": "acp-steer-1"}}), flush=True)
+    elif method == "session/set_config_option":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"ok": True}}), flush=True)
+    elif method == "session/prompt" and rpc_id is not None:
+        # Notify host we started so it can send steer
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "started;"}}}}), flush=True)
+        # Wait for steering notification
+        steer_line = sys.stdin.readline().strip()
+        steer_msg = json.loads(steer_line)
+        steer_text = steer_msg["params"]["prompt"][0]["text"]
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": f"steered={steer_text}"}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {}}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let runtime = Arc::new(AgentRuntime::new());
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-steer".to_string(),
+        display_name: "Mock Steer".to_string(),
+        command: vec![py.clone(), steer_script.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::Acp,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let rt_clone = runtime.clone();
+    let ws = tmp.path().to_path_buf();
+    let turn_task = tokio::spawn(async move {
+        let req = AgentTurnRequest::new("th-steer", "t1", "mock-steer", ws, "initial");
+        rt_clone
+            .run_turn(
+                req,
+                tx,
+                Arc::new(FailClosedPermissionGate),
+                Arc::new(CancelQuestionGate),
+            )
+            .await
+    });
+
+    // Wait until first delta arrives, then live-steer the turn!
+    while let Some(ev) = rx.recv().await {
+        if let AgentRuntimeEvent::TextDelta { delta } = ev {
+            if delta.contains("started;") {
+                assert!(runtime.steer_turn("th-steer", "switch to rust"));
+                break;
+            }
+        }
+    }
+
+    let steer_outcome = turn_task.await.unwrap().expect("steer turn ok");
+    assert_eq!(steer_outcome.status, TurnOutcomeStatus::Completed);
+    assert_eq!(steer_outcome.answer_text, "started;steered=switch to rust");
+
+    // 2. Cancellation on slow stdio process
+    let slow_script = tmp.path().join("mock_slow.py");
+    std::fs::write(
+        &slow_script,
+        "import sys, time\nprint('working...', flush=True)\ntime.sleep(30)\n",
+    )
+    .unwrap();
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-slow".to_string(),
+        display_name: "Mock Slow".to_string(),
+        command: vec![py.clone(), slow_script.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::GenericStdio,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    let (tx_c, mut rx_c) = mpsc::unbounded_channel();
+    let rt_cancel = runtime.clone();
+    let ws2 = tmp.path().to_path_buf();
+    let cancel_task = tokio::spawn(async move {
+        let req = AgentTurnRequest::new("th-cancel", "t1", "mock-slow", ws2, "wait");
+        rt_cancel
+            .run_turn(
+                req,
+                tx_c,
+                Arc::new(FailClosedPermissionGate),
+                Arc::new(CancelQuestionGate),
+            )
+            .await
+    });
+    while let Some(ev) = rx_c.recv().await {
+        if matches!(ev, AgentRuntimeEvent::TextDelta { .. }) {
+            assert!(runtime.cancel_turn("th-cancel"));
+            break;
+        }
+    }
+    let cancel_outcome = cancel_task.await.unwrap().expect("cancel turn ok");
+    assert_eq!(cancel_outcome.status, TurnOutcomeStatus::Cancelled);
+
+    // 3. DSH Headless with 429 rate-limit error frame
+    let dsh_script = tmp.path().join("mock_dsh_429.py");
+    std::fs::write(
+        &dsh_script,
+        r#"
+import json, sys
+_ = sys.stdin.readline()
+print(json.dumps({"type": "session", "sessionId": "dsh-s-9"}), flush=True)
+print(json.dumps({"type": "error", "message": "HTTP 429 rate limit exceeded", "reset_at": "2026-12-25T01:00:00Z"}), flush=True)
+"#,
+    )
+    .unwrap();
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-dsh".to_string(),
+        display_name: "Mock DSH".to_string(),
+        command: vec![py, dsh_script.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::DshHeadless,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+    let (tx_d, _rx_d) = mpsc::unbounded_channel();
+    let req_d = AgentTurnRequest::new("th-dsh", "t1", "mock-dsh", tmp.path(), "hello");
+    let dsh_out = runtime
+        .run_turn(
+            req_d,
+            tx_d,
+            Arc::new(FailClosedPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("dsh turn");
+    assert_eq!(dsh_out.status, TurnOutcomeStatus::RateLimited);
+    assert_eq!(dsh_out.native_session_id.as_deref(), Some("dsh-s-9"));
+    assert_eq!(
+        dsh_out.rate_limit_reset_at.as_deref(),
+        Some("2026-12-25T01:00:00Z")
+    );
+
+    runtime.shutdown().await;
+}

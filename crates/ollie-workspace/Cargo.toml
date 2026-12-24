@@ -1,0 +1,14 @@
+[package]
+name = "ollie-workspace"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ollie-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tempfile.workspace = true

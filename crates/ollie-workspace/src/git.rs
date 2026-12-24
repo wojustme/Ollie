@@ -1,0 +1,348 @@
+//! Cross-platform async Git command runner and repository inspection helpers.
+//!
+//! All commands invoke `git` with explicit argv (zero shell interpolation),
+//! suppress interactive credential prompts (`GIT_TERMINAL_PROMPT=0`), force
+//! `LC_ALL=C` for deterministic parsing, and apply `CREATE_NO_WINDOW` on
+//! Windows so subprocesses never flash a console window.
+
+use crate::{WorkspaceError, WorkspaceResult};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Captured output of a Git subprocess invocation.
+#[derive(Debug, Clone)]
+pub struct GitOutput {
+    pub success: bool,
+    pub status_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_bytes: Vec<u8>,
+}
+
+/// Options controlling how a Git command is executed.
+#[derive(Debug, Default)]
+pub struct GitRunOptions<'a> {
+    pub envs: &'a [(&'a str, OsString)],
+    pub optional_locks_zero: bool,
+    pub allow_failure: bool,
+    pub stdin_bytes: Option<&'a [u8]>,
+}
+
+fn build_git_command(cwd: Option<&Path>, args: &[&str], opts: &GitRunOptions<'_>) -> Command {
+    let mut cmd = Command::new("git");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.args(args);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GCM_INTERACTIVE", "never");
+    cmd.env("LC_ALL", "C");
+    if opts.optional_locks_zero {
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    for (k, v) in opts.envs {
+        cmd.env(k, v);
+    }
+
+    if opts.stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd
+}
+
+/// Execute `git` with explicit arguments and custom options.
+pub async fn run_git_with_options(
+    cwd: Option<&Path>,
+    args: &[&str],
+    opts: GitRunOptions<'_>,
+) -> WorkspaceResult<GitOutput> {
+    let mut cmd = build_git_command(cwd, args, &opts);
+
+    let output = if let Some(input) = opts.stdin_bytes {
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input).await?;
+            stdin.shutdown().await?;
+        }
+        child.wait_with_output().await?
+    } else {
+        cmd.output().await?
+    };
+
+    let stdout_bytes = output.stdout;
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let status_code = output.status.code();
+    let success = output.status.success();
+
+    if !success && !opts.allow_failure {
+        return Err(WorkspaceError::GitCommandFailed {
+            args: args.join(" "),
+            exit_code: status_code,
+            stderr: stderr.trim().to_string(),
+        });
+    }
+
+    Ok(GitOutput {
+        success,
+        status_code,
+        stdout,
+        stderr,
+        stdout_bytes,
+    })
+}
+
+/// Execute `git` in `cwd` with explicit argv; returns an error on non-zero exit.
+pub async fn run_git(cwd: impl AsRef<Path>, args: &[&str]) -> WorkspaceResult<GitOutput> {
+    run_git_with_options(Some(cwd.as_ref()), args, GitRunOptions::default()).await
+}
+
+/// Execute a read-only `git` command in `cwd` with `GIT_OPTIONAL_LOCKS=0`.
+pub async fn run_git_readonly(cwd: impl AsRef<Path>, args: &[&str]) -> WorkspaceResult<GitOutput> {
+    run_git_with_options(
+        Some(cwd.as_ref()),
+        args,
+        GitRunOptions {
+            optional_locks_zero: true,
+            ..GitRunOptions::default()
+        },
+    )
+    .await
+}
+
+/// Execute `git` in `cwd`, returning `Ok(GitOutput)` even if the exit status is non-zero.
+pub async fn run_git_allow_failure(
+    cwd: impl AsRef<Path>,
+    args: &[&str],
+) -> WorkspaceResult<GitOutput> {
+    run_git_with_options(
+        Some(cwd.as_ref()),
+        args,
+        GitRunOptions {
+            optional_locks_zero: true,
+            allow_failure: true,
+            ..GitRunOptions::default()
+        },
+    )
+    .await
+}
+
+/// Execute `git` with extra environment variables (e.g., `GIT_INDEX_FILE`).
+pub async fn run_git_with_env(
+    cwd: impl AsRef<Path>,
+    args: &[&str],
+    envs: &[(&str, OsString)],
+    optional_locks_zero: bool,
+    allow_failure: bool,
+) -> WorkspaceResult<GitOutput> {
+    run_git_with_options(
+        Some(cwd.as_ref()),
+        args,
+        GitRunOptions {
+            envs,
+            optional_locks_zero,
+            allow_failure,
+            stdin_bytes: None,
+        },
+    )
+    .await
+}
+
+/// Return `true` if `path` exists and resides inside a Git working tree.
+pub async fn is_git_repo(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    if !path.exists() {
+        return false;
+    }
+    match run_git_allow_failure(path, &["rev-parse", "--is-inside-work-tree"]).await {
+        Ok(out) => out.success && out.stdout.trim() == "true",
+        Err(_) => false,
+    }
+}
+
+/// Return the top-level working tree directory for `path`, or `None` if not a Git repo.
+pub async fn repo_top_level(path: impl AsRef<Path>) -> WorkspaceResult<Option<PathBuf>> {
+    let path = path.as_ref();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let out = run_git_allow_failure(path, &["rev-parse", "--show-toplevel"]).await?;
+    if !out.success {
+        return Ok(None);
+    }
+    let trimmed = out.stdout.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(trimmed)))
+    }
+}
+
+/// Return the currently checked-out branch name (if not detached and in a git repo).
+pub async fn current_branch(repo_root: impl AsRef<Path>) -> WorkspaceResult<Option<String>> {
+    let repo_root = repo_root.as_ref();
+    if !is_git_repo(repo_root).await {
+        return Ok(None);
+    }
+    let out = run_git_allow_failure(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+    if out.success {
+        let name = out.stdout.trim();
+        if !name.is_empty() {
+            return Ok(Some(name.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Detect the repository's default branch (e.g., `main` or `master`).
+///
+/// Resolution order:
+/// 1. `refs/remotes/origin/HEAD`
+/// 2. Local `main` branch
+/// 3. Local `master` branch
+/// 4. Current symbolic `HEAD` branch (works even on an unborn repository)
+/// 5. First local branch under `refs/heads`
+pub async fn detect_default_branch(repo_root: impl AsRef<Path>) -> WorkspaceResult<Option<String>> {
+    let repo_root = repo_root.as_ref();
+    if !is_git_repo(repo_root).await {
+        return Ok(None);
+    }
+
+    // 1. Check origin/HEAD symbolic ref
+    let origin_head = run_git_allow_failure(
+        repo_root,
+        &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .await?;
+    if origin_head.success {
+        let trimmed = origin_head.stdout.trim();
+        if let Some(stripped) = trimmed.strip_prefix("origin/") {
+            if !stripped.is_empty() {
+                return Ok(Some(stripped.to_string()));
+            }
+        } else if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+
+    // 2. Prefer local `main` then `master`
+    for candidate in ["main", "master"] {
+        let ref_path = format!("refs/heads/{candidate}");
+        let check = run_git_allow_failure(
+            repo_root,
+            &["show-ref", "--verify", "--quiet", &ref_path],
+        )
+        .await?;
+        if check.success {
+            return Ok(Some(candidate.to_string()));
+        }
+    }
+
+    // 3. Current symbolic HEAD (handles unborn HEAD or custom default branch like `develop`)
+    if let Some(branch) = current_branch(repo_root).await? {
+        return Ok(Some(branch));
+    }
+
+    // 4. First local branch in refs/heads
+    let refs = run_git_allow_failure(
+        repo_root,
+        &["for-each-ref", "--count=1", "--format=%(refname:short)", "refs/heads"],
+    )
+    .await?;
+    if refs.success {
+        let first = refs.stdout.trim();
+        if !first.is_empty() {
+            return Ok(Some(first.to_string()));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Return the commit SHA pointed to by `HEAD`, or `None` if not a Git repo or `HEAD` is unborn.
+pub async fn current_head_sha(repo_root: impl AsRef<Path>) -> WorkspaceResult<Option<String>> {
+    let repo_root = repo_root.as_ref();
+    if !is_git_repo(repo_root).await {
+        return Ok(None);
+    }
+    let out = run_git_allow_failure(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
+    if out.success {
+        let sha = out.stdout.trim();
+        if !sha.is_empty() {
+            return Ok(Some(sha.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Return the installed Git version string (e.g., `"git version 2.47.0"`).
+pub async fn git_version() -> WorkspaceResult<String> {
+    let out = run_git_with_options(
+        None,
+        &["--version"],
+        GitRunOptions {
+            optional_locks_zero: true,
+            ..GitRunOptions::default()
+        },
+    )
+    .await?;
+    Ok(out.stdout.trim().to_string())
+}
+
+/// Check whether a Git ref or revision resolves to a valid object.
+pub(crate) async fn rev_exists(repo_root: &Path, rev: &str) -> WorkspaceResult<bool> {
+    let out = run_git_allow_failure(repo_root, &["rev-parse", "--verify", "--quiet", rev]).await?;
+    Ok(out.success)
+}
+
+/// Check whether a local branch `refs/heads/<branch>` exists.
+pub(crate) async fn local_branch_exists(repo_root: &Path, branch: &str) -> WorkspaceResult<bool> {
+    let ref_name = format!("refs/heads/{branch}");
+    let out =
+        run_git_allow_failure(repo_root, &["show-ref", "--verify", "--quiet", &ref_name]).await?;
+    Ok(out.success)
+}
+
+/// Return fallback author/committer environment variables only if Git has no configured user identity.
+pub(crate) async fn fallback_identity_envs(repo_root: &Path) -> Vec<(&'static str, OsString)> {
+    let mut envs = Vec::new();
+    let has_name = run_git_allow_failure(repo_root, &["config", "--get", "user.name"])
+        .await
+        .map(|o| o.success && !o.stdout.trim().is_empty())
+        .unwrap_or(false);
+    let has_email = run_git_allow_failure(repo_root, &["config", "--get", "user.email"])
+        .await
+        .map(|o| o.success && !o.stdout.trim().is_empty())
+        .unwrap_or(false);
+
+    if !has_name {
+        envs.push(("GIT_AUTHOR_NAME", OsString::from("Ollie")));
+        envs.push(("GIT_COMMITTER_NAME", OsString::from("Ollie")));
+    }
+    if !has_email {
+        envs.push(("GIT_AUTHOR_EMAIL", OsString::from("ollie@local")));
+        envs.push(("GIT_COMMITTER_EMAIL", OsString::from("ollie@local")));
+    }
+    envs
+}
+
+/// Helper to construct an owned env tuple from any `AsRef<OsStr>`.
+pub(crate) fn env_kv(key: &'static str, val: impl AsRef<OsStr>) -> (&'static str, OsString) {
+    (key, val.as_ref().to_os_string())
+}

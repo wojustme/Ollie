@@ -1,0 +1,341 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { Swords, Play, ArrowUpRight } from "lucide-react";
+import { formatCost, formatTokens, useI18n } from "../i18n";
+import { storeActions, useStoreSelector } from "../ipc/store";
+import {
+  BUILTIN_AGENT_IDS,
+  type AgentExecutionMode,
+  type TurnRecord,
+} from "../ipc/types";
+import {
+  EXECUTION_MODE_ORDER,
+  formatModeLabel,
+  getAgentMeta,
+  getModelsForAgent,
+} from "../utils/agents";
+import { AgentBadge } from "../components/AgentBadge";
+import { MarkdownView } from "../components/MarkdownView";
+import { Select } from "../components/Select";
+
+const EMPTY_TURNS: TurnRecord[] = [];
+
+const ArenaThreadColumn: React.FC<{
+  sideLabel: string;
+  threadId: string | null;
+  onSelectThread: (id: string) => void;
+}> = ({ sideLabel, threadId, onSelectThread }) => {
+  const { t } = useI18n();
+  const threads = useStoreSelector((s) => s.threads);
+  const turns = useStoreSelector((s) =>
+    threadId ? s.turnsByThread[threadId] ?? EMPTY_TURNS : EMPTY_TURNS
+  );
+
+  const thread = threads.find((th) => th.threadId === threadId) ?? null;
+
+  useEffect(() => {
+    if (threadId) void storeActions.loadTurns(threadId);
+  }, [threadId]);
+
+  const totalCost = useMemo(() => {
+    let sum = 0;
+    let has = false;
+    for (const turn of turns) {
+      if (turn.usage?.totalCostUsd != null) {
+        sum += turn.usage.totalCostUsd;
+        has = true;
+      }
+    }
+    return has ? formatCost(sum) : null;
+  }, [turns]);
+
+  return (
+    <div className="arena-col">
+      <div className="arena-col-header">
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+          <span className="badge badge-neutral">{sideLabel}</span>
+          <Select
+            size="compact"
+            maxWidth={260}
+            menuMinWidth={220}
+            value={threadId ?? ""}
+            onChange={onSelectThread}
+            placeholder={t("selectThread")}
+            options={[
+              { value: "", label: t("selectThread") },
+              ...threads
+                .filter((th) => !th.archived)
+                .map((th) => ({
+                  value: th.threadId,
+                  label: th.title,
+                  dotColor: getAgentMeta(th.activeAgentId).colorVar,
+                })),
+            ]}
+          />
+        </div>
+
+        {thread && (
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <AgentBadge agentId={thread.activeAgentId} />
+            <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+              {formatTokens(thread.totalInputTokens + thread.totalOutputTokens)}
+              {totalCost ? ` · ${totalCost}` : ""}
+            </span>
+            <button
+              type="button"
+              className="icon-btn icon-btn-sm"
+              title={t("jumpToThread")}
+              onClick={() =>
+                storeActions.selectThread(thread.threadId, { tab: "chat" })
+              }
+            >
+              <ArrowUpRight size={13} />
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="arena-col-body">
+        {!thread ? (
+          <div className="empty-state">
+            <p>{t("selectThread")}</p>
+          </div>
+        ) : turns.length === 0 ? (
+          <div className="empty-state">
+            <p>{t("emptyChatTitle")}</p>
+          </div>
+        ) : (
+          turns.map((turn) => (
+            <div key={turn.turnId} className="turn-block">
+              <div
+                style={{
+                  padding: "8px 11px",
+                  borderRadius: "var(--radius-sm)",
+                  background: "var(--bg-muted)",
+                  fontSize: 12.5,
+                  color: "var(--ink-primary)",
+                }}
+              >
+                <span className="mono" style={{ color: "var(--ink-muted)", marginRight: 6 }}>
+                  #{turn.seq}
+                </span>
+                {turn.prompt}
+              </div>
+              <div className="assistant-card">
+                <MarkdownView
+                  content={turn.assistantText}
+                  streaming={turn.status === "running"}
+                />
+                <div className="turn-meta-bar">
+                  <div className="turn-meta-left">
+                    <AgentBadge agentId={turn.agentId} />
+                    {turn.modelId && (
+                      <span className="badge badge-neutral mono">{turn.modelId}</span>
+                    )}
+                  </div>
+                  {turn.usage && (
+                    <span className="mono">
+                      {formatTokens(turn.usage.inputTokens)}↓ /{" "}
+                      {formatTokens(turn.usage.outputTokens)}↑
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const ArenaPane: React.FC = () => {
+  const { t } = useI18n();
+  const projects = useStoreSelector((s) => s.projects);
+  const leftId = useStoreSelector((s) => s.arenaLeftThreadId);
+  const rightId = useStoreSelector((s) => s.arenaRightThreadId);
+  const doctorItems = useStoreSelector((s) => s.doctorItems);
+  const discoveredModels = useStoreSelector((s) => s.discoveredModels);
+  const customAgents = useStoreSelector((s) => s.customAgents);
+
+  const [projectId, setProjectId] = useState(projects[0]?.projectId ?? "");
+  const [agentA, setAgentA] = useState("codex");
+  const [agentB, setAgentB] = useState("claude");
+  const [mode, setMode] = useState<AgentExecutionMode>("supervised");
+  const [prompt, setPrompt] = useState("");
+  const [launching, setLaunching] = useState(false);
+
+  useEffect(() => {
+    if (!projectId && projects[0]) {
+      setProjectId(projects[0].projectId);
+    }
+  }, [projectId, projects]);
+
+  const availableAgents = useMemo(() => {
+    const list: string[] = [...BUILTIN_AGENT_IDS];
+    for (const c of customAgents) {
+      if (c.enabled && !list.includes(c.agentId)) list.push(c.agentId);
+    }
+    return list;
+  }, [customAgents]);
+
+  const handleLaunchParallel = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    const text = prompt.trim();
+    const targetProject = projectId || projects[0]?.projectId;
+    if (!text || !targetProject || launching) return;
+
+    setLaunching(true);
+    try {
+      const modelA =
+        getModelsForAgent(agentA, doctorItems, discoveredModels)[0]?.id ?? null;
+      const modelB =
+        getModelsForAgent(agentB, doctorItems, discoveredModels)[0]?.id ?? null;
+
+      const [tA, tB] = await Promise.all([
+        storeActions.createThread(
+          {
+            projectId: targetProject,
+            title: `[Arena ${agentA}] ${text.slice(0, 32)}`,
+            agentId: agentA,
+            modelId: modelA,
+            executionMode: mode,
+          },
+          false
+        ),
+        storeActions.createThread(
+          {
+            projectId: targetProject,
+            title: `[Arena ${agentB}] ${text.slice(0, 32)}`,
+            agentId: agentB,
+            modelId: modelB,
+            executionMode: mode,
+          },
+          false
+        ),
+      ]);
+
+      if (tA && tB) {
+        storeActions.setArenaThreads(tA.threadId, tB.threadId);
+        await Promise.all([
+          storeActions.sendMessage({
+            threadId: tA.threadId,
+            prompt: text,
+            agentId: agentA,
+            modelId: modelA,
+            executionMode: mode,
+          }),
+          storeActions.sendMessage({
+            threadId: tB.threadId,
+            prompt: text,
+            agentId: agentB,
+            modelId: modelB,
+            executionMode: mode,
+          }),
+        ]);
+        setPrompt("");
+      }
+    } finally {
+      setLaunching(false);
+    }
+  };
+
+  return (
+    <div className="arena-pane">
+      <form className="arena-launcher" onSubmit={(e) => void handleLaunchParallel(e)}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Swords size={15} style={{ color: "var(--accent)" }} />
+            <strong style={{ fontSize: 13 }}>{t("arenaTitle")}</strong>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <Select
+              size="compact"
+              value={projectId}
+              onChange={setProjectId}
+              menuMinWidth={168}
+              options={projects.map((p) => ({
+                value: p.projectId,
+                label: p.name,
+              }))}
+            />
+
+            <Select
+              size="compact"
+              value={agentA}
+              onChange={setAgentA}
+              menuMinWidth={168}
+              options={availableAgents.map((id) => {
+                const meta = getAgentMeta(id, customAgents);
+                return {
+                  value: id,
+                  label: `A: ${meta.name}`,
+                  dotColor: meta.colorVar,
+                };
+              })}
+            />
+
+            <span style={{ fontSize: 11.5, color: "var(--ink-muted)", fontWeight: 600 }}>vs</span>
+
+            <Select
+              size="compact"
+              value={agentB}
+              onChange={setAgentB}
+              menuMinWidth={168}
+              options={availableAgents.map((id) => {
+                const meta = getAgentMeta(id, customAgents);
+                return {
+                  value: id,
+                  label: `B: ${meta.name}`,
+                  dotColor: meta.colorVar,
+                };
+              })}
+            />
+
+            <Select
+              size="compact"
+              value={mode}
+              onChange={(val) => setMode(val as AgentExecutionMode)}
+              menuMinWidth={160}
+              options={EXECUTION_MODE_ORDER.map((m) => ({
+                value: m,
+                label: formatModeLabel(m, t),
+              }))}
+            />
+          </div>
+        </div>
+
+        <div style={{ display: "flex", gap: 8 }}>
+          <input
+            type="text"
+            className="input"
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder={t("arenaPromptPlaceholder")}
+          />
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={!prompt.trim() || projects.length === 0 || launching}
+          >
+            <Play size={13} />
+            <span>{t("arenaStartRun")}</span>
+          </button>
+        </div>
+      </form>
+
+      <div className="arena-grid">
+        <ArenaThreadColumn
+          sideLabel={t("arenaLeftPane")}
+          threadId={leftId}
+          onSelectThread={(id) => storeActions.setArenaThreads(id, rightId)}
+        />
+        <ArenaThreadColumn
+          sideLabel={t("arenaRightPane")}
+          threadId={rightId}
+          onSelectThread={(id) => storeActions.setArenaThreads(leftId, id)}
+        />
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,151 @@
+//! Ollie Desktop Tauri v2 host library.
+//!
+//! Wires together `ollie-core`, `ollie-storage`, `ollie-workspace`, `ollie-agents`,
+//! native OS platform helpers (macOS Intel/Apple Silicon & Windows 11), system tray,
+//! and all IPC commands with zero Node.js and zero local HTTP/WS server.
+
+pub mod commands;
+pub mod engine;
+pub mod platform;
+
+use crate::engine::{HostBridge, OllieEngine, TauriHostBridge};
+use crate::platform::keep_awake::KeepAwakeController;
+use crate::platform::tray;
+use ollie_agents::AgentRuntime;
+use ollie_core::OlliePaths;
+use ollie_storage::OllieStore;
+use std::sync::Arc;
+use tauri::{Manager, RunEvent, WindowEvent};
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,ollie_desktop_lib=debug,ollie_agents=debug"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(true)
+        .try_init();
+}
+
+/// Launch the Ollie Native Desktop Application.
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    init_tracing();
+
+    let paths = OlliePaths::resolve().expect("failed to resolve Ollie data directories");
+    paths
+        .ensure_dirs()
+        .expect("failed to create Ollie data directories");
+
+    let store = Arc::new(
+        OllieStore::open(&paths.db_path()).expect("failed to open Ollie SQLite database"),
+    );
+
+    let initial_settings = store.get_settings().unwrap_or_default();
+    let keep_awake = Arc::new(KeepAwakeController::new(initial_settings.keep_awake_mode));
+
+    let agents = Arc::new(AgentRuntime::new());
+    if let Ok(custom_agents) = store.list_custom_agents() {
+        agents.set_custom_agents(custom_agents);
+    }
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .setup(move |app| {
+            let app_handle = app.handle().clone();
+            let bridge = Arc::new(TauriHostBridge::new(app_handle.clone()));
+            let engine = OllieEngine::new(
+                paths,
+                store,
+                agents,
+                keep_awake,
+                bridge.clone() as Arc<dyn HostBridge>,
+            );
+
+            engine.recover_interrupted_state();
+
+            match tray::setup_tray(&app_handle, Arc::clone(&engine)) {
+                Ok(controller) => {
+                    bridge.attach_tray(controller);
+                    engine.refresh_tray();
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to initialize native system tray");
+                }
+            }
+
+            app.manage(engine);
+            info!(
+                platform = platform::platform_name(),
+                arch = platform::arch_name(),
+                version = env!("CARGO_PKG_VERSION"),
+                "Ollie Desktop host initialized"
+            );
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let engine = window.state::<Arc<OllieEngine>>();
+                if !engine.is_quitting() && engine.should_minimize_to_tray() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            // Bootstrap & Settings
+            commands::bootstrap::bootstrap_state,
+            commands::bootstrap::update_settings,
+            commands::bootstrap::set_keep_awake_mode,
+            // Projects
+            commands::projects::create_project,
+            commands::projects::update_project,
+            commands::projects::delete_project,
+            // Threads, Turns, Attachments & Search
+            commands::threads::create_thread,
+            commands::threads::update_thread,
+            commands::threads::delete_thread,
+            commands::threads::fork_thread,
+            commands::threads::list_turns,
+            commands::threads::send_message,
+            commands::threads::steer_turn,
+            commands::threads::cancel_turn,
+            commands::threads::stage_attachment,
+            commands::threads::search_threads,
+            // Approvals & QuestionGate
+            commands::approvals::resolve_approval,
+            commands::approvals::answer_question,
+            // Git Worktree & Hidden-Ref Snapshots
+            commands::workspace::get_thread_diff,
+            commands::workspace::revert_thread_to_turn,
+            commands::workspace::land_worktree,
+            // Agents & Doctor
+            commands::agents::run_agent_doctor,
+            commands::agents::upsert_custom_agent,
+            commands::agents::delete_custom_agent,
+            // BYOS Accounts & Keychain
+            commands::accounts::create_account,
+            commands::accounts::update_account,
+            commands::accounts::clear_account_cooldown,
+            commands::accounts::delete_account,
+            commands::accounts::launch_account_login_terminal,
+            // Native OS Actions
+            commands::native::open_in_ide,
+            commands::native::reveal_in_file_manager,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Ollie desktop application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(engine) = app_handle.try_state::<Arc<OllieEngine>>() {
+                let engine = Arc::clone(engine.inner());
+                tauri::async_runtime::block_on(async move {
+                    engine.shutdown().await;
+                });
+            }
+        }
+    });
+}

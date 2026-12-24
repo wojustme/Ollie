@@ -1,0 +1,334 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  GitBranch,
+  MessageSquare,
+  FileDiff,
+  ShieldCheck,
+  Swords,
+  Code2,
+  FolderOpen,
+  Coffee,
+  Sun,
+  Moon,
+  ChevronDown,
+  Check,
+} from "lucide-react";
+import { useI18n } from "../i18n";
+import * as cmd from "../ipc/commands";
+import {
+  pushToast,
+  storeActions,
+  useStoreSelector,
+  type ActiveTab,
+} from "../ipc/store";
+import type { KeepAwakeMode } from "../ipc/types";
+
+export const Header: React.FC = () => {
+  const { t, locale } = useI18n();
+  const activeThreadId = useStoreSelector((s) => s.activeThreadId);
+  const threads = useStoreSelector((s) => s.threads);
+  const projects = useStoreSelector((s) => s.projects);
+  const activeTab = useStoreSelector((s) => s.activeTab);
+  const pendingApprovalCount = useStoreSelector(
+    (s) => s.pendingApprovals.length + s.pendingQuestions.length
+  );
+  const diffCount = useStoreSelector((s) =>
+    s.activeThreadId ? s.diffCountByThread[s.activeThreadId] ?? 0 : 0
+  );
+  const availableIdes = useStoreSelector((s) => s.availableIdes);
+  const settings = useStoreSelector((s) => s.settings);
+  const keepAwakeActive = useStoreSelector((s) => s.keepAwakeActive);
+
+  const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
+  const project = thread
+    ? projects.find((p) => p.projectId === thread.projectId) ?? null
+    : null;
+
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [ideMenuOpen, setIdeMenuOpen] = useState(false);
+  const ideWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setEditingTitle(false);
+  }, [activeThreadId]);
+
+  useEffect(() => {
+    if (!ideMenuOpen) return;
+    const onDocClick = (ev: MouseEvent) => {
+      if (ideWrapRef.current && !ideWrapRef.current.contains(ev.target as Node)) {
+        setIdeMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [ideMenuOpen]);
+
+  const workspacePath = thread?.worktreePath ?? project?.repoRootPath ?? null;
+
+  const commitTitle = () => {
+    setEditingTitle(false);
+    const trimmed = titleDraft.trim();
+    if (thread && trimmed && trimmed !== thread.title) {
+      void storeActions.updateThread({
+        threadId: thread.threadId,
+        title: trimmed,
+      });
+    }
+  };
+
+  const handleOpenIde = async (ideId?: string) => {
+    setIdeMenuOpen(false);
+    if (!workspacePath) return;
+    try {
+      await cmd.openInIde(workspacePath, ideId ?? settings.preferredIde);
+    } catch (err) {
+      pushToast(
+        err instanceof Error ? err.message : "Failed to open IDE",
+        "error"
+      );
+    }
+  };
+
+  const handleRevealFolder = async () => {
+    if (!workspacePath) return;
+    try {
+      await cmd.revealInFileManager(workspacePath);
+    } catch (err) {
+      pushToast(
+        err instanceof Error ? err.message : "Failed to reveal folder",
+        "error"
+      );
+    }
+  };
+
+  const cycleKeepAwake = () => {
+    const order: KeepAwakeMode[] = ["auto", "on", "off"];
+    const next = order[(order.indexOf(settings.keepAwakeMode) + 1) % order.length]!;
+    void storeActions.setKeepAwake(next);
+  };
+
+  const toggleTheme = () => {
+    const isDark = document.documentElement.dataset.theme === "dark";
+    void storeActions.updateSettings({ theme: isDark ? "light" : "dark" });
+  };
+
+  const toggleLocale = () => {
+    void storeActions.updateSettings({
+      locale: locale === "zh-CN" ? "en-US" : "zh-CN",
+    });
+  };
+
+  const keepAwakeLabel =
+    settings.keepAwakeMode === "on"
+      ? t("keepAwakeOn")
+      : settings.keepAwakeMode === "off"
+        ? t("keepAwakeOff")
+        : t("keepAwakeAuto");
+
+  const tabs: {
+    id: ActiveTab;
+    label: string;
+    icon: React.ReactNode;
+    count?: number;
+    warn?: boolean;
+  }[] = [
+    { id: "chat", label: t("tabChat"), icon: <MessageSquare size={13} /> },
+    {
+      id: "diff",
+      label: t("tabDiff"),
+      icon: <FileDiff size={13} />,
+      count: diffCount > 0 ? diffCount : undefined,
+    },
+    {
+      id: "approvals",
+      label: t("tabApprovals"),
+      icon: <ShieldCheck size={13} />,
+      count: pendingApprovalCount > 0 ? pendingApprovalCount : undefined,
+      warn: pendingApprovalCount > 0,
+    },
+    { id: "arena", label: t("tabArena"), icon: <Swords size={13} /> },
+  ];
+
+  return (
+    <header className="top-header">
+      <div className="header-left">
+        {thread ? (
+          <>
+            {editingTitle ? (
+              <input
+                type="text"
+                className="input header-title-input"
+                value={titleDraft}
+                autoFocus
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={commitTitle}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") commitTitle();
+                  if (e.key === "Escape") setEditingTitle(false);
+                }}
+              />
+            ) : (
+              <button
+                type="button"
+                className="header-title-btn"
+                title={t("renameThreadHint")}
+                onClick={() => {
+                  setTitleDraft(thread.title);
+                  setEditingTitle(true);
+                }}
+              >
+                {thread.title}
+              </button>
+            )}
+
+            {thread.worktreeBranch && (
+              <span className="branch-pill" title={thread.worktreePath ?? ""}>
+                <GitBranch size={11} />
+                <span>{thread.worktreeBranch}</span>
+              </span>
+            )}
+          </>
+        ) : (
+          <span style={{ fontWeight: 650, color: "var(--ink-secondary)" }}>
+            {t("appTitle")}
+          </span>
+        )}
+      </div>
+
+      <nav className="header-tabs" aria-label="Workspace Views">
+        {tabs.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            className={`header-tab${activeTab === tab.id ? " active" : ""}`}
+            onClick={() => storeActions.setActiveTab(tab.id)}
+          >
+            {tab.icon}
+            <span>{tab.label}</span>
+            {tab.count !== undefined && (
+              <span className={`tab-count${tab.warn ? " warn" : ""}`}>
+                {tab.count}
+              </span>
+            )}
+          </button>
+        ))}
+      </nav>
+
+      <div className="header-right">
+        {/* External IDE Split Dropdown */}
+        <div className="dropdown-wrap" ref={ideWrapRef}>
+          <div className="btn-split-group">
+            <button
+              type="button"
+              className="btn btn-sm btn-split-main"
+              disabled={!workspacePath}
+              title={t("openInIde")}
+              onClick={() => void handleOpenIde()}
+            >
+              <Code2 size={13} />
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm btn-split-caret${ideMenuOpen ? " open" : ""}`}
+              disabled={!workspacePath}
+              onClick={() => setIdeMenuOpen((v) => !v)}
+              aria-label="Choose IDE"
+              aria-expanded={ideMenuOpen}
+            >
+              <ChevronDown size={12} />
+            </button>
+          </div>
+          {ideMenuOpen && (
+            <div className="dropdown-menu">
+              {availableIdes.map((ide) => (
+                <button
+                  key={ide.id}
+                  type="button"
+                  className={`dropdown-item${ide.id === settings.preferredIde ? " active" : ""}`}
+                  disabled={!ide.installed}
+                  onClick={() => void handleOpenIde(ide.id)}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                    <span
+                      className="ui-select-dot"
+                      style={{
+                        background: ide.installed
+                          ? "var(--status-ok)"
+                          : "var(--border-strong)",
+                      }}
+                    />
+                    <span>{ide.name}</span>
+                  </span>
+                  {ide.id === settings.preferredIde && (
+                    <Check size={13} style={{ color: "var(--accent)" }} />
+                  )}
+                </button>
+              ))}
+              <div className="dropdown-divider" />
+              <button
+                type="button"
+                className="dropdown-item"
+                onClick={() => {
+                  setIdeMenuOpen(false);
+                  void handleRevealFolder();
+                }}
+              >
+                <span>{t("revealInFolder")}</span>
+                <FolderOpen size={13} style={{ color: "var(--ink-muted)" }} />
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Reveal in File Manager */}
+        <button
+          type="button"
+          className="icon-btn"
+          disabled={!workspacePath}
+          title={t("revealInFolder")}
+          onClick={() => void handleRevealFolder()}
+        >
+          <FolderOpen size={15} />
+        </button>
+
+        {/* Keep Awake Tri-State Toggle */}
+        <button
+          type="button"
+          className={`btn btn-sm${keepAwakeActive ? "" : " btn-ghost"}`}
+          style={
+            keepAwakeActive
+              ? { borderColor: "var(--accent-border)", color: "var(--accent)" }
+              : undefined
+          }
+          title={`${t("keepAwake")}: ${keepAwakeLabel}`}
+          onClick={cycleKeepAwake}
+        >
+          <Coffee size={13} />
+          <span>{keepAwakeLabel}</span>
+        </button>
+
+        {/* Theme Toggle */}
+        <button
+          type="button"
+          className="icon-btn"
+          title={t("theme")}
+          onClick={toggleTheme}
+        >
+          {settings.theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+        </button>
+
+        {/* Language Toggle */}
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          style={{ fontWeight: 700, padding: "4px 7px" }}
+          onClick={toggleLocale}
+          title={t("language")}
+        >
+          {locale === "zh-CN" ? "EN" : "中"}
+        </button>
+      </div>
+    </header>
+  );
+};

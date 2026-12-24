@@ -1,9 +1,0 @@
-{
-  "extends": "../../tsconfig.base.json",
-  "compilerOptions": {
-    "rootDir": "./src",
-    "resolveJsonModule": true,
-    "outDir": "./dist"
-  },
-  "include": ["src/**/*.ts"]
-}

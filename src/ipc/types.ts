@@ -1,0 +1,425 @@
+// Canonical TypeScript mirror of Rust `ollie-core::types` & Tauri IPC payloads.
+
+export const BUILTIN_AGENT_IDS = [
+  "codex",
+  "claude",
+  "traex",
+  "antigravity",
+  "dsh",
+] as const;
+
+export type BuiltinAgentId = (typeof BUILTIN_AGENT_IDS)[number];
+export type AgentId = BuiltinAgentId | (string & {});
+
+export type AgentExecutionMode = "plan" | "supervised" | "accept_edits" | "auto";
+
+export type AgentProtocolKind =
+  | "codex-app-server"
+  | "claude-stream-json"
+  | "acp"
+  | "dsh-headless"
+  | "generic-stdio";
+
+export type WorktreePolicy = "isolated_worktree" | "shared_in_place";
+
+export interface ProjectRecord {
+  projectId: string;
+  name: string;
+  repoRootPath: string;
+  isGitRepo: boolean;
+  defaultBranch: string | null;
+  defaultAgentId: string;
+  defaultModelId: string | null;
+  defaultReasoningEffort?: string | null;
+  defaultInferenceSpeed?: string | null;
+  defaultExecutionMode: AgentExecutionMode;
+  maxExecutionMode: AgentExecutionMode | null;
+  worktreePolicy: WorktreePolicy;
+  systemPrompt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateProjectInput {
+  name: string;
+  repoRootPath: string;
+  defaultAgentId?: string;
+  defaultModelId?: string | null;
+  defaultReasoningEffort?: string | null;
+  defaultInferenceSpeed?: string | null;
+  defaultExecutionMode?: AgentExecutionMode;
+  maxExecutionMode?: AgentExecutionMode | null;
+  worktreePolicy?: WorktreePolicy;
+  systemPrompt?: string | null;
+}
+
+export interface UpdateProjectInput {
+  projectId: string;
+  name?: string;
+  defaultAgentId?: string;
+  defaultModelId?: string | null;
+  defaultReasoningEffort?: string | null;
+  defaultInferenceSpeed?: string | null;
+  defaultExecutionMode?: AgentExecutionMode;
+  maxExecutionMode?: AgentExecutionMode | null;
+  worktreePolicy?: WorktreePolicy;
+  systemPrompt?: string | null;
+}
+
+export type ThreadStatus =
+  | "idle"
+  | "running"
+  | "awaiting_approval"
+  | "awaiting_question"
+  | "error"
+  | "archived";
+
+export interface ThreadRecord {
+  threadId: string;
+  projectId: string;
+  title: string;
+  status: ThreadStatus;
+  activeAgentId: string;
+  activeModelId: string | null;
+  reasoningEffort: string | null;
+  inferenceSpeed?: string | null;
+  executionMode: AgentExecutionMode;
+  nativeSessionId: string | null;
+  nativeSessionAgentId: string | null;
+  historyEpoch: number;
+  pinned: boolean;
+  archived: boolean;
+  worktreePath: string | null;
+  worktreeBranch: string | null;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateThreadInput {
+  projectId: string;
+  title?: string;
+  agentId?: string;
+  modelId?: string | null;
+  reasoningEffort?: string | null;
+  inferenceSpeed?: string | null;
+  executionMode?: AgentExecutionMode;
+}
+
+export interface UpdateThreadInput {
+  threadId: string;
+  title?: string;
+  activeAgentId?: string;
+  activeModelId?: string | null;
+  reasoningEffort?: string | null;
+  inferenceSpeed?: string | null;
+  executionMode?: AgentExecutionMode;
+  pinned?: boolean;
+  archived?: boolean;
+}
+
+export type TurnStatus = "pending" | "running" | "completed" | "cancelled" | "failed";
+export type ContextExecutionMode = "native_resume" | "replay_folded";
+export type ToolCallKind = "read" | "edit" | "shell" | "search" | "web" | "mcp" | "other";
+export type ToolCallStatus = "running" | "completed" | "failed" | "denied";
+
+export interface ToolCallRecord {
+  callId: string;
+  name: string;
+  kind: ToolCallKind;
+  inputSummary: string;
+  outputPreview: string;
+  status: ToolCallStatus;
+  startedAt: string;
+  completedAt: string | null;
+}
+
+export type PlanItemStatus = "pending" | "in_progress" | "completed";
+
+export interface PlanItem {
+  id: string;
+  title: string;
+  status: PlanItemStatus;
+}
+
+export interface AttachmentRef {
+  attachmentId: string;
+  name: string;
+  mimeType: string;
+  path: string;
+  sizeBytes: number;
+}
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalCostUsd: number | null;
+}
+
+export interface TurnArtifactFootprint {
+  filesRead: string[];
+  filesModified: string[];
+  commandsRun: string[];
+  summary: string;
+}
+
+export interface TurnRecord {
+  turnId: string;
+  threadId: string;
+  seq: number;
+  agentId: string;
+  modelId: string | null;
+  reasoningEffort: string | null;
+  inferenceSpeed?: string | null;
+  executionMode: AgentExecutionMode;
+  prompt: string;
+  attachments: AttachmentRef[];
+  steeringNotes: string[];
+  assistantText: string;
+  reasoningText: string;
+  toolCalls: ToolCallRecord[];
+  planItems: PlanItem[];
+  status: TurnStatus;
+  errorMessage: string | null;
+  preSnapshotRef: string | null;
+  postSnapshotRef: string | null;
+  footprint: TurnArtifactFootprint | null;
+  usage: TokenUsage | null;
+  contextMode: ContextExecutionMode;
+  startedAt: string;
+  completedAt: string | null;
+}
+
+export interface SendMessageInput {
+  threadId: string;
+  prompt: string;
+  agentId?: string;
+  modelId?: string | null;
+  reasoningEffort?: string | null;
+  inferenceSpeed?: string | null;
+  executionMode?: AgentExecutionMode;
+  attachments?: AttachmentRef[];
+}
+
+export type RiskLevel = "low" | "medium" | "high";
+export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired";
+export type ApprovalDecision = "allow" | "allow_always" | "deny";
+
+export interface ApprovalRequest {
+  approvalId: string;
+  shortCode: string;
+  threadId: string;
+  turnId: string;
+  agentId: string;
+  toolName: string;
+  riskLevel: RiskLevel;
+  targetSummary: string;
+  detail: Record<string, unknown>;
+  status: ApprovalStatus;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export interface QuestionOption {
+  id: string;
+  label: string;
+  description: string | null;
+}
+
+export type QuestionStatus = "pending" | "answered" | "cancelled";
+
+export interface QuestionRequest {
+  questionId: string;
+  threadId: string;
+  turnId: string;
+  agentId: string;
+  prompt: string;
+  options: QuestionOption[];
+  allowMultiple: boolean;
+  allowFreeText: boolean;
+  status: QuestionStatus;
+  answer: string | null;
+  createdAt: string;
+  answeredAt: string | null;
+}
+
+export interface ByosAccount {
+  accountId: string;
+  agentId: string;
+  label: string;
+  homeDir: string;
+  priority: number;
+  enabled: boolean;
+  cooldownUntil: string | null;
+  lastError: string | null;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface CreateAccountInput {
+  agentId: string;
+  label: string;
+  priority?: number;
+  apiKeySecret?: string | null;
+}
+
+export interface CustomAgentConfig {
+  agentId: string;
+  displayName: string;
+  command: string[];
+  protocol: AgentProtocolKind;
+  envAllowlist: string[];
+  enabled: boolean;
+  createdAt: string;
+}
+
+export interface AgentModelDescriptor {
+  id: string;
+  displayName: string;
+  contextWindow: number | null;
+  isDefault?: boolean;
+  supportedEfforts?: string[];
+  defaultEffort?: string | null;
+}
+
+export interface AgentDoctorItem {
+  agentId: string;
+  displayName: string;
+  protocol: AgentProtocolKind;
+  custom: boolean;
+  installed: boolean;
+  binaryPath: string | null;
+  version: string | null;
+  models: AgentModelDescriptor[];
+  supportedEfforts: string[];
+  supportedSpeeds?: string[];
+  error: string | null;
+}
+
+export type DiffFileStatus = "added" | "modified" | "deleted" | "renamed";
+
+export interface DiffFileEntry {
+  path: string;
+  oldPath: string | null;
+  status: DiffFileStatus;
+  additions: number;
+  deletions: number;
+  patch: string;
+}
+
+export interface WorktreeDiffResponse {
+  threadId: string;
+  baseRef: string;
+  headRef: string;
+  files: DiffFileEntry[];
+  rawDiff: string;
+  totalAdditions: number;
+  totalDeletions: number;
+}
+
+export interface LandWorktreeResult {
+  threadId: string;
+  targetBranch: string;
+  mergedCommit: string;
+  filesChanged: number;
+}
+
+export interface SearchHit {
+  threadId: string;
+  threadTitle: string;
+  projectId: string;
+  turnId: string | null;
+  turnSeq: number | null;
+  snippet: string;
+  updatedAt: string;
+}
+
+export type KeepAwakeMode = "auto" | "on" | "off";
+
+export interface AgentOverrideConfig {
+  enabled: boolean;
+  binaryPath?: string | null;
+  customModels: AgentModelDescriptor[];
+}
+
+export interface AppSettings {
+  locale: "zh-CN" | "en-US";
+  theme: "light" | "dark" | "system";
+  sendShortcut: "enter" | "mod_enter";
+  keepAwakeMode: KeepAwakeMode;
+  preferredIde: string;
+  defaultAgentId: string;
+  sidebarWidth: number;
+  minimizeToTray: boolean;
+  agentOverrides?: Record<string, AgentOverrideConfig>;
+}
+
+export interface IdeDescriptor {
+  id: string;
+  name: string;
+  installed: boolean;
+}
+
+export interface BootstrapState {
+  platform: string;
+  arch: string;
+  appVersion: string;
+  settings: AppSettings;
+  projects: ProjectRecord[];
+  threads: ThreadRecord[];
+  pendingApprovals: ApprovalRequest[];
+  pendingQuestions: QuestionRequest[];
+  accounts: ByosAccount[];
+  customAgents: CustomAgentConfig[];
+  keepAwakeActive: boolean;
+  availableIdes: IdeDescriptor[];
+}
+
+export type EngineEvent =
+  | { type: "project_updated"; project: ProjectRecord }
+  | { type: "project_deleted"; projectId: string }
+  | { type: "thread_updated"; thread: ThreadRecord }
+  | { type: "thread_deleted"; threadId: string }
+  | { type: "turn_started"; turn: TurnRecord }
+  | {
+      type: "turn_delta";
+      threadId: string;
+      turnId: string;
+      textDelta?: string | null;
+      reasoningDelta?: string | null;
+    }
+  | {
+      type: "tool_call_updated";
+      threadId: string;
+      turnId: string;
+      toolCall: ToolCallRecord;
+    }
+  | {
+      type: "plan_updated";
+      threadId: string;
+      turnId: string;
+      planItems: PlanItem[];
+    }
+  | { type: "turn_finished"; turn: TurnRecord }
+  | { type: "approval_requested"; approval: ApprovalRequest }
+  | { type: "approval_resolved"; approval: ApprovalRequest }
+  | { type: "question_requested"; question: QuestionRequest }
+  | { type: "question_resolved"; question: QuestionRequest }
+  | { type: "account_updated"; account: ByosAccount }
+  | { type: "account_deleted"; accountId: string }
+  | {
+      type: "models_discovered";
+      agentId: string;
+      models: AgentModelDescriptor[];
+    }
+  | { type: "keep_awake_changed"; active: boolean; mode: KeepAwakeMode }
+  | { type: "settings_updated"; settings: AppSettings }
+  | {
+      type: "system_notice";
+      level: string;
+      message: string;
+      meta?: Record<string, string> | null;
+    };

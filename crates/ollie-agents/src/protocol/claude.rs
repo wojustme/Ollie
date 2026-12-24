@@ -1,0 +1,900 @@
+//! Async Claude Code CLI (`claude -p --output-format stream-json --verbose
+//! --include-partial-messages --input-format stream-json`) bidirectional runner
+//! with Fail-Closed `control_request` (`can_use_tool`) & `AskUserQuestion` handling,
+//! warm process reuse, and streaming event normalization.
+
+use ollie_core::{AgentExecutionMode, ApprovalDecision};
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Child;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::manifest::{build_sanitized_env, current_host_env, AgentManifest};
+use crate::process::{spawn_agent_process, terminate_child};
+use crate::protocol::normalizer::{parse_protocol_line, ParsedProtocolEvent};
+use crate::protocol::{
+    build_prompt_with_context, classify_risk_level, collect_attachment_dirs, compute_env_hash,
+    emit_event, evaluate_permission, evaluate_question, is_rate_limit_message, ActivityWatchdog,
+    AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest,
+    ApprovalPrompt, CancellationToken, PermissionGate, QuestionGate, QuestionPrompt,
+    TurnAccumulator, TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL,
+};
+
+const CLAUDE_VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Maps Ollie's unified 4-tier execution mode to Claude Code's `--permission-mode` value.
+pub fn normalize_claude_permission_mode(mode: AgentExecutionMode) -> Option<&'static str> {
+    match mode {
+        AgentExecutionMode::Plan => Some("plan"),
+        AgentExecutionMode::Supervised => None,
+        AgentExecutionMode::AcceptEdits => Some("acceptEdits"),
+        AgentExecutionMode::Auto => Some("auto"),
+    }
+}
+
+/// Builds deterministic CLI arguments (excluding binary name) for Claude Code `stream-json`.
+pub fn build_claude_spawn_args(
+    manifest_command: &[String],
+    native_session_id: Option<&str>,
+    request: &AgentTurnRequest,
+    bidirectional_stream: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = if manifest_command.len() > 1 {
+        manifest_command[1..].to_vec()
+    } else {
+        vec![
+            "-p".to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+        ]
+    };
+
+    let has_stream_json = args.iter().any(|a| a == "stream-json");
+    if has_stream_json && !args.iter().any(|a| a == "--include-partial-messages") {
+        args.push("--include-partial-messages".to_string());
+    }
+    if bidirectional_stream && has_stream_json && !args.iter().any(|a| a == "--input-format") {
+        args.push("--input-format".to_string());
+        args.push("stream-json".to_string());
+    }
+
+    if let Some(sid) = native_session_id.filter(|s| !s.trim().is_empty()) {
+        args.push("--resume".to_string());
+        args.push(sid.to_string());
+    }
+
+    if let Some(model) = request
+        .model_id
+        .as_deref()
+        .filter(|m| !m.trim().is_empty() && *m != "default")
+    {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+
+    if let Some(effort) = request
+        .reasoning_effort
+        .as_deref()
+        .filter(|e| CLAUDE_VALID_EFFORTS.contains(e))
+    {
+        args.push("--effort".to_string());
+        args.push(effort.to_string());
+    }
+
+    if let Some(perm_mode) = normalize_claude_permission_mode(request.execution_mode) {
+        args.push("--permission-mode".to_string());
+        args.push(perm_mode.to_string());
+    }
+
+    for dir in collect_attachment_dirs(&request.attachments) {
+        args.push("--add-dir".to_string());
+        args.push(dir);
+    }
+
+    args
+}
+
+/// Encodes a Fail-Closed permission decision into a Claude Code `stream-json` control response frame.
+pub fn format_claude_permission_response(
+    request_id: &str,
+    frame_type: &str,
+    detail: &Value,
+    decision: ApprovalDecision,
+    reason: Option<&str>,
+) -> Value {
+    let is_allow = matches!(
+        decision,
+        ApprovalDecision::Allow | ApprovalDecision::AllowAlways
+    );
+    let msg = reason
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(if is_allow {
+            "Allowed"
+        } else {
+            "Permission denied (fail-closed)"
+        });
+
+    let is_control_req = frame_type == "control_request"
+        || detail.get("subtype").and_then(Value::as_str) == Some("can_use_tool");
+
+    if is_control_req {
+        let updated_input = detail
+            .get("input")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let inner_resp = if is_allow {
+            json!({
+                "behavior": "allow",
+                "updatedInput": updated_input,
+            })
+        } else {
+            json!({
+                "behavior": "deny",
+                "message": msg,
+            })
+        };
+
+        json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": inner_resp,
+            }
+        })
+    } else {
+        let behavior = if is_allow { "allow" } else { "deny" };
+        json!({
+            "type": "permission_response",
+            "request_id": request_id,
+            "decision": behavior,
+            "behavior": behavior,
+            "reason": msg,
+        })
+    }
+}
+
+/// Encodes an interactive `AskUserQuestion` response into a Claude Code `control_response` frame.
+pub fn format_claude_question_response(
+    request_id: &str,
+    detail: &Value,
+    answer: Option<&str>,
+) -> Value {
+    let mut updated_input = detail
+        .get("input")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let inner_resp = match answer {
+        Some(ans) => {
+            let mut answers_map = serde_json::Map::new();
+            // Map the answer to the first question's key (or default "q_1")
+            let key = updated_input
+                .get("questions")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_object)
+                .and_then(|q| {
+                    q.get("question")
+                        .or_else(|| q.get("header"))
+                        .or_else(|| q.get("id"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("q_1")
+                .to_string();
+            answers_map.insert(key, Value::String(ans.to_string()));
+            updated_input.insert("answers".to_string(), Value::Object(answers_map));
+            json!({
+                "behavior": "allow",
+                "updatedInput": Value::Object(updated_input),
+            })
+        }
+        None => json!({
+            "behavior": "deny",
+            "message": "Question cancelled by user",
+        }),
+    };
+
+    json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": inner_resp,
+        }
+    })
+}
+
+fn trim_utf8_tail(buf: &mut String, max_bytes: usize) {
+    if buf.len() <= max_bytes {
+        return;
+    }
+    let mut split = buf.len() - max_bytes;
+    while split < buf.len() && !buf.is_char_boundary(split) {
+        split += 1;
+    }
+    buf.drain(..split);
+}
+
+struct WarmClaudeState {
+    signature: String,
+    applied_perm_mode: Option<&'static str>,
+    active_turn_tx: Option<mpsc::UnboundedSender<String>>,
+    last_used: Instant,
+    busy: bool,
+    closed: bool,
+}
+
+struct WarmClaudeProcess {
+    stdin_tx: mpsc::UnboundedSender<String>,
+    stderr_buf: Arc<Mutex<String>>,
+    state: Arc<Mutex<WarmClaudeState>>,
+    child: tokio::sync::Mutex<Child>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl WarmClaudeProcess {
+    fn spawn(
+        binary: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        signature: String,
+        applied_perm_mode: Option<&'static str>,
+    ) -> Result<Arc<Self>, AgentError> {
+        let mut child = spawn_agent_process(binary, args, cwd, env)?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AgentError::Protocol("missing Claude child stdin".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AgentError::Protocol("missing Claude child stdout".to_string()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| AgentError::Protocol("missing Claude child stderr".to_string()))?;
+
+        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let state = Arc::new(Mutex::new(WarmClaudeState {
+            signature,
+            applied_perm_mode,
+            active_turn_tx: None,
+            last_used: Instant::now(),
+            busy: false,
+            closed: false,
+        }));
+
+        let writer_handle = tokio::spawn(async move {
+            let mut stdin = stdin;
+            while let Some(line) = stdin_rx.recv().await {
+                if stdin.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdin.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                if stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let stderr_clone = stderr_buf.clone();
+        let stderr_handle = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let mut buf = stderr_clone.lock();
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(&line);
+                trim_utf8_tail(&mut buf, 8192);
+            }
+        });
+
+        let state_clone = state.clone();
+        let reader_handle = tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let turn_tx = state_clone.lock().active_turn_tx.clone();
+                if let Some(tx) = turn_tx {
+                    let _ = tx.send(line);
+                }
+            }
+            let mut st = state_clone.lock();
+            st.closed = true;
+            st.active_turn_tx = None;
+        });
+
+        Ok(Arc::new(Self {
+            stdin_tx,
+            stderr_buf,
+            state,
+            child: tokio::sync::Mutex::new(child),
+            tasks: Mutex::new(vec![writer_handle, stderr_handle, reader_handle]),
+        }))
+    }
+
+    fn is_alive(&self) -> bool {
+        !self.state.lock().closed
+    }
+
+    fn send_frame(&self, frame: &Value) {
+        if let Ok(serialized) = serde_json::to_string(frame) {
+            let _ = self.stdin_tx.send(serialized);
+        }
+    }
+
+    async fn dispose(&self) {
+        {
+            let mut st = self.state.lock();
+            st.closed = true;
+            st.active_turn_tx = None;
+        }
+        let handles: Vec<_> = self.tasks.lock().drain(..).collect();
+        for h in handles {
+            h.abort();
+        }
+        let mut child = self.child.lock().await;
+        terminate_child(&mut child).await;
+    }
+}
+
+/// Per-session warm Claude Code bidirectional `stream-json` process pool.
+pub struct ClaudeWarmPool {
+    procs: Mutex<HashMap<String, Arc<WarmClaudeProcess>>>,
+    idle_ttl: Duration,
+}
+
+impl Default for ClaudeWarmPool {
+    fn default() -> Self {
+        Self::new(DEFAULT_WARM_POOL_TTL)
+    }
+}
+
+impl ClaudeWarmPool {
+    pub fn new(idle_ttl: Duration) -> Self {
+        Self {
+            procs: Mutex::new(HashMap::new()),
+            idle_ttl,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn acquire(
+        &self,
+        key: &str,
+        signature: &str,
+        binary: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        perm_mode: Option<&'static str>,
+    ) -> Result<(Arc<WarmClaudeProcess>, Option<Arc<WarmClaudeProcess>>, bool), AgentError> {
+        let mut guard = self.procs.lock();
+        if let Some(existing) = guard.get(key) {
+            if existing.is_alive() && existing.state.lock().signature == signature {
+                return Ok((existing.clone(), None, true));
+            }
+        }
+        let old = guard.remove(key);
+        let fresh = WarmClaudeProcess::spawn(
+            binary,
+            args,
+            cwd,
+            env,
+            signature.to_string(),
+            perm_mode,
+        )?;
+        guard.insert(key.to_string(), fresh.clone());
+        Ok((fresh, old, false))
+    }
+
+    fn remove_if_same(&self, key: &str, target: &Arc<WarmClaudeProcess>) {
+        let mut guard = self.procs.lock();
+        if let Some(cur) = guard.get(key) {
+            if Arc::ptr_eq(cur, target) {
+                guard.remove(key);
+            }
+        }
+    }
+
+    pub async fn sweep_idle(&self) {
+        let expired: Vec<Arc<WarmClaudeProcess>> = {
+            let mut guard = self.procs.lock();
+            let mut stale = Vec::new();
+            for (k, proc) in guard.iter() {
+                let st = proc.state.lock();
+                if st.closed || (!st.busy && st.last_used.elapsed() >= self.idle_ttl) {
+                    stale.push(k.clone());
+                }
+            }
+            stale.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        for proc in expired {
+            proc.dispose().await;
+        }
+    }
+
+    pub async fn shutdown_all(&self) {
+        let all: Vec<Arc<WarmClaudeProcess>> = {
+            let mut guard = self.procs.lock();
+            guard.drain().map(|(_, p)| p).collect()
+        };
+        for proc in all {
+            proc.dispose().await;
+        }
+    }
+}
+
+/// Executes a single turn against Claude Code CLI using bidirectional `stream-json`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_claude_turn(
+    pool: &Arc<ClaudeWarmPool>,
+    manifest: &AgentManifest,
+    request: &AgentTurnRequest,
+    event_tx: &AgentEventCallback,
+    permission_gate: Arc<dyn PermissionGate>,
+    question_gate: Arc<dyn QuestionGate>,
+    cancel_token: CancellationToken,
+    mut steer_rx: mpsc::UnboundedReceiver<String>,
+) -> Result<AgentTurnOutcome, AgentError> {
+    let binary = manifest
+        .binary()
+        .ok_or_else(|| AgentError::Protocol("empty Claude command".to_string()))?;
+    let base_env = current_host_env();
+    let env = build_sanitized_env(
+        manifest,
+        &base_env,
+        request.account.as_ref(),
+        request.api_key_secret.as_deref(),
+        if request.extra_env.is_empty() {
+            None
+        } else {
+            Some(&request.extra_env)
+        },
+    );
+    let env_hash = compute_env_hash(
+        &env,
+        request.account.as_ref().map(|a| a.account_id.as_str()),
+    );
+    let attach_dirs = collect_attachment_dirs(&request.attachments);
+    let signature = format!(
+        "model={};effort={};env={};dirs={}",
+        request.model_id.as_deref().unwrap_or("default"),
+        request.reasoning_effort.as_deref().unwrap_or(""),
+        env_hash,
+        attach_dirs.join(","),
+    );
+    let pool_key = format!("{}::{}", request.thread_id, manifest.id);
+
+    let args = build_claude_spawn_args(
+        &manifest.command,
+        request.native_session_id.as_deref(),
+        request,
+        true,
+    );
+    let perm_mode = normalize_claude_permission_mode(request.execution_mode);
+    let (proc, old_proc, reused) = pool.acquire(
+        &pool_key,
+        &signature,
+        binary,
+        &args,
+        &request.workspace_root,
+        &env,
+        perm_mode,
+    )?;
+    if let Some(old) = old_proc {
+        old.dispose().await;
+    }
+
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
+    {
+        let mut st = proc.state.lock();
+        st.busy = true;
+        st.active_turn_tx = Some(line_tx);
+    }
+    proc.stderr_buf.lock().clear();
+
+    // Hot-update permission mode if reusing a warm process across a mode change.
+    if reused {
+        let prev_mode = proc.state.lock().applied_perm_mode;
+        if prev_mode != perm_mode {
+            proc.state.lock().applied_perm_mode = perm_mode;
+            proc.send_frame(&json!({
+                "type": "control_request",
+                "request_id": format!("ollie-mode-{}", &Uuid::new_v4().to_string()[..8]),
+                "request": {
+                    "subtype": "set_permission_mode",
+                    "mode": perm_mode.unwrap_or("default"),
+                }
+            }));
+        }
+    }
+
+    let compiled_prompt = build_prompt_with_context(
+        &request.prompt,
+        &request.attachments,
+        &request.context_blocks,
+    );
+    let compiled_prompt_len = compiled_prompt.len();
+
+    // Send user prompt frame on stdin
+    proc.send_frame(&json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": compiled_prompt,
+        }
+    }));
+
+    let watchdog = ActivityWatchdog::new(request.idle_timeout);
+    let mut acc = TurnAccumulator::default();
+    let mut received_partial_text = false;
+    let mut received_partial_thinking = false;
+    let mut saw_terminal = false;
+    let mut cancelled = false;
+    let mut timed_out = false;
+
+    loop {
+        tokio::select! {
+            biased;
+
+            _ = cancel_token.cancelled(), if !cancelled => {
+                cancelled = true;
+                // Terminate warm Claude process on cancel so in-flight turn stops immediately.
+                pool.remove_if_same(&pool_key, &proc);
+                proc.dispose().await;
+                break;
+            }
+
+            maybe_steer = steer_rx.recv() => {
+                if let Some(note) = maybe_steer {
+                    if !note.trim().is_empty() {
+                        watchdog.touch();
+                        proc.send_frame(&json!({
+                            "type": "user",
+                            "message": {
+                                "role": "user",
+                                "content": note,
+                            }
+                        }));
+                    }
+                }
+            }
+
+            maybe_line = line_rx.recv() => {
+                match maybe_line {
+                    Some(line) => {
+                        watchdog.touch();
+                        let events = parse_protocol_line(&line);
+                        let mut saw_snapshot = false;
+                        for ev in events {
+                            match ev {
+                                ParsedProtocolEvent::SessionReady { session_ref } => {
+                                    acc.native_session_id = Some(session_ref.clone());
+                                    emit_event(
+                                        event_tx,
+                                        AgentRuntimeEvent::SessionReady {
+                                            native_session_id: session_ref,
+                                        },
+                                    );
+                                }
+                                ParsedProtocolEvent::TextDelta {
+                                    text,
+                                    is_message_snapshot,
+                                } => {
+                                    if is_message_snapshot {
+                                        saw_snapshot = true;
+                                        if received_partial_text {
+                                            continue;
+                                        }
+                                    } else {
+                                        received_partial_text = true;
+                                    }
+                                    acc.answer_text.push_str(&text);
+                                    emit_event(event_tx, AgentRuntimeEvent::TextDelta { delta: text });
+                                }
+                                ParsedProtocolEvent::ReasoningDelta {
+                                    text,
+                                    is_message_snapshot,
+                                } => {
+                                    if is_message_snapshot {
+                                        saw_snapshot = true;
+                                        if received_partial_thinking {
+                                            continue;
+                                        }
+                                    } else {
+                                        received_partial_thinking = true;
+                                    }
+                                    acc.reasoning_text.push_str(&text);
+                                    emit_event(
+                                        event_tx,
+                                        AgentRuntimeEvent::ReasoningDelta { delta: text },
+                                    );
+                                }
+                                ParsedProtocolEvent::ToolStarted {
+                                    call_id,
+                                    tool_name,
+                                    summary,
+                                } => {
+                                    let rec = acc.record_tool_started(call_id, tool_name, summary);
+                                    emit_event(
+                                        event_tx,
+                                        AgentRuntimeEvent::ToolCallStarted { tool_call: rec },
+                                    );
+                                }
+                                ParsedProtocolEvent::ToolOutputDelta {
+                                    call_id,
+                                    text,
+                                    stream,
+                                } => {
+                                    acc.append_tool_output_delta(&call_id, &text);
+                                    emit_event(
+                                        event_tx,
+                                        AgentRuntimeEvent::ToolCallOutputDelta {
+                                            call_id,
+                                            delta: text,
+                                            stream,
+                                        },
+                                    );
+                                }
+                                ParsedProtocolEvent::ToolCompleted {
+                                    call_id,
+                                    tool_name,
+                                    summary,
+                                    output_preview,
+                                    status,
+                                    files_read,
+                                    files_modified,
+                                    command_run,
+                                } => {
+                                    received_partial_text = false;
+                                    received_partial_thinking = false;
+                                    let rec = acc.record_tool_completed(
+                                        call_id,
+                                        tool_name,
+                                        summary,
+                                        output_preview,
+                                        status,
+                                        &files_read,
+                                        &files_modified,
+                                        command_run.as_deref(),
+                                    );
+                                    emit_event(
+                                        event_tx,
+                                        AgentRuntimeEvent::ToolCallCompleted {
+                                            tool_call: rec,
+                                            files_read,
+                                            files_modified,
+                                            command_run,
+                                        },
+                                    );
+                                }
+                                ParsedProtocolEvent::PlanUpdated { plan_items } => {
+                                    acc.plan_items = plan_items.clone();
+                                    emit_event(
+                                        event_tx,
+                                        AgentRuntimeEvent::PlanUpdated { plan_items },
+                                    );
+                                }
+                                ParsedProtocolEvent::Usage { usage } => {
+                                    acc.usage = Some(usage.clone());
+                                    emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage });
+                                }
+                                ParsedProtocolEvent::PermissionRequest {
+                                    request_id,
+                                    frame_type,
+                                    tool_name,
+                                    summary,
+                                    detail,
+                                    options,
+                                    ..
+                                } => {
+                                    let risk_level = classify_risk_level(&tool_name, &summary);
+                                    let prompt = ApprovalPrompt {
+                                        thread_id: request.thread_id.clone(),
+                                        turn_id: request.turn_id.clone(),
+                                        agent_id: manifest.id.clone(),
+                                        tool_name,
+                                        risk_level,
+                                        target_summary: summary,
+                                        detail: detail.clone(),
+                                        options,
+                                    };
+                                    let decision = evaluate_permission(
+                                        request.execution_mode,
+                                        permission_gate.as_ref(),
+                                        prompt,
+                                        &watchdog,
+                                    )
+                                    .await;
+                                    let resp_frame = format_claude_permission_response(
+                                        &request_id,
+                                        &frame_type,
+                                        &detail,
+                                        decision,
+                                        None,
+                                    );
+                                    proc.send_frame(&resp_frame);
+                                }
+                                ParsedProtocolEvent::QuestionRequest {
+                                    request_id,
+                                    prompt,
+                                    options,
+                                    allow_multiple,
+                                    allow_free_text,
+                                    detail,
+                                    ..
+                                } => {
+                                    let q_prompt = QuestionPrompt {
+                                        thread_id: request.thread_id.clone(),
+                                        turn_id: request.turn_id.clone(),
+                                        agent_id: manifest.id.clone(),
+                                        prompt,
+                                        options,
+                                        allow_multiple,
+                                        allow_free_text,
+                                        detail: detail.clone(),
+                                    };
+                                    let answer = evaluate_question(
+                                        question_gate.as_ref(),
+                                        q_prompt,
+                                        &watchdog,
+                                    )
+                                    .await;
+                                    let resp_frame = format_claude_question_response(
+                                        &request_id,
+                                        &detail,
+                                        answer.as_deref(),
+                                    );
+                                    proc.send_frame(&resp_frame);
+                                }
+                                ParsedProtocolEvent::RateLimited { message, reset_at } => {
+                                    acc.rate_limited = Some((message.clone(), reset_at.clone()));
+                                    emit_event(
+                                        event_tx,
+                                        AgentRuntimeEvent::RateLimited { message, reset_at },
+                                    );
+                                    saw_terminal = true;
+                                }
+                                ParsedProtocolEvent::FinalAnswer {
+                                    text,
+                                    session_ref,
+                                    usage,
+                                } => {
+                                    if let Some(sid) = session_ref {
+                                        if acc.native_session_id.is_none() {
+                                            acc.native_session_id = Some(sid.clone());
+                                            emit_event(
+                                                event_tx,
+                                                AgentRuntimeEvent::SessionReady {
+                                                    native_session_id: sid,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    if !text.is_empty() {
+                                        acc.final_answer_override = Some(text);
+                                    }
+                                    if let Some(u) = usage {
+                                        acc.usage = Some(u.clone());
+                                        emit_event(
+                                            event_tx,
+                                            AgentRuntimeEvent::UsageUpdated { usage: u },
+                                        );
+                                    }
+                                    saw_terminal = true;
+                                }
+                                ParsedProtocolEvent::Error { message } => {
+                                    acc.error_message = Some(message);
+                                    saw_terminal = true;
+                                }
+                            }
+                        }
+                        if saw_snapshot {
+                            received_partial_text = false;
+                            received_partial_thinking = false;
+                        }
+                        if saw_terminal {
+                            break;
+                        }
+                    }
+                    None => {
+                        break;
+                    }
+                }
+            }
+
+            _ = watchdog.wait_expired() => {
+                timed_out = true;
+                pool.remove_if_same(&pool_key, &proc);
+                proc.dispose().await;
+                break;
+            }
+        }
+    }
+
+    watchdog.stop();
+    {
+        let mut st = proc.state.lock();
+        st.active_turn_tx = None;
+        st.busy = false;
+        st.last_used = Instant::now();
+    }
+
+    let pool_clone = pool.clone();
+    let ttl = pool.idle_ttl;
+    if !ttl.is_zero() {
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            pool_clone.sweep_idle().await;
+        });
+    }
+
+    if cancelled {
+        return Ok(acc.into_outcome(
+            TurnOutcomeStatus::Cancelled,
+            Some("Turn cancelled by user".to_string()),
+            compiled_prompt_len,
+        ));
+    }
+
+    if timed_out {
+        return Ok(acc.into_outcome(
+            TurnOutcomeStatus::Failed,
+            Some(format!(
+                "Claude turn became silent for {}s",
+                request.idle_timeout.as_secs()
+            )),
+            compiled_prompt_len,
+        ));
+    }
+
+    if acc.rate_limited.is_some() {
+        return Ok(acc.into_outcome(TurnOutcomeStatus::RateLimited, None, compiled_prompt_len));
+    }
+
+    let stderr_tail = proc.stderr_buf.lock().trim().to_string();
+    if is_rate_limit_message(&stderr_tail) {
+        emit_event(
+            event_tx,
+            AgentRuntimeEvent::RateLimited {
+                message: stderr_tail.clone(),
+                reset_at: None,
+            },
+        );
+        return Ok(acc.into_outcome(
+            TurnOutcomeStatus::RateLimited,
+            Some(stderr_tail),
+            compiled_prompt_len,
+        ));
+    }
+
+    if acc.error_message.is_some() {
+        return Ok(acc.into_outcome(TurnOutcomeStatus::Failed, None, compiled_prompt_len));
+    }
+
+    if !saw_terminal && !stderr_tail.is_empty() && acc.answer_text.trim().is_empty() {
+        return Ok(acc.into_outcome(
+            TurnOutcomeStatus::Failed,
+            Some(stderr_tail),
+            compiled_prompt_len,
+        ));
+    }
+
+    Ok(acc.into_outcome(TurnOutcomeStatus::Completed, None, compiled_prompt_len))
+}

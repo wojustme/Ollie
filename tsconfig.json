@@ -1,17 +1,21 @@
 {
-  "files": [],
-  "references": [
-    { "path": "./packages/contracts" },
-    { "path": "./packages/client" },
-    { "path": "./packages/agent-sdk" },
-    { "path": "./packages/channel-sdk" },
-    { "path": "./packages/storage" },
-    { "path": "./packages/workspace" },
-    { "path": "./packages/core" },
-    { "path": "./packages/agents" },
-    { "path": "./apps/ollied" },
-    { "path": "./apps/tui" },
-    { "path": "./apps/web" },
-    { "path": "./apps/desktop" }
-  ]
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true
+  },
+  "include": ["src"]
 }

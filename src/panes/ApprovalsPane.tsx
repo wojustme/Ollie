@@ -1,0 +1,126 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { ShieldCheck } from "lucide-react";
+import { useI18n } from "../i18n";
+import { storeActions, useStoreSelector } from "../ipc/store";
+import { ApprovalCard } from "../components/ApprovalCard";
+import { QuestionCard } from "../components/QuestionCard";
+
+export const ApprovalsPane: React.FC = () => {
+  const { t } = useI18n();
+  const pendingApprovals = useStoreSelector((s) => s.pendingApprovals);
+  const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
+  const threads = useStoreSelector((s) => s.threads);
+  const [focusIdx, setFocusIdx] = useState(0);
+
+  const threadTitleById = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const th of threads) map[th.threadId] = th.title;
+    return map;
+  }, [threads]);
+
+  // Keyboard shortcuts for focused Fail-Closed approval: A (allow), Shift+A (allow_always), D (deny)
+  useEffect(() => {
+    if (pendingApprovals.length === 0) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+
+      const clampedIdx = Math.min(focusIdx, pendingApprovals.length - 1);
+      const current = pendingApprovals[clampedIdx];
+      if (!current) return;
+
+      if (ev.key === "j" || ev.key === "ArrowDown") {
+        setFocusIdx((i) => Math.min(pendingApprovals.length - 1, i + 1));
+      } else if (ev.key === "k" || ev.key === "ArrowUp") {
+        setFocusIdx((i) => Math.max(0, i - 1));
+      } else if (ev.key === "A" && ev.shiftKey) {
+        ev.preventDefault();
+        void storeActions.resolveApproval(current.approvalId, "allow_always");
+      } else if (ev.key === "a") {
+        ev.preventDefault();
+        void storeActions.resolveApproval(current.approvalId, "allow");
+      } else if (ev.key === "d") {
+        ev.preventDefault();
+        void storeActions.resolveApproval(current.approvalId, "deny");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingApprovals, focusIdx]);
+
+  const jumpToThread = (threadId: string) => {
+    storeActions.selectThread(threadId, { tab: "chat" });
+  };
+
+  if (pendingApprovals.length === 0 && pendingQuestions.length === 0) {
+    return (
+      <div className="empty-state">
+        <div className="empty-state-icon">
+          <ShieldCheck size={22} />
+        </div>
+        <h3>{t("noApprovalsTitle")}</h3>
+        <p>{t("noApprovalsSubtitle")}</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="inbox-pane">
+      <div className="inbox-inner">
+        {pendingApprovals.length > 0 && (
+          <section>
+            <div className="section-heading">
+              <span>
+                {t("approvalsInbox")} ({pendingApprovals.length})
+              </span>
+              <span style={{ fontSize: 11.5, fontWeight: 500, textTransform: "none" }}>
+                {t("approvalShortcutsHint")}
+              </span>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {pendingApprovals.map((appr, idx) => (
+                <div key={appr.approvalId} onClick={() => setFocusIdx(idx)}>
+                  <ApprovalCard
+                    approval={appr}
+                    focused={idx === Math.min(focusIdx, pendingApprovals.length - 1)}
+                    threadTitle={threadTitleById[appr.threadId]}
+                    onJumpToThread={jumpToThread}
+                  />
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {pendingQuestions.length > 0 && (
+          <section>
+            <div className="section-heading">
+              <span>
+                {t("questionsInbox")} ({pendingQuestions.length})
+              </span>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {pendingQuestions.map((q) => (
+                <QuestionCard
+                  key={q.questionId}
+                  question={q}
+                  threadTitle={threadTitleById[q.threadId]}
+                  onJumpToThread={jumpToThread}
+                />
+              ))}
+            </div>
+          </section>
+        )}
+      </div>
+    </div>
+  );
+};

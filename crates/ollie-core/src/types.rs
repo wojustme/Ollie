@@ -1,0 +1,723 @@
+//! Canonical domain types and IPC DTOs for Ollie Desktop.
+//!
+//! Pure desktop client model: zero Web server, zero IM bot channel abstractions,
+//! zero remote-daemon or multi-user RBAC baggage.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Builtin CLI agent identifiers in standard display order.
+pub const BUILTIN_AGENT_IDS: [&str; 5] = ["codex", "claude", "traex", "antigravity", "dsh"];
+
+/// Unified 4-tier execution mode ordered strictly from most restrictive to most permissive:
+/// `Plan < Supervised < AcceptEdits < Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentExecutionMode {
+    Plan,
+    #[default]
+    Supervised,
+    AcceptEdits,
+    Auto,
+}
+
+impl AgentExecutionMode {
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Plan => 0,
+            Self::Supervised => 1,
+            Self::AcceptEdits => 2,
+            Self::Auto => 3,
+        }
+    }
+
+    pub fn parse_flexible(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "plan" | "read-only" | "readonly" | "read_only" => Self::Plan,
+            "accept_edits" | "acceptedits" | "accept-edits" | "workspace-write" => {
+                Self::AcceptEdits
+            }
+            "auto" | "workspace_auto" | "full-access" | "full_access" | "full_auto" | "yolo" => {
+                Self::Auto
+            }
+            _ => Self::Supervised,
+        }
+    }
+
+    pub fn clamp_to_ceiling(self, ceiling: Option<Self>) -> Self {
+        match ceiling {
+            Some(max) if self.rank() > max.rank() => max,
+            _ => self,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Supervised => "supervised",
+            Self::AcceptEdits => "accept_edits",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// CLI agent wire protocol family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentProtocolKind {
+    CodexAppServer,
+    ClaudeStreamJson,
+    Acp,
+    DshHeadless,
+    GenericStdio,
+}
+
+/// Workspace isolation policy per project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreePolicy {
+    #[default]
+    IsolatedWorktree,
+    SharedInPlace,
+}
+
+/// Project record representing a local repository or folder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRecord {
+    pub project_id: String,
+    pub name: String,
+    pub repo_root_path: String,
+    pub is_git_repo: bool,
+    pub default_branch: Option<String>,
+    pub default_agent_id: String,
+    pub default_model_id: Option<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub default_inference_speed: Option<String>,
+    pub default_execution_mode: AgentExecutionMode,
+    pub max_execution_mode: Option<AgentExecutionMode>,
+    pub worktree_policy: WorktreePolicy,
+    pub system_prompt: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectInput {
+    pub name: String,
+    pub repo_root_path: String,
+    pub default_agent_id: Option<String>,
+    pub default_model_id: Option<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub default_inference_speed: Option<String>,
+    pub default_execution_mode: Option<AgentExecutionMode>,
+    pub max_execution_mode: Option<AgentExecutionMode>,
+    pub worktree_policy: Option<WorktreePolicy>,
+    pub system_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProjectInput {
+    pub project_id: String,
+    pub name: Option<String>,
+    pub default_agent_id: Option<String>,
+    pub default_model_id: Option<Option<String>>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<Option<String>>,
+    #[serde(default)]
+    pub default_inference_speed: Option<Option<String>>,
+    pub default_execution_mode: Option<AgentExecutionMode>,
+    pub max_execution_mode: Option<Option<AgentExecutionMode>>,
+    pub worktree_policy: Option<WorktreePolicy>,
+    pub system_prompt: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    #[default]
+    Idle,
+    Running,
+    AwaitingApproval,
+    AwaitingQuestion,
+    Error,
+    Archived,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRecord {
+    pub thread_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub status: ThreadStatus,
+    pub active_agent_id: String,
+    pub active_model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub inference_speed: Option<String>,
+    pub execution_mode: AgentExecutionMode,
+    pub native_session_id: Option<String>,
+    pub native_session_agent_id: Option<String>,
+    pub history_epoch: i64,
+    pub pinned: bool,
+    pub archived: bool,
+    pub worktree_path: Option<String>,
+    pub worktree_branch: Option<String>,
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateThreadInput {
+    pub project_id: String,
+    pub title: Option<String>,
+    pub agent_id: Option<String>,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub inference_speed: Option<String>,
+    pub execution_mode: Option<AgentExecutionMode>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateThreadInput {
+    pub thread_id: String,
+    pub title: Option<String>,
+    pub active_agent_id: Option<String>,
+    pub active_model_id: Option<Option<String>>,
+    pub reasoning_effort: Option<Option<String>>,
+    #[serde(default)]
+    pub inference_speed: Option<Option<String>>,
+    pub execution_mode: Option<AgentExecutionMode>,
+    pub pinned: Option<bool>,
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    #[default]
+    Pending,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextExecutionMode {
+    #[default]
+    NativeResume,
+    ReplayFolded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallKind {
+    Read,
+    Edit,
+    Shell,
+    Search,
+    Web,
+    Mcp,
+    #[default]
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallStatus {
+    #[default]
+    Running,
+    Completed,
+    Failed,
+    Denied,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCallRecord {
+    pub call_id: String,
+    pub name: String,
+    pub kind: ToolCallKind,
+    pub input_summary: String,
+    pub output_preview: String,
+    pub status: ToolCallStatus,
+    pub started_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanItemStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanItem {
+    pub id: String,
+    pub title: String,
+    pub status: PlanItemStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentRef {
+    pub attachment_id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnArtifactFootprint {
+    pub files_read: Vec<String>,
+    pub files_modified: Vec<String>,
+    pub commands_run: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRecord {
+    pub turn_id: String,
+    pub thread_id: String,
+    pub seq: i64,
+    pub agent_id: String,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub inference_speed: Option<String>,
+    pub execution_mode: AgentExecutionMode,
+    pub prompt: String,
+    pub attachments: Vec<AttachmentRef>,
+    pub steering_notes: Vec<String>,
+    pub assistant_text: String,
+    pub reasoning_text: String,
+    pub tool_calls: Vec<ToolCallRecord>,
+    pub plan_items: Vec<PlanItem>,
+    pub status: TurnStatus,
+    pub error_message: Option<String>,
+    pub pre_snapshot_ref: Option<String>,
+    pub post_snapshot_ref: Option<String>,
+    pub footprint: Option<TurnArtifactFootprint>,
+    pub usage: Option<TokenUsage>,
+    pub context_mode: ContextExecutionMode,
+    pub started_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessageInput {
+    pub thread_id: String,
+    pub prompt: String,
+    pub agent_id: Option<String>,
+    pub model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub inference_speed: Option<String>,
+    pub execution_mode: Option<AgentExecutionMode>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    #[default]
+    Pending,
+    Allowed,
+    Denied,
+    Expired,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    pub approval_id: String,
+    pub short_code: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub agent_id: String,
+    pub tool_name: String,
+    pub risk_level: RiskLevel,
+    pub target_summary: String,
+    pub detail: serde_json::Value,
+    pub status: ApprovalStatus,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Allow,
+    AllowAlways,
+    Deny,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionOption {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionStatus {
+    #[default]
+    Pending,
+    Answered,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionRequest {
+    pub question_id: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub agent_id: String,
+    pub prompt: String,
+    pub options: Vec<QuestionOption>,
+    pub allow_multiple: bool,
+    pub allow_free_text: bool,
+    pub status: QuestionStatus,
+    pub answer: Option<String>,
+    pub created_at: String,
+    pub answered_at: Option<String>,
+}
+
+/// BYOS (Bring Your Own Subscription) isolated account pool entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ByosAccount {
+    pub account_id: String,
+    pub agent_id: String,
+    pub label: String,
+    pub home_dir: String,
+    pub priority: i32,
+    pub enabled: bool,
+    pub cooldown_until: Option<String>,
+    pub last_error: Option<String>,
+    pub last_used_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateAccountInput {
+    pub agent_id: String,
+    pub label: String,
+    pub priority: Option<i32>,
+    pub api_key_secret: Option<String>,
+}
+
+/// Custom user-registered ACP or stdio CLI agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomAgentConfig {
+    pub agent_id: String,
+    pub display_name: String,
+    pub command: Vec<String>,
+    pub protocol: AgentProtocolKind,
+    #[serde(default)]
+    pub env_allowlist: Vec<String>,
+    pub enabled: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModelDescriptor {
+    pub id: String,
+    pub display_name: String,
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_efforts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDoctorItem {
+    pub agent_id: String,
+    pub display_name: String,
+    pub protocol: AgentProtocolKind,
+    pub custom: bool,
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub version: Option<String>,
+    pub models: Vec<AgentModelDescriptor>,
+    pub supported_efforts: Vec<String>,
+    #[serde(default)]
+    pub supported_speeds: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffFileStatus {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffFileEntry {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: DiffFileStatus,
+    pub additions: u32,
+    pub deletions: u32,
+    pub patch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeDiffResponse {
+    pub thread_id: String,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub files: Vec<DiffFileEntry>,
+    pub raw_diff: String,
+    pub total_additions: u32,
+    pub total_deletions: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandWorktreeResult {
+    pub thread_id: String,
+    pub target_branch: String,
+    pub merged_commit: String,
+    pub files_changed: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub thread_id: String,
+    pub thread_title: String,
+    pub project_id: String,
+    pub turn_id: Option<String>,
+    pub turn_seq: Option<i64>,
+    pub snippet: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepAwakeMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Per-agent user overrides stored inside `AppSettings.agent_overrides`.
+///
+/// Supports enabling/hiding builtin agents in pickers, overriding the CLI executable path
+/// (`binary_path`), and injecting user-defined `custom_models` (e.g. proxy or preview slugs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentOverrideConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub custom_models: Vec<AgentModelDescriptor>,
+}
+
+impl Default for AgentOverrideConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            binary_path: None,
+            custom_models: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub locale: String,
+    pub theme: String,
+    pub send_shortcut: String,
+    pub keep_awake_mode: KeepAwakeMode,
+    pub preferred_ide: String,
+    pub default_agent_id: String,
+    pub sidebar_width: u32,
+    pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub agent_overrides: BTreeMap<String, AgentOverrideConfig>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            locale: "zh-CN".to_string(),
+            theme: "light".to_string(),
+            send_shortcut: "enter".to_string(),
+            keep_awake_mode: KeepAwakeMode::Auto,
+            preferred_ide: "cursor".to_string(),
+            default_agent_id: "codex".to_string(),
+            sidebar_width: 280,
+            minimize_to_tray: true,
+            agent_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+/// Initial hydrated state returned by `bootstrap_state` in a single IPC round-trip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapState {
+    pub platform: String,
+    pub arch: String,
+    pub app_version: String,
+    pub settings: AppSettings,
+    pub projects: Vec<ProjectRecord>,
+    pub threads: Vec<ThreadRecord>,
+    pub pending_approvals: Vec<ApprovalRequest>,
+    pub pending_questions: Vec<QuestionRequest>,
+    pub accounts: Vec<ByosAccount>,
+    pub custom_agents: Vec<CustomAgentConfig>,
+    pub keep_awake_active: bool,
+    pub available_ides: Vec<IdeDescriptor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdeDescriptor {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+}
+
+/// Summary checkpoint stored for Cold L1 history compaction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextCheckpoint {
+    pub checkpoint_id: String,
+    pub thread_id: String,
+    pub through_seq: i64,
+    pub summary_markdown: String,
+    pub token_estimate: u64,
+    pub created_at: String,
+}
+
+/// Real-time events pushed from Rust engine to React frontend via Tauri event `"ollie://event"`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EngineEvent {
+    #[serde(rename_all = "camelCase")]
+    ProjectUpdated { project: ProjectRecord },
+    #[serde(rename_all = "camelCase")]
+    ProjectDeleted { project_id: String },
+    #[serde(rename_all = "camelCase")]
+    ThreadUpdated { thread: ThreadRecord },
+    #[serde(rename_all = "camelCase")]
+    ThreadDeleted { thread_id: String },
+    #[serde(rename_all = "camelCase")]
+    TurnStarted { turn: TurnRecord },
+    #[serde(rename_all = "camelCase")]
+    TurnDelta {
+        thread_id: String,
+        turn_id: String,
+        text_delta: Option<String>,
+        reasoning_delta: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToolCallUpdated {
+        thread_id: String,
+        turn_id: String,
+        tool_call: ToolCallRecord,
+    },
+    #[serde(rename_all = "camelCase")]
+    PlanUpdated {
+        thread_id: String,
+        turn_id: String,
+        plan_items: Vec<PlanItem>,
+    },
+    #[serde(rename_all = "camelCase")]
+    TurnFinished { turn: TurnRecord },
+    #[serde(rename_all = "camelCase")]
+    ApprovalRequested { approval: ApprovalRequest },
+    #[serde(rename_all = "camelCase")]
+    ApprovalResolved { approval: ApprovalRequest },
+    #[serde(rename_all = "camelCase")]
+    QuestionRequested { question: QuestionRequest },
+    #[serde(rename_all = "camelCase")]
+    QuestionResolved { question: QuestionRequest },
+    #[serde(rename_all = "camelCase")]
+    AccountUpdated { account: ByosAccount },
+    #[serde(rename_all = "camelCase")]
+    AccountDeleted { account_id: String },
+    #[serde(rename_all = "camelCase")]
+    ModelsDiscovered {
+        agent_id: String,
+        models: Vec<AgentModelDescriptor>,
+    },
+    #[serde(rename_all = "camelCase")]
+    KeepAwakeChanged { active: bool, mode: KeepAwakeMode },
+    #[serde(rename_all = "camelCase")]
+    SettingsUpdated { settings: AppSettings },
+    #[serde(rename_all = "camelCase")]
+    SystemNotice {
+        level: String,
+        message: String,
+        meta: Option<BTreeMap<String, String>>,
+    },
+}

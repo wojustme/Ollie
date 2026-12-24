@@ -1,24 +1,33 @@
 {
-  "name": "ollie",
-  "version": "0.0.3",
+  "name": "ollie-desktop",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Next-generation multi-agent coding workbench with Web, Tauri v2 Desktop, and Multi-Bot Gateway (Feishu, DingTalk, WeCom)",
-  "engines": {
-    "node": ">=26.15.0",
-    "pnpm": ">=10.0.0"
-  },
+  "description": "Ollie — High-Performance Native Multi-Agent Coding Desktop Client for macOS and Windows 11",
   "scripts": {
-    "build": "tsc -b tsconfig.json && pnpm --filter @ollie/web run build:ui",
-    "build:clean": "tsc -b tsconfig.json --clean",
-    "typecheck": "tsc -b tsconfig.json --force --pretty",
-    "test": "node --conditions=development --experimental-strip-types --test 'packages/*/test/*.test.ts' 'apps/*/test/*.test.ts'",
-    "check": "pnpm run typecheck && pnpm --filter @ollie/web run build:ui && pnpm test",
-    "release:prepare": "node scripts/prepare-release.mjs",
-    "release:check": "node scripts/prepare-release.mjs --check"
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
+    "check": "pnpm run typecheck && pnpm run build && cargo test --workspace"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.9.0",
+    "@tauri-apps/plugin-dialog": "^2.4.0",
+    "@tauri-apps/plugin-notification": "^2.3.0",
+    "lucide-react": "^0.511.0",
+    "marked": "^15.0.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
   },
   "devDependencies": {
-    "@types/node": "^26.0.0",
-    "typescript": "~5.9.3"
+    "@tauri-apps/cli": "^2.9.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.5.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
   }
 }

@@ -1,11 +1,19 @@
-node_modules/
-dist/
-*.tsbuildinfo
-.ollie/
-.archify/
-.state/
-.env
-.env.local
-apps/desktop/src-tauri/target/
-apps/desktop/src-tauri/binaries/
-apps/desktop/src-tauri/gen/
+# Build artifacts
+/target
+/src-tauri/target
+/dist
+/node_modules
+
+# Logs & local runtime
+*.log
+.DS_Store
+Thumbs.db
+
+# Editor / IDE
+.vscode/*
+!.vscode/extensions.json
+.idea
+*.swp
+
+# Tauri generated schemas
+/src-tauri/gen

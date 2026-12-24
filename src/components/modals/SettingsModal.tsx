@@ -1,0 +1,165 @@
+import React from "react";
+import { SlidersHorizontal } from "lucide-react";
+import { useI18n } from "../../i18n";
+import { storeActions, useStoreSelector } from "../../ipc/store";
+import {
+  BUILTIN_AGENT_IDS,
+  type AppSettings,
+  type KeepAwakeMode,
+} from "../../ipc/types";
+import { getAgentMeta } from "../../utils/agents";
+import { ModalShell } from "./ModalShell";
+import { Select } from "../Select";
+import { Switch } from "../Switch";
+
+export const SettingsModal: React.FC = () => {
+  const { t } = useI18n();
+  const settings = useStoreSelector((s) => s.settings);
+  const availableIdes = useStoreSelector((s) => s.availableIdes);
+  const platform = useStoreSelector((s) => s.platform);
+  const arch = useStoreSelector((s) => s.arch);
+  const appVersion = useStoreSelector((s) => s.appVersion);
+  const customAgents = useStoreSelector((s) => s.customAgents);
+
+  return (
+    <ModalShell
+      title={
+        <>
+          <SlidersHorizontal size={16} />
+          <span>{t("settingsTitle")}</span>
+        </>
+      }
+      onClose={() => storeActions.closeModal()}
+      footer={
+        <>
+          <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+            {t("runtimeInfo")}: Ollie v{appVersion} · {platform}/{arch}
+          </span>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => storeActions.closeModal()}
+          >
+            OK
+          </button>
+        </>
+      }
+    >
+      <div className="form-grid-2">
+        <div className="field-group">
+          <label className="field-label">{t("language")}</label>
+          <Select
+            value={settings.locale}
+            onChange={(val) =>
+              void storeActions.updateSettings({
+                locale: val as AppSettings["locale"],
+              })
+            }
+            options={[
+              { value: "zh-CN", label: "简体中文 (zh-CN)" },
+              { value: "en-US", label: "English (en-US)" },
+            ]}
+          />
+        </div>
+
+        <div className="field-group">
+          <label className="field-label">{t("theme")}</label>
+          <Select
+            value={settings.theme}
+            onChange={(val) =>
+              void storeActions.updateSettings({
+                theme: val as AppSettings["theme"],
+              })
+            }
+            options={[
+              {
+                value: "light",
+                label: t("themeLight"),
+                description: "Warm Parchment",
+              },
+              {
+                value: "dark",
+                label: t("themeDark"),
+                description: "Deep Ink",
+              },
+              { value: "system", label: t("themeSystem") },
+            ]}
+          />
+        </div>
+      </div>
+
+      <div className="form-grid-2">
+        <div className="field-group">
+          <label className="field-label">{t("sendShortcut")}</label>
+          <Select
+            value={settings.sendShortcut}
+            onChange={(val) =>
+              void storeActions.updateSettings({
+                sendShortcut: val as AppSettings["sendShortcut"],
+              })
+            }
+            options={[
+              { value: "enter", label: t("shortcutEnter") },
+              { value: "mod_enter", label: t("shortcutModEnter") },
+            ]}
+          />
+        </div>
+
+        <div className="field-group">
+          <label className="field-label">{t("defaultAgent")}</label>
+          <Select
+            value={settings.defaultAgentId}
+            onChange={(val) =>
+              void storeActions.updateSettings({ defaultAgentId: val })
+            }
+            options={BUILTIN_AGENT_IDS.map((id) => {
+              const meta = getAgentMeta(id, customAgents);
+              return { value: id, label: meta.name, dotColor: meta.colorVar };
+            })}
+          />
+        </div>
+      </div>
+
+      <div className="form-grid-2">
+        <div className="field-group">
+          <label className="field-label">{t("preferredIde")}</label>
+          <Select
+            value={settings.preferredIde}
+            onChange={(val) =>
+              void storeActions.updateSettings({ preferredIde: val })
+            }
+            options={availableIdes.map((ide) => ({
+              value: ide.id,
+              label: ide.name,
+              dotColor: ide.installed ? "var(--status-ok)" : "var(--border-strong)",
+              badge: !ide.installed ? "N/A" : undefined,
+            }))}
+          />
+        </div>
+
+        <div className="field-group">
+          <label className="field-label">{t("keepAwake")}</label>
+          <Select
+            value={settings.keepAwakeMode}
+            onChange={(val) =>
+              void storeActions.setKeepAwake(val as KeepAwakeMode)
+            }
+            options={[
+              { value: "auto", label: t("keepAwakeAuto") },
+              { value: "on", label: t("keepAwakeOn") },
+              { value: "off", label: t("keepAwakeOff") },
+            ]}
+          />
+        </div>
+      </div>
+
+      <Switch
+        checked={settings.minimizeToTray}
+        onChange={(checked) =>
+          void storeActions.updateSettings({ minimizeToTray: checked })
+        }
+        label={t("minimizeToTray")}
+      />
+    </ModalShell>
+  );
+};
