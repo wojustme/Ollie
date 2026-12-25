@@ -17,7 +17,7 @@ use crate::process::{resolve_executable, spawn_probe_process};
 /// Default per-binary `--version` probe timeout (3 seconds).
 pub const DEFAULT_DOCTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Probes all 5 builtin CLI agents plus any enabled custom agents in parallel.
+/// Probes all 4 builtin CLI agents plus any enabled custom agents in parallel.
 ///
 /// Results are returned in deterministic order: builtins in `BUILTIN_AGENT_IDS` order,
 /// followed by custom agents in their input order.
@@ -91,6 +91,7 @@ pub async fn probe_manifest(
             binary_path: None,
             version: None,
             models: manifest.fallback_models.clone(),
+            models_live: false,
             supported_efforts: manifest.supported_efforts.clone(),
             supported_speeds: manifest.supported_speeds.clone(),
             error: Some("Empty command configured".to_string()),
@@ -109,6 +110,7 @@ pub async fn probe_manifest(
                 binary_path: None,
                 version: None,
                 models: manifest.fallback_models.clone(),
+                models_live: false,
                 supported_efforts: manifest.supported_efforts.clone(),
                 supported_speeds: manifest.supported_speeds.clone(),
                 error: Some(err.to_string()),
@@ -153,6 +155,7 @@ pub async fn probe_manifest(
         binary_path: Some(binary_path_str),
         version,
         models: manifest.fallback_models.clone(),
+        models_live: false,
         supported_efforts: manifest.supported_efforts.clone(),
         supported_speeds: manifest.supported_speeds.clone(),
         error: probe_error,

@@ -1,5 +1,11 @@
 import { useSyncExternalStore } from "react";
 import * as cmd from "./commands";
+import {
+  getModelsForAgent,
+  isAgentInstalled,
+  isDoctorReady,
+  resolveDefaultSelectableAgent,
+} from "../utils/agents";
 import type {
   AgentDoctorItem,
   AgentModelDescriptor,
@@ -56,6 +62,8 @@ export interface OllieState {
   doctorItems: AgentDoctorItem[];
   doctorLoading: boolean;
   discoveredModels: Record<string, AgentModelDescriptor[]>;
+  modelsLoadingByAgent: Record<string, boolean>;
+  modelsLiveByAgent: Record<string, boolean>;
   keepAwakeActive: boolean;
   availableIdes: IdeDescriptor[];
   activeThreadId: string | null;
@@ -99,6 +107,8 @@ let state: OllieState = {
   doctorItems: [],
   doctorLoading: false,
   discoveredModels: {},
+  modelsLoadingByAgent: {},
+  modelsLiveByAgent: {},
   keepAwakeActive: false,
   availableIdes: [],
   activeThreadId: null,
@@ -474,13 +484,44 @@ export function handleEngineEvent(event: EngineEvent) {
       break;
 
     case "models_discovered":
-      setState((prev) => ({
-        ...prev,
-        discoveredModels: {
-          ...prev.discoveredModels,
-          [event.agentId]: event.models,
-        },
-      }));
+      lastModelFetchAt.set(event.agentId, Date.now());
+      setState((prev) => {
+        const derivedEfforts = deriveEffortsFromModels(event.models);
+        const hasSpeedMetadata = event.models.some(
+          (m) => m.supportedSpeeds !== undefined
+        );
+        const derivedSpeeds = deriveSpeedsFromModels(event.models);
+        const nextDoctorItems = prev.doctorItems.map((item) =>
+          item.agentId === event.agentId
+            ? {
+                ...item,
+                models: event.models,
+                modelsLive: true,
+                supportedEfforts:
+                  derivedEfforts.length > 0 ? derivedEfforts : item.supportedEfforts,
+                supportedSpeeds: hasSpeedMetadata
+                  ? derivedSpeeds
+                  : item.supportedSpeeds,
+              }
+            : item
+        );
+        return {
+          ...prev,
+          doctorItems: nextDoctorItems,
+          discoveredModels: {
+            ...prev.discoveredModels,
+            [event.agentId]: event.models,
+          },
+          modelsLiveByAgent: {
+            ...prev.modelsLiveByAgent,
+            [event.agentId]: true,
+          },
+          modelsLoadingByAgent: {
+            ...prev.modelsLoadingByAgent,
+            [event.agentId]: false,
+          },
+        };
+      });
       break;
 
     case "keep_awake_changed":
@@ -516,6 +557,55 @@ export function handleEngineEvent(event: EngineEvent) {
 // ============================================================================
 
 let unlistenFn: (() => void) | null = null;
+let inFlightDoctor: Promise<void> | null = null;
+const inFlightModelRefreshes = new Map<string, Promise<void>>();
+const lastModelFetchAt = new Map<string, number>();
+const MODEL_REFRESH_TTL_MS = 60_000;
+
+function deriveEffortsFromModels(models: AgentModelDescriptor[]): string[] {
+  const order = [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+  ];
+  const seen = new Set<string>();
+  const extra: string[] = [];
+  for (const m of models) {
+    if (!m.supportedEfforts) continue;
+    for (const ef of m.supportedEfforts) {
+      const norm = ef.trim().toLowerCase();
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      if (!order.includes(norm)) extra.push(norm);
+    }
+  }
+  const ordered = order.filter((ef) => seen.has(ef));
+  return [...ordered, ...extra];
+}
+
+function deriveSpeedsFromModels(models: AgentModelDescriptor[]): string[] {
+  const order = ["standard", "fast"];
+  const seen = new Set<string>();
+  const extra: string[] = [];
+  for (const m of models) {
+    if (!m.supportedSpeeds) continue;
+    for (const sp of m.supportedSpeeds) {
+      const raw = sp.trim().toLowerCase();
+      const norm = raw === "priority" ? "fast" : raw;
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      if (!order.includes(norm)) extra.push(norm);
+    }
+  }
+  const ordered = order.filter((sp) => seen.has(sp));
+  return [...ordered, ...extra];
+}
 
 export const storeActions = {
   async init() {
@@ -717,7 +807,36 @@ export const storeActions = {
 
   async createThread(input: CreateThreadInput, select = true): Promise<ThreadRecord | null> {
     try {
-      const thread = await cmd.createThread(input);
+      let effectiveInput = input;
+      if (!input.agentId && isDoctorReady(state.doctorItems)) {
+        const proj = state.projects.find((p) => p.projectId === input.projectId);
+        const preferred = proj?.defaultAgentId ?? state.settings.defaultAgentId;
+        const resolved = resolveDefaultSelectableAgent(
+          [proj?.defaultAgentId, state.settings.defaultAgentId],
+          state.doctorItems,
+          state.settings,
+          state.customAgents
+        );
+        if (resolved && resolved !== preferred) {
+          const fallbackModel =
+            input.modelId !== undefined
+              ? input.modelId
+              : getModelsForAgent(
+                  resolved,
+                  state.doctorItems,
+                  state.discoveredModels,
+                  state.settings.agentOverrides
+                ).find((m) => m.isDefault)?.id ?? null;
+          effectiveInput = {
+            ...input,
+            agentId: resolved,
+            modelId: fallbackModel,
+            reasoningEffort: input.reasoningEffort ?? null,
+            inferenceSpeed: input.inferenceSpeed ?? null,
+          };
+        }
+      }
+      const thread = await cmd.createThread(effectiveInput);
       setState((prev) => ({
         ...prev,
         threads: upsertById(prev.threads, thread, (t) => t.threadId),
@@ -823,19 +942,141 @@ export const storeActions = {
     }
   },
 
-  async runDoctor() {
-    setState((prev) => ({ ...prev, doctorLoading: true }));
-    try {
-      const items = await cmd.runAgentDoctor();
+  async runDoctor(): Promise<void> {
+    if (inFlightDoctor) {
+      return inFlightDoctor;
+    }
+    const task = (async () => {
+      setState((prev) => ({ ...prev, doctorLoading: true }));
+      try {
+        const items = await cmd.runAgentDoctor();
+        const now = Date.now();
+        setState((prev) => {
+          const nextDiscovered = { ...prev.discoveredModels };
+          const nextLive = { ...prev.modelsLiveByAgent };
+          for (const item of items) {
+            if (item.modelsLive && item.models.length > 0) {
+              nextDiscovered[item.agentId] = item.models;
+              nextLive[item.agentId] = true;
+              lastModelFetchAt.set(item.agentId, now);
+            }
+          }
+          return {
+            ...prev,
+            doctorItems: items,
+            discoveredModels: nextDiscovered,
+            modelsLiveByAgent: nextLive,
+            doctorLoading: false,
+          };
+        });
+      } catch (err) {
+        setState((prev) => ({ ...prev, doctorLoading: false }));
+        pushToast(`Doctor failed: ${errorMessage(err)}`, "error");
+      } finally {
+        inFlightDoctor = null;
+      }
+    })();
+    inFlightDoctor = task;
+    return task;
+  },
+
+  async refreshAgentModels(agentId: string, force = false): Promise<void> {
+    if (!agentId) return;
+    if (
+      isDoctorReady(state.doctorItems) &&
+      !isAgentInstalled(agentId, state.doctorItems)
+    ) {
+      return;
+    }
+    if (!force) {
+      const last = lastModelFetchAt.get(agentId) ?? 0;
+      if (state.modelsLiveByAgent[agentId] && Date.now() - last < MODEL_REFRESH_TTL_MS) {
+        return;
+      }
+    }
+    const existing = inFlightModelRefreshes.get(agentId);
+    if (existing) {
+      return existing;
+    }
+
+    const task = (async () => {
       setState((prev) => ({
         ...prev,
-        doctorItems: items,
-        doctorLoading: false,
+        modelsLoadingByAgent: {
+          ...prev.modelsLoadingByAgent,
+          [agentId]: true,
+        },
       }));
-    } catch (err) {
-      setState((prev) => ({ ...prev, doctorLoading: false }));
-      pushToast(`Doctor failed: ${errorMessage(err)}`, "error");
-    }
+      try {
+        const res = await cmd.refreshAgentModels(agentId, force);
+        setState((prev) => {
+          const nextDiscovered =
+            res.live && res.models.length > 0
+              ? { ...prev.discoveredModels, [agentId]: res.models }
+              : prev.discoveredModels;
+          const nextLive = res.live
+            ? { ...prev.modelsLiveByAgent, [agentId]: true }
+            : prev.modelsLiveByAgent;
+          const derivedSpeeds = deriveSpeedsFromModels(res.models);
+          const hasSpeedMetadata = res.models.some(
+            (m) => m.supportedSpeeds !== undefined
+          );
+          const nextDoctorItems =
+            res.live && res.models.length > 0
+              ? prev.doctorItems.map((item) =>
+                  item.agentId === agentId
+                    ? {
+                        ...item,
+                        models: res.models,
+                        modelsLive: true,
+                        supportedEfforts:
+                          res.supportedEfforts.length > 0
+                            ? res.supportedEfforts
+                            : item.supportedEfforts,
+                        supportedSpeeds:
+                          res.supportedSpeeds && res.supportedSpeeds.length > 0
+                            ? res.supportedSpeeds
+                            : hasSpeedMetadata
+                              ? derivedSpeeds
+                              : res.supportedSpeeds !== undefined
+                                ? res.supportedSpeeds
+                                : item.supportedSpeeds,
+                      }
+                    : item
+                )
+              : prev.doctorItems;
+          if (res.live && res.models.length > 0) {
+            lastModelFetchAt.set(agentId, Date.now());
+          }
+          return {
+            ...prev,
+            doctorItems: nextDoctorItems,
+            discoveredModels: nextDiscovered,
+            modelsLiveByAgent: nextLive,
+            modelsLoadingByAgent: {
+              ...prev.modelsLoadingByAgent,
+              [agentId]: false,
+            },
+          };
+        });
+      } catch (err) {
+        setState((prev) => ({
+          ...prev,
+          modelsLoadingByAgent: {
+            ...prev.modelsLoadingByAgent,
+            [agentId]: false,
+          },
+        }));
+        if (force) {
+          pushToast(`Refresh models failed: ${errorMessage(err)}`, "error");
+        }
+      } finally {
+        inFlightModelRefreshes.delete(agentId);
+      }
+    })();
+
+    inFlightModelRefreshes.set(agentId, task);
+    return task;
   },
 
   async upsertCustomAgent(config: CustomAgentConfig) {

@@ -38,8 +38,8 @@ There is **no local HTTP/WebSocket daemon**, **no bundled Node.js runtime**, and
 +------+------------------------------------------------------------------+
 |                        ollie-agents (Tokio Runtime)                     |
 |  Declarative Manifests | Strict Env Allowlist | Parallel Doctor (<300ms)|
-|  Codex app-server (Warm Pool) | Claude stream-json | ACP v1 (Traex,     |
-|  Antigravity, DSH) | DSH Headless & Custom Stdio | Fail-Closed Gates    |
+|  Codex app-server (Warm Pool) | Claude stream-json | ACP v1             |
+|  (Antigravity, DSH) | DSH Headless & Custom Stdio | Fail-Closed Gates   |
 +-------------------------------------------------------------------------+
 ```
 
@@ -130,13 +130,12 @@ When `ReplayFolded` is selected (after switching agents, forking, or reverting a
 
 ## 5. Multi-Agent Runtime & Protocols
 
-`crates/ollie-agents` manages 5 built-in CLI coding agents plus user-registered custom agents over a unified async Tokio runtime.
+`crates/ollie-agents` manages 4 built-in CLI coding agents plus user-registered custom agents over a unified async Tokio runtime.
 
 | Agent ID | Display Name | CLI Command | Protocol | BYOS Home Env Key |
 | --- | --- | --- | --- | --- |
 | `codex` | Codex | `codex app-server` | `codex-app-server` (JSON-RPC + `CodexWarmPool`) | `CODEX_HOME` |
 | `claude` | Claude Code | `claude -p --output-format stream-json --verbose` | `claude-stream-json` (bidirectional NDJSON) | `CLAUDE_CONFIG_DIR` |
-| `traex` | Traex | `traex acp serve` | `acp` (JSON-RPC 2.0 ACP v1, `traex` dialect) | `TRAE_HOME` |
 | `antigravity` | Antigravity | `agy acp` | `acp` (JSON-RPC 2.0 ACP v1, `antigravity` dialect) | `GEMINI_CLI_HOME` |
 | `dsh` | DeepSeek Harness | `dsh --profile acp` | `acp` (JSON-RPC 2.0 ACP v1, `dsh` dialect) / `dsh-headless` | `DSH_HOME` |
 | *(custom)* | User-defined | Custom argv | `acp` or `generic-stdio` | Optional custom env |
@@ -155,7 +154,7 @@ When `ReplayFolded` is selected (after switching agents, forking, or reverting a
 
 Ollie supports Bring-Your-Own-Subscription (BYOS) multi-account management per agent:
 
-- **Isolated Account Homes**: Each account gets a dedicated config directory at `<ollie_home>/accounts/<agent_id>/<account_id>`, injected solely through the agent's home variable (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `TRAE_HOME`, `GEMINI_CLI_HOME`, `DSH_HOME`)—never overriding `HOME` or `USERPROFILE`.
+- **Isolated Account Homes**: Each account gets a dedicated config directory at `<ollie_home>/accounts/<agent_id>/<account_id>`, injected solely through the agent's home variable (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GEMINI_CLI_HOME`, `DSH_HOME`)—never overriding `HOME` or `USERPROFILE`.
 - **Native OS Keychain Secrets**: Optional API keys are stored via `keyring` in **macOS Keychain** (`apple-native`) or **Windows Credential Manager** (`windows-native`), never in plain-text SQLite rows.
 - **Priority Rotation & 429 Cooldown**: `select_best_account` chooses the highest-priority (lowest priority number), least-recently-used enabled account not currently in cooldown. When an agent hits an HTTP 429 rate limit, the account enters an automatic cooldown window (default 5 minutes, configurable backoff) and the next eligible account takes over.
 - **Isolated Login Terminal**: Users can launch a pre-configured login terminal scoped to a specific BYOS account directory directly from the Accounts modal.
@@ -184,7 +183,7 @@ The frontend (`src/`) is built for sustained high-throughput token streaming wit
 - **Granular `useSyncExternalStore` Store (`src/ipc/store.ts`)**: Panes subscribe via `useStoreSelector` to only the slices they render, preventing sidebar, header, or inactive pane re-renders during streaming.
 - **`requestAnimationFrame` Delta Coalescing**: Incoming `turn_delta` events from `ollie://event` are buffered in a `pendingDeltas` map and flushed at most once per animation frame (`<= 60 Hz`), coalescing bursty LLM token chunks into a single immutable turn update.
 - **Memoized Markdown & Completed Turns**: `src/utils/markdown.ts` wraps `marked` with an LRU render cache and one-click code copy controls; completed turn items stay memoized while only the active streaming tail updates.
-- **Bilingual & Dual-Theme Design System**: Ships with Warm Parchment & Ink light theme (`#f5f1e7` canvas), Deep Ink dark theme (`#161411` canvas), System theme sync, distinct 5-agent brand tokens, and complete `zh-CN` / `en-US` localization (`src/i18n/`).
+- **Bilingual & Dual-Theme Design System**: Ships with Warm Parchment & Ink light theme (`#f5f1e7` canvas), Deep Ink dark theme (`#161411` canvas), System theme sync, distinct 4-agent brand tokens, and complete `zh-CN` / `en-US` localization (`src/i18n/`).
 - **Zero-Backend Preview Mode**: When `window.__TAURI_INTERNALS__` is absent (such as `pnpm dev` in a browser), `src/ipc/preview.ts` provides a realistic in-memory dataset and simulated streaming so every pane, modal, diff, and approval flow can be iterated on rapidly.
 
 ---

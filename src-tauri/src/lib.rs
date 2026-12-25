@@ -123,6 +123,7 @@ pub fn run() {
             commands::workspace::land_worktree,
             // Agents & Doctor
             commands::agents::run_agent_doctor,
+            commands::agents::refresh_agent_models,
             commands::agents::upsert_custom_agent,
             commands::agents::delete_custom_agent,
             // BYOS Accounts & Keychain

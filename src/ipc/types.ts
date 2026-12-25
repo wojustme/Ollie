@@ -3,7 +3,6 @@
 export const BUILTIN_AGENT_IDS = [
   "codex",
   "claude",
-  "traex",
   "antigravity",
   "dsh",
 ] as const;
@@ -283,6 +282,7 @@ export interface AgentModelDescriptor {
   isDefault?: boolean;
   supportedEfforts?: string[];
   defaultEffort?: string | null;
+  supportedSpeeds?: string[];
 }
 
 export interface AgentDoctorItem {
@@ -294,9 +294,18 @@ export interface AgentDoctorItem {
   binaryPath: string | null;
   version: string | null;
   models: AgentModelDescriptor[];
+  modelsLive?: boolean;
   supportedEfforts: string[];
   supportedSpeeds?: string[];
   error: string | null;
+}
+
+export interface RefreshAgentModelsResponse {
+  agentId: string;
+  models: AgentModelDescriptor[];
+  supportedEfforts: string[];
+  supportedSpeeds?: string[];
+  live: boolean;
 }
 
 export type DiffFileStatus = "added" | "modified" | "deleted" | "renamed";

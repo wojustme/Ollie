@@ -19,6 +19,7 @@ import type {
   LandWorktreeResult,
   ProjectRecord,
   QuestionRequest,
+  RefreshAgentModelsResponse,
   SearchHit,
   SendMessageInput,
   ThreadRecord,
@@ -215,6 +216,17 @@ export async function searchThreads(
 export async function runAgentDoctor(): Promise<AgentDoctorItem[]> {
   if (!isTauriRuntime()) return previewBackend.runAgentDoctor();
   return invoke<AgentDoctorItem[]>("run_agent_doctor");
+}
+
+export async function refreshAgentModels(
+  agentId: string,
+  force = false
+): Promise<RefreshAgentModelsResponse> {
+  if (!isTauriRuntime()) return previewBackend.refreshAgentModels(agentId, force);
+  return invoke<RefreshAgentModelsResponse>("refresh_agent_models", {
+    agentId,
+    force,
+  });
 }
 
 export async function upsertCustomAgent(

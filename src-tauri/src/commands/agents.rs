@@ -2,15 +2,45 @@
 
 use crate::commands::err_to_string;
 use crate::engine::OllieEngine;
-use ollie_core::{AgentDoctorItem, CustomAgentConfig};
+use ollie_core::{AgentDoctorItem, AgentModelDescriptor, CustomAgentConfig};
+use serde::Serialize;
 use std::sync::Arc;
 use tauri::State;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshAgentModelsResponse {
+    pub agent_id: String,
+    pub models: Vec<AgentModelDescriptor>,
+    pub supported_efforts: Vec<String>,
+    pub supported_speeds: Vec<String>,
+    pub live: bool,
+}
 
 #[tauri::command]
 pub async fn run_agent_doctor(
     engine: State<'_, Arc<OllieEngine>>,
 ) -> Result<Vec<AgentDoctorItem>, String> {
     Ok(engine.run_agent_doctor().await)
+}
+
+#[tauri::command]
+pub async fn refresh_agent_models(
+    engine: State<'_, Arc<OllieEngine>>,
+    agent_id: String,
+    force: Option<bool>,
+) -> Result<RefreshAgentModelsResponse, String> {
+    let res = engine
+        .refresh_agent_models(&agent_id, force.unwrap_or(false))
+        .await
+        .map_err(err_to_string)?;
+    Ok(RefreshAgentModelsResponse {
+        agent_id,
+        models: res.models,
+        supported_efforts: res.supported_efforts,
+        supported_speeds: res.supported_speeds,
+        live: res.live,
+    })
 }
 
 #[tauri::command]

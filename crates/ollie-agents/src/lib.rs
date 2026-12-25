@@ -2,7 +2,7 @@
 //!
 //! Pure Rust implementation supporting OpenAI Codex (`codex app-server`),
 //! Claude Code (`claude -p --output-format stream-json`), ACP v1 agents
-//! (`agy acp`, `traex acp serve`, `dsh --profile acp`, custom ACP), and
+//! (`agy acp`, `dsh --profile acp`, custom ACP), and
 //! generic/DSH headless stdio CLIs on macOS (Intel + Apple Silicon) and Windows 11.
 
 pub mod doctor;
@@ -28,4 +28,4 @@ pub use protocol::{
     FailClosedPermissionGate, PermissionGate, QuestionGate, QuestionPrompt, TurnOutcomeStatus,
     DEFAULT_IDLE_TIMEOUT, DEFAULT_WARM_POOL_TTL,
 };
-pub use runtime::AgentRuntime;
+pub use runtime::{AgentModelProbeResult, AgentRuntime};

@@ -14,7 +14,8 @@ use ollie_agents::protocol::claude::{
     normalize_claude_permission_mode,
 };
 use ollie_agents::protocol::codex::{
-    map_execution_mode_to_codex, parse_codex_model_list_response,
+    map_execution_mode_to_codex, map_inference_speed_to_codex_service_tier,
+    parse_codex_model_list_response,
 };
 use ollie_agents::protocol::normalizer::{parse_protocol_line, ParsedProtocolEvent};
 use ollie_agents::protocol::{
@@ -173,10 +174,10 @@ fn enrich_path_deduplicates_entries_and_adds_user_dirs() {
 }
 
 #[test]
-fn builtin_manifests_cover_all_five_agents_and_custom_manifest_works() {
+fn builtin_manifests_cover_all_four_agents_and_custom_manifest_works() {
     let all = builtin_manifests();
     let ids: Vec<&str> = all.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, vec!["codex", "claude", "traex", "antigravity", "dsh"]);
+    assert_eq!(ids, vec!["codex", "claude", "antigravity", "dsh"]);
     for m in &all {
         assert!(!m.fallback_models.is_empty(), "{} missing models", m.id);
         assert!(
@@ -466,7 +467,102 @@ fn codex_execution_mode_mapping_and_model_list_parsing() {
     assert_eq!(models.len(), 2);
     assert_eq!(models[0].id, "gpt-6.1-sol");
     assert!(models[0].is_default);
+    assert_eq!(models[0].supported_speeds, None);
     assert_eq!(models[1].id, "gpt-6-astra");
+    assert_eq!(models[1].supported_speeds, None);
+}
+
+#[test]
+fn codex_service_tiers_parsing_and_speed_mapping() {
+    let raw_models = json!({
+        "data": [
+            {
+                "id": "gpt-6.1-sol",
+                "displayName": "GPT-6.1-Sol",
+                "isDefault": true,
+                "serviceTiers": [
+                    { "id": "priority", "name": "Fast", "description": "2x speed, increased usage" }
+                ],
+                "defaultServiceTier": null,
+                "additionalSpeedTiers": ["fast"]
+            },
+            {
+                "id": "gpt-no-speed",
+                "displayName": "GPT No Speed",
+                "serviceTiers": [],
+                "additionalSpeedTiers": []
+            },
+            {
+                "id": "gpt-legacy-additional",
+                "displayName": "GPT Legacy Additional",
+                "additionalSpeedTiers": ["fast"]
+            },
+            {
+                "id": "gpt-future-tier",
+                "displayName": "GPT Future Tier",
+                "serviceTiers": [
+                    { "id": "priority", "name": "Fast" },
+                    { "id": "turbo", "name": "Turbo" }
+                ]
+            },
+            {
+                "id": "gpt-unknown-tiers",
+                "displayName": "GPT Unknown Tiers"
+            }
+        ]
+    });
+
+    let models = parse_codex_model_list_response(&raw_models);
+    assert_eq!(models.len(), 5);
+    assert_eq!(
+        models[0].supported_speeds.as_deref(),
+        Some(&["standard".to_string(), "fast".to_string()][..])
+    );
+    assert_eq!(models[1].supported_speeds.as_deref(), Some(&[][..]));
+    assert_eq!(
+        models[2].supported_speeds.as_deref(),
+        Some(&["standard".to_string(), "fast".to_string()][..])
+    );
+    assert_eq!(
+        models[3].supported_speeds.as_deref(),
+        Some(
+            &[
+                "standard".to_string(),
+                "fast".to_string(),
+                "turbo".to_string()
+            ][..]
+        )
+    );
+    assert_eq!(models[4].supported_speeds, None);
+
+    // Mapping Ollie speed -> Codex serviceTier
+    assert_eq!(
+        map_inference_speed_to_codex_service_tier(Some("fast")),
+        Some("priority".to_string())
+    );
+    assert_eq!(
+        map_inference_speed_to_codex_service_tier(Some("priority")),
+        Some("priority".to_string())
+    );
+    assert_eq!(
+        map_inference_speed_to_codex_service_tier(Some("standard")),
+        None
+    );
+    assert_eq!(
+        map_inference_speed_to_codex_service_tier(Some("default")),
+        None
+    );
+    assert_eq!(map_inference_speed_to_codex_service_tier(Some("flex")), None);
+    assert_eq!(map_inference_speed_to_codex_service_tier(Some("")), None);
+    assert_eq!(map_inference_speed_to_codex_service_tier(None), None);
+    assert_eq!(
+        map_inference_speed_to_codex_service_tier(Some("turbo")),
+        Some("turbo".to_string())
+    );
+
+    // Builtin manifest no longer advertises "flex" for codex
+    let codex_manifest = builtin_manifest("codex").expect("codex manifest");
+    assert_eq!(codex_manifest.supported_speeds, vec!["standard", "fast"]);
 }
 
 #[test]
@@ -1155,5 +1251,517 @@ print(json.dumps({"type": "error", "message": "HTTP 429 rate limit exceeded", "r
         Some("2026-12-25T01:00:00Z")
     );
 
+    runtime.shutdown().await;
+}
+
+#[test]
+fn acp_catalog_deduplicates_available_models_and_extracts_efforts() {
+    let raw = json!({
+        "sessionId": "sess-agy-1",
+        "models": {
+            "currentModelId": "gemini-4-neon-high",
+            "availableModels": [
+                { "modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)" },
+                { "modelId": "gemini-4-neon-xhigh", "name": "Gemini Neon (XHigh)" },
+                { "modelId": "gemini-4-neon-medium", "name": "Gemini Neon (Medium)" },
+                { "modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)" },
+                { "modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+            ]
+        },
+        "configOptions": [
+            {
+                "id": "model",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                    { "value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }
+                ]
+            },
+            {
+                "id": "thought_level",
+                "currentValue": "high",
+                "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "medium", "name": "Medium" },
+                    { "value": "high", "name": "High" },
+                    { "value": "xhigh", "name": "Extra" }
+                ]
+            }
+        ]
+    });
+
+    let catalog = extract_acp_config_catalog(&raw);
+    assert_eq!(catalog.models.len(), 2, "must not duplicate effort-suffixed models");
+    assert_eq!(catalog.models[0].id, "gemini-4-neon");
+    assert!(catalog.models[0].is_default);
+    assert_eq!(
+        catalog.models[0].supported_efforts.as_deref(),
+        Some(
+            &[
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string()
+            ][..]
+        )
+    );
+    assert_eq!(catalog.models[0].default_effort.as_deref(), Some("high"));
+
+    assert_eq!(catalog.models[1].id, "gemini-pro-orchestrator-neon");
+    assert_eq!(catalog.models[1].supported_efforts.as_deref(), Some(&[][..]));
+    assert_eq!(catalog.models[1].default_effort, None);
+}
+
+#[tokio::test]
+async fn live_refresh_agent_models_probes_codex_and_acp() {
+    let Some(py) = find_python() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+
+    let codex_script = tmp.path().join("mock_codex_models.py");
+    std::fs::write(
+        &codex_script,
+        r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"id": mid, "result": {"userAgent": "mock-codex"}}), flush=True)
+    elif method == "model/list":
+        print(json.dumps({
+            "id": mid,
+            "result": {
+                "data": [
+                    {
+                        "id": "gpt-6.3-astra",
+                        "displayName": "GPT-6.3-Astra",
+                        "isDefault": True,
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low"},
+                            {"reasoningEffort": "medium"},
+                            {"reasoningEffort": "persistent"}
+                        ],
+                        "defaultReasoningEffort": "medium",
+                        "serviceTiers": [
+                            {"id": "priority", "name": "Fast", "description": "2x speed"}
+                        ]
+                    },
+                    {
+                        "id": "gpt-6.2-sol",
+                        "displayName": "GPT-6.2-Sol",
+                        "isDefault": False,
+                        "serviceTiers": []
+                    }
+                ],
+                "nextCursor": None
+            }
+        }), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let acp_script = tmp.path().join("mock_acp_models.py");
+    std::fs::write(
+        &acp_script,
+        r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"close": {}}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "sessionId": "s-probe",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": "live-acp-model",
+                        "options": [
+                            {"value": "live-acp-model", "name": "Live ACP Model"}
+                        ]
+                    },
+                    {
+                        "id": "thought_level",
+                        "currentValue": "high",
+                        "options": ["low", "high"]
+                    }
+                ]
+            }
+        }), flush=True)
+    elif method == "session/close":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let runtime = AgentRuntime::new();
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-codex-probe".to_string(),
+        display_name: "Mock Codex Probe".to_string(),
+        command: vec![py.clone(), codex_script.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::CodexAppServer,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-acp-probe".to_string(),
+        display_name: "Mock ACP Probe".to_string(),
+        command: vec![py, acp_script.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::Acp,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    let codex_res = runtime
+        .refresh_agent_models("mock-codex-probe", true)
+        .await
+        .expect("codex probe ok");
+    assert!(codex_res.live);
+    assert_eq!(codex_res.models.len(), 2);
+    assert_eq!(codex_res.models[0].id, "gpt-6.3-astra");
+    assert!(codex_res.models[0].is_default);
+    assert_eq!(
+        codex_res.models[0].supported_speeds.as_deref(),
+        Some(&["standard".to_string(), "fast".to_string()][..])
+    );
+    assert_eq!(codex_res.models[1].supported_speeds.as_deref(), Some(&[][..]));
+    assert!(codex_res.supported_efforts.contains(&"persistent".to_string()));
+    assert_eq!(codex_res.supported_speeds, vec!["standard", "fast"]);
+
+    let acp_res = runtime
+        .refresh_agent_models("mock-acp-probe", true)
+        .await
+        .expect("acp probe ok");
+    assert!(acp_res.live);
+    assert_eq!(acp_res.models.len(), 1);
+    assert_eq!(acp_res.models[0].id, "live-acp-model");
+    assert_eq!(acp_res.supported_efforts, vec!["low", "high"]);
+    assert!(acp_res.supported_speeds.is_empty());
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn doctor_fast_returns_immediately_and_probes_live_models_with_singleflight_dedup() {
+    let Some(py) = find_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let counter_path = tmp.path().join("acp_probe_count.txt");
+    let script_path = tmp.path().join("mock_slow_acp_doctor.py");
+    std::fs::write(
+        &script_path,
+        format!(
+            r#"
+import json, sys, time
+
+if "--version" in sys.argv[1:]:
+    print("mock-slow-acp 3.4.5", flush=True)
+    sys.exit(0)
+
+counter_file = {counter:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"sessionCapabilities": {{"close": {{}}}}}}}}}}), flush=True)
+    elif method == "session/new":
+        with open(counter_file, "a") as f:
+            f.write("probe\n")
+        time.sleep(0.5)
+        print(json.dumps({{
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {{
+                "sessionId": "s-slow-doctor",
+                "configOptions": [
+                    {{
+                        "id": "model",
+                        "currentValue": "slow-live-model",
+                        "options": [
+                            {{"value": "slow-live-model", "name": "Slow Live Model"}}
+                        ]
+                    }},
+                    {{
+                        "id": "thought_level",
+                        "currentValue": "high",
+                        "options": ["low", "high"]
+                    }}
+                ]
+            }}
+        }}), flush=True)
+    elif method == "session/close":
+        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+"#,
+            counter = counter_path.to_string_lossy().into_owned()
+        ),
+    )
+    .unwrap();
+
+    let runtime = Arc::new(AgentRuntime::new());
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-slow-acp".to_string(),
+        display_name: "Mock Slow ACP".to_string(),
+        command: vec![py, script_path.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::Acp,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    // 1. run_doctor_fast() only checks binaries/--version, NOT the 500ms live ACP handshake.
+    let items = runtime.run_doctor_fast().await;
+    let fast_item = items
+        .iter()
+        .find(|i| i.agent_id == "mock-slow-acp")
+        .expect("mock-slow-acp present in fast doctor");
+    assert!(fast_item.installed);
+    assert!(!fast_item.models_live);
+    assert!(
+        !counter_path.exists(),
+        "run_doctor_fast must not invoke live ACP session/new"
+    );
+
+    // 2. Concurrent probe_installed_models_with_callback + refresh_agent_models deduplicate
+    //    into a SINGLE live CLI handshake.
+    let single_item_slice = vec![fast_item.clone()];
+    let streamed = Arc::new(parking_lot::Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let streamed_cb = streamed.clone();
+
+    let rt_bg = Arc::clone(&runtime);
+    let bg_task = tokio::spawn(async move {
+        rt_bg
+            .probe_installed_models_with_callback(&single_item_slice, move |agent_id, models| {
+                streamed_cb
+                    .lock()
+                    .push((agent_id, models.into_iter().map(|m| m.id).collect()));
+            })
+            .await;
+    });
+
+    // Give the background task a brief head start so refresh_agent_models collides with it.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let refresh_res = runtime
+        .refresh_agent_models("mock-slow-acp", false)
+        .await
+        .expect("refresh_agent_models succeeds");
+    bg_task.await.unwrap();
+
+    assert!(refresh_res.live);
+    assert_eq!(refresh_res.models.len(), 1);
+    assert_eq!(refresh_res.models[0].id, "slow-live-model");
+    assert_eq!(refresh_res.supported_efforts, vec!["low", "high"]);
+
+    let callbacks = streamed.lock().clone();
+    assert_eq!(callbacks.len(), 1);
+    assert_eq!(callbacks[0].0, "mock-slow-acp");
+    assert_eq!(callbacks[0].1, vec!["slow-live-model".to_string()]);
+
+    let probe_lines: Vec<String> = std::fs::read_to_string(&counter_path)
+        .expect("counter file written")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        probe_lines.len(),
+        1,
+        "concurrent doctor probe + refresh_agent_models must only run one live CLI handshake"
+    );
+
+    // 3. Subsequent run_doctor_fast() immediately hydrates cached live models & efforts.
+    let cached_items = runtime.run_doctor_fast().await;
+    let cached_item = cached_items
+        .iter()
+        .find(|i| i.agent_id == "mock-slow-acp")
+        .unwrap();
+    assert!(cached_item.installed);
+    assert!(cached_item.models_live);
+    assert_eq!(cached_item.models.len(), 1);
+    assert_eq!(cached_item.models[0].id, "slow-live-model");
+    assert_eq!(cached_item.supported_efforts, vec!["low", "high"]);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn integration_mock_codex_sends_priority_service_tier_and_standard_override() {
+    let Some(py) = find_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script_path = tmp.path().join("mock_codex_tiers.py");
+    std::fs::write(
+        &script_path,
+        r#"
+import json, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"ok": True}}), flush=True)
+    elif method == "model/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"data": [{"id": "gpt-6.1-sol", "isDefault": True, "serviceTiers": [{"id": "priority", "name": "Fast"}]}]}}), flush=True)
+    elif method == "thread/start":
+        st = params.get("serviceTier")
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"thread": {"id": f"th-{st}"}}}), flush=True)
+    elif method == "thread/resume":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"thread": {"id": params.get("threadId", "th-None")}}}), flush=True)
+    elif method == "turn/start":
+        tid = params.get("threadId", "th-None")
+        st = params.get("serviceTier")
+        st_turn = params.get("serviceTierForTurn")
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"turnId": "t1"}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": tid, "delta": f"tid={tid} serviceTier={st} serviceTierForTurn={st_turn}"}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"status": "completed"}}}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let runtime = AgentRuntime::new();
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-codex-tiers".to_string(),
+        display_name: "Mock Codex Tiers".to_string(),
+        command: vec![py, script_path.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::CodexAppServer,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    // 1. "fast" -> serviceTier="priority" on thread/start & turn/start
+    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let mut req1 = AgentTurnRequest::new("th-tier-1", "t1", "mock-codex-tiers", tmp.path(), "Fast");
+    req1.inference_speed = Some("fast".to_string());
+    let out1 = runtime
+        .run_turn(
+            req1,
+            tx1,
+            Arc::new(AutoAllowPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("fast turn ok");
+    assert_eq!(out1.status, TurnOutcomeStatus::Completed);
+    assert_eq!(
+        out1.answer_text,
+        "tid=th-priority serviceTier=priority serviceTierForTurn=None"
+    );
+
+    // 2. Explicit "standard" -> serviceTier omitted on thread/start, serviceTierForTurn="default" on turn/start
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let mut req2 = AgentTurnRequest::new(
+        "th-tier-1",
+        "t2",
+        "mock-codex-tiers",
+        tmp.path(),
+        "Standard",
+    );
+    req2.native_session_id = out1.native_session_id.clone();
+    req2.inference_speed = Some("standard".to_string());
+    let out2 = runtime
+        .run_turn(
+            req2,
+            tx2,
+            Arc::new(AutoAllowPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("standard turn ok");
+    assert_eq!(out2.status, TurnOutcomeStatus::Completed);
+    assert_eq!(
+        out2.answer_text,
+        "tid=th-priority serviceTier=None serviceTierForTurn=default"
+    );
+
+    // 3. Legacy "flex" -> gracefully ignored (neither serviceTier nor serviceTierForTurn sent)
+    let (tx3, _rx3) = mpsc::unbounded_channel();
+    let mut req3 = AgentTurnRequest::new("th-tier-2", "t3", "mock-codex-tiers", tmp.path(), "Flex");
+    req3.inference_speed = Some("flex".to_string());
+    let out3 = runtime
+        .run_turn(
+            req3,
+            tx3,
+            Arc::new(AutoAllowPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("flex turn ok");
+    assert_eq!(out3.status, TurnOutcomeStatus::Completed);
+    assert_eq!(
+        out3.answer_text,
+        "tid=th-None serviceTier=None serviceTierForTurn=None"
+    );
+
+    // Also verify Doctor hydrates discovered supported_speeds from cached live models
+    let doctor_items = runtime.run_doctor_fast().await;
+    let tier_item = doctor_items
+        .iter()
+        .find(|i| i.agent_id == "mock-codex-tiers")
+        .expect("mock-codex-tiers in doctor");
+    assert!(tier_item.models_live);
+    assert_eq!(tier_item.supported_speeds, vec!["standard", "fast"]);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "Manual live smoke test against host-installed CLI agents"]
+async fn live_host_doctor_smoke_test() {
+    let runtime = AgentRuntime::new();
+    let items = runtime.run_doctor().await;
+    for item in &items {
+        println!(
+            "AGENT={} installed={} live={} version={:?} efforts={:?} speeds={:?} models={}",
+            item.agent_id,
+            item.installed,
+            item.models_live,
+            item.version,
+            item.supported_efforts,
+            item.supported_speeds,
+            item.models.len()
+        );
+        if item.installed {
+            for m in &item.models {
+                println!(
+                    "  - {} ({}) default={} ctx={:?} efforts={:?} default_effort={:?} speeds={:?}",
+                    m.id,
+                    m.display_name,
+                    m.is_default,
+                    m.context_window,
+                    m.supported_efforts,
+                    m.default_effort,
+                    m.supported_speeds
+                );
+            }
+        }
+    }
     runtime.shutdown().await;
 }

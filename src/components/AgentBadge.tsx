@@ -41,13 +41,6 @@ export const AgentIcon: React.FC<AgentIconProps> = React.memo(
               strokeWidth="1.6"
               strokeLinecap="round"
             />
-          ) : agentId === "traex" ? (
-            <path
-              d="M3 4h10M8 4v9M5.5 13h5"
-              stroke="currentColor"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-            />
           ) : agentId === "antigravity" ? (
             <path
               d="M8 2.2L13 13H9.8L8 9.2 6.2 13H3L8 2.2z"

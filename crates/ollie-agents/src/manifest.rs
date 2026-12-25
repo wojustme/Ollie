@@ -144,6 +144,7 @@ fn model_desc(
         is_default,
         supported_efforts: Some(supported_efforts.iter().map(|s| (*s).to_string()).collect()),
         default_effort: default_effort.map(str::to_string),
+        supported_speeds: None,
     }
 }
 
@@ -250,56 +251,6 @@ pub fn builtin_fallback_models(agent_id: &str) -> Vec<AgentModelDescriptor> {
                 Some("medium"),
             ),
         ],
-        "traex" => vec![
-            model_desc(
-                "Doubao-Seed-2.2-turbo",
-                "Doubao Seed 2.2 Turbo",
-                Some(256_000),
-                true,
-                &["low", "medium", "high"],
-                Some("medium"),
-            ),
-            model_desc(
-                "Seed-Code-UltraFast",
-                "Seed Code UltraFast",
-                Some(256_000),
-                false,
-                &["low", "medium", "high"],
-                Some("medium"),
-            ),
-            model_desc(
-                "Doubao-Seed-Evolving",
-                "Doubao Seed Evolving",
-                Some(256_000),
-                false,
-                &["low", "medium", "high"],
-                Some("high"),
-            ),
-            model_desc(
-                "DeepSeek-V4.1-Flash-1214",
-                "DeepSeek V4.1 Flash",
-                Some(128_000),
-                false,
-                &["low", "medium", "high"],
-                Some("medium"),
-            ),
-            model_desc(
-                "GPT-6.2-Astra",
-                "GPT-6.2-Astra",
-                Some(256_000),
-                false,
-                &["low", "medium", "high", "xhigh"],
-                Some("medium"),
-            ),
-            model_desc(
-                "Kimi-K3.1-Pro",
-                "Kimi K3.1 Pro",
-                Some(256_000),
-                false,
-                &["low", "medium", "high"],
-                Some("medium"),
-            ),
-        ],
         "antigravity" => vec![
             model_desc(
                 "gemini-4-neon",
@@ -401,7 +352,6 @@ pub fn builtin_supported_efforts(agent_id: &str) -> Vec<String> {
     let list: &[&str] = match agent_id {
         "codex" => &["low", "medium", "high", "xhigh", "max", "ultra"],
         "claude" => &["low", "medium", "high", "xhigh", "max"],
-        "traex" => &["low", "medium", "high"],
         "antigravity" => &["none", "low", "medium", "high", "xhigh", "max"],
         "dsh" => &["low", "medium", "high", "max"],
         _ => &["low", "medium", "high"],
@@ -415,13 +365,13 @@ pub fn builtin_supported_efforts(agent_id: &str) -> Vec<String> {
 /// agents without speed tiers return an empty list so the UI hides the selector.
 pub fn builtin_supported_speeds(agent_id: &str) -> Vec<String> {
     let list: &[&str] = match agent_id {
-        "codex" => &["standard", "fast", "flex"],
+        "codex" => &["standard", "fast"],
         _ => &[],
     };
     list.iter().map(|s| (*s).to_string()).collect()
 }
 
-/// Returns the builtin manifest for a specific agent ID (`codex`, `claude`, `traex`, `antigravity`, `dsh`).
+/// Returns the builtin manifest for a specific agent ID (`codex`, `claude`, `antigravity`, `dsh`).
 pub fn builtin_manifest(agent_id: &str) -> Option<AgentManifest> {
     match agent_id {
         "codex" => Some(AgentManifest {
@@ -487,37 +437,6 @@ pub fn builtin_manifest(agent_id: &str) -> Option<AgentManifest> {
             supported_efforts: builtin_supported_efforts("claude"),
             supported_speeds: builtin_supported_speeds("claude"),
         }),
-        "traex" => Some(AgentManifest {
-            id: "traex".to_string(),
-            display_name: "Traex".to_string(),
-            command: vec!["traex".to_string(), "acp".to_string(), "serve".to_string()],
-            protocol: AgentProtocolKind::Acp,
-            dialect_id: Some("traex".to_string()),
-            custom: false,
-            max_concurrency: 6,
-            env_allowlist: extend_allowlist(&[
-                "TRAE_HOME",
-                "TRAE_API_KEY",
-                "TRAE_BASE_URL",
-                "OPENAI_API_KEY",
-                "OPENAI_BASE_URL",
-            ]),
-            account_home_env_keys: vec!["TRAE_HOME".to_string()],
-            api_key_env_key: Some("TRAE_API_KEY".to_string()),
-            capabilities: AgentCapabilities {
-                resume: true,
-                steer: true,
-                fork: false,
-                revert: false,
-                models: true,
-                usage: true,
-                structured_events: true,
-                multimodal_attachments: true,
-            },
-            fallback_models: builtin_fallback_models("traex"),
-            supported_efforts: builtin_supported_efforts("traex"),
-            supported_speeds: builtin_supported_speeds("traex"),
-        }),
         "antigravity" => Some(AgentManifest {
             id: "antigravity".to_string(),
             display_name: "Antigravity".to_string(),
@@ -581,7 +500,7 @@ pub fn builtin_manifest(agent_id: &str) -> Option<AgentManifest> {
     }
 }
 
-/// Returns all 5 builtin agent manifests in standard display order.
+/// Returns all 4 builtin agent manifests in standard display order.
 pub fn builtin_manifests() -> Vec<AgentManifest> {
     ollie_core::BUILTIN_AGENT_IDS
         .iter()
@@ -701,9 +620,24 @@ pub fn enrich_path_for_dirs(
         extra_dirs.push(PathBuf::from("/usr/local/bin"));
         if let Some(home) = home_dir {
             extra_dirs.push(home.join(".local").join("bin"));
+            extra_dirs.push(home.join(".local").join("node").join("bin"));
             extra_dirs.push(home.join(".cargo").join("bin"));
             extra_dirs.push(home.join(".bun").join("bin"));
             extra_dirs.push(home.join(".npm-global").join("bin"));
+            extra_dirs.push(home.join(".volta").join("bin"));
+            extra_dirs.push(home.join(".asdf").join("shims"));
+            extra_dirs.push(home.join(".mise").join("shims"));
+            extra_dirs.push(home.join(".nodenv").join("shims"));
+            extra_dirs.push(home.join(".fnm").join("aliases").join("default").join("bin"));
+            extra_dirs.push(home.join("Library").join("pnpm"));
+            extra_dirs.push(home.join(".local").join("share").join("pnpm"));
+            extra_dirs.push(home.join(".gemini").join("antigravity").join("bin"));
+            extra_dirs.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("Antigravity")
+                    .join("bin"),
+            );
 
             // Include installed nvm node versions (newest lexical version first)
             let nvm_versions = home.join(".nvm").join("versions").join("node");
@@ -766,7 +700,7 @@ fn is_protected_home_key(key: &str) -> bool {
 /// 1. Only keys present in `manifest.env_allowlist` are copied from `base_env`;
 /// 2. `PATH` is enriched with common macOS / Windows user CLI directories;
 /// 3. BYOS account isolation sets only `manifest.account_home_env_keys` (e.g. `CODEX_HOME`,
-///    `CLAUDE_CONFIG_DIR`, `TRAE_HOME`, `GEMINI_CLI_HOME`, `DSH_HOME`) and NEVER overrides
+///    `CLAUDE_CONFIG_DIR`, `GEMINI_CLI_HOME`, `DSH_HOME`) and NEVER overrides
 ///    `HOME` or `USERPROFILE`;
 /// 4. Optional `api_key_secret` is injected into `manifest.api_key_env_key` if configured.
 pub fn build_sanitized_env(

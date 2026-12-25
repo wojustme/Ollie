@@ -1,4 +1,4 @@
-//! Async JSON-RPC 2.0 ACP v1 runner with dialect mapping (`antigravity`, `traex`, `dsh`, `generic`),
+//! Async JSON-RPC 2.0 ACP v1 runner with dialect mapping (`antigravity`, `dsh`, `generic`),
 //! passive `configOptions` model discovery, Fail-Closed permissions, warm session reuse,
 //! `session/cancel`, and live steering.
 
@@ -61,17 +61,6 @@ pub const ACP_DIALECT_ANTIGRAVITY: AcpDialect = AcpDialect {
     mode_config_id: "mode",
 };
 
-pub const ACP_DIALECT_TRAEX: AcpDialect = AcpDialect {
-    id: "traex",
-    plan_candidates: &["plan"],
-    supervised_candidates: &["default"],
-    accept_edits_candidates: &["accept-edits", "acceptEdits"],
-    auto_candidates: &["auto", "accept-edits"],
-    thought_config_id: "thought_level",
-    model_config_id: "model",
-    mode_config_id: "mode",
-};
-
 pub const ACP_DIALECT_DSH: AcpDialect = AcpDialect {
     id: "dsh",
     plan_candidates: &["plan", "read-only"],
@@ -104,7 +93,6 @@ pub const ACP_DIALECT_GENERIC: AcpDialect = AcpDialect {
 pub fn get_acp_dialect(dialect_id: Option<&str>) -> &'static AcpDialect {
     match dialect_id.unwrap_or("generic") {
         "antigravity" => &ACP_DIALECT_ANTIGRAVITY,
-        "traex" => &ACP_DIALECT_TRAEX,
         "dsh" => &ACP_DIALECT_DSH,
         _ => &ACP_DIALECT_GENERIC,
     }
@@ -175,42 +163,7 @@ pub fn extract_acp_config_catalog(raw_result: &Value) -> AcpDiscoveredCatalog {
         return catalog;
     };
     let mut seen_models: HashSet<String> = HashSet::new();
-
-    let mut push_model = |entry: &serde_json::Map<String, Value>, is_default_hint: bool| {
-        let id = entry
-            .get("value")
-            .or_else(|| entry.get("id"))
-            .or_else(|| entry.get("modelId"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if id.is_empty() || !seen_models.insert(id.to_string()) {
-            return;
-        }
-        let display_name = entry
-            .get("name")
-            .or_else(|| entry.get("label"))
-            .or_else(|| entry.get("displayName"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_string();
-        let context_window = entry
-            .get("contextWindow")
-            .or_else(|| entry.get("context_window"))
-            .and_then(Value::as_u64);
-        let is_default =
-            is_default_hint || entry.get("isDefault").and_then(Value::as_bool) == Some(true);
-        catalog.models.push(AgentModelDescriptor {
-            id: id.to_string(),
-            display_name,
-            context_window,
-            is_default,
-            supported_efforts: None,
-            default_effort: None,
-        });
-    };
+    let mut current_thought_level: Option<String> = None;
 
     if let Some(config_opts) = obj.get("configOptions").and_then(Value::as_array) {
         for raw_opt in config_opts {
@@ -233,13 +186,23 @@ pub fn extract_acp_config_catalog(raw_result: &Value) -> AcpDiscoveredCatalog {
                     if let Some(s) = item.as_str() {
                         let mut m = serde_json::Map::new();
                         m.insert("id".to_string(), Value::String(s.to_string()));
-                        push_model(&m, current_val == Some(s));
+                        push_acp_model(
+                            &mut catalog.models,
+                            &mut seen_models,
+                            &m,
+                            current_val == Some(s),
+                        );
                     } else if let Some(rec) = item.as_object() {
                         let id = rec
                             .get("value")
                             .or_else(|| rec.get("id"))
                             .and_then(Value::as_str);
-                        push_model(rec, current_val.is_some() && id == current_val);
+                        push_acp_model(
+                            &mut catalog.models,
+                            &mut seen_models,
+                            rec,
+                            current_val.is_some() && id == current_val,
+                        );
                     }
                 }
             } else if config_id == "mode" || config_id == "modes" {
@@ -250,6 +213,9 @@ pub fn extract_acp_config_catalog(raw_result: &Value) -> AcpDiscoveredCatalog {
                     }
                 }
             } else if config_id == "thought_level" || config_id == "reasoning_effort" {
+                if let Some(cur) = current_val.map(str::trim).filter(|s| !s.is_empty()) {
+                    current_thought_level = Some(cur.to_string());
+                }
                 for item in options {
                     let val = extract_option_value(item);
                     if !val.is_empty() && !catalog.thought_levels.contains(&val) {
@@ -260,30 +226,55 @@ pub fn extract_acp_config_catalog(raw_result: &Value) -> AcpDiscoveredCatalog {
         }
     }
 
-    // Compatible top-level `models` field
-    match obj.get("models") {
-        Some(Value::Array(arr)) => {
-            for item in arr {
-                if let Some(rec) = item.as_object() {
-                    push_model(rec, false);
-                }
+    // Compatible top-level `models` field:
+    // - When `configOptions` already yielded canonical base models (e.g. `agy acp` returns base
+    //   models in `configOptions` and flattened `<modelId>-<effort>` variants in
+    //   `models.availableModels`), do NOT append duplicates; instead enrich per-model
+    //   `supported_efforts` & `default_effort` from `models.availableModels`.
+    // - When `configOptions` had no models, fall back to parsing top-level `models`.
+    if !catalog.models.is_empty() {
+        if let Some(Value::Object(m_obj)) = obj.get("models") {
+            let cur_model_id = m_obj.get("currentModelId").and_then(Value::as_str);
+            if let Some(arr) = m_obj.get("availableModels").and_then(Value::as_array) {
+                enrich_acp_model_efforts_from_available_models(
+                    &mut catalog.models,
+                    arr,
+                    cur_model_id,
+                    current_thought_level.as_deref(),
+                    &catalog.thought_levels,
+                );
             }
         }
-        Some(Value::Object(m_obj)) => {
-            let cur = m_obj.get("currentModelId").and_then(Value::as_str);
-            if let Some(arr) = m_obj.get("availableModels").and_then(Value::as_array) {
+    } else {
+        match obj.get("models") {
+            Some(Value::Array(arr)) => {
                 for item in arr {
                     if let Some(rec) = item.as_object() {
-                        let id = rec
-                            .get("modelId")
-                            .or_else(|| rec.get("id"))
-                            .and_then(Value::as_str);
-                        push_model(rec, cur.is_some() && id == cur);
+                        push_acp_model(&mut catalog.models, &mut seen_models, rec, false);
                     }
                 }
             }
+            Some(Value::Object(m_obj)) => {
+                let cur = m_obj.get("currentModelId").and_then(Value::as_str);
+                if let Some(arr) = m_obj.get("availableModels").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(rec) = item.as_object() {
+                            let id = rec
+                                .get("modelId")
+                                .or_else(|| rec.get("id"))
+                                .and_then(Value::as_str);
+                            push_acp_model(
+                                &mut catalog.models,
+                                &mut seen_models,
+                                rec,
+                                cur.is_some() && id == cur,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 
     // Compatible top-level `modes` field
@@ -308,6 +299,48 @@ pub fn extract_acp_config_catalog(raw_result: &Value) -> AcpDiscoveredCatalog {
     catalog
 }
 
+fn push_acp_model(
+    models: &mut Vec<AgentModelDescriptor>,
+    seen_models: &mut HashSet<String>,
+    entry: &serde_json::Map<String, Value>,
+    is_default_hint: bool,
+) {
+    let id = entry
+        .get("value")
+        .or_else(|| entry.get("id"))
+        .or_else(|| entry.get("modelId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if id.is_empty() || !seen_models.insert(id.to_string()) {
+        return;
+    }
+    let display_name = entry
+        .get("name")
+        .or_else(|| entry.get("label"))
+        .or_else(|| entry.get("displayName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_string();
+    let context_window = entry
+        .get("contextWindow")
+        .or_else(|| entry.get("context_window"))
+        .and_then(Value::as_u64);
+    let is_default =
+        is_default_hint || entry.get("isDefault").and_then(Value::as_bool) == Some(true);
+    models.push(AgentModelDescriptor {
+        id: id.to_string(),
+        display_name,
+        context_window,
+        is_default,
+        supported_efforts: None,
+        default_effort: None,
+        supported_speeds: None,
+    });
+}
+
 fn extract_option_value(item: &Value) -> String {
     if let Some(s) = item.as_str() {
         return s.trim().to_string();
@@ -322,6 +355,178 @@ fn extract_option_value(item: &Value) -> String {
             .to_string();
     }
     String::new()
+}
+
+const CANONICAL_EFFORT_ORDER: &[&str] = &[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+fn enrich_acp_model_efforts_from_available_models(
+    base_models: &mut [AgentModelDescriptor],
+    available_models: &[Value],
+    current_model_id: Option<&str>,
+    current_thought_level: Option<&str>,
+    advertised_thought_levels: &[String],
+) {
+    let available_ids: Vec<&str> = available_models
+        .iter()
+        .filter_map(|v| {
+            v.as_object().and_then(|o| {
+                o.get("modelId")
+                    .or_else(|| o.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        })
+        .collect();
+    if available_ids.is_empty() {
+        return;
+    }
+
+    let is_known_effort = |suffix: &str| -> bool {
+        let lower = suffix.to_ascii_lowercase();
+        CANONICAL_EFFORT_ORDER.contains(&lower.as_str())
+            || advertised_thought_levels
+                .iter()
+                .any(|lv| lv.eq_ignore_ascii_case(&lower))
+    };
+
+    for model in base_models.iter_mut() {
+        let prefix = format!("{}-", model.id);
+        let mut exact_match = false;
+        let mut raw_efforts: Vec<String> = Vec::new();
+        for aid in &available_ids {
+            if *aid == model.id {
+                exact_match = true;
+            } else if let Some(rest) = aid.strip_prefix(&prefix) {
+                if !rest.is_empty() && !rest.contains('-') && is_known_effort(rest) {
+                    let norm = rest.to_ascii_lowercase();
+                    if !raw_efforts.contains(&norm) {
+                        raw_efforts.push(norm);
+                    }
+                }
+            }
+        }
+
+        if !raw_efforts.is_empty() {
+            let first_listed = raw_efforts[0].clone();
+            let mut ordered: Vec<String> = Vec::with_capacity(raw_efforts.len());
+            for &canon in CANONICAL_EFFORT_ORDER {
+                if raw_efforts.iter().any(|e| e == canon) {
+                    ordered.push(canon.to_string());
+                }
+            }
+            for e in &raw_efforts {
+                if !ordered.contains(e) {
+                    ordered.push(e.clone());
+                }
+            }
+
+            let cur_effort_for_model = current_model_id
+                .and_then(|cid| cid.strip_prefix(&prefix))
+                .map(str::to_ascii_lowercase)
+                .filter(|ef| ordered.contains(ef));
+
+            let default_effort = cur_effort_for_model
+                .or_else(|| {
+                    current_thought_level
+                        .map(str::to_ascii_lowercase)
+                        .filter(|ef| ordered.contains(ef))
+                })
+                .or(Some(first_listed));
+
+            model.supported_efforts = Some(ordered);
+            model.default_effort = default_effort;
+        } else if exact_match {
+            model.supported_efforts = Some(Vec::new());
+            model.default_effort = None;
+        }
+    }
+}
+
+/// Probes the live model catalog from an ACP v1 CLI agent via `initialize` + `session/new`,
+/// then cleanly closes the temporary session and terminates the probe process.
+pub async fn probe_acp_models(
+    manifest: &AgentManifest,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<AcpDiscoveredCatalog, AgentError> {
+    let proc = WarmAcpProcess::spawn(manifest, cwd, env)?;
+    let step_timeout = timeout.min(Duration::from_secs(12));
+
+    let res = async {
+        let init_resp = proc
+            .call_rpc(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": "ollie",
+                        "version": OLLIE_CLIENT_VERSION,
+                    }
+                }),
+                Some(step_timeout),
+            )
+            .await
+            .map_err(AgentError::Protocol)?;
+
+        let supports_close = init_resp
+            .pointer("/result/agentCapabilities/sessionCapabilities/close")
+            .is_some()
+            || init_resp
+                .pointer("/result/agentCapabilities/session_capabilities/close")
+                .is_some();
+
+        let session_resp = proc
+            .call_rpc(
+                "session/new",
+                json!({
+                    "cwd": cwd.to_string_lossy(),
+                    "mcpServers": [],
+                }),
+                Some(step_timeout),
+            )
+            .await
+            .map_err(AgentError::Protocol)?;
+
+        let catalog = session_resp
+            .get("result")
+            .map(extract_acp_config_catalog)
+            .unwrap_or_default();
+
+        if supports_close {
+            if let Some(sid) = session_resp
+                .pointer("/result/sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = proc
+                    .call_rpc(
+                        "session/close",
+                        json!({ "sessionId": sid }),
+                        Some(Duration::from_millis(500)),
+                    )
+                    .await;
+            }
+        }
+
+        Ok(catalog)
+    }
+    .await;
+
+    proc.dispose().await;
+    res
 }
 
 /// Encodes a Fail-Closed ACP `session/request_permission` JSON-RPC response payload.
@@ -684,8 +889,8 @@ impl AcpWarmPool {
     }
 }
 
-/// Executes a single turn against an ACP v1 CLI agent (`agy acp`, `traex acp serve`,
-/// `dsh --profile acp`, or custom ACP agents).
+/// Executes a single turn against an ACP v1 CLI agent (`agy acp`, `dsh --profile acp`,
+/// or custom ACP agents).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_acp_turn(
     pool: &Arc<AcpWarmPool>,

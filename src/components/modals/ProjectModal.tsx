@@ -1,24 +1,33 @@
-import React, { useMemo, useState } from "react";
-import { FolderOpen, FolderGit2, Trash2, Cpu, Gauge, Zap } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  FolderOpen,
+  FolderGit2,
+  Trash2,
+  Cpu,
+  Gauge,
+  Zap,
+  RefreshCw,
+  AlertTriangle,
+  ArrowRight,
+} from "lucide-react";
 import { useI18n } from "../../i18n";
 import * as cmd from "../../ipc/commands";
 import { storeActions, useStoreSelector } from "../../ipc/store";
-import {
-  BUILTIN_AGENT_IDS,
-  type AgentExecutionMode,
-  type WorktreePolicy,
-} from "../../ipc/types";
+import type { AgentExecutionMode, WorktreePolicy } from "../../ipc/types";
 import {
   EXECUTION_MODE_ORDER,
   formatEffortLabel,
   formatModeDescription,
   formatModeLabel,
   formatSpeedLabel,
-  getAgentMeta,
   getEffortsForModel,
   getModelsForAgent,
-  getSpeedsForAgent,
-  isAgentEnabled,
+  getSelectableAgents,
+  getSpeedsForModel,
+  isAgentInstalled,
+  isDoctorReady,
+  resolveDefaultSelectableAgent,
+  toAgentSelectOption,
 } from "../../utils/agents";
 import { ModalShell } from "./ModalShell";
 import { Select, type SelectOption } from "../Select";
@@ -31,7 +40,9 @@ export const ProjectModal: React.FC = () => {
   const projects = useStoreSelector((s) => s.projects);
   const customAgents = useStoreSelector((s) => s.customAgents);
   const doctorItems = useStoreSelector((s) => s.doctorItems);
+  const doctorLoading = useStoreSelector((s) => s.doctorLoading);
   const discoveredModels = useStoreSelector((s) => s.discoveredModels);
+  const modelsLoadingByAgent = useStoreSelector((s) => s.modelsLoadingByAgent);
   const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
   const defaultAgentSetting = useStoreSelector((s) => s.settings.defaultAgentId);
 
@@ -40,13 +51,27 @@ export const ProjectModal: React.FC = () => {
     [projects, editingProjectId]
   );
 
-  const initialAgentId = existing?.defaultAgentId ?? defaultAgentSetting ?? "codex";
-  const initialModels = getModelsForAgent(
-    initialAgentId,
-    doctorItems,
-    discoveredModels,
-    agentOverrides
-  );
+  const doctorReady = isDoctorReady(doctorItems);
+  const detectingAgents = !doctorReady && doctorLoading;
+
+  const initialAgentId = existing
+    ? existing.defaultAgentId
+    : doctorReady
+      ? resolveDefaultSelectableAgent(
+          [defaultAgentSetting],
+          doctorItems,
+          { agentOverrides },
+          customAgents
+        ) ?? ""
+      : "";
+  const initialModels = initialAgentId
+    ? getModelsForAgent(
+        initialAgentId,
+        doctorItems,
+        discoveredModels,
+        agentOverrides
+      )
+    : [];
   const initialModelId = existing?.defaultModelId ?? "";
   const initialIsCustomModel =
     Boolean(initialModelId) && !initialModels.some((m) => m.id === initialModelId);
@@ -54,6 +79,7 @@ export const ProjectModal: React.FC = () => {
   const [name, setName] = useState(existing?.name ?? "");
   const [repoRootPath, setRepoRootPath] = useState(existing?.repoRootPath ?? "");
   const [defaultAgentId, setDefaultAgentId] = useState(initialAgentId);
+  const [userPickedAgent, setUserPickedAgent] = useState(false);
   const [defaultModelId, setDefaultModelId] = useState(initialModelId);
   const [customModelMode, setCustomModelMode] = useState(initialIsCustomModel);
   const [defaultReasoningEffort, setDefaultReasoningEffort] = useState(
@@ -72,62 +98,159 @@ export const ProjectModal: React.FC = () => {
   );
   const [systemPrompt, setSystemPrompt] = useState(existing?.systemPrompt ?? "");
   const [saving, setSaving] = useState(false);
+  const doctorRequestedRef = useRef(false);
 
-  const agentIds = useMemo(() => {
-    const ids: string[] = [];
-    for (const id of BUILTIN_AGENT_IDS) {
-      if (isAgentEnabled(id, { agentOverrides }, customAgents) || id === defaultAgentId) {
-        ids.push(id);
-      }
+  const isLoadingModels = Boolean(defaultAgentId && modelsLoadingByAgent[defaultAgentId]);
+  const selectedAgentInstalled =
+    Boolean(defaultAgentId) && doctorReady && isAgentInstalled(defaultAgentId, doctorItems);
+
+  // Trigger doctor on mount if not yet loaded
+  useEffect(() => {
+    if (doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
+      doctorRequestedRef.current = true;
+      void storeActions.runDoctor();
     }
-    for (const c of customAgents) {
-      if ((c.enabled || c.agentId === defaultAgentId) && !ids.includes(c.agentId)) {
-        ids.push(c.agentId);
-      }
+  }, [doctorItems.length, doctorLoading]);
+
+  // Create mode: auto-resolve default agent once doctor completes (if user hasn't manually picked one)
+  useEffect(() => {
+    if (existing || !doctorReady || userPickedAgent) return;
+    const resolved =
+      resolveDefaultSelectableAgent(
+        [defaultAgentSetting],
+        doctorItems,
+        { agentOverrides },
+        customAgents
+      ) ?? "";
+    if (resolved !== defaultAgentId) {
+      setDefaultAgentId(resolved);
+      setDefaultModelId("");
+      setCustomModelMode(false);
+      setDefaultReasoningEffort("");
+      setDefaultInferenceSpeed("");
     }
-    return ids;
-  }, [agentOverrides, customAgents, defaultAgentId]);
+  }, [
+    existing,
+    doctorReady,
+    userPickedAgent,
+    defaultAgentSetting,
+    doctorItems,
+    agentOverrides,
+    customAgents,
+    defaultAgentId,
+  ]);
+
+  // Live-fetch models only when the selected agent is locally installed
+  useEffect(() => {
+    if (selectedAgentInstalled && defaultAgentId) {
+      void storeActions.refreshAgentModels(defaultAgentId);
+    }
+  }, [defaultAgentId, selectedAgentInstalled]);
+
+  const selectableAgents = useMemo(
+    () =>
+      getSelectableAgents({
+        doctorItems,
+        settings: { agentOverrides },
+        customAgents,
+        currentAgentId: existing
+          ? defaultAgentId
+          : userPickedAgent
+            ? defaultAgentId
+            : null,
+      }),
+    [
+      doctorItems,
+      agentOverrides,
+      customAgents,
+      existing,
+      userPickedAgent,
+      defaultAgentId,
+    ]
+  );
+
+  const runnableAgentsCount = useMemo(
+    () => selectableAgents.filter((a) => a.unavailableReason === null).length,
+    [selectableAgents]
+  );
+  const noInstalledAgents = doctorReady && runnableAgentsCount === 0;
+  const selectedAgentUnavailable =
+    doctorReady &&
+    Boolean(defaultAgentId) &&
+    selectableAgents.some(
+      (a) => a.id === defaultAgentId && a.unavailableReason !== null
+    );
+
+  const agentOptions = useMemo<SelectOption[]>(
+    () =>
+      detectingAgents
+        ? []
+        : selectableAgents.map((item) => toAgentSelectOption(item, t)),
+    [detectingAgents, selectableAgents, t]
+  );
+
+  const openAgentsManager = () => {
+    storeActions.closeModal();
+    storeActions.setActiveTab("agents");
+  };
 
   const models = useMemo(
-    () => getModelsForAgent(defaultAgentId, doctorItems, discoveredModels, agentOverrides),
+    () =>
+      defaultAgentId
+        ? getModelsForAgent(
+            defaultAgentId,
+            doctorItems,
+            discoveredModels,
+            agentOverrides
+          )
+        : [],
     [defaultAgentId, doctorItems, discoveredModels, agentOverrides]
   );
 
   const effortProfile = useMemo(
     () =>
-      getEffortsForModel(
-        defaultAgentId,
-        defaultModelId || null,
-        doctorItems,
-        discoveredModels
-      ),
+      defaultAgentId
+        ? getEffortsForModel(
+            defaultAgentId,
+            defaultModelId || null,
+            doctorItems,
+            discoveredModels
+          )
+        : { efforts: [], defaultEffort: null },
     [defaultAgentId, defaultModelId, doctorItems, discoveredModels]
   );
   const efforts = effortProfile.efforts;
 
   const speeds = useMemo(
-    () => getSpeedsForAgent(defaultAgentId, doctorItems),
-    [defaultAgentId, doctorItems]
+    () =>
+      defaultAgentId
+        ? getSpeedsForModel(
+            defaultAgentId,
+            defaultModelId || null,
+            doctorItems,
+            discoveredModels
+          )
+        : [],
+    [defaultAgentId, defaultModelId, doctorItems, discoveredModels]
   );
+
+  // Reset invalid or legacy inference speed (e.g. legacy "flex") when supported speeds change
+  useEffect(() => {
+    if (defaultInferenceSpeed && !speeds.includes(defaultInferenceSpeed)) {
+      setDefaultInferenceSpeed("");
+    }
+  }, [defaultInferenceSpeed, speeds]);
 
   // Cascade model, thinking effort, and inference speed when switching Agent
   const handleAgentChange = (nextAgentId: string) => {
+    setUserPickedAgent(true);
     setDefaultAgentId(nextAgentId);
-
-    const nextModels = getModelsForAgent(
-      nextAgentId,
-      doctorItems,
-      discoveredModels,
-      agentOverrides
-    );
-    const nextDefaultModel =
-      nextModels.find((m) => m.isDefault)?.id ?? nextModels[0]?.id ?? "";
-    setDefaultModelId(nextDefaultModel);
+    setDefaultModelId("");
     setCustomModelMode(false);
 
     const nextEffortProfile = getEffortsForModel(
       nextAgentId,
-      nextDefaultModel || null,
+      null,
       doctorItems,
       discoveredModels
     );
@@ -140,7 +263,12 @@ export const ProjectModal: React.FC = () => {
       setDefaultReasoningEffort("");
     }
 
-    const nextSpeeds = getSpeedsForAgent(nextAgentId, doctorItems);
+    const nextSpeeds = getSpeedsForModel(
+      nextAgentId,
+      null,
+      doctorItems,
+      discoveredModels
+    );
     if (
       nextSpeeds.length === 0 ||
       (defaultInferenceSpeed && !nextSpeeds.includes(defaultInferenceSpeed))
@@ -149,7 +277,7 @@ export const ProjectModal: React.FC = () => {
     }
   };
 
-  // Cascade thinking effort whenever Model changes
+  // Cascade thinking effort and inference speed whenever Model changes
   const handleModelChange = (val: string) => {
     if (val === CUSTOM_MODEL_SENTINEL) {
       setCustomModelMode(true);
@@ -173,6 +301,19 @@ export const ProjectModal: React.FC = () => {
         !nextEffortProfile.efforts.includes(defaultReasoningEffort))
     ) {
       setDefaultReasoningEffort("");
+    }
+
+    const nextSpeeds = getSpeedsForModel(
+      defaultAgentId,
+      val || null,
+      doctorItems,
+      discoveredModels
+    );
+    if (
+      nextSpeeds.length === 0 ||
+      (defaultInferenceSpeed && !nextSpeeds.includes(defaultInferenceSpeed))
+    ) {
+      setDefaultInferenceSpeed("");
     }
   };
 
@@ -239,7 +380,7 @@ export const ProjectModal: React.FC = () => {
 
   const handleSave = async (ev: React.FormEvent) => {
     ev.preventDefault();
-    if (!name.trim() || (!existing && !repoRootPath.trim())) return;
+    if (!name.trim() || (!existing && (!repoRootPath.trim() || !defaultAgentId))) return;
     setSaving(true);
     try {
       const ceiling = maxExecutionMode
@@ -251,7 +392,9 @@ export const ProjectModal: React.FC = () => {
           ? defaultReasoningEffort.trim()
           : null;
       const speedVal =
-        speeds.length > 0 && defaultInferenceSpeed.trim()
+        speeds.length > 0 &&
+        defaultInferenceSpeed.trim() &&
+        speeds.includes(defaultInferenceSpeed.trim())
           ? defaultInferenceSpeed.trim()
           : null;
 
@@ -338,7 +481,12 @@ export const ProjectModal: React.FC = () => {
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={saving || !name.trim() || (!existing && !repoRootPath.trim())}
+                disabled={
+                  saving ||
+                  !name.trim() ||
+                  (!existing &&
+                    (!repoRootPath.trim() || detectingAgents || !defaultAgentId))
+                }
               >
                 {t("saveChanges")}
               </button>
@@ -388,24 +536,91 @@ export const ProjectModal: React.FC = () => {
             <Select
               value={defaultAgentId}
               onChange={handleAgentChange}
-              options={agentIds.map((id) => {
-                const meta = getAgentMeta(id, customAgents);
-                return { value: id, label: meta.name, dotColor: meta.colorVar };
-              })}
+              loading={detectingAgents}
+              disabled={detectingAgents || (noInstalledAgents && !existing)}
+              placeholder={
+                detectingAgents
+                  ? t("detectingAgents")
+                  : noInstalledAgents
+                    ? t("noInstalledAgents")
+                    : undefined
+              }
+              options={agentOptions}
+              footer={(close) => (
+                <button
+                  type="button"
+                  className="ui-select-footer-btn"
+                  onClick={() => {
+                    close();
+                    openAgentsManager();
+                  }}
+                >
+                  <span>{t("manageAgentsLink")}</span>
+                  <ArrowRight size={12} />
+                </button>
+              )}
             />
           </div>
 
           <div className="field-group">
-            <label className="field-label">{t("defaultModel")}</label>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <label className="field-label" style={{ marginBottom: 0 }}>{t("defaultModel")}</label>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                disabled={isLoadingModels || !selectedAgentInstalled}
+                title={t("refreshModels")}
+                onClick={() => void storeActions.refreshAgentModels(defaultAgentId, true)}
+                style={{ padding: "1px 6px", height: 20, fontSize: 11 }}
+              >
+                <RefreshCw size={11} className={isLoadingModels ? "spin" : ""} />
+                <span>{isLoadingModels ? t("checking") : t("refreshModels")}</span>
+              </button>
+            </div>
             <Select
               prefix={<Cpu size={13} />}
               value={selectModelValue}
               onChange={handleModelChange}
+              disabled={!defaultAgentId || detectingAgents}
               options={modelOptions}
               menuMinWidth={240}
             />
           </div>
         </div>
+
+        {noInstalledAgents ? (
+          <div className="agent-inline-alert danger">
+            <div className="agent-inline-alert-body">
+              <AlertTriangle size={14} />
+              <span>{t("noInstalledAgentsHint")}</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={openAgentsManager}
+              style={{ flexShrink: 0 }}
+            >
+              <span>{t("openAgentsManager")}</span>
+              <ArrowRight size={11} />
+            </button>
+          </div>
+        ) : selectedAgentUnavailable ? (
+          <div className="agent-inline-alert warn">
+            <div className="agent-inline-alert-body">
+              <AlertTriangle size={14} />
+              <span>{t("savedAgentMissingHint")}</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={openAgentsManager}
+              style={{ flexShrink: 0 }}
+            >
+              <span>{t("openAgentsManager")}</span>
+              <ArrowRight size={11} />
+            </button>
+          </div>
+        ) : null}
 
         {customModelMode && (
           <div className="field-group">
@@ -445,7 +660,7 @@ export const ProjectModal: React.FC = () => {
                 <label className="field-label">{t("defaultSpeed")}</label>
                 <Select
                   prefix={<Zap size={13} />}
-                  value={defaultInferenceSpeed}
+                  value={speeds.includes(defaultInferenceSpeed) ? defaultInferenceSpeed : ""}
                   onChange={setDefaultInferenceSpeed}
                   options={speedOptions}
                 />

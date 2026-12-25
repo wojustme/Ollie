@@ -10,17 +10,18 @@ import {
   Cpu,
   Gauge,
   Zap,
+  AlertTriangle,
+  ArrowRight,
 } from "lucide-react";
 import { Select, type SelectOption } from "./Select";
 import { useI18n } from "../i18n";
 import * as cmd from "../ipc/commands";
 import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
-import {
-  BUILTIN_AGENT_IDS,
-  type AgentExecutionMode,
-  type AttachmentRef,
-  type ProjectRecord,
-  type ThreadRecord,
+import type {
+  AgentExecutionMode,
+  AttachmentRef,
+  ProjectRecord,
+  ThreadRecord,
 } from "../ipc/types";
 import {
   clampExecutionMode,
@@ -29,12 +30,14 @@ import {
   formatModeDescription,
   formatModeLabel,
   formatSpeedLabel,
-  getAgentMeta,
   getEffortsForModel,
   getModelsForAgent,
-  getSpeedsForAgent,
-  isAgentEnabled,
+  getSelectableAgents,
+  getSpeedsForModel,
+  isAgentInstalled,
+  isDoctorReady,
   isModeAllowedByCeiling,
+  toAgentSelectOption,
 } from "../utils/agents";
 
 interface ComposerProps {
@@ -49,6 +52,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(
     const sendShortcut = useStoreSelector((s) => s.settings.sendShortcut);
     const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
     const doctorItems = useStoreSelector((s) => s.doctorItems);
+    const doctorLoading = useStoreSelector((s) => s.doctorLoading);
     const discoveredModels = useStoreSelector((s) => s.discoveredModels);
     const customAgents = useStoreSelector((s) => s.customAgents);
 
@@ -56,6 +60,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(
     const [attachments, setAttachments] = useState<AttachmentRef[]>([]);
     const [submitting, setSubmitting] = useState(false);
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+    const doctorRequestedRef = useRef(false);
 
     const [agentId, setAgentId] = useState(thread.activeAgentId);
     const [modelId, setModelId] = useState<string>(thread.activeModelId ?? "");
@@ -90,20 +95,42 @@ export const Composer: React.FC<ComposerProps> = React.memo(
       el.style.height = `${Math.min(220, Math.max(44, el.scrollHeight))}px`;
     }, [prompt]);
 
-    const availableAgents = useMemo(() => {
-      const ids: string[] = [];
-      for (const id of BUILTIN_AGENT_IDS) {
-        if (isAgentEnabled(id, { agentOverrides }, customAgents) || id === agentId) {
-          ids.push(id);
-        }
+    // Ensure doctor has run at least once
+    useEffect(() => {
+      if (doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
+        doctorRequestedRef.current = true;
+        void storeActions.runDoctor();
       }
-      for (const ca of customAgents) {
-        if ((ca.enabled || ca.agentId === agentId) && !ids.includes(ca.agentId)) {
-          ids.push(ca.agentId);
-        }
+    }, [doctorItems.length, doctorLoading]);
+
+    const doctorReady = isDoctorReady(doctorItems);
+    const agentInstalled =
+      Boolean(agentId) && doctorReady && isAgentInstalled(agentId, doctorItems);
+
+    // Ensure live models are fetched only for locally installed agents
+    useEffect(() => {
+      if (agentId && agentInstalled) {
+        void storeActions.refreshAgentModels(agentId);
       }
-      return ids;
-    }, [agentOverrides, customAgents, agentId]);
+    }, [agentId, agentInstalled]);
+
+    const selectableAgents = useMemo(
+      () =>
+        getSelectableAgents({
+          doctorItems,
+          settings: { agentOverrides },
+          customAgents,
+          currentAgentId: agentId,
+        }),
+      [doctorItems, agentOverrides, customAgents, agentId]
+    );
+
+    const noInstalledAgents = useMemo(
+      () =>
+        doctorReady &&
+        selectableAgents.every((a) => a.unavailableReason !== null),
+      [doctorReady, selectableAgents]
+    );
 
     const models = useMemo(
       () => getModelsForAgent(agentId, doctorItems, discoveredModels, agentOverrides),
@@ -123,9 +150,22 @@ export const Composer: React.FC<ComposerProps> = React.memo(
     const efforts = effortProfile.efforts;
 
     const speeds = useMemo(
-      () => getSpeedsForAgent(agentId, doctorItems),
-      [agentId, doctorItems]
+      () =>
+        getSpeedsForModel(
+          agentId,
+          modelId || null,
+          doctorItems,
+          discoveredModels
+        ),
+      [agentId, modelId, doctorItems, discoveredModels]
     );
+
+    // Reset invalid or legacy inference speed (e.g. legacy "flex") when supported speeds change
+    useEffect(() => {
+      if (speed && !speeds.includes(speed)) {
+        setSpeed("");
+      }
+    }, [speed, speeds]);
 
     const handleAgentChange = (nextAgent: string) => {
       setAgentId(nextAgent);
@@ -149,7 +189,12 @@ export const Composer: React.FC<ComposerProps> = React.memo(
         effort && nextEffortProfile.efforts.includes(effort) ? effort : "";
       setEffort(resolvedEffort);
 
-      const nextSpeeds = getSpeedsForAgent(nextAgent, doctorItems);
+      const nextSpeeds = getSpeedsForModel(
+        nextAgent,
+        defaultModel || null,
+        doctorItems,
+        discoveredModels
+      );
       const resolvedSpeed = speed && nextSpeeds.includes(speed) ? speed : "";
       setSpeed(resolvedSpeed);
 
@@ -175,10 +220,21 @@ export const Composer: React.FC<ComposerProps> = React.memo(
       if (resolvedEffort !== effort) {
         setEffort(resolvedEffort);
       }
+      const nextSpeeds = getSpeedsForModel(
+        agentId,
+        nextModel || null,
+        doctorItems,
+        discoveredModels
+      );
+      const resolvedSpeed = speed && nextSpeeds.includes(speed) ? speed : "";
+      if (resolvedSpeed !== speed) {
+        setSpeed(resolvedSpeed);
+      }
       void storeActions.updateThread({
         threadId: thread.threadId,
         activeModelId: nextModel || null,
         reasoningEffort: resolvedEffort || null,
+        inferenceSpeed: resolvedSpeed || null,
       });
     };
 
@@ -241,7 +297,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(
             agentId,
             modelId: modelId || null,
             reasoningEffort: efforts.length > 0 ? effort || null : null,
-            inferenceSpeed: speeds.length > 0 ? speed || null : null,
+            inferenceSpeed:
+              speeds.length > 0 && speed && speeds.includes(speed) ? speed : null,
             executionMode: mode,
             attachments: attachments.length > 0 ? attachments : undefined,
           });
@@ -283,16 +340,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(
     };
 
     const agentOptions = useMemo<SelectOption[]>(
-      () =>
-        availableAgents.map((id) => {
-          const meta = getAgentMeta(id, customAgents);
-          return {
-            value: id,
-            label: meta.name,
-            dotColor: meta.colorVar,
-          };
-        }),
-      [availableAgents, customAgents]
+      () => selectableAgents.map((item) => toAgentSelectOption(item, t)),
+      [selectableAgents, t]
     );
 
     const modelOptions = useMemo<SelectOption[]>(
@@ -400,8 +449,53 @@ export const Composer: React.FC<ComposerProps> = React.memo(
                 onChange={handleAgentChange}
                 disabled={isTurnRunning}
                 ariaLabel="Agent"
-                menuMinWidth={168}
+                menuMinWidth={216}
+                emptyContent={(close) => (
+                  <>
+                    <span>{t("noInstalledAgents")}</span>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      onClick={() => {
+                        close();
+                        storeActions.setActiveTab("agents");
+                      }}
+                    >
+                      <span>{t("openAgentsManager")}</span>
+                      <ArrowRight size={11} />
+                    </button>
+                  </>
+                )}
+                footer={(close) => (
+                  <button
+                    type="button"
+                    className="ui-select-footer-btn"
+                    onClick={() => {
+                      close();
+                      storeActions.setActiveTab("agents");
+                    }}
+                  >
+                    <span>{t("manageAgentsLink")}</span>
+                    <ArrowRight size={12} />
+                  </button>
+                )}
               />
+
+              {noInstalledAgents && (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => storeActions.setActiveTab("agents")}
+                  title={t("noInstalledAgentsHint")}
+                  style={{
+                    color: "var(--status-danger)",
+                    borderColor: "color-mix(in srgb, var(--status-danger) 35%, transparent)",
+                  }}
+                >
+                  <AlertTriangle size={11} />
+                  <span>{t("openAgentsManager")}</span>
+                </button>
+              )}
 
               {/* Model Selector */}
               <Select
@@ -430,12 +524,12 @@ export const Composer: React.FC<ComposerProps> = React.memo(
                 />
               )}
 
-              {/* Inference Speed Selector (only shown for agents that natively support speed tiers) */}
+              {/* Inference Speed Selector (cascades with selected Model; hidden when unsupported) */}
               {speeds.length > 0 && (
                 <Select
                   size="compact"
                   prefix={<Zap size={12} />}
-                  value={speed}
+                  value={speeds.includes(speed) ? speed : ""}
                   options={speedOptions}
                   onChange={handleSpeedChange}
                   disabled={isTurnRunning}

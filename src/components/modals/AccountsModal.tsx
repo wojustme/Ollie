@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   KeyRound,
   Plus,
@@ -10,21 +10,122 @@ import {
 import { useI18n } from "../../i18n";
 import { storeActions, useStoreSelector } from "../../ipc/store";
 import { BUILTIN_AGENT_IDS } from "../../ipc/types";
-import { getAgentMeta } from "../../utils/agents";
+import {
+  getAgentMeta,
+  getDoctorItem,
+  isAgentEnabled,
+  isAgentInstalled,
+  isDoctorReady,
+  resolveDefaultSelectableAgent,
+} from "../../utils/agents";
 import { AgentBadge } from "../AgentBadge";
 import { ModalShell } from "./ModalShell";
-import { Select } from "../Select";
+import { Select, type SelectOption } from "../Select";
 
 export const AccountsModal: React.FC = () => {
   const { t } = useI18n();
   const accounts = useStoreSelector((s) => s.accounts);
   const customAgents = useStoreSelector((s) => s.customAgents);
+  const doctorItems = useStoreSelector((s) => s.doctorItems);
+  const doctorLoading = useStoreSelector((s) => s.doctorLoading);
+  const settings = useStoreSelector((s) => s.settings);
 
-  const [agentId, setAgentId] = useState<string>("codex");
+  const doctorReady = isDoctorReady(doctorItems);
+  const doctorRequestedRef = useRef(false);
+
+  const [agentId, setAgentId] = useState<string>(
+    () =>
+      resolveDefaultSelectableAgent(
+        [settings.defaultAgentId],
+        doctorItems,
+        settings,
+        customAgents
+      ) ??
+      settings.defaultAgentId ??
+      "codex"
+  );
+  const [userPickedAgent, setUserPickedAgent] = useState(false);
   const [label, setLabel] = useState("");
   const [priority, setPriority] = useState(100);
   const [apiKeySecret, setApiKeySecret] = useState("");
   const [creating, setCreating] = useState(false);
+
+  useEffect(() => {
+    if (doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
+      doctorRequestedRef.current = true;
+      void storeActions.runDoctor();
+    }
+  }, [doctorItems.length, doctorLoading]);
+
+  useEffect(() => {
+    if (!doctorReady || userPickedAgent) return;
+    const resolved = resolveDefaultSelectableAgent(
+      [settings.defaultAgentId],
+      doctorItems,
+      settings,
+      customAgents
+    );
+    if (resolved && resolved !== agentId) {
+      setAgentId(resolved);
+    }
+  }, [
+    doctorReady,
+    userPickedAgent,
+    settings,
+    doctorItems,
+    customAgents,
+    agentId,
+  ]);
+
+  const agentOptions = useMemo<SelectOption[]>(() => {
+    const ids: string[] = [...BUILTIN_AGENT_IDS];
+    for (const c of customAgents) {
+      if (!ids.includes(c.agentId)) ids.push(c.agentId);
+    }
+
+    const items = ids.map((id) => {
+      const meta = getAgentMeta(id, customAgents);
+      const doc = getDoctorItem(id, doctorItems);
+      const installed = Boolean(doc?.installed);
+      const enabled = isAgentEnabled(id, settings, customAgents);
+      const rank = !doctorReady
+        ? 0
+        : installed && enabled
+          ? 0
+          : installed
+            ? 1
+            : 2;
+      return {
+        id,
+        rank,
+        option: {
+          value: id,
+          label: doc?.displayName ?? meta.name,
+          dotColor: !doctorReady || installed ? meta.colorVar : "var(--border-strong)",
+          description: installed && doc?.version ? doc.version : undefined,
+          badge: doctorReady
+            ? !installed
+              ? t("notInstalled")
+              : !enabled
+                ? t("disabled")
+                : undefined
+            : undefined,
+          badgeTone: doctorReady
+            ? !installed
+              ? ("danger" as const)
+              : !enabled
+                ? ("warn" as const)
+                : undefined
+            : undefined,
+        },
+      };
+    });
+
+    if (doctorReady) {
+      items.sort((a, b) => a.rank - b.rank);
+    }
+    return items.map((x) => x.option);
+  }, [customAgents, doctorItems, doctorReady, settings, t]);
 
   const handleCreate = async (ev: React.FormEvent) => {
     ev.preventDefault();
@@ -67,14 +168,14 @@ export const AccountsModal: React.FC = () => {
       >
         <div className="form-grid-2">
           <div className="field-group">
-            <label className="field-label">{t("defaultAgent")}</label>
+            <label className="field-label">{t("accountAgent")}</label>
             <Select
               value={agentId}
-              onChange={setAgentId}
-              options={BUILTIN_AGENT_IDS.map((id) => {
-                const meta = getAgentMeta(id, customAgents);
-                return { value: id, label: meta.name, dotColor: meta.colorVar };
-              })}
+              onChange={(val) => {
+                setUserPickedAgent(true);
+                setAgentId(val);
+              }}
+              options={agentOptions}
             />
           </div>
           <div className="field-group">
@@ -148,6 +249,11 @@ export const AccountsModal: React.FC = () => {
                     >
                       {acc.enabled ? t("enabled") : t("disabled")}
                     </span>
+                    {doctorReady && !isAgentInstalled(acc.agentId, doctorItems) && (
+                      <span className="badge badge-danger">
+                        {t("notInstalled")}
+                      </span>
+                    )}
                     {inCooldown && (
                       <span
                         className="badge badge-warn"

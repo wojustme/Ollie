@@ -13,8 +13,8 @@ Built from scratch on **Tauri v2 + pure Rust in-process engine + React 19 / Vite
 
 - **纯 Rust 零 Sidecar 架构 / Pure-Rust Zero-Sidecar Architecture**  
   无独立后台进程、无外部运行环境依赖；前端通过 29 个强类型 Tauri IPC 命令与单一 `ollie://event` 事件通道直连内核，辅以 `useSyncExternalStore` 细粒度订阅与 `requestAnimationFrame` 60fps 流式合帧。
-- **内置 5 大 CLI 编程智能体 + 自定义扩展 / 5 Built-in CLI Agents + Custom ACP/Stdio**  
-  原生适配 **Codex** (`codex app-server` 热进程池)、**Claude Code** (`stream-json` 双向控制流)、**Traex** (`traex acp serve`)、**Antigravity** (`agy acp`)、**DeepSeek Harness** (`dsh --profile acp`)，并支持注册任意自定义 ACP v1 或 Stdio CLI 智能体；内置并行 **Agent Doctor**（<300ms 检测本地安装状态、版本与模型目录）。
+- **内置 4 大 CLI 编程智能体 + 自定义扩展 / 4 Built-in CLI Agents + Custom ACP/Stdio**  
+  原生适配 **Codex** (`codex app-server` 热进程池)、**Claude Code** (`stream-json` 双向控制流)、**Antigravity** (`agy acp`)、**DeepSeek Harness** (`dsh --profile acp`)，并支持注册任意自定义 ACP v1 或 Stdio CLI 智能体；内置并行 **Agent Doctor**（<300ms 检测本地安装状态、版本与模型目录）。
 - **Git Worktree 隔离与零拷贝隐藏引用快照 / Isolated Git Worktrees & Zero-Copy Hidden-Ref Snapshots**  
   支持按线程自动创建隔离分支与 Worktree（`ollie/<short_id>`）；每轮对话前后通过临时 `GIT_INDEX_FILE` 将完整工作区写入 `refs/ollie/threads/<id>/turns/<seq>/{pre,post}`，**绝不污染用户真实的 `.git/index`、暂存区或 `HEAD`**。内置每轮/实时 Diff 查看器、一键精准回滚（Revert）与分支合入（Land Worktree）。
 - **双模上下文引擎 / Dual-Mode Context Engine**  
@@ -22,7 +22,7 @@ Built from scratch on **Tauri v2 + pure Rust in-process engine + React 19 / Vite
 - **四级安全执行模式与 Fail-Closed 审批 / 4-Tier Execution Modes & Fail-Closed Gates**  
   统一提供 `Plan` < `Supervised` < `Accept Edits` < `Auto` 四级权限，支持项目级上限锁定（`max_execution_mode`）；工具权限审批与 `QuestionGate` 提问均采用 Fail-Closed 阻塞机制，并支持运行中实时 Steering 纠偏。
 - **BYOS 多账号池与系统钥匙串 / BYOS Multi-Account Pool & OS Keychain**  
-  按智能体隔离账号配置目录（`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`TRAE_HOME`、`GEMINI_CLI_HOME`、`DSH_HOME`），不覆盖系统 `HOME`/`USERPROFILE`；可选 API Key 托管于 macOS Keychain / Windows Credential Manager，支持优先级轮询与 HTTP 429 自动冷却切换。
+  按智能体隔离账号配置目录（`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`GEMINI_CLI_HOME`、`DSH_HOME`），不覆盖系统 `HOME`/`USERPROFILE`；可选 API Key 托管于 macOS Keychain / Windows Credential Manager，支持优先级轮询与 HTTP 429 自动冷却切换。
 - **原生桌面体验 / Native Desktop Experience**  
   嵌入式 SQLite WAL + FTS5 秒级全文检索（`Cmd/Ctrl+Shift+F`）、命令面板（`Cmd/Ctrl+K`）、Arena 双线程同屏对比、防休眠（Keep-Awake）、一键外部 IDE 打开与 Finder/Explorer 定位、暖羊皮纸浅色 / 深墨暗色主题，以及完整中英双语界面。
 

@@ -1,7 +1,7 @@
 //! Cross-platform interactive login terminal launcher for BYOS isolated accounts.
 //!
 //! Launches a native OS terminal with the agent's isolated home environment variables
-//! pre-exported (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `TRAE_HOME`, `GEMINI_CLI_HOME`, `DSH_HOME`)
+//! pre-exported (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GEMINI_CLI_HOME`, `DSH_HOME`)
 //! so the user can authenticate cleanly without polluting their default CLI profile.
 
 use std::fs;
@@ -89,7 +89,6 @@ pub fn suggested_login_command(agent_id: &str) -> &'static str {
     match agent_id {
         "codex" => "codex login",
         "claude" => "claude",
-        "traex" => "traex login",
         "antigravity" => "agy login",
         "dsh" => "dsh login",
         _ => "login",

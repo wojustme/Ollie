@@ -39,6 +39,7 @@ All frontend-to-backend communication uses Tauri v2 `invoke(command, args)` and 
 
 ### Agents & Doctor
 - `run_agent_doctor() -> AgentDoctorItem[]`
+- `refresh_agent_models(agentId: string, force?: boolean) -> RefreshAgentModelsResponse`
 - `upsert_custom_agent(config: CustomAgentConfig) -> CustomAgentConfig`
 - `delete_custom_agent(agentId: string) -> void`
 

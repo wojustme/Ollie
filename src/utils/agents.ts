@@ -1,12 +1,14 @@
 import type { TranslationKey } from "../i18n";
-import type {
-  AgentDoctorItem,
-  AgentExecutionMode,
-  AgentModelDescriptor,
-  AgentOverrideConfig,
-  AppSettings,
-  CustomAgentConfig,
+import {
+  BUILTIN_AGENT_IDS,
+  type AgentDoctorItem,
+  type AgentExecutionMode,
+  type AgentModelDescriptor,
+  type AgentOverrideConfig,
+  type AppSettings,
+  type CustomAgentConfig,
 } from "../ipc/types";
+import type { SelectOption } from "../components/Select";
 
 export interface AgentMeta {
   id: string;
@@ -86,7 +88,7 @@ export const BUILTIN_AGENT_META: Record<string, AgentMeta> = {
       },
     ],
     defaultEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-    defaultSpeeds: ["standard", "fast", "flex"],
+    defaultSpeeds: ["standard", "fast"],
   },
   claude: {
     id: "claude",
@@ -126,60 +128,6 @@ export const BUILTIN_AGENT_META: Record<string, AgentMeta> = {
       },
     ],
     defaultEfforts: ["low", "medium", "high", "xhigh", "max"],
-    defaultSpeeds: [],
-  },
-  traex: {
-    id: "traex",
-    name: "Traex",
-    short: "TX",
-    colorVar: "var(--agent-traex)",
-    fallbackColor: "#24765e",
-    defaultModels: [
-      {
-        id: "Doubao-Seed-2.2-turbo",
-        displayName: "Doubao Seed 2.2 Turbo",
-        contextWindow: 256_000,
-        isDefault: true,
-        supportedEfforts: ["low", "medium", "high"],
-        defaultEffort: "medium",
-      },
-      {
-        id: "Seed-Code-UltraFast",
-        displayName: "Seed Code UltraFast",
-        contextWindow: 256_000,
-        supportedEfforts: ["low", "medium", "high"],
-        defaultEffort: "medium",
-      },
-      {
-        id: "Doubao-Seed-Evolving",
-        displayName: "Doubao Seed Evolving",
-        contextWindow: 256_000,
-        supportedEfforts: ["low", "medium", "high"],
-        defaultEffort: "high",
-      },
-      {
-        id: "DeepSeek-V4.1-Flash-1214",
-        displayName: "DeepSeek V4.1 Flash",
-        contextWindow: 128_000,
-        supportedEfforts: ["low", "medium", "high"],
-        defaultEffort: "medium",
-      },
-      {
-        id: "GPT-6.2-Astra",
-        displayName: "GPT-6.2-Astra",
-        contextWindow: 256_000,
-        supportedEfforts: ["low", "medium", "high", "xhigh"],
-        defaultEffort: "medium",
-      },
-      {
-        id: "Kimi-K3.1-Pro",
-        displayName: "Kimi K3.1 Pro",
-        contextWindow: 256_000,
-        supportedEfforts: ["low", "medium", "high"],
-        defaultEffort: "medium",
-      },
-    ],
-    defaultEfforts: ["low", "medium", "high"],
     defaultSpeeds: [],
   },
   antigravity: {
@@ -327,6 +275,164 @@ export function isAgentEnabled(
   return getAgentOverride(agentId, settings.agentOverrides).enabled;
 }
 
+export function isDoctorReady(doctorItems: AgentDoctorItem[]): boolean {
+  return doctorItems.length > 0;
+}
+
+export function getDoctorItem(
+  agentId: string,
+  doctorItems: AgentDoctorItem[]
+): AgentDoctorItem | undefined {
+  return doctorItems.find((d) => d.agentId === agentId);
+}
+
+export function isAgentInstalled(
+  agentId: string,
+  doctorItems: AgentDoctorItem[]
+): boolean {
+  return Boolean(getDoctorItem(agentId, doctorItems)?.installed);
+}
+
+export type AgentUnavailableReason = "missing" | "disabled";
+
+export interface SelectableAgentItem {
+  id: string;
+  name: string;
+  colorVar: string;
+  installed: boolean;
+  enabled: boolean;
+  version: string | null;
+  unavailableReason: AgentUnavailableReason | null;
+}
+
+export interface GetSelectableAgentsParams {
+  doctorItems: AgentDoctorItem[];
+  settings: Pick<AppSettings, "agentOverrides">;
+  customAgents: CustomAgentConfig[];
+  currentAgentId?: string | null;
+}
+
+/**
+ * Returns selectable agents for execution/creation dropdowns.
+ * - Once doctor completes (`doctorItems.length > 0`), ONLY locally installed & enabled agents are listed.
+ * - If `currentAgentId` is provided (e.g. editing an existing project, viewing an existing thread, or a saved setting)
+ *   and is currently uninstalled or disabled, it is preserved at the front with `unavailableReason` set so existing
+ *   configuration is never silently corrupted while preventing selection of other uninstalled agents.
+ * - Before doctor completes (`doctorItems.length === 0`), never flashes all 4 built-in agents; returns either
+ *   just `currentAgentId` (if supplied) or an empty list.
+ */
+export function getSelectableAgents({
+  doctorItems,
+  settings,
+  customAgents,
+  currentAgentId,
+}: GetSelectableAgentsParams): SelectableAgentItem[] {
+  const ready = isDoctorReady(doctorItems);
+  const candidateIds: string[] = [...BUILTIN_AGENT_IDS];
+  for (const c of customAgents) {
+    if (!candidateIds.includes(c.agentId)) {
+      candidateIds.push(c.agentId);
+    }
+  }
+
+  const buildItem = (
+    id: string,
+    unavailableReason: AgentUnavailableReason | null
+  ): SelectableAgentItem => {
+    const meta = getAgentMeta(id, customAgents);
+    const doc = getDoctorItem(id, doctorItems);
+    const installed = Boolean(doc?.installed);
+    const enabled = isAgentEnabled(id, settings, customAgents);
+    return {
+      id,
+      name: doc?.displayName ?? meta.name,
+      colorVar: meta.colorVar,
+      installed,
+      enabled,
+      version: doc?.version ?? null,
+      unavailableReason,
+    };
+  };
+
+  if (!ready) {
+    if (currentAgentId) {
+      return [buildItem(currentAgentId, null)];
+    }
+    return [];
+  }
+
+  const list: SelectableAgentItem[] = [];
+  for (const id of candidateIds) {
+    const installed = isAgentInstalled(id, doctorItems);
+    const enabled = isAgentEnabled(id, settings, customAgents);
+    if (installed && enabled) {
+      list.push(buildItem(id, null));
+    }
+  }
+
+  if (currentAgentId && !list.some((item) => item.id === currentAgentId)) {
+    const installed = isAgentInstalled(currentAgentId, doctorItems);
+    const unavailableReason: AgentUnavailableReason = !installed
+      ? "missing"
+      : "disabled";
+    list.unshift(buildItem(currentAgentId, unavailableReason));
+  }
+
+  return list;
+}
+
+/**
+ * Picks the first ID in `preferredIds` that is locally installed & enabled,
+ * otherwise falls back to the first installed & enabled agent, or `null` if none are installed.
+ */
+export function resolveDefaultSelectableAgent(
+  preferredIds: Array<string | null | undefined>,
+  doctorItems: AgentDoctorItem[],
+  settings: Pick<AppSettings, "agentOverrides">,
+  customAgents: CustomAgentConfig[]
+): string | null {
+  if (!isDoctorReady(doctorItems)) return null;
+  const runnable = getSelectableAgents({
+    doctorItems,
+    settings,
+    customAgents,
+  });
+  if (runnable.length === 0) return null;
+
+  for (const id of preferredIds) {
+    if (id && runnable.some((item) => item.id === id)) {
+      return id;
+    }
+  }
+  return runnable[0]?.id ?? null;
+}
+
+export function toAgentSelectOption(
+  item: SelectableAgentItem,
+  t: (k: TranslationKey) => string,
+  labelPrefix?: string
+): SelectOption {
+  const unavailable = item.unavailableReason !== null;
+  return {
+    value: item.id,
+    label: labelPrefix ? `${labelPrefix}${item.name}` : item.name,
+    dotColor: unavailable ? "var(--border-strong)" : item.colorVar,
+    description: !unavailable && item.version ? item.version : undefined,
+    badge:
+      item.unavailableReason === "missing"
+        ? t("notInstalled")
+        : item.unavailableReason === "disabled"
+          ? t("disabled")
+          : undefined,
+    badgeTone:
+      item.unavailableReason === "missing"
+        ? "danger"
+        : item.unavailableReason === "disabled"
+          ? "warn"
+          : undefined,
+  };
+}
+
 export function getModelsForAgent(
   agentId: string,
   doctorItems: AgentDoctorItem[],
@@ -430,6 +536,42 @@ export function getSpeedsForAgent(
   return BUILTIN_AGENT_META[agentId]?.defaultSpeeds ?? [];
 }
 
+/**
+ * Resolves the exact supported inference speed tiers for a given `(agentId, modelId)` pair.
+ *
+ * - If `modelId` is empty, inspects the agent's default model first.
+ * - If the model explicitly defines `supportedSpeeds` (including `[]` for models
+ *   that don't support speed tiers), uses that exact list.
+ * - Otherwise falls back to the agent's supported speeds.
+ */
+export function getSpeedsForModel(
+  agentId: string,
+  modelId: string | null | undefined,
+  doctorItems: AgentDoctorItem[],
+  discoveredModels: Record<string, AgentModelDescriptor[]>
+): string[] {
+  const models = getModelsForAgent(agentId, doctorItems, discoveredModels);
+  const targetModel =
+    (modelId
+      ? models.find((m) => m.id === modelId)
+      : models.find((m) => m.isDefault) ?? models[0]) ?? null;
+
+  if (targetModel && targetModel.supportedSpeeds !== undefined) {
+    return targetModel.supportedSpeeds;
+  }
+
+  if (modelId) {
+    const builtinMatch = BUILTIN_AGENT_META[agentId]?.defaultModels.find(
+      (m) => m.id === modelId
+    );
+    if (builtinMatch && builtinMatch.supportedSpeeds !== undefined) {
+      return builtinMatch.supportedSpeeds;
+    }
+  }
+
+  return getSpeedsForAgent(agentId, doctorItems);
+}
+
 export function formatEffortLabel(
   effort: string,
   t: (k: TranslationKey) => string
@@ -449,6 +591,8 @@ export function formatEffortLabel(
       return t("effortMax");
     case "ultra":
       return t("effortUltra");
+    case "persistent":
+      return t("effortPersistent");
     default:
       return effort.toUpperCase();
   }
@@ -462,11 +606,12 @@ export function formatSpeedLabel(
     case "standard":
       return t("speedStandard");
     case "fast":
+    case "priority":
       return t("speedFast");
-    case "flex":
-      return t("speedFlex");
-    default:
-      return speed;
+    default: {
+      const trimmed = speed.trim();
+      return trimmed ? trimmed.charAt(0).toUpperCase() + trimmed.slice(1) : speed;
+    }
   }
 }
 

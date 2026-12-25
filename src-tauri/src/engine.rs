@@ -9,16 +9,17 @@ use ollie_agents::protocol::{
     AgentTurnRequest, ApprovalPrompt, ContextBlock, PermissionGate, QuestionGate, QuestionPrompt,
     TurnOutcomeStatus, DEFAULT_IDLE_TIMEOUT,
 };
-use ollie_agents::AgentRuntime;
+use ollie_agents::{AgentModelProbeResult, AgentRuntime};
 use ollie_core::{
     build_heuristic_title, compile_context_plan, compute_cooldown_until, extract_footprint, new_id,
     now_rfc3339, sanitize_path_segment, select_best_account, AgentDoctorItem, AgentExecutionMode,
-    AppSettings, ApprovalDecision, ApprovalRequest, ApprovalStatus, AttachmentRef, BootstrapState,
-    ByosAccount, ContextCompileOptions, CreateAccountInput, CreateProjectInput, CreateThreadInput,
-    CustomAgentConfig, EngineEvent, KeepAwakeMode, LandWorktreeResult, OllieError, OlliePaths,
-    OllieResult, ProjectRecord, QuestionRequest, QuestionStatus, SearchHit, SendMessageInput,
-    ThreadRecord, ThreadStatus, ToolCallKind, ToolCallRecord, TurnArtifactFootprint, TurnRecord,
-    TurnStatus, UpdateProjectInput, UpdateThreadInput, WorktreeDiffResponse,
+    AppSettings, ApprovalDecision, ApprovalRequest, ApprovalStatus,
+    AttachmentRef, BootstrapState, ByosAccount, ContextCompileOptions, CreateAccountInput,
+    CreateProjectInput, CreateThreadInput, CustomAgentConfig, EngineEvent, KeepAwakeMode,
+    LandWorktreeResult, OllieError, OlliePaths, OllieResult, ProjectRecord, QuestionRequest,
+    QuestionStatus, SearchHit, SendMessageInput, ThreadRecord, ThreadStatus, ToolCallKind,
+    ToolCallRecord, TurnArtifactFootprint, TurnRecord, TurnStatus, UpdateProjectInput,
+    UpdateThreadInput, WorktreeDiffResponse,
 };
 use ollie_storage::{OllieStore, ThreadRuntimeUpdate};
 use ollie_workspace::{
@@ -1272,7 +1273,47 @@ impl OllieEngine {
     // =========================================================================
 
     pub async fn run_agent_doctor(&self) -> Vec<AgentDoctorItem> {
-        self.agents.run_doctor().await
+        let items = self.agents.run_doctor_fast().await;
+        if items.iter().any(|item| item.installed) {
+            let agents = Arc::clone(&self.agents);
+            let bridge = Arc::clone(&self.bridge);
+            let items_for_probe = items.clone();
+            tokio::spawn(async move {
+                agents
+                    .probe_installed_models_with_callback(
+                        &items_for_probe,
+                        move |agent_id, models| {
+                            if !models.is_empty() {
+                                bridge.emit_event(&EngineEvent::ModelsDiscovered {
+                                    agent_id,
+                                    models,
+                                });
+                            }
+                        },
+                    )
+                    .await;
+            });
+        }
+        items
+    }
+
+    pub async fn refresh_agent_models(
+        &self,
+        agent_id: &str,
+        force: bool,
+    ) -> OllieResult<AgentModelProbeResult> {
+        let res = self
+            .agents
+            .refresh_agent_models(agent_id, force)
+            .await
+            .map_err(|e| OllieError::Agent(e.to_string()))?;
+        if res.live && !res.models.is_empty() {
+            self.emit(EngineEvent::ModelsDiscovered {
+                agent_id: agent_id.to_string(),
+                models: res.models.clone(),
+            });
+        }
+        Ok(res)
     }
 
     pub fn upsert_custom_agent(&self, config: CustomAgentConfig) -> OllieResult<CustomAgentConfig> {
@@ -2103,5 +2144,116 @@ mod tests {
         assert!(is_default_thread_title("New Thread"));
         assert!(is_default_thread_title("新对话"));
         assert!(!is_default_thread_title("Fix OAuth bug"));
+    }
+
+    #[tokio::test]
+    async fn run_agent_doctor_returns_fast_and_streams_background_models() {
+        let py = ["python3", "python"]
+            .into_iter()
+            .find(|c| which::which(c).is_ok());
+        let Some(py) = py else {
+            return;
+        };
+
+        let (tmp, engine, bridge) = make_test_engine();
+        let script_path = tmp.path().join("mock_engine_acp.py");
+        fs::write(
+            &script_path,
+            r#"
+import json, sys, time
+
+if "--version" in sys.argv[1:]:
+    print("mock-engine-acp 2.1.0", flush=True)
+    sys.exit(0)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"close": {}}}}}), flush=True)
+    elif method == "session/new":
+        time.sleep(0.35)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "sessionId": "s-engine",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": "engine-live-model",
+                        "options": [
+                            {"value": "engine-live-model", "name": "Engine Live Model"}
+                        ]
+                    }
+                ]
+            }
+        }), flush=True)
+    elif method == "session/close":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+"#,
+        )
+        .unwrap();
+
+        engine
+            .upsert_custom_agent(CustomAgentConfig {
+                agent_id: "mock-engine-acp".to_string(),
+                display_name: "Mock Engine ACP".to_string(),
+                command: vec![py.to_string(), script_path.to_string_lossy().into_owned()],
+                protocol: ollie_core::AgentProtocolKind::Acp,
+                env_allowlist: Vec::new(),
+                enabled: true,
+                created_at: now_rfc3339(),
+            })
+            .unwrap();
+
+        let items = engine.run_agent_doctor().await;
+        let mock_item = items
+            .iter()
+            .find(|i| i.agent_id == "mock-engine-acp")
+            .expect("custom agent included in doctor items");
+        assert!(mock_item.installed);
+        assert!(!mock_item.models_live);
+
+        // Background task streams EngineEvent::ModelsDiscovered without blocking run_agent_doctor.
+        let mut saw_live_event = false;
+        for _ in 0..80 {
+            if bridge.events.lock().iter().any(|ev| {
+                matches!(
+                    ev,
+                    EngineEvent::ModelsDiscovered { agent_id, models }
+                        if agent_id == "mock-engine-acp"
+                            && models.iter().any(|m| m.id == "engine-live-model")
+                )
+            }) {
+                saw_live_event = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_live_event,
+            "expected background ModelsDiscovered event for mock-engine-acp"
+        );
+
+        // Updating default_agent_id via update_settings preserves cached live models.
+        let mut settings = engine.bootstrap_state().unwrap().settings;
+        settings.default_agent_id = "mock-engine-acp".to_string();
+        let saved = engine.update_settings(settings).unwrap();
+        assert_eq!(saved.default_agent_id, "mock-engine-acp");
+
+        let cached_items = engine.run_agent_doctor().await;
+        let cached_mock = cached_items
+            .iter()
+            .find(|i| i.agent_id == "mock-engine-acp")
+            .unwrap();
+        assert!(cached_mock.models_live);
+        assert!(cached_mock.models.iter().any(|m| m.id == "engine-live-model"));
+
+        engine.shutdown().await;
     }
 }

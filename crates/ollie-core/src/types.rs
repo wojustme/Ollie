@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Builtin CLI agent identifiers in standard display order.
-pub const BUILTIN_AGENT_IDS: [&str; 5] = ["codex", "claude", "traex", "antigravity", "dsh"];
+pub const BUILTIN_AGENT_IDS: [&str; 4] = ["codex", "claude", "antigravity", "dsh"];
 
 /// Unified 4-tier execution mode ordered strictly from most restrictive to most permissive:
 /// `Plan < Supervised < AcceptEdits < Auto`.
@@ -479,6 +479,8 @@ pub struct AgentModelDescriptor {
     pub supported_efforts: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_speeds: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -492,6 +494,8 @@ pub struct AgentDoctorItem {
     pub binary_path: Option<String>,
     pub version: Option<String>,
     pub models: Vec<AgentModelDescriptor>,
+    #[serde(default)]
+    pub models_live: bool,
     pub supported_efforts: Vec<String>,
     #[serde(default)]
     pub supported_speeds: Vec<String>,

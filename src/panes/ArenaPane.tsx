@@ -1,17 +1,16 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { Swords, Play, ArrowUpRight } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Swords, Play, ArrowUpRight, AlertTriangle, ArrowRight } from "lucide-react";
 import { formatCost, formatTokens, useI18n } from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
-import {
-  BUILTIN_AGENT_IDS,
-  type AgentExecutionMode,
-  type TurnRecord,
-} from "../ipc/types";
+import type { AgentExecutionMode, TurnRecord } from "../ipc/types";
 import {
   EXECUTION_MODE_ORDER,
   formatModeLabel,
   getAgentMeta,
   getModelsForAgent,
+  getSelectableAgents,
+  isDoctorReady,
+  toAgentSelectOption,
 } from "../utils/agents";
 import { AgentBadge } from "../components/AgentBadge";
 import { MarkdownView } from "../components/MarkdownView";
@@ -26,6 +25,7 @@ const ArenaThreadColumn: React.FC<{
 }> = ({ sideLabel, threadId, onSelectThread }) => {
   const { t } = useI18n();
   const threads = useStoreSelector((s) => s.threads);
+  const customAgents = useStoreSelector((s) => s.customAgents);
   const turns = useStoreSelector((s) =>
     threadId ? s.turnsByThread[threadId] ?? EMPTY_TURNS : EMPTY_TURNS
   );
@@ -67,7 +67,7 @@ const ArenaThreadColumn: React.FC<{
                 .map((th) => ({
                   value: th.threadId,
                   label: th.title,
-                  dotColor: getAgentMeta(th.activeAgentId).colorVar,
+                  dotColor: getAgentMeta(th.activeAgentId, customAgents).colorVar,
                 })),
             ]}
           />
@@ -154,15 +154,45 @@ export const ArenaPane: React.FC = () => {
   const leftId = useStoreSelector((s) => s.arenaLeftThreadId);
   const rightId = useStoreSelector((s) => s.arenaRightThreadId);
   const doctorItems = useStoreSelector((s) => s.doctorItems);
+  const doctorLoading = useStoreSelector((s) => s.doctorLoading);
   const discoveredModels = useStoreSelector((s) => s.discoveredModels);
   const customAgents = useStoreSelector((s) => s.customAgents);
+  const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
+
+  const doctorReady = isDoctorReady(doctorItems);
+  const detectingAgents = !doctorReady && doctorLoading;
+
+  const selectableAgents = useMemo(
+    () =>
+      getSelectableAgents({
+        doctorItems,
+        settings: { agentOverrides },
+        customAgents,
+      }),
+    [doctorItems, agentOverrides, customAgents]
+  );
 
   const [projectId, setProjectId] = useState(projects[0]?.projectId ?? "");
-  const [agentA, setAgentA] = useState("codex");
-  const [agentB, setAgentB] = useState("claude");
+  const [agentA, setAgentA] = useState(
+    () => (doctorReady ? selectableAgents[0]?.id ?? "" : "")
+  );
+  const [agentB, setAgentB] = useState(
+    () =>
+      doctorReady
+        ? selectableAgents[1]?.id ?? selectableAgents[0]?.id ?? ""
+        : ""
+  );
   const [mode, setMode] = useState<AgentExecutionMode>("supervised");
   const [prompt, setPrompt] = useState("");
   const [launching, setLaunching] = useState(false);
+  const doctorRequestedRef = useRef(false);
+
+  useEffect(() => {
+    if (doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
+      doctorRequestedRef.current = true;
+      void storeActions.runDoctor();
+    }
+  }, [doctorItems.length, doctorLoading]);
 
   useEffect(() => {
     if (!projectId && projects[0]) {
@@ -170,26 +200,38 @@ export const ArenaPane: React.FC = () => {
     }
   }, [projectId, projects]);
 
-  const availableAgents = useMemo(() => {
-    const list: string[] = [...BUILTIN_AGENT_IDS];
-    for (const c of customAgents) {
-      if (c.enabled && !list.includes(c.agentId)) list.push(c.agentId);
+  useEffect(() => {
+    if (!doctorReady) return;
+    const validIds = selectableAgents.map((a) => a.id);
+    if (validIds.length === 0) {
+      if (agentA !== "") setAgentA("");
+      if (agentB !== "") setAgentB("");
+      return;
     }
-    return list;
-  }, [customAgents]);
+    const nextA = validIds.includes(agentA) ? agentA : validIds[0]!;
+    if (nextA !== agentA) {
+      setAgentA(nextA);
+    }
+    if (!validIds.includes(agentB)) {
+      const nextB = validIds.find((id) => id !== nextA) ?? nextA;
+      setAgentB(nextB);
+    }
+  }, [doctorReady, selectableAgents, agentA, agentB]);
+
+  const noInstalledAgents = doctorReady && selectableAgents.length === 0;
 
   const handleLaunchParallel = async (ev: React.FormEvent) => {
     ev.preventDefault();
     const text = prompt.trim();
     const targetProject = projectId || projects[0]?.projectId;
-    if (!text || !targetProject || launching) return;
+    if (!text || !targetProject || launching || !agentA || !agentB) return;
 
     setLaunching(true);
     try {
       const modelA =
-        getModelsForAgent(agentA, doctorItems, discoveredModels)[0]?.id ?? null;
+        getModelsForAgent(agentA, doctorItems, discoveredModels, agentOverrides)[0]?.id ?? null;
       const modelB =
-        getModelsForAgent(agentB, doctorItems, discoveredModels)[0]?.id ?? null;
+        getModelsForAgent(agentB, doctorItems, discoveredModels, agentOverrides)[0]?.id ?? null;
 
       const [tA, tB] = await Promise.all([
         storeActions.createThread(
@@ -264,15 +306,32 @@ export const ArenaPane: React.FC = () => {
               size="compact"
               value={agentA}
               onChange={setAgentA}
-              menuMinWidth={168}
-              options={availableAgents.map((id) => {
-                const meta = getAgentMeta(id, customAgents);
-                return {
-                  value: id,
-                  label: `A: ${meta.name}`,
-                  dotColor: meta.colorVar,
-                };
-              })}
+              loading={detectingAgents}
+              disabled={detectingAgents || noInstalledAgents}
+              placeholder={
+                detectingAgents ? t("detectingAgents") : t("noInstalledAgents")
+              }
+              menuMinWidth={210}
+              options={
+                detectingAgents
+                  ? []
+                  : selectableAgents.map((item) =>
+                      toAgentSelectOption(item, t, "A: ")
+                    )
+              }
+              footer={(close) => (
+                <button
+                  type="button"
+                  className="ui-select-footer-btn"
+                  onClick={() => {
+                    close();
+                    storeActions.setActiveTab("agents");
+                  }}
+                >
+                  <span>{t("manageAgentsLink")}</span>
+                  <ArrowRight size={12} />
+                </button>
+              )}
             />
 
             <span style={{ fontSize: 11.5, color: "var(--ink-muted)", fontWeight: 600 }}>vs</span>
@@ -281,15 +340,32 @@ export const ArenaPane: React.FC = () => {
               size="compact"
               value={agentB}
               onChange={setAgentB}
-              menuMinWidth={168}
-              options={availableAgents.map((id) => {
-                const meta = getAgentMeta(id, customAgents);
-                return {
-                  value: id,
-                  label: `B: ${meta.name}`,
-                  dotColor: meta.colorVar,
-                };
-              })}
+              loading={detectingAgents}
+              disabled={detectingAgents || noInstalledAgents}
+              placeholder={
+                detectingAgents ? t("detectingAgents") : t("noInstalledAgents")
+              }
+              menuMinWidth={210}
+              options={
+                detectingAgents
+                  ? []
+                  : selectableAgents.map((item) =>
+                      toAgentSelectOption(item, t, "B: ")
+                    )
+              }
+              footer={(close) => (
+                <button
+                  type="button"
+                  className="ui-select-footer-btn"
+                  onClick={() => {
+                    close();
+                    storeActions.setActiveTab("agents");
+                  }}
+                >
+                  <span>{t("manageAgentsLink")}</span>
+                  <ArrowRight size={12} />
+                </button>
+              )}
             />
 
             <Select
@@ -305,6 +381,24 @@ export const ArenaPane: React.FC = () => {
           </div>
         </div>
 
+        {noInstalledAgents && (
+          <div className="agent-inline-alert danger">
+            <div className="agent-inline-alert-body">
+              <AlertTriangle size={14} />
+              <span>{t("noInstalledAgentsHint")}</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => storeActions.setActiveTab("agents")}
+              style={{ flexShrink: 0 }}
+            >
+              <span>{t("openAgentsManager")}</span>
+              <ArrowRight size={11} />
+            </button>
+          </div>
+        )}
+
         <div style={{ display: "flex", gap: 8 }}>
           <input
             type="text"
@@ -316,7 +410,14 @@ export const ArenaPane: React.FC = () => {
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={!prompt.trim() || projects.length === 0 || launching}
+            disabled={
+              !prompt.trim() ||
+              projects.length === 0 ||
+              launching ||
+              detectingAgents ||
+              !agentA ||
+              !agentB
+            }
           >
             <Play size={13} />
             <span>{t("arenaStartRun")}</span>

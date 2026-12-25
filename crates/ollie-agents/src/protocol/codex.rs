@@ -6,7 +6,7 @@ use ollie_core::{AgentExecutionMode, AgentModelDescriptor, ApprovalDecision};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,6 +62,87 @@ pub fn map_execution_mode_to_codex(mode: AgentExecutionMode) -> CodexModeMapping
             approval_policy: "never",
             collaboration_mode: None,
         },
+    }
+}
+
+/// Maps Ollie's canonical `inference_speed` value to a Codex App-Server `serviceTier` ID.
+///
+/// Codex uses `"priority"` for Fast mode and `None` (omitted) for Standard speed.
+/// Legacy `"flex"` values from older persisted rows are gracefully ignored (`None`).
+pub fn map_inference_speed_to_codex_service_tier(speed: Option<&str>) -> Option<String> {
+    let trimmed = speed?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "fast" | "priority" => Some("priority".to_string()),
+        "default" | "standard" | "flex" => None,
+        _ => Some(trimmed.to_string()),
+    }
+}
+
+fn extract_codex_tier_ids(arr: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in arr {
+        let raw = item.as_str().or_else(|| {
+            item.as_object().and_then(|o| {
+                o.get("id")
+                    .or_else(|| o.get("tier"))
+                    .and_then(Value::as_str)
+            })
+        });
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let mapped = if trimmed.eq_ignore_ascii_case("priority")
+            || trimmed.eq_ignore_ascii_case("fast")
+        {
+            "fast".to_string()
+        } else if trimmed.eq_ignore_ascii_case("standard")
+            || trimmed.eq_ignore_ascii_case("default")
+        {
+            continue;
+        } else {
+            trimmed.to_string()
+        };
+        if !out.contains(&mapped) {
+            out.push(mapped);
+        }
+    }
+    out
+}
+
+fn parse_codex_supported_speeds(entry: &serde_json::Map<String, Value>) -> Option<Vec<String>> {
+    let service_tiers = entry
+        .get("serviceTiers")
+        .or_else(|| entry.get("service_tiers"))
+        .and_then(Value::as_array);
+    let additional_tiers = entry
+        .get("additionalSpeedTiers")
+        .or_else(|| entry.get("additional_speed_tiers"))
+        .and_then(Value::as_array);
+
+    if service_tiers.is_none() && additional_tiers.is_none() {
+        return None;
+    }
+
+    let mut extra = service_tiers
+        .map(|arr| extract_codex_tier_ids(arr))
+        .unwrap_or_default();
+
+    if extra.is_empty() {
+        if let Some(arr) = additional_tiers {
+            extra = extract_codex_tier_ids(arr);
+        }
+    }
+
+    if extra.is_empty() {
+        Some(Vec::new())
+    } else {
+        let mut speeds = Vec::with_capacity(extra.len() + 1);
+        speeds.push("standard".to_string());
+        speeds.extend(extra);
+        Some(speeds)
     }
 }
 
@@ -155,6 +236,8 @@ pub fn parse_codex_model_list_response(raw: &Value) -> Vec<AgentModelDescriptor>
                     .and_then(|v| v.first().cloned())
             });
 
+        let supported_speeds = parse_codex_supported_speeds(entry);
+
         parsed.push(AgentModelDescriptor {
             id: id.to_string(),
             display_name,
@@ -162,6 +245,7 @@ pub fn parse_codex_model_list_response(raw: &Value) -> Vec<AgentModelDescriptor>
             is_default,
             supported_efforts,
             default_effort,
+            supported_speeds,
         });
     }
 
@@ -181,6 +265,7 @@ struct CodexServerState {
     last_used: Instant,
     closed: bool,
     cached_models: Option<(Instant, Vec<AgentModelDescriptor>)>,
+    codex_home: Option<PathBuf>,
 }
 
 type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
@@ -233,6 +318,7 @@ impl WarmCodexServer {
             last_used: Instant::now(),
             closed: false,
             cached_models: None,
+            codex_home: None,
         }));
 
         let writer_handle = tokio::spawn(async move {
@@ -396,18 +482,27 @@ impl WarmCodexServer {
         let res = self
             .init_once
             .get_or_init(|| async {
-                self.call_rpc(
-                    "initialize",
-                    json!({
-                        "clientInfo": {
-                            "name": "ollie",
-                            "version": OLLIE_CLIENT_VERSION,
-                        },
-                        "capabilities": { "experimentalApi": true },
-                    }),
-                    Duration::from_secs(20),
-                )
-                .await?;
+                let init_resp = self
+                    .call_rpc(
+                        "initialize",
+                        json!({
+                            "clientInfo": {
+                                "name": "ollie",
+                                "version": OLLIE_CLIENT_VERSION,
+                            },
+                            "capabilities": { "experimentalApi": true },
+                        }),
+                        Duration::from_secs(20),
+                    )
+                    .await?;
+                if let Some(home) = init_resp
+                    .pointer("/result/codexHome")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.state.lock().codex_home = Some(PathBuf::from(home));
+                }
                 self.send_json(&json!({
                     "jsonrpc": "2.0",
                     "method": "initialized",
@@ -417,6 +512,78 @@ impl WarmCodexServer {
             })
             .await;
         res.clone()
+    }
+
+    async fn fetch_models(
+        &self,
+        env: &BTreeMap<String, String>,
+        force_refresh: bool,
+    ) -> Result<Vec<AgentModelDescriptor>, String> {
+        if !force_refresh {
+            let st = self.state.lock();
+            if let Some((ts, ref cached)) = st.cached_models {
+                if ts.elapsed() < Duration::from_secs(300) && !cached.is_empty() {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let mut all_models: Vec<AgentModelDescriptor> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut cursor: Option<String> = None;
+
+        for _ in 0..5 {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let resp = self
+                .call_rpc("model/list", params, Duration::from_secs(10))
+                .await?;
+            let Some(res) = resp.get("result") else {
+                break;
+            };
+            for model in parse_codex_model_list_response(res) {
+                if seen.insert(model.id.clone()) {
+                    all_models.push(model);
+                }
+            }
+            cursor = res
+                .get("nextCursor")
+                .or_else(|| res.get("next_cursor"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+
+        if !all_models.is_empty() && !all_models.iter().any(|m| m.is_default) {
+            all_models[0].is_default = true;
+        }
+
+        // Enrich missing context_window metadata from Codex's local models_cache.json
+        // without altering the live model list returned by `model/list`.
+        if all_models.iter().any(|m| m.context_window.is_none()) {
+            let codex_home = self
+                .state
+                .lock()
+                .codex_home
+                .clone()
+                .or_else(|| env.get("CODEX_HOME").filter(|s| !s.trim().is_empty()).map(PathBuf::from))
+                .or_else(|| dirs::home_dir().map(|h| h.join(".codex")));
+            if let Some(home) = codex_home {
+                enrich_context_windows_from_codex_cache(&home, &mut all_models);
+            }
+        }
+
+        if !all_models.is_empty() {
+            self.state.lock().cached_models = Some((Instant::now(), all_models.clone()));
+        }
+
+        Ok(all_models)
     }
 
     fn register_route(&self, codex_thread_id: &str) -> mpsc::UnboundedReceiver<String> {
@@ -567,6 +734,63 @@ impl CodexWarmPool {
     }
 }
 
+/// Probes the live model catalog from `codex app-server` (`model/list`),
+/// reusing the shared warm process pool when available.
+pub async fn probe_codex_models(
+    pool: &Arc<CodexWarmPool>,
+    manifest: &AgentManifest,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    account_id: Option<&str>,
+    force_refresh: bool,
+) -> Result<Vec<AgentModelDescriptor>, AgentError> {
+    let server = pool.acquire(manifest, cwd, env, account_id).await?;
+    server
+        .fetch_models(env, force_refresh)
+        .await
+        .map_err(AgentError::Protocol)
+}
+
+fn enrich_context_windows_from_codex_cache(
+    codex_home: &Path,
+    models: &mut [AgentModelDescriptor],
+) {
+    let cache_path = codex_home.join("models_cache.json");
+    let Ok(raw) = std::fs::read_to_string(&cache_path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(entries) = val.get("models").and_then(Value::as_array) else {
+        return;
+    };
+    let mut ctx_by_slug: HashMap<&str, u64> = HashMap::new();
+    for entry in entries {
+        if let Some(obj) = entry.as_object() {
+            let slug = obj
+                .get("slug")
+                .or_else(|| obj.get("id"))
+                .or_else(|| obj.get("model"))
+                .and_then(Value::as_str);
+            let ctx = obj
+                .get("context_window")
+                .or_else(|| obj.get("contextWindow"))
+                .and_then(Value::as_u64);
+            if let (Some(slug), Some(ctx)) = (slug, ctx) {
+                ctx_by_slug.insert(slug, ctx);
+            }
+        }
+    }
+    for m in models.iter_mut() {
+        if m.context_window.is_none() {
+            if let Some(&ctx) = ctx_by_slug.get(m.id.as_str()) {
+                m.context_window = Some(ctx);
+            }
+        }
+    }
+}
+
 /// Executes a single turn against a shared warm `codex app-server`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_codex_turn(
@@ -601,31 +825,15 @@ pub async fn run_codex_turn(
     let mut acc = TurnAccumulator::default();
 
     // Optional model discovery (cached 5 min per warm server)
-    let needs_model_probe = {
-        let st = server.state.lock();
-        match &st.cached_models {
-            Some((ts, _)) => ts.elapsed() >= Duration::from_secs(300),
-            None => true,
-        }
-    };
-    if needs_model_probe {
-        if let Ok(resp) = server
-            .call_rpc("model/list", json!({}), Duration::from_secs(10))
-            .await
-        {
-            if let Some(res) = resp.get("result") {
-                let discovered = parse_codex_model_list_response(res);
-                if !discovered.is_empty() {
-                    server.state.lock().cached_models = Some((Instant::now(), discovered.clone()));
-                    emit_event(
-                        event_tx,
-                        AgentRuntimeEvent::ModelsDiscovered {
-                            agent_id: manifest.id.clone(),
-                            models: discovered,
-                        },
-                    );
-                }
-            }
+    if let Ok(discovered) = server.fetch_models(&env, false).await {
+        if !discovered.is_empty() {
+            emit_event(
+                event_tx,
+                AgentRuntimeEvent::ModelsDiscovered {
+                    agent_id: manifest.id.clone(),
+                    models: discovered,
+                },
+            );
         }
     }
 
@@ -648,6 +856,11 @@ pub async fn run_codex_turn(
         .filter(|e| !e.is_empty() && *e != "default")
     {
         thread_params["reasoningEffort"] = Value::String(effort.to_string());
+    }
+    let mapped_service_tier =
+        map_inference_speed_to_codex_service_tier(request.inference_speed.as_deref());
+    if let Some(ref tier) = mapped_service_tier {
+        thread_params["serviceTier"] = Value::String(tier.clone());
     }
 
     let codex_thread_id: String = if let Some(native_id) = request
@@ -744,12 +957,17 @@ pub async fn run_codex_turn(
     {
         turn_start_params["effort"] = Value::String(effort.to_string());
     }
-    let has_service_tier = if let Some(speed) = request
+    let explicit_standard_speed = request
         .inference_speed
         .as_deref()
-        .filter(|s| matches!(*s, "fast" | "flex"))
-    {
-        turn_start_params["serviceTier"] = Value::String(speed.to_string());
+        .map(str::trim)
+        .map(|s| s.eq_ignore_ascii_case("standard"))
+        .unwrap_or(false);
+    let has_service_tier = if let Some(ref tier) = mapped_service_tier {
+        turn_start_params["serviceTier"] = Value::String(tier.clone());
+        true
+    } else if explicit_standard_speed {
+        turn_start_params["serviceTierForTurn"] = Value::String("default".to_string());
         true
     } else {
         false
@@ -764,10 +982,11 @@ pub async fn run_codex_turn(
         .await;
     if let Err(err) = start_res {
         if mode_mapping.collaboration_mode.is_some() || has_service_tier {
-            // Retry without optional collaborationMode / serviceTier for older Codex versions
+            // Retry without optional collaborationMode / serviceTier / serviceTierForTurn for older Codex versions
             if let Some(obj) = turn_start_params.as_object_mut() {
                 obj.remove("collaborationMode");
                 obj.remove("serviceTier");
+                obj.remove("serviceTierForTurn");
             }
             if let Err(retry_err) = server
                 .call_rpc("turn/start", turn_start_params, Duration::from_secs(30))

@@ -2418,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-agents"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2439,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -2453,7 +2453,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-desktop"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2480,7 +2480,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-storage"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ollie-core",
  "parking_lot",
@@ -2492,7 +2492,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-workspace"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "hex",
  "ollie-core",

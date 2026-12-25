@@ -3,10 +3,10 @@
 //! with Fail-Closed `control_request` (`can_use_tool`) & `AskUserQuestion` handling,
 //! warm process reuse, and streaming event normalization.
 
-use ollie_core::{AgentExecutionMode, ApprovalDecision};
+use ollie_core::{AgentExecutionMode, AgentModelDescriptor, ApprovalDecision};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -438,6 +438,146 @@ impl ClaudeWarmPool {
             proc.dispose().await;
         }
     }
+}
+
+/// Probes live models from Claude Code CLI using its `stream-json` control `initialize` handshake.
+///
+/// Returns an empty list if the installed Claude version does not expose models on `initialize`
+/// so callers gracefully fall back to the static catalog.
+pub async fn probe_claude_models(
+    manifest: &AgentManifest,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<Vec<AgentModelDescriptor>, AgentError> {
+    let binary = manifest
+        .binary()
+        .ok_or_else(|| AgentError::Protocol("empty Claude command".to_string()))?;
+
+    let mut args: Vec<String> = if manifest.command.len() > 1 {
+        manifest.command[1..].to_vec()
+    } else {
+        vec![
+            "-p".to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+        ]
+    };
+    if !args.iter().any(|a| a == "--input-format") {
+        args.push("--input-format".to_string());
+        args.push("stream-json".to_string());
+    }
+
+    let mut child = spawn_agent_process(binary, &args, cwd, env)?;
+    let Some(mut stdin) = child.stdin.take() else {
+        terminate_child(&mut child).await;
+        return Ok(Vec::new());
+    };
+    let Some(stdout) = child.stdout.take() else {
+        terminate_child(&mut child).await;
+        return Ok(Vec::new());
+    };
+
+    let req = json!({
+        "type": "control_request",
+        "request_id": "ollie-probe-init",
+        "request": {
+            "subtype": "initialize"
+        }
+    });
+    let mut models = Vec::new();
+    if let Ok(line) = serde_json::to_string(&req) {
+        let _ = stdin.write_all(line.as_bytes()).await;
+        let _ = stdin.write_all(b"\n").await;
+        let _ = stdin.flush().await;
+    }
+
+    let read_fut = async {
+        let mut reader = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let candidate = val
+                .pointer("/response/response/models")
+                .or_else(|| val.pointer("/response/models"))
+                .or_else(|| val.get("models"));
+            if let Some(raw_models) = candidate.and_then(Value::as_array) {
+                let parsed = parse_claude_models_array(raw_models);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+            if val.get("type").and_then(Value::as_str) == Some("control_response") {
+                break;
+            }
+        }
+        Vec::new()
+    };
+
+    if let Ok(parsed) = tokio::time::timeout(timeout, read_fut).await {
+        models = parsed;
+    }
+
+    drop(stdin);
+    terminate_child(&mut child).await;
+    Ok(models)
+}
+
+fn parse_claude_models_array(items: &[Value]) -> Vec<AgentModelDescriptor> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let id = obj
+            .get("value")
+            .or_else(|| obj.get("id"))
+            .or_else(|| obj.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if id.is_empty() || !seen.insert(id.to_string()) {
+            continue;
+        }
+        let display_name = obj
+            .get("displayName")
+            .or_else(|| obj.get("display_name"))
+            .or_else(|| obj.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let context_window = obj
+            .get("contextWindow")
+            .or_else(|| obj.get("context_window"))
+            .and_then(Value::as_u64);
+        let is_default = obj
+            .get("isDefault")
+            .or_else(|| obj.get("is_default"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        out.push(AgentModelDescriptor {
+            id: id.to_string(),
+            display_name,
+            context_window,
+            is_default,
+            supported_efforts: None,
+            default_effort: None,
+            supported_speeds: None,
+        });
+    }
+    if !out.is_empty() && !out.iter().any(|m| m.is_default) {
+        out[0].is_default = true;
+    }
+    out
 }
 
 /// Executes a single turn against Claude Code CLI using bidirectional `stream-json`.

@@ -384,9 +384,7 @@ export const Sidebar: React.FC = () => {
           {doctorItems.length > 0 && (
             <span
               className={`badge ${
-                readyAgentsCount === doctorItems.length
-                  ? "badge-ok"
-                  : "badge-warn"
+                readyAgentsCount === 0 ? "badge-danger" : "badge-ok"
               }`}
               style={{ fontSize: 10.5, padding: "1px 6px" }}
             >

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   RefreshCw,
@@ -39,6 +39,7 @@ import {
   getModelsForAgent,
   getSpeedsForAgent,
   isAgentEnabled,
+  isDoctorReady,
 } from "../utils/agents";
 import { AgentIcon } from "../components/AgentBadge";
 import { Select } from "../components/Select";
@@ -64,6 +65,8 @@ export const AgentsPane: React.FC = () => {
   const doctorLoading = useStoreSelector((s) => s.doctorLoading);
   const customAgents = useStoreSelector((s) => s.customAgents);
   const discoveredModels = useStoreSelector((s) => s.discoveredModels);
+  const modelsLoadingByAgent = useStoreSelector((s) => s.modelsLoadingByAgent);
+  const modelsLiveByAgent = useStoreSelector((s) => s.modelsLiveByAgent);
   const accounts = useStoreSelector((s) => s.accounts);
   const settings = useStoreSelector((s) => s.settings);
 
@@ -96,9 +99,14 @@ export const AgentsPane: React.FC = () => {
   const [accPriority, setAccPriority] = useState(1);
   const [accApiKey, setAccApiKey] = useState("");
   const [creatingAcc, setCreatingAcc] = useState(false);
+  const doctorRequestedRef = useRef(false);
+
+  const doctorReady = isDoctorReady(doctorItems);
+  const isDetecting = !doctorReady && doctorLoading;
 
   useEffect(() => {
-    if (doctorItems.length === 0 && !doctorLoading) {
+    if (doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
+      doctorRequestedRef.current = true;
       void storeActions.runDoctor();
     }
   }, [doctorItems.length, doctorLoading]);
@@ -172,6 +180,13 @@ export const AgentsPane: React.FC = () => {
     () => entries.find((e) => e.id === selectedId) ?? entries[0] ?? null,
     [entries, selectedId]
   );
+
+  // Live-fetch models when opening the Models sub-tab for an installed agent
+  useEffect(() => {
+    if (subTab === "models" && selectedEntry?.installed) {
+      void storeActions.refreshAgentModels(selectedEntry.id);
+    }
+  }, [subTab, selectedEntry?.id, selectedEntry?.installed]);
 
   const selectedOverride = useMemo<AgentOverrideConfig>(
     () =>
@@ -352,8 +367,17 @@ export const AgentsPane: React.FC = () => {
     }
   };
 
-  const builtinFiltered = filteredEntries.filter((e) => !e.custom);
-  const customFiltered = filteredEntries.filter((e) => e.custom);
+  const builtinFiltered = useMemo(() => {
+    const list = filteredEntries.filter((e) => !e.custom);
+    if (!doctorReady) return list;
+    return [...list].sort((a, b) => Number(b.installed) - Number(a.installed));
+  }, [filteredEntries, doctorReady]);
+
+  const customFiltered = useMemo(() => {
+    const list = filteredEntries.filter((e) => e.custom);
+    if (!doctorReady) return list;
+    return [...list].sort((a, b) => Number(b.installed) - Number(a.installed));
+  }, [filteredEntries, doctorReady]);
 
   const selectedModels = useMemo(
     () =>
@@ -422,7 +446,7 @@ export const AgentsPane: React.FC = () => {
             <span
               className="ui-select-dot"
               style={{
-                background: !entry.enabled
+                background: !entry.enabled || isDetecting
                   ? "var(--border-strong)"
                   : entry.installed
                     ? "var(--status-ok)"
@@ -432,9 +456,11 @@ export const AgentsPane: React.FC = () => {
             <span className="agents-master-ver">
               {!entry.enabled
                 ? t("disabled")
-                : entry.installed
-                  ? entry.version || t("installed")
-                  : t("notInstalled")}
+                : isDetecting
+                  ? t("checking")
+                  : entry.installed
+                    ? entry.version || t("installed")
+                    : t("notInstalled")}
             </span>
           </div>
         </div>
@@ -456,15 +482,17 @@ export const AgentsPane: React.FC = () => {
             <Bot size={17} style={{ color: "var(--accent)" }} />
             <h2 className="agents-pane-title">{t("agentsManageTitle")}</h2>
           </div>
-          <span
-            className={`badge ${
-              installedCount === entries.length && entries.length > 0
-                ? "badge-ok"
-                : "badge-warn"
-            }`}
-          >
-            {installedCount}/{entries.length} {t("installed")}
-          </span>
+          {isDetecting ? (
+            <span className="badge badge-neutral">{t("checking")}</span>
+          ) : (
+            <span
+              className={`badge ${
+                installedCount === 0 ? "badge-danger" : "badge-ok"
+              }`}
+            >
+              {installedCount}/{entries.length} {t("installed")}
+            </span>
+          )}
           <span className="badge badge-neutral">
             {t("customAgentsShort")}: {customAgents.length}
           </span>
@@ -686,7 +714,12 @@ export const AgentsPane: React.FC = () => {
                         )}
                       </div>
                       <div className="agent-card-status-row">
-                        {selectedEntry.installed ? (
+                        {isDetecting ? (
+                          <span className="badge badge-neutral">
+                            <RefreshCw size={11} className="spin" />
+                            <span>{t("checking")}</span>
+                          </span>
+                        ) : selectedEntry.installed ? (
                           <span className="badge badge-ok">
                             <CheckCircle2 size={11} />
                             <span>
@@ -723,17 +756,22 @@ export const AgentsPane: React.FC = () => {
                   </div>
 
                   <div className="agents-detail-head-actions">
-                    {settings.defaultAgentId !== selectedEntry.id &&
-                      selectedEntry.enabled && (
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => void handleSetDefault(selectedEntry)}
-                        >
-                          <Star size={12} />
-                          <span>{t("setAsDefault")}</span>
-                        </button>
-                      )}
+                    {settings.defaultAgentId !== selectedEntry.id && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={!selectedEntry.enabled || !selectedEntry.installed}
+                        title={
+                          !selectedEntry.enabled || !selectedEntry.installed
+                            ? t("installToSetDefault")
+                            : undefined
+                        }
+                        onClick={() => void handleSetDefault(selectedEntry)}
+                      >
+                        <Star size={12} />
+                        <span>{t("setAsDefault")}</span>
+                      </button>
+                    )}
 
                     {selectedEntry.custom && selectedEntry.customConfig && (
                       <>
@@ -753,7 +791,14 @@ export const AgentsPane: React.FC = () => {
                           title={t("deleteThread")}
                           onClick={() => {
                             const idToDelete = selectedEntry.id;
-                            setSelectedId("codex");
+                            const fallback =
+                              entries.find(
+                                (e) =>
+                                  e.id !== idToDelete && e.installed && e.enabled
+                              )?.id ??
+                              entries.find((e) => e.id !== idToDelete)?.id ??
+                              "codex";
+                            setSelectedId(fallback);
                             void storeActions.deleteCustomAgent(idToDelete);
                           }}
                         >
@@ -978,8 +1023,37 @@ export const AgentsPane: React.FC = () => {
                     <>
                       {/* Model & Effort Table */}
                       <div className="agents-detail-card">
-                        <div className="field-label" style={{ fontSize: 13 }}>
-                          {t("modelsCount", { count: selectedModels.length })}
+                        <div className="card-row">
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <span className="field-label" style={{ fontSize: 13, marginBottom: 0 }}>
+                              {t("modelsCount", { count: selectedModels.length })}
+                            </span>
+                            {modelsLiveByAgent[selectedEntry.id] ? (
+                              <span className="badge badge-ok">{t("modelsLiveBadge")}</span>
+                            ) : (
+                              <span className="badge badge-neutral">{t("modelsFallbackBadge")}</span>
+                            )}
+                          </div>
+                          {selectedEntry.installed && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={Boolean(modelsLoadingByAgent[selectedEntry.id])}
+                              onClick={() =>
+                                void storeActions.refreshAgentModels(selectedEntry.id, true)
+                              }
+                            >
+                              <RefreshCw
+                                size={12}
+                                className={modelsLoadingByAgent[selectedEntry.id] ? "spin" : ""}
+                              />
+                              <span>
+                                {modelsLoadingByAgent[selectedEntry.id]
+                                  ? t("checking")
+                                  : t("refreshModels")}
+                              </span>
+                            </button>
+                          )}
                         </div>
 
                         <div className="agents-model-list">

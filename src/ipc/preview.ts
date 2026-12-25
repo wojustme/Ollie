@@ -15,6 +15,7 @@ import type {
   LandWorktreeResult,
   ProjectRecord,
   QuestionRequest,
+  RefreshAgentModelsResponse,
   SearchHit,
   SendMessageInput,
   ThreadRecord,
@@ -187,20 +188,20 @@ function createInitialDb(): PreviewDb {
   };
 
   const t3: ThreadRecord = {
-    threadId: "thr_traex_sql",
+    threadId: "thr_ag_sql",
     projectId: proj2.projectId,
     title: "Optimize SQLite FTS5 trigram tokenizer for CJK search",
     status: "idle",
-    activeAgentId: "traex",
-    activeModelId: "traex-coder-pro",
+    activeAgentId: "antigravity",
+    activeModelId: "gemini-2.5-pro",
     reasoningEffort: "high",
     executionMode: "accept_edits",
-    nativeSessionId: "sess_traex_781f",
-    nativeSessionAgentId: "traex",
+    nativeSessionId: "sess_ag_781f",
+    nativeSessionAgentId: "antigravity",
     historyEpoch: 2,
     pinned: false,
     archived: false,
-    worktreePath: "/Users/dev/.ollie/worktrees/thr_traex_sql",
+    worktreePath: "/Users/dev/.ollie/worktrees/thr_ag_sql",
     worktreeBranch: "ollie/fts5-cjk",
     totalInputTokens: 11850,
     totalOutputTokens: 3180,
@@ -428,8 +429,8 @@ function createInitialDb(): PreviewDb {
       turnId: "turn_301",
       threadId: t3.threadId,
       seq: 1,
-      agentId: "traex",
-      modelId: "traex-coder-pro",
+      agentId: "antigravity",
+      modelId: "gemini-2.5-pro",
       reasoningEffort: "high",
       executionMode: "accept_edits",
       prompt: "Configure SQLite FTS5 with the trigram tokenizer so Chinese & English queries both match substrings instantly.",
@@ -610,11 +611,28 @@ function createInitialDb(): PreviewDb {
       binaryPath: "/opt/homebrew/bin/codex",
       version: "0.42.0",
       models: [
-        { id: "gpt-5.3-codex", displayName: "GPT-5.3 Codex", contextWindow: 256000, isDefault: true },
-        { id: "gpt-5.2-codex", displayName: "GPT-5.2 Codex", contextWindow: 200000 },
-        { id: "o3", displayName: "o3", contextWindow: 200000 },
+        {
+          id: "gpt-5.3-codex",
+          displayName: "GPT-5.3 Codex",
+          contextWindow: 256000,
+          isDefault: true,
+          supportedSpeeds: ["standard", "fast"],
+        },
+        {
+          id: "gpt-5.2-codex",
+          displayName: "GPT-5.2 Codex",
+          contextWindow: 200000,
+          supportedSpeeds: ["standard", "fast"],
+        },
+        {
+          id: "o3",
+          displayName: "o3",
+          contextWindow: 200000,
+          supportedSpeeds: ["standard", "fast"],
+        },
       ],
       supportedEfforts: ["low", "medium", "high", "xhigh"],
+      supportedSpeeds: ["standard", "fast"],
       error: null,
     },
     {
@@ -629,21 +647,6 @@ function createInitialDb(): PreviewDb {
         { id: "claude-sonnet-4-5", displayName: "Claude Sonnet 4.5", contextWindow: 200000, isDefault: true },
         { id: "claude-opus-4-1", displayName: "Claude Opus 4.1", contextWindow: 200000 },
         { id: "claude-haiku-4-5", displayName: "Claude Haiku 4.5", contextWindow: 200000 },
-      ],
-      supportedEfforts: ["low", "medium", "high"],
-      error: null,
-    },
-    {
-      agentId: "traex",
-      displayName: "Traex",
-      protocol: "acp",
-      custom: false,
-      installed: true,
-      binaryPath: "/opt/homebrew/bin/traex",
-      version: "1.4.2",
-      models: [
-        { id: "traex-coder-pro", displayName: "Traex Coder Pro", contextWindow: 128000, isDefault: true },
-        { id: "traex-fast", displayName: "Traex Fast", contextWindow: 128000 },
       ],
       supportedEfforts: ["low", "medium", "high"],
       error: null,
@@ -1342,6 +1345,20 @@ export const previewBackend = {
 
   async runAgentDoctor(): Promise<AgentDoctorItem[]> {
     return clone(db.doctorItems);
+  },
+
+  async refreshAgentModels(
+    agentId: string,
+    _force = false
+  ): Promise<RefreshAgentModelsResponse> {
+    const doc = db.doctorItems.find((d) => d.agentId === agentId);
+    return {
+      agentId,
+      models: clone(doc?.models ?? []),
+      supportedEfforts: clone(doc?.supportedEfforts ?? []),
+      supportedSpeeds: clone(doc?.supportedSpeeds ?? []),
+      live: Boolean(doc?.installed),
+    };
   },
 
   async upsertCustomAgent(config: CustomAgentConfig): Promise<CustomAgentConfig> {
