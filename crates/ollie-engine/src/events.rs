@@ -104,6 +104,17 @@ impl OllieEngine {
                         plan_items,
                     })
                 }
+                AgentRuntimeEvent::MetadataResolved {
+                    model_id,
+                    reasoning_effort,
+                    inference_speed,
+                } => self.emit(EngineEvent::TurnMetadataUpdated {
+                    thread_id: thread.into(),
+                    turn_id: turn.into(),
+                    model_id,
+                    reasoning_effort,
+                    inference_speed,
+                }),
                 AgentRuntimeEvent::ModelsDiscovered { agent_id, models } => {
                     self.emit(EngineEvent::ModelsDiscovered { agent_id, models })
                 }

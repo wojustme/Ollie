@@ -24,15 +24,21 @@ import {
   FolderPlus,
   User,
 } from "lucide-react";
-import { formatCost, formatTokens, formatTurnTimestamp, useI18n } from "../i18n";
+import {
+  formatTokenMetric,
+  formatTurnDuration,
+  formatTurnTimestamp,
+  formatTurnUsageTooltip,
+  useI18n,
+} from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
 import { composerDrafts } from "../ipc/drafts";
 import { historyActions, reviewerForTurn } from "../ipc/collaboration";
 import {
-  formatSpeedLabel,
   getAgentMeta,
   isAgentEnabled,
   isAgentInstalled,
+  resolveTurnHeaderMeta,
 } from "../utils/agents";
 import type { ToolCallKind, ToolCallRecord, TurnRecord } from "../ipc/types";
 import { AgentBadge, AgentIcon } from "../components/AgentBadge";
@@ -62,10 +68,6 @@ function toolKindIcon(kind: ToolCallKind) {
     default:
       return <Wrench size={13} />;
   }
-}
-
-function compactSpeedLabel(speed: string, t: ReturnType<typeof useI18n>["t"]): string {
-  return formatSpeedLabel(speed, t).replace(/\s+\([^()]+\)$/, "");
 }
 
 const ToolCallItem: React.FC<{ call: ToolCallRecord }> = React.memo(({ call }) => {
@@ -110,9 +112,20 @@ interface TurnViewProps {
 
 const TurnView: React.FC<TurnViewProps> = React.memo(
   ({ turn, busy, allowDiff, canFork, canRevert, onFork, onRevert, onViewDiff }) => {
-    const { t } = useI18n();
+    const { locale, t } = useI18n();
     const customAgents = useStoreSelector((s) => s.customAgents);
+    const doctorItems = useStoreSelector((s) => s.doctorItems);
+    const discoveredModels = useStoreSelector((s) => s.discoveredModels);
+    const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
+    const needsModelFallback = !turn.modelId?.trim() && turn.reviewOfSeq == null;
+    const threadFallbackModelId = useStoreSelector((s) => {
+      if (!needsModelFallback) return null;
+      const th = s.threads.find((item) => item.threadId === turn.threadId);
+      if (!th || th.activeAgentId !== turn.agentId) return null;
+      return th.activeModelId?.trim() || null;
+    });
     const isRunning = turn.status === "running" || turn.status === "pending";
+    const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
     const hasThinking = Boolean(turn.reasoningText) || turn.planItems.length > 0;
     const [reasoningOpen, setReasoningOpen] = useState(
       isRunning && hasThinking && !turn.assistantText
@@ -134,6 +147,15 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     const reviewSeq = turn.reviewOfSeq;
     const from = turn.handoffFromAgentId;
     const agentMeta = getAgentMeta(turn.agentId, customAgents);
+
+    useEffect(() => {
+      if (!isRunning) return;
+      setLiveNowMs(Date.now());
+      const intervalId = window.setInterval(() => {
+        setLiveNowMs(Date.now());
+      }, 1000);
+      return () => window.clearInterval(intervalId);
+    }, [isRunning, turn.startedAt]);
 
     useEffect(() => {
       return () => {
@@ -243,13 +265,58 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     }, [busy, isRunning, turn.prompt, turn.threadId]);
 
     const timestampText = formatTurnTimestamp(turn.startedAt);
-    const costText = formatCost(turn.usage?.totalCostUsd);
+    const durationText = formatTurnDuration(
+      turn.startedAt,
+      isRunning ? null : turn.completedAt,
+      locale,
+      isRunning ? liveNowMs : undefined
+    );
+    const durationTooltip =
+      !isRunning && turn.completedAt
+        ? `${formatTurnTimestamp(turn.startedAt)} → ${formatTurnTimestamp(turn.completedAt)}`
+        : undefined;
+    const tokenStatsText = turn.usage
+      ? t("turnTokenStats", {
+          input: formatTokenMetric(turn.usage.inputTokens),
+          output: formatTokenMetric(turn.usage.outputTokens),
+          total: formatTokenMetric(
+            turn.usage.inputTokens + turn.usage.outputTokens
+          ),
+        })
+      : null;
+    const tokenStatsTooltip = turn.usage
+      ? formatTurnUsageTooltip(turn.usage, locale)
+      : undefined;
     const hasSnapshot = allowDiff && !!(turn.preSnapshotRef && turn.postSnapshotRef);
-    const headerMetaParts = [
-      turn.modelId || null,
-      turn.reasoningEffort ? t("turnReasoningMeta", { effort: turn.reasoningEffort }) : null,
-      turn.inferenceSpeed ? compactSpeedLabel(turn.inferenceSpeed, t) : null,
-    ].filter((part): part is string => Boolean(part));
+    const snapshotShortRef = (turn.postSnapshotRef ?? turn.preSnapshotRef ?? "").slice(-7);
+    const headerMeta = useMemo(
+      () =>
+        resolveTurnHeaderMeta(
+          turn,
+          doctorItems,
+          discoveredModels,
+          agentOverrides,
+          threadFallbackModelId
+            ? {
+                activeAgentId: turn.agentId,
+                activeModelId: threadFallbackModelId,
+              }
+            : null,
+          t
+        ),
+      [
+        turn.agentId,
+        turn.modelId,
+        turn.reasoningEffort,
+        turn.inferenceSpeed,
+        turn.reviewOfSeq,
+        doctorItems,
+        discoveredModels,
+        agentOverrides,
+        threadFallbackModelId,
+        t,
+      ]
+    );
 
     const completedPlans = turn.planItems.filter((p) => p.status === "completed").length;
     const runningTools = turn.toolCalls.filter((c) => c.status === "running");
@@ -357,9 +424,18 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                     </span>
                   )}
                 </div>
-                {headerMetaParts.length > 0 && (
-                  <div className="assistant-card-meta">
-                    {headerMetaParts.join(" · ")}
+                {headerMeta.parts.length > 0 && (
+                  <div className="assistant-card-meta" title={headerMeta.text}>
+                    {headerMeta.parts.map((part, idx) => (
+                      <span key={idx} className="assistant-card-meta-part">
+                        {idx > 0 && (
+                          <span className="assistant-card-meta-sep" aria-hidden="true">
+                            ·
+                          </span>
+                        )}
+                        <span className="assistant-card-meta-item">{part}</span>
+                      </span>
+                    ))}
                   </div>
                 )}
               </div>
@@ -497,76 +573,91 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
             {/* Running Indicator or Assistant Markdown Output */}
             {isRunning && !turn.assistantText ? (
               <div className="turn-working-indicator" role="status" aria-live="polite">
-                <span className="working-dots" aria-hidden="true">
-                  <span />
-                  <span />
-                  <span />
+                <span className="turn-working-label">
+                  <span className="working-dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  <span>{t("workingOnTask")}</span>
                 </span>
-                <span>{t("workingOnTask")}</span>
+                {durationText && (
+                  <span className="turn-live-elapsed" aria-live="off">
+                    {t("turnElapsed", { duration: durationText })}
+                  </span>
+                )}
               </div>
             ) : turn.assistantText ? (
               <MarkdownView content={turn.assistantText} streaming={isRunning} />
             ) : null}
 
+            {isRunning && turn.assistantText && (durationText || tokenStatsText) && (
+              <div className="turn-meta-bar is-live" role="status" aria-live="off">
+                <span className="turn-working-inline">
+                  <span className="working-dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  <span>{t("runningLabel")}</span>
+                </span>
+                <div className="turn-meta-stats">
+                  {durationText && (
+                    <span className="turn-meta-stat turn-meta-duration">
+                      {t("turnElapsed", { duration: durationText })}
+                    </span>
+                  )}
+                  {tokenStatsText && (
+                    <span
+                      className="turn-meta-stat turn-meta-tokens"
+                      title={tokenStatsTooltip}
+                    >
+                      {tokenStatsText}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
             {turn.status === "failed" && turn.errorMessage && (
               <div className="turn-error-banner">{turn.errorMessage}</div>
             )}
 
-            {/* Footer Metadata & Actions Bar (hidden while running) */}
+            {/* Footer Actions & Stats Bar (hidden while running) */}
             {!isRunning && (
               <div className="turn-meta-bar">
-                <div className="turn-meta-left">
-                  <span className="mono" style={{ fontWeight: 600 }}>
-                    #{turn.seq}
-                  </span>
-                  {reviewSeq == null && (
-                    <span
-                      className={`badge ${turn.contextMode === "native_resume" ? "badge-ok" : "badge-info"}`}
-                    >
-                      {turn.contextMode === "native_resume"
-                        ? t("nativeResume")
-                        : t("replayFolded")}
-                    </span>
-                  )}
-                  {turn.usage && (
-                    <span className="mono">
-                      {formatTokens(turn.usage.inputTokens)}↓ /{" "}
-                      {formatTokens(turn.usage.outputTokens)}↑
-                    </span>
-                  )}
-                  {costText && <span className="mono">{costText}</span>}
-                </div>
-
-                <div className="turn-meta-right">
+                <div className="turn-meta-actions">
                   {turn.assistantText && (
                     <button
                       type="button"
-                      className="btn btn-ghost btn-xs"
+                      className="btn btn-ghost btn-xs turn-meta-action-btn"
                       onClick={handleCopyAnswer}
                     >
-                      {copiedAnswer ? <Check size={12} /> : <Copy size={12} />}
-                      <span>{copiedAnswer ? t("copied") : t("copyCode")}</span>
+                      {copiedAnswer ? <Check size={13} /> : <Copy size={13} />}
+                      <span>{copiedAnswer ? t("copied") : t("copyReply")}</span>
                     </button>
                   )}
 
                   {hasSnapshot && (
                     <button
                       type="button"
-                      className="btn btn-ghost btn-xs mono"
-                      title={t("viewTurnDiff")}
+                      className="btn btn-ghost btn-xs turn-meta-action-btn"
+                      title={
+                        snapshotShortRef
+                          ? `${t("viewTurnDiff")} (${snapshotShortRef})`
+                          : t("viewTurnDiff")
+                      }
                       onClick={() => onViewDiff(turn.seq)}
                     >
-                      <FileDiff size={12} />
-                      <span>
-                        {(turn.postSnapshotRef ?? turn.preSnapshotRef ?? "").slice(-7)}
-                      </span>
+                      <FileDiff size={13} />
+                      <span>Diff</span>
                     </button>
                   )}
 
                   {reviewer && (
                     <button
                       type="button"
-                      className="btn btn-ghost btn-xs"
+                      className="btn btn-ghost btn-xs turn-meta-action-btn"
                       title={t(reviewAvailable ? "reviewBy" : "reviewUnavailable", {
                         agent: reviewerName,
                         seq: turn.seq,
@@ -579,18 +670,18 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                       }}
                     >
                       <ScanSearch size={13} />
-                      {t("review")}
+                      <span>{t("review")}</span>
                     </button>
                   )}
 
                   <button
                     type="button"
-                    className="btn btn-ghost btn-xs"
+                    className="btn btn-ghost btn-xs turn-meta-action-btn"
                     onClick={() => onFork(turn.seq)}
                     disabled={busy || isRunning || !canFork}
                     title={t(canFork ? "forkDetail" : "snapshotUnavailable")}
                   >
-                    <GitFork size={12} />
+                    <GitFork size={13} />
                     <span>{t("forkFromTurn")}</span>
                   </button>
 
@@ -618,7 +709,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                     ) : (
                       <button
                         type="button"
-                        className="btn btn-ghost btn-xs"
+                        className="btn btn-ghost btn-xs turn-meta-action-btn"
                         disabled={busy || isRunning || !canRevert}
                         onClick={() => {
                           setConfirmingReview(false);
@@ -626,11 +717,42 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                         }}
                         title={t(canRevert ? "revertToTurn" : "snapshotUnavailable")}
                       >
-                        <RotateCcw size={12} />
+                        <RotateCcw size={13} />
                         <span>{t("revertToTurn")}</span>
                       </button>
                     ))}
+
+                  {reviewSeq == null && (
+                    <span
+                      className={`turn-context-tag ${turn.contextMode === "native_resume" ? "is-native" : "is-replay"}`}
+                    >
+                      {turn.contextMode === "native_resume"
+                        ? t("nativeResume")
+                        : t("replayFolded")}
+                    </span>
+                  )}
                 </div>
+
+                {(durationText || tokenStatsText) && (
+                  <div className="turn-meta-stats">
+                    {durationText && (
+                      <span
+                        className="turn-meta-stat turn-meta-duration"
+                        title={durationTooltip}
+                      >
+                        {t("turnElapsed", { duration: durationText })}
+                      </span>
+                    )}
+                    {tokenStatsText && (
+                      <span
+                        className="turn-meta-stat turn-meta-tokens"
+                        title={tokenStatsTooltip}
+                      >
+                        {tokenStatsText}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 

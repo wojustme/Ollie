@@ -11,15 +11,31 @@ pub struct SessionBinding {
     pub workspace_root: String,
     pub epoch: i64,
     pub instructions: Option<String>,
+    pub has_model_override: bool,
+    pub has_effort_override: bool,
+    pub has_speed_override: bool,
 }
 
 impl OllieStore {
     pub fn bind_session(&self, b: &SessionBinding) -> OllieResult<()> {
         self.conn.lock().execute(
             "INSERT OR REPLACE INTO session_bindings
-             (thread_id, turn_id, agent_id, session_id, account_id, workspace_root, epoch, instructions)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![b.thread_id,b.turn_id,b.agent_id,b.session_id,b.account_id,b.workspace_root,b.epoch,b.instructions],
+             (thread_id, turn_id, agent_id, session_id, account_id, workspace_root, epoch, instructions,
+              has_model_override, has_effort_override, has_speed_override)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                b.thread_id,
+                b.turn_id,
+                b.agent_id,
+                b.session_id,
+                b.account_id,
+                b.workspace_root,
+                b.epoch,
+                b.instructions,
+                i64::from(b.has_model_override),
+                i64::from(b.has_effort_override),
+                i64::from(b.has_speed_override),
+            ],
         ).map_err(storage_err)?;
         Ok(())
     }
@@ -42,7 +58,8 @@ impl OllieStore {
     ) -> OllieResult<Option<(SessionBinding, i64)>> {
         self.conn.lock().query_row(
             "WITH tip AS (SELECT MAX(seq) AS seq FROM turns WHERE thread_id=?1)
-             SELECT b.turn_id,b.agent_id,b.session_id,b.account_id,b.workspace_root,b.epoch,b.instructions,tip.seq-t.seq
+             SELECT b.turn_id,b.agent_id,b.session_id,b.account_id,b.workspace_root,b.epoch,b.instructions,
+                    b.has_model_override,b.has_effort_override,b.has_speed_override,tip.seq-t.seq
              FROM session_bindings b JOIN turns t ON t.turn_id=b.turn_id
              JOIN threads th ON th.thread_id=b.thread_id CROSS JOIN tip
              WHERE b.thread_id=?1 AND (?2 IS NULL OR b.agent_id=?2)
@@ -53,13 +70,28 @@ impl OllieStore {
                     OR (t.seq<tip.seq AND NOT EXISTS(
                         SELECT 1 FROM turns u WHERE u.thread_id=b.thread_id AND u.seq>t.seq
                         AND u.review_of_seq IS NULL AND (u.agent_id=b.agent_id OR u.status!='completed'))))
-               AND (th.active_model_id IS NOT NULL OR t.model_id IS NULL)
-               AND (th.reasoning_effort IS NOT NULL OR t.reasoning_effort IS NULL)
-               AND (th.inference_speed IS NOT NULL OR t.inference_speed IS NULL)",
-            params![thread_id,agent_id,max_gap], |r| Ok((SessionBinding {
-                thread_id:thread_id.into(),turn_id:r.get(0)?,agent_id:r.get(1)?,
-                session_id:r.get(2)?,account_id:r.get(3)?,workspace_root:r.get(4)?,epoch:r.get(5)?,instructions:r.get(6)?
-            },r.get(7)?))
+               AND (th.active_model_id IS NOT NULL OR b.has_model_override=0)
+               AND (th.reasoning_effort IS NOT NULL OR b.has_effort_override=0)
+               AND (th.inference_speed IS NOT NULL OR b.has_speed_override=0)",
+            params![thread_id, agent_id, max_gap],
+            |r| {
+                Ok((
+                    SessionBinding {
+                        thread_id: thread_id.into(),
+                        turn_id: r.get(0)?,
+                        agent_id: r.get(1)?,
+                        session_id: r.get(2)?,
+                        account_id: r.get(3)?,
+                        workspace_root: r.get(4)?,
+                        epoch: r.get(5)?,
+                        instructions: r.get(6)?,
+                        has_model_override: r.get::<_, i64>(7)? != 0,
+                        has_effort_override: r.get::<_, i64>(8)? != 0,
+                        has_speed_override: r.get::<_, i64>(9)? != 0,
+                    },
+                    r.get(10)?,
+                ))
+            },
         ).optional().map_err(storage_err)
     }
 

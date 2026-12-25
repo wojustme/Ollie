@@ -3,15 +3,26 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { effectiveMode, modelWarmup, patchBudget } from "./ipc/performance.ts";
 import {
+  createTranslator,
   extractPlainTextSnippet,
+  formatTokenMetric,
+  formatTurnDuration,
   formatTurnNavCounter,
   formatTurnTimestamp,
+  formatTurnUsageTooltip,
 } from "./i18n/index.ts";
 import { PAGE_SIZE, seekPage, mergeLatestPage, mergeTurnPage } from "./ipc/history.ts";
 import { reviewerFor, reviewerForTurn, clearPreparing, handoffFrom, historyActions } from "./ipc/collaboration.ts";
 import { previewBackend } from "./ipc/preview.ts";
 import { createThreadUpdates, shouldApplyThreadUpdate } from "./ipc/threadUpdates.ts";
-import { getEffortsForModel, getSpeedsForModel, resolveModelTiers } from "./utils/agents.ts";
+import {
+  compactSpeedLabel,
+  getEffortsForModel,
+  getSpeedsForModel,
+  mergeTurnMetadata,
+  resolveModelTiers,
+  resolveTurnHeaderMeta,
+} from "./utils/agents.ts";
 import { updateMarkdownStream, clearMarkdownCache, renderMarkdownCached } from "./utils/markdown.ts";
 
 const page = (end) => Array.from({ length: PAGE_SIZE }, (_, i) => ({
@@ -582,4 +593,432 @@ test("extractPlainTextSnippet strips markdown fences, headings, tables, and emph
   assert.equal(truncated.length, 12);
   assert.ok(truncated.endsWith("…"));
   assert.equal(extractPlainTextSnippet("   \n  "), "");
+});
+
+test("formatTurnDuration formats sub-second, seconds, minutes, hours, live fallback, and invalid timestamps", () => {
+  const baseMs = Date.parse("2026-12-25T14:00:00.000Z");
+  const start = new Date(baseMs).toISOString();
+  const at = (deltaMs) => new Date(baseMs + deltaMs).toISOString();
+
+  // Missing or invalid timestamps
+  assert.equal(formatTurnDuration("", at(1000), "zh-CN"), null);
+  assert.equal(formatTurnDuration("not-a-date", at(1000), "zh-CN"), null);
+  assert.equal(formatTurnDuration(start, null, "zh-CN"), null);
+  assert.equal(formatTurnDuration(start, undefined, "en-US"), null);
+  assert.equal(formatTurnDuration(start, "bad-date", "zh-CN", baseMs + 5000), null);
+  assert.equal(formatTurnDuration(start, null, "zh-CN", Number.NaN), null);
+
+  // Sub-second & clamped negative durations
+  assert.equal(formatTurnDuration(start, at(-500), "zh-CN"), "< 1 秒");
+  assert.equal(formatTurnDuration(start, at(-500), "en-US"), "< 1s");
+  assert.equal(formatTurnDuration(start, at(0), "zh-CN"), "< 1 秒");
+  assert.equal(formatTurnDuration(start, at(99), "en-US"), "< 1s");
+  assert.equal(formatTurnDuration(start, at(100), "zh-CN"), "0.1 秒");
+  assert.equal(formatTurnDuration(start, at(450), "zh-CN"), "0.5 秒");
+  assert.equal(formatTurnDuration(start, at(450), "en-US"), "0.5s");
+  assert.equal(formatTurnDuration(start, at(960), "zh-CN"), "1 秒");
+  assert.equal(formatTurnDuration(start, at(960), "en-US"), "1s");
+
+  // 1s .. 59s
+  assert.equal(formatTurnDuration(start, at(1_000), "zh-CN"), "1 秒");
+  assert.equal(formatTurnDuration(start, at(1_000), "en-US"), "1s");
+  assert.equal(formatTurnDuration(start, at(18_000), "zh-CN"), "18 秒");
+  assert.equal(formatTurnDuration(start, at(18_000), "en-US"), "18s");
+  assert.equal(formatTurnDuration(start, at(59_999), "zh-CN"), "59 秒");
+  assert.equal(formatTurnDuration(start, at(59_999), "en-US"), "59s");
+
+  // 1m .. 59m 59s (exact screenshot match: 7 分 17 秒)
+  assert.equal(formatTurnDuration(start, at(60_000), "zh-CN"), "1 分");
+  assert.equal(formatTurnDuration(start, at(60_000), "en-US"), "1m");
+  assert.equal(formatTurnDuration(start, at(125_000), "zh-CN"), "2 分 5 秒");
+  assert.equal(formatTurnDuration(start, at(125_000), "en-US"), "2m 5s");
+  assert.equal(formatTurnDuration(start, at(437_000), "zh-CN"), "7 分 17 秒");
+  assert.equal(formatTurnDuration(start, at(437_000), "en-US"), "7m 17s");
+  assert.equal(formatTurnDuration(start, at(3_599_000), "zh-CN"), "59 分 59 秒");
+  assert.equal(formatTurnDuration(start, at(3_599_000), "en-US"), "59m 59s");
+
+  // >= 1h
+  assert.equal(formatTurnDuration(start, at(3_600_000), "zh-CN"), "1 小时");
+  assert.equal(formatTurnDuration(start, at(3_600_000), "en-US"), "1h");
+  assert.equal(formatTurnDuration(start, at(3_660_000), "zh-CN"), "1 小时 1 分");
+  assert.equal(formatTurnDuration(start, at(3_660_000), "en-US"), "1h 1m");
+  assert.equal(formatTurnDuration(start, at(3_605_000), "zh-CN"), "1 小时 0 分 5 秒");
+  assert.equal(formatTurnDuration(start, at(3_605_000), "en-US"), "1h 0m 5s");
+  assert.equal(formatTurnDuration(start, at(7_384_000), "zh-CN"), "2 小时 3 分 4 秒");
+  assert.equal(formatTurnDuration(start, at(7_384_000), "en-US"), "2h 3m 4s");
+
+  // Live fallback via nowMs when completedAt is null
+  assert.equal(formatTurnDuration(start, null, "zh-CN", baseMs + 437_000), "7 分 17 秒");
+  assert.equal(formatTurnDuration(start, undefined, "en-US", baseMs + 18_000), "18s");
+});
+
+test("formatTokenMetric and bilingual turn stats formatting match exact target presentation", () => {
+  // < 1000
+  assert.equal(formatTokenMetric(0), "0");
+  assert.equal(formatTokenMetric(-12), "0");
+  assert.equal(formatTokenMetric(Number.NaN), "0");
+  assert.equal(formatTokenMetric(420), "420");
+  assert.equal(formatTokenMetric(999), "999");
+
+  // 1_000 .. 999_999 (including target screenshot values & trailing-zero trimming)
+  assert.equal(formatTokenMetric(1_000), "1K");
+  assert.equal(formatTokenMetric(6_800), "6.8K");
+  assert.equal(formatTokenMetric(31_190), "31.19K");
+  assert.equal(formatTokenMetric(136_740), "136.74K");
+  assert.equal(formatTokenMetric(167_930), "167.93K");
+  assert.equal(formatTokenMetric(999_990), "999.99K");
+  assert.equal(formatTokenMetric(999_995), "1M");
+
+  // >= 1_000_000
+  assert.equal(formatTokenMetric(1_000_000), "1M");
+  assert.equal(formatTokenMetric(1_200_000), "1.2M");
+  assert.equal(formatTokenMetric(1_250_000), "1.25M");
+  assert.equal(formatTokenMetric(2_345_678), "2.35M");
+
+  // Exact target i18n strings & hover tooltips
+  const tZh = createTranslator("zh-CN");
+  const tEn = createTranslator("en-US");
+  assert.equal(tZh("turnElapsed", { duration: "7 分 17 秒" }), "耗时 7 分 17 秒");
+  assert.equal(tEn("turnElapsed", { duration: "7m 17s" }), "Elapsed 7m 17s");
+  assert.equal(
+    tZh("turnTokenStats", {
+      input: formatTokenMetric(136_740),
+      output: formatTokenMetric(31_190),
+      total: formatTokenMetric(136_740 + 31_190),
+    }),
+    "输入 136.74K · 输出 31.19K · 合计 167.93K tokens"
+  );
+  assert.equal(
+    tEn("turnTokenStats", {
+      input: formatTokenMetric(136_740),
+      output: formatTokenMetric(31_190),
+      total: formatTokenMetric(136_740 + 31_190),
+    }),
+    "In 136.74K · Out 31.19K · Total 167.93K tokens"
+  );
+
+  const fullUsage = {
+    inputTokens: 136_740,
+    outputTokens: 31_190,
+    cacheReadTokens: 84_200,
+    cacheWriteTokens: 6_400,
+    totalCostUsd: 0.2845,
+  };
+  assert.equal(
+    formatTurnUsageTooltip(fullUsage, "zh-CN"),
+    "输入：136,740 · 输出：31,190 · 合计：167,930 tokens · 缓存读取：84,200 · 缓存写入：6,400 · 费用：$0.2845"
+  );
+  assert.equal(
+    formatTurnUsageTooltip(fullUsage, "en-US"),
+    "Input: 136,740 · Output: 31,190 · Total: 167,930 tokens · Cache read: 84,200 · Cache write: 6,400 · Cost: $0.2845"
+  );
+
+  const bareUsage = {
+    inputTokens: 5_420,
+    outputTokens: 1_680,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalCostUsd: null,
+  };
+  assert.equal(
+    formatTurnUsageTooltip(bareUsage, "zh-CN"),
+    "输入：5,420 · 输出：1,680 · 合计：7,100 tokens"
+  );
+  assert.equal(
+    formatTurnUsageTooltip(bareUsage, "en-US"),
+    "Input: 5,420 · Output: 1,680 · Total: 7,100 tokens"
+  );
+});
+
+test("resolveTurnHeaderMeta displays model, reasoning effort, and speed across explicit and default turns in zh-CN and en-US", async () => {
+  const tZh = createTranslator("zh-CN");
+  const tEn = createTranslator("en-US");
+
+  // 1. Explicit 3-field Codex turns (standard, fast, priority alias, whitespace trimming)
+  const codexStandard = {
+    agentId: "codex",
+    modelId: "gpt-6.3-astra",
+    reasoningEffort: "xhigh",
+    inferenceSpeed: "standard",
+  };
+  assert.equal(
+    resolveTurnHeaderMeta(codexStandard, [], {}, undefined, null, tZh).text,
+    "gpt-6.3-astra · 推理 xhigh · 速度 标准"
+  );
+  assert.equal(
+    resolveTurnHeaderMeta(codexStandard, [], {}, undefined, null, tEn).text,
+    "gpt-6.3-astra · Reasoning xhigh · Speed Standard"
+  );
+
+  const codexFast = {
+    agentId: "codex",
+    modelId: " gpt-6.3-astra ",
+    reasoningEffort: " high ",
+    inferenceSpeed: "fast",
+  };
+  assert.equal(
+    resolveTurnHeaderMeta(codexFast, [], {}, undefined, null, tZh).text,
+    "gpt-6.3-astra · 推理 high · 速度 极速"
+  );
+  assert.equal(
+    resolveTurnHeaderMeta(codexFast, [], {}, undefined, null, tEn).text,
+    "gpt-6.3-astra · Reasoning high · Speed Fast"
+  );
+  assert.equal(compactSpeedLabel("priority", tZh), "极速");
+  assert.equal(compactSpeedLabel("priority", tEn), "Fast");
+
+  // 2. Codex turn with null/null/null (Image 1 default-settings scenario)
+  const codexAllNull = {
+    agentId: "codex",
+    modelId: null,
+    reasoningEffort: null,
+    inferenceSpeed: null,
+  };
+  // Builtin catalog fallback (default model gpt-6.1-sol with defaultEffort "low", speeds supported)
+  const builtinZh = resolveTurnHeaderMeta(codexAllNull, [], {}, undefined, null, tZh);
+  const builtinEn = resolveTurnHeaderMeta(codexAllNull, [], {}, undefined, null, tEn);
+  assert.deepEqual(builtinZh.parts, ["gpt-6.1-sol", "推理 low", "速度 默认"]);
+  assert.equal(builtinZh.text, "gpt-6.1-sol · 推理 low · 速度 默认");
+  assert.equal(builtinEn.text, "gpt-6.1-sol · Reasoning low · Speed default");
+
+  // Live discovered catalog with explicit defaultEffort
+  const liveModels = {
+    codex: [
+      {
+        id: "gpt-6.3-astra",
+        displayName: "GPT-6.3 Astra",
+        contextWindow: 256_000,
+        isDefault: true,
+        supportedEfforts: ["low", "medium", "high", "xhigh"],
+        defaultEffort: "xhigh",
+        supportedSpeeds: ["standard", "fast"],
+      },
+    ],
+  };
+  assert.equal(
+    resolveTurnHeaderMeta(codexAllNull, [], liveModels, undefined, null, tZh).text,
+    "gpt-6.3-astra · 推理 xhigh · 速度 默认"
+  );
+  assert.equal(
+    resolveTurnHeaderMeta(codexAllNull, [], liveModels, undefined, null, tEn).text,
+    "gpt-6.3-astra · Reasoning xhigh · Speed default"
+  );
+
+  // Doctor catalog without per-model defaultEffort falls back to "推理 默认" / "Reasoning default"
+  const doctorItems = await previewBackend.runAgentDoctor();
+  assert.equal(
+    resolveTurnHeaderMeta(codexAllNull, doctorItems, {}, undefined, null, tZh).text,
+    "gpt-5.3-codex · 推理 默认 · 速度 默认"
+  );
+  assert.equal(
+    resolveTurnHeaderMeta(codexAllNull, doctorItems, {}, undefined, null, tEn).text,
+    "gpt-5.3-codex · Reasoning default · Speed default"
+  );
+
+  // Thread fallback applies ONLY when activeAgentId matches and turn is not a peer review
+  assert.equal(
+    resolveTurnHeaderMeta(
+      codexAllNull,
+      [],
+      {},
+      undefined,
+      { activeAgentId: "codex", activeModelId: "gpt-6-astra" },
+      tZh
+    ).text,
+    "gpt-6-astra · 推理 medium · 速度 默认"
+  );
+  assert.equal(
+    resolveTurnHeaderMeta(
+      codexAllNull,
+      [],
+      {},
+      undefined,
+      { activeAgentId: "claude", activeModelId: "claude-opus-4-6" },
+      tZh
+    ).text,
+    "gpt-6.1-sol · 推理 low · 速度 默认"
+  );
+  assert.equal(
+    resolveTurnHeaderMeta(
+      { ...codexAllNull, reviewOfSeq: 1 },
+      [],
+      {},
+      undefined,
+      { activeAgentId: "codex", activeModelId: "gpt-6-astra" },
+      tZh
+    ).text,
+    "gpt-6.1-sol · 推理 low · 速度 默认"
+  );
+
+  // 3. Claude turns (no speed tiers -> 2 clean parts)
+  const claudeExplicit = {
+    agentId: "claude",
+    modelId: "claude-sonnet-4-6",
+    reasoningEffort: "high",
+    inferenceSpeed: null,
+  };
+  assert.equal(
+    resolveTurnHeaderMeta(claudeExplicit, [], {}, undefined, null, tZh).text,
+    "claude-sonnet-4-6 · 推理 high"
+  );
+  assert.equal(
+    resolveTurnHeaderMeta(claudeExplicit, [], {}, undefined, null, tEn).text,
+    "claude-sonnet-4-6 · Reasoning high"
+  );
+  const claudeNull = {
+    agentId: "claude",
+    modelId: null,
+    reasoningEffort: null,
+    inferenceSpeed: null,
+  };
+  assert.equal(
+    resolveTurnHeaderMeta(claudeNull, [], {}, undefined, null, tZh).text,
+    "claude-sonnet-4-6 · 推理 medium"
+  );
+  assert.equal(
+    resolveTurnHeaderMeta(claudeNull, [], {}, undefined, null, tEn).text,
+    "claude-sonnet-4-6 · Reasoning medium"
+  );
+
+  // 4. Antigravity turns (normal model + effort-less orchestrator model)
+  const agExplicit = {
+    agentId: "antigravity",
+    modelId: "gemini-4-neon",
+    reasoningEffort: "xhigh",
+    inferenceSpeed: null,
+  };
+  assert.equal(
+    resolveTurnHeaderMeta(agExplicit, [], {}, undefined, null, tZh).text,
+    "gemini-4-neon · 推理 xhigh"
+  );
+  assert.equal(
+    resolveTurnHeaderMeta(agExplicit, [], {}, undefined, null, tEn).text,
+    "gemini-4-neon · Reasoning xhigh"
+  );
+  assert.equal(
+    resolveTurnHeaderMeta(
+      { agentId: "antigravity", modelId: null, reasoningEffort: null, inferenceSpeed: null },
+      [],
+      {},
+      undefined,
+      null,
+      tZh
+    ).text,
+    "gemini-4-neon · 推理 high"
+  );
+  const agOrchestrator = resolveTurnHeaderMeta(
+    {
+      agentId: "antigravity",
+      modelId: "gemini-pro-orchestrator-neon",
+      reasoningEffort: null,
+      inferenceSpeed: null,
+    },
+    [],
+    {},
+    undefined,
+    null,
+    tEn
+  );
+  assert.deepEqual(agOrchestrator.parts, ["gemini-pro-orchestrator-neon"]);
+  assert.equal(agOrchestrator.effortLabel, null);
+  assert.equal(agOrchestrator.speedLabel, null);
+
+  // 5. Unknown custom agent with empty catalog falls back cleanly to modelDefault + default effort
+  assert.equal(
+    resolveTurnHeaderMeta(
+      { agentId: "custom-acp", modelId: null, reasoningEffort: null, inferenceSpeed: null },
+      [],
+      {},
+      undefined,
+      null,
+      tZh
+    ).text,
+    "默认模型 · 推理 默认"
+  );
+  assert.equal(
+    resolveTurnHeaderMeta(
+      { agentId: "custom-acp", modelId: null, reasoningEffort: null, inferenceSpeed: null },
+      [],
+      {},
+      undefined,
+      null,
+      tEn
+    ).text,
+    "Default model · Reasoning default"
+  );
+
+  // 6. Preview data exercises both explicit 3-field Codex turns and null/null/null default turns
+  const weatherTurns = await previewBackend.listTurns("thr_direct_weather");
+  const explicitPreview = weatherTurns.find(
+    (t) => t.agentId === "codex" && t.modelId && t.reasoningEffort && t.inferenceSpeed
+  );
+  const defaultPreview = weatherTurns.find(
+    (t) =>
+      t.agentId === "codex" &&
+      t.modelId === null &&
+      t.reasoningEffort === null &&
+      t.inferenceSpeed === null
+  );
+  assert.ok(explicitPreview, "preview includes explicit 3-field Codex turn");
+  assert.ok(defaultPreview, "preview includes null/null/null default Codex turn");
+  assert.equal(
+    resolveTurnHeaderMeta(explicitPreview, doctorItems, {}, undefined, null, tZh).text,
+    "gpt-5.3-codex · 推理 xhigh · 速度 标准"
+  );
+  assert.equal(
+    resolveTurnHeaderMeta(defaultPreview, doctorItems, {}, undefined, null, tZh).text,
+    "gpt-5.3-codex · 推理 默认 · 速度 默认"
+  );
+});
+
+test("mergeTurnMetadata applies incremental turn_metadata_updated patches without clobbering existing fields", () => {
+  const initial = {
+    agentId: "codex",
+    modelId: null,
+    reasoningEffort: null,
+    inferenceSpeed: null,
+  };
+
+  // Empty / whitespace-only patch is a referential no-op
+  assert.equal(
+    mergeTurnMetadata(initial, { modelId: "  ", reasoningEffort: null, inferenceSpeed: undefined }),
+    initial
+  );
+
+  // First event supplies model + effort
+  const step1 = mergeTurnMetadata(initial, {
+    modelId: " gpt-6.3-astra ",
+    reasoningEffort: "xhigh",
+    inferenceSpeed: null,
+  });
+  assert.notEqual(step1, initial);
+  assert.deepEqual(step1, {
+    agentId: "codex",
+    modelId: "gpt-6.3-astra",
+    reasoningEffort: "xhigh",
+    inferenceSpeed: null,
+  });
+
+  // Second event fills speed while preserving model + effort
+  const step2 = mergeTurnMetadata(step1, {
+    modelId: null,
+    reasoningEffort: "",
+    inferenceSpeed: "standard",
+  });
+  assert.deepEqual(step2, {
+    agentId: "codex",
+    modelId: "gpt-6.3-astra",
+    reasoningEffort: "xhigh",
+    inferenceSpeed: "standard",
+  });
+
+  // Redundant identical event returns same reference
+  assert.equal(
+    mergeTurnMetadata(step2, {
+      modelId: "gpt-6.3-astra",
+      reasoningEffort: "xhigh",
+      inferenceSpeed: "standard",
+    }),
+    step2
+  );
 });

@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { AppSettings } from "../ipc/types";
+import type { AppSettings, TokenUsage } from "../ipc/types";
 
 export type Locale = AppSettings["locale"];
 
@@ -95,6 +95,9 @@ const enUS = {
   userSpeaker: "You",
   reEdit: "Re-edit",
   turnReasoningMeta: "Reasoning {effort}",
+  turnReasoningDefault: "Reasoning default",
+  turnSpeedMeta: "Speed {speed}",
+  turnSpeedDefault: "Speed default",
   turnStatusRunning: "Running",
   turnStatusCompleted: "Completed",
   turnStatusCancelled: "Cancelled",
@@ -132,7 +135,14 @@ const enUS = {
   runningLabel: "Running…",
   viewTurnDiff: "View turn diff",
   copyCode: "Copy",
+  copyReply: "Copy reply",
   copied: "Copied",
+  turnElapsed: "Elapsed {duration}",
+  turnTokenStats: "In {input} · Out {output} · Total {total} tokens",
+  turnStatsTooltip: "Input: {input} · Output: {output} · Total: {total} tokens{cache}{cost}",
+  turnStatsTooltipCacheRead: " · Cache read: {count}",
+  turnStatsTooltipCacheWrite: " · Cache write: {count}",
+  turnStatsTooltipCost: " · Cost: {cost}",
   // Composer
   composerPlaceholder: "Describe your task, reference a folder, or attach files…",
   chatConfig: "Chat settings",
@@ -570,6 +580,9 @@ const zhCN: Dictionary = {
   userSpeaker: "你",
   reEdit: "重编辑",
   turnReasoningMeta: "推理 {effort}",
+  turnReasoningDefault: "推理 默认",
+  turnSpeedMeta: "速度 {speed}",
+  turnSpeedDefault: "速度 默认",
   turnStatusRunning: "执行中",
   turnStatusCompleted: "已完成",
   turnStatusCancelled: "已取消",
@@ -607,7 +620,14 @@ const zhCN: Dictionary = {
   runningLabel: "执行中…",
   viewTurnDiff: "查看本轮变更",
   copyCode: "复制",
+  copyReply: "复制回复",
   copied: "已复制",
+  turnElapsed: "耗时 {duration}",
+  turnTokenStats: "输入 {input} · 输出 {output} · 合计 {total} tokens",
+  turnStatsTooltip: "输入：{input} · 输出：{output} · 合计：{total} tokens{cache}{cost}",
+  turnStatsTooltipCacheRead: " · 缓存读取：{count}",
+  turnStatsTooltipCacheWrite: " · 缓存写入：{count}",
+  turnStatsTooltipCost: " · 费用：{cost}",
   // Composer
   composerPlaceholder: "描述任务，引用文件夹或添加附件…",
   chatConfig: "对话配置",
@@ -989,6 +1009,114 @@ export function formatTokens(count: number): string {
   if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
   if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
   return String(count);
+}
+
+function trimMetricDecimal(value: number): string {
+  return value.toFixed(2).replace(/(\.\d*?[1-9])0+|\.0+$/, "$1");
+}
+
+export function formatTokenMetric(tokens: number): string {
+  const safe = Number.isFinite(tokens) ? Math.max(0, Math.round(tokens)) : 0;
+  if (safe < 1_000) return String(safe);
+  if (safe < 1_000_000) {
+    const inK = safe / 1_000;
+    if (Number(inK.toFixed(2)) >= 1_000) {
+      return "1M";
+    }
+    return `${trimMetricDecimal(inK)}K`;
+  }
+  return `${trimMetricDecimal(safe / 1_000_000)}M`;
+}
+
+export function formatTurnDuration(
+  startedAt: string,
+  completedAt: string | null | undefined,
+  locale: Locale,
+  nowMs?: number
+): string | null {
+  if (!startedAt) return null;
+  const startMs = Date.parse(startedAt);
+  if (Number.isNaN(startMs)) return null;
+
+  let endMs: number;
+  if (completedAt != null && completedAt !== "") {
+    endMs = Date.parse(completedAt);
+    if (Number.isNaN(endMs)) return null;
+  } else if (typeof nowMs === "number" && Number.isFinite(nowMs)) {
+    endMs = nowMs;
+  } else {
+    return null;
+  }
+
+  const ms = Math.max(0, endMs - startMs);
+  const isZh = locale === "zh-CN";
+
+  if (ms < 100) {
+    return isZh ? "< 1 秒" : "< 1s";
+  }
+  if (ms < 1000) {
+    const subSec = Math.max(0.1, Math.round(ms / 100) / 10);
+    if (subSec >= 1) {
+      return isZh ? "1 秒" : "1s";
+    }
+    return isZh ? `${subSec.toFixed(1)} 秒` : `${subSec.toFixed(1)}s`;
+  }
+
+  const totalSecs = Math.floor(ms / 1000);
+  if (totalSecs < 60) {
+    return isZh ? `${totalSecs} 秒` : `${totalSecs}s`;
+  }
+
+  if (totalSecs < 3600) {
+    const mins = Math.floor(totalSecs / 60);
+    const remSecs = totalSecs % 60;
+    if (isZh) {
+      return remSecs > 0 ? `${mins} 分 ${remSecs} 秒` : `${mins} 分`;
+    }
+    return remSecs > 0 ? `${mins}m ${remSecs}s` : `${mins}m`;
+  }
+
+  const hrs = Math.floor(totalSecs / 3600);
+  const remMins = Math.floor((totalSecs % 3600) / 60);
+  const remSecs = totalSecs % 60;
+  if (isZh) {
+    if (remSecs > 0) return `${hrs} 小时 ${remMins} 分 ${remSecs} 秒`;
+    if (remMins > 0) return `${hrs} 小时 ${remMins} 分`;
+    return `${hrs} 小时`;
+  }
+  if (remSecs > 0) return `${hrs}h ${remMins}m ${remSecs}s`;
+  if (remMins > 0) return `${hrs}h ${remMins}m`;
+  return `${hrs}h`;
+}
+
+export function formatTurnUsageTooltip(usage: TokenUsage, locale: Locale): string {
+  const t = createTranslator(locale);
+  const safeInt = (n: number) => (Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0);
+  const fmtInt = (n: number) => n.toLocaleString("en-US");
+  const input = safeInt(usage.inputTokens);
+  const output = safeInt(usage.outputTokens);
+  const total = input + output;
+  const cacheRead = safeInt(usage.cacheReadTokens);
+  const cacheWrite = safeInt(usage.cacheWriteTokens);
+
+  const cacheParts: string[] = [];
+  if (cacheRead > 0) {
+    cacheParts.push(t("turnStatsTooltipCacheRead", { count: fmtInt(cacheRead) }));
+  }
+  if (cacheWrite > 0) {
+    cacheParts.push(t("turnStatsTooltipCacheWrite", { count: fmtInt(cacheWrite) }));
+  }
+
+  const costText = formatCost(usage.totalCostUsd);
+  const cost = costText ? t("turnStatsTooltipCost", { cost: costText }) : "";
+
+  return t("turnStatsTooltip", {
+    input: fmtInt(input),
+    output: fmtInt(output),
+    total: fmtInt(total),
+    cache: cacheParts.join(""),
+    cost,
+  });
 }
 
 export function formatCost(usd: number | null | undefined): string | null {

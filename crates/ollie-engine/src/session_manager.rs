@@ -84,6 +84,9 @@ impl SessionPlan {
                 workspace_root: root,
                 epoch: thread.history_epoch,
                 instructions,
+                has_model_override: thread.active_model_id.is_some(),
+                has_effort_override: thread.reasoning_effort.is_some(),
+                has_speed_override: thread.inference_speed.is_some(),
             },
         })
     }

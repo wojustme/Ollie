@@ -1084,3 +1084,240 @@ for line in sys.stdin:
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn forward_events_emits_turn_metadata_updated_immediately() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    engine.set_window_focused(false);
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tx.send(AgentRuntimeEvent::MetadataResolved {
+        model_id: Some("gpt-6.1-sol".into()),
+        reasoning_effort: Some("high".into()),
+        inference_speed: Some("fast".into()),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    engine.forward_events("thr_meta", "turn_meta", rx).await;
+
+    let events = bridge.events.lock();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        EngineEvent::TurnMetadataUpdated {
+            thread_id,
+            turn_id,
+            model_id: Some(m),
+            reasoning_effort: Some(e),
+            inference_speed: Some(s),
+        } if thread_id == "thr_meta"
+            && turn_id == "turn_meta"
+            && m == "gpt-6.1-sol"
+            && e == "high"
+            && s == "fast"
+    ));
+}
+
+#[tokio::test]
+async fn send_message_emits_live_metadata_and_backfills_persisted_turn() {
+    let (tmp, engine, bridge) = make_test_engine();
+    let Some(py) = ["python3", "python"]
+        .into_iter()
+        .find(|x| which::which(x).is_ok())
+    else {
+        return;
+    };
+    let script = tmp.path().join("mock_codex_engine_meta.py");
+    fs::write(
+        &script,
+        r#"
+import json, sys
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}), flush=True)
+    elif method == "model/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"data": [{"id": "gpt-6.1-sol", "isDefault": True}]}}), flush=True)
+    elif method == "thread/start":
+        model = params.get("model") or "gpt-6.1-sol"
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": "codex-eng-1"}, "model": model, "reasoningEffort": "medium", "serviceTier": "priority"}}), flush=True)
+    elif method == "thread/resume":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": params["threadId"]}, "model": "gpt-6.1-sol", "reasoningEffort": "medium", "serviceTier": "priority"}}), flush=True)
+    elif method == "config/read":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "unsupported"}}), flush=True)
+    elif method == "turn/start":
+        tid = params["threadId"]
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": "t-1"}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": "t-1", "delta": "done"}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": "t-1", "status": "completed"}}}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    engine
+        .upsert_custom_agent(CustomAgentConfig {
+            agent_id: "mock-codex-eng".into(),
+            display_name: "Mock Codex Engine".into(),
+            command: vec![py.into(), script.to_string_lossy().into_owned()],
+            protocol: ollie_core::AgentProtocolKind::CodexAppServer,
+            env_allowlist: vec![],
+            enabled: true,
+            created_at: now_rfc3339(),
+        })
+        .unwrap();
+
+    let thread = engine
+        .create_thread(CreateThreadInput {
+            project_id: None,
+            agent_id: Some("mock-codex-eng".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(thread.active_model_id.is_none());
+    assert!(thread.reasoning_effort.is_none());
+    assert!(thread.inference_speed.is_none());
+
+    // Turn 1: all settings left at None (CLI default) -> live TurnMetadataUpdated + persisted backfill.
+    let started = engine
+        .send_message(SendMessageInput {
+            thread_id: thread.thread_id.clone(),
+            prompt: "Resolve defaults".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(started.model_id.is_none());
+    assert!(started.reasoning_effort.is_none());
+    assert!(started.inference_speed.is_none());
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while engine.running_turns.lock().contains_key(&thread.thread_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let persisted = engine.store.get_turn(&started.turn_id).unwrap();
+    assert_eq!(persisted.status, TurnStatus::Completed);
+    assert_eq!(persisted.model_id.as_deref(), Some("gpt-6.1-sol"));
+    assert_eq!(persisted.reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(persisted.inference_speed.as_deref(), Some("fast"));
+
+    {
+        let events = bridge.events.lock();
+        let meta_pos = events
+            .iter()
+            .position(|ev| {
+                matches!(
+                    ev,
+                    EngineEvent::TurnMetadataUpdated {
+                        thread_id,
+                        turn_id,
+                        model_id: Some(m),
+                        reasoning_effort: Some(e),
+                        inference_speed: Some(s),
+                    } if thread_id == &thread.thread_id
+                        && turn_id == &started.turn_id
+                        && m == "gpt-6.1-sol"
+                        && e == "medium"
+                        && s == "fast"
+                )
+            })
+            .expect("live TurnMetadataUpdated emitted");
+        let finished_pos = events
+            .iter()
+            .position(|ev| {
+                matches!(
+                    ev,
+                    EngineEvent::TurnFinished { turn }
+                        if turn.turn_id == started.turn_id
+                            && turn.model_id.as_deref() == Some("gpt-6.1-sol")
+                            && turn.reasoning_effort.as_deref() == Some("medium")
+                            && turn.inference_speed.as_deref() == Some("fast")
+                )
+            })
+            .expect("TurnFinished emitted with backfilled metadata");
+        assert!(meta_pos < finished_pos);
+    }
+
+    // Turn 2: explicit settings must be preserved, not overwritten.
+    let started2 = engine
+        .send_message(SendMessageInput {
+            thread_id: thread.thread_id.clone(),
+            prompt: "Explicit overrides".into(),
+            model_id: Some(Some("gpt-6-astra".into())),
+            reasoning_effort: Some(Some("low".into())),
+            inference_speed: Some(Some("standard".into())),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while engine.running_turns.lock().contains_key(&thread.thread_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let persisted2 = engine.store.get_turn(&started2.turn_id).unwrap();
+    assert_eq!(persisted2.status, TurnStatus::Completed);
+    assert_eq!(persisted2.model_id.as_deref(), Some("gpt-6-astra"));
+    assert_eq!(persisted2.reasoning_effort.as_deref(), Some("low"));
+    assert_eq!(persisted2.inference_speed.as_deref(), Some("standard"));
+
+    // Turn 3: clearing explicit overrides back to CLI default (None) must replay
+    // so stale remote CLI overrides are not carried forward, then Turn 4 resumes natively
+    // even though Turn 3 persisted backfilled resolved metadata!
+    let started3 = engine
+        .send_message(SendMessageInput {
+            thread_id: thread.thread_id.clone(),
+            prompt: "Clear overrides".into(),
+            model_id: Some(None),
+            reasoning_effort: Some(None),
+            inference_speed: Some(None),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while engine.running_turns.lock().contains_key(&thread.thread_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let persisted3 = engine.store.get_turn(&started3.turn_id).unwrap();
+    assert_eq!(persisted3.status, TurnStatus::Completed);
+    assert_eq!(persisted3.context_mode, ollie_core::ContextExecutionMode::ReplayFolded);
+    assert_eq!(persisted3.model_id.as_deref(), Some("gpt-6.1-sol"));
+    assert_eq!(persisted3.reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(persisted3.inference_speed.as_deref(), Some("fast"));
+
+    let started4 = engine
+        .send_message(SendMessageInput {
+            thread_id: thread.thread_id.clone(),
+            prompt: "Follow up on CLI defaults".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while engine.running_turns.lock().contains_key(&thread.thread_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let persisted4 = engine.store.get_turn(&started4.turn_id).unwrap();
+    assert_eq!(persisted4.status, TurnStatus::Completed);
+    assert_eq!(persisted4.context_mode, ollie_core::ContextExecutionMode::NativeResume);
+
+    engine.shutdown().await;
+}

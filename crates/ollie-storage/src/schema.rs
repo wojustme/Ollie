@@ -311,6 +311,25 @@ CREATE INDEX IF NOT EXISTS idx_threads_project_updated
     ON threads(project_id, pinned DESC, updated_at DESC);
 "#;
 
+const SCHEMA_V6_SQL: &str = r#"
+ALTER TABLE session_bindings ADD COLUMN has_model_override INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session_bindings ADD COLUMN has_effort_override INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE session_bindings ADD COLUMN has_speed_override INTEGER NOT NULL DEFAULT 0;
+UPDATE session_bindings
+SET has_model_override = COALESCE(
+        (SELECT CASE WHEN model_id IS NOT NULL THEN 1 ELSE 0 END FROM turns WHERE turns.turn_id = session_bindings.turn_id),
+        0
+    ),
+    has_effort_override = COALESCE(
+        (SELECT CASE WHEN reasoning_effort IS NOT NULL THEN 1 ELSE 0 END FROM turns WHERE turns.turn_id = session_bindings.turn_id),
+        0
+    ),
+    has_speed_override = COALESCE(
+        (SELECT CASE WHEN inference_speed IS NOT NULL THEN 1 ELSE 0 END FROM turns WHERE turns.turn_id = session_bindings.turn_id),
+        0
+    );
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -330,6 +349,7 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         (3, "native_session_binding", SCHEMA_V3_SQL, false),
         (4, "peer_review_and_agent_sessions", SCHEMA_V4_SQL, false),
         (5, "nullable_thread_project_id", SCHEMA_V5_SQL, true),
+        (6, "session_binding_override_flags", SCHEMA_V6_SQL, false),
     ];
 
     for &(version, name, sql, disable_foreign_keys) in migrations {
@@ -564,7 +584,8 @@ fn v4_to_v5_allows_projectless_threads_and_preserves_fks() {
             VALUES ('t_direct',NULL,'Direct Chat','idle','codex','supervised','now','now');
         INSERT INTO turns(turn_id,thread_id,seq,agent_id,execution_mode,prompt,status,context_mode,started_at)
             VALUES ('u_direct','t_direct',1,'codex','supervised','hi','completed','native_resume','now');
-        INSERT INTO session_bindings VALUES('t_direct','u_direct','codex','sess_direct',NULL,'/tmp/chat',0,NULL);
+        INSERT INTO session_bindings(thread_id,turn_id,agent_id,session_id,account_id,workspace_root,epoch,instructions)
+            VALUES('t_direct','u_direct','codex','sess_direct',NULL,'/tmp/chat',0,NULL);
         INSERT INTO approvals(approval_id,short_code,thread_id,turn_id,agent_id,tool_name,risk_level,target_summary,detail_json,status,created_at)
             VALUES ('a_direct','C3D4','t_direct','u_direct','codex','bash','low','pwd','{}','pending','now');
         ",
@@ -618,4 +639,67 @@ fn v4_to_v5_allows_projectless_threads_and_preserves_fks() {
         db.query_row("SELECT count(*) FROM approvals WHERE thread_id='t_direct'", [], |r| r.get::<_, i64>(0)).unwrap(),
         0
     );
+}
+
+#[test]
+fn v5_to_v6_backfills_session_binding_override_flags() {
+    let mut db = Connection::open_in_memory().unwrap();
+    apply_pragmas(&db).unwrap();
+    for schema in [
+        SCHEMA_V1_SQL,
+        SCHEMA_V2_SQL,
+        SCHEMA_V3_SQL,
+        SCHEMA_V4_SQL,
+        SCHEMA_V5_SQL,
+    ] {
+        db.execute_batch(schema).unwrap();
+    }
+    db.execute_batch(
+        "
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+        INSERT INTO schema_migrations VALUES
+            (1, 'initial_schema', 'now'),
+            (2, 'add_effort_and_speed_columns', 'now'),
+            (3, 'native_session_binding', 'now'),
+            (4, 'peer_review_and_agent_sessions', 'now'),
+            (5, 'nullable_thread_project_id', 'now');
+
+        INSERT INTO threads(thread_id,project_id,title,status,active_agent_id,active_model_id,reasoning_effort,inference_speed,execution_mode,native_session_id,native_session_agent_id,created_at,updated_at)
+            VALUES ('t_override',NULL,'With Overrides','idle','codex','o3','high','fast','supervised','s_override','codex','now','now');
+        INSERT INTO turns(turn_id,thread_id,seq,agent_id,model_id,reasoning_effort,inference_speed,execution_mode,prompt,status,context_mode,started_at)
+            VALUES ('u_override','t_override',1,'codex','o3','high','fast','supervised','hi','completed','replay_folded','now');
+        INSERT INTO session_bindings VALUES('t_override','u_override','codex','s_override',NULL,'/tmp/a',0,NULL);
+
+        INSERT INTO threads(thread_id,project_id,title,status,active_agent_id,active_model_id,reasoning_effort,inference_speed,execution_mode,native_session_id,native_session_agent_id,created_at,updated_at)
+            VALUES ('t_default',NULL,'CLI Default','idle','codex',NULL,NULL,NULL,'supervised','s_default','codex','now','now');
+        INSERT INTO turns(turn_id,thread_id,seq,agent_id,model_id,reasoning_effort,inference_speed,execution_mode,prompt,status,context_mode,started_at)
+            VALUES ('u_default','t_default',1,'codex',NULL,NULL,NULL,'supervised','hi','completed','replay_folded','now');
+        INSERT INTO session_bindings VALUES('t_default','u_default','codex','s_default',NULL,'/tmp/b',0,NULL);
+
+        INSERT INTO threads(thread_id,project_id,title,status,active_agent_id,active_model_id,reasoning_effort,inference_speed,execution_mode,native_session_id,native_session_agent_id,created_at,updated_at)
+            VALUES ('t_partial',NULL,'Partial','idle','claude','claude-sonnet-4-6',NULL,'standard','supervised','s_partial','claude','now','now');
+        INSERT INTO turns(turn_id,thread_id,seq,agent_id,model_id,reasoning_effort,inference_speed,execution_mode,prompt,status,context_mode,started_at)
+            VALUES ('u_partial','t_partial',1,'claude','claude-sonnet-4-6',NULL,'standard','supervised','hi','completed','replay_folded','now');
+        INSERT INTO session_bindings VALUES('t_partial','u_partial','claude','s_partial',NULL,'/tmp/c',0,NULL);
+        ",
+    )
+    .unwrap();
+
+    // Run twice to confirm idempotency.
+    run_migrations(&mut db).unwrap();
+    run_migrations(&mut db).unwrap();
+
+    let flags = |tid: &str| -> (i64, i64, i64) {
+        db.query_row(
+            "SELECT has_model_override, has_effort_override, has_speed_override
+             FROM session_bindings WHERE thread_id = ?1",
+            [tid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+
+    assert_eq!(flags("t_override"), (1, 1, 1));
+    assert_eq!(flags("t_default"), (0, 0, 0));
+    assert_eq!(flags("t_partial"), (1, 0, 1));
 }

@@ -116,6 +116,9 @@ interface PreviewDb {
 }
 
 function createInitialDb(): PreviewDb {
+  const baseNow = Date.now();
+  const isoAt = (offsetMs = 0) => new Date(baseNow + offsetMs).toISOString();
+
   const proj1: ProjectRecord = {
     projectId: "proj_ollie",
     name: "ollie-desktop",
@@ -128,8 +131,8 @@ function createInitialDb(): PreviewDb {
     maxExecutionMode: "accept_edits",
     worktreePolicy: "isolated_worktree",
     systemPrompt: "Prefer clean Rust and strict TypeScript with zero warnings.",
-    createdAt: nowIso(-86400_000 * 5),
-    updatedAt: nowIso(-180_000),
+    createdAt: isoAt(-86400_000 * 5),
+    updatedAt: isoAt(-180_000),
   };
 
   const proj2: ProjectRecord = {
@@ -176,8 +179,9 @@ function createInitialDb(): PreviewDb {
     title: "新加坡未来6天天气预报",
     status: "idle",
     activeAgentId: "codex",
-    activeModelId: "gpt-5.3-codex",
-    reasoningEffort: "xhigh",
+    activeModelId: null,
+    reasoningEffort: null,
+    inferenceSpeed: null,
     executionMode: "supervised",
     nativeSessionId: "sess_codex_weather_4d9",
     nativeSessionAgentId: "codex",
@@ -200,6 +204,7 @@ function createInitialDb(): PreviewDb {
     activeAgentId: "codex",
     activeModelId: "gpt-5.3-codex",
     reasoningEffort: "xhigh",
+    inferenceSpeed: "fast",
     executionMode: "supervised",
     nativeSessionId: "sess_codex_live_8c2",
     nativeSessionAgentId: "codex",
@@ -222,6 +227,7 @@ function createInitialDb(): PreviewDb {
     activeAgentId: "codex",
     activeModelId: "gpt-5.3-codex",
     reasoningEffort: "high",
+    inferenceSpeed: "fast",
     executionMode: "supervised",
     nativeSessionId: "sess_codex_91a8",
     nativeSessionAgentId: "codex",
@@ -230,10 +236,10 @@ function createInitialDb(): PreviewDb {
     archived: false,
     worktreePath: "/Users/dev/.ollie/worktrees/thr_perf",
     worktreeBranch: "ollie/thr-perf-raf",
-    totalInputTokens: 28410,
-    totalOutputTokens: 6920,
-    createdAt: nowIso(-7200_000),
-    updatedAt: nowIso(-120_000),
+    totalInputTokens: 189420,
+    totalOutputTokens: 42200,
+    createdAt: isoAt(-7200_000),
+    updatedAt: isoAt(-120_000),
   };
 
   const t2: ThreadRecord = {
@@ -341,8 +347,8 @@ function createInitialDb(): PreviewDb {
         totalCostUsd: 0.0094,
       },
       contextMode: "native_resume",
-      startedAt: nowIso(-5380_000),
-      completedAt: nowIso(-5360_000),
+      startedAt: isoAt(-5380_000),
+      completedAt: isoAt(-5362_000),
     },
   ];
 
@@ -354,6 +360,7 @@ function createInitialDb(): PreviewDb {
       agentId: "codex",
       modelId: "gpt-5.3-codex",
       reasoningEffort: "xhigh",
+      inferenceSpeed: "standard",
       executionMode: "supervised",
       prompt: "新加坡最近6天天气怎么样?",
       attachments: [],
@@ -426,8 +433,44 @@ function createInitialDb(): PreviewDb {
         totalCostUsd: 0.0124,
       },
       contextMode: "native_resume",
-      startedAt: nowIso(-270_000),
-      completedAt: nowIso(-235_000),
+      startedAt: isoAt(-270_000),
+      completedAt: isoAt(-235_000),
+    },
+    {
+      turnId: "turn_direct_weather_2",
+      threadId: tDirectWeather.threadId,
+      seq: 2,
+      agentId: "codex",
+      modelId: null,
+      reasoningEffort: null,
+      inferenceSpeed: null,
+      executionMode: "supervised",
+      prompt: "按这个天气预报，给一条出行穿衣和带伞建议（使用 CLI 默认参数）。",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText:
+        "结合 23～33°C 高湿闷热与午后雷阵雨时段，给出轻量透气的日常出行建议。",
+      toolCalls: [],
+      planItems: [],
+      assistantText:
+        "- **着装**：优先选择轻薄透气的棉麻或速干短袖，室内空调较冷时可备一件薄外套。\n" +
+        "- **雨具**：每天都可能遇到午后雷阵雨，建议随身携带**晴雨两用折叠伞**并穿防滑透气的鞋。\n" +
+        "- **行程**：户外活动尽量安排在上午，12月26日、28日、29日午后及30日全天注意避雨。",
+      status: "completed",
+      errorMessage: null,
+      preSnapshotRef: null,
+      postSnapshotRef: null,
+      footprint: null,
+      usage: {
+        inputTokens: 2150,
+        outputTokens: 340,
+        cacheReadTokens: 1200,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.0032,
+      },
+      contextMode: "native_resume",
+      startedAt: isoAt(-210_000),
+      completedAt: isoAt(-198_000),
     },
   ];
 
@@ -439,6 +482,7 @@ function createInitialDb(): PreviewDb {
       agentId: "codex",
       modelId: "gpt-5.3-codex",
       reasoningEffort: "xhigh",
+      inferenceSpeed: "fast",
       executionMode: "supervised",
       prompt: "新加坡最近6天天气怎么样?",
       attachments: [],
@@ -476,7 +520,7 @@ function createInitialDb(): PreviewDb {
       footprint: null,
       usage: null,
       contextMode: "native_resume",
-      startedAt: nowIso(-40_000),
+      startedAt: isoAt(-40_000),
       completedAt: null,
     },
   ];
@@ -489,6 +533,7 @@ function createInitialDb(): PreviewDb {
       agentId: "codex",
       modelId: "gpt-5.3-codex",
       reasoningEffort: "high",
+      inferenceSpeed: "fast",
       executionMode: "supervised",
       prompt:
         "Design a requestAnimationFrame delta coalescer for `turn_delta` events and wire hidden-ref Git snapshots before/after each turn.",
@@ -557,8 +602,8 @@ function createInitialDb(): PreviewDb {
         totalCostUsd: 0.0412,
       },
       contextMode: "native_resume",
-      startedAt: nowIso(-610_000),
-      completedAt: nowIso(-570_000),
+      startedAt: isoAt(-1_200_000),
+      completedAt: isoAt(-1_075_000),
     },
     {
       turnId: "turn_2",
@@ -567,6 +612,7 @@ function createInitialDb(): PreviewDb {
       agentId: "codex",
       modelId: "gpt-5.3-codex",
       reasoningEffort: "high",
+      inferenceSpeed: "standard",
       executionMode: "supervised",
       prompt:
         "对比 rAF 合并与 16ms setTimeout 节流在高吞吐流式输出下的帧耗时和首字延迟，给出推荐阈值。",
@@ -607,8 +653,8 @@ function createInitialDb(): PreviewDb {
         totalCostUsd: 0.0195,
       },
       contextMode: "native_resume",
-      startedAt: nowIso(-530_000),
-      completedAt: nowIso(-495_000),
+      startedAt: isoAt(-950_000),
+      completedAt: isoAt(-932_000),
     },
     {
       turnId: "turn_3",
@@ -644,16 +690,17 @@ function createInitialDb(): PreviewDb {
       contextMode: "replay_folded",
       reviewOfSeq: 2,
       handoffFromAgentId: "codex",
-      startedAt: nowIso(-460_000),
-      completedAt: nowIso(-435_000),
+      startedAt: isoAt(-880_000),
+      completedAt: isoAt(-855_000),
     },
     {
       turnId: "turn_4",
       threadId: t1.threadId,
       seq: 4,
       agentId: "codex",
-      modelId: "gpt-5.3-codex",
-      reasoningEffort: "medium",
+      modelId: null,
+      reasoningEffort: null,
+      inferenceSpeed: null,
       executionMode: "supervised",
       prompt:
         "顺便帮我把整个历史消息列表改成 IndexedDB 离线镜像缓存，同时支持跨设备同步。",
@@ -678,8 +725,8 @@ function createInitialDb(): PreviewDb {
         totalCostUsd: 0.0042,
       },
       contextMode: "native_resume",
-      startedAt: nowIso(-400_000),
-      completedAt: nowIso(-385_000),
+      startedAt: isoAt(-810_000),
+      completedAt: isoAt(-795_000),
     },
     {
       turnId: "turn_5",
@@ -688,6 +735,7 @@ function createInitialDb(): PreviewDb {
       agentId: "codex",
       modelId: "gpt-5.3-codex",
       reasoningEffort: "high",
+      inferenceSpeed: "standard",
       executionMode: "supervised",
       prompt:
         "跑一下远端 staging 压测脚本，确认 5,000 轮历史记录下的虚拟滚动和分页回溯内存占用。",
@@ -723,8 +771,8 @@ function createInitialDb(): PreviewDb {
         totalCostUsd: 0.0036,
       },
       contextMode: "native_resume",
-      startedAt: nowIso(-345_000),
-      completedAt: nowIso(-330_000),
+      startedAt: isoAt(-750_000),
+      completedAt: isoAt(-738_000),
     },
     {
       turnId: "turn_6",
@@ -733,6 +781,7 @@ function createInitialDb(): PreviewDb {
       agentId: "codex",
       modelId: "gpt-5.3-codex",
       reasoningEffort: "high",
+      inferenceSpeed: "standard",
       executionMode: "supervised",
       prompt:
         "改用本地 5,000 轮合成数据集验证 seekPage 分页窗口和长对话内存上限，并给出优化后的指标结论。",
@@ -772,15 +821,15 @@ function createInitialDb(): PreviewDb {
         summary: "Verified 5,000-turn bounded history paging and virtualized navigation",
       },
       usage: {
-        inputTokens: 11420,
-        outputTokens: 2680,
-        cacheReadTokens: 6100,
-        cacheWriteTokens: 0,
-        totalCostUsd: 0.0221,
+        inputTokens: 136740,
+        outputTokens: 31190,
+        cacheReadTokens: 84200,
+        cacheWriteTokens: 6400,
+        totalCostUsd: 0.2845,
       },
       contextMode: "native_resume",
-      startedAt: nowIso(-270_000),
-      completedAt: nowIso(-230_000),
+      startedAt: isoAt(-640_000),
+      completedAt: isoAt(-203_000),
     },
     {
       turnId: "turn_7",
@@ -838,7 +887,7 @@ function createInitialDb(): PreviewDb {
         totalCostUsd: 0.0318,
       },
       contextMode: "replay_folded",
-      startedAt: nowIso(-160_000),
+      startedAt: isoAt(-160_000),
       completedAt: null,
     },
   ];
@@ -891,8 +940,8 @@ function createInitialDb(): PreviewDb {
         totalCostUsd: 0.0285,
       },
       contextMode: "native_resume",
-      startedAt: nowIso(-1010_000),
-      completedAt: nowIso(-900_000),
+      startedAt: isoAt(-1_025_000),
+      completedAt: isoAt(-900_000),
     },
   ];
 
@@ -927,8 +976,8 @@ function createInitialDb(): PreviewDb {
         totalCostUsd: 0.014,
       },
       contextMode: "native_resume",
-      startedAt: nowIso(-7400_000),
-      completedAt: nowIso(-7200_000),
+      startedAt: isoAt(-7_400_000),
+      completedAt: isoAt(-7_200_000),
     },
   ];
 
@@ -962,8 +1011,8 @@ function createInitialDb(): PreviewDb {
         totalCostUsd: 0.0112,
       },
       contextMode: "native_resume",
-      startedAt: nowIso(-18100_000),
-      completedAt: nowIso(-18000_000),
+      startedAt: isoAt(-18_100_000),
+      completedAt: isoAt(-18_000_000),
     },
   ];
 
@@ -1589,6 +1638,7 @@ export const previewBackend = {
 
     void (async () => {
       const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      let metadataEmitted = false;
       for (const rc of reasoningChunks) {
         if (streamToken.cancelled) return;
         turn.reasoningText += rc;
@@ -1599,6 +1649,39 @@ export const previewBackend = {
           reasoningDelta: rc,
         });
         await sleep(110);
+        if (!metadataEmitted && !streamToken.cancelled) {
+          metadataEmitted = true;
+          const doc = db.doctorItems.find((d) => d.agentId === agentId);
+          const needsModel = !turn.modelId;
+          const needsEffort = !turn.reasoningEffort && Boolean(doc?.supportedEfforts.length);
+          const needsSpeed = !turn.inferenceSpeed && Boolean(doc?.supportedSpeeds?.length);
+          if (needsModel || needsEffort || needsSpeed) {
+            const resolvedModel =
+              turn.modelId ??
+              doc?.models.find((m) => m.isDefault)?.id ??
+              doc?.models[0]?.id ??
+              null;
+            const resolvedEffort =
+              turn.reasoningEffort ??
+              doc?.supportedEfforts[1] ??
+              doc?.supportedEfforts[0] ??
+              null;
+            const resolvedSpeed =
+              turn.inferenceSpeed ??
+              (doc?.supportedSpeeds?.length ? "standard" : null);
+            turn.modelId = resolvedModel;
+            turn.reasoningEffort = resolvedEffort;
+            turn.inferenceSpeed = resolvedSpeed;
+            emit({
+              type: "turn_metadata_updated",
+              threadId: thread.threadId,
+              turnId: turn.turnId,
+              modelId: resolvedModel,
+              reasoningEffort: resolvedEffort,
+              inferenceSpeed: resolvedSpeed,
+            });
+          }
+        }
       }
 
       if (streamToken.cancelled) return;

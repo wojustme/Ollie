@@ -85,6 +85,20 @@ pub fn map_inference_speed_to_codex_service_tier(speed: Option<&str>) -> Option<
     }
 }
 
+/// Normalizes a Codex `serviceTier` or Ollie `inference_speed` value into Ollie's canonical
+/// inference speed ID (`"fast"`, `"standard"`, or another non-empty tier ID).
+pub fn normalize_codex_service_tier_to_speed(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "priority" | "fast" => Some("fast".to_string()),
+        "default" | "standard" => Some("standard".to_string()),
+        _ => Some(trimmed.to_string()),
+    }
+}
+
 fn extract_codex_tier_ids(arr: &[Value]) -> Vec<String> {
     let mut out = Vec::new();
     for item in arr {
@@ -1236,22 +1250,69 @@ pub async fn run_codex_turn(
         .unwrap_or(false);
     // serviceTier persists into future turns. Ollie's speed is scoped to a
     // message, including when undoing an old thread-level priority override.
-    if explicit_standard_speed {
-        turn_start_params["serviceTierForTurn"] = json!("default");
-    } else if let Some(tier) = map_inference_speed_to_codex_service_tier(
-        request.inference_speed.as_deref(),
-    )
-    .or_else(|| {
-        defaults.tier.filter(|_| {
-            request.inference_speed.is_none() && thread.pointer("/result/serviceTier").is_some()
-        })
-    }) {
+    let applied_service_tier = if explicit_standard_speed {
+        Some("default".to_string())
+    } else {
+        map_inference_speed_to_codex_service_tier(request.inference_speed.as_deref()).or_else(
+            || {
+                defaults.tier.clone().filter(|_| {
+                    request.inference_speed.is_none()
+                        && thread.pointer("/result/serviceTier").is_some()
+                })
+            },
+        )
+    };
+    if let Some(ref tier) = applied_service_tier {
         turn_start_params["serviceTierForTurn"] = json!(tier);
     }
 
     if cancel_token.is_cancelled() {
         return Err(AgentError::Cancelled);
     }
+
+    let resolved_model = model
+        .or(current_model)
+        .or(defaults.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+        .map(str::to_string);
+    let resolved_effort = if reset_effort {
+        resolved_model.as_deref().and_then(|mid| {
+            let st = server.state.lock();
+            st.cached_models.as_ref().and_then(|(_, models)| {
+                models
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .and_then(|m| m.default_effort.clone())
+            })
+        })
+    } else {
+        effort
+            .or(current_effort)
+            .or(defaults.effort.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            .map(str::to_string)
+    };
+    let resolved_speed = normalize_codex_service_tier_to_speed(request.inference_speed.as_deref())
+        .or_else(|| normalize_codex_service_tier_to_speed(applied_service_tier.as_deref()))
+        .or_else(|| {
+            normalize_codex_service_tier_to_speed(
+                thread.pointer("/result/serviceTier").and_then(Value::as_str),
+            )
+        })
+        .or_else(|| normalize_codex_service_tier_to_speed(defaults.tier.as_deref()))
+        .or_else(|| Some("standard".to_string()));
+    acc.record_metadata(resolved_model, resolved_effort, resolved_speed);
+    emit_event(
+        event_tx,
+        AgentRuntimeEvent::MetadataResolved {
+            model_id: acc.resolved_model_id.clone(),
+            reasoning_effort: acc.resolved_reasoning_effort.clone(),
+            inference_speed: acc.resolved_inference_speed.clone(),
+        },
+    )
+    .await;
     let mut line_rx = server.register_route(&codex_thread_id);
     // Never replay turn/start on timeout or a broad RPC error: the CLI may have started work.
     let start = tokio::select! {

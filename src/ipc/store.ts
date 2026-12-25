@@ -9,6 +9,7 @@ import { MAX_CACHED_THREADS, mergeLatestPage, mergeTurnPage, PAGE_SIZE, seekPage
 import {
   isAgentInstalled,
   isDoctorReady,
+  mergeTurnMetadata,
   resolveDefaultSelectableAgent,
 } from "../utils/agents";
 import type {
@@ -505,6 +506,28 @@ export function handleEngineEvent(event: EngineEvent) {
       });
       break;
 
+    case "turn_metadata_updated":
+      setState((prev) => {
+        const existing = prev.turnsByThread[event.threadId];
+        if (!existing) return prev;
+        const idx = existing.findIndex((t) => t.turnId === event.turnId);
+        if (idx === -1) return prev;
+        const turn = existing[idx]!;
+        const updatedTurn = mergeTurnMetadata(turn, {
+          modelId: event.modelId,
+          reasoningEffort: event.reasoningEffort,
+          inferenceSpeed: event.inferenceSpeed,
+        });
+        if (updatedTurn === turn) return prev;
+        const nextArr = existing.slice();
+        nextArr[idx] = updatedTurn;
+        return {
+          ...prev,
+          turnsByThread: { ...prev.turnsByThread, [event.threadId]: nextArr },
+        };
+      });
+      break;
+
     case "turn_delta":
       enqueueTurnDelta(
         event.threadId,
@@ -539,9 +562,20 @@ export function handleEngineEvent(event: EngineEvent) {
       pendingDeltas.delete(event.turn.turnId);
       setState((prev) => {
         const existing = prev.turnsByThread[event.turn.threadId] ?? [];
+        const prevTurn = existing.find((t) => t.turnId === event.turn.turnId);
+        const mergedTurn: TurnRecord = prevTurn
+          ? {
+              ...event.turn,
+              modelId: event.turn.modelId?.trim() || prevTurn.modelId,
+              reasoningEffort:
+                event.turn.reasoningEffort?.trim() || prevTurn.reasoningEffort,
+              inferenceSpeed:
+                event.turn.inferenceSpeed?.trim() || prevTurn.inferenceSpeed || null,
+            }
+          : event.turn;
         const updated = upsertById(
           existing,
-          event.turn,
+          mergedTurn,
           (t) => t.turnId,
           false
         );

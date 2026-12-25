@@ -450,6 +450,15 @@ impl OllieEngine {
 
         match result {
             Ok(outcome) => {
+                if turn.model_id.is_none() {
+                    turn.model_id = outcome.resolved_model_id;
+                }
+                if turn.reasoning_effort.is_none() {
+                    turn.reasoning_effort = outcome.resolved_reasoning_effort;
+                }
+                if turn.inference_speed.is_none() {
+                    turn.inference_speed = outcome.resolved_inference_speed;
+                }
                 turn.assistant_text = outcome.answer_text;
                 turn.reasoning_text = outcome.reasoning_text;
                 turn.tool_calls = outcome.tool_calls;

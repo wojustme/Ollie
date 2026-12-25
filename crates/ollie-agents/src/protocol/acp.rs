@@ -1180,6 +1180,51 @@ pub async fn run_acp_turn(
         )
         .await;
 
+        let requested_model = request
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "default")
+            .map(str::to_string);
+        let requested_effort = request
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && *e != "default")
+            .map(str::to_string);
+        let requested_speed = request
+            .inference_speed
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "default")
+            .map(str::to_string);
+        let (resolved_model, resolved_effort) = {
+            let st = proc.state.lock();
+            (
+                requested_model
+                    .or_else(|| st.applied_model.clone())
+                    .or_else(|| st.baseline_model.clone()),
+                requested_effort
+                    .or_else(|| st.applied_effort.clone())
+                    .or_else(|| st.baseline_effort.clone()),
+            )
+        };
+        acc.record_metadata(resolved_model, resolved_effort, requested_speed);
+        if acc.resolved_model_id.is_some()
+            || acc.resolved_reasoning_effort.is_some()
+            || acc.resolved_inference_speed.is_some()
+        {
+            emit_event(
+                event_tx,
+                AgentRuntimeEvent::MetadataResolved {
+                    model_id: acc.resolved_model_id.clone(),
+                    reasoning_effort: acc.resolved_reasoning_effort.clone(),
+                    inference_speed: acc.resolved_inference_speed.clone(),
+                },
+            )
+            .await;
+        }
+
         run_prompt(
             &proc,
             &acp_session_id,

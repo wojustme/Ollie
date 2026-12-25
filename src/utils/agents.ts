@@ -591,7 +591,7 @@ export function formatEffortLabel(
   effort: string,
   t: (k: TranslationKey) => string
 ): string {
-  switch (effort.toLowerCase()) {
+  switch (effort.trim().toLowerCase()) {
     case "none":
       return t("effortNone");
     case "low":
@@ -609,7 +609,7 @@ export function formatEffortLabel(
     case "persistent":
       return t("effortPersistent");
     default:
-      return effort.toUpperCase();
+      return effort.trim().toUpperCase();
   }
 }
 
@@ -617,7 +617,8 @@ export function formatSpeedLabel(
   speed: string,
   t: (k: TranslationKey) => string
 ): string {
-  switch (speed.toLowerCase()) {
+  const normalized = speed.trim().toLowerCase();
+  switch (normalized) {
     case "standard":
       return t("speedStandard");
     case "fast":
@@ -628,6 +629,151 @@ export function formatSpeedLabel(
       return trimmed ? trimmed.charAt(0).toUpperCase() + trimmed.slice(1) : speed;
     }
   }
+}
+
+export type TranslatorFn = (
+  key: TranslationKey,
+  vars?: Record<string, string | number>
+) => string;
+
+export function compactSpeedLabel(speed: string, t: TranslatorFn): string {
+  return formatSpeedLabel(speed, t).replace(/\s+\([^()]+\)$/, "");
+}
+
+export interface TurnHeaderMetaTurn {
+  agentId: string;
+  modelId?: string | null;
+  reasoningEffort?: string | null;
+  inferenceSpeed?: string | null;
+  reviewOfSeq?: number | null;
+}
+
+export interface TurnHeaderThreadFallback {
+  activeAgentId?: string | null;
+  activeModelId?: string | null;
+}
+
+export interface ResolvedTurnHeaderMeta {
+  modelId: string | null;
+  modelLabel: string;
+  effortLabel: string | null;
+  speedLabel: string | null;
+  parts: string[];
+  text: string;
+}
+
+export interface TurnMetadataPatch {
+  modelId?: string | null;
+  reasoningEffort?: string | null;
+  inferenceSpeed?: string | null;
+}
+
+export function mergeTurnMetadata<T extends TurnHeaderMetaTurn>(
+  turn: T,
+  patch: TurnMetadataPatch
+): T {
+  const nextModelId = patch.modelId?.trim() || null;
+  const nextReasoningEffort = patch.reasoningEffort?.trim() || null;
+  const nextInferenceSpeed = patch.inferenceSpeed?.trim() || null;
+  const modelId = nextModelId ?? turn.modelId ?? null;
+  const reasoningEffort = nextReasoningEffort ?? turn.reasoningEffort ?? null;
+  const inferenceSpeed = nextInferenceSpeed ?? turn.inferenceSpeed ?? null;
+  if (
+    modelId === (turn.modelId ?? null) &&
+    reasoningEffort === (turn.reasoningEffort ?? null) &&
+    inferenceSpeed === (turn.inferenceSpeed ?? null)
+  ) {
+    return turn;
+  }
+  return {
+    ...turn,
+    modelId,
+    reasoningEffort,
+    inferenceSpeed,
+  };
+}
+
+/**
+ * Resolves the assistant turn card header metadata line (model · reasoning effort · speed),
+ * guaranteeing a clean, truthful display even when a turn uses CLI defaults (`null`) or is
+ * still waiting for live `turn_metadata_updated` events.
+ */
+export function resolveTurnHeaderMeta(
+  turn: TurnHeaderMetaTurn,
+  doctorItems: AgentDoctorItem[],
+  discoveredModels: Record<string, AgentModelDescriptor[]>,
+  agentOverrides: Record<string, AgentOverrideConfig> | undefined,
+  threadFallback: TurnHeaderThreadFallback | null | undefined,
+  t: TranslatorFn
+): ResolvedTurnHeaderMeta {
+  const explicitModelId = turn.modelId?.trim() || null;
+  const fallbackThreadModelId =
+    turn.reviewOfSeq == null &&
+    threadFallback &&
+    threadFallback.activeAgentId === turn.agentId
+      ? threadFallback.activeModelId?.trim() || null
+      : null;
+
+  const models = getModelsForAgent(
+    turn.agentId,
+    doctorItems,
+    discoveredModels,
+    agentOverrides
+  );
+  const catalogDefaultModelId =
+    (models.find((m) => m.isDefault) ?? models[0])?.id?.trim() || null;
+
+  const resolvedModelId =
+    explicitModelId ?? fallbackThreadModelId ?? catalogDefaultModelId;
+  const modelLabel = resolvedModelId ?? t("modelDefault");
+
+  const explicitEffort = turn.reasoningEffort?.trim() || null;
+  const effortProfile = getEffortsForModel(
+    turn.agentId,
+    resolvedModelId,
+    doctorItems,
+    discoveredModels,
+    agentOverrides
+  );
+  let effortLabel: string | null = null;
+  if (explicitEffort) {
+    effortLabel = t("turnReasoningMeta", { effort: explicitEffort });
+  } else if (effortProfile.efforts.length > 0) {
+    const defaultEffort = effortProfile.defaultEffort?.trim() || null;
+    effortLabel = defaultEffort
+      ? t("turnReasoningMeta", { effort: defaultEffort })
+      : t("turnReasoningDefault");
+  }
+
+  const explicitSpeed = turn.inferenceSpeed?.trim() || null;
+  const speeds = getSpeedsForModel(
+    turn.agentId,
+    resolvedModelId,
+    doctorItems,
+    discoveredModels,
+    agentOverrides
+  );
+  let speedLabel: string | null = null;
+  if (explicitSpeed) {
+    speedLabel = t("turnSpeedMeta", {
+      speed: compactSpeedLabel(explicitSpeed, t),
+    });
+  } else if (speeds.length > 0) {
+    speedLabel = t("turnSpeedDefault");
+  }
+
+  const parts = [modelLabel, effortLabel, speedLabel].filter(
+    (part): part is string => Boolean(part)
+  );
+
+  return {
+    modelId: resolvedModelId,
+    modelLabel,
+    effortLabel,
+    speedLabel,
+    parts,
+    text: parts.join(" · "),
+  };
 }
 
 export function formatModeLabel(

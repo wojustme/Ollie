@@ -66,6 +66,12 @@ pub enum AgentError {
 pub enum AgentRuntimeEvent {
     #[serde(rename_all = "camelCase")]
     SessionReady { native_session_id: String },
+    #[serde(rename_all = "camelCase")]
+    MetadataResolved {
+        model_id: Option<String>,
+        reasoning_effort: Option<String>,
+        inference_speed: Option<String>,
+    },
     AttachmentNotice { message: String },
     #[serde(rename_all = "camelCase")]
     TextDelta { delta: String },
@@ -390,6 +396,12 @@ pub struct AgentTurnOutcome {
     pub answer_text: String,
     pub reasoning_text: String,
     pub native_session_id: Option<String>,
+    #[serde(default)]
+    pub resolved_model_id: Option<String>,
+    #[serde(default)]
+    pub resolved_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub resolved_inference_speed: Option<String>,
     pub tool_calls: Vec<ToolCallRecord>,
     pub plan_items: Vec<PlanItem>,
     pub usage: Option<TokenUsage>,
@@ -550,6 +562,9 @@ pub struct TurnAccumulator {
     pub final_answer_override: Option<String>,
     pub reasoning_text: String,
     pub native_session_id: Option<String>,
+    pub resolved_model_id: Option<String>,
+    pub resolved_reasoning_effort: Option<String>,
+    pub resolved_inference_speed: Option<String>,
     pub tool_order: Vec<String>,
     pub tools: HashMap<String, ToolCallRecord>,
     pub plan_items: Vec<PlanItem>,
@@ -562,6 +577,32 @@ pub struct TurnAccumulator {
 }
 
 impl TurnAccumulator {
+    pub fn record_metadata(
+        &mut self,
+        model_id: Option<String>,
+        reasoning_effort: Option<String>,
+        inference_speed: Option<String>,
+    ) {
+        if let Some(model) = model_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.resolved_model_id = Some(model);
+        }
+        if let Some(effort) = reasoning_effort
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.resolved_reasoning_effort = Some(effort);
+        }
+        if let Some(speed) = inference_speed
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.resolved_inference_speed = Some(speed);
+        }
+    }
+
     pub fn record_tool_started(
         &mut self,
         call_id: String,
@@ -729,6 +770,9 @@ impl TurnAccumulator {
             answer_text,
             reasoning_text,
             native_session_id: self.native_session_id,
+            resolved_model_id: self.resolved_model_id,
+            resolved_reasoning_effort: self.resolved_reasoning_effort,
+            resolved_inference_speed: self.resolved_inference_speed,
             tool_calls,
             plan_items: self.plan_items,
             usage,

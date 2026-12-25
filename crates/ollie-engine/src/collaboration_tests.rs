@@ -506,3 +506,53 @@ async fn standalone_direct_chat_supports_peer_review_and_native_fork() {
     assert!(!child_dir.exists());
     e.shutdown().await;
 }
+
+#[tokio::test]
+async fn fork_preserves_session_override_flags_when_clearing_overrides_on_child() {
+    let (_temp, e, _, thread) = fixture(false).await;
+    let id = &thread.thread_id;
+
+    // Turn 1 with explicit model override binds session with has_model_override = true.
+    let turn1 = e
+        .send_message(SendMessageInput {
+            thread_id: id.clone(),
+            prompt: "explicit model".into(),
+            agent_id: Some("codex".into()),
+            model_id: Some(Some("gpt-override".into())),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for(&e, id, turn1.seq).await;
+
+    // Fork at tip -> native fork succeeds and preserves has_model_override = true on child.
+    let child = e.fork_thread(id, None).await.unwrap();
+    assert_eq!(child.native_session_id.as_deref(), Some("codex-child"));
+    let child_binding = e.store.latest_session(&child.thread_id).unwrap().unwrap();
+    assert!(child_binding.has_model_override);
+    assert!(!child_binding.has_effort_override);
+    assert!(!child_binding.has_speed_override);
+
+    // Clearing active_model_id back to None on child must replay (not resume stale override session).
+    let child_cleared = e
+        .send_message(SendMessageInput {
+            thread_id: child.thread_id.clone(),
+            prompt: "back to cli default".into(),
+            model_id: Some(None),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let child_cleared = wait_for(&e, &child.thread_id, child_cleared.seq).await;
+    assert_eq!(
+        child_cleared.context_mode,
+        ContextExecutionMode::ReplayFolded
+    );
+    assert_eq!(child_cleared.model_id.as_deref(), Some("mock"));
+
+    // Subsequent turn on child with CLI default resumes natively!
+    let child_next = send(&e, &child.thread_id, "codex", "still default", false).await;
+    assert_eq!(child_next.context_mode, ContextExecutionMode::NativeResume);
+
+    e.shutdown().await;
+}

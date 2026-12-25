@@ -10,19 +10,19 @@ use ollie_agents::protocol::acp::{
     extract_acp_config_catalog, format_acp_permission_response, map_execution_mode_to_acp,
 };
 use ollie_agents::protocol::claude::{
-    build_claude_spawn_args, format_claude_permission_response, format_claude_question_response,
-    normalize_claude_permission_mode,
+    build_claude_spawn_args, extract_claude_model_from_line, format_claude_permission_response,
+    format_claude_question_response, normalize_claude_permission_mode,
 };
 use ollie_agents::protocol::codex::{
     map_execution_mode_to_codex, map_inference_speed_to_codex_service_tier,
-    parse_codex_model_list_response,
+    normalize_codex_service_tier_to_speed, parse_codex_model_list_response,
 };
 use ollie_agents::protocol::normalizer::{parse_protocol_line, ParsedProtocolEvent};
 use ollie_agents::protocol::{
     is_rate_limit_message, ActivityWatchdog, AgentRuntimeEvent, AgentTurnRequest,
     ApprovalOptionHint, ApprovalOptionKind, ApprovalPrompt, AutoAllowPermissionGate,
     CancelQuestionGate, FailClosedPermissionGate, PermissionGate, QuestionGate, QuestionPrompt,
-    TurnOutcomeStatus,
+    TurnAccumulator, TurnOutcomeStatus,
 };
 use ollie_agents::AgentRuntime;
 use ollie_core::{
@@ -1730,6 +1730,534 @@ for line in sys.stdin:
         .expect("mock-codex-tiers in doctor");
     assert!(tier_item.models_live);
     assert_eq!(tier_item.supported_speeds, vec!["standard", "fast"]);
+
+    runtime.shutdown().await;
+}
+
+#[test]
+fn turn_accumulator_record_metadata_merges_and_normalizes_cleanly() {
+    let mut acc = TurnAccumulator::default();
+    acc.record_metadata(
+        Some("  ".to_string()),
+        Some(" high ".to_string()),
+        Some("".to_string()),
+    );
+    assert_eq!(acc.resolved_model_id, None);
+    assert_eq!(acc.resolved_reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(acc.resolved_inference_speed, None);
+
+    acc.record_metadata(
+        Some("claude-sonnet-4-6".to_string()),
+        None,
+        Some("standard".to_string()),
+    );
+    assert_eq!(
+        acc.resolved_model_id.as_deref(),
+        Some("claude-sonnet-4-6")
+    );
+    assert_eq!(acc.resolved_reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(acc.resolved_inference_speed.as_deref(), Some("standard"));
+
+    let outcome = acc.into_outcome(TurnOutcomeStatus::Completed, None, 12);
+    assert_eq!(
+        outcome.resolved_model_id.as_deref(),
+        Some("claude-sonnet-4-6")
+    );
+    assert_eq!(outcome.resolved_reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(
+        outcome.resolved_inference_speed.as_deref(),
+        Some("standard")
+    );
+}
+
+#[test]
+fn normalize_codex_service_tier_to_speed_handles_tiers_and_blanks() {
+    assert_eq!(normalize_codex_service_tier_to_speed(None), None);
+    assert_eq!(normalize_codex_service_tier_to_speed(Some("")), None);
+    assert_eq!(normalize_codex_service_tier_to_speed(Some("   ")), None);
+    assert_eq!(
+        normalize_codex_service_tier_to_speed(Some("priority")).as_deref(),
+        Some("fast")
+    );
+    assert_eq!(
+        normalize_codex_service_tier_to_speed(Some("PRIORITY")).as_deref(),
+        Some("fast")
+    );
+    assert_eq!(
+        normalize_codex_service_tier_to_speed(Some("fast")).as_deref(),
+        Some("fast")
+    );
+    assert_eq!(
+        normalize_codex_service_tier_to_speed(Some("default")).as_deref(),
+        Some("standard")
+    );
+    assert_eq!(
+        normalize_codex_service_tier_to_speed(Some("standard")).as_deref(),
+        Some("standard")
+    );
+    assert_eq!(
+        normalize_codex_service_tier_to_speed(Some("  turbo  ")).as_deref(),
+        Some("turbo")
+    );
+}
+
+#[test]
+fn extract_claude_model_from_line_handles_init_assistant_and_stream_frames() {
+    assert_eq!(
+        extract_claude_model_from_line(
+            r#"{"type":"system","subtype":"init","session_id":"s1","model":"claude-sonnet-4-6"}"#
+        )
+        .as_deref(),
+        Some("claude-sonnet-4-6")
+    );
+    assert_eq!(
+        extract_claude_model_from_line(
+            r#"{"type":"assistant","message":{"id":"msg_1","model":"claude-opus-4-6","content":[]}}"#
+        )
+        .as_deref(),
+        Some("claude-opus-4-6")
+    );
+    assert_eq!(
+        extract_claude_model_from_line(
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-sonnet-4-5"}}}"#
+        )
+        .as_deref(),
+        Some("claude-sonnet-4-5")
+    );
+    // Ignore subagent frames with non-null parent_tool_use_id
+    assert_eq!(
+        extract_claude_model_from_line(
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"model":"claude-haiku-4-5"}}"#
+        ),
+        None
+    );
+    // Ignore default sentinel or unrelated frame types
+    assert_eq!(
+        extract_claude_model_from_line(r#"{"type":"system","model":"default"}"#),
+        None
+    );
+    assert_eq!(
+        extract_claude_model_from_line(r#"{"type":"user","model":"claude-opus-4-6"}"#),
+        None
+    );
+}
+
+#[tokio::test]
+async fn integration_mock_codex_resolves_and_emits_live_metadata() {
+    let Some(py) = find_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script_path = tmp.path().join("mock_codex_meta.py");
+    std::fs::write(
+        &script_path,
+        r#"
+import json, os, sys
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rpc_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"ok": True}}), flush=True)
+    elif method == "model/list":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"data": [{"id": "gpt-6.1-sol", "isDefault": True, "defaultReasoningEffort": "medium"}]}}), flush=True)
+    elif method == "config/read":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"config": {"model": "gpt-6-astra", "model_reasoning_effort": "medium", "service_tier": None}}}), flush=True)
+    elif method == "thread/start":
+        scenario = os.environ.get("META_SCENARIO", "priority")
+        if scenario == "priority":
+            res = {"thread": {"id": "th-meta-1"}, "model": "gpt-6.1-sol", "reasoningEffort": "high", "serviceTier": "priority"}
+        else:
+            res = {"thread": {"id": "th-meta-2"}, "model": "gpt-6.1-sol", "reasoningEffort": "low"}
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": res}), flush=True)
+    elif method == "thread/resume":
+        tid = params["threadId"]
+        res = {"thread": {"id": tid}, "model": "gpt-old", "reasoningEffort": "xhigh", "serviceTier": "priority"}
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": res}), flush=True)
+    elif method == "turn/start":
+        tid = params["threadId"]
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"turn": {"id": "turn-1"}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": tid, "turnId": "turn-1", "delta": "ok"}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "completed"}}}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let runtime = AgentRuntime::new();
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-codex-meta".to_string(),
+        display_name: "Mock Codex Meta".to_string(),
+        command: vec![py, script_path.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::CodexAppServer,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    // 1. Fresh thread/start with CLI defaults (None) and priority serviceTier -> resolves live before TextDelta.
+    let (tx1, mut rx1) = mpsc::channel(128);
+    let mut req1 = AgentTurnRequest::new("th-m1", "t1", "mock-codex-meta", tmp.path(), "Hello");
+    req1.extra_env
+        .insert("META_SCENARIO".into(), "priority".into());
+    let out1 = runtime
+        .run_turn(
+            req1,
+            tx1,
+            Arc::new(FailClosedPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("codex turn 1");
+    let mut evs1 = Vec::new();
+    while let Ok(ev) = rx1.try_recv() {
+        evs1.push(ev);
+    }
+    let meta_pos = evs1
+        .iter()
+        .position(|ev| matches!(ev, AgentRuntimeEvent::MetadataResolved { .. }))
+        .expect("MetadataResolved emitted");
+    let delta_pos = evs1
+        .iter()
+        .position(|ev| matches!(ev, AgentRuntimeEvent::TextDelta { .. }))
+        .expect("TextDelta emitted");
+    assert!(meta_pos < delta_pos, "MetadataResolved must arrive before TextDelta");
+    assert!(matches!(
+        &evs1[meta_pos],
+        AgentRuntimeEvent::MetadataResolved {
+            model_id: Some(m),
+            reasoning_effort: Some(e),
+            inference_speed: Some(s),
+        } if m == "gpt-6.1-sol" && e == "high" && s == "fast"
+    ));
+    assert_eq!(out1.resolved_model_id.as_deref(), Some("gpt-6.1-sol"));
+    assert_eq!(out1.resolved_reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(out1.resolved_inference_speed.as_deref(), Some("fast"));
+
+    // 2. Fresh thread/start without serviceTier -> defaults speed to "standard".
+    let (tx2, mut rx2) = mpsc::channel(128);
+    let mut req2 = AgentTurnRequest::new("th-m2", "t2", "mock-codex-meta", tmp.path(), "Hello");
+    req2.extra_env
+        .insert("META_SCENARIO".into(), "standard".into());
+    let out2 = runtime
+        .run_turn(
+            req2,
+            tx2,
+            Arc::new(FailClosedPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("codex turn 2");
+    assert_eq!(out2.resolved_model_id.as_deref(), Some("gpt-6.1-sol"));
+    assert_eq!(out2.resolved_reasoning_effort.as_deref(), Some("low"));
+    assert_eq!(out2.resolved_inference_speed.as_deref(), Some("standard"));
+    let mut saw_std = false;
+    while let Ok(ev) = rx2.try_recv() {
+        if let AgentRuntimeEvent::MetadataResolved {
+            inference_speed, ..
+        } = ev
+        {
+            saw_std = inference_speed.as_deref() == Some("standard");
+        }
+    }
+    assert!(saw_std);
+
+    // 3. Resumed thread where config/read restores defaults over old thread overrides.
+    let (tx3, mut rx3) = mpsc::channel(128);
+    let mut req3 = AgentTurnRequest::new("th-m3", "t3", "mock-codex-meta", tmp.path(), "Resume");
+    req3.native_session_id = Some("th-meta-1".into());
+    let out3 = runtime
+        .run_turn(
+            req3,
+            tx3,
+            Arc::new(FailClosedPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("codex turn 3");
+    assert_eq!(out3.resolved_model_id.as_deref(), Some("gpt-6-astra"));
+    assert_eq!(out3.resolved_reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(out3.resolved_inference_speed.as_deref(), Some("standard"));
+    let mut saw_resumed = false;
+    while let Ok(ev) = rx3.try_recv() {
+        if let AgentRuntimeEvent::MetadataResolved {
+            model_id,
+            reasoning_effort,
+            inference_speed,
+        } = ev
+        {
+            saw_resumed = model_id.as_deref() == Some("gpt-6-astra")
+                && reasoning_effort.as_deref() == Some("medium")
+                && inference_speed.as_deref() == Some("standard");
+        }
+    }
+    assert!(saw_resumed);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn integration_mock_claude_resolves_and_emits_live_metadata() {
+    let Some(py) = find_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script_path = tmp.path().join("mock_claude_meta.py");
+    std::fs::write(
+        &script_path,
+        r#"
+import json, os, sys
+
+mode = os.environ.get("CLAUDE_META_MODE", "init")
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    _ = json.loads(line)
+    if mode == "init":
+        print(json.dumps({"type": "system", "subtype": "init", "session_id": "cl-m-1", "model": "claude-sonnet-4-6"}), flush=True)
+        # Subagent message must not override turn model
+        print(json.dumps({"type": "assistant", "parent_tool_use_id": "toolu_sub", "message": {"model": "claude-haiku-4-5", "content": []}}), flush=True)
+        # Same main model repeated on assistant message must not emit duplicate event
+        print(json.dumps({"type": "assistant", "message": {"model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "hello"}]}}), flush=True)
+        print(json.dumps({"type": "result", "is_error": False, "session_id": "cl-m-1", "result": "hello"}), flush=True)
+    else:
+        # No system init; model appears only in assistant message
+        print(json.dumps({"type": "assistant", "message": {"model": "claude-opus-4-6", "content": [{"type": "text", "text": "hi"}]}}), flush=True)
+        print(json.dumps({"type": "result", "is_error": False, "session_id": "cl-m-2", "result": "hi"}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    let runtime = AgentRuntime::new();
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-claude-meta".to_string(),
+        display_name: "Mock Claude Meta".to_string(),
+        command: vec![py, script_path.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::ClaudeStreamJson,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    // 1. Request leaves model at None (CLI default) but sets effort="high":
+    //    emits initial MetadataResolved(None, Some("high"), None), then updates to Some("claude-sonnet-4-6") on system init.
+    let (tx1, mut rx1) = mpsc::channel(128);
+    let mut req1 = AgentTurnRequest::new("th-cl-m1", "t1", "mock-claude-meta", tmp.path(), "Hi");
+    req1.reasoning_effort = Some("high".into());
+    req1.extra_env.insert("CLAUDE_META_MODE".into(), "init".into());
+    let out1 = runtime
+        .run_turn(
+            req1,
+            tx1,
+            Arc::new(FailClosedPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("claude turn 1");
+    let mut meta_evs1 = Vec::new();
+    while let Ok(ev) = rx1.try_recv() {
+        if let AgentRuntimeEvent::MetadataResolved {
+            model_id,
+            reasoning_effort,
+            inference_speed,
+        } = ev
+        {
+            meta_evs1.push((model_id, reasoning_effort, inference_speed));
+        }
+    }
+    assert_eq!(
+        meta_evs1,
+        vec![
+            (None, Some("high".to_string()), None),
+            (
+                Some("claude-sonnet-4-6".to_string()),
+                Some("high".to_string()),
+                None,
+            ),
+        ]
+    );
+    assert_eq!(
+        out1.resolved_model_id.as_deref(),
+        Some("claude-sonnet-4-6")
+    );
+    assert_eq!(out1.resolved_reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(out1.resolved_inference_speed, None);
+
+    // 2. Assistant-only model discovery without system init.
+    let (tx2, mut rx2) = mpsc::channel(128);
+    let mut req2 = AgentTurnRequest::new("th-cl-m2", "t2", "mock-claude-meta", tmp.path(), "Hi");
+    req2.extra_env
+        .insert("CLAUDE_META_MODE".into(), "assistant_only".into());
+    let out2 = runtime
+        .run_turn(
+            req2,
+            tx2,
+            Arc::new(FailClosedPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("claude turn 2");
+    let mut meta_evs2 = Vec::new();
+    while let Ok(ev) = rx2.try_recv() {
+        if let AgentRuntimeEvent::MetadataResolved {
+            model_id,
+            reasoning_effort,
+            inference_speed,
+        } = ev
+        {
+            meta_evs2.push((model_id, reasoning_effort, inference_speed));
+        }
+    }
+    assert_eq!(
+        meta_evs2,
+        vec![(Some("claude-opus-4-6".to_string()), None, None)]
+    );
+    assert_eq!(out2.resolved_model_id.as_deref(), Some("claude-opus-4-6"));
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn integration_mock_acp_resolves_and_emits_live_metadata() {
+    let Some(py) = find_python() else {
+        return;
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script_path = tmp.path().join("mock_acp_meta.py");
+    std::fs::write(
+        &script_path,
+        r#"
+import json, sys
+
+def send(**payload):
+    print(json.dumps(dict(jsonrpc="2.0", **payload)), flush=True)
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send(id=mid, result={"protocolVersion": 1, "agentCapabilities": {"loadSession": True}})
+    elif method == "session/new":
+        send(id=mid, result={
+            "sessionId": "acp-meta-1",
+            "configOptions": [
+                {"id": "model", "currentValue": "gemini-4-carbon", "options": [{"value": "gemini-4-carbon"}, {"value": "gemini-4-neon"}]},
+                {"id": "thought_level", "currentValue": "high", "options": ["low", "medium", "high"]},
+                {"id": "mode", "currentValue": "default", "options": ["default", "plan"]}
+            ]
+        })
+    elif method == "session/set_config_option":
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model" and val == "gemini-4-neon":
+            send(id=mid, result={
+                "configOptions": [
+                    {"id": "model", "currentValue": "gemini-4-neon", "options": [{"value": "gemini-4-carbon"}, {"value": "gemini-4-neon"}]},
+                    {"id": "thought_level", "currentValue": "medium", "options": ["low", "medium", "high"]},
+                    {"id": "mode", "currentValue": "default", "options": ["default", "plan"]}
+                ]
+            })
+        else:
+            send(id=mid, result={"ok": True})
+    elif method == "session/prompt":
+        send(method="session/update", params={"sessionId": "acp-meta-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "acp-ok"}}})
+        send(id=mid, result={"stopReason": "end_turn"})
+"#,
+    )
+    .unwrap();
+
+    let runtime = AgentRuntime::new();
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-acp-meta".to_string(),
+        display_name: "Mock ACP Meta".to_string(),
+        command: vec![py, script_path.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::Acp,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    // 1. CLI defaults (all None) -> resolves baseline model & effort from ACP configOptions before TextDelta.
+    let (tx1, mut rx1) = mpsc::channel(128);
+    let req1 = AgentTurnRequest::new("th-acp-m1", "t1", "mock-acp-meta", tmp.path(), "Hello");
+    let out1 = runtime
+        .run_turn(
+            req1,
+            tx1,
+            Arc::new(FailClosedPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("acp turn 1");
+    let mut evs1 = Vec::new();
+    while let Ok(ev) = rx1.try_recv() {
+        evs1.push(ev);
+    }
+    let meta_pos = evs1
+        .iter()
+        .position(|ev| matches!(ev, AgentRuntimeEvent::MetadataResolved { .. }))
+        .expect("MetadataResolved emitted");
+    let delta_pos = evs1
+        .iter()
+        .position(|ev| matches!(ev, AgentRuntimeEvent::TextDelta { .. }))
+        .expect("TextDelta emitted");
+    assert!(meta_pos < delta_pos);
+    assert!(matches!(
+        &evs1[meta_pos],
+        AgentRuntimeEvent::MetadataResolved {
+            model_id: Some(m),
+            reasoning_effort: Some(e),
+            inference_speed: None,
+        } if m == "gemini-4-carbon" && e == "high"
+    ));
+    assert_eq!(out1.resolved_model_id.as_deref(), Some("gemini-4-carbon"));
+    assert_eq!(out1.resolved_reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(out1.resolved_inference_speed, None);
+
+    // 2. Warm reuse switching model to gemini-4-neon with effort left at None & speed="fast":
+    //    picks up updated baseline_effort="medium" from set_config_option reply.
+    let (tx2, mut rx2) = mpsc::channel(128);
+    let mut req2 = AgentTurnRequest::new("th-acp-m1", "t2", "mock-acp-meta", tmp.path(), "Second");
+    req2.native_session_id = out1.native_session_id.clone();
+    req2.model_id = Some("gemini-4-neon".into());
+    req2.inference_speed = Some("fast".into());
+    let out2 = runtime
+        .run_turn(
+            req2,
+            tx2,
+            Arc::new(FailClosedPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("acp turn 2");
+    assert_eq!(out2.resolved_model_id.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(out2.resolved_reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(out2.resolved_inference_speed.as_deref(), Some("fast"));
+    let mut saw_meta2 = false;
+    while let Ok(ev) = rx2.try_recv() {
+        if let AgentRuntimeEvent::MetadataResolved {
+            model_id,
+            reasoning_effort,
+            inference_speed,
+        } = ev
+        {
+            saw_meta2 = model_id.as_deref() == Some("gemini-4-neon")
+                && reasoning_effort.as_deref() == Some("medium")
+                && inference_speed.as_deref() == Some("fast");
+        }
+    }
+    assert!(saw_meta2);
 
     runtime.shutdown().await;
 }

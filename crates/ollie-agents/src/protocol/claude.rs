@@ -262,6 +262,52 @@ pub fn format_claude_question_response(
     })
 }
 
+/// Extracts the resolved model identifier reported by Claude Code `stream-json` frames
+/// (`system` init, top-level `assistant` messages, or `stream_event` `message_start`).
+///
+/// Ignores subagent messages carrying a non-null `parent_tool_use_id`.
+pub fn extract_claude_model_from_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Value::Object(obj) = serde_json::from_str::<Value>(trimmed).ok()? else {
+        return None;
+    };
+    if obj
+        .get("parent_tool_use_id")
+        .is_some_and(|v| !v.is_null())
+    {
+        return None;
+    }
+    let raw = match obj.get("type").and_then(Value::as_str)? {
+        "system" => obj.get("model"),
+        "assistant" => obj
+            .get("message")
+            .and_then(|m| m.get("model"))
+            .or_else(|| obj.get("model")),
+        "stream_event" => {
+            if obj
+                .get("event")
+                .and_then(|e| e.get("type"))
+                .and_then(Value::as_str)
+                == Some("message_start")
+            {
+                obj.get("event")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.get("model"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    raw.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+        .map(str::to_string)
+}
+
 fn trim_utf8_tail(buf: &mut String, max_bytes: usize) {
     if buf.len() <= max_bytes {
         return;
@@ -276,6 +322,7 @@ fn trim_utf8_tail(buf: &mut String, max_bytes: usize) {
 struct WarmClaudeState {
     signature: String,
     applied_perm_mode: Option<&'static str>,
+    resolved_model: Option<String>,
     active_turn_tx: Option<mpsc::Sender<String>>,
     last_used: Instant,
     busy: bool,
@@ -318,6 +365,7 @@ impl WarmClaudeProcess {
         let state = Arc::new(Mutex::new(WarmClaudeState {
             signature,
             applied_perm_mode,
+            resolved_model: None,
             active_turn_tx: None,
             last_used: Instant::now(),
             busy: false,
@@ -724,6 +772,40 @@ pub async fn run_claude_turn(
 
     let watchdog = ActivityWatchdog::new(request.idle_timeout);
     let mut acc = TurnAccumulator::default();
+    let requested_model = request
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "default")
+        .map(str::to_string);
+    let requested_effort = request
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && *e != "default")
+        .map(str::to_string);
+    let requested_speed = request
+        .inference_speed
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+        .map(str::to_string);
+    let initial_model = requested_model.or_else(|| proc.state.lock().resolved_model.clone());
+    acc.record_metadata(initial_model, requested_effort, requested_speed);
+    if acc.resolved_model_id.is_some()
+        || acc.resolved_reasoning_effort.is_some()
+        || acc.resolved_inference_speed.is_some()
+    {
+        emit_event(
+            event_tx,
+            AgentRuntimeEvent::MetadataResolved {
+                model_id: acc.resolved_model_id.clone(),
+                reasoning_effort: acc.resolved_reasoning_effort.clone(),
+                inference_speed: acc.resolved_inference_speed.clone(),
+            },
+        )
+        .await;
+    }
     let mut received_partial_text = false;
     let mut received_partial_thinking = false;
     let mut saw_terminal = false;
@@ -986,6 +1068,21 @@ pub async fn run_claude_turn(
                                     acc.error_message = Some(message);
                                     saw_terminal = true;
                                 }
+                            }
+                        }
+                        if let Some(discovered_model) = extract_claude_model_from_line(&line) {
+                            if acc.resolved_model_id.as_deref() != Some(discovered_model.as_str()) {
+                                acc.record_metadata(Some(discovered_model.clone()), None, None);
+                                proc.state.lock().resolved_model = Some(discovered_model);
+                                emit_event(
+                                    event_tx,
+                                    AgentRuntimeEvent::MetadataResolved {
+                                        model_id: acc.resolved_model_id.clone(),
+                                        reasoning_effort: acc.resolved_reasoning_effort.clone(),
+                                        inference_speed: acc.resolved_inference_speed.clone(),
+                                    },
+                                )
+                                .await;
                             }
                         }
                         if saw_snapshot {

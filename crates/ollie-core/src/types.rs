@@ -805,6 +805,14 @@ pub enum EngineEvent {
         reasoning_delta: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
+    TurnMetadataUpdated {
+        thread_id: String,
+        turn_id: String,
+        model_id: Option<String>,
+        reasoning_effort: Option<String>,
+        inference_speed: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
     ToolCallUpdated {
         thread_id: String,
         turn_id: String,
@@ -954,4 +962,55 @@ fn projectless_direct_chat_types_serialize_nullable_project_id() {
     };
     let hit_json = serde_json::to_value(&hit).unwrap();
     assert!(hit_json["projectId"].is_null());
+}
+
+#[test]
+fn turn_metadata_updated_serializes_with_expected_ipc_contract() {
+    let ev = EngineEvent::TurnMetadataUpdated {
+        thread_id: "thr_1".into(),
+        turn_id: "turn_1".into(),
+        model_id: Some("gpt-6.1-sol".into()),
+        reasoning_effort: Some("high".into()),
+        inference_speed: Some("fast".into()),
+    };
+    let json = serde_json::to_value(&ev).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "type": "turn_metadata_updated",
+            "threadId": "thr_1",
+            "turnId": "turn_1",
+            "modelId": "gpt-6.1-sol",
+            "reasoningEffort": "high",
+            "inferenceSpeed": "fast",
+        })
+    );
+    let roundtrip: EngineEvent = serde_json::from_value(json).unwrap();
+    assert!(matches!(
+        roundtrip,
+        EngineEvent::TurnMetadataUpdated {
+            thread_id,
+            turn_id,
+            model_id: Some(m),
+            reasoning_effort: Some(e),
+            inference_speed: Some(s),
+        } if thread_id == "thr_1"
+            && turn_id == "turn_1"
+            && m == "gpt-6.1-sol"
+            && e == "high"
+            && s == "fast"
+    ));
+
+    let partial = EngineEvent::TurnMetadataUpdated {
+        thread_id: "thr_2".into(),
+        turn_id: "turn_2".into(),
+        model_id: Some("claude-sonnet-4-6".into()),
+        reasoning_effort: None,
+        inference_speed: None,
+    };
+    let partial_json = serde_json::to_value(&partial).unwrap();
+    assert_eq!(partial_json["type"], "turn_metadata_updated");
+    assert_eq!(partial_json["modelId"], "claude-sonnet-4-6");
+    assert!(partial_json["reasoningEffort"].is_null());
+    assert!(partial_json["inferenceSpeed"].is_null());
 }

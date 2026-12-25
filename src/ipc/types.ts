@@ -433,6 +433,14 @@ export type EngineEvent =
   | { type: "review_skipped"; threadId: string; turnSeq: number; reason: string }
   | { type: "turn_started"; turn: TurnRecord }
   | {
+      type: "turn_metadata_updated";
+      threadId: string;
+      turnId: string;
+      modelId?: string | null;
+      reasoningEffort?: string | null;
+      inferenceSpeed?: string | null;
+    }
+  | {
       type: "turn_delta";
       threadId: string;
       turnId: string;

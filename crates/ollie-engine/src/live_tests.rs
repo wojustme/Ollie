@@ -228,14 +228,20 @@ async fn live_conversation_config() {
             assert!(turn.tool_calls.is_empty());
             assert_eq!(turn.context_mode, mode);
             assert_eq!(turn.agent_id, agent);
-            assert_eq!(turn.model_id.as_deref(), model);
-            assert_eq!(turn.reasoning_effort.as_deref(), effort);
-            assert_eq!(turn.inference_speed.as_deref(), speed);
+            if let Some(m) = model {
+                assert_eq!(turn.model_id.as_deref(), Some(m));
+            }
+            if let Some(e) = effort {
+                assert_eq!(turn.reasoning_effort.as_deref(), Some(e));
+            }
+            if let Some(s) = speed {
+                assert_eq!(turn.inference_speed.as_deref(), Some(s));
+            }
             let saved = h.engine.store.get_thread(&h.id).unwrap();
             assert_eq!(saved.active_agent_id, agent);
-            assert_eq!(saved.active_model_id, turn.model_id);
-            assert_eq!(saved.reasoning_effort, turn.reasoning_effort);
-            assert_eq!(saved.inference_speed, turn.inference_speed);
+            assert_eq!(saved.active_model_id.as_deref(), model);
+            assert_eq!(saved.reasoning_effort.as_deref(), effort);
+            assert_eq!(saved.inference_speed.as_deref(), speed);
         }
     }
     h.engine.shutdown().await;

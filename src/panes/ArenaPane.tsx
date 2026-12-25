@@ -1,6 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Swords, Play, ArrowUpRight, AlertTriangle, ArrowRight } from "lucide-react";
-import { formatCost, formatTokens, useI18n } from "../i18n";
+import {
+  formatCost,
+  formatTokenMetric,
+  formatTokens,
+  formatTurnDuration,
+  formatTurnTimestamp,
+  formatTurnUsageTooltip,
+  useI18n,
+} from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
 import type { AgentExecutionMode, TurnRecord } from "../ipc/types";
 import {
@@ -19,6 +27,110 @@ import { Select } from "../components/Select";
 
 const EMPTY_TURNS: TurnRecord[] = [];
 const DIRECT_CHAT_SCOPE = "__direct__";
+
+const ArenaTurnView: React.FC<{ turn: TurnRecord }> = React.memo(({ turn }) => {
+  const { locale, t } = useI18n();
+  const isRunning = turn.status === "running" || turn.status === "pending";
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!isRunning) return;
+    setLiveNowMs(Date.now());
+    const intervalId = window.setInterval(() => {
+      setLiveNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(intervalId);
+  }, [isRunning, turn.startedAt]);
+
+  const durationText = formatTurnDuration(
+    turn.startedAt,
+    isRunning ? null : turn.completedAt,
+    locale,
+    isRunning ? liveNowMs : undefined
+  );
+  const durationTooltip =
+    !isRunning && turn.completedAt
+      ? `${formatTurnTimestamp(turn.startedAt)} → ${formatTurnTimestamp(turn.completedAt)}`
+      : undefined;
+  const tokenStatsText = turn.usage
+    ? t("turnTokenStats", {
+        input: formatTokenMetric(turn.usage.inputTokens),
+        output: formatTokenMetric(turn.usage.outputTokens),
+        total: formatTokenMetric(
+          turn.usage.inputTokens + turn.usage.outputTokens
+        ),
+      })
+    : null;
+  const tokenStatsTooltip = turn.usage
+    ? formatTurnUsageTooltip(turn.usage, locale)
+    : undefined;
+
+  return (
+    <div className="turn-block">
+      <AttachmentList files={turn.attachments} agentId={turn.agentId} />
+      <div
+        style={{
+          padding: "8px 11px",
+          borderRadius: "var(--radius-sm)",
+          background: "var(--bg-muted)",
+          fontSize: 12.5,
+          color: "var(--ink-primary)",
+        }}
+      >
+        <span className="mono" style={{ color: "var(--ink-muted)", marginRight: 6 }}>
+          #{turn.seq}
+        </span>
+        {turn.reviewOfSeq != null
+          ? t("reviewOf", { seq: turn.reviewOfSeq })
+          : turn.prompt}
+      </div>
+      <div className="assistant-card">
+        {isRunning && !turn.assistantText ? (
+          <div className="turn-working-indicator" role="status" aria-live="polite">
+            <span className="turn-working-label">
+              <span className="working-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span>{t("workingOnTask")}</span>
+            </span>
+          </div>
+        ) : (
+          <MarkdownView content={turn.assistantText} streaming={isRunning} />
+        )}
+        <div className={`turn-meta-bar${isRunning ? " is-live" : ""}`}>
+          <div className="turn-meta-left">
+            <AgentBadge agentId={turn.agentId} />
+            {turn.modelId && (
+              <span className="badge badge-neutral mono">{turn.modelId}</span>
+            )}
+          </div>
+          {(durationText || tokenStatsText) && (
+            <div className="turn-meta-stats">
+              {durationText && (
+                <span
+                  className="turn-meta-stat turn-meta-duration"
+                  title={durationTooltip}
+                >
+                  {t("turnElapsed", { duration: durationText })}
+                </span>
+              )}
+              {tokenStatsText && (
+                <span
+                  className="turn-meta-stat turn-meta-tokens"
+                  title={tokenStatsTooltip}
+                >
+                  {tokenStatsText}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
 
 const ArenaThreadColumn: React.FC<{
   sideLabel: string;
@@ -149,45 +261,7 @@ const ArenaThreadColumn: React.FC<{
             key={thread.threadId}
             threadId={thread.threadId}
             turns={turns}
-            renderTurn={(turn) => (
-              <div key={turn.turnId} className="turn-block">
-                <AttachmentList files={turn.attachments} agentId={turn.agentId} />
-                <div
-                  style={{
-                    padding: "8px 11px",
-                    borderRadius: "var(--radius-sm)",
-                    background: "var(--bg-muted)",
-                    fontSize: 12.5,
-                    color: "var(--ink-primary)",
-                  }}
-                >
-                  <span className="mono" style={{ color: "var(--ink-muted)", marginRight: 6 }}>
-                    #{turn.seq}
-                  </span>
-                  {turn.reviewOfSeq != null ? t("reviewOf", { seq: turn.reviewOfSeq }) : turn.prompt}
-                </div>
-                <div className="assistant-card">
-                  <MarkdownView
-                    content={turn.assistantText}
-                    streaming={turn.status === "running"}
-                  />
-                  <div className="turn-meta-bar">
-                    <div className="turn-meta-left">
-                      <AgentBadge agentId={turn.agentId} />
-                      {turn.modelId && (
-                        <span className="badge badge-neutral mono">{turn.modelId}</span>
-                      )}
-                    </div>
-                    {turn.usage && (
-                      <span className="mono">
-                        {formatTokens(turn.usage.inputTokens)}↓ /{" "}
-                        {formatTokens(turn.usage.outputTokens)}↑
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
+            renderTurn={(turn) => <ArenaTurnView key={turn.turnId} turn={turn} />}
           />
         )}
       </div>
