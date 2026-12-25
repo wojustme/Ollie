@@ -2,7 +2,7 @@ use ollie_core::{DiffFileStatus, WorktreePolicy};
 use ollie_workspace::{
     capture_snapshot, compute_diff, current_branch, current_head_sha, delete_thread_snapshots,
     detect_default_branch, git_version, is_git_repo, land_worktree, revert_to_snapshot, run_git,
-    run_git_allow_failure, snapshot_ref_name, SnapshotPhase, WorktreeEngine, WorkspaceError,
+    run_git_allow_failure, snapshot_ref_name, SnapshotPhase, WorkspaceError, WorktreeEngine,
     MAX_PATCH_LINE_BYTES,
 };
 use std::path::Path;
@@ -133,11 +133,7 @@ async fn worktree_lifecycle_isolation_idempotency_cleanup_and_gc() {
     .unwrap();
     assert!(ws1.is_isolated);
     assert!(ws1.workspace_path.exists());
-    assert!(ws1
-        .branch
-        .as_deref()
-        .unwrap()
-        .starts_with("ollie/"));
+    assert!(ws1.branch.as_deref().unwrap().starts_with("ollie/"));
     assert_eq!(ws1.base_branch.as_deref(), Some("main"));
 
     // Write a marker file inside the isolated worktree and verify idempotent reuse preserves it.
@@ -161,7 +157,10 @@ async fn worktree_lifecycle_isolation_idempotency_cleanup_and_gc() {
         std::fs::canonicalize(&ws1.workspace_path).unwrap()
     );
     assert_eq!(ws1_again.branch, ws1.branch);
-    assert_eq!(tokio::fs::read_to_string(&marker).await.unwrap(), "persisted");
+    assert_eq!(
+        tokio::fs::read_to_string(&marker).await.unwrap(),
+        "persisted"
+    );
 
     // Create a second worktree to test GC.
     let ws2 = WorktreeEngine::ensure_thread_worktree(
@@ -181,8 +180,8 @@ async fn worktree_lifecycle_isolation_idempotency_cleanup_and_gc() {
         repo.path(),
         std::slice::from_ref(&ws1.workspace_path),
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
     assert!(gc.pruned);
     assert_eq!(gc.removed_worktrees.len(), 1);
     assert!(!ws2.workspace_path.exists());
@@ -194,10 +193,16 @@ async fn worktree_lifecycle_isolation_idempotency_cleanup_and_gc() {
         .unwrap();
     assert!(!ws1.workspace_path.exists());
     let branch_ref = format!("refs/heads/{}", ws1.branch.unwrap());
-    let check = run_git_allow_failure(repo.path(), &["show-ref", "--verify", "--quiet", &branch_ref])
-        .await
-        .unwrap();
-    assert!(!check.success, "ollie branch should be deleted after cleanup");
+    let check = run_git_allow_failure(
+        repo.path(),
+        &["show-ref", "--verify", "--quiet", &branch_ref],
+    )
+    .await
+    .unwrap();
+    assert!(
+        !check.success,
+        "ollie branch should be deleted after cleanup"
+    );
 }
 
 #[tokio::test]
@@ -849,7 +854,14 @@ async fn gc_never_deletes_user_non_ollie_worktrees() {
     let user_wt_str = user_wt_path.to_string_lossy().into_owned();
     run_git(
         repo.path(),
-        &["worktree", "add", "-b", "feature/manual", &user_wt_str, "main"],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/manual",
+            &user_wt_str,
+            "main",
+        ],
     )
     .await
     .unwrap();
@@ -876,7 +888,12 @@ async fn gc_never_deletes_user_non_ollie_worktrees() {
     assert!(
         run_git_allow_failure(
             repo.path(),
-            &["show-ref", "--verify", "--quiet", "refs/heads/feature/manual"]
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/feature/manual"
+            ]
         )
         .await
         .unwrap()
@@ -884,3 +901,406 @@ async fn gc_never_deletes_user_non_ollie_worktrees() {
     );
 }
 
+#[tokio::test]
+async fn private_index_recovers_from_corruption_ignore_changes_and_concurrent_calls() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    commit_file(root, "base", "original", "base").await;
+    let user_index = root.join(".git/index");
+    let private = root.join(".git/ollie-snapshot.index");
+    let before = std::fs::read(&user_index).unwrap();
+
+    std::fs::write(root.join("untracked"), "untracked").unwrap();
+    let (first, second) = tokio::join!(
+        capture_snapshot(root, "thread-one", 1, SnapshotPhase::Pre),
+        capture_snapshot(root, "thread-two", 1, SnapshotPhase::Pre),
+    );
+    let first = first.unwrap().unwrap();
+    let second = second.unwrap().unwrap();
+    assert!(private.is_file());
+    assert!(run_git(root, &["diff", "--quiet", &first, &second])
+        .await
+        .is_ok());
+    assert!(run_git(root, &["show", &format!("{first}:untracked")])
+        .await
+        .is_ok());
+
+    std::fs::write(root.join(".gitignore"), "untracked\n").unwrap();
+    let next = capture_snapshot(root, "thread-one", 1, SnapshotPhase::Post)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !run_git_allow_failure(root, &["show", &format!("{next}:untracked")])
+            .await
+            .unwrap()
+            .success
+    );
+    std::fs::write(&private, b"invalid Git index").unwrap();
+    std::fs::write(root.join("base"), "updated").unwrap();
+    let fixed = capture_snapshot(root, "thread-one", 2, SnapshotPhase::Pre)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        run_git(root, &["show", &format!("{fixed}:base")])
+            .await
+            .unwrap()
+            .stdout,
+        "updated"
+    );
+    assert_eq!(before, std::fs::read(&user_index).unwrap());
+}
+
+#[tokio::test]
+async fn revert_preserves_partial_staging_and_leaves_a_recoverable_rescue() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    commit_file(root, "file", "original", "base").await;
+    let target = capture_snapshot(root, "thread", 1, SnapshotPhase::Pre)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::write(root.join("file"), "staged").unwrap();
+    run_git(root, &["add", "file"]).await.unwrap();
+    std::fs::write(root.join("file"), "local edits").unwrap();
+    std::fs::write(root.join("extra"), "new file").unwrap();
+    let index = root.join(".git/index");
+    let before = std::fs::read(&index).unwrap();
+    revert_to_snapshot(root, &target).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("file")).unwrap(),
+        "original"
+    );
+    assert!(!root.join("extra").exists());
+    assert_eq!(std::fs::read(&index).unwrap(), before);
+    assert_eq!(
+        run_git(root, &["show", ":file"]).await.unwrap().stdout,
+        "staged"
+    );
+
+    delete_thread_snapshots(root, "thread").await.unwrap();
+    let saved = run_git(
+        root,
+        &["for-each-ref", "--format=%(refname)", "refs/ollie/rescue/"],
+    )
+    .await
+    .unwrap();
+    let rescue = saved.stdout.trim();
+    assert!(rescue.starts_with("refs/ollie/rescue/"));
+    revert_to_snapshot(root, rescue).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("file")).unwrap(),
+        "local edits"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("extra")).unwrap(),
+        "new file"
+    );
+    assert_eq!(std::fs::read(&index).unwrap(), before);
+}
+
+#[tokio::test]
+async fn revert_refuses_ignored_collision_missing_ref_or_wrong_worktree() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    commit_file(root, "base", "original", "base").await;
+    std::fs::write(root.join("now-ignored"), "old content").unwrap();
+    let target = capture_snapshot(root, "thread", 1, SnapshotPhase::Pre)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::write(root.join("base"), "keep local").unwrap();
+    std::fs::write(root.join(".gitignore"), "now-ignored\n").unwrap();
+    std::fs::write(root.join("now-ignored"), "preserve this").unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    assert!(revert_to_snapshot(root.join("sub"), &target).await.is_err());
+    assert!(revert_to_snapshot(root, "HEAD").await.is_err());
+    assert!(revert_to_snapshot(root, "refs/ollie/threads/missing")
+        .await
+        .is_err());
+    let err = revert_to_snapshot(root, &target).await.unwrap_err();
+    assert!(err.to_string().contains("ignored path"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("base")).unwrap(),
+        "keep local"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("now-ignored")).unwrap(),
+        "preserve this"
+    );
+    assert!(
+        ollie_workspace::validate_worktree(root, root, "ollie/thread")
+            .await
+            .is_err()
+    );
+    assert!(
+        ollie_workspace::validate_worktree(root, root.join("sub"), "ollie/thread")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn diff_views_pin_live_tree_and_preserve_statistics_without_patches() {
+    use ollie_workspace::{compute_diff_view, DiffView, MAX_FILE_PATCH_BYTES};
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    commit_file(root, "before.txt", "hello\nworld\n", "base").await;
+    std::fs::rename(root.join("before.txt"), root.join("after.txt")).unwrap();
+    std::fs::write(root.join("[big].txt"), "extra long line\n".repeat(100_000)).unwrap();
+    let post = capture_snapshot(root, "thread", 1, SnapshotPhase::Post)
+        .await
+        .unwrap()
+        .unwrap();
+    let summary = compute_diff_view(root, "thread", None, None, DiffView::Summary)
+        .await
+        .unwrap();
+    assert_eq!(summary.files.len(), 2);
+    assert_eq!(summary.total_additions, 100_000);
+    assert_eq!(summary.total_deletions, 0);
+    assert!(summary.files.iter().all(|f| f.patch.is_empty()));
+    assert!(summary.raw_diff.is_empty());
+
+    for path in [None, Some("after.txt"), Some("not-listed")] {
+        let preview = compute_diff_view(
+            root,
+            "thread",
+            None,
+            None,
+            DiffView::Preview {
+                preferred_path: path,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.head_ref, summary.head_ref);
+        assert_eq!(preview.files.len(), 2);
+        assert_eq!(preview.total_additions, summary.total_additions);
+        assert!(preview.raw_diff.is_empty());
+        let mut loaded = preview.files.iter().filter(|f| !f.patch.is_empty());
+        let file = loaded.next().unwrap();
+        assert!(loaded.next().is_none());
+        assert!(file.patch.len() <= MAX_FILE_PATCH_BYTES);
+        if path == Some("after.txt") {
+            assert_eq!(file.path, "after.txt");
+            assert!(file.patch.contains("rename from before.txt"));
+        } else {
+            assert_eq!(file.path, summary.files[0].path);
+            assert!(file.patch.contains("diff truncated"));
+        }
+    }
+
+    std::fs::write(root.join("[big].txt"), "not in original summary\n").unwrap();
+    std::fs::write(root.join("later"), "later\n").unwrap();
+    let count = compute_diff_view(
+        root,
+        "thread",
+        None,
+        Some(&post),
+        DiffView::Count {
+            after_turn_seq: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(count.files.len(), 2);
+    assert_eq!(count.total_additions, 0);
+    assert!(count.raw_diff.is_empty());
+    let patch = compute_diff_view(
+        root,
+        "thread",
+        None,
+        None,
+        DiffView::File {
+            path: "[big].txt",
+            old_path: None,
+            head_ref: Some(&summary.head_ref),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(patch.files.len(), 1);
+    assert_eq!(patch.total_additions, 100_000);
+    assert!(patch.raw_diff.len() <= MAX_FILE_PATCH_BYTES);
+    assert!(patch.raw_diff.contains("diff truncated"));
+    assert!(!patch.raw_diff.contains("not in original"));
+    let rename = compute_diff_view(
+        root,
+        "thread",
+        None,
+        None,
+        DiffView::File {
+            path: "after.txt",
+            old_path: Some("before.txt"),
+            head_ref: Some(&summary.head_ref),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rename.files.len(), 1);
+    assert_eq!(rename.files[0].status, DiffFileStatus::Renamed);
+    assert!(rename.raw_diff.contains("rename from before.txt"));
+    assert!(compute_diff_view(
+        root,
+        "thread",
+        None,
+        None,
+        DiffView::File {
+            path: "../bad",
+            old_path: None,
+            head_ref: Some(&summary.head_ref),
+        }
+    )
+    .await
+    .is_err());
+    assert!(compute_diff_view(
+        root,
+        "thread",
+        None,
+        None,
+        DiffView::File {
+            path: "after.txt",
+            old_path: None,
+            head_ref: Some("--bad"),
+        }
+    )
+    .await
+    .is_err());
+}
+
+#[tokio::test]
+async fn worktree_registration_must_match_both_path_and_thread_branch() {
+    let repo = TempDir::new().unwrap();
+    let wts = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    commit_file(root, "base", "base", "initial").await;
+    let branch = WorktreeEngine::thread_branch("thread");
+    let moved = wts.path().join("user-worktree");
+    run_git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            &branch,
+            moved.to_str().unwrap(),
+            "main",
+        ],
+    )
+    .await
+    .unwrap();
+    let prepare = || {
+        WorktreeEngine::ensure_thread_worktree(
+            root,
+            wts.path(),
+            "project",
+            "thread",
+            WorktreePolicy::IsolatedWorktree,
+            Some("main"),
+        )
+    };
+    assert!(prepare().await.is_err(), "same branch at unexpected path");
+    let expected = wts.path().join("project").join("thread");
+    std::fs::create_dir_all(expected.parent().unwrap()).unwrap();
+    run_git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "user-branch",
+            expected.to_str().unwrap(),
+            "main",
+        ],
+    )
+    .await
+    .unwrap();
+    std::fs::write(expected.join("user-file"), "keep").unwrap();
+    run_git(&moved, &["checkout", "-b", "another-user-branch"])
+        .await
+        .unwrap();
+    assert!(prepare().await.is_err(), "unexpected branch at same path");
+    assert!(
+        WorktreeEngine::remove_thread_worktree(root, &expected, Some(&branch))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected.join("user-file")).unwrap(),
+        "keep"
+    );
+}
+
+/// Optional reproducible local benchmark. Compare the same snapshot pipeline
+/// with and without a populated private index against an already-warm object DB.
+/// cargo test -p ollie-workspace snapshot_benchmark -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "creates a 10,000-file repository"]
+async fn snapshot_benchmark() {
+    use ollie_workspace::{compute_diff_view, DiffView};
+    use std::time::Instant;
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    for folder in 0..100 {
+        let dir = root.join(folder.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        for i in 0..100 {
+            let data = format!(
+                "const id = {folder:02}{i:02};\n{}",
+                "// filler\n".repeat(410)
+            );
+            std::fs::write(dir.join(format!("{i}.ts")), &data[..4096]).unwrap();
+        }
+    }
+    let capture = |seq| capture_snapshot(root, "bench", seq, SnapshotPhase::Post);
+    let base = capture(1).await.unwrap().unwrap();
+    let cache = root.join(".git/ollie-snapshot.index");
+    let mut timings = [vec![], vec![], vec![]];
+    for round in 0..7 {
+        std::fs::write(
+            root.join(format!("0/{round}.ts")),
+            format!("updated {round}\n"),
+        )
+        .unwrap();
+        let mut refs = vec![];
+        for step in 0..2 {
+            let fresh = (round + step) % 2 == 0;
+            if fresh {
+                std::fs::remove_file(&cache).unwrap();
+            }
+            let start = Instant::now();
+            refs.push(capture(2 + round * 2 + step).await.unwrap().unwrap());
+            timings[usize::from(!fresh)].push(start.elapsed());
+        }
+        run_git(root, &["diff", "--quiet", &refs[0], &refs[1]])
+            .await
+            .unwrap();
+        let start = Instant::now();
+        let count = compute_diff_view(
+            root,
+            "bench",
+            Some(&base),
+            Some(&refs[0]),
+            DiffView::Count {
+                after_turn_seq: None,
+            },
+        )
+        .await
+        .unwrap()
+        .files
+        .len();
+        assert_eq!(count, round as usize + 1);
+        timings[2].push(start.elapsed());
+    }
+    for (key, mut samples) in ["fresh", "cached", "post-count"].into_iter().zip(timings) {
+        samples.sort();
+        eprintln!("{key} median {:?}", samples[3]);
+    }
+}

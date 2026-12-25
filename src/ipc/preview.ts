@@ -1,3 +1,5 @@
+import manifest from "../../package.json" with { type: "json" };
+import { handoffFrom, reviewerFor, reviewerForTurn } from "./collaboration.ts";
 import type {
   AgentDoctorItem,
   AppSettings,
@@ -29,6 +31,7 @@ type EventListener = (event: EngineEvent) => void;
 
 const listeners = new Set<EventListener>();
 const activeStreams = new Map<string, { cancelled: boolean; turnId: string }>();
+const queuedReviews = new Map<string, number>();
 
 function emit(event: EngineEvent) {
   for (const fn of listeners) {
@@ -700,6 +703,7 @@ function createInitialDb(): PreviewDb {
       theme: "light",
       sendShortcut: "enter",
       keepAwakeMode: "auto",
+      performanceMode: "balanced",
       preferredIde: "cursor",
       defaultAgentId: "codex",
       sidebarWidth: 276,
@@ -740,7 +744,7 @@ export const previewBackend = {
     return clone({
       platform: "macos",
       arch: "aarch64",
-      appVersion: "1.0.0-preview",
+      appVersion: `${manifest.version}-preview`,
       settings: db.settings,
       projects: db.projects,
       threads: db.threads,
@@ -749,6 +753,7 @@ export const previewBackend = {
       accounts: db.accounts,
       customAgents: db.customAgents,
       keepAwakeActive: db.keepAwakeActive,
+      onBattery: false,
       availableIdes: [
         { id: "cursor", name: "Cursor", installed: true },
         { id: "vscode", name: "VS Code", installed: true },
@@ -875,6 +880,7 @@ export const previewBackend = {
     if (input.activeAgentId !== undefined) thread.activeAgentId = input.activeAgentId;
     if (input.activeModelId !== undefined) thread.activeModelId = input.activeModelId;
     if (input.reasoningEffort !== undefined) thread.reasoningEffort = input.reasoningEffort;
+    if (input.inferenceSpeed !== undefined) thread.inferenceSpeed = input.inferenceSpeed;
     if (input.executionMode !== undefined) thread.executionMode = input.executionMode;
     if (input.pinned !== undefined) thread.pinned = input.pinned;
     if (input.archived !== undefined) {
@@ -901,13 +907,26 @@ export const previewBackend = {
     const srcTurns = db.turnsByThread[threadId] ?? [];
     const copiedTurns = srcTurns
       .filter((t) => (throughSeq != null ? t.seq <= throughSeq : true))
-      .map((t) => ({ ...clone(t), turnId: uid("turn"), threadId: newId }));
+      .map((t) => ({
+        ...clone(t), turnId: uid("turn"), threadId: newId,
+        preSnapshotRef: null, postSnapshotRef: null,
+      }));
+    const latest = copiedTurns.at(-1);
+    const native = latest && latest.seq === srcTurns.length &&
+      reviewerForTurn(latest) && src.nativeSessionId &&
+      src.nativeSessionAgentId === latest.agentId && src.activeAgentId === latest.agentId;
+    const base = `${src.title} (Fork #${latest?.seq ?? 0})`;
+    const titles = new Set(db.threads.filter((t) => t.projectId === src.projectId).map((t) => t.title));
+    let title = base;
+    for (let copy = 2; titles.has(title); copy++) title = `${base} · ${copy}`;
     const forked: ThreadRecord = {
       ...clone(src),
       threadId: newId,
-      title: `${src.title} (Fork #${throughSeq ?? srcTurns.length})`,
+      title,
       status: "idle",
       pinned: false,
+      nativeSessionId: native ? uid("sess") : null,
+      nativeSessionAgentId: native ? src.activeAgentId : null,
       worktreeBranch: `ollie/fork-${newId.slice(-5)}`,
       worktreePath: `/Users/dev/.ollie/worktrees/${newId}`,
       createdAt: nowIso(),
@@ -923,24 +942,56 @@ export const previewBackend = {
     return clone(db.turnsByThread[threadId] ?? []);
   },
 
-  async sendMessage(input: SendMessageInput): Promise<TurnRecord> {
+  async listTurnsPage(
+    threadId: string,
+    beforeSeq: number | null,
+    limit: number
+  ): Promise<TurnRecord[]> {
+    const turns = db.turnsByThread[threadId] ?? [];
+    const end = beforeSeq == null ? turns.length : Math.min(turns.length, beforeSeq - 1);
+    return clone(turns.slice(Math.max(0, end - limit), end));
+  },
+
+  async listSnapshotSeqs(threadId: string): Promise<number[]> {
+    return (db.turnsByThread[threadId] ?? [])
+      .filter((turn) => turn.preSnapshotRef && turn.postSnapshotRef)
+      .map((turn) => turn.seq);
+  },
+
+  async reviewTurn(threadId: string, turnSeq: number): Promise<TurnRecord> {
+    const source = db.turnsByThread[threadId]?.find((turn) => turn.seq === turnSeq);
+    const reviewer = source && reviewerForTurn(source);
+    if (!source || !reviewer) throw new Error("Turn cannot be reviewed");
+    return previewBackend.sendMessage({
+      threadId,
+      agentId: reviewer,
+      prompt: `Review #${turnSeq}`,
+      executionMode: "plan",
+    }, source);
+  },
+
+  async sendMessage(input: SendMessageInput, source?: TurnRecord): Promise<TurnRecord> {
     const thread = db.threads.find((t) => t.threadId === input.threadId);
     if (!thread) throw new Error("Thread not found");
+    if (activeStreams.has(thread.threadId) || queuedReviews.has(thread.threadId)) {
+      throw new Error("Thread is busy");
+    }
     const existing = db.turnsByThread[thread.threadId] ?? [];
     const nextSeq = existing.length + 1;
     const agentId = input.agentId ?? thread.activeAgentId;
-    const contextMode =
-      thread.nativeSessionAgentId && thread.nativeSessionAgentId !== agentId
-        ? "replay_folded"
-        : "native_resume";
+    const contextMode = !source && thread.nativeSessionId && thread.nativeSessionAgentId === agentId
+      ? "native_resume" : "replay_folded";
 
     if (thread.title === "New Thread") {
       thread.title = input.prompt.slice(0, 48);
     }
-    thread.activeAgentId = agentId;
-    if (input.modelId !== undefined) thread.activeModelId = input.modelId;
-    if (input.reasoningEffort !== undefined) thread.reasoningEffort = input.reasoningEffort;
-    if (input.executionMode !== undefined) thread.executionMode = input.executionMode;
+    if (!source) {
+      thread.activeAgentId = agentId;
+      if (input.modelId !== undefined) thread.activeModelId = input.modelId;
+      if (input.reasoningEffort !== undefined) thread.reasoningEffort = input.reasoningEffort;
+      if (input.inferenceSpeed !== undefined) thread.inferenceSpeed = input.inferenceSpeed;
+      if (input.executionMode !== undefined) thread.executionMode = input.executionMode;
+    }
     thread.status = "running";
     thread.updatedAt = nowIso();
 
@@ -949,8 +1000,11 @@ export const previewBackend = {
       threadId: thread.threadId,
       seq: nextSeq,
       agentId,
-      modelId: input.modelId ?? thread.activeModelId,
-      reasoningEffort: input.reasoningEffort ?? thread.reasoningEffort,
+      reviewOfSeq: source?.seq ?? null,
+      handoffFromAgentId: source?.agentId ?? handoffFrom(existing, agentId),
+      modelId: source ? null : thread.activeModelId,
+      reasoningEffort: source ? null : thread.reasoningEffort,
+      inferenceSpeed: source ? null : thread.inferenceSpeed,
       executionMode: input.executionMode ?? thread.executionMode,
       prompt: input.prompt,
       attachments: input.attachments ?? [],
@@ -961,7 +1015,7 @@ export const previewBackend = {
       planItems: [],
       status: "running",
       errorMessage: null,
-      preSnapshotRef: `refs/ollie/snapshots/t${nextSeq}-pre-${Math.random().toString(16).slice(2, 6)}`,
+      preSnapshotRef: source ? null : `refs/ollie/snapshots/t${nextSeq}-pre-${Math.random().toString(16).slice(2, 6)}`,
       postSnapshotRef: null,
       footprint: null,
       usage: null,
@@ -979,24 +1033,27 @@ export const previewBackend = {
     const streamToken = { cancelled: false, turnId: turn.turnId };
     activeStreams.set(thread.threadId, streamToken);
 
-    const reasoningChunks = [
+    const reasoningChunks = source ? [
+      "Reviewing the provided response and patch without tools or workspace access.",
+    ] : [
       "Inspecting worktree state and repository symbols…\n",
       `Selected ${agentId} (${turn.modelId ?? "default"}) in ${turn.executionMode} mode.\n`,
       "Planning minimal, well-typed edits with snapshot protection.",
     ];
 
-    const responseText =
-      `Completed analysis for **"${input.prompt.slice(0, 80)}"** using \`${agentId}\`.\n\n` +
-      "### Summary of Proposed Changes\n" +
-      "1. Verified worktree isolation and created pre-turn hidden snapshot.\n" +
-      "2. Scanned affected modules with zero breaking IPC changes.\n" +
-      "3. Ready to apply or verify in the Diff tab.\n\n" +
-      "```ts\nexport const previewStreaming = {\n" +
-      `  agent: "${agentId}",\n` +
-      `  mode: "${turn.executionMode}",\n` +
-      `  contextMode: "${contextMode}",\n` +
-      "  fpsTarget: 60,\n" +
-      "};\n```\n";
+    const responseText = source
+      ? `**Preview review of #${source.seq}**\n\nCheck error propagation and add a cancellation regression test. No files were modified.`
+      : `Completed analysis for **"${input.prompt.slice(0, 80)}"** using \`${agentId}\`.\n\n` +
+        "### Summary of Proposed Changes\n" +
+        "1. Verified worktree isolation and created pre-turn hidden snapshot.\n" +
+        "2. Scanned affected modules with zero breaking IPC changes.\n" +
+        "3. Ready to apply or verify in the Diff tab.\n\n" +
+        "```ts\nexport const previewStreaming = {\n" +
+        `  agent: "${agentId}",\n` +
+        `  mode: "${turn.executionMode}",\n` +
+        `  contextMode: "${contextMode}",\n` +
+        "  fpsTarget: 60,\n" +
+        "};\n```\n";
 
     void (async () => {
       const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -1013,43 +1070,45 @@ export const previewBackend = {
       }
 
       if (streamToken.cancelled) return;
-      const toolCall: TurnRecord["toolCalls"][number] = {
-        callId: uid("tc"),
-        name: "search_workspace",
-        kind: "search",
-        inputSummary: `rg --files "${input.prompt.slice(0, 28)}"`,
-        outputPreview: "Found 4 relevant files in src/ and crates/.",
-        status: "running",
-        startedAt: nowIso(),
-        completedAt: null,
-      };
-      turn.toolCalls.push(toolCall);
-      emit({
-        type: "tool_call_updated",
-        threadId: thread.threadId,
-        turnId: turn.turnId,
-        toolCall: clone(toolCall),
-      });
-      emit({
-        type: "plan_updated",
-        threadId: thread.threadId,
-        turnId: turn.turnId,
-        planItems: [
-          { id: "s1", title: "Analyze prompt & workspace context", status: "completed" },
-          { id: "s2", title: "Draft verified implementation response", status: "in_progress" },
-        ],
-      });
-      await sleep(220);
+      if (!source) {
+        const toolCall: TurnRecord["toolCalls"][number] = {
+          callId: uid("tc"),
+          name: "search_workspace",
+          kind: "search",
+          inputSummary: `rg --files "${input.prompt.slice(0, 28)}"`,
+          outputPreview: "Found 4 relevant files in src/ and crates/.",
+          status: "running",
+          startedAt: nowIso(),
+          completedAt: null,
+        };
+        turn.toolCalls.push(toolCall);
+        emit({
+          type: "tool_call_updated",
+          threadId: thread.threadId,
+          turnId: turn.turnId,
+          toolCall: clone(toolCall),
+        });
+        emit({
+          type: "plan_updated",
+          threadId: thread.threadId,
+          turnId: turn.turnId,
+          planItems: [
+            { id: "s1", title: "Analyze prompt & workspace context", status: "completed" },
+            { id: "s2", title: "Draft verified implementation response", status: "in_progress" },
+          ],
+        });
+        await sleep(220);
 
-      if (streamToken.cancelled) return;
-      toolCall.status = "completed";
-      toolCall.completedAt = nowIso();
-      emit({
-        type: "tool_call_updated",
-        threadId: thread.threadId,
-        turnId: turn.turnId,
-        toolCall: clone(toolCall),
-      });
+        if (streamToken.cancelled) return;
+        toolCall.status = "completed";
+        toolCall.completedAt = nowIso();
+        emit({
+          type: "tool_call_updated",
+          threadId: thread.threadId,
+          turnId: turn.turnId,
+          toolCall: clone(toolCall),
+        });
+      }
 
       for (let i = 0; i < responseText.length; i += 10) {
         if (streamToken.cancelled) return;
@@ -1065,13 +1124,13 @@ export const previewBackend = {
       }
 
       if (streamToken.cancelled) return;
-      turn.planItems = [
+      turn.planItems = source ? [] : [
         { id: "s1", title: "Analyze prompt & workspace context", status: "completed" },
         { id: "s2", title: "Draft verified implementation response", status: "completed" },
       ];
       turn.status = "completed";
       turn.completedAt = nowIso();
-      turn.postSnapshotRef = `refs/ollie/snapshots/t${nextSeq}-post-${Math.random().toString(16).slice(2, 6)}`;
+      turn.postSnapshotRef = source ? null : `refs/ollie/snapshots/t${nextSeq}-post-${Math.random().toString(16).slice(2, 6)}`;
       turn.usage = {
         inputTokens: 1840,
         outputTokens: 420,
@@ -1080,13 +1139,26 @@ export const previewBackend = {
         totalCostUsd: 0.0046,
       };
       thread.status = "idle";
-      thread.nativeSessionAgentId = agentId;
-      thread.nativeSessionId = thread.nativeSessionId ?? uid("sess");
+      thread.nativeSessionAgentId = source ? null : agentId;
+      thread.nativeSessionId = source ? null : contextMode === "native_resume" ? thread.nativeSessionId : uid("sess");
       thread.totalInputTokens += turn.usage.inputTokens;
       thread.totalOutputTokens += turn.usage.outputTokens;
       thread.updatedAt = nowIso();
 
       activeStreams.delete(thread.threadId);
+      const reviewer = input.autoReview && reviewerFor(agentId);
+      if (reviewer && !source) {
+        const { threadId } = thread;
+        queuedReviews.set(threadId, nextSeq);
+        emit({ type: "review_queued", threadId, turnSeq: nextSeq, agentId: reviewer });
+        setTimeout(() => {
+          if (queuedReviews.get(threadId) !== nextSeq) return;
+          queuedReviews.delete(threadId);
+          void previewBackend.reviewTurn(threadId, nextSeq).catch((err) => {
+            emit({ type: "review_skipped", threadId, turnSeq: nextSeq, reason: String(err) });
+          });
+        }, 450);
+      }
       emit({ type: "turn_finished", turn: clone(turn) });
       emit({ type: "thread_updated", thread: clone(thread) });
     })();
@@ -1097,6 +1169,7 @@ export const previewBackend = {
   async steerTurn(threadId: string, note: string): Promise<void> {
     const turns = db.turnsByThread[threadId] ?? [];
     const active = turns[turns.length - 1];
+    if (active?.reviewOfSeq != null) throw new Error("Review is read-only");
     if (active && active.status === "running") {
       active.steeringNotes.push(note);
       emit({ type: "turn_started", turn: clone(active) });
@@ -1109,6 +1182,12 @@ export const previewBackend = {
   },
 
   async cancelTurn(threadId: string): Promise<void> {
+    const turnSeq = queuedReviews.get(threadId);
+    if (turnSeq != null) {
+      queuedReviews.delete(threadId);
+      emit({ type: "review_skipped", threadId, turnSeq, reason: "Cancelled" });
+      return;
+    }
     const stream = activeStreams.get(threadId);
     if (stream) {
       stream.cancelled = true;
@@ -1135,7 +1214,7 @@ export const previewBackend = {
     return {
       attachmentId: uid("att"),
       name,
-      mimeType: "text/plain",
+      mimeType: name.endsWith(".png") ? "image/png" : name.endsWith(".wav") ? "audio/wav" : "text/plain",
       path: sourcePath,
       sizeBytes: 4096,
     };

@@ -11,3 +11,5 @@ if (rootEl) {
     </React.StrictMode>
   );
 }
+
+if (import.meta.env.VITE_OLLIE_BENCH === "1") void import("./bench");

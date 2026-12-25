@@ -1,6 +1,8 @@
 //! Cross-platform Git worktree and hidden-ref snapshot engine for Ollie Desktop.
 
+mod diff;
 pub mod git;
+mod index;
 pub mod snapshot;
 pub mod worktree;
 
@@ -44,10 +46,11 @@ pub use git::{
     repo_top_level, run_git, run_git_allow_failure, run_git_readonly, GitOutput,
 };
 pub use snapshot::{
-    capture_snapshot, compute_diff, delete_thread_snapshots, land_worktree, revert_to_snapshot,
-    snapshot_ref_name, SnapshotPhase, MAX_FILE_PATCH_BYTES, MAX_FILE_PATCH_LINES,
-    MAX_PATCH_LINE_BYTES, MAX_RAW_DIFF_BYTES,
+    capture_snapshot, compute_diff, compute_diff_view, delete_thread_snapshots, land_worktree,
+    revert_to_snapshot, snapshot_ref_name, DiffView, SnapshotPhase, MAX_FILE_PATCH_BYTES,
+    MAX_FILE_PATCH_LINES, MAX_PATCH_LINE_BYTES, MAX_RAW_DIFF_BYTES,
 };
 pub use worktree::{
-    PreparedWorkspace, WorktreeEngine, WorktreeGcReport, WorktreeInfo, OLLIE_BRANCH_PREFIX,
+    validate_worktree, PreparedWorkspace, WorktreeEngine, WorktreeGcReport, WorktreeInfo,
+    OLLIE_BRANCH_PREFIX,
 };

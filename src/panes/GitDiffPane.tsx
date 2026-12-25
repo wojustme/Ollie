@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { Virtuoso } from "react-virtuoso";
 import {
   RefreshCw,
   RotateCcw,
@@ -10,61 +12,69 @@ import {
 import { useI18n } from "../i18n";
 import { Select } from "../components/Select";
 import * as cmd from "../ipc/commands";
+import { createPatchLoader, parseUnifiedPatch, patchWindow, ROW_HEIGHT, type ParsedDiffRow } from "../ipc/patches";
 import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
+import { effectiveMode, foreground, patchBudget } from "../ipc/performance";
+import { useForeground } from "../usePerformance";
 import type {
   DiffFileEntry,
   DiffFileStatus,
   LandWorktreeResult,
-  TurnRecord,
   WorktreeDiffResponse,
 } from "../ipc/types";
 
-const EMPTY_TURNS: TurnRecord[] = [];
+const PatchRow = React.memo(({ row, index }: { row: ParsedDiffRow; index: number }) => (
+  <tr className={`diff-row-${row.type}`} aria-rowindex={index + 1}>
+    <td className="diff-line-num">{row.oldLine ?? ""}</td>
+    <td className="diff-line-num">{row.newLine ?? ""}</td>
+    <td className="diff-line-code">{row.text}</td>
+  </tr>
+));
 
-interface ParsedDiffRow {
-  type: "hunk" | "add" | "del" | "ctx" | "meta";
-  oldLine: number | null;
-  newLine: number | null;
-  text: string;
-}
-
-function parseUnifiedPatch(patch: string): ParsedDiffRow[] {
-  if (!patch) return [];
-  const lines = patch.split("\n");
-  const rows: ParsedDiffRow[] = [];
-  let oldNum = 0;
-  let newNum = 0;
-
-  for (const line of lines) {
-    if (line.startsWith("@@")) {
-      const m = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      if (m) {
-        oldNum = Number(m[1]);
-        newNum = Number(m[2]);
-      }
-      rows.push({ type: "hunk", oldLine: null, newLine: null, text: line });
-    } else if (
-      line.startsWith("diff --git") ||
-      line.startsWith("index ") ||
-      line.startsWith("--- ") ||
-      line.startsWith("+++ ")
-    ) {
-      rows.push({ type: "meta", oldLine: null, newLine: null, text: line });
-    } else if (line.startsWith("+")) {
-      rows.push({ type: "add", oldLine: null, newLine: newNum++, text: line });
-    } else if (line.startsWith("-")) {
-      rows.push({ type: "del", oldLine: oldNum++, newLine: null, text: line });
-    } else {
-      rows.push({
-        type: "ctx",
-        oldLine: oldNum > 0 ? oldNum++ : null,
-        newLine: newNum > 0 ? newNum++ : null,
-        text: line,
-      });
-    }
-  }
-  return rows;
-}
+const PatchTable = React.memo(({ text }: { text: string }) => {
+  const { rows, width } = useMemo(() => parseUnifiedPatch(text), [text]);
+  const viewport = useRef<HTMLDivElement>(null);
+  const [height, setHeight] = useState(640);
+  const [scroll, setScroll] = useState(0);
+  const scrolled = useRef(false);
+  const range = patchWindow(rows.length, scroll, height);
+  useLayoutEffect(() => {
+    const pane = viewport.current!;
+    // Avoid forcing a synchronous WebKit layout on every cached file switch.
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setHeight(entry.contentRect.height);
+    });
+    const measure = () => {
+      scrolled.current = true;
+      setScroll(Math.floor(pane.scrollTop / (8 * ROW_HEIGHT)) * 8 * ROW_HEIGHT);
+    };
+    observer.observe(pane);
+    pane.addEventListener("scroll", measure, { passive: true });
+    return () => {
+      observer.disconnect();
+      pane.removeEventListener("scroll", measure);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (!scrolled.current) return;
+    scrolled.current = false;
+    viewport.current!.scrollTo(0, 0);
+    setScroll(0);
+  }, [rows]);
+  return (
+    <div ref={viewport} className="diff-viewer-wrap">
+      <table className="diff-table" aria-rowcount={rows.length} style={{ minWidth: `calc(118px + ${width}ch)` }}>
+        <tbody>
+          <tr aria-hidden="true" style={{ height: range.first * ROW_HEIGHT }} />
+          {rows.slice(range.first, range.end).map((row, slot) => (
+            <PatchRow key={(range.first + slot) % (range.end - range.first)} row={row} index={range.first + slot} />
+          ))}
+          <tr aria-hidden="true" style={{ height: Math.max(0, rows.length - range.end) * ROW_HEIGHT }} />
+        </tbody>
+      </table>
+    </div>
+  );
+});
 
 function statusLetter(status: DiffFileStatus): string {
   switch (status) {
@@ -85,18 +95,47 @@ export const GitDiffPane: React.FC = () => {
   const threads = useStoreSelector((s) => s.threads);
   const projects = useStoreSelector((s) => s.projects);
   const diffTurnSeq = useStoreSelector((s) => s.diffTurnSeq);
-  const turns = useStoreSelector((s) =>
-    s.activeThreadId ? s.turnsByThread[s.activeThreadId] ?? EMPTY_TURNS : EMPTY_TURNS
+  const mode = useStoreSelector(effectiveMode);
+  const budget = patchBudget(mode, useForeground());
+  const lastSnapshot = useStoreSelector((s) =>
+    s.activeThreadId ? s.turnsByThread[s.activeThreadId]?.at(-1)?.postSnapshotRef : null
   );
+  const [snapshotSeqs, setSnapshotSeqs] = useState<number[]>([]);
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    if (!activeThreadId) return;
+    let live = true;
+    void cmd.listSnapshotSeqs(activeThreadId).then((seqs) => {
+      if (live) setSnapshotSeqs(seqs.reverse());
+    }).catch((err) => {
+      if (live) pushToast(String(err), "error");
+    });
+    return () => { live = false; };
+  }, [activeThreadId, lastSnapshot, refresh]);
+
+  const scopeOptions = useMemo(() => [
+    { value: "live", label: t("liveWorkingTree") },
+    ...snapshotSeqs.map((seq) => ({
+      value: String(seq),
+      label: t("turnSnapshot", { seq }),
+    })),
+  ], [snapshotSeqs, t]);
 
   const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
   const project = thread
     ? projects.find((p) => p.projectId === thread.projectId) ?? null
     : null;
 
-  const [diff, setDiff] = useState<WorktreeDiffResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [summary, setSummary] = useState<{
+    seq: number | null;
+    diff: WorktreeDiffResponse;
+  } | null>(null);
+  const [patch, setPatch] = useState<{ file: DiffFileEntry; text: string } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const diff = summary?.seq === diffTurnSeq ? summary.diff : null;
+  const loading = !diff && !loadError;
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const previewPath = useEffectEvent(() => selectedPath ?? "");
   const [confirmRevert, setConfirmRevert] = useState(false);
 
   // Land Worktree Modal State
@@ -110,48 +149,115 @@ export const GitDiffPane: React.FC = () => {
     setTargetBranch(project?.defaultBranch ?? "main");
   }, [project?.defaultBranch]);
 
-  const loadDiff = useCallback(async () => {
+  useEffect(() => {
     if (!activeThreadId) return;
-    setLoading(true);
-    try {
-      const res = await cmd.getThreadDiff(activeThreadId, diffTurnSeq);
-      setDiff(res);
-      setSelectedPath((prev) =>
-        prev && res.files.some((f) => f.path === prev)
-          ? prev
-          : res.files[0]?.path ?? null
+    let live = true;
+    setConfirmRevert(false);
+    setLoadError(null);
+    setSummary(null);
+    setPatch(null);
+    void cmd.getThreadDiffSummary(activeThreadId, diffTurnSeq, previewPath())
+      .then((response) => {
+        if (!live) return;
+        setSummary({ seq: diffTurnSeq, diff: response });
+        if (diffTurnSeq == null) {
+          storeActions.setDiffCount(activeThreadId, response.files.length);
+        }
+      })
+      .catch((err) => {
+        if (live) setLoadError(String(err));
+      });
+    return () => { live = false; };
+  }, [activeThreadId, diffTurnSeq, refresh]);
+
+  const selectedFile = useMemo(
+    () => diff?.files.find((f) => f.path === selectedPath) ?? diff?.files[0] ?? null,
+    [diff, selectedPath]
+  );
+
+  const selectPatch = useMemo(() => {
+    if (!activeThreadId || !diff) return null;
+    return createPatchLoader(async (file) => {
+      const response = await cmd.getThreadFileDiff(
+        activeThreadId, diffTurnSeq, file.path, file.oldPath,
+        diffTurnSeq == null ? diff.headRef : null, true
       );
-    } catch (err) {
-      pushToast(
-        err instanceof Error ? err.message : "Failed to load diff",
-        "error"
-      );
-      setDiff(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [activeThreadId, diffTurnSeq]);
+      return response.files.find((f) => f.path === file.path)?.patch ?? "";
+    });
+  }, [activeThreadId, diff, diffTurnSeq]);
 
   useEffect(() => {
-    void loadDiff();
-  }, [loadDiff]);
+    selectPatch?.setCapacity(budget.files);
+  }, [selectPatch, budget.files]);
 
-  const selectedFile: DiffFileEntry | null = useMemo(() => {
-    if (!diff || !selectedPath) return diff?.files[0] ?? null;
-    return diff.files.find((f) => f.path === selectedPath) ?? diff.files[0] ?? null;
-  }, [diff, selectedPath]);
+  // A warm patch should never pass through a blank loading state. Commit
+  // the selection and its bounded viewport together in the click handler.
+  // Cold reads remain asynchronous, and never block the file list.
+  const chooseFile = React.useCallback((file: DiffFileEntry) => {
+    const text = file.patch || selectPatch?.cached(file);
+    if (text === undefined) {
+      setPatch(null);
+      setSelectedPath(file.path);
+      return;
+    }
+    flushSync(() => {
+      setSelectedPath(file.path);
+      setPatch({ file, text });
+    });
+  }, [selectPatch]);
 
-  const parsedRows = useMemo(
-    () => (selectedFile ? parseUnifiedPatch(selectedFile.patch) : []),
-    [selectedFile]
-  );
+  useEffect(() => {
+    if (import.meta.env.VITE_OLLIE_BENCH !== "1" || !selectPatch || !diff) return;
+    window.ollieBenchSelect = (path) => chooseFile(diff.files.find((f) => f.path === path)!);
+    window.ollieBenchCached = (index) => selectPatch.peek(diff.files[index]!) !== undefined;
+    return () => {
+      delete window.ollieBenchSelect;
+      delete window.ollieBenchCached;
+    };
+  }, [selectPatch, diff, chooseFile]);
+
+  useEffect(() => {
+    if (!selectPatch || !selectedFile || selectedFile.patch || patch?.file === selectedFile) return;
+    return selectPatch({
+      file: selectedFile,
+      show: (text) => setPatch({ file: selectedFile, text }),
+      fail: (err) => {
+        pushToast(String(err), "error");
+        setPatch({ file: selectedFile, text: "" });
+      },
+    });
+  }, [selectPatch, selectedFile, patch?.file]);
+
+  const patchText = selectedFile?.patch || (patch?.file === selectedFile ? patch.text : null);
+
+  useEffect(() => {
+    if (!budget.preload || !diff || !selectedFile || !selectPatch || patchText === null) return;
+    const next = diff.files[diff.files.indexOf(selectedFile) + 1];
+    if (!next) return;
+    // Give explicit selections priority. Speculative reads use this exact
+    // snapshot and can never populate the next summary's cache.
+    const timer = window.setTimeout(() => {
+      if (foreground()) selectPatch.preload(next);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [budget.preload, diff, selectedFile, selectPatch, patchText]);
+
+  const copyPatch = async () => {
+    if (!patchText) return;
+    try {
+      await navigator.clipboard.writeText(patchText);
+      pushToast(t("copied"));
+    } catch (error) {
+      pushToast(String(error), "error");
+    }
+  };
 
   const handleRevert = async () => {
     if (!activeThreadId || diffTurnSeq == null) return;
     setConfirmRevert(false);
-    await storeActions.revertToTurn(activeThreadId, diffTurnSeq);
-    storeActions.setDiffTurnSeq(null);
-    void loadDiff();
+    if (await storeActions.revertToTurn(activeThreadId, diffTurnSeq)) {
+      storeActions.setDiffTurnSeq(null);
+    }
   };
 
   const handleLand = async (ev: React.FormEvent) => {
@@ -165,7 +271,7 @@ export const GitDiffPane: React.FC = () => {
         commitMessage.trim() || null
       );
       setLandResult(res);
-      void loadDiff();
+      setRefresh((n) => n + 1);
     } catch (err) {
       pushToast(
         err instanceof Error ? err.message : "Failed to land worktree",
@@ -199,17 +305,7 @@ export const GitDiffPane: React.FC = () => {
             }}
             ariaLabel="Diff Scope"
             menuMinWidth={240}
-            options={[
-              { value: "live", label: t("liveWorkingTree") },
-              ...turns.map((turn) => ({
-                value: String(turn.seq),
-                label: t("turnSnapshot", { seq: turn.seq }),
-                badge:
-                  turn.preSnapshotRef && turn.postSnapshotRef
-                    ? `${turn.preSnapshotRef.slice(-6)}..${turn.postSnapshotRef.slice(-6)}`
-                    : undefined,
-              })),
-            ]}
+            options={scopeOptions}
           />
 
           {diff && (
@@ -231,13 +327,13 @@ export const GitDiffPane: React.FC = () => {
             type="button"
             className="btn btn-sm"
             disabled={loading}
-            onClick={() => void loadDiff()}
+            onClick={() => setRefresh((n) => n + 1)}
           >
             <RefreshCw size={13} />
             <span>{t("refreshDiff")}</span>
           </button>
 
-          {diffTurnSeq != null &&
+          {diffTurnSeq != null && diff &&
             (confirmRevert ? (
               <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                 <span style={{ fontSize: 12, color: "var(--status-danger)" }}>
@@ -288,7 +384,11 @@ export const GitDiffPane: React.FC = () => {
         </div>
       </div>
 
-      {!diff || diff.files.length === 0 ? (
+      {loading || loadError ? (
+        <div className="empty-state">
+          <p>{loadError ?? t("loadingDiff")}</p>
+        </div>
+      ) : !diff || diff.files.length === 0 ? (
         <div className="empty-state">
           <div className="empty-state-icon">
             <CheckCircle2 size={22} />
@@ -299,14 +399,14 @@ export const GitDiffPane: React.FC = () => {
       ) : (
         <div className="diff-split">
           <aside className="diff-files-sidebar">
-            {diff.files.map((file) => {
+            <Virtuoso data={diff.files} fixedItemHeight={34} itemContent={(_, file) => {
               const active = selectedFile?.path === file.path;
               return (
                 <button
                   key={file.path}
                   type="button"
                   className={`diff-file-btn${active ? " active" : ""}`}
-                  onClick={() => setSelectedPath(file.path)}
+                  onClick={() => chooseFile(file)}
                 >
                   <span className={`diff-status-char ${file.status}`}>
                     {statusLetter(file.status)}
@@ -339,59 +439,38 @@ export const GitDiffPane: React.FC = () => {
                   </span>
                 </button>
               );
-            })}
+            }} />
           </aside>
 
-          <div className="diff-viewer-wrap">
-            {selectedFile && (
-              <>
-                <div
-                  style={{
-                    padding: "8px 14px",
-                    borderBottom: "1px solid var(--border-subtle)",
-                    background: "var(--bg-surface)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    position: "sticky",
-                    top: 0,
-                  }}
+          {selectedFile && (
+            <div className="diff-viewer">
+              <div className="diff-file-header">
+                <span className="mono diff-file-path" title={selectedFile.path}>
+                  {selectedFile.oldPath
+                    ? `${selectedFile.oldPath} → ${selectedFile.path}`
+                    : selectedFile.path}
+                </span>
+                <span className="mono">
+                  +{selectedFile.additions} / -{selectedFile.deletions}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={!patchText}
+                  onClick={() => void copyPatch()}
                 >
-                  <span className="mono" style={{ fontWeight: 600, fontSize: 12.5 }}>
-                    {selectedFile.oldPath
-                      ? `${selectedFile.oldPath} → ${selectedFile.path}`
-                      : selectedFile.path}
-                  </span>
-                  <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                    +{selectedFile.additions} / -{selectedFile.deletions}
-                  </span>
+                  {t("copyCode")}
+                </button>
+              </div>
+              {patchText ? (
+                <PatchTable text={patchText} />
+              ) : (
+                <div className="empty-state">
+                  <p>{patchText === null ? t("loadingDiff") : t("unrenderablePatch")}</p>
                 </div>
-
-                <table className="diff-table">
-                  <tbody>
-                    {parsedRows.map((row, idx) => (
-                      <tr
-                        key={idx}
-                        className={
-                          row.type === "add"
-                            ? "diff-row-add"
-                            : row.type === "del"
-                              ? "diff-row-del"
-                              : row.type === "hunk"
-                                ? "diff-row-hunk"
-                                : undefined
-                        }
-                      >
-                        <td className="diff-line-num">{row.oldLine ?? ""}</td>
-                        <td className="diff-line-num">{row.newLine ?? ""}</td>
-                        <td className="diff-line-code">{row.text}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

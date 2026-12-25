@@ -5,6 +5,12 @@ import { storeActions } from "../ipc/store";
 import type { ApprovalDecision, ApprovalRequest } from "../ipc/types";
 import { AgentBadge } from "./AgentBadge";
 
+export const TURN_PERMISSIONS = "item/permissions/requestApproval";
+
+function isPaths(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((path) => typeof path === "string" && path.length > 0);
+}
+
 interface ApprovalCardProps {
   approval: ApprovalRequest;
   threadTitle?: string;
@@ -17,6 +23,19 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
     const { t } = useI18n();
     const [showDetail, setShowDetail] = useState(false);
     const [busy, setBusy] = useState(false);
+
+    const options = Array.isArray(approval.detail?.options) ? approval.detail.options : null;
+    const once = options?.find((option) => ["allow_once", "allow"].includes(option?.kind));
+    const always = options?.find((option) => option?.kind === "allow_always");
+    const profile = approval.toolName === TURN_PERMISSIONS;
+    const { read, write, network, cwd, environmentId, reason, scope } = approval.detail ?? {};
+    const canShowProfile =
+      scope === "turn" &&
+      typeof cwd === "string" &&
+      typeof network === "boolean" &&
+      isPaths(read) &&
+      isPaths(write) &&
+      (network || read.length + write.length > 0);
 
     const riskClass =
       approval.riskLevel === "high"
@@ -62,7 +81,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
               }}
             />
             <span className="mono" style={{ fontWeight: 700, fontSize: 12.5 }}>
-              {approval.toolName}
+              {profile ? t("turnPermissions") : approval.toolName}
             </span>
             <span className={`badge ${riskClass}`}>{riskLabel}</span>
             <span className="badge badge-neutral mono">{approval.shortCode}</span>
@@ -81,7 +100,35 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
           )}
         </div>
 
-        <div className="gate-card-summary">{approval.targetSummary}</div>
+        {profile && canShowProfile ? (
+          <>
+            <div className="gate-card-summary" style={{ display: "grid", gap: 5, whiteSpace: "pre-wrap" }}>
+              {typeof environmentId === "string" && (
+                <div>{t("turnPermissionEnvironment")} · <bdi>{environmentId}</bdi></div>
+              )}
+              <div>{t("turnPermissionCwd")} · <bdi dir="ltr">{cwd}</bdi></div>
+              {typeof reason === "string" && reason && (
+                <div>{t("turnPermissionReason")} · <bdi>{reason}</bdi></div>
+              )}
+              {read.map((path, i) => (
+                <div key={`read-${i}`}>
+                  <strong>{t("turnPermissionRead")}</strong> · <bdi dir="ltr">{path}</bdi>
+                </div>
+              ))}
+              {write.map((path, i) => (
+                <div key={`write-${i}`}>
+                  <strong>{t("turnPermissionWrite")}</strong> · <bdi dir="ltr">{path}</bdi>
+                </div>
+              ))}
+              {network && (
+                <strong style={{ color: "var(--status-danger)" }}>{t("turnPermissionNetwork")}</strong>
+              )}
+            </div>
+            <span>{t("turnPermissionHint")}</span>
+          </>
+        ) : (
+          <div className="gate-card-summary">{approval.targetSummary}</div>
+        )}
 
         {showDetail && (
           <pre className="tool-card-output" style={{ borderRadius: "var(--radius-sm)", border: "1px solid var(--border-subtle)" }}>
@@ -109,23 +156,25 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
               <X size={13} />
               <span>{t("deny")}</span>
             </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={busy}
-              onClick={() => void decide("allow_always")}
-            >
-              <CheckCheck size={13} />
-              <span>{t("allowAlways")}</span>
-            </button>
+            {!profile && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy || (!!options && !always)}
+                onClick={() => void decide("allow_always")}
+              >
+                <CheckCheck size={13} />
+                <span>{typeof always?.name === "string" ? always.name : t("allowAlways")}</span>
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-ok btn-sm"
-              disabled={busy}
+              disabled={busy || (profile ? !canShowProfile : !!options && !once)}
               onClick={() => void decide("allow")}
             >
               <Check size={13} />
-              <span>{t("allow")}</span>
+              <span>{profile ? t("allowTurn") : typeof once?.name === "string" ? once.name : t("allow")}</span>
             </button>
           </div>
         </div>

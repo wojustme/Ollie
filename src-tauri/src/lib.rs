@@ -38,9 +38,8 @@ pub fn run() {
         .ensure_dirs()
         .expect("failed to create Ollie data directories");
 
-    let store = Arc::new(
-        OllieStore::open(&paths.db_path()).expect("failed to open Ollie SQLite database"),
-    );
+    let store =
+        Arc::new(OllieStore::open(&paths.db_path()).expect("failed to open Ollie SQLite database"));
 
     let initial_settings = store.get_settings().unwrap_or_default();
     let keep_awake = Arc::new(KeepAwakeController::new(initial_settings.keep_awake_mode));
@@ -50,12 +49,36 @@ pub fn run() {
         agents.set_custom_agents(custom_agents);
     }
 
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "macos")]
+    let context = {
+        // Let AppKit draw the title bar with the saved appearance from the
+        // first frame. A fixed light window background overrides its tint.
+        let mut context = context;
+        for window in &mut context.config_mut().app.windows {
+            if window.label == "main" {
+                window.background_color = None;
+                window.theme = engine::native_theme(&initial_settings.theme);
+            }
+        }
+        context
+    };
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
+            #[cfg(feature = "performance-bench")]
+            {
+                use tauri::Listener;
+                app.listen("ollie://bench", |event| {
+                    eprintln!("OLLIE_BENCH {}", event.payload())
+                });
+            }
             let app_handle = app.handle().clone();
             let bridge = Arc::new(TauriHostBridge::new(app_handle.clone()));
+            #[cfg(target_os = "macos")]
+            bridge.sync_theme(&initial_settings.theme);
             let engine = OllieEngine::new(
                 paths,
                 store,
@@ -65,6 +88,7 @@ pub fn run() {
             );
 
             engine.recover_interrupted_state();
+            tauri::async_runtime::spawn(OllieEngine::maintain_resources(Arc::downgrade(&engine)));
 
             match tray::setup_tray(&app_handle, Arc::clone(&engine)) {
                 Ok(controller) => {
@@ -76,6 +100,9 @@ pub fn run() {
                 }
             }
 
+            if let Some(main) = app.get_webview_window("main") {
+                engine.set_window_focused(main.is_focused().unwrap_or(true));
+            }
             app.manage(engine);
             info!(
                 platform = platform::platform_name(),
@@ -86,6 +113,19 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::Focused(focused) = event {
+                if window.label() == "main" {
+                    if let Some(engine) = window.try_state::<Arc<OllieEngine>>() {
+                        engine.set_window_focused(*focused);
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if let WindowEvent::ThemeChanged(theme) = event {
+                if window.label() == "main" {
+                    engine::sync_background(window, *theme);
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let engine = window.state::<Arc<OllieEngine>>();
                 if !engine.is_quitting() && engine.should_minimize_to_tray() {
@@ -109,16 +149,23 @@ pub fn run() {
             commands::threads::delete_thread,
             commands::threads::fork_thread,
             commands::threads::list_turns,
+            commands::threads::list_turns_page,
+            commands::threads::list_snapshot_seqs,
             commands::threads::send_message,
+            commands::threads::review_turn,
             commands::threads::steer_turn,
             commands::threads::cancel_turn,
             commands::threads::stage_attachment,
+            commands::threads::stage_attachment_bytes,
             commands::threads::search_threads,
             // Approvals & QuestionGate
             commands::approvals::resolve_approval,
             commands::approvals::answer_question,
             // Git Worktree & Hidden-Ref Snapshots
             commands::workspace::get_thread_diff,
+            commands::workspace::get_thread_diff_summary,
+            commands::workspace::get_thread_file_diff,
+            commands::workspace::get_thread_diff_count,
             commands::workspace::revert_thread_to_turn,
             commands::workspace::land_worktree,
             // Agents & Doctor
@@ -136,7 +183,7 @@ pub fn run() {
             commands::native::open_in_ide,
             commands::native::reveal_in_file_manager,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building Ollie desktop application");
 
     app.run(|app_handle, event| {

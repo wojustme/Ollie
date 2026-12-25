@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 import { previewBackend } from "./preview";
+import { attachmentName, type AttachmentSource } from "./attachmentBatch";
 import type {
   AgentDoctorItem,
   AppSettings,
@@ -124,9 +125,23 @@ export async function listTurns(threadId: string): Promise<TurnRecord[]> {
   return invoke<TurnRecord[]>("list_turns", { threadId });
 }
 
+export async function listTurnsPage(
+  threadId: string,
+  beforeSeq: number | null,
+  limit: number
+): Promise<TurnRecord[]> {
+  if (!isTauriRuntime()) return previewBackend.listTurnsPage(threadId, beforeSeq, limit);
+  return invoke<TurnRecord[]>("list_turns_page", { threadId, beforeSeq, limit });
+}
+
 export async function sendMessage(input: SendMessageInput): Promise<TurnRecord> {
   if (!isTauriRuntime()) return previewBackend.sendMessage(input);
   return invoke<TurnRecord>("send_message", { input });
+}
+
+export async function reviewTurn(threadId: string, turnSeq: number): Promise<TurnRecord> {
+  if (!isTauriRuntime()) return previewBackend.reviewTurn(threadId, turnSeq);
+  return invoke<TurnRecord>("review_turn", { threadId, turnSeq });
 }
 
 export async function steerTurn(threadId: string, note: string): Promise<void> {
@@ -139,9 +154,19 @@ export async function cancelTurn(threadId: string): Promise<void> {
   return invoke<void>("cancel_turn", { threadId });
 }
 
-export async function stageAttachment(sourcePath: string): Promise<AttachmentRef> {
-  if (!isTauriRuntime()) return previewBackend.stageAttachment(sourcePath);
-  return invoke<AttachmentRef>("stage_attachment", { sourcePath });
+export async function stageAttachment(source: AttachmentSource): Promise<AttachmentRef> {
+  if (typeof source === "string") {
+    if (!isTauriRuntime()) return previewBackend.stageAttachment(source);
+    return invoke<AttachmentRef>("stage_attachment", { sourcePath: source });
+  }
+  const name = attachmentName(source);
+  if (!isTauriRuntime()) {
+    const file = await previewBackend.stageAttachment(name);
+    return { ...file, sizeBytes: source.size, mimeType: source.type || file.mimeType };
+  }
+  return invoke<AttachmentRef>("stage_attachment_bytes", new Uint8Array(await source.arrayBuffer()), {
+    headers: { "x-ollie-filename": encodeURIComponent(name) },
+  });
 }
 
 // Approvals & QuestionGate
@@ -169,6 +194,11 @@ export async function answerQuestion(
 }
 
 // Git Worktree & Snapshots
+export async function listSnapshotSeqs(threadId: string): Promise<number[]> {
+  if (!isTauriRuntime()) return previewBackend.listSnapshotSeqs(threadId);
+  return invoke<number[]>("list_snapshot_seqs", { threadId });
+}
+
 export async function getThreadDiff(
   threadId: string,
   turnSeq?: number | null
@@ -177,6 +207,45 @@ export async function getThreadDiff(
   return invoke<WorktreeDiffResponse>("get_thread_diff", {
     threadId,
     turnSeq: turnSeq ?? null,
+  });
+}
+
+export async function getThreadDiffCount(
+  threadId: string,
+  afterTurnSeq: number | null
+): Promise<number> {
+  if (!isTauriRuntime()) return (await previewBackend.getThreadDiff(threadId)).files.length;
+  return invoke<number>("get_thread_diff_count", { threadId, afterTurnSeq });
+}
+
+export async function getThreadDiffSummary(
+  threadId: string,
+  turnSeq: number | null,
+  previewPath?: string
+): Promise<WorktreeDiffResponse> {
+  if (!isTauriRuntime()) {
+    const diff = await previewBackend.getThreadDiff(threadId, turnSeq);
+    const preview = previewPath === undefined ? null
+      : diff.files.find(f => f.path === previewPath) ?? diff.files[0];
+    return { ...diff, rawDiff: "", files: diff.files.map((f) => f === preview ? f : { ...f, patch: "" }) };
+  }
+  return invoke<WorktreeDiffResponse>("get_thread_diff_summary", { threadId, turnSeq, previewPath });
+}
+
+export async function getThreadFileDiff(
+  threadId: string,
+  turnSeq: number | null,
+  path: string,
+  oldPath: string | null,
+  headRef: string | null,
+  omitRawDiff = false
+): Promise<WorktreeDiffResponse> {
+  if (!isTauriRuntime()) {
+    const diff = await previewBackend.getThreadDiff(threadId, turnSeq);
+    return { ...diff, rawDiff: omitRawDiff ? "" : diff.rawDiff, files: diff.files.filter((f) => f.path === path) };
+  }
+  return invoke<WorktreeDiffResponse>("get_thread_file_diff", {
+    threadId, turnSeq, path, oldPath, headRef, omitRawDiff,
   });
 }
 
@@ -316,7 +385,9 @@ export async function pickDirectory(defaultPath?: string): Promise<string | null
 
 export async function pickFiles(): Promise<string[]> {
   if (!isTauriRuntime()) {
-    return ["/Users/dev/workspace/ollie-desktop/README.md"];
+    return ["README.md", "layout.png", "feedback.wav"].map((name) =>
+      `/Users/dev/workspace/ollie-desktop/${name}`
+    );
   }
   const selected = await openNativeDialog({
     directory: false,

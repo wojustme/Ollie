@@ -1,0 +1,459 @@
+//! Full pipeline tests using executable offline fixtures for the two built-in CLI manifests.
+use super::*;
+use ollie_core::{AgentOverrideConfig, ContextExecutionMode};
+use ollie_workspace::run_git;
+use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+const STUB: &str = r#"#!/usr/bin/env python3
+import json,os,sys,pathlib
+root=pathlib.Path(__file__).parent
+agy=pathlib.Path(__file__).name=="agy"
+def record(name,data):
+    with open(root/name, "a") as f:
+        print(json.dumps(data), file=f)
+def send(**fields):
+    print(json.dumps(dict(jsonrpc="2.0",**fields)),flush=True)
+for raw in sys.stdin:
+    m=json.loads(raw)
+    method,mid,p=m.get("method"),m.get("id"),m.get("params",{})
+    if method=="initialize":
+        send(id=mid,result={"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{},"fork":{},"close":{}}}})
+    elif method=="model/list":
+        send(id=mid,result={"data":[]})
+    elif method in ("thread/start","thread/resume"):
+        cwd=pathlib.Path(p["cwd"])
+        sid=p.get("threadId","codex-main")
+        send(id=mid,result={"thread":{"id":sid},"model":"mock"})
+    elif method in ("thread/fork","session/fork"):
+        record("forks",p)
+        if agy: send(id=mid,result={"sessionId":"agy-child"})
+        else: send(id=mid,result={"thread":{"id":"codex-child","forkedFromId":p["threadId"]},"cwd":p["cwd"]})
+    elif method=="turn/start":
+        text=p["input"][0]["text"]
+        record("codex-prompts",[p["threadId"],text])
+        answer="codex-answer"
+        if "peer_review" in text:
+            assert p["approvalPolicy"]=="never" and p["sandboxPolicy"]["type"]=="readOnly"
+            answer="codex-review"
+        elif text.endswith("write-one") or text.endswith("write-two"):
+            (cwd/"result.txt").write_text(text.splitlines()[-1]+"\n")
+            (cwd/".env").write_text("EXCLUDED_VALUE=local")
+        send(id=mid,result={"turn":{"id":"turn-a"}})
+        send(method="item/agentMessage/delta",params={"threadId":p["threadId"],"turnId":"turn-a","itemId":"msg","delta":answer})
+        send(method="turn/completed",params={"threadId":p["threadId"],"turn":{"id":"turn-a","status":"completed"}})
+    elif method in ("session/new","session/resume","session/load"):
+        sid=p.get("sessionId","agy-main")
+        send(id=mid,result={"sessionId":sid})
+    elif method=="session/set_mode":
+        mode=p["modeId"]
+        send(id=mid,result={})
+    elif method=="session/prompt":
+        text=p["prompt"][0]["text"]
+        record("agy-prompts",[sid,text,os.getcwd(),mode,len(p["prompt"])])
+        if "peer_review" in text: assert mode=="plan"
+        answer="agy-review" if "peer_review" in text else "agy-answer"
+        send(method="session/update", params={"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"text":answer}}})
+        send(id=mid,result={"stopReason":"end_turn"})
+    elif method=="session/close": send(id=mid,result={})
+    elif method!="initialized": send(id=mid,error={"code":-32601,"message":"unsupported"})
+"#;
+
+async fn fixture(
+    git: bool,
+) -> (
+    tempfile::TempDir,
+    Arc<OllieEngine>,
+    Arc<MockHostBridge>,
+    ThreadRecord,
+) {
+    let (tmp, e, bridge) = make_test_engine();
+    let root = tmp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    if git {
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "test"],
+            vec!["config", "user.email", "test@example.invalid"],
+            vec!["config", "commit.gpgsign", "false"],
+            vec!["commit", "--allow-empty", "-m", "base"],
+        ] {
+            run_git(&root, &args).await.unwrap();
+        }
+    }
+    let mut settings = AppSettings::default();
+    for (agent, name) in [("codex", "codex"), ("antigravity", "agy")] {
+        let file = tmp.path().join(name);
+        fs::write(&file, STUB).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        settings.agent_overrides.insert(
+            agent.into(),
+            AgentOverrideConfig {
+                binary_path: Some(file.display().to_string()),
+                ..Default::default()
+            },
+        );
+    }
+    e.update_settings(settings).unwrap();
+    let project = e
+        .create_project(CreateProjectInput {
+            name: "fixture".into(),
+            repo_root_path: root.display().to_string(),
+            default_agent_id: Some("codex".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let thread = e
+        .create_thread(CreateThreadInput {
+            project_id: project.project_id,
+            ..Default::default()
+        })
+        .unwrap();
+    (tmp, e, bridge, thread)
+}
+
+async fn wait_for(e: &OllieEngine, id: &str, n: i64) -> TurnRecord {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(t) = e.store.turn_at(id, n) {
+                if t.status != TurnStatus::Running {
+                    assert_eq!(t.status, TurnStatus::Completed, "{:?}", t.error_message);
+                    if e.scheduler.exclusive(id).is_ok() {
+                        return t;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn send(
+    e: &Arc<OllieEngine>,
+    id: &str,
+    agent: &str,
+    prompt: &str,
+    automatic: bool,
+) -> TurnRecord {
+    let turn = e
+        .send_message(SendMessageInput {
+            thread_id: id.into(),
+            prompt: prompt.into(),
+            agent_id: Some(agent.into()),
+            auto_review: automatic,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_for(e, id, turn.seq + i64::from(automatic)).await
+}
+
+fn log_lines(dir: &Path, name: &str) -> Vec<serde_json::Value> {
+    fs::read_to_string(dir.join(name))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn peer_round_trip_incrementally_resumes_both_native_sessions() {
+    let (temp, e, _, thread) = fixture(false).await;
+    let id = &thread.thread_id;
+    send(&e, id, "codex", "original-request", false).await;
+    let second = send(&e, id, "antigravity", "second-request", false).await;
+    assert_eq!(second.handoff_from_agent_id.as_deref(), Some("codex"));
+    assert_eq!(second.context_mode, ContextExecutionMode::ReplayFolded);
+    let third = send(&e, id, "codex", "third-request", false).await;
+    assert_eq!(third.context_mode, ContextExecutionMode::NativeResume);
+    let fourth = send(&e, id, "antigravity", "fourth-request", false).await;
+    assert_eq!(fourth.context_mode, ContextExecutionMode::NativeResume);
+    let c = log_lines(temp.path(), "codex-prompts");
+    let a = log_lines(temp.path(), "agy-prompts");
+    assert!(a[0][1].as_str().unwrap().contains("original-request"));
+    let prompt = c[1][1].as_str().unwrap();
+    assert!(
+        prompt.contains("second-request")
+            && prompt.contains("agy-answer")
+            && !prompt.contains("original-request")
+    );
+    let prompt = a[1][1].as_str().unwrap();
+    assert!(prompt.contains("third-request") && !prompt.contains("second-request"));
+    e.store.bump_history_epoch(id).unwrap();
+    let next = send(&e, id, "codex", "after-reset", false).await;
+    assert_eq!(next.context_mode, ContextExecutionMode::ReplayFolded);
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn review_session_does_not_acknowledge_handoff_for_the_next_writer() {
+    let (_temp, e, _, thread) = fixture(false).await;
+    let id = &thread.thread_id;
+    send(&e, id, "codex", "write", true).await;
+    let review = send(&e, id, "antigravity", "switch", true).await;
+    assert_eq!(review.review_of_seq, Some(3));
+    let switched = e.store.turn_at(id, 3).unwrap();
+    assert_eq!(switched.handoff_from_agent_id.as_deref(), Some("codex"));
+    let resumed = send(&e, id, "codex", "switch back", false).await;
+    assert_eq!(resumed.context_mode, ContextExecutionMode::NativeResume);
+    assert_eq!(
+        resumed.handoff_from_agent_id.as_deref(),
+        Some("antigravity")
+    );
+    let own_turn = send(&e, id, "codex", "continue", false).await;
+    assert!(own_turn.handoff_from_agent_id.is_none());
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn attachment_only_turn_shares_metadata_with_review_replay_and_native_handoff() {
+    let (temp, e, _, thread) = fixture(false).await;
+    let id = &thread.thread_id;
+    let original = temp.path().join("清单.md");
+    let secret = "LOCAL_CONTENT_42";
+    fs::write(&original, secret).unwrap();
+    let file = e.stage_attachment(original.to_str().unwrap()).unwrap();
+    let submit = |auto_review| {
+        e.send_message(SendMessageInput {
+            thread_id: id.clone(),
+            agent_id: Some("codex".into()),
+            attachments: vec![file.clone()],
+            auto_review,
+            ..Default::default()
+        })
+    };
+    submit(true).await.unwrap();
+    let review = wait_for(&e, id, 2).await;
+    assert_eq!(review.review_of_seq, Some(1));
+    assert!(review.attachments.is_empty());
+    let replay = send(&e, id, "antigravity", "first handoff", false).await;
+    assert_eq!(replay.context_mode, ContextExecutionMode::ReplayFolded);
+    let writer = submit(false).await.unwrap();
+    wait_for(&e, id, writer.seq).await;
+    let resumed = send(&e, id, "antigravity", "next handoff", false).await;
+    assert_eq!(resumed.context_mode, ContextExecutionMode::NativeResume);
+
+    let prompts = log_lines(temp.path(), "agy-prompts");
+    assert_eq!(prompts.len(), 3);
+    for row in prompts {
+        assert_eq!(row[4], 1, "unexpected extra attachment block");
+        let text = row[1].as_str().unwrap();
+        assert_eq!(text.matches("清单.md").count(), 1);
+        assert!(text.contains("text/markdown"));
+        assert!(text.contains(&format!("\"sizeBytes\":{}", secret.len())));
+        assert!(text.contains("Original files were not forwarded"));
+        assert!(!text.contains(&file.path) && !text.contains(&file.attachment_id));
+        assert!(!text.contains(secret));
+    }
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn isolated_review_uses_frozen_diff_and_preserves_writer() {
+    let (temp, e, bridge, thread) = fixture(true).await;
+    let id = &thread.thread_id;
+    let review = send(&e, id, "codex", "write-one", true).await;
+    assert_eq!(review.review_of_seq, Some(1));
+    assert_eq!(review.agent_id, "antigravity");
+    assert_eq!(review.execution_mode, AgentExecutionMode::Plan);
+    assert_eq!(e.list_snapshot_seqs(id).unwrap(), [1]);
+    assert!(review.post_snapshot_ref.is_none());
+    let saved = e.store.get_thread(id).unwrap();
+    assert_eq!(saved.active_agent_id, "codex");
+    assert_eq!(saved.native_session_id.as_deref(), Some("codex-main"));
+    let log = log_lines(temp.path(), "agy-prompts");
+    assert_eq!(log.len(), 1);
+    let text = log[0][1].as_str().unwrap();
+    assert!(
+        text.contains("+write-one") && text.contains("codex-answer"),
+        "{text}"
+    );
+    assert!(!text.contains("EXCLUDED_VALUE"));
+    assert!(!Path::new(log[0][2].as_str().unwrap()).exists());
+    assert!(e.review_turn(id, 2).await.is_err());
+    {
+        let events = bridge.events.lock();
+        let queue = events
+            .iter()
+            .position(|e| matches!(e, EngineEvent::ReviewQueued { turn_seq: 1, .. }))
+            .unwrap();
+        let done = events
+            .iter()
+            .position(|e| matches!(e,EngineEvent::TurnFinished{turn} if turn.seq==1))
+            .unwrap();
+        assert!(queue < done);
+    }
+    let next = send(&e, id, "codex", "write-two", false).await;
+    assert_eq!(next.context_mode, ContextExecutionMode::NativeResume);
+    let c = log_lines(temp.path(), "codex-prompts");
+    assert!(c[1][1].as_str().unwrap().contains("agy-review"));
+    e.review_turn(id, 1).await.unwrap();
+    wait_for(&e, id, 4).await;
+    let a = log_lines(temp.path(), "agy-prompts");
+    assert!(
+        a[1][1].as_str().unwrap().contains("+write-one")
+            && !a[1][1].as_str().unwrap().contains("write-two")
+    );
+    assert_eq!(e.list_turns(id).unwrap().len(), 4);
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn fork_uses_selected_files_and_never_sends_history_to_native_tip_fork() {
+    let (temp, e, _, thread) = fixture(true).await;
+    let id = &thread.thread_id;
+    send(&e, id, "codex", "write-one", false).await;
+    send(&e, id, "codex", "write-two", false).await;
+    let old = e.fork_thread(id, Some(1)).await.unwrap();
+    assert!(old.native_session_id.is_none());
+    assert!(!temp.path().join("forks").exists());
+    let latest = e.fork_thread(id, None).await.unwrap();
+    assert_eq!(latest.native_session_id.as_deref(), Some("codex-child"));
+    assert_eq!(
+        e.store.get_thread(id).unwrap().native_session_id.as_deref(),
+        Some("codex-main")
+    );
+    assert_eq!(log_lines(temp.path(), "forks").len(), 1);
+    assert_eq!(e.list_turns(&old.thread_id).unwrap().len(), 1);
+    for (child, expected) in [(&old, "write-one"), (&latest, "write-two")] {
+        let path = Path::new(child.worktree_path.as_ref().unwrap());
+        assert_eq!(
+            fs::read_to_string(path.join("result.txt")).unwrap().trim(),
+            expected
+        );
+    }
+    assert!(!temp.path().join("project/result.txt").exists());
+    let child_next = send(&e, &latest.thread_id, "codex", "follow up", false).await;
+    assert_eq!(child_next.context_mode, ContextExecutionMode::NativeResume);
+    assert_eq!(
+        log_lines(temp.path(), "codex-prompts").last().unwrap()[0],
+        "codex-child"
+    );
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn fork_after_auto_review_catches_up_once_without_advancing_parent() {
+    let (temp, e, _, thread) = fixture(true).await;
+    let id = &thread.thread_id;
+    send(&e, id, "codex", "write-one", true).await;
+    let parent = e.store.get_thread(id).unwrap();
+    let historical = e.fork_thread(id, Some(1)).await.unwrap();
+    assert!(historical.native_session_id.is_none());
+    assert!(!temp.path().join("forks").exists());
+
+    let child = e.fork_thread(id, None).await.unwrap();
+    assert_eq!(child.native_session_id.as_deref(), Some("codex-child"));
+    assert_eq!(log_lines(temp.path(), "forks")[0]["threadId"], "codex-main");
+    assert_eq!(
+        e.store.turn_at(&child.thread_id, 2).unwrap().review_of_seq,
+        Some(1)
+    );
+    let first = send(&e, &child.thread_id, "codex", "write-two", false).await;
+    assert_eq!(first.context_mode, ContextExecutionMode::NativeResume);
+    assert_eq!(first.handoff_from_agent_id.as_deref(), Some("antigravity"));
+    send(&e, &child.thread_id, "codex", "child follow up", false).await;
+    for (branch, expected) in [(&parent, "write-one"), (&child, "write-two")] {
+        let root = Path::new(branch.worktree_path.as_ref().unwrap());
+        assert_eq!(
+            fs::read_to_string(root.join("result.txt")).unwrap().trim(),
+            expected
+        );
+    }
+    assert_eq!(e.list_turns(id).unwrap().len(), 2);
+    send(&e, id, "codex", "parent follow up", false).await;
+    let prompts = log_lines(temp.path(), "codex-prompts");
+    assert_eq!(prompts[1][0], "codex-child");
+    assert_eq!(
+        prompts[1][1]
+            .as_str()
+            .unwrap()
+            .matches("agy-review")
+            .count(),
+        1
+    );
+    assert_eq!(prompts[2][1], "child follow up");
+    assert_eq!(prompts[3][0], "codex-main");
+    assert!(prompts[3][1].as_str().unwrap().contains("agy-review"));
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn fork_replays_a_later_peer_write_even_if_the_writer_cursor_is_still_bound() {
+    let (temp, e, _, thread) = fixture(false).await;
+    let id = &thread.thread_id;
+    let mut peer_write = send(&e, id, "codex", "original", false).await;
+    // A persisted peer write after the cursor is eligible for a handoff, never a fork.
+    peer_write.turn_id = new_id("turn");
+    peer_write.seq = 2;
+    peer_write.agent_id = "antigravity".into();
+    peer_write.prompt = "peer work".into();
+    e.store.create_turn(&peer_write).unwrap();
+    let child = e.fork_thread(id, None).await.unwrap();
+    assert!(child.native_session_id.is_none());
+    assert!(!temp.path().join("forks").exists());
+    let next = send(&e, &child.thread_id, "codex", "continue", false).await;
+    assert_eq!(next.context_mode, ContextExecutionMode::ReplayFolded);
+    assert!(log_lines(temp.path(), "codex-prompts")[1][1]
+        .as_str()
+        .unwrap()
+        .contains("peer work"));
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn reverse_review_and_acp_fork_keep_agent_identities_distinct() {
+    let (temp, e, _, thread) = fixture(false).await;
+    let id = &thread.thread_id;
+    send(&e, id, "antigravity", "task", false).await;
+    e.review_turn(id, 1).await.unwrap();
+    let review = wait_for(&e, id, 2).await;
+    assert_eq!(review.agent_id, "codex");
+    assert_eq!(review.review_of_seq, Some(1));
+    assert_eq!(
+        e.store.get_thread(id).unwrap().active_agent_id,
+        "antigravity"
+    );
+    let fork = e.fork_thread(id, None).await.unwrap();
+    assert_eq!(fork.native_session_id.as_deref(), Some("agy-child"));
+    let child_next = send(&e, &fork.thread_id, "antigravity", "child question", false).await;
+    assert_eq!(child_next.context_mode, ContextExecutionMode::NativeResume);
+    let prompts = log_lines(temp.path(), "agy-prompts");
+    assert_eq!(prompts[1][0], "agy-child");
+    assert!(prompts[1][1].as_str().unwrap().contains("codex-review"));
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn disabled_reviewer_is_skipped_and_writer_is_still_resumable() {
+    let (temp, e, bridge, thread) = fixture(false).await;
+    let mut settings = e.store.get_settings().unwrap();
+    settings
+        .agent_overrides
+        .get_mut("antigravity")
+        .unwrap()
+        .enabled = false;
+    e.update_settings(settings).unwrap();
+    let id = &thread.thread_id;
+    e.send_message(SendMessageInput {
+        thread_id: id.clone(),
+        prompt: "one".into(),
+        auto_review: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    wait_for(&e, id, 1).await;
+    assert!(bridge
+        .events
+        .lock()
+        .iter()
+        .any(|ev| matches!(ev, EngineEvent::ReviewSkipped { turn_seq: 1, .. })));
+    assert!(!temp.path().join("agy-prompts").exists());
+    assert_eq!(e.list_turns(id).unwrap().len(), 1);
+    let next = send(&e, id, "codex", "continue", false).await;
+    assert_eq!(next.context_mode, ContextExecutionMode::NativeResume);
+    e.shutdown().await;
+}

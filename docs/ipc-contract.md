@@ -9,6 +9,8 @@ All frontend-to-backend communication uses Tauri v2 `invoke(command, args)` and 
 - `update_settings(settings: AppSettings) -> AppSettings`
 - `set_keep_awake_mode(mode: KeepAwakeMode) -> { active: boolean, mode: KeepAwakeMode }`
 
+`AppSettings.performanceMode` accepts `eco`, `balanced` (default) and `performance`. The host reports `BootstrapState.onBattery` and subsequent `power_changed { onBattery }` events. On battery, Balanced uses Eco limits and keeps the saved preference unchanged.
+
 ### Projects
 - `create_project(input: CreateProjectInput) -> ProjectRecord`
 - `update_project(input: UpdateProjectInput) -> ProjectRecord`
@@ -19,20 +21,46 @@ All frontend-to-backend communication uses Tauri v2 `invoke(command, args)` and 
 - `update_thread(input: UpdateThreadInput) -> ThreadRecord`
 - `delete_thread(threadId: string) -> void`
 - `fork_thread(threadId: string, throughSeq?: number | null) -> ThreadRecord`
-- `list_turns(threadId: string) -> TurnRecord[]`
+- `list_turns(threadId: string) -> TurnRecord[]` (compatibility)
+- `list_turns_page(threadId: string, beforeSeq?: number | null, limit?: number) -> TurnRecord[]`
 - `send_message(input: SendMessageInput) -> TurnRecord`
+- `review_turn(threadId: string, turnSeq: number) -> TurnRecord`
 - `steer_turn(threadId: string, note: string) -> void`
 - `cancel_turn(threadId: string) -> void`
 - `stage_attachment(sourcePath: string) -> AttachmentRef`
+- `stage_attachment_bytes(raw body, x-ollie-filename header) -> AttachmentRef` accepts a clipboard file as binary data. The header contains a percent-encoded UTF-8 filename without a path.
+
+A page contains the last 40 turns by default, in ascending sequence order. The navigator uses a 12-turn neighbourhood for explicit jumps. Pass the first sequence as the exclusive `beforeSeq` cursor. Limits are clamped to 1–200. On project and thread edits or message submission, omitting a model, reasoning or speed override preserves the previous selection for the same agent. Explicit `null` clears it.
+
+`send_message` can wait in a cancellable queue. A cancelled queued request rejects without creating a turn. After `turn_started`, `cancel_turn` signals the runner and `turn_finished` supplies the final state. Codex and ACP steering only succeeds after a remote acknowledgement.
+
+### Collaboration
+
+- `SendMessageInput.autoReview?: boolean` defaults to false. A true value schedules one peer call only when the writing turn completes successfully. Manual reviews accept completed Codex or Antigravity writing turns. Each reviewer gets a fresh Plan session and its own working directory.
+- A review turn has `reviewOfSeq` set to the source sequence. Other turns use null. `handoffFromAgentId` indicates the source agent. Writers keep their selected model and native session when a review finishes. Reviews accept cancellation but reject steering and nested review.
+- `review_queued { threadId, turnSeq, agentId }` precedes the writer's `turn_finished`. Keep the review pending until `turn_started` identifies that source or `review_skipped { threadId, turnSeq, reason }` arrives. The automatic queue and both runners share one cancellation token.
+- `fork_thread` returns a new thread. A nonempty `nativeSessionId` indicates that the CLI fork succeeded. A null ID selects replay on the next send. The local fork always stops at the inclusive `throughSeq` when supplied.
+- Attachments must be unmodified receipts from `stage_attachment` or `stage_attachment_bytes`. Send up to eight files (8 MiB each, 12 MiB total). Native payloads are built in Rust after capability negotiation. Path fallback emits a warning.
 
 ### Approvals & QuestionGate
 - `resolve_approval(approvalId: string, decision: ApprovalDecision, reason?: string | null) -> ApprovalRequest`
+  - For Codex `item/permissions/requestApproval`, show `detail.cwd`, any environment and reason, `read` and `write` paths, and `network`. A positive decision requires an explicit choice of `allow` on this card. Do not offer `allow_always` or a general approval shortcut. The engine enforces turn-only scope and rejects persistent approval.
 - `answer_question(questionId: string, answer: string) -> QuestionRequest`
 
 ### Git Worktree & Hidden-Ref Snapshots
+- `list_snapshot_seqs(threadId: string) -> number[]` (ascending, complete snapshot pairs only)
 - `get_thread_diff(threadId: string, turnSeq?: number | null) -> WorktreeDiffResponse`
+- `get_thread_diff_count(threadId: string, afterTurnSeq?: number | null) -> number`
+- `get_thread_diff_summary(threadId: string, turnSeq?: number | null, previewPath?: string) -> WorktreeDiffResponse`
+- `get_thread_file_diff(threadId: string, turnSeq: number | null, path: string, oldPath?: string | null, headRef?: string | null, omitRawDiff?: boolean) -> WorktreeDiffResponse`
 - `revert_thread_to_turn(threadId: string, turnSeq: number) -> ThreadRecord`
 - `land_worktree(threadId: string, targetBranch?: string | null, commitMessage?: string | null) -> LandWorktreeResult`
+
+The badge uses the file count. `afterTurnSeq` allows reuse of the completed turn's post snapshot for the cumulative count. The file list uses the summary, then passes its `headRef` and any rename's `oldPath` when expanding a file. For a per-turn diff, use the same `turnSeq` in both calls. Reverting to sequence 0 restores the first pre snapshot. Reverting to a positive sequence preserves that turn and restores its post snapshot.
+
+Omitting `previewPath` returns metadata alone. An empty string requests a bounded preview of the first file. A path selects the matching entry or falls back to the first file if it has disappeared. The summary keeps `rawDiff` empty. If the preview fails the viewer can retry with the per-file command.
+
+The file viewer sets `omitRawDiff` to `true` to receive an empty `rawDiff` while retaining the bounded patch in `files[].patch`. Omitting the flag preserves the original response. The viewer caches up to eight additional patches per summary, two in Eco. Refreshing, changing scope or losing focus invalidates cached patches. In Performance, a stable selection can warm the next patch using the same immutable summary.
 
 ### Search (SQLite FTS5)
 - `search_threads(query: string, limit?: number | null) -> SearchHit[]`
@@ -53,3 +81,7 @@ All frontend-to-backend communication uses Tauri v2 `invoke(command, args)` and 
 ### Native OS Actions (macOS & Windows 11)
 - `open_in_ide(path: string, ideId?: string | null) -> void`
 - `reveal_in_file_manager(path: string) -> void`
+
+## Events
+
+The [TypeScript union](../src/ipc/types.ts) and [Rust enum](../crates/ollie-core/src/types.rs) describe the `type`-tagged messages. Match streaming updates on both `threadId` and `turnId`. Append `turn_delta` text and reasoning, merge `tool_call_updated` by tool ID, and replace the plan on `plan_updated`. The `turn_finished` record supersedes buffered updates. Deliver approval and question events immediately.

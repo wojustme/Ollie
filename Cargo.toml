@@ -5,14 +5,16 @@ members = [
   "crates/ollie-storage",
   "crates/ollie-workspace",
   "crates/ollie-agents",
+  "crates/ollie-engine",
   "src-tauri",
 ]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 
 [workspace.dependencies]
+ollie-engine = { path = "crates/ollie-engine" }
 ollie-core = { path = "crates/ollie-core" }
 ollie-storage = { path = "crates/ollie-storage" }
 ollie-workspace = { path = "crates/ollie-workspace" }

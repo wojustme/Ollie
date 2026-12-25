@@ -3,6 +3,7 @@
 use crate::commands::err_to_string;
 use crate::engine::OllieEngine;
 use ollie_core::{LandWorktreeResult, ThreadRecord, WorktreeDiffResponse};
+use ollie_workspace::DiffView;
 use std::sync::Arc;
 use tauri::State;
 
@@ -16,6 +17,65 @@ pub async fn get_thread_diff(
         .get_thread_diff(&thread_id, turn_seq)
         .await
         .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn get_thread_diff_count(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    after_turn_seq: Option<i64>,
+) -> Result<usize, String> {
+    engine
+        .get_thread_diff_view(&thread_id, None, DiffView::Count { after_turn_seq })
+        .await
+        .map(|diff| diff.files.len())
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn get_thread_diff_summary(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    turn_seq: Option<i64>,
+    preview_path: Option<String>,
+) -> Result<WorktreeDiffResponse, String> {
+    let view = match preview_path.as_deref() {
+        None => DiffView::Summary,
+        Some(path) => DiffView::Preview {
+            preferred_path: (!path.is_empty()).then_some(path),
+        },
+    };
+    engine
+        .get_thread_diff_view(&thread_id, turn_seq, view)
+        .await
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn get_thread_file_diff(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    turn_seq: Option<i64>,
+    path: String,
+    old_path: Option<String>,
+    head_ref: Option<String>,
+    omit_raw_diff: Option<bool>,
+) -> Result<WorktreeDiffResponse, String> {
+    let view = DiffView::File {
+        path: &path,
+        old_path: old_path.as_deref(),
+        head_ref: head_ref.as_deref(),
+    };
+    let mut diff = engine
+        .get_thread_diff_view(&thread_id, turn_seq, view)
+        .await
+        .map_err(err_to_string)?;
+    // The file viewer reads files[].patch. Avoid serializing a second copy
+    // of up to 128 KiB, but preserve the response for legacy callers.
+    if omit_raw_diff == Some(true) {
+        diff.raw_diff.clear();
+    }
+    Ok(diff)
 }
 
 #[tauri::command]

@@ -7,7 +7,7 @@ import {
   type AgentOverrideConfig,
   type AppSettings,
   type CustomAgentConfig,
-} from "../ipc/types";
+} from "../ipc/types.ts";
 import type { SelectOption } from "../components/Select";
 
 export interface AgentMeta {
@@ -473,6 +473,19 @@ export function getEffortsForAgent(
   return BUILTIN_AGENT_META[agentId]?.defaultEfforts ?? ["low", "medium", "high"];
 }
 
+// Apply and Send must agree on which settings a model actually accepts.
+// null is significant here: it clears an earlier, explicit CLI override.
+export function resolveModelTiers(
+  choices: { efforts: string[]; speeds: string[] },
+  effort: string,
+  speed: string
+) {
+  return {
+    reasoningEffort: effort && choices.efforts.includes(effort) ? effort : null,
+    inferenceSpeed: speed && choices.speeds.includes(speed) ? speed : null,
+  };
+}
+
 export interface ModelEffortProfile {
   efforts: string[];
   defaultEffort: string | null;
@@ -491,9 +504,10 @@ export function getEffortsForModel(
   agentId: string,
   modelId: string | null | undefined,
   doctorItems: AgentDoctorItem[],
-  discoveredModels: Record<string, AgentModelDescriptor[]>
+  discoveredModels: Record<string, AgentModelDescriptor[]>,
+  overrides?: Record<string, AgentOverrideConfig>
 ): ModelEffortProfile {
-  const models = getModelsForAgent(agentId, doctorItems, discoveredModels);
+  const models = getModelsForAgent(agentId, doctorItems, discoveredModels, overrides);
   const targetModel =
     (modelId
       ? models.find((m) => m.id === modelId)
@@ -548,9 +562,10 @@ export function getSpeedsForModel(
   agentId: string,
   modelId: string | null | undefined,
   doctorItems: AgentDoctorItem[],
-  discoveredModels: Record<string, AgentModelDescriptor[]>
+  discoveredModels: Record<string, AgentModelDescriptor[]>,
+  overrides?: Record<string, AgentOverrideConfig>
 ): string[] {
-  const models = getModelsForAgent(agentId, doctorItems, discoveredModels);
+  const models = getModelsForAgent(agentId, doctorItems, discoveredModels, overrides);
   const targetModel =
     (modelId
       ? models.find((m) => m.id === modelId)

@@ -248,33 +248,8 @@ export const ProjectModal: React.FC = () => {
     setDefaultModelId("");
     setCustomModelMode(false);
 
-    const nextEffortProfile = getEffortsForModel(
-      nextAgentId,
-      null,
-      doctorItems,
-      discoveredModels
-    );
-    if (
-      defaultReasoningEffort &&
-      !nextEffortProfile.efforts.includes(defaultReasoningEffort)
-    ) {
-      setDefaultReasoningEffort("");
-    } else if (nextEffortProfile.efforts.length === 0) {
-      setDefaultReasoningEffort("");
-    }
-
-    const nextSpeeds = getSpeedsForModel(
-      nextAgentId,
-      null,
-      doctorItems,
-      discoveredModels
-    );
-    if (
-      nextSpeeds.length === 0 ||
-      (defaultInferenceSpeed && !nextSpeeds.includes(defaultInferenceSpeed))
-    ) {
-      setDefaultInferenceSpeed("");
-    }
+    setDefaultReasoningEffort("");
+    setDefaultInferenceSpeed("");
   };
 
   // Cascade thinking effort and inference speed whenever Model changes
@@ -388,7 +363,7 @@ export const ProjectModal: React.FC = () => {
         : null;
       const modelVal = defaultModelId.trim() || null;
       const effortVal =
-        efforts.length > 0 && defaultReasoningEffort.trim()
+        efforts.includes(defaultReasoningEffort.trim()) && defaultReasoningEffort.trim()
           ? defaultReasoningEffort.trim()
           : null;
       const speedVal =

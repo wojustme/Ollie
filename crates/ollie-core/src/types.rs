@@ -6,6 +6,21 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+// A missing field means "leave unchanged". Explicit null must reach the store as a clear.
+fn patch_field<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where D: serde::Deserializer<'de>, T: Deserialize<'de> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PerformanceMode {
+    Eco,
+    #[default]
+    Balanced,
+    Performance,
+}
+
 /// Builtin CLI agent identifiers in standard display order.
 pub const BUILTIN_AGENT_IDS: [&str; 4] = ["codex", "claude", "antigravity", "dsh"];
 
@@ -127,14 +142,17 @@ pub struct UpdateProjectInput {
     pub project_id: String,
     pub name: Option<String>,
     pub default_agent_id: Option<String>,
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
     pub default_model_id: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
     pub default_reasoning_effort: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
     pub default_inference_speed: Option<Option<String>>,
     pub default_execution_mode: Option<AgentExecutionMode>,
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
     pub max_execution_mode: Option<Option<AgentExecutionMode>>,
     pub worktree_policy: Option<WorktreePolicy>,
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<Option<String>>,
 }
 
@@ -195,9 +213,11 @@ pub struct UpdateThreadInput {
     pub thread_id: String,
     pub title: Option<String>,
     pub active_agent_id: Option<String>,
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
     pub active_model_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
     pub inference_speed: Option<Option<String>>,
     pub execution_mode: Option<AgentExecutionMode>,
     pub pinned: Option<bool>,
@@ -308,6 +328,10 @@ pub struct TurnArtifactFootprint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnRecord {
+    #[serde(default)]
+    pub review_of_seq: Option<i64>,
+    #[serde(default)]
+    pub handoff_from_agent_id: Option<String>,
     pub turn_id: String,
     pub thread_id: String,
     pub seq: i64,
@@ -338,13 +362,17 @@ pub struct TurnRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageInput {
+    #[serde(default)]
+    pub auto_review: bool,
     pub thread_id: String,
     pub prompt: String,
     pub agent_id: Option<String>,
-    pub model_id: Option<String>,
-    pub reasoning_effort: Option<String>,
-    #[serde(default)]
-    pub inference_speed: Option<String>,
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<Option<String>>,
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    pub inference_speed: Option<Option<String>>,
     pub execution_mode: Option<AgentExecutionMode>,
     #[serde(default)]
     pub attachments: Vec<AttachmentRef>,
@@ -596,6 +624,8 @@ impl Default for AgentOverrideConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub performance_mode: PerformanceMode,
     pub locale: String,
     pub theme: String,
     pub send_shortcut: String,
@@ -612,6 +642,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             locale: "zh-CN".to_string(),
+            performance_mode: PerformanceMode::default(),
             theme: "light".to_string(),
             send_shortcut: "enter".to_string(),
             keep_awake_mode: KeepAwakeMode::Auto,
@@ -639,6 +670,8 @@ pub struct BootstrapState {
     pub accounts: Vec<ByosAccount>,
     pub custom_agents: Vec<CustomAgentConfig>,
     pub keep_awake_active: bool,
+    #[serde(default)]
+    pub on_battery: bool,
     pub available_ides: Vec<IdeDescriptor>,
 }
 
@@ -676,6 +709,18 @@ pub enum EngineEvent {
     ThreadDeleted { thread_id: String },
     #[serde(rename_all = "camelCase")]
     TurnStarted { turn: TurnRecord },
+    #[serde(rename_all = "camelCase")]
+    ReviewQueued {
+        thread_id: String,
+        turn_seq: i64,
+        agent_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ReviewSkipped {
+        thread_id: String,
+        turn_seq: i64,
+        reason: String,
+    },
     #[serde(rename_all = "camelCase")]
     TurnDelta {
         thread_id: String,
@@ -719,9 +764,22 @@ pub enum EngineEvent {
     #[serde(rename_all = "camelCase")]
     SettingsUpdated { settings: AppSettings },
     #[serde(rename_all = "camelCase")]
+    PowerChanged { on_battery: bool },
+    #[serde(rename_all = "camelCase")]
     SystemNotice {
         level: String,
         message: String,
         meta: Option<BTreeMap<String, String>>,
     },
+}
+
+#[test]
+fn ipc_patch_distinguishes_clear_from_missing() {
+    let patch: UpdateThreadInput = serde_json::from_str(r#"{"threadId":"t","inferenceSpeed":null,"activeModelId":"m"}"#).unwrap();
+    assert_eq!(patch.inference_speed, Some(None));
+    assert_eq!(patch.active_model_id, Some(Some("m".into())));
+    assert_eq!(patch.reasoning_effort, None);
+    let msg: SendMessageInput = serde_json::from_str(r#"{"threadId":"t","prompt":"test","reasoningEffort":null}"#).unwrap();
+    assert_eq!(msg.reasoning_effort, Some(None));
+    assert_eq!(msg.model_id,None);
 }

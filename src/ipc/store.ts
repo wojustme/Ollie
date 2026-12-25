@@ -1,7 +1,12 @@
+import manifest from "../../package.json" with { type: "json" };
 import { useSyncExternalStore } from "react";
+import { createTranslator } from "../i18n";
 import * as cmd from "./commands";
+import { clearPreparing, reviewerForTurn, type PendingTurn } from "./collaboration";
+import { composerDrafts } from "./drafts";
+import { createThreadUpdates, shouldApplyThreadUpdate } from "./threadUpdates";
+import { MAX_CACHED_THREADS, mergeLatestPage, mergeTurnPage, PAGE_SIZE, seekPage } from "./history";
 import {
-  getModelsForAgent,
   isAgentInstalled,
   isDoctorReady,
   resolveDefaultSelectableAgent,
@@ -24,6 +29,7 @@ import type {
   QuestionRequest,
   SendMessageInput,
   ThreadRecord,
+  ToolCallRecord,
   TurnRecord,
   UpdateProjectInput,
   UpdateThreadInput,
@@ -55,6 +61,8 @@ export interface OllieState {
   threads: ThreadRecord[];
   turnsByThread: Record<string, TurnRecord[]>;
   loadedTurnThreads: Record<string, boolean>;
+  preparingThreads: Record<string, PendingTurn>;
+  forkingThreads: Record<string, boolean>;
   pendingApprovals: ApprovalRequest[];
   pendingQuestions: QuestionRequest[];
   accounts: ByosAccount[];
@@ -65,6 +73,7 @@ export interface OllieState {
   modelsLoadingByAgent: Record<string, boolean>;
   modelsLiveByAgent: Record<string, boolean>;
   keepAwakeActive: boolean;
+  onBattery: boolean;
   availableIdes: IdeDescriptor[];
   activeThreadId: string | null;
   activeTab: ActiveTab;
@@ -79,6 +88,7 @@ export interface OllieState {
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
+  performanceMode: "balanced",
   locale: "zh-CN",
   theme: "light",
   sendShortcut: "enter",
@@ -94,12 +104,14 @@ let state: OllieState = {
   isPreviewMode: !cmd.isTauriRuntime(),
   platform: "macos",
   arch: "aarch64",
-  appVersion: "1.0.0",
+  appVersion: manifest.version,
   settings: DEFAULT_SETTINGS,
   projects: [],
   threads: [],
   turnsByThread: {},
   loadedTurnThreads: {},
+  preparingThreads: {},
+  forkingThreads: {},
   pendingApprovals: [],
   pendingQuestions: [],
   accounts: [],
@@ -110,6 +122,7 @@ let state: OllieState = {
   modelsLoadingByAgent: {},
   modelsLiveByAgent: {},
   keepAwakeActive: false,
+  onBattery: false,
   availableIdes: [],
   activeThreadId: null,
   activeTab: "chat",
@@ -132,10 +145,45 @@ function notify() {
   }
 }
 
+const recentlyViewed = new Set<string>();
+const pageRequests = new Map<string, Map<number, Promise<boolean>>>();
+const diffRequests = new Map<string, symbol>();
+
+function touchThread(threadId: string) {
+  recentlyViewed.delete(threadId);
+  recentlyViewed.add(threadId);
+}
+
+function trimTurnCache(next: OllieState, limit = MAX_CACHED_THREADS): OllieState {
+  const ids = Object.keys(next.turnsByThread);
+  if (ids.length <= limit) return next;
+  const keep = new Set([next.activeThreadId]);
+  if (next.activeTab === "arena") {
+    keep.add(next.arenaLeftThreadId);
+    keep.add(next.arenaRightThreadId);
+  }
+  const turnsByThread = { ...next.turnsByThread };
+  const loadedTurnThreads = { ...next.loadedTurnThreads };
+  let count = ids.length;
+  for (const id of new Set([...recentlyViewed, ...ids])) {
+    if (count <= limit) break;
+    const turns = turnsByThread[id];
+    if (!turns || keep.has(id)) continue;
+    const latest = turns.at(-1);
+    if (latest?.status === "running" || latest?.status === "pending") continue;
+    delete turnsByThread[id];
+    delete loadedTurnThreads[id];
+    recentlyViewed.delete(id);
+    pageRequests.delete(id);
+    count--;
+  }
+  return { ...next, turnsByThread, loadedTurnThreads };
+}
+
 function setState(updater: (prev: OllieState) => OllieState) {
   const next = updater(state);
   if (next !== state) {
-    state = next;
+    state = next.turnsByThread === state.turnsByThread ? next : trimTurnCache(next);
     notify();
   }
 }
@@ -160,13 +208,14 @@ export function useStoreSelector<T>(selector: (s: OllieState) => T): T {
 }
 
 // ============================================================================
-// 60fps requestAnimationFrame Delta Coalescer for `turn_delta`
+// Coalesce text, reasoning and tool previews in a single frame.
 // ============================================================================
 
 interface PendingDelta {
   threadId: string;
   text: string;
   reasoning: string;
+  tools: Map<string, ToolCallRecord>;
 }
 
 const pendingDeltas = new Map<string, PendingDelta>();
@@ -191,8 +240,19 @@ function flushPendingDeltas() {
       if (idx === -1) continue;
 
       const existing = currentTurns[idx]!;
+      if (existing.status !== "running" && existing.status !== "pending") continue;
+      let toolCalls = existing.toolCalls;
+      if (delta.tools.size) {
+        toolCalls = existing.toolCalls.map((call) => {
+          const replacement = delta.tools.get(call.callId);
+          delta.tools.delete(call.callId);
+          return replacement ?? call;
+        });
+        toolCalls.push(...delta.tools.values());
+      }
       const updatedTurn: TurnRecord = {
         ...existing,
+        toolCalls,
         assistantText: delta.text
           ? existing.assistantText + delta.text
           : existing.assistantText,
@@ -218,19 +278,24 @@ function enqueueTurnDelta(
   threadId: string,
   turnId: string,
   textDelta?: string | null,
-  reasoningDelta?: string | null
+  reasoningDelta?: string | null,
+  tool?: ToolCallRecord
 ) {
-  if (!textDelta && !reasoningDelta) return;
-  const entry = pendingDeltas.get(turnId);
-  if (entry) {
-    if (textDelta) entry.text += textDelta;
-    if (reasoningDelta) entry.reasoning += reasoningDelta;
-  } else {
-    pendingDeltas.set(turnId, {
-      threadId,
-      text: textDelta ?? "",
-      reasoning: reasoningDelta ?? "",
-    });
+  if (!textDelta && !reasoningDelta && !tool) return;
+  let entry = pendingDeltas.get(turnId);
+  if (!entry) {
+    entry = { threadId, text: "", reasoning: "", tools: new Map() };
+    pendingDeltas.set(turnId, entry);
+  }
+  if (textDelta) entry.text += textDelta;
+  if (reasoningDelta) entry.reasoning += reasoningDelta;
+  if (tool) entry.tools.set(tool.callId, tool);
+  // WebKit may suspend animation frames while hidden. Bound pending UI work
+  // even if the CLI keeps streaming until the user restores the window.
+  if (document.hidden && (entry.text.length + entry.reasoning.length >= 65536 || entry.tools.size >= 128)) {
+    if (deltaRafId !== null) window.cancelAnimationFrame(deltaRafId);
+    flushPendingDeltas();
+    return;
   }
   if (deltaRafId === null) {
     deltaRafId = window.requestAnimationFrame(flushPendingDeltas);
@@ -286,6 +351,57 @@ function errorMessage(err: unknown): string {
 // Engine Event Dispatcher
 // ============================================================================
 
+function applyThreadUpdate(thread: ThreadRecord, fromReply = false) {
+  setState((prev) => {
+    const index = prev.threads.findIndex((t) => t.threadId === thread.threadId);
+    // A reply arriving after deletion must not resurrect the thread.
+    if (index < 0) return fromReply ? prev : { ...prev, threads: [thread, ...prev.threads] };
+    if (!shouldApplyThreadUpdate(prev.threads[index]!, thread)) return prev;
+    const threads = prev.threads.slice();
+    threads[index] = thread;
+    return { ...prev, threads };
+  });
+}
+
+const threadUpdates = createThreadUpdates(
+  async (input) => applyThreadUpdate(await cmd.updateThread(input), true),
+  (err) => pushToast(`Update thread failed: ${errorMessage(err)}`, "error"),
+);
+
+export function usePendingThreadUpdate(threadId: string) {
+  return useSyncExternalStore(threadUpdates.subscribe, () => threadUpdates.latest(threadId));
+}
+
+// The native host emits a single project_deleted event for a cascading delete.
+function forgetThreads(ids: Set<string>) {
+  if (!ids.size) return;
+  for (const id of ids) {
+    composerDrafts.discard(id);
+    recentlyViewed.delete(id);
+    pageRequests.delete(id);
+    diffRequests.delete(id);
+  }
+  setState((prev) => {
+    const threads = prev.threads.filter((thread) => !ids.has(thread.threadId));
+    const turnsByThread = { ...prev.turnsByThread };
+    const preparingThreads = { ...prev.preparingThreads };
+    const loadedTurnThreads = { ...prev.loadedTurnThreads };
+    const diffCountByThread = { ...prev.diffCountByThread };
+    for (const id of ids) {
+      delete turnsByThread[id];
+      delete preparingThreads[id];
+      delete loadedTurnThreads[id];
+      delete diffCountByThread[id];
+    }
+    return {
+      ...prev, threads, turnsByThread, preparingThreads, loadedTurnThreads, diffCountByThread,
+      activeThreadId: prev.activeThreadId && ids.has(prev.activeThreadId)
+        ? threads.find((thread) => !thread.archived)?.threadId ?? null
+        : prev.activeThreadId,
+    };
+  });
+}
+
 export function handleEngineEvent(event: EngineEvent) {
   switch (event.type) {
     case "project_updated":
@@ -296,6 +412,9 @@ export function handleEngineEvent(event: EngineEvent) {
       break;
 
     case "project_deleted":
+      forgetThreads(new Set(state.threads
+        .filter((thread) => thread.projectId === event.projectId)
+        .map((thread) => thread.threadId)));
       setState((prev) => ({
         ...prev,
         projects: prev.projects.filter((p) => p.projectId !== event.projectId),
@@ -303,50 +422,57 @@ export function handleEngineEvent(event: EngineEvent) {
       break;
 
     case "thread_updated":
-      setState((prev) => ({
-        ...prev,
-        threads: upsertById(prev.threads, event.thread, (t) => t.threadId),
-      }));
+      applyThreadUpdate(event.thread);
       break;
 
     case "thread_deleted":
-      setState((prev) => {
-        const nextThreads = prev.threads.filter(
-          (t) => t.threadId !== event.threadId
-        );
-        const nextTurns = { ...prev.turnsByThread };
-        delete nextTurns[event.threadId];
-        const nextActive =
-          prev.activeThreadId === event.threadId
-            ? nextThreads.find((t) => !t.archived)?.threadId ?? null
-            : prev.activeThreadId;
-        return {
-          ...prev,
-          threads: nextThreads,
-          turnsByThread: nextTurns,
-          activeThreadId: nextActive,
-        };
-      });
+      forgetThreads(new Set([event.threadId]));
       break;
+
+    case "review_queued":
+      setState((prev) => ({
+        ...prev,
+        preparingThreads: {
+          ...prev.preparingThreads,
+          [event.threadId]: { kind: "review", turnSeq: event.turnSeq, agentId: event.agentId },
+        },
+      }));
+      break;
+
+    case "review_skipped": {
+      const job = state.preparingThreads[event.threadId];
+      if (job?.kind === "review" && job.turnSeq === event.turnSeq) {
+        setState((prev) => ({
+          ...prev,
+          preparingThreads: clearPreparing(prev.preparingThreads, event.threadId, job),
+        }));
+      }
+      pushToast(createTranslator(state.settings.locale)("reviewSkipped", {
+        seq: event.turnSeq, reason: event.reason,
+      }), "warn");
+      break;
+    }
 
     case "turn_started":
       setState((prev) => {
+        const { threadId, reviewOfSeq } = event.turn;
+        const job = prev.preparingThreads[threadId];
+        const reviewStarted = job?.kind === "review" && job.turnSeq === reviewOfSeq;
         const existing = prev.turnsByThread[event.turn.threadId] ?? [];
-        const updated = upsertById(
-          existing,
-          event.turn,
-          (t) => t.turnId,
-          false
-        );
+        const updated = upsertById(existing, event.turn, (t) => t.turnId, false);
         return {
           ...prev,
+          preparingThreads: reviewStarted
+            ? clearPreparing(prev.preparingThreads, threadId, job)
+            : prev.preparingThreads,
+          scrollToTurnSeq: reviewStarted && prev.activeThreadId === threadId
+            ? event.turn.seq
+            : prev.scrollToTurnSeq,
           turnsByThread: {
             ...prev.turnsByThread,
-            [event.turn.threadId]: updated,
-          },
-          loadedTurnThreads: {
-            ...prev.loadedTurnThreads,
-            [event.turn.threadId]: true,
+            [event.turn.threadId]: updated.length > 4 * PAGE_SIZE
+              ? updated.slice(-3 * PAGE_SIZE)
+              : updated,
           },
         };
       });
@@ -362,25 +488,7 @@ export function handleEngineEvent(event: EngineEvent) {
       break;
 
     case "tool_call_updated":
-      setState((prev) => {
-        const existing = prev.turnsByThread[event.threadId];
-        if (!existing) return prev;
-        const idx = existing.findIndex((t) => t.turnId === event.turnId);
-        if (idx === -1) return prev;
-        const turn = existing[idx]!;
-        const nextToolCalls = upsertById(
-          turn.toolCalls,
-          event.toolCall,
-          (c) => c.callId,
-          false
-        );
-        const nextArr = existing.slice();
-        nextArr[idx] = { ...turn, toolCalls: nextToolCalls };
-        return {
-          ...prev,
-          turnsByThread: { ...prev.turnsByThread, [event.threadId]: nextArr },
-        };
-      });
+      enqueueTurnDelta(event.threadId, event.turnId, null, null, event.toolCall);
       break;
 
     case "plan_updated":
@@ -419,7 +527,9 @@ export function handleEngineEvent(event: EngineEvent) {
         };
       });
       // Refresh diff file count badge for this thread
-      void storeActions.refreshDiffCount(event.turn.threadId);
+      if (event.turn.reviewOfSeq == null) {
+        void storeActions.refreshDiffCount(event.turn.threadId, event.turn.seq);
+      }
       break;
 
     case "approval_requested":
@@ -532,6 +642,10 @@ export function handleEngineEvent(event: EngineEvent) {
       }));
       break;
 
+    case "power_changed":
+      setState((prev) => ({ ...prev, onBattery: event.onBattery }));
+      break;
+
     case "settings_updated":
       setState((prev) => ({
         ...prev,
@@ -556,7 +670,7 @@ export function handleEngineEvent(event: EngineEvent) {
 // Actions
 // ============================================================================
 
-let unlistenFn: (() => void) | null = null;
+let initTask: Promise<void> | null = null;
 let inFlightDoctor: Promise<void> | null = null;
 const inFlightModelRefreshes = new Map<string, Promise<void>>();
 const lastModelFetchAt = new Map<string, number>();
@@ -607,82 +721,169 @@ function deriveSpeedsFromModels(models: AgentModelDescriptor[]): string[] {
   return [...ordered, ...extra];
 }
 
-export const storeActions = {
-  async init() {
-    try {
-      if (!unlistenFn) {
-        unlistenFn = await cmd.subscribeEngineEvents(handleEngineEvent);
-      }
-      const boot = await cmd.bootstrapState();
-      const firstThread = boot.threads.find((t) => !t.archived) ?? null;
-      const secondThread =
-        boot.threads.find(
-          (t) => !t.archived && t.threadId !== firstThread?.threadId
-        ) ?? null;
+async function bootstrap() {
+  try {
+    await cmd.subscribeEngineEvents(handleEngineEvent);
+    const boot = await cmd.bootstrapState();
+    const firstThread = boot.threads.find((t) => !t.archived) ?? null;
+    const secondThread =
+      boot.threads.find(
+        (t) => !t.archived && t.threadId !== firstThread?.threadId
+      ) ?? null;
 
-      setState((prev) => ({
-        ...prev,
-        bootstrapped: true,
-        isPreviewMode: !cmd.isTauriRuntime(),
-        platform: boot.platform,
-        arch: boot.arch,
-        appVersion: boot.appVersion,
-        settings: boot.settings,
-        projects: boot.projects,
-        threads: boot.threads,
-        pendingApprovals: boot.pendingApprovals,
-        pendingQuestions: boot.pendingQuestions,
-        accounts: boot.accounts,
-        customAgents: boot.customAgents,
-        keepAwakeActive: boot.keepAwakeActive,
-        availableIdes: boot.availableIdes,
-        activeThreadId: prev.activeThreadId ?? firstThread?.threadId ?? null,
-        arenaLeftThreadId: prev.arenaLeftThreadId ?? firstThread?.threadId ?? null,
-        arenaRightThreadId:
-          prev.arenaRightThreadId ?? secondThread?.threadId ?? null,
-      }));
+    setState((prev) => ({
+      ...prev,
+      bootstrapped: true,
+      isPreviewMode: !cmd.isTauriRuntime(),
+      platform: boot.platform,
+      arch: boot.arch,
+      appVersion: boot.appVersion,
+      settings: boot.settings,
+      projects: boot.projects,
+      threads: boot.threads,
+      pendingApprovals: boot.pendingApprovals,
+      pendingQuestions: boot.pendingQuestions,
+      accounts: boot.accounts,
+      customAgents: boot.customAgents,
+      keepAwakeActive: boot.keepAwakeActive,
+      onBattery: boot.onBattery,
+      availableIdes: boot.availableIdes,
+      activeThreadId: prev.activeThreadId ?? firstThread?.threadId ?? null,
+      arenaLeftThreadId: prev.arenaLeftThreadId ?? firstThread?.threadId ?? null,
+      arenaRightThreadId:
+        prev.arenaRightThreadId ?? secondThread?.threadId ?? null,
+    }));
 
-      if (firstThread) {
-        await storeActions.loadTurns(firstThread.threadId);
-        void storeActions.refreshDiffCount(firstThread.threadId);
+    // The mounted chat/arena pane requests its own history. Doctor only
+    // checks executable availability; model probing follows the UI policy.
+    void storeActions.runDoctor();
+  } catch (err) {
+    pushToast(`Bootstrap failed: ${errorMessage(err)}`, "error");
+  }
+}
+
+function requestPage(threadId: string, beforeSeq: number | null, force = false, limit = PAGE_SIZE) {
+  if (force) pageRequests.delete(threadId);
+  const requests = pageRequests.get(threadId) ?? new Map<number, Promise<boolean>>();
+  pageRequests.set(threadId, requests);
+  // A short seek and a full page may share the same upper bound.
+  const requestId = (beforeSeq ?? 0) * (limit === PAGE_SIZE ? 1 : -1);
+  const existing = requests.get(requestId);
+  if (existing) return existing;
+  const task = cmd.listTurnsPage(threadId, beforeSeq, limit)
+    .then((page) => {
+      // A revert, deletion or eviction invalidates all older replies.
+      if (pageRequests.get(threadId) !== requests) return false;
+      setState((prev) => {
+        const current = prev.turnsByThread[threadId] ?? [];
+        const turns = beforeSeq == null
+          ? mergeLatestPage(current, page, force)
+          : mergeTurnPage(current, page, beforeSeq - 1);
+        return {
+          ...prev,
+          turnsByThread: { ...prev.turnsByThread, [threadId]: turns },
+          loadedTurnThreads: { ...prev.loadedTurnThreads, [threadId]: true },
+        };
+      });
+      return true;
+    })
+    .catch((err) => {
+      if (pageRequests.get(threadId) === requests) {
+        if (beforeSeq == null) {
+          setState((prev) => ({
+            ...prev,
+            loadedTurnThreads: { ...prev.loadedTurnThreads, [threadId]: false },
+          }));
+        }
+        pushToast(`Failed to load turns: ${errorMessage(err)}`, "error");
       }
-      if (secondThread) {
-        void storeActions.loadTurns(secondThread.threadId);
-      }
-      // Run doctor in background to populate model catalog
-      void storeActions.runDoctor();
-    } catch (err) {
-      pushToast(`Bootstrap failed: ${errorMessage(err)}`, "error");
+      return false;
+    })
+    .finally(() => {
+      requests.delete(requestId);
+      if (!requests.size && pageRequests.get(threadId) === requests) pageRequests.delete(threadId);
+    });
+  requests.set(requestId, task);
+  return task;
+}
+
+async function submitTurn(
+  threadId: string,
+  job: PendingTurn,
+  invoke: () => Promise<TurnRecord>
+): Promise<boolean> {
+  if (state.preparingThreads[threadId] || state.forkingThreads[threadId]) return false;
+  setState((prev) => ({
+    ...prev,
+    preparingThreads: { ...prev.preparingThreads, [threadId]: job },
+  }));
+  try {
+    const settings = threadUpdates.pending(threadId);
+    if (settings && !(await settings)) return false;
+    await invoke();
+    return true;
+  } catch (err) {
+    if (!/cancelled/i.test(errorMessage(err))) {
+      const t = createTranslator(state.settings.locale);
+      pushToast(t(job.kind === "review" ? "reviewFailed" : "sendFailed", {
+        reason: errorMessage(err),
+      }), "error");
     }
+    return false;
+  } finally {
+    setState((prev) => {
+      const preparingThreads = clearPreparing(prev.preparingThreads, threadId, job);
+      return preparingThreads === prev.preparingThreads ? prev : { ...prev, preparingThreads };
+    });
+  }
+}
+
+export const storeActions = {
+  init() {
+    return initTask ??= bootstrap();
   },
 
   async loadTurns(threadId: string, force = false) {
-    if (!force && state.loadedTurnThreads[threadId]) return;
+    touchThread(threadId);
+    if (!force && state.loadedTurnThreads[threadId]) return true;
+    return requestPage(threadId, null, force);
+  },
+
+  releaseInactiveHistory() {
+    setState((prev) => trimTurnCache(prev, 0));
+  },
+
+  async loadTurnAt(threadId: string, seq: number, jump = false) {
+    const turns = state.turnsByThread[threadId];
+    if (turns?.some((turn) => turn.seq === seq)) return true;
+    const { before, limit } = jump ? seekPage(seq) : {
+      before: Math.ceil(seq / PAGE_SIZE) * PAGE_SIZE + 1, limit: PAGE_SIZE,
+    };
+    await requestPage(threadId, before, false, limit);
+    return state.turnsByThread[threadId]?.some((turn) => turn.seq === seq) ?? false;
+  },
+
+  async refreshDiffCount(threadId: string, afterTurnSeq: number | null = null) {
+    if (afterTurnSeq == null && diffRequests.has(threadId)) return;
+    const id = Symbol();
+    diffRequests.set(threadId, id);
     try {
-      const turns = await cmd.listTurns(threadId);
-      setState((prev) => ({
-        ...prev,
-        turnsByThread: { ...prev.turnsByThread, [threadId]: turns },
-        loadedTurnThreads: { ...prev.loadedTurnThreads, [threadId]: true },
-      }));
-    } catch (err) {
-      pushToast(`Failed to load turns: ${errorMessage(err)}`, "error");
+      const count = await cmd.getThreadDiffCount(threadId, afterTurnSeq);
+      if (diffRequests.get(threadId) !== id) return;
+      storeActions.setDiffCount(threadId, count);
+    } catch {
+      // ignore diff count failures on non-git repos
+    } finally {
+      if (diffRequests.get(threadId) === id) diffRequests.delete(threadId);
     }
   },
 
-  async refreshDiffCount(threadId: string) {
-    try {
-      const diff = await cmd.getThreadDiff(threadId, null);
-      setState((prev) => ({
-        ...prev,
-        diffCountByThread: {
-          ...prev.diffCountByThread,
-          [threadId]: diff.files.length,
-        },
-      }));
-    } catch {
-      // ignore diff count failures on non-git repos
-    }
+  setDiffCount(threadId: string, count: number) {
+    diffRequests.delete(threadId);
+    setState((prev) => ({
+      ...prev,
+      diffCountByThread: { ...prev.diffCountByThread, [threadId]: count },
+    }));
   },
 
   selectThread(threadId: string, opts?: { tab?: ActiveTab; turnSeq?: number | null }) {
@@ -693,8 +894,6 @@ export const storeActions = {
       scrollToTurnSeq: opts?.turnSeq ?? null,
       diffTurnSeq: null,
     }));
-    void storeActions.loadTurns(threadId);
-    void storeActions.refreshDiffCount(threadId);
   },
 
   clearScrollTarget() {
@@ -737,8 +936,6 @@ export const storeActions = {
       arenaLeftThreadId: leftId,
       arenaRightThreadId: rightId,
     }));
-    if (leftId) void storeActions.loadTurns(leftId);
-    if (rightId) void storeActions.loadTurns(rightId);
   },
 
   async updateSettings(patch: Partial<AppSettings>) {
@@ -818,25 +1015,17 @@ export const storeActions = {
           state.customAgents
         );
         if (resolved && resolved !== preferred) {
-          const fallbackModel =
-            input.modelId !== undefined
-              ? input.modelId
-              : getModelsForAgent(
-                  resolved,
-                  state.doctorItems,
-                  state.discoveredModels,
-                  state.settings.agentOverrides
-                ).find((m) => m.isDefault)?.id ?? null;
           effectiveInput = {
             ...input,
             agentId: resolved,
-            modelId: fallbackModel,
-            reasoningEffort: input.reasoningEffort ?? null,
-            inferenceSpeed: input.inferenceSpeed ?? null,
+            modelId: null,
+            reasoningEffort: null,
+            inferenceSpeed: null,
           };
         }
       }
       const thread = await cmd.createThread(effectiveInput);
+      touchThread(thread.threadId);
       setState((prev) => ({
         ...prev,
         threads: upsertById(prev.threads, thread, (t) => t.threadId),
@@ -853,19 +1042,16 @@ export const storeActions = {
   },
 
   async updateThread(input: UpdateThreadInput) {
-    try {
-      const updated = await cmd.updateThread(input);
-      setState((prev) => ({
-        ...prev,
-        threads: upsertById(prev.threads, updated, (t) => t.threadId),
-      }));
-    } catch (err) {
-      pushToast(`Update thread failed: ${errorMessage(err)}`, "error");
-    }
+    const agent = input.activeAgentId
+      ? state.threads.find((thread) => thread.threadId === input.threadId)?.activeAgentId
+      : undefined;
+    return threadUpdates.enqueue(input, agent);
   },
 
   async deleteThread(threadId: string) {
     try {
+      const settings = threadUpdates.pending(threadId);
+      if (settings) await settings;
       await cmd.deleteThread(threadId);
     } catch (err) {
       pushToast(`Delete thread failed: ${errorMessage(err)}`, "error");
@@ -873,34 +1059,56 @@ export const storeActions = {
   },
 
   async forkThread(threadId: string, throughSeq?: number | null) {
+    if (state.forkingThreads[threadId] || state.preparingThreads[threadId]) return;
+    setState((prev) => ({
+      ...prev,
+      forkingThreads: { ...prev.forkingThreads, [threadId]: true },
+    }));
+    const t = createTranslator(state.settings.locale);
     try {
+      const settings = threadUpdates.pending(threadId);
+      if (settings && !(await settings)) return;
       const forked = await cmd.forkThread(threadId, throughSeq);
       setState((prev) => ({
         ...prev,
         threads: upsertById(prev.threads, forked, (t) => t.threadId),
-        activeThreadId: forked.threadId,
-        activeTab: "chat",
       }));
-      await storeActions.loadTurns(forked.threadId, true);
-      pushToast(`Forked "${forked.title}"`, "info");
+      if (state.activeThreadId === threadId && state.activeTab === "chat") {
+        storeActions.selectThread(forked.threadId);
+      }
+      pushToast(t(forked.nativeSessionId ? "nativeForkCreated" : "replayForkCreated", {
+        title: forked.title,
+      }));
     } catch (err) {
-      pushToast(`Fork failed: ${errorMessage(err)}`, "error");
+      pushToast(t("forkFailed", { reason: errorMessage(err) }), "error");
+    } finally {
+      setState((prev) => {
+        const forkingThreads = { ...prev.forkingThreads };
+        delete forkingThreads[threadId];
+        return { ...prev, forkingThreads };
+      });
     }
   },
 
   async sendMessage(input: SendMessageInput) {
-    try {
-      await cmd.sendMessage(input);
-    } catch (err) {
-      pushToast(`Send failed: ${errorMessage(err)}`, "error");
-    }
+    return submitTurn(input.threadId, { kind: "message" }, () => cmd.sendMessage(input));
+  },
+
+  async reviewTurn(source: TurnRecord) {
+    const agentId = reviewerForTurn(source);
+    if (!agentId) return false;
+    const { threadId, seq } = source;
+    return submitTurn(threadId, { kind: "review", turnSeq: seq, agentId },
+      () => cmd.reviewTurn(threadId, seq));
   },
 
   async steerTurn(threadId: string, note: string) {
     try {
       await cmd.steerTurn(threadId, note);
+      return true;
     } catch (err) {
       pushToast(`Steer failed: ${errorMessage(err)}`, "error");
+      return false;
     }
   },
 
@@ -935,10 +1143,20 @@ export const storeActions = {
   async revertToTurn(threadId: string, turnSeq: number) {
     try {
       await cmd.revertThreadToTurn(threadId, turnSeq);
+      setState((prev) => ({
+        ...prev,
+        turnsByThread: {
+          ...prev.turnsByThread,
+          [threadId]: (prev.turnsByThread[threadId] ?? []).filter((t) => t.seq <= turnSeq),
+        },
+      }));
       await storeActions.loadTurns(threadId, true);
+      diffRequests.delete(threadId);
       await storeActions.refreshDiffCount(threadId);
+      return true;
     } catch (err) {
       pushToast(`Revert failed: ${errorMessage(err)}`, "error");
+      return false;
     }
   },
 

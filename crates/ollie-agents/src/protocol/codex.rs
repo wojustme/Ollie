@@ -1,29 +1,32 @@
 //! Async OpenAI Codex `codex app-server` JSON-RPC 2.0 runner with shared warm process pool
-//! (`CodexWarmPool`), concurrent thread multiplexing, 4-tier execution mode mapping,
+//! (`CodexWarmPool`), exclusive turn leases, 4-tier execution mode mapping,
 //! `turn/steer`, `turn/interrupt`, approvals, `requestUserInput`, and 429 rate-limit detection.
 
+mod permissions;
+
+use super::attachments::{prepare_prompt, InputFormat};
+use super::rpc::{Failure, Frame, Rpc};
+use super::{transport, SteerRequest};
 use ollie_core::{AgentExecutionMode, AgentModelDescriptor, ApprovalDecision};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
-use tokio::sync::{mpsc, oneshot, OnceCell};
+use tokio::sync::{mpsc, OnceCell};
 
-use crate::manifest::{build_sanitized_env, current_host_env, AgentManifest};
+use crate::manifest::AgentManifest;
 use crate::process::{spawn_agent_process, terminate_child};
-use crate::protocol::normalizer::{parse_protocol_line, ParsedProtocolEvent};
+use crate::protocol::normalizer::{parse_json_object, ParsedProtocolEvent};
 use crate::protocol::{
-    build_plan_mode_fallback_block, build_prompt_with_context, classify_risk_level,
-    compute_env_hash, emit_event, evaluate_permission, evaluate_question, is_rate_limit_message,
-    ActivityWatchdog, AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome,
-    AgentTurnRequest, ApprovalPrompt, CancellationToken, PermissionGate, QuestionGate,
-    QuestionPrompt, TurnAccumulator, TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL,
-    OLLIE_CLIENT_VERSION,
+    build_plan_mode_fallback_block, classify_risk_level, compute_env_hash, emit_event,
+    evaluate_permission, evaluate_question, is_rate_limit_message, ActivityWatchdog, AgentError,
+    AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest, ApprovalPrompt,
+    CancellationToken, PermissionGate, QuestionGate, QuestionPrompt, TurnAccumulator,
+    TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL, OLLIE_CLIENT_VERSION,
 };
 
 /// Codex `codex app-server` execution mode parameters derived from Ollie's unified 4-tier mode.
@@ -94,17 +97,16 @@ fn extract_codex_tier_ids(arr: &[Value]) -> Vec<String> {
         let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let mapped = if trimmed.eq_ignore_ascii_case("priority")
-            || trimmed.eq_ignore_ascii_case("fast")
-        {
-            "fast".to_string()
-        } else if trimmed.eq_ignore_ascii_case("standard")
-            || trimmed.eq_ignore_ascii_case("default")
-        {
-            continue;
-        } else {
-            trimmed.to_string()
-        };
+        let mapped =
+            if trimmed.eq_ignore_ascii_case("priority") || trimmed.eq_ignore_ascii_case("fast") {
+                "fast".to_string()
+            } else if trimmed.eq_ignore_ascii_case("standard")
+                || trimmed.eq_ignore_ascii_case("default")
+            {
+                continue;
+            } else {
+                trimmed.to_string()
+            };
         if !out.contains(&mapped) {
             out.push(mapped);
         }
@@ -146,19 +148,24 @@ fn parse_codex_supported_speeds(entry: &serde_json::Map<String, Value>) -> Optio
     }
 }
 
+fn model_entries(raw: &Value) -> &[Value] {
+    raw.as_array()
+        .or_else(|| raw.get("data").and_then(Value::as_array))
+        .or_else(|| raw.get("models").and_then(Value::as_array))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Codex defaults to text and images if the field is omitted. Respect any explicit exclusion.
+fn excludes_images(item: &Value) -> bool {
+    item.get("inputModalities")
+        .or_else(|| item.get("input_modalities"))
+        .and_then(Value::as_array)
+        .is_some_and(|modes| !modes.iter().any(|v| v == "image"))
+}
+
 /// Parses a `codex app-server` `model/list` JSON-RPC result into standard model descriptors.
 pub fn parse_codex_model_list_response(raw: &Value) -> Vec<AgentModelDescriptor> {
-    let list = match raw {
-        Value::Array(arr) => Some(arr),
-        Value::Object(obj) => obj
-            .get("data")
-            .and_then(Value::as_array)
-            .or_else(|| obj.get("models").and_then(Value::as_array)),
-        _ => None,
-    };
-    let Some(items) = list else {
-        return Vec::new();
-    };
+    let items = model_entries(raw);
 
     let mut seen = HashSet::new();
     let mut parsed = Vec::new();
@@ -230,11 +237,7 @@ pub fn parse_codex_model_list_response(raw: &Value) -> Vec<AgentModelDescriptor>
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .or_else(|| {
-                supported_efforts
-                    .as_ref()
-                    .and_then(|v| v.first().cloned())
-            });
+            .or_else(|| supported_efforts.as_ref().and_then(|v| v.first().cloned()));
 
         let supported_speeds = parse_codex_supported_speeds(entry);
 
@@ -249,15 +252,13 @@ pub fn parse_codex_model_list_response(raw: &Value) -> Vec<AgentModelDescriptor>
         });
     }
 
-    if !parsed.is_empty() && !parsed.iter().any(|m| m.is_default) {
-        parsed[0].is_default = true;
-    }
-
+    // A page's first entry is not necessarily the CLI default. A later page
+    // may carry the actual default, which we also use to restore a session.
     parsed
 }
 
 struct TurnRouteEntry {
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::Sender<Frame>,
 }
 
 struct CodexServerState {
@@ -265,16 +266,13 @@ struct CodexServerState {
     last_used: Instant,
     closed: bool,
     cached_models: Option<(Instant, Vec<AgentModelDescriptor>)>,
+    text_only_models: HashSet<String>,
     codex_home: Option<PathBuf>,
 }
 
-type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
-
-/// Shared warm `codex app-server` instance multiplexing multiple concurrent threads.
+/// One warm `codex app-server` instance with a single active lease.
 struct WarmCodexServer {
-    stdin_tx: mpsc::UnboundedSender<String>,
-    pending_rpc: PendingRpcMap,
-    rpc_seq: AtomicU64,
+    rpc: Arc<Rpc>,
     stderr_buf: Arc<Mutex<String>>,
     state: Arc<Mutex<CodexServerState>>,
     init_once: OnceCell<Result<(), String>>,
@@ -310,31 +308,17 @@ impl WarmCodexServer {
             .take()
             .ok_or_else(|| AgentError::Protocol("missing Codex child stderr".to_string()))?;
 
-        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
-        let pending_rpc: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+        let (stdin_tx, writer_handle) = transport::spawn_writer(stdin, true);
+        let rpc = Arc::new(Rpc::new(stdin_tx));
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let state = Arc::new(Mutex::new(CodexServerState {
             routes: HashMap::new(),
             last_used: Instant::now(),
             closed: false,
             cached_models: None,
+            text_only_models: HashSet::new(),
             codex_home: None,
         }));
-
-        let writer_handle = tokio::spawn(async move {
-            let mut stdin = stdin;
-            while let Some(line) = stdin_rx.recv().await {
-                if stdin.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-                if stdin.write_all(b"\n").await.is_err() {
-                    break;
-                }
-                if stdin.flush().await.is_err() {
-                    break;
-                }
-            }
-        });
 
         let stderr_clone = stderr_buf.clone();
         let stderr_handle = tokio::spawn(async move {
@@ -355,40 +339,18 @@ impl WarmCodexServer {
             }
         });
 
-        let pending_clone = pending_rpc.clone();
+        let reader_rpc = rpc.clone();
         let state_clone = state.clone();
         let stderr_for_exit = stderr_buf.clone();
         let reader_handle = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+                let Ok(Value::Object(frame)) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-
-                // JSON-RPC response frame (id present, no method)
-                if obj.contains_key("id") && !obj.contains_key("method") {
-                    if let Some(id_num) = obj.get("id").and_then(Value::as_u64) {
-                        let tx = pending_clone.lock().remove(&id_num);
-                        if let Some(tx) = tx {
-                            if let Some(err) = obj.get("error") {
-                                let msg = err
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .map(ToString::to_string)
-                                    .unwrap_or_else(|| err.to_string());
-                                let _ = tx.send(Err(msg));
-                            } else {
-                                let _ = tx.send(Ok(Value::Object(obj)));
-                            }
-                        }
-                    }
+                let Some(obj) = reader_rpc.dispatch(frame) else {
                     continue;
-                }
-
+                };
                 // Route notification / server-initiated request to target Codex thread
                 let thread_id = extract_codex_thread_id(&obj);
                 let target_tx = {
@@ -401,8 +363,24 @@ impl WarmCodexServer {
                         None
                     }
                 };
-                if let Some(tx) = target_tx {
-                    let _ = tx.send(line);
+                // Late requests may race route removal. Never let an approval
+                // linger on a warm worker or reach the next turn.
+                let orphan = match target_tx {
+                    Some(tx) => match tx.send(obj).await {
+                        Ok(()) => continue,
+                        Err(err) => err.0,
+                    },
+                    None => obj,
+                };
+                if orphan.get("method").and_then(Value::as_str) == Some(permissions::METHOD) {
+                    if let Some(id) = orphan.get("id") {
+                        if let Err(err) = reader_rpc.send(&json!({
+                            "jsonrpc":"2.0", "id":id, "result":permissions::denied()
+                        })) {
+                            reader_rpc.fail_all(&err.message());
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -419,16 +397,11 @@ impl WarmCodexServer {
                 st.closed = true;
                 st.routes.clear();
             }
-            let pending: Vec<_> = pending_clone.lock().drain().collect();
-            for (_, tx) in pending {
-                let _ = tx.send(Err(err_msg.clone()));
-            }
+            reader_rpc.fail_all(&err_msg);
         });
 
         Ok(Arc::new(Self {
-            stdin_tx,
-            pending_rpc,
-            rpc_seq: AtomicU64::new(1),
+            rpc,
             stderr_buf,
             state,
             init_once: OnceCell::new(),
@@ -441,49 +414,13 @@ impl WarmCodexServer {
         !self.state.lock().closed
     }
 
-    fn send_json(&self, val: &Value) {
-        if let Ok(serialized) = serde_json::to_string(val) {
-            let _ = self.stdin_tx.send(serialized);
-        }
-    }
-
-    async fn call_rpc(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<Value, String> {
-        if !self.is_alive() {
-            return Err(format!("codex app-server closed when calling '{method}'"));
-        }
-        let id = self.rpc_seq.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending_rpc.lock().insert(id, tx);
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }));
-
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(format!("codex app-server closed during '{method}'")),
-            Err(_) => {
-                self.pending_rpc.lock().remove(&id);
-                Err(format!(
-                    "codex app-server call '{method}' timed out after {timeout:?}"
-                ))
-            }
-        }
-    }
-
     async fn ensure_initialized(&self) -> Result<(), String> {
         let res = self
             .init_once
             .get_or_init(|| async {
                 let init_resp = self
-                    .call_rpc(
+                    .rpc
+                    .call(
                         "initialize",
                         json!({
                             "clientInfo": {
@@ -494,7 +431,8 @@ impl WarmCodexServer {
                         }),
                         Duration::from_secs(20),
                     )
-                    .await?;
+                    .await
+                    .map_err(Failure::message)?;
                 if let Some(home) = init_resp
                     .pointer("/result/codexHome")
                     .and_then(Value::as_str)
@@ -503,11 +441,12 @@ impl WarmCodexServer {
                 {
                     self.state.lock().codex_home = Some(PathBuf::from(home));
                 }
-                self.send_json(&json!({
-                    "jsonrpc": "2.0",
-                    "method": "initialized",
-                    "params": {},
-                }));
+                self.rpc
+                    .send(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "initialized",
+                    }))
+                    .map_err(Failure::message)?;
                 Ok(())
             })
             .await;
@@ -529,6 +468,7 @@ impl WarmCodexServer {
         }
 
         let mut all_models: Vec<AgentModelDescriptor> = Vec::new();
+        let mut text_only = HashSet::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
 
@@ -538,11 +478,23 @@ impl WarmCodexServer {
                 None => json!({}),
             };
             let resp = self
-                .call_rpc("model/list", params, Duration::from_secs(10))
-                .await?;
+                .rpc
+                .call("model/list", params, Duration::from_secs(10))
+                .await
+                .map_err(Failure::message)?;
             let Some(res) = resp.get("result") else {
                 break;
             };
+            for item in model_entries(res)
+                .iter()
+                .filter(|item| excludes_images(item))
+            {
+                for key in ["model", "id", "slug"] {
+                    if let Some(id) = item.get(key).and_then(Value::as_str) {
+                        text_only.insert(id.trim().to_owned());
+                    }
+                }
+            }
             for model in parse_codex_model_list_response(res) {
                 if seen.insert(model.id.clone()) {
                     all_models.push(model);
@@ -560,10 +512,6 @@ impl WarmCodexServer {
             }
         }
 
-        if !all_models.is_empty() && !all_models.iter().any(|m| m.is_default) {
-            all_models[0].is_default = true;
-        }
-
         // Enrich missing context_window metadata from Codex's local models_cache.json
         // without altering the live model list returned by `model/list`.
         if all_models.iter().any(|m| m.context_window.is_none()) {
@@ -572,7 +520,11 @@ impl WarmCodexServer {
                 .lock()
                 .codex_home
                 .clone()
-                .or_else(|| env.get("CODEX_HOME").filter(|s| !s.trim().is_empty()).map(PathBuf::from))
+                .or_else(|| {
+                    env.get("CODEX_HOME")
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                })
                 .or_else(|| dirs::home_dir().map(|h| h.join(".codex")));
             if let Some(home) = codex_home {
                 enrich_context_windows_from_codex_cache(&home, &mut all_models);
@@ -580,14 +532,16 @@ impl WarmCodexServer {
         }
 
         if !all_models.is_empty() {
-            self.state.lock().cached_models = Some((Instant::now(), all_models.clone()));
+            let mut state = self.state.lock();
+            state.text_only_models = text_only;
+            state.cached_models = Some((Instant::now(), all_models.clone()));
         }
 
         Ok(all_models)
     }
 
-    fn register_route(&self, codex_thread_id: &str) -> mpsc::UnboundedReceiver<String> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn register_route(&self, codex_thread_id: &str) -> mpsc::Receiver<Frame> {
+        let (tx, rx) = mpsc::channel(transport::STDOUT_CAPACITY);
         let mut st = self.state.lock();
         st.routes
             .insert(codex_thread_id.to_string(), TurnRouteEntry { tx });
@@ -606,10 +560,7 @@ impl WarmCodexServer {
             st.closed = true;
             st.routes.clear();
         }
-        let pending: Vec<_> = self.pending_rpc.lock().drain().collect();
-        for (_, tx) in pending {
-            let _ = tx.send(Err("codex app-server disposed".to_string()));
-        }
+        self.rpc.fail_all("CLI process disposed");
         let handles: Vec<_> = self.tasks.lock().drain(..).collect();
         for h in handles {
             h.abort();
@@ -633,7 +584,7 @@ fn extract_codex_thread_id(obj: &serde_json::Map<String, Value>) -> Option<Strin
 /// Shared warm process pool for `codex app-server` keyed by `(account_id, env_hash)`
 /// with automatic idle TTL cleanup.
 pub struct CodexWarmPool {
-    servers: Mutex<HashMap<(String, String), Arc<WarmCodexServer>>>,
+    servers: Mutex<HashMap<(String, usize), Arc<WarmCodexServer>>>,
     idle_ttl: Duration,
 }
 
@@ -667,51 +618,68 @@ impl CodexWarmPool {
         env: &BTreeMap<String, String>,
         account_id: Option<&str>,
     ) -> Result<Arc<WarmCodexServer>, AgentError> {
-        let acct_key = account_id.unwrap_or("default").to_string();
-        let env_hash = compute_env_hash(env, account_id);
-        let key = (acct_key, env_hash);
-
-        let existing = {
-            let guard = self.servers.lock();
-            guard.get(&key).cloned()
-        };
-        if let Some(srv) = existing {
-            if srv.is_alive() && srv.ensure_initialized().await.is_ok() {
-                return Ok(srv);
+        // Only the pool holds a strong reference while idle. Reserve a process for the
+        // duration of a turn so a hard cancellation cannot kill an unrelated thread.
+        let identity = format!(
+            "{:?}:{}",
+            manifest.command,
+            compute_env_hash(env, account_id)
+        );
+        let (key, server) = {
+            let mut servers = self.servers.lock();
+            let mut slot = 0;
+            loop {
+                let key = (identity.clone(), slot);
+                match servers.get(&key) {
+                    Some(srv) if Arc::strong_count(srv) == 1 && srv.is_alive() => {
+                        srv.state.lock().last_used = Instant::now();
+                        break (key, srv.clone());
+                    }
+                    Some(_) => slot += 1,
+                    None => {
+                        let srv = WarmCodexServer::spawn(manifest, cwd, env)?;
+                        servers.insert(key.clone(), srv.clone());
+                        break (key, srv);
+                    }
+                }
             }
-            self.remove_if_same(&key, &srv);
-            srv.dispose().await;
-        }
-
-        let fresh = WarmCodexServer::spawn(manifest, cwd, env)?;
-        {
-            self.servers.lock().insert(key.clone(), fresh.clone());
-        }
-        if let Err(err) = fresh.ensure_initialized().await {
-            self.remove_if_same(&key, &fresh);
-            fresh.dispose().await;
+        };
+        if let Err(err) = server.ensure_initialized().await {
+            self.servers.lock().remove(&key);
+            server.dispose().await;
             return Err(AgentError::Protocol(err));
         }
-        Ok(fresh)
-    }
-
-    fn remove_if_same(&self, key: &(String, String), target: &Arc<WarmCodexServer>) {
-        let mut guard = self.servers.lock();
-        if let Some(cur) = guard.get(key) {
-            if Arc::ptr_eq(cur, target) {
-                guard.remove(key);
-            }
-        }
+        Ok(server)
     }
 
     /// Sweeps and terminates warm Codex servers that have been idle past `idle_ttl`.
     pub async fn sweep_idle(&self) {
+        self.sweep_idle_for(self.idle_ttl).await;
+    }
+
+    pub fn idle_since_times(&self) -> Vec<Instant> {
+        self.servers
+            .lock()
+            .values()
+            .filter_map(|proc| {
+                let st = proc.state.lock();
+                (!st.closed && st.routes.is_empty() && Arc::strong_count(proc) == 1)
+                    .then_some(st.last_used)
+            })
+            .collect()
+    }
+
+    pub async fn sweep_idle_for(&self, ttl: Duration) {
         let expired: Vec<Arc<WarmCodexServer>> = {
             let mut guard = self.servers.lock();
             let mut stale = Vec::new();
             for (k, srv) in guard.iter() {
                 let st = srv.state.lock();
-                if st.closed || (st.routes.is_empty() && st.last_used.elapsed() >= self.idle_ttl) {
+                if st.closed
+                    || (st.routes.is_empty()
+                        && Arc::strong_count(srv) == 1
+                        && st.last_used.elapsed() >= ttl)
+                {
                     stale.push(k.clone());
                 }
             }
@@ -751,10 +719,7 @@ pub async fn probe_codex_models(
         .map_err(AgentError::Protocol)
 }
 
-fn enrich_context_windows_from_codex_cache(
-    codex_home: &Path,
-    models: &mut [AgentModelDescriptor],
-) {
+fn enrich_context_windows_from_codex_cache(codex_home: &Path, models: &mut [AgentModelDescriptor]) {
     let cache_path = codex_home.join("models_cache.json");
     let Ok(raw) = std::fs::read_to_string(&cache_path) else {
         return;
@@ -791,6 +756,156 @@ fn enrich_context_windows_from_codex_cache(
     }
 }
 
+fn codex_thread_params(
+    request: &AgentTurnRequest,
+    mode: CodexModeMapping,
+    source: Option<&str>,
+) -> Value {
+    let mut params = json!({
+        "cwd": request.workspace_root.to_string_lossy(),
+        "sandbox": mode.sandbox,
+        "approvalPolicy": mode.approval_policy,
+    });
+    if let Some(model) = request
+        .model_id
+        .as_deref()
+        .filter(|m| !m.is_empty() && *m != "default")
+    {
+        params["model"] = json!(model);
+    }
+    if let Some(id) = source {
+        params["threadId"] = json!(id);
+        params["excludeTurns"] = json!(true);
+    }
+    params
+}
+
+/// A resumed thread retains turn overrides. Read the active workspace's
+/// preferences, not another thread's settings or a process-wide cached value.
+/// Missing fields mean unknown; an explicit null means automatic selection.
+#[derive(Default)]
+struct CodexDefaults {
+    model: Option<String>,
+    effort: Option<String>,
+    auto_effort: bool,
+    tier: Option<String>,
+}
+
+impl WarmCodexServer {
+    async fn resume_defaults(&self, cwd: &Path) -> CodexDefaults {
+        let Ok(reply) = self
+            .rpc
+            .call(
+                "config/read",
+                json!({"cwd": cwd, "includeLayers": false, "excludeOrigins": true}),
+                Duration::from_secs(1),
+            )
+            .await
+        else {
+            return CodexDefaults::default();
+        };
+        let Some(config) = reply.pointer("/result/config") else {
+            return CodexDefaults::default();
+        };
+        let text = |key: &str| {
+            config
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        let model = if config.get("model") == Some(&Value::Null) {
+            let state = self.state.lock();
+            state.cached_models.as_ref().and_then(|(_, models)| {
+                let mut defaults = models.iter().filter(|m| m.is_default);
+                let first = defaults.next()?;
+                defaults.next().is_none().then(|| first.id.clone())
+            })
+        } else {
+            text("model")
+        };
+        let tier = match config.get("service_tier") {
+            Some(Value::Null) => Some("default".into()),
+            Some(Value::String(v)) if matches!(v.as_str(), "default" | "standard") => {
+                Some("default".into())
+            }
+            Some(Value::String(v)) => map_inference_speed_to_codex_service_tier(Some(v)),
+            _ => None,
+        };
+        CodexDefaults {
+            model,
+            effort: text("model_reasoning_effort"),
+            auto_effort: config.get("model_reasoning_effort") == Some(&Value::Null),
+            tier,
+        }
+    }
+}
+
+fn validate_codex_workspace(response: &Value, workspace: &Path) -> Result<(), AgentError> {
+    // The effective cwd overrides the directory recorded in the original thread.
+    let Some(cwd) = response
+        .pointer("/result/cwd")
+        .or_else(|| response.pointer("/result/thread/cwd"))
+    else {
+        // Older servers may omit both fields.
+        return Ok(());
+    };
+    let target = cwd
+        .as_str()
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| AgentError::Protocol("Codex returned an invalid workspace".into()))?;
+    if target != workspace && target.canonicalize()? != workspace.canonicalize()? {
+        return Err(AgentError::Protocol(
+            "Codex returned an unexpected workspace".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn fork_codex_thread(
+    pool: &CodexWarmPool,
+    manifest: &AgentManifest,
+    request: &AgentTurnRequest,
+    parent: &str,
+) -> Result<Option<String>, AgentError> {
+    let env = request.sanitized_env(manifest);
+    let account_id = request.account.as_ref().map(|a| a.account_id.as_str());
+    let server = pool
+        .acquire(manifest, &request.workspace_root, &env, account_id)
+        .await?;
+    let mode = map_execution_mode_to_codex(request.execution_mode);
+    let params = codex_thread_params(request, mode, Some(parent));
+    // Codex advertises no capability list at initialization. A missing RPC method
+    // or a missing rollout is a definitive miss and can use local replay.
+    let response = server
+        .rpc
+        .call("thread/fork", params, Duration::from_secs(20))
+        .await;
+    server.state.lock().last_used = Instant::now();
+    let response = match response {
+        Ok(value) => value,
+        Err(err @ Failure::Transport(_)) => {
+            server.dispose().await;
+            return Err(err.into());
+        }
+        Err(err) => return Err(err.resume_error()),
+    };
+    let id = super::rpc::fork_id(parent, response.pointer("/result/thread/id"))?;
+    if response
+        .pointer("/result/thread/forkedFromId")
+        .and_then(Value::as_str)
+        .is_some_and(|source| source != parent)
+    {
+        return Err(AgentError::Protocol(
+            "Codex forked an unexpected thread".into(),
+        ));
+    }
+    validate_codex_workspace(&response, &request.workspace_root)?;
+    Ok(Some(id))
+}
+
 /// Executes a single turn against a shared warm `codex app-server`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_codex_turn(
@@ -801,119 +916,128 @@ pub async fn run_codex_turn(
     permission_gate: Arc<dyn PermissionGate>,
     question_gate: Arc<dyn QuestionGate>,
     cancel_token: CancellationToken,
-    mut steer_rx: mpsc::UnboundedReceiver<String>,
+    mut steer_rx: mpsc::Receiver<SteerRequest>,
 ) -> Result<AgentTurnOutcome, AgentError> {
-    let base_env = current_host_env();
-    let env = build_sanitized_env(
-        manifest,
-        &base_env,
-        request.account.as_ref(),
-        request.api_key_secret.as_deref(),
-        if request.extra_env.is_empty() {
-            None
-        } else {
-            Some(&request.extra_env)
-        },
-    );
+    let env = request.sanitized_env(manifest);
     let account_id = request.account.as_ref().map(|a| a.account_id.as_str());
-    let server = pool
-        .acquire(manifest, &request.workspace_root, &env, account_id)
-        .await?;
+    let server = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+        result = pool.acquire(manifest, &request.workspace_root, &env, account_id) => result?,
+    };
 
-    let mode_mapping = map_execution_mode_to_codex(request.execution_mode);
+    let peer_review = request.is_peer_review();
+    let mut mode_mapping = map_execution_mode_to_codex(request.execution_mode);
+    if peer_review {
+        // Review needs read-only access without the planning instructions or permission prompts.
+        mode_mapping.approval_policy = "never";
+        mode_mapping.collaboration_mode = None;
+    }
     let watchdog = ActivityWatchdog::new(request.idle_timeout);
     let mut acc = TurnAccumulator::default();
 
-    // Optional model discovery (cached 5 min per warm server)
-    if let Ok(discovered) = server.fetch_models(&env, false).await {
-        if !discovered.is_empty() {
-            emit_event(
-                event_tx,
-                AgentRuntimeEvent::ModelsDiscovered {
-                    agent_id: manifest.id.clone(),
-                    models: discovered,
-                },
-            );
-        }
+    if cancel_token.is_cancelled() {
+        return Err(AgentError::Cancelled);
     }
 
-    // Start or resume Codex thread
-    let mut thread_params = json!({
-        "cwd": request.workspace_root.to_string_lossy(),
-        "sandbox": mode_mapping.sandbox,
-        "approvalPolicy": mode_mapping.approval_policy,
-    });
-    if let Some(model) = request
-        .model_id
-        .as_deref()
-        .filter(|m| !m.is_empty() && *m != "default")
-    {
-        thread_params["model"] = Value::String(model.to_string());
-    }
-    if let Some(effort) = request
-        .reasoning_effort
-        .as_deref()
-        .filter(|e| !e.is_empty() && *e != "default")
-    {
-        thread_params["reasoningEffort"] = Value::String(effort.to_string());
-    }
-    let mapped_service_tier =
-        map_inference_speed_to_codex_service_tier(request.inference_speed.as_deref());
-    if let Some(ref tier) = mapped_service_tier {
-        thread_params["serviceTier"] = Value::String(tier.clone());
-    }
-
-    let codex_thread_id: String = if let Some(native_id) = request
+    let native_id = request
         .native_session_id
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        match server
-            .call_rpc(
-                "thread/resume",
-                json!({
-                    "threadId": native_id,
-                    "cwd": request.workspace_root.to_string_lossy(),
-                    "sandbox": mode_mapping.sandbox,
-                    "approvalPolicy": mode_mapping.approval_policy,
-                }),
-                Duration::from_secs(20),
-            )
-            .await
+        .filter(|s| !s.trim().is_empty());
+    let mut thread_params = codex_thread_params(request, mode_mapping, native_id);
+    if peer_review {
+        thread_params["ephemeral"] = json!(true);
+    }
+    let method = if native_id.is_some() {
+        "thread/resume"
+    } else {
+        "thread/start"
+    };
+    let requested_model = request
+        .model_id
+        .as_deref()
+        .filter(|m| !m.is_empty() && *m != "default");
+    let requested_effort = request
+        .reasoning_effort
+        .as_deref()
+        .filter(|e| !e.is_empty() && *e != "default");
+    // Only image turns and resumes following the CLI model need the catalog.
+    let thread = {
+        let discover = server.fetch_models(&env, false);
+        let open = server
+            .rpc
+            .call(method, thread_params, Duration::from_secs(20));
+        tokio::pin!(discover, open);
+        let mut probing = server
+            .state
+            .lock()
+            .cached_models
+            .as_ref()
+            .is_none_or(|(time, _)| time.elapsed() >= Duration::from_secs(300));
+        let opened = loop {
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    server.dispose().await;
+                    return Err(AgentError::Cancelled);
+                }
+                models = &mut discover, if probing => {
+                    probing = false;
+                    if let Ok(models) = models {
+                        if !models.is_empty() {
+                            emit_event(event_tx, AgentRuntimeEvent::ModelsDiscovered { agent_id:manifest.id.clone(), models }).await;
+                        }
+                    }
+                }
+                result = &mut open => break match result {
+                    Ok(value) => value,
+                    Err(err) if native_id.is_some() => return Err(err.resume_error()),
+                    Err(err) => return Err(err.into()),
+                },
+            }
+        };
+        if probing
+            && ((native_id.is_some()
+                && requested_model.is_none()
+                && opened.pointer("/result/model").is_some())
+                || request
+                    .attachments
+                    .iter()
+                    .any(|a| a.mime_type.starts_with("image/")))
         {
-            Ok(resp) => resp
-                .pointer("/result/thread/id")
-                .and_then(Value::as_str)
-                .unwrap_or(native_id)
-                .to_string(),
-            Err(_) => {
-                let created = server
-                    .call_rpc("thread/start", thread_params, Duration::from_secs(20))
-                    .await
-                    .map_err(AgentError::Protocol)?;
-                created
-                    .pointer("/result/thread/id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string()
+            let pending = tokio::select! {
+                _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                result = tokio::time::timeout(Duration::from_secs(1), discover) => result,
+            };
+            if let Ok(Ok(models)) = pending {
+                if !models.is_empty() {
+                    emit_event(
+                        event_tx,
+                        AgentRuntimeEvent::ModelsDiscovered {
+                            agent_id: manifest.id.clone(),
+                            models,
+                        },
+                    )
+                    .await;
+                }
             }
         }
-    } else {
-        let created = server
-            .call_rpc("thread/start", thread_params, Duration::from_secs(20))
-            .await
-            .map_err(AgentError::Protocol)?;
-        created
-            .pointer("/result/thread/id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
+        opened
     };
-
-    if codex_thread_id.is_empty() {
+    let codex_thread_id = thread
+        .pointer("/result/thread/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| AgentError::Protocol("codex app-server did not return a thread.id".into()))?
+        .to_owned();
+    if native_id.is_some_and(|id| id != codex_thread_id) {
         return Err(AgentError::Protocol(
-            "codex app-server did not return a thread.id".to_string(),
+            "Codex resumed an unexpected thread".into(),
         ));
+    }
+    validate_codex_workspace(&thread, &request.workspace_root)?;
+    if cancel_token.is_cancelled() {
+        return Err(AgentError::Cancelled);
     }
 
     acc.native_session_id = Some(codex_thread_id.clone());
@@ -922,40 +1046,81 @@ pub async fn run_codex_turn(
         AgentRuntimeEvent::SessionReady {
             native_session_id: codex_thread_id.clone(),
         },
-    );
-
-    let mut line_rx = server.register_route(&codex_thread_id);
+    )
+    .await;
 
     let mut blocks = request.context_blocks.clone();
-    if mode_mapping.mode == AgentExecutionMode::Plan {
+    if mode_mapping.collaboration_mode.is_some() {
         blocks.insert(0, build_plan_mode_fallback_block());
     }
-    let compiled_prompt =
-        build_prompt_with_context(&request.prompt, &request.attachments, &blocks);
-    let compiled_prompt_len = compiled_prompt.len();
-
     let mut turn_start_params = json!({
         "threadId": codex_thread_id,
-        "input": [{ "type": "text", "text": compiled_prompt }],
-        "sandbox": mode_mapping.sandbox,
+        "cwd": request.workspace_root.to_string_lossy(),
+        "sandboxPolicy": { "type": if mode_mapping.mode == AgentExecutionMode::Plan { "readOnly" } else { "workspaceWrite" } },
         "approvalPolicy": mode_mapping.approval_policy,
     });
-    if let Some(cm) = mode_mapping.collaboration_mode {
-        turn_start_params["collaborationMode"] = Value::String(cm.to_string());
-    }
-    if let Some(model) = request
-        .model_id
-        .as_deref()
-        .filter(|m| !m.is_empty() && *m != "default")
+    let current_model = thread.pointer("/result/model").and_then(Value::as_str);
+    let current_effort = thread
+        .pointer("/result/reasoningEffort")
+        .and_then(Value::as_str);
+    let defaults = if native_id.is_some()
+        && current_model.is_some()
+        && (requested_model.is_none()
+            || requested_effort.is_none()
+            || request.inference_speed.is_none())
     {
-        turn_start_params["model"] = Value::String(model.to_string());
-    }
-    if let Some(effort) = request
-        .reasoning_effort
+        tokio::select! {
+            _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+            defaults = server.resume_defaults(&request.workspace_root) => defaults,
+        }
+    } else {
+        CodexDefaults::default()
+    };
+    let model = requested_model.or(defaults
+        .model
         .as_deref()
-        .filter(|e| !e.is_empty() && *e != "default")
+        .filter(|m| Some(*m) != current_model));
+    let effort = requested_effort.or(defaults
+        .effort
+        .as_deref()
+        .filter(|e| Some(*e) != current_effort));
+    let reset_effort =
+        requested_effort.is_none() && defaults.auto_effort && current_effort.is_some();
+    let image = model
+        .or(current_model)
+        .is_none_or(|id| !server.state.lock().text_only_models.contains(id));
+    let (input, compiled_prompt_len) =
+        prepare_prompt(request, &blocks, InputFormat::Codex { image }, event_tx).await?;
+    turn_start_params["input"] = input;
+    // Top-level effort:null inherits the last override. Collaboration settings
+    // can restore automatic reasoning and must also be reset when leaving Plan.
+    if mode_mapping.collaboration_mode.is_some()
+        || reset_effort
+        || thread
+            .pointer("/result/collaborationMode/mode")
+            .and_then(Value::as_str)
+            == Some("plan")
     {
-        turn_start_params["effort"] = Value::String(effort.to_string());
+        let effective_model = model
+            .or(current_model)
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| {
+                AgentError::Protocol("Codex Plan mode requires a resolved model".into())
+            })?;
+        turn_start_params["collaborationMode"] = json!({
+            "mode": mode_mapping.collaboration_mode.unwrap_or("default"),
+            "settings": {
+                "model": effective_model,
+                "reasoning_effort": if reset_effort { None } else { effort.or(current_effort) },
+                "developer_instructions": null
+            }
+        });
+    }
+    if let Some(model) = model {
+        turn_start_params["model"] = json!(model);
+    }
+    if let Some(effort) = effort {
+        turn_start_params["effort"] = json!(effort);
     }
     let explicit_standard_speed = request
         .inference_speed
@@ -963,142 +1128,145 @@ pub async fn run_codex_turn(
         .map(str::trim)
         .map(|s| s.eq_ignore_ascii_case("standard"))
         .unwrap_or(false);
-    let has_service_tier = if let Some(ref tier) = mapped_service_tier {
-        turn_start_params["serviceTier"] = Value::String(tier.clone());
-        true
-    } else if explicit_standard_speed {
-        turn_start_params["serviceTierForTurn"] = Value::String("default".to_string());
-        true
-    } else {
-        false
-    };
-
-    let start_res = server
-        .call_rpc(
-            "turn/start",
-            turn_start_params.clone(),
-            Duration::from_secs(30),
-        )
-        .await;
-    if let Err(err) = start_res {
-        if mode_mapping.collaboration_mode.is_some() || has_service_tier {
-            // Retry without optional collaborationMode / serviceTier / serviceTierForTurn for older Codex versions
-            if let Some(obj) = turn_start_params.as_object_mut() {
-                obj.remove("collaborationMode");
-                obj.remove("serviceTier");
-                obj.remove("serviceTierForTurn");
-            }
-            if let Err(retry_err) = server
-                .call_rpc("turn/start", turn_start_params, Duration::from_secs(30))
-                .await
-            {
-                server.unregister_route(&codex_thread_id);
-                watchdog.stop();
-                return Ok(outcome_from_codex_error(acc, retry_err, compiled_prompt_len));
-            }
-        } else {
-            server.unregister_route(&codex_thread_id);
-            watchdog.stop();
-            return Ok(outcome_from_codex_error(acc, err, compiled_prompt_len));
-        }
+    // serviceTier persists into future turns. Ollie's speed is scoped to a
+    // message, including when undoing an old thread-level priority override.
+    if explicit_standard_speed {
+        turn_start_params["serviceTierForTurn"] = json!("default");
+    } else if let Some(tier) = map_inference_speed_to_codex_service_tier(
+        request.inference_speed.as_deref(),
+    )
+    .or_else(|| {
+        defaults.tier.filter(|_| {
+            request.inference_speed.is_none() && thread.pointer("/result/serviceTier").is_some()
+        })
+    }) {
+        turn_start_params["serviceTierForTurn"] = json!(tier);
     }
 
-    let mut cancelled = false;
+    if cancel_token.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+    let mut line_rx = server.register_route(&codex_thread_id);
+    // Never replay turn/start on timeout or a broad RPC error: the CLI may have started work.
+    let start = tokio::select! {
+        biased;
+        response = server.rpc.call("turn/start", turn_start_params, Duration::from_secs(30)) => response,
+        _ = cancel_token.cancelled() => {
+            // A pending start has no addressable remote turn ID yet.
+            server.dispose().await;
+            return Err(AgentError::Cancelled);
+        }
+    };
+    let response = match start {
+        Ok(response) => response,
+        Err(err) => {
+            server.unregister_route(&codex_thread_id);
+            if matches!(err, Failure::Transport(_)) {
+                server.dispose().await;
+            }
+            return Ok(outcome_from_codex_error(
+                acc,
+                err.message(),
+                compiled_prompt_len,
+            ));
+        }
+    };
+    let Some(turn_id) = response
+        .pointer("/result/turn/id")
+        .or_else(|| response.pointer("/result/turnId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        server.dispose().await;
+        return Err(AgentError::Protocol(
+            "Codex did not acknowledge the remote turn ID, stopped its worker".into(),
+        ));
+    };
+    let mut messages = CodexMessages::default();
+    let mut steering = Vec::new();
+    let mut interrupt = None;
+    let mut interrupted = false;
     let mut timed_out = false;
     let mut turn_completed = false;
+    let deadline = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(deadline);
+    watchdog.touch();
 
     loop {
         tokio::select! {
             biased;
-
-            _ = cancel_token.cancelled(), if !cancelled => {
-                cancelled = true;
-                let _ = server
-                    .call_rpc(
-                        "turn/interrupt",
-                        json!({ "threadId": codex_thread_id }),
-                        Duration::from_secs(5),
-                    )
-                    .await;
-                break;
-            }
-
-            maybe_steer = steer_rx.recv() => {
-                if let Some(note) = maybe_steer {
-                    if !note.trim().is_empty() {
-                        watchdog.touch();
-                        server.send_json(&json!({
-                            "jsonrpc": "2.0",
-                            "method": "turn/steer",
-                            "params": {
-                                "threadId": codex_thread_id,
-                                "input": [{ "type": "text", "text": note }],
-                            }
-                        }));
+            _ = cancel_token.cancelled(), if interrupt.is_none() => {
+                match server.rpc.begin("turn/interrupt", json!({
+                    "threadId": codex_thread_id, "turnId": turn_id,
+                })) {
+                    Ok(pending) => interrupt = Some(pending),
+                    Err(err) => {
+                        server.dispose().await;
+                        return Err(err.into());
                     }
                 }
+                deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(5));
             }
-
+            _ = &mut deadline, if interrupt.is_some() => {
+                // No terminal event, so never return this process to the warm pool.
+                server.dispose().await;
+                return Ok(outcome_from_codex_error(acc,
+                    "Codex failed to confirm cancellation; its worker was terminated".into(), compiled_prompt_len));
+            }
+            _ = server.rpc.writer_closed() => {
+                server.dispose().await;
+                return Err(AgentError::Protocol("Codex stdin closed unexpectedly".into()));
+            }
+            Some(control) = steer_rx.recv(), if interrupt.is_none() => {
+                if control.expired() { continue; }
+                let SteerRequest { note, ack, .. } = control;
+                watchdog.touch();
+                server.rpc.steer(&mut steering, "turn/steer", json!({
+                    "threadId": codex_thread_id, "expectedTurnId":turn_id,
+                    "input": [{ "type":"text", "text": note }],
+                }), Some(turn_id), ack);
+            }
             maybe_line = line_rx.recv() => {
-                match maybe_line {
-                    Some(line) => {
-                        watchdog.touch();
-                        let is_turn_completed = serde_json::from_str::<Value>(&line)
-                            .ok()
-                            .and_then(|v| v.get("method").and_then(Value::as_str).map(|m| m == "turn/completed"))
-                            .unwrap_or(false);
-
-                        handle_codex_line(
-                            &line,
-                            &server,
-                            manifest,
-                            request,
-                            event_tx,
-                            &permission_gate,
-                            &question_gate,
-                            &watchdog,
-                            &mut acc,
-                        ).await;
-
-                        if is_turn_completed {
-                            turn_completed = true;
-                            break;
+                let Some(line) = maybe_line else { break; };
+                let params = line.get("params");
+                if line.get("method").and_then(Value::as_str) == Some(permissions::METHOD) {
+                    // A stale request still needs an explicit denial, even though
+                    // stale notifications below can simply be ignored.
+                    if let Some(id) = line.get("id") {
+                        let result = permissions::response(params, (&codex_thread_id, turn_id),
+                            request, permission_gate.as_ref(), &watchdog, &cancel_token).await;
+                        if let Err(err) = server.rpc.send(&json!({"jsonrpc":"2.0","id":id,"result":result})) {
+                            server.dispose().await;
+                            return Err(err.into());
                         }
                     }
-                    None => {
-                        break;
-                    }
+                    continue;
+                }
+                if let Some(id) = params.and_then(|p| p.get("turnId").or_else(|| p.pointer("/turn/id"))).and_then(Value::as_str) {
+                    if id != turn_id { continue; }
+                }
+                watchdog.touch();
+                let done = line.get("method").and_then(Value::as_str) == Some("turn/completed");
+                if let Err(err) = handle_codex_line(&line, &server, manifest, request, event_tx,
+                    &permission_gate, &question_gate, &watchdog, &cancel_token, &mut acc, &mut messages).await {
+                    server.dispose().await;
+                    return Err(err.into());
+                }
+                if done {
+                    interrupted = params.and_then(|p| p.pointer("/turn/status")).and_then(Value::as_str) == Some("interrupted");
+                    turn_completed = true;
+                    break;
                 }
             }
-
-            _ = watchdog.wait_expired() => {
+            _ = watchdog.wait_expired(), if interrupt.is_none() => {
                 timed_out = true;
-                break;
+                cancel_token.cancel();
             }
         }
     }
-
     watchdog.stop();
     server.unregister_route(&codex_thread_id);
-
-    // Schedule idle TTL sweep
-    let pool_clone = pool.clone();
-    let ttl = pool.idle_ttl;
-    if !ttl.is_zero() {
-        tokio::spawn(async move {
-            tokio::time::sleep(ttl).await;
-            pool_clone.sweep_idle().await;
-        });
-    }
-
-    if cancelled {
-        return Ok(acc.into_outcome(
-            TurnOutcomeStatus::Cancelled,
-            Some("Turn cancelled by user".to_string()),
-            compiled_prompt_len,
-        ));
-    }
-
+    messages.finish(&mut acc);
     if timed_out {
         return Ok(acc.into_outcome(
             TurnOutcomeStatus::Failed,
@@ -1109,7 +1277,13 @@ pub async fn run_codex_turn(
             compiled_prompt_len,
         ));
     }
-
+    if interrupted {
+        return Ok(acc.into_outcome(
+            TurnOutcomeStatus::Cancelled,
+            Some("Codex interrupted the turn".into()),
+            compiled_prompt_len,
+        ));
+    }
     if !turn_completed && acc.rate_limited.is_none() && acc.error_message.is_none() {
         let stderr = server.stderr_buf.lock().trim().to_string();
         let msg = if stderr.is_empty() {
@@ -1141,13 +1315,73 @@ fn outcome_from_codex_error(
             compiled_prompt_len,
         )
     } else {
-        acc.into_outcome(TurnOutcomeStatus::Failed, Some(err_msg), compiled_prompt_len)
+        acc.into_outcome(
+            TurnOutcomeStatus::Failed,
+            Some(err_msg),
+            compiled_prompt_len,
+        )
+    }
+}
+
+/// Codex streams progress and answers over the same delta channel. Keep
+/// progress visible while running, but never send it as part of a declared
+/// answer to a reviewer or to the next agent. Older CLIs only emit deltas.
+#[derive(Default)]
+struct CodexMessages {
+    last_streamed_id: Option<String>,
+    answers: Vec<(String, String)>,
+    has_final: bool,
+}
+
+impl CodexMessages {
+    fn delta(&mut self, params: Option<&Value>, mut text: String) -> String {
+        if let Some(id) = params.and_then(|p| p.get("itemId")).and_then(Value::as_str) {
+            if self.last_streamed_id.as_deref() != Some(id) {
+                if self.last_streamed_id.is_some() {
+                    text.insert_str(0, "\n\n");
+                }
+                self.last_streamed_id = Some(id.to_owned());
+            }
+        }
+        text
+    }
+
+    fn completed(&mut self, item: &Value, text: String) {
+        let phase = item.get("phase").and_then(Value::as_str);
+        if !matches!(phase, Some("partial_answer" | "final_answer")) {
+            return;
+        }
+        self.has_final |= phase == Some("final_answer");
+        let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+        if let Some((_, prev)) = self
+            .answers
+            .iter_mut()
+            .find(|(key, _)| !id.is_empty() && key == id)
+        {
+            *prev = text;
+        } else {
+            self.answers.push((id.to_owned(), text));
+        }
+    }
+
+    fn finish(self, acc: &mut TurnAccumulator) {
+        // Without a terminal item the stream can contain a newer, unfinished
+        // answer (e.g. on interrupt). Do not lose it to an earlier snapshot.
+        if self.has_final || (acc.answer_text.is_empty() && !self.answers.is_empty()) {
+            acc.answer_text.clear();
+            for (_, text) in self.answers {
+                if !acc.answer_text.is_empty() {
+                    acc.answer_text.push_str("\n\n");
+                }
+                acc.answer_text.push_str(&text);
+            }
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_codex_line(
-    line: &str,
+    line: &Frame,
     server: &WarmCodexServer,
     manifest: &AgentManifest,
     request: &AgentTurnRequest,
@@ -1155,17 +1389,27 @@ async fn handle_codex_line(
     permission_gate: &Arc<dyn PermissionGate>,
     question_gate: &Arc<dyn QuestionGate>,
     watchdog: &ActivityWatchdog,
+    cancel: &CancellationToken,
     acc: &mut TurnAccumulator,
-) {
-    for ev in parse_protocol_line(line) {
+    messages: &mut CodexMessages,
+) -> Result<(), Failure> {
+    let events = parse_json_object(line);
+    if events.is_empty() {
+        if let Some(id) = line.get("id") {
+            server.rpc.send(&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported client request"}}))?;
+        }
+        return Ok(());
+    }
+    for ev in events {
         match ev {
             ParsedProtocolEvent::TextDelta { text, .. } => {
+                let text = messages.delta(line.get("params"), text);
                 acc.answer_text.push_str(&text);
-                emit_event(event_tx, AgentRuntimeEvent::TextDelta { delta: text });
+                emit_event(event_tx, AgentRuntimeEvent::TextDelta { delta: text }).await;
             }
             ParsedProtocolEvent::ReasoningDelta { text, .. } => {
                 acc.reasoning_text.push_str(&text);
-                emit_event(event_tx, AgentRuntimeEvent::ReasoningDelta { delta: text });
+                emit_event(event_tx, AgentRuntimeEvent::ReasoningDelta { delta: text }).await;
             }
             ParsedProtocolEvent::ToolStarted {
                 call_id,
@@ -1176,7 +1420,8 @@ async fn handle_codex_line(
                 emit_event(
                     event_tx,
                     AgentRuntimeEvent::ToolCallStarted { tool_call: rec },
-                );
+                )
+                .await;
             }
             ParsedProtocolEvent::ToolOutputDelta {
                 call_id,
@@ -1191,7 +1436,8 @@ async fn handle_codex_line(
                         delta: text,
                         stream,
                     },
-                );
+                )
+                .await;
             }
             ParsedProtocolEvent::ToolCompleted {
                 call_id,
@@ -1221,15 +1467,16 @@ async fn handle_codex_line(
                         files_modified,
                         command_run,
                     },
-                );
+                )
+                .await;
             }
             ParsedProtocolEvent::PlanUpdated { plan_items } => {
                 acc.plan_items = plan_items.clone();
-                emit_event(event_tx, AgentRuntimeEvent::PlanUpdated { plan_items });
+                emit_event(event_tx, AgentRuntimeEvent::PlanUpdated { plan_items }).await;
             }
             ParsedProtocolEvent::Usage { usage } => {
                 acc.usage = Some(usage.clone());
-                emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage });
+                emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage }).await;
             }
             ParsedProtocolEvent::PermissionRequest {
                 rpc_id,
@@ -1250,23 +1497,21 @@ async fn handle_codex_line(
                     detail,
                     options,
                 };
-                let decision = evaluate_permission(
-                    request.execution_mode,
-                    permission_gate.as_ref(),
-                    prompt,
-                    watchdog,
-                )
-                .await;
+                let decision = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => ApprovalDecision::Deny,
+                    decision = evaluate_permission(request.execution_mode, permission_gate.as_ref(), prompt, watchdog) => decision,
+                };
                 let decision_str = match decision {
                     ApprovalDecision::Allow | ApprovalDecision::AllowAlways => "accept",
                     ApprovalDecision::Deny => "decline",
                 };
                 if let Some(id) = rpc_id {
-                    server.send_json(&json!({
+                    server.rpc.send(&json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": { "decision": decision_str },
-                    }));
+                    }))?;
                 }
             }
             ParsedProtocolEvent::QuestionRequest {
@@ -1278,41 +1523,69 @@ async fn handle_codex_line(
                 detail,
                 ..
             } => {
-                let q_prompt = QuestionPrompt {
-                    thread_id: request.thread_id.clone(),
-                    turn_id: request.turn_id.clone(),
-                    agent_id: manifest.id.clone(),
-                    prompt,
-                    options,
-                    allow_multiple,
-                    allow_free_text,
-                    detail,
-                };
-                let answer = evaluate_question(question_gate.as_ref(), q_prompt, watchdog).await;
-                let payload = match answer {
-                    Some(ans) => json!({
-                        "answers": { "q_1": { "answers": [ans] } }
-                    }),
-                    None => json!({
-                        "cancelled": true,
-                        "answers": {}
-                    }),
-                };
+                // A single request can carry multiple independent choice lists. Ask the
+                // existing one-question UI in order, then reply exactly once per RPC.
+                let mut questions = Vec::new();
+                if let Some(items) = detail.get("questions").and_then(Value::as_array) {
+                    for item in items {
+                        let Some(id) = item.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let single = json!({"questions":[item]});
+                        if let Some(parsed) = single
+                            .as_object()
+                            .and_then(super::normalizer::extract_question_payload)
+                        {
+                            questions.push((id.to_owned(), parsed));
+                        }
+                    }
+                } else {
+                    questions.push((
+                        "q_1".to_string(),
+                        (prompt, options, allow_multiple, allow_free_text),
+                    ));
+                }
+                let mut answers = Frame::new();
+                for (question_id, (prompt, options, allow_multiple, allow_free_text)) in questions {
+                    let q_prompt = QuestionPrompt {
+                        thread_id: request.thread_id.clone(),
+                        turn_id: request.turn_id.clone(),
+                        agent_id: manifest.id.clone(),
+                        prompt,
+                        options,
+                        allow_multiple,
+                        allow_free_text,
+                        detail: detail.clone(),
+                    };
+                    let answer = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        answer = evaluate_question(question_gate.as_ref(), q_prompt, watchdog) => answer,
+                    };
+                    let Some(answer) = answer else {
+                        answers.clear();
+                        break;
+                    };
+                    answers.insert(question_id, json!({"answers":[answer]}));
+                }
                 if let Some(id) = rpc_id {
-                    server.send_json(&json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": payload,
-                    }));
+                    server
+                        .rpc
+                        .send(&json!({"jsonrpc":"2.0", "id":id, "result":{"answers":answers}}))?;
                 }
             }
             ParsedProtocolEvent::FinalAnswer { text, usage, .. } => {
                 if !text.is_empty() {
-                    acc.final_answer_override = Some(text);
+                    match line.get("params").and_then(|p| p.get("item")) {
+                        Some(item) if item.get("phase").and_then(Value::as_str).is_some() => {
+                            messages.completed(item, text);
+                        }
+                        _ => acc.final_answer_override = Some(text),
+                    }
                 }
                 if let Some(u) = usage {
                     acc.usage = Some(u.clone());
-                    emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage: u });
+                    emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage: u }).await;
                 }
             }
             ParsedProtocolEvent::RateLimited { message, reset_at } => {
@@ -1320,7 +1593,8 @@ async fn handle_codex_line(
                 emit_event(
                     event_tx,
                     AgentRuntimeEvent::RateLimited { message, reset_at },
-                );
+                )
+                .await;
             }
             ParsedProtocolEvent::Error { message } => {
                 acc.error_message = Some(message);
@@ -1332,8 +1606,10 @@ async fn handle_codex_line(
                     AgentRuntimeEvent::SessionReady {
                         native_session_id: session_ref,
                     },
-                );
+                )
+                .await;
             }
         }
     }
+    Ok(())
 }

@@ -1,0 +1,27 @@
+[package]
+name = "ollie-engine"
+version.workspace = true
+edition.workspace = true
+description = "Headless session, workspace and agent orchestration for Ollie"
+
+[dependencies]
+ollie-core.workspace = true
+ollie-storage.workspace = true
+ollie-workspace.workspace = true
+ollie-agents.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+dirs.workspace = true
+keyring.workspace = true
+which.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Power", "Win32_Foundation"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"

@@ -9,25 +9,28 @@ function escapeHtml(text: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function createConfiguredMarked(copyLabel: string): Marked {
-  const instance = new Marked({
-    gfm: true,
-    breaks: true,
-  });
+function createConfiguredMarked(copyLabel: string, expandLabel: string) {
+  let folded: string[] = [];
+  const instance = new Marked({ gfm: true, breaks: true });
 
   instance.use({
     renderer: {
       code(token: Tokens.Code) {
-        const lang = (token.lang ?? "").trim() || "text";
-        const encoded = encodeURIComponent(token.text);
+        const lang = escapeHtml((token.lang ?? "").trim() || "text");
+        const fold = token.text.length > 8192 || token.text.split("\n", 81).length > 80;
+        // Avoid escaping, parsing and laying out the body until expanded.
+        // Keep raw text out of HTML attributes, including for the copy button.
+        const attr = fold ? ` data-folded="${folded.push(token.text) - 1}"` : "";
+        const code = `<pre><code class="language-${lang}"${attr}>${fold ? "" : escapeHtml(token.text)}</code></pre>`;
         return (
-          `<div class="md-code-block">` +
-          `<div class="md-code-header">` +
-          `<span>${escapeHtml(lang)}</span>` +
-          `<button type="button" class="md-copy-btn" data-copy-code="${encoded}">${escapeHtml(copyLabel)}</button>` +
-          `</div>` +
-          `<pre><code class="language-${escapeHtml(lang)}">${escapeHtml(token.text)}</code></pre>` +
-          `</div>`
+          '<div class="md-code-block"><div class="md-code-header">' +
+          `<span>${lang}</span>` +
+          `<button type="button" class="md-copy-btn" data-copy-code>${escapeHtml(copyLabel)}</button>` +
+          "</div>" +
+          (fold
+            ? `<details><summary>${escapeHtml(expandLabel)}</summary>${code}</details>`
+            : code) +
+          "</div>"
         );
       },
       link(token: Tokens.Link) {
@@ -42,38 +45,108 @@ function createConfiguredMarked(copyLabel: string): Marked {
     },
   });
 
-  return instance;
+  return (source: string) => {
+    try {
+      return { html: instance.parse(source, { async: false }), folded };
+    } finally {
+      folded = [];
+    }
+  };
 }
 
-const markedByLabel = new Map<string, Marked>();
-const renderedCache = new Map<string, string>();
-const MAX_CACHE_ENTRIES = 600;
+const markedByLabel = new Map<string, ReturnType<typeof createConfiguredMarked>>();
+type Rendered = { html: string; folded: string[] };
+const renderedCache = new Map<string, { result: Rendered; bytes: number }>();
+const MAX_CACHE_BYTES = 2 * 1024 * 1024;
+let cacheBytes = 0;
+
+export function clearMarkdownCache() {
+  renderedCache.clear();
+  cacheBytes = 0;
+}
 
 export function renderMarkdownCached(
   source: string,
   copyLabel: string,
+  expandLabel: string,
   cacheable: boolean
-): string {
-  if (!source) return "";
-  const cacheKey = `${copyLabel}\u0000${source}`;
+): Rendered {
+  if (!source) return { html: "", folded: [] };
+  const labels = `${copyLabel}\u0000${expandLabel}`;
+  const key = cacheable ? `${labels}\u0000${source}` : "";
   if (cacheable) {
-    const hit = renderedCache.get(cacheKey);
-    if (hit !== undefined) return hit;
-  }
-
-  let parser = markedByLabel.get(copyLabel);
-  if (!parser) {
-    parser = createConfiguredMarked(copyLabel);
-    markedByLabel.set(copyLabel, parser);
-  }
-
-  const html = parser.parse(source, { async: false });
-  if (cacheable) {
-    if (renderedCache.size >= MAX_CACHE_ENTRIES) {
-      const oldestKey = renderedCache.keys().next().value;
-      if (oldestKey !== undefined) renderedCache.delete(oldestKey);
+    const hit = renderedCache.get(key);
+    if (hit) {
+      renderedCache.delete(key);
+      renderedCache.set(key, hit);
+      return hit.result;
     }
-    renderedCache.set(cacheKey, html);
   }
-  return html;
+
+  let parse = markedByLabel.get(labels);
+  if (!parse) {
+    parse = createConfiguredMarked(copyLabel, expandLabel);
+    markedByLabel.set(labels, parse);
+  }
+  const result = parse(source);
+  const bytes = 2 * (key.length + result.html.length +
+    result.folded.reduce((sum, code) => sum + code.length, 0));
+  if (cacheable && bytes <= MAX_CACHE_BYTES) {
+    while (cacheBytes + bytes > MAX_CACHE_BYTES || renderedCache.size >= 256) {
+      const oldest = renderedCache.entries().next().value;
+      if (!oldest) break;
+      cacheBytes -= oldest[1].bytes;
+      renderedCache.delete(oldest[0]);
+    }
+    renderedCache.set(key, { result, bytes });
+    cacheBytes += bytes;
+  }
+  return result;
+}
+
+export interface MarkdownStream {
+  source: string;
+  lineStart: number;
+  fence: string;
+  blocks: string[];
+  tail: string;
+}
+
+// Only inspect new complete lines. Preserve blank lines inside fenced code,
+// and leave the last partial block mutable. The final render always parses the
+// complete document to resolve cross-block lists and link references.
+export function updateMarkdownStream(previous: MarkdownStream | null, source: string): MarkdownStream {
+  const prior = previous && source.startsWith(previous.source) ? previous : null;
+  const blocks = prior ? prior.blocks.slice() : [];
+  let lineStart = prior?.lineStart ?? 0;
+  let fence = prior?.fence ?? "";
+  let from = prior ? prior.source.length - prior.tail.length : 0;
+  let end = source.indexOf("\n", prior?.source.length ?? 0);
+  while (end !== -1) {
+    const line = source.slice(lineStart, end).replace(/\r$/, "");
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    let complete = false;
+    if (fence) {
+      if (marker?.[1]?.startsWith(fence) && !marker[2]?.trim()) {
+        fence = "";
+        complete = true;
+      }
+    } else if (marker?.[1]) {
+      fence = marker[1];
+      if (lineStart > from) {
+        blocks.push(source.slice(from, lineStart));
+        from = lineStart;
+      }
+    } else if (!line.trim()) {
+      // Group short paragraphs to limit the number of React components.
+      complete = end - from >= 256;
+    }
+    lineStart = end + 1;
+    if (complete) {
+      blocks.push(source.slice(from, lineStart));
+      from = lineStart;
+    }
+    end = source.indexOf("\n", lineStart);
+  }
+  return { source, lineStart, fence, blocks, tail: source.slice(from) };
 }

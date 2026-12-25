@@ -5,6 +5,7 @@
 //! (`agy acp`, `dsh --profile acp`, custom ACP), and
 //! generic/DSH headless stdio CLIs on macOS (Intel + Apple Silicon) and Windows 11.
 
+mod adapter;
 pub mod doctor;
 pub mod manifest;
 pub mod process;

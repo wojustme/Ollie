@@ -1,63 +1,44 @@
 # Ollie Desktop v1.0 Architecture
 
-Ollie Desktop v1.0 is a pure-Rust, native multi-agent coding desktop client built on **Tauri v2**, an embedded Rust workspace engine, and a lightweight **React 19 + TypeScript + Vite** frontend. It targets **macOS 13.5+ (Apple Silicon `arm64` & Intel `x86_64`)** and **Windows 11 (`x86_64`)** as a single self-contained native binary per platform.
-
-There is **no local HTTP/WebSocket daemon**, **no bundled Node.js runtime**, and **no external server dependency** at runtime. All state management, Git worktree isolation, hidden-ref snapshotting, SQLite persistence, credential lookup, and CLI agent orchestration execute in-process inside the native Tauri host.
-
----
+Ollie targets macOS 13.5+ (Intel and Apple Silicon) and Windows 11 x64. The Tauri v2 host embeds a React 19 UI and runs the Rust engine in process. It invokes Git and locally installed CLI agents as subprocesses. The app requires no bundled Node.js or local HTTP server.
 
 ## 1. System Overview
 
 ```text
-+-------------------------------------------------------------------------+
-|                    React 19 + TypeScript + Vite UI                      |
-|  useSyncExternalStore (granular selectors) + rAF turn_delta coalescer   |
-|  Warm Parchment Light / Deep Ink Dark | LRU-cached Markdown | zh/en     |
-+------------------------------------+------------------------------------+
-                                     |
-       Tauri v2 In-Process IPC:      |  invoke(...)  [29 typed commands]
-       Zero HTTP / Zero Loopback WS  |  listen("ollie://event")
-                                     v
-+-------------------------------------------------------------------------+
-|                    src-tauri (Native Desktop Host)                      |
-|  Command Router | Platform Layer (Keychain, Keep-Awake, IDE, Tray)      |
-+------+--------------------+-----------------------+---------------------+
-       |                    |                       |
-       v                    v                       v
-+--------------+  +-------------------+  +--------------------------------+
-|  ollie-core  |  |   ollie-storage   |  |        ollie-workspace         |
-|  Domain DTOs |  | Bundled SQLite    |  | Cross-platform async Git       |
-|  Exec Modes  |  | WAL + FTS5 Search |  | WorktreeEngine (ollie/<id>)    |
-|  Dual-Mode   |  | SHA-256 Blob Dir  |  | Hidden-ref pre/post snapshots  |
-|  Context Eng |  | parking_lot Mutex |  | Diff, Revert & Land Worktree   |
-|  BYOS Policy |  +-------------------+  +--------------------------------+
-|  OlliePaths  |
-+--------------+
-       ^
-       |
-+------+------------------------------------------------------------------+
-|                        ollie-agents (Tokio Runtime)                     |
-|  Declarative Manifests | Strict Env Allowlist | Parallel Doctor (<300ms)|
-|  Codex app-server (Warm Pool) | Claude stream-json | ACP v1             |
-|  (Antigravity, DSH) | DSH Headless & Custom Stdio | Fail-Closed Gates   |
-+-------------------------------------------------------------------------+
+React UI → Tauri commands → HostBridge / ollie-engine
+   ↑                               ├─ ollie-core       Domain, context and settings
+   └──── ollie://event ────────────┤
+                                   ├─ ollie-storage    SQLite and attachments
+                                   ├─ ollie-workspace  Git, snapshots and diffs
+                                   └─ ollie-agents     Adapters, pools and protocols
 ```
 
-For the full list of 29 Tauri commands and the `ollie://event` contract, see [docs/ipc-contract.md](ipc-contract.md).
-
----
+See the [IPC contract](ipc-contract.md) for command signatures and event ordering.
 
 ## 2. Pure-Rust In-Process Engine
 
-Ollie's backend is organized into four focused workspace crates plus the `src-tauri` desktop host:
+Ollie's backend is organized into five workspace crates plus the `src-tauri` desktop host:
 
 | Crate | Responsibility |
 | --- | --- |
 | `crates/ollie-core` | Canonical domain types & IPC DTOs, `OllieError`, unified 4-tier execution modes (`Plan < Supervised < AcceptEdits < Auto`) with project ceiling clamping, dual-mode context compiler (`NativeResume` vs `ReplayFolded`), BYOS account selection/cooldown helpers, and cross-platform `OlliePaths`. |
 | `crates/ollie-storage` | Thread-safe `OllieStore` wrapping `parking_lot::Mutex<rusqlite::Connection>` (`rusqlite` with `bundled` + `modern_sqlite`), idempotent schema migrations, WAL pragmas, FTS5 `search_index` with safe query sanitization and LIKE fallback, and SHA-256 content-addressed attachment blob staging. |
-| `crates/ollie-workspace` | Async Git runner (`tokio::process::Command`), `WorktreeEngine` for per-thread isolation and GC, and zero-copy hidden-ref snapshot/diff/revert/land engine. |
+| `crates/ollie-workspace` | Async Git runner (`tokio::process::Command`), `WorktreeEngine` for per-thread isolation and GC, and hidden-ref snapshots, diffs, revert and land operations. |
 | `crates/ollie-agents` | Async Tokio agent runtime, built-in and custom manifests, strict environment sanitization with BYOS isolation, protocol runners, Fail-Closed `PermissionGate` / `QuestionGate`, activity watchdog, and parallel `run_doctor`. |
-| `src-tauri` | Tauri v2 application shell, IPC command handlers, OS Keychain integration (`keyring`), Keep-Awake controller, external IDE & file-manager launchers, native dialogs, notifications, and system tray. |
+| `crates/ollie-engine` | Headless turn orchestration, session bindings, scheduling, event batching, permission gates, account selection and platform helpers. Tests supply a mock `HostBridge`. |
+| `src-tauri` | Command routing, native dialogs, notifications, tray, host lifecycle and UI event delivery. |
+
+### Resource policy
+
+| Mode | Concurrent turns | Idle CLIs retained across pools | Idle timeout | Streaming target |
+| --- | ---: | ---: | ---: | ---: |
+| Eco | 1 | 0 | Next sweep | 15 Hz |
+| Balanced (default) | 2 | 1 | 120 s | 30 Hz |
+| Performance | 4 | 2 | 600 s | 60 Hz |
+
+On macOS, Balanced uses Eco limits on battery. A single maintenance task checks pools every 10 seconds. Excess turns queue in order. Each reservation covers preparation through cancellation and the final Git snapshot. Overlapping writes to the same canonical working directory are rejected. Each stream hop holds at most 128 events. CLI stdin holds 32 messages, stdout routes hold 256, and steering admits 16 queued and up to 16 outstanding requests per turn. Full control queues return explicit errors. Non-UI callers must drain the event receiver concurrently or drop it. Cancellation can stop forwarding to a stalled consumer while the adapter still collects the final result.
+
+The first text delta is immediate. On losing window focus the engine batches text, reasoning and tool previews every 250 ms or 64 KiB of accumulated text and reasoning. Regaining focus wakes the flusher. Approvals, turn completion and the CLI's execution budget remain independent of window focus. A native macOS power-source check keeps scheduler and UI policy synchronized without persisting temporary battery limits.
 
 ### SQLite Performance Configuration (`ollie-storage`)
 
@@ -74,7 +55,7 @@ Full-text search runs against an embedded FTS5 virtual table (`search_index`) ke
 
 ---
 
-## 3. Zero-Copy Git Worktrees & Hidden-Ref Snapshots
+## 3. Git Worktrees & Hidden-Ref Snapshots
 
 `crates/ollie-workspace` isolates parallel agent runs and captures turn-level checkpoints without mutating the user's active Git index or working tree state.
 
@@ -89,41 +70,28 @@ Full-text search runs against an embedded FTS5 virtual table (`search_index`) ke
 - **Cleanup & GC**: Removing a thread cleans up its worktree (`git worktree remove --force`, `git worktree prune`), deletes the temporary branch when safe, and purges thread snapshot refs. `gc_orphaned_worktrees` prunes stale directories.
 
 ### Hidden-Ref Snapshots, Diff, Revert & Land
-- **Index-free snapshotting**: `capture_snapshot` creates a temporary `GIT_INDEX_FILE` inside a `tempfile::TempDir`, stages the full working tree (including untracked non-ignored files), writes a Git tree + commit object, and updates:
+- **Private index**. `capture_snapshot` reuses a locked `ollie-snapshot.index` in the worktree's Git directory. Git can reuse file metadata across turns. A corrupt cache or newly ignored file triggers a rebuild. The snapshot includes non-ignored untracked files and records these refs.
   ```text
   refs/ollie/threads/<thread_id>/turns/<seq>/pre
   refs/ollie/threads/<thread_id>/turns/<seq>/post
   ```
   The user's real `.git/index`, staged files, and `HEAD` are never touched.
-- **Per-turn & live diffs**: `compute_diff` compares `pre..post` for any completed turn or `base..working_tree` for live edits, parsing structured file entries (`A`/`M`/`D`/`R`, additions/deletions, hunks) with byte and line caps (`MAX_FILE_PATCH_BYTES`, `MAX_FILE_PATCH_LINES`, `MAX_RAW_DIFF_BYTES`) so giant generated or minified files never stall the UI.
-- **Exact Revert**: `revert_to_snapshot` restores the working tree to the exact tree recorded at a turn's `pre` snapshot—restoring deleted files and removing untracked files introduced afterward while leaving `.git` intact.
+- **Diff**. The UI fetches a count, summary and individual patches separately. A post snapshot can supply the count immediately after a turn. Byte and line caps bound patch payloads.
+- **Revert**. Sequence 0 selects the first pre snapshot. Positive sequences select the corresponding post snapshot. Git workspaces require a matching ref. Linked worktrees also require a matching repository, branch and registration. Ollie saves current files under `refs/ollie/rescue/<commit>` and restores files through the private index before trimming history. An isolated fork pins its own pair of refs at the selected writing turn. Its worktree branches from the base commit and restores the post snapshot. A shared project keeps using its current files.
 - **Worktree Landing**: `land_worktree` commits pending worktree edits and merges/fast-forwards into the project's target branch, returning the merged commit SHA and changed file count or reporting conflicts cleanly.
 
 ---
 
 ## 4. Dual-Mode Context Engine
 
-`crates/ollie-core/src/context.rs` lets users stay fast when continuing with the same agent while seamlessly switching agents, forking threads, or reverting turns without losing context.
+Schema v4 stores a native cursor per thread and agent. Each cursor must match a completed writing turn, account, workspace, project instructions and history epoch. Clearing an override also prevents stale CLI settings from being reused. Codex and Antigravity can resume across up to ten intervening peer turns. Only the missing visible requests, steering, replies and changed paths accompany that resume. A failed or interrupted writing turn invalidates the earlier cursor.
 
-```text
-Incoming Turn Request
-        |
-        +--> Same agent_id AND thread has native_session_id
-        |    AND history_epoch unchanged?
-        |         |
-        |        YES --> ContextPlan::NativeResume { session_id }
-        |                (Zero replay overhead; resumes CLI native session)
-        |
-        |         NO --> ContextPlan::ReplayFolded {
-        |                  system_handoff, turns_included,
-        |                  checkpoint_used, estimated_tokens
-        |                }
-```
+A definitive missing-session error before submission triggers one replay. Authentication and transport errors are surfaced to avoid duplicate prompts. Native Fork requires a cursor at the exact thread tip. The engine checks the child ID from Codex `thread/fork` or ACP `session/fork`. Historical forks copy the selected prefix and its search index in SQLite without loading the full conversation into memory.
 
-When `ReplayFolded` is selected (after switching agents, forking, or reverting a turn which bumps `history_epoch`), Ollie compiles a deterministic 3-tier temperature handoff:
+Replay reads the most recent ten turns plus a rolling digest. Existing conversations with no binding also use this path on first send.
 
 1. **Cold Tier (L1)**: Latest persisted `ContextCheckpoint` summary (if present) plus a compact digest of older turns.
-2. **Warm Tier (L0)**: Zero-cost rule-based folding (`fold_fenced_code_blocks`) that collapses large fenced code blocks and verbose tool outputs into compact placeholders (`[code block omitted: N lines, lang]`) while preserving file paths, architectural decisions, and `TurnArtifactFootprint` (files read/modified, commands run, one-line summary).
+2. **Warm Tier (L0)**: Rule-based folding (`fold_fenced_code_blocks`) that collapses large fenced code blocks and verbose tool outputs into compact placeholders (`[code block omitted: N lines, lang]`) while preserving file paths, architectural decisions, and `TurnArtifactFootprint` (files read/modified, commands run, one-line summary).
 3. **Hot Tier**: Verbatim recent turns (default last 4 turns) plus protected `steering_notes` that are never pruned.
 
 ---
@@ -140,13 +108,24 @@ When `ReplayFolded` is selected (after switching agents, forking, or reverting a
 | `dsh` | DeepSeek Harness | `dsh --profile acp` | `acp` (JSON-RPC 2.0 ACP v1, `dsh` dialect) / `dsh-headless` | `DSH_HOME` |
 | *(custom)* | User-defined | Custom argv | `acp` or `generic-stdio` | Optional custom env |
 
+### Peer reviews and native attachments
+
+The composer can request a single review of the next successful turn by the opposite CLI. Manual reviews can also reference a completed historical writing turn. A fresh process runs in a temporary directory under Plan policy. Codex uses an ephemeral read-only thread with approvals disabled. ACP must accept the configured Plan mode. The engine denies additional permission requests and releases review processes on completion. These controls do not provide an OS sandbox for third-party executables.
+
+The review receives bounded task text, steering, answer and an optional patch from the source snapshot pair (48 KiB patch budget). Common credential filenames are excluded as a precaution. Text and other source files may still contain sensitive data. No prior conversation, raw attachments or tool logs are included. Without a snapshot pair the review is limited to the supplied response. The review is stored as its own turn, without changing the writer's native cursor, model or checkout.
+
+Only one automatic review runs at once, within the normal concurrency budget. A waiting automatic review yields its slot to interactive work, with a turn after three waiting interactive admissions. The thread stays reserved between writing and review. Cancel, shutdown and disabled-reviewer checks stop a queued job before prompting.
+
+Staged attachment receipts are verified against SQLite and the content hash. Codex uses `localImage` for image-capable models. ACP uses advertised image, audio and embedded resource support. UTF-8 text may be inlined up to 64 KiB per file and 128 KiB per turn. Unsupported inputs fall back to a local path with a warning. Binary payloads never enter the UI event stream.
+
 ### Key Runtime Guarantees
-- **Warm Process Pools (`CodexWarmPool`, `ClaudeWarmPool`, `AcpWarmPool`)**: Reuses live CLI agent sessions keyed by `(account_id, env_hash)` with idle TTL cleanup and graceful shutdown on app exit.
+- **Warm Process Pools (`CodexWarmPool`, `ClaudeWarmPool`, `AcpWarmPool`)**: Process reuse is separate from the persisted session decision. The runtime trims excess idle processes across all three pools and shuts them down on exit.
+- **Protocol controls**. Codex uses the server-issued turn ID. ACP negotiates session capabilities and waits for configuration responses. Both validate steering acknowledgements, wait for cancellation to settle, and reject unavailable approval options. A Codex `item/permissions/requestApproval` needs an explicit decision on the current turn even in Auto mode. The card exposes network access and up to 32 literal, absolute file paths. A grant echoes the requested profile with `scope: "turn"`. Plan, Review, cancellation, mismatched turn IDs, unsupported or overly broad profiles and unknown restrictions return an empty grant. See the [CLI compatibility matrix](cli-compatibility.md).
 - **Unified 4-Tier Execution Modes**: `Plan` < `Supervised` < `AcceptEdits` < `Auto`, clamped against each project's optional `max_execution_mode` ceiling and translated into each CLI's native permission/sandbox flags.
 - **Fail-Closed Safety Gates**: Both `PermissionGate` (`can_use_tool`, `session/request_permission`, Codex approval requests) and `QuestionGate` (`AskUserQuestion`, `requestUserInput`) block agent execution until explicitly resolved in the UI, defaulting to denial on channel drop or cancellation.
 - **Activity Watchdog**: A 15-minute idle watchdog automatically pauses while awaiting user approval or `QuestionGate` responses so human think-time never triggers false timeouts.
 - **Strict Environment Allowlist**: Spawned agent processes receive only `BASE_ENV_ALLOWLIST` (OS essentials + proxy vars) plus agent-specific keys—stripping unrelated host secrets—while enriching `PATH` with standard macOS and Windows CLI install locations.
-- **Parallel Agent Doctor**: `run_doctor` probes binary resolution and `--version` concurrently across all built-in and custom agents with a 3-second per-agent timeout, typically completing in under 300 ms.
+- **Parallel Agent Doctor**: `run_doctor` probes binary resolution and `--version` concurrently across all built-in and custom agents with a 3-second per-agent timeout. Model discovery runs on demand in Eco and Balanced. After 800 ms in the foreground, Performance warms installed, enabled Codex and Antigravity catalogs serially using the same request deduplication and freshness checks as the picker.
 
 ---
 
@@ -167,7 +146,7 @@ Ollie supports Bring-Your-Own-Subscription (BYOS) multi-account management per a
 | --- | --- | --- |
 | WebView Engine | Native WebKit (`WKWebView`) | Microsoft Edge WebView2 (`embedBootstrapper`) |
 | Secret Storage | macOS Keychain (`keyring` `apple-native`) | Windows Credential Manager (`keyring` `windows-native`) |
-| Keep-Awake (`Auto`/`On`/`Off`) | Managed `caffeinate -i -d` subprocess | Win32 `SetThreadExecutionState` (`windows-sys`) |
+| Keep-Awake (`Auto`/`On`/`Off`) | Managed `caffeinate -i` subprocess | Win32 `SetThreadExecutionState` (`windows-sys`) |
 | Isolated Login Terminal | `Terminal.app` (`osascript`) | Windows Terminal (`wt.exe`) / PowerShell (`-NoExit`) |
 | Subprocess Console Suppression | Native POSIX pipes | `CREATE_NO_WINDOW` (`0x08000000`) on Git & CLI spawns |
 | Executable Resolution | `which` + Homebrew / `~/.local/bin` / `~/.cargo/bin` | `which` (`.exe`/`.cmd`/`.bat`) + `%APPDATA%\npm` / `%LOCALAPPDATA%\Programs` |
@@ -176,9 +155,11 @@ Ollie supports Bring-Your-Own-Subscription (BYOS) multi-account management per a
 
 ---
 
-## 8. 60fps Frontend UI Architecture
+## 8. Frontend UI Architecture
 
-The frontend (`src/`) is built for sustained high-throughput token streaming without UI jank:
+Conversation and Arena views use virtualized lists with 40-turn pages and 12-turn reads around explicit jump targets. After three seconds out of focus the store drops inactive histories while preserving the active conversation, visible Arena threads, unfinished turns and drafts. Markdown rendering reuses completed blocks while the last block streams. The 2 MiB render cache is cleared on sustained focus loss. Collapsed code stays outside the DOM until opened. Copy reads the raw text and collapsing releases the DOM text.
+
+The patch table reuses a fixed-height viewport plus 16 guard rows. Eco caches two additional patches and Balanced and Performance retain up to eight. Switching away from the window clears that cache. Only Performance preloads the next file after 300 ms of stable selection. A new summary, scope or thread creates a fresh loader.
 
 - **Granular `useSyncExternalStore` Store (`src/ipc/store.ts`)**: Panes subscribe via `useStoreSelector` to only the slices they render, preventing sidebar, header, or inactive pane re-renders during streaming.
 - **`requestAnimationFrame` Delta Coalescing**: Incoming `turn_delta` events from `ollie://event` are buffered in a `pendingDeltas` map and flushed at most once per animation frame (`<= 60 Hz`), coalescing bursty LLM token chunks into a single immutable turn update.
@@ -204,6 +185,7 @@ Ollie/
 │   ├── ci.yml                      # macOS arm64/x64 + Windows 11 CI matrix
 │   └── release-desktop.yml         # 3-target native installer release pipeline
 ├── crates/
+│   ├── ollie-engine/               # Scheduler, turn lifecycle, sessions and host bridge
 │   ├── ollie-core/                 # Domain types, context engine, BYOS, paths
 │   ├── ollie-storage/              # Bundled SQLite WAL + FTS5 + blob store
 │   ├── ollie-workspace/            # Cross-platform Git worktrees & hidden-ref snapshots

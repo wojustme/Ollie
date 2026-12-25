@@ -1,11 +1,4 @@
-import React, {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Loader2, Lock } from "lucide-react";
 
@@ -26,6 +19,7 @@ interface SelectProps<T extends string = string> {
   value: T;
   options: SelectOption<T>[];
   onChange: (value: T) => void;
+  onOpen?: () => void;
   placeholder?: string;
   disabled?: boolean;
   loading?: boolean;
@@ -33,6 +27,7 @@ interface SelectProps<T extends string = string> {
   footer?: React.ReactNode | ((close: () => void) => React.ReactNode);
   size?: "default" | "compact";
   prefix?: React.ReactNode;
+  renderValue?: (option: SelectOption<T> | null) => React.ReactNode;
   ariaLabel?: string;
   className?: string;
   style?: React.CSSProperties;
@@ -52,6 +47,7 @@ export function Select<T extends string = string>({
   value,
   options,
   onChange,
+  onOpen,
   placeholder = "Select…",
   disabled = false,
   loading = false,
@@ -59,6 +55,7 @@ export function Select<T extends string = string>({
   footer,
   size = "default",
   prefix,
+  renderValue,
   ariaLabel,
   className = "",
   style,
@@ -66,7 +63,8 @@ export function Select<T extends string = string>({
   maxWidth,
 }: SelectProps<T>) {
   const [open, setOpen] = useState(false);
-  const [highlightIdx, setHighlightIdx] = useState(-1);
+  const listId = useId();
+  const [highlightValue, setHighlightValue] = useState<T | null>(null);
   const [menuPos, setMenuPos] = useState<MenuPos | null>(null);
 
   const isDisabled = disabled || loading;
@@ -84,10 +82,16 @@ export function Select<T extends string = string>({
     }
   }, [isDisabled, open]);
 
-  const selectedOption = useMemo(
-    () => options.find((o) => o.value === value) ?? null,
-    [options, value]
-  );
+  const selectedOption = useMemo(() => options.find((o) => o.value === value) ?? null, [options, value]);
+  // Model discovery can reorder the menu while a user is navigating it.
+  // Track the value, including the empty "follow default" choice, across refreshes.
+  const highlightIdx = useMemo(() => {
+    if (!open) return -1;
+    const index = options.findIndex((o) => o.value === (highlightValue ?? value) && !o.disabled);
+    if (index >= 0) return index;
+    const selected = options.findIndex((o) => o.value === value && !o.disabled);
+    return selected >= 0 ? selected : options.findIndex((o) => !o.disabled);
+  }, [open, options, highlightValue, value]);
 
   const computePosition = useCallback(() => {
     const trigger = triggerRef.current;
@@ -137,22 +141,18 @@ export function Select<T extends string = string>({
   useLayoutEffect(() => {
     if (!open) {
       setMenuPos(null);
+      setHighlightValue(null);
       return;
     }
     computePosition();
-    const selectedIdx = options.findIndex((o) => o.value === value && !o.disabled);
-    setHighlightIdx(selectedIdx >= 0 ? selectedIdx : options.findIndex((o) => !o.disabled));
-  }, [open, computePosition, options, value]);
+  }, [open, computePosition]);
 
   useEffect(() => {
     if (!open) return;
 
-    const onMouseDown = (ev: MouseEvent) => {
+    const onPointerDown = (ev: PointerEvent) => {
       const target = ev.target as Node;
-      if (
-        triggerRef.current?.contains(target) ||
-        menuRef.current?.contains(target)
-      ) {
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) {
         return;
       }
       setOpen(false);
@@ -164,24 +164,19 @@ export function Select<T extends string = string>({
         ev.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
-      } else if (ev.key === "ArrowDown") {
+      } else if (ev.key === "Tab") {
+        setOpen(false);
+      } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
         ev.preventDefault();
-        setHighlightIdx((prev) => {
-          for (let step = 1; step <= options.length; step++) {
-            const idx = (prev + step + options.length) % options.length;
-            if (!options[idx]?.disabled) return idx;
+        const direction = ev.key === "ArrowDown" ? 1 : -1;
+        for (let step = 1; step <= options.length; step++) {
+          const idx = (highlightIdx + direction * step + options.length) % options.length;
+          const option = options[idx];
+          if (option && !option.disabled) {
+            setHighlightValue(option.value);
+            break;
           }
-          return prev;
-        });
-      } else if (ev.key === "ArrowUp") {
-        ev.preventDefault();
-        setHighlightIdx((prev) => {
-          for (let step = 1; step <= options.length; step++) {
-            const idx = (prev - step + options.length) % options.length;
-            if (!options[idx]?.disabled) return idx;
-          }
-          return prev;
-        });
+        }
       } else if (ev.key === "Enter" || ev.key === " ") {
         if (highlightIdx >= 0) {
           const opt = options[highlightIdx];
@@ -197,12 +192,12 @@ export function Select<T extends string = string>({
 
     const onViewportChange = () => computePosition();
 
-    document.addEventListener("mousedown", onMouseDown, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("resize", onViewportChange);
     window.addEventListener("scroll", onViewportChange, true);
     return () => {
-      document.removeEventListener("mousedown", onMouseDown, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("resize", onViewportChange);
       window.removeEventListener("scroll", onViewportChange, true);
@@ -212,9 +207,7 @@ export function Select<T extends string = string>({
   // Scroll highlighted option into view
   useEffect(() => {
     if (!open || highlightIdx < 0 || !menuRef.current) return;
-    const item = menuRef.current.querySelector<HTMLElement>(
-      `[data-option-idx="${highlightIdx}"]`
-    );
+    const item = menuRef.current.querySelector<HTMLElement>(`[data-option-idx="${highlightIdx}"]`);
     item?.scrollIntoView({ block: "nearest" });
   }, [open, highlightIdx]);
 
@@ -223,6 +216,7 @@ export function Select<T extends string = string>({
     if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === "Enter" || ev.key === " ") {
       if (!open) {
         ev.preventDefault();
+        onOpen?.();
         setOpen(true);
       }
     }
@@ -233,10 +227,8 @@ export function Select<T extends string = string>({
     Boolean(selectedOption?.badge) &&
     (selectedOption?.badgeTone === "danger" || selectedOption?.badgeTone === "warn");
 
-  const renderedEmpty =
-    typeof emptyContent === "function" ? emptyContent(closeMenu) : emptyContent;
-  const renderedFooter =
-    typeof footer === "function" ? footer(closeMenu) : footer;
+  const renderedEmpty = typeof emptyContent === "function" ? emptyContent(closeMenu) : emptyContent;
+  const renderedFooter = typeof footer === "function" ? footer(closeMenu) : footer;
 
   return (
     <>
@@ -245,41 +237,39 @@ export function Select<T extends string = string>({
         type="button"
         role="combobox"
         aria-expanded={open}
+        aria-controls={open ? listId : undefined}
+        aria-activedescendant={open && highlightIdx >= 0 ? `${listId}-${highlightIdx}` : undefined}
         aria-haspopup="listbox"
         aria-label={ariaLabel}
         disabled={isDisabled}
         className={`ui-select-trigger${size === "compact" ? " compact" : ""}${open ? " open" : ""}${loading ? " loading" : ""}${className ? ` ${className}` : ""}`}
         style={{ ...style, maxWidth }}
-        onClick={() => !isDisabled && setOpen((v) => !v)}
+        onClick={() => {
+          if (isDisabled) return;
+          if (!open) onOpen?.();
+          setOpen(!open);
+        }}
         onKeyDown={handleTriggerKeyDown}
       >
         <span className="ui-select-value">
           {prefix && <span className="ui-select-prefix">{prefix}</span>}
           {loading ? (
-            <Loader2
-              size={size === "compact" ? 12 : 13}
-              className="ui-select-spinner spin"
-            />
+            <Loader2 size={size === "compact" ? 12 : 13} className="ui-select-spinner spin" />
           ) : (
             selectedOption?.dotColor && (
-              <span
-                className="ui-select-dot"
-                style={{ background: selectedOption.dotColor }}
-              />
+              <span className="ui-select-dot" style={{ background: selectedOption.dotColor }} />
             )
           )}
-          <span className="ui-select-label">
-            {loading
-              ? placeholder
-              : selectedOption
-                ? selectedOption.label
-                : placeholder}
-          </span>
+          {renderValue && !loading ? (
+            renderValue(selectedOption)
+          ) : (
+            <span className="ui-select-label">
+              {loading ? placeholder : (selectedOption?.label ?? placeholder)}
+            </span>
+          )}
         </span>
         {showTriggerBadge && selectedOption?.badge && (
-          <span
-            className={`ui-select-trigger-badge tone-${selectedOption.badgeTone}`}
-          >
+          <span className={`ui-select-trigger-badge tone-${selectedOption.badgeTone}`}>
             {selectedOption.badge}
           </span>
         )}
@@ -291,6 +281,7 @@ export function Select<T extends string = string>({
         createPortal(
           <div
             ref={menuRef}
+            id={listId}
             role="listbox"
             className={`ui-select-popover placement-${menuPos.placement}`}
             style={{
@@ -316,11 +307,12 @@ export function Select<T extends string = string>({
                       key={`${opt.value}-${idx}`}
                       type="button"
                       role="option"
+                      id={`${listId}-${idx}`}
                       aria-selected={isSelected}
                       data-option-idx={idx}
                       disabled={opt.disabled}
                       className={`ui-select-option${isSelected ? " selected" : ""}${isHighlighted ? " highlighted" : ""}`}
-                      onMouseEnter={() => !opt.disabled && setHighlightIdx(idx)}
+                      onMouseMove={() => !isHighlighted && !opt.disabled && setHighlightValue(opt.value)}
                       onClick={() => {
                         if (opt.disabled) return;
                         onChange(opt.value);
@@ -330,10 +322,7 @@ export function Select<T extends string = string>({
                     >
                       <span className="ui-select-option-main">
                         {opt.dotColor && (
-                          <span
-                            className="ui-select-dot"
-                            style={{ background: opt.dotColor }}
-                          />
+                          <span className="ui-select-dot" style={{ background: opt.dotColor }} />
                         )}
                         <span className="ui-select-option-texts">
                           <span className="ui-select-option-label">{opt.label}</span>
@@ -352,21 +341,15 @@ export function Select<T extends string = string>({
                             {opt.badge}
                           </span>
                         )}
-                        {opt.locked && (
-                          <Lock size={11} style={{ color: "var(--ink-muted)" }} />
-                        )}
-                        {isSelected && (
-                          <Check size={13} className="ui-select-check" />
-                        )}
+                        {opt.locked && <Lock size={11} style={{ color: "var(--ink-muted)" }} />}
+                        {isSelected && <Check size={13} className="ui-select-check" />}
                       </span>
                     </button>
                   );
                 })
               )}
             </div>
-            {renderedFooter && (
-              <div className="ui-select-footer">{renderedFooter}</div>
-            )}
+            {renderedFooter && <div className="ui-select-footer">{renderedFooter}</div>}
           </div>,
           document.body
         )}

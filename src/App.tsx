@@ -14,10 +14,13 @@ import { SearchModal } from "./components/modals/SearchModal";
 import { CommandPalette } from "./components/modals/CommandPalette";
 import { SettingsModal } from "./components/modals/SettingsModal";
 import { ToastHost } from "./components/ToastHost";
+import { usePerformance } from "./usePerformance";
 
 export const App: React.FC = () => {
   const locale = useStoreSelector((s) => s.settings.locale);
   const theme = useStoreSelector((s) => s.settings.theme);
+  usePerformance();
+  const activeThreadId = useStoreSelector((s) => s.activeThreadId);
   const activeTab = useStoreSelector((s) => s.activeTab);
   const activeModal = useStoreSelector((s) => s.activeModal);
 
@@ -25,6 +28,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     void storeActions.init();
   }, []);
+
+  useEffect(() => {
+    if (!activeThreadId) return;
+    void storeActions.loadTurns(activeThreadId);
+    void storeActions.refreshDiffCount(activeThreadId);
+  }, [activeThreadId]);
 
   // Theme resolution (Light / Dark / System)
   useEffect(() => {
@@ -112,7 +121,7 @@ export const App: React.FC = () => {
           <Header />
           <div className="app-pane-body">
             {activeTab === "chat" && <ConversationPane />}
-            {activeTab === "diff" && <GitDiffPane />}
+            {activeTab === "diff" && <GitDiffPane key={activeThreadId} />}
             {activeTab === "approvals" && <ApprovalsPane />}
             {activeTab === "arena" && <ArenaPane />}
             {activeTab === "agents" && <AgentsPane />}

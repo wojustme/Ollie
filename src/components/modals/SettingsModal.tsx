@@ -254,6 +254,20 @@ export const SettingsModal: React.FC = () => {
         </div>
       </div>
 
+      <div className="field-group">
+        <label className="field-label">{t("performanceMode")}</label>
+        <Select<AppSettings["performanceMode"]>
+          ariaLabel={t("performanceMode")}
+          value={settings.performanceMode}
+          onChange={(performanceMode) => void storeActions.updateSettings({ performanceMode })}
+          options={[
+            { value: "eco", label: t("eco"), description: t("ecoDetail") },
+            { value: "balanced", label: t("balanced"), description: t("balancedDetail") },
+            { value: "performance", label: t("performance"), description: t("performanceDetail") },
+          ]}
+        />
+      </div>
+
       <Switch
         checked={settings.minimizeToTray}
         onChange={(checked) =>

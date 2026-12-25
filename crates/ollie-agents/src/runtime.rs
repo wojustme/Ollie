@@ -15,24 +15,26 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+use crate::adapter::{Acp, AgentAdapter, Codex, Invocation, Legacy};
 use crate::doctor::run_doctor_with_overrides;
 use crate::manifest::{
     build_sanitized_env, builtin_manifest, builtin_manifests, current_host_env,
     manifest_from_custom, AgentManifest,
 };
 use crate::process::resolve_executable;
-use crate::protocol::acp::{probe_acp_models, run_acp_turn, AcpWarmPool};
-use crate::protocol::claude::{probe_claude_models, run_claude_turn, ClaudeWarmPool};
-use crate::protocol::codex::{probe_codex_models, run_codex_turn, CodexWarmPool};
-use crate::protocol::stdio::run_stdio_turn;
+use crate::protocol::acp::{fork_acp_session, probe_acp_models, AcpWarmPool};
+use crate::protocol::claude::{probe_claude_models, ClaudeWarmPool};
+use crate::protocol::codex::{fork_codex_thread, probe_codex_models, CodexWarmPool};
+
 use crate::protocol::{
     AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest,
-    CancellationToken, PermissionGate, QuestionGate, DEFAULT_WARM_POOL_TTL,
+    CancellationToken, PermissionGate, QuestionGate, SteerRequest, DEFAULT_WARM_POOL_TTL,
+    STEER_CAPACITY,
 };
 
 struct ActiveTurnControl {
     cancel: CancellationToken,
-    steer_tx: mpsc::UnboundedSender<String>,
+    steer_tx: mpsc::Sender<SteerRequest>,
 }
 
 /// Result of probing live models from an installed CLI agent.
@@ -102,9 +104,7 @@ impl ModelProbeCache {
                 self.discovered_speeds.write().remove(agent_id);
             }
         }
-        self.discovered_at
-            .write()
-            .insert(agent_id.to_string(), now);
+        self.discovered_at.write().insert(agent_id.to_string(), now);
     }
 
     fn cached_live_result(
@@ -167,9 +167,9 @@ impl ModelProbeCache {
 
 /// High-level multi-CLI agent runtime shared across the desktop application.
 pub struct AgentRuntime {
-    codex_pool: Arc<CodexWarmPool>,
-    acp_pool: Arc<AcpWarmPool>,
-    claude_pool: Arc<ClaudeWarmPool>,
+    pub(crate) codex_pool: Arc<CodexWarmPool>,
+    pub(crate) acp_pool: Arc<AcpWarmPool>,
+    pub(crate) claude_pool: Arc<ClaudeWarmPool>,
     custom_agents: RwLock<Vec<CustomAgentConfig>>,
     agent_overrides: RwLock<BTreeMap<String, AgentOverrideConfig>>,
     active_turns: Mutex<HashMap<String, ActiveTurnControl>>,
@@ -299,6 +299,7 @@ impl AgentRuntime {
             }
         }
         let overrides = self.agent_overrides.read();
+        manifests.retain(|m| overrides.get(&m.id).is_none_or(|o| o.enabled));
         for manifest in &mut manifests {
             if let Some(ov) = overrides.get(&manifest.id) {
                 manifest.apply_override(ov);
@@ -320,6 +321,9 @@ impl AgentRuntime {
                 .map(manifest_from_custom)
         }?;
         if let Some(ov) = self.agent_overrides.read().get(agent_id) {
+            if !ov.enabled {
+                return None;
+            }
             resolved.apply_override(ov);
         }
         Some(resolved)
@@ -339,15 +343,73 @@ impl AgentRuntime {
         self.active_turns.lock().contains_key(thread_id)
     }
 
-    /// Sends a live steering note to an in-flight turn for `thread_id`.
-    /// Returns `true` if the thread had an active turn and accepted the note.
-    pub fn steer_turn(&self, thread_id: &str, note: impl Into<String>) -> bool {
-        let guard = self.active_turns.lock();
-        if let Some(ctrl) = guard.get(thread_id) {
-            ctrl.steer_tx.send(note.into()).is_ok()
-        } else {
-            false
+    fn submit_steering(&self, thread_id: &str, request: SteerRequest) -> Result<(), AgentError> {
+        if request.note.trim().is_empty() {
+            return Err(AgentError::Protocol("Empty steering message".into()));
         }
+        let guard = self.active_turns.lock();
+        let inactive = || AgentError::Protocol("no active turn accepting input".into());
+        let ctrl = guard
+            .get(thread_id)
+            .filter(|ctrl| !ctrl.cancel.is_cancelled())
+            .ok_or_else(inactive)?;
+        ctrl.steer_tx.try_send(request).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                AgentError::Protocol("steering queue full".into())
+            }
+            mpsc::error::TrySendError::Closed(_) => inactive(),
+        })
+    }
+
+    /// Legacy, nonblocking API only reports that the command entered the queue.
+    pub fn steer_turn(&self, thread_id: &str, note: impl Into<String>) -> bool {
+        let (ack, _) = tokio::sync::oneshot::channel();
+        self.submit_steering(
+            thread_id,
+            SteerRequest {
+                note: note.into(),
+                ack,
+                detached: true,
+            },
+        )
+        .is_ok()
+    }
+
+    pub async fn steer_confirmed(&self, thread_id: &str, note: String) -> Result<(), AgentError> {
+        let (ack, rx) = tokio::sync::oneshot::channel();
+        self.submit_steering(
+            thread_id,
+            SteerRequest {
+                note,
+                ack,
+                detached: false,
+            },
+        )?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .map_err(|_| {
+                AgentError::Protocol(
+                    "steering unconfirmed after 15 seconds, check the active turn".into(),
+                )
+            })?
+            .map_err(|_| {
+                AgentError::Protocol("turn ended before steering was acknowledged".into())
+            })?
+            .map_err(AgentError::Protocol)
+    }
+
+    /// Enforce a single global warm budget even when only model discovery was used.
+    pub async fn trim_idle(&self, ttl: Duration, budget: usize) {
+        let mut idle = self.codex_pool.idle_since_times();
+        idle.extend(self.acp_pool.idle_since_times());
+        idle.extend(self.claude_pool.idle_since_times());
+        idle.sort_unstable_by(|a, b| b.cmp(a));
+        let age = idle.get(budget).map_or(ttl, |t| t.elapsed().min(ttl));
+        tokio::join!(
+            self.codex_pool.sweep_idle_for(age),
+            self.acp_pool.sweep_idle_for(age),
+            self.claude_pool.sweep_idle_for(age)
+        );
     }
 
     /// Requests cancellation of an in-flight turn for `thread_id`.
@@ -362,136 +424,145 @@ impl AgentRuntime {
         }
     }
 
-    /// Executes a full agent turn, dispatching automatically by manifest protocol
-    /// and forwarding all streaming [`AgentRuntimeEvent`] frames to `event_tx`.
+    /// Clone the latest native conversation into the requested workspace without sending a
+    /// prompt. Callers must validate the source binding and revision before requesting a fork.
+    /// An unsupported or missing session can continue with a local history replay.
+    pub async fn fork_session(
+        &self,
+        request: &AgentTurnRequest,
+    ) -> Result<Option<String>, AgentError> {
+        let Some(parent) = request
+            .native_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let manifest = self
+            .resolve_manifest(&request.agent_id)
+            .ok_or_else(|| AgentError::UnknownAgent(request.agent_id.clone()))?;
+        let result = match manifest.protocol {
+            AgentProtocolKind::CodexAppServer => {
+                fork_codex_thread(&self.codex_pool, &manifest, request, parent).await
+            }
+            AgentProtocolKind::Acp => fork_acp_session(&manifest, request, parent).await,
+            _ => return Ok(None),
+        };
+        match result {
+            Err(AgentError::ResumeUnavailable(_)) => Ok(None),
+            other => other,
+        }
+    }
+
+    /// Non-UI consumers must drain the event queue concurrently or drop its receiver.
     pub async fn run_turn(
         &self,
         request: AgentTurnRequest,
         event_tx: AgentEventCallback,
-        permission_gate: Arc<dyn PermissionGate>,
-        question_gate: Arc<dyn QuestionGate>,
+        permissions: Arc<dyn PermissionGate>,
+        questions: Arc<dyn QuestionGate>,
     ) -> Result<AgentTurnOutcome, AgentError> {
+        self.run_controlled(
+            &request,
+            event_tx,
+            permissions,
+            questions,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Called with the same cancellation token throughout queuing, resume and execution.
+    pub async fn run_controlled(
+        &self,
+        request: &AgentTurnRequest,
+        event_tx: AgentEventCallback,
+        permissions: Arc<dyn PermissionGate>,
+        questions: Arc<dyn QuestionGate>,
+        cancel: CancellationToken,
+    ) -> Result<AgentTurnOutcome, AgentError> {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
         let manifest = self
             .resolve_manifest(&request.agent_id)
             .ok_or_else(|| AgentError::UnknownAgent(request.agent_id.clone()))?;
-
-        let cancel_token = CancellationToken::new();
-        let (steer_tx, steer_rx) = mpsc::unbounded_channel::<String>();
-
+        if request.is_peer_review()
+            && (request.execution_mode != ollie_core::AgentExecutionMode::Plan
+                || request.native_session_id.is_some()
+                || !matches!(
+                    manifest.protocol,
+                    AgentProtocolKind::Acp | AgentProtocolKind::CodexAppServer
+                ))
+        {
+            return Err(AgentError::Protocol(
+                "Peer review requires a fresh read-only Codex or ACP session".into(),
+            ));
+        }
+        let (steer_tx, rx) = mpsc::channel(STEER_CAPACITY);
         {
             let mut active = self.active_turns.lock();
-            if let Some(prev) = active.insert(
+            if active.contains_key(&request.thread_id) {
+                return Err(AgentError::Protocol(
+                    "thread already has an active turn".into(),
+                ));
+            }
+            active.insert(
                 request.thread_id.clone(),
                 ActiveTurnControl {
-                    cancel: cancel_token.clone(),
+                    cancel: cancel.clone(),
                     steer_tx,
                 },
-            ) {
-                prev.cancel.cancel();
-            }
-        }
-
-        // Intercept ModelsDiscovered events so `AgentRuntime` caches them for future Doctor calls
-        // while transparently forwarding every event to the caller's `event_tx`.
-        let (inner_tx, mut inner_rx) = mpsc::unbounded_channel::<AgentRuntimeEvent>();
-        let discovered_ref = Arc::new(Mutex::new(None::<(String, Vec<AgentModelDescriptor>)>));
-        let discovered_capture = discovered_ref.clone();
-        let forward_handle = tokio::spawn(async move {
-            while let Some(ev) = inner_rx.recv().await {
-                if let AgentRuntimeEvent::ModelsDiscovered {
-                    ref agent_id,
-                    ref models,
-                } = ev
-                {
-                    if !models.is_empty() {
-                        *discovered_capture.lock() = Some((agent_id.clone(), models.clone()));
-                    }
-                }
-                if event_tx.send(ev).is_err() {
-                    break;
-                }
-            }
-        });
-
-        debug!(
-            thread_id = %request.thread_id,
-            turn_id = %request.turn_id,
-            agent_id = %manifest.id,
-            protocol = ?manifest.protocol,
-            "starting agent turn"
-        );
-
-        let outcome = match manifest.protocol {
-            AgentProtocolKind::CodexAppServer => {
-                run_codex_turn(
-                    &self.codex_pool,
-                    &manifest,
-                    &request,
-                    &inner_tx,
-                    permission_gate,
-                    question_gate,
-                    cancel_token,
-                    steer_rx,
-                )
-                .await
-            }
-            AgentProtocolKind::Acp => {
-                run_acp_turn(
-                    &self.acp_pool,
-                    &manifest,
-                    &request,
-                    &inner_tx,
-                    permission_gate,
-                    question_gate,
-                    cancel_token,
-                    steer_rx,
-                )
-                .await
-            }
-            AgentProtocolKind::ClaudeStreamJson => {
-                run_claude_turn(
-                    &self.claude_pool,
-                    &manifest,
-                    &request,
-                    &inner_tx,
-                    permission_gate,
-                    question_gate,
-                    cancel_token,
-                    steer_rx,
-                )
-                .await
-            }
-            AgentProtocolKind::DshHeadless | AgentProtocolKind::GenericStdio => {
-                run_stdio_turn(
-                    &manifest,
-                    &request,
-                    &inner_tx,
-                    permission_gate,
-                    question_gate,
-                    cancel_token,
-                    steer_rx,
-                )
-                .await
-            }
-        };
-
-        drop(inner_tx);
-        let _ = forward_handle.await;
-
-        if let Some((agent_id, models)) = discovered_ref.lock().take() {
-            let derived_efforts = derive_supported_efforts(&models, &[]);
-            let derived_speeds = derive_supported_speeds(&models);
-            self.probe_cache.record_discovered(
-                &agent_id,
-                models,
-                derived_efforts,
-                derived_speeds,
-                Instant::now(),
             );
         }
-
+        debug!(thread_id=%request.thread_id,agent_id=%manifest.id,"starting turn");
+        let (tx, mut events) = mpsc::channel::<AgentRuntimeEvent>(128);
+        let stop_forwarding = cancel.clone();
+        let run = async move {
+            let invocation = Invocation {
+                runtime: self,
+                manifest: &manifest,
+                request,
+                events: &tx,
+                permissions,
+                questions,
+                cancel,
+            };
+            match manifest.protocol {
+                AgentProtocolKind::CodexAppServer => Codex::run(invocation, rx).await,
+                AgentProtocolKind::Acp => Acp::run(invocation, rx).await,
+                _ => Legacy::run(invocation, rx).await,
+            }
+        };
+        // Move the internal receiver into this future so early exit unblocks
+        // an adapter waiting to send into a full queue.
+        let forward = async move {
+            while let Some(ev) = events.recv().await {
+                if let AgentRuntimeEvent::ModelsDiscovered { agent_id, models } = &ev {
+                    if !models.is_empty() {
+                        self.probe_cache.record_discovered(
+                            agent_id,
+                            models.clone(),
+                            derive_supported_efforts(models, &[]),
+                            derive_supported_speeds(models),
+                            Instant::now(),
+                        );
+                    }
+                }
+                // Cancellation must reach the CLI even when the UI has stopped
+                // reading. Continue forwarding late events while space is available.
+                tokio::select! {
+                    biased;
+                    result = event_tx.send(ev) => if result.is_err() { break; },
+                    _ = stop_forwarding.cancelled() => break,
+                }
+            }
+        };
+        // Keep cancellation available until the last event has been forwarded.
+        let result = tokio::join!(run, forward).0;
         self.active_turns.lock().remove(&request.thread_id);
-        outcome
+        result
     }
 
     /// Probes live models directly from a single installed CLI agent (Codex `model/list`,
@@ -907,7 +978,9 @@ async fn probe_manifest_live_models(
                 probe_codex_models(codex_pool, manifest, &cwd, &env, None, force_refresh),
             )
             .await
-            .map_err(|_| AgentError::Protocol(format!("codex model probe timed out after {timeout:?}")))??;
+            .map_err(|_| {
+                AgentError::Protocol(format!("codex model probe timed out after {timeout:?}"))
+            })??;
             Ok((models, Vec::new()))
         }
         AgentProtocolKind::Acp => {

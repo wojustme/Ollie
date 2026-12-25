@@ -4,7 +4,7 @@ use crate::git::{
     current_branch, current_head_sha, detect_default_branch, is_git_repo, local_branch_exists,
     rev_exists, run_git, run_git_allow_failure,
 };
-use crate::WorkspaceResult;
+use crate::{WorkspaceError, WorkspaceResult};
 use ollie_core::WorktreePolicy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +14,61 @@ use tracing::{debug, warn};
 
 /// Prefix applied to all Ollie-managed worktree branches.
 pub const OLLIE_BRANCH_PREFIX: &str = "ollie/";
+
+/// Verify a linked worktree before any write. An old path might have been
+/// replaced by a different repository or checked out onto another branch.
+pub async fn validate_worktree(
+    repo_root: impl AsRef<Path>,
+    workspace_dir: impl AsRef<Path>,
+    branch: &str,
+) -> WorkspaceResult<()> {
+    let root = repo_root.as_ref();
+    let dir = workspace_dir.as_ref();
+    let target = normalize_path(dir);
+    let git_info = run_git(
+        dir,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--show-toplevel",
+            "--abbrev-ref",
+            "HEAD",
+        ],
+    )
+    .await?;
+    let mut info = git_info.stdout.lines();
+    let common = info.next().map(Path::new).map(normalize_path);
+    let top = info.next().map(Path::new).map(normalize_path);
+    let checked_out = info.next();
+    let repo_info = run_git(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await?;
+    let expected = normalize_path(Path::new(repo_info.stdout.trim_end_matches(['\n', '\r'])));
+    if common.as_ref() != Some(&expected)
+        || top.as_ref() != Some(&target)
+        || checked_out != Some(branch)
+        || !branch.starts_with(OLLIE_BRANCH_PREFIX)
+        || normalize_path(root) == target
+        || !dir.join(".git").is_file()
+        || !WorktreeEngine::list_worktrees(root)
+            .await?
+            .iter()
+            .any(|wt| {
+                !wt.is_prunable
+                    && wt.branch.as_deref() == Some(branch)
+                    && normalize_path(&wt.path) == target
+            })
+    {
+        return Err(WorkspaceError::Other(format!(
+            "Expected linked worktree for {branch} at {}. No files were changed.",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
 
 /// Resolved workspace ready for agent execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +105,13 @@ pub struct WorktreeGcReport {
 pub struct WorktreeEngine;
 
 impl WorktreeEngine {
+    pub fn thread_branch(thread_id: &str) -> String {
+        format!(
+            "{OLLIE_BRANCH_PREFIX}{}",
+            safe_slug(thread_id, 16, "thread")
+        )
+    }
+
     pub fn new() -> Self {
         Self
     }
@@ -103,7 +165,7 @@ impl WorktreeEngine {
 
         let project_slug = safe_slug(project_id, 32, "project");
         let short_id = safe_slug(thread_id, 16, "thread");
-        let branch_name = format!("{OLLIE_BRANCH_PREFIX}{short_id}");
+        let branch_name = Self::thread_branch(thread_id);
         let worktree_path = worktrees_base_dir.join(&project_slug).join(&short_id);
 
         let resolved_base = resolve_base_branch(repo_root, base_branch).await?;
@@ -116,16 +178,18 @@ impl WorktreeEngine {
             let wt_norm = normalize_path(&wt.path);
             let same_path = wt_norm == target_norm;
             let same_branch = wt.branch.as_deref() == Some(branch_name.as_str());
-            if (same_path || same_branch) && !wt.is_prunable && is_git_repo(&wt.path).await {
-                let actual_branch = wt
-                    .branch
-                    .clone()
-                    .or(current_branch(&wt.path).await?)
-                    .or_else(|| Some(branch_name.clone()));
+            if (same_path || same_branch) && !wt.is_prunable {
+                if !same_path || !same_branch || !wt.path.join(".git").is_file() {
+                    return Err(WorkspaceError::Other(format!(
+                        "Worktree registration mismatch for {branch_name} at {}",
+                        wt.path.display()
+                    )));
+                }
+                validate_worktree(repo_root, &wt.path, &branch_name).await?;
                 return Ok(PreparedWorkspace {
                     workspace_path: wt.path.clone(),
                     is_isolated: true,
-                    branch: actual_branch,
+                    branch: wt.branch.clone(),
                     base_branch: resolved_base,
                 });
             }
@@ -134,17 +198,7 @@ impl WorktreeEngine {
         // Prune stale worktree admin metadata before creating a new one.
         let _ = run_git_allow_failure(repo_root, &["worktree", "prune"]).await;
 
-        // Clean up a leftover broken directory at the target path if it is not a valid worktree.
-        if worktree_path.exists() {
-            let dot_git = worktree_path.join(".git");
-            let is_empty = std::fs::read_dir(&worktree_path)
-                .map(|mut d| d.next().is_none())
-                .unwrap_or(false);
-            if is_empty || dot_git.is_file() {
-                let _ = tokio::fs::remove_dir_all(&worktree_path).await;
-            }
-        }
-
+        // Let Git reject a non-empty unregistered path; it might contain edits.
         if let Some(parent) = worktree_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -199,24 +253,15 @@ impl WorktreeEngine {
             return Ok(());
         }
 
-        let wt_str = worktree_path.to_string_lossy().into_owned();
-        let rm_out =
-            run_git_allow_failure(repo_root, &["worktree", "remove", "--force", &wt_str]).await?;
-        if !rm_out.success {
-            debug!(
-                path = %worktree_path.display(),
-                stderr = %rm_out.stderr.trim(),
-                "git worktree remove returned non-zero; falling back to directory cleanup + prune"
-            );
-            if worktree_path.exists() {
-                if let Err(err) = tokio::fs::remove_dir_all(worktree_path).await {
-                    warn!(
-                        path = %worktree_path.display(),
-                        error = %err,
-                        "failed to remove leftover worktree directory"
-                    );
-                }
-            }
+        if worktree_path.exists() {
+            validate_worktree(
+                repo_root,
+                worktree_path,
+                worktree_branch.unwrap_or_default(),
+            )
+            .await?;
+            let wt_str = worktree_path.to_string_lossy().into_owned();
+            run_git(repo_root, &["worktree", "remove", "--force", &wt_str]).await?;
         }
 
         let _ = run_git_allow_failure(repo_root, &["worktree", "prune"]).await;
@@ -283,10 +328,8 @@ impl WorktreeEngine {
 
         // Also delete any dangling `refs/heads/ollie/*` branches not attached to any remaining worktree.
         let remaining = Self::list_worktrees(repo_root).await?;
-        let checked_out_branches: HashSet<String> = remaining
-            .into_iter()
-            .filter_map(|w| w.branch)
-            .collect();
+        let checked_out_branches: HashSet<String> =
+            remaining.into_iter().filter_map(|w| w.branch).collect();
 
         let refs_out = run_git_allow_failure(
             repo_root,
@@ -324,7 +367,7 @@ impl WorktreeEngine {
         if !is_git_repo(repo_root).await {
             return Ok(Vec::new());
         }
-        let out = run_git(repo_root, &["worktree", "list", "--porcelain"]).await?;
+        let out = run_git(repo_root, &["worktree", "list", "--porcelain", "-z"]).await?;
         Ok(parse_worktree_porcelain(&out.stdout))
     }
 }
@@ -417,8 +460,7 @@ fn parse_worktree_porcelain(output: &str) -> Vec<WorktreeInfo> {
     let mut entries = Vec::new();
     let mut current: Option<WorktreeInfo> = None;
 
-    for raw_line in output.lines() {
-        let line = raw_line.trim_end_matches('\r');
+    for line in output.split('\0') {
         if line.is_empty() {
             if let Some(entry) = current.take() {
                 entries.push(entry);

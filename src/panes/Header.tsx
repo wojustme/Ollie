@@ -201,11 +201,12 @@ export const Header: React.FC = () => {
           <button
             key={tab.id}
             type="button"
+            title={tab.label}
             className={`header-tab${activeTab === tab.id ? " active" : ""}`}
             onClick={() => storeActions.setActiveTab(tab.id)}
           >
             {tab.icon}
-            <span>{tab.label}</span>
+            <span className="header-tab-label">{tab.label}</span>
             {tab.count !== undefined && (
               <span className={`tab-count${tab.warn ? " warn" : ""}`}>
                 {tab.count}
@@ -305,7 +306,7 @@ export const Header: React.FC = () => {
           onClick={cycleKeepAwake}
         >
           <Coffee size={13} />
-          <span>{keepAwakeLabel}</span>
+          <span className="keep-awake-label">{keepAwakeLabel}</span>
         </button>
 
         {/* Theme Toggle */}

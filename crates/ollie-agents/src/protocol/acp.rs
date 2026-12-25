@@ -2,28 +2,30 @@
 //! passive `configOptions` model discovery, Fail-Closed permissions, warm session reuse,
 //! `session/cancel`, and live steering.
 
+use super::attachments::{prepare_prompt, AcpPromptCapabilities, InputFormat};
+use super::rpc::{Failure, Frame, Rpc};
+use super::{transport, SteerRequest};
 use ollie_core::{AgentExecutionMode, AgentModelDescriptor, ApprovalDecision};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
-use crate::manifest::{build_sanitized_env, current_host_env, AgentManifest};
+use crate::manifest::AgentManifest;
 use crate::process::{spawn_agent_process, terminate_child};
-use crate::protocol::normalizer::{parse_protocol_line, ParsedProtocolEvent};
+use crate::protocol::normalizer::{parse_json_object, ParsedProtocolEvent};
 use crate::protocol::{
-    build_plan_mode_fallback_block, build_prompt_with_context, classify_risk_level,
-    compute_env_hash, emit_event, evaluate_permission, evaluate_question, extract_usage_from_value,
-    is_rate_limit_message, ActivityWatchdog, AgentError, AgentEventCallback, AgentRuntimeEvent,
-    AgentTurnOutcome, AgentTurnRequest, ApprovalOptionHint, ApprovalOptionKind, ApprovalPrompt,
-    CancellationToken, PermissionGate, QuestionGate, QuestionPrompt, TurnAccumulator,
-    TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL, OLLIE_CLIENT_VERSION,
+    classify_risk_level, compute_env_hash, emit_event, evaluate_permission, evaluate_question,
+    extract_usage_from_value, is_rate_limit_message, ActivityWatchdog, AgentError,
+    AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest, ApprovalOptionHint,
+    ApprovalOptionKind, ApprovalPrompt, CancellationToken, PermissionGate, QuestionGate,
+    QuestionPrompt, TurnAccumulator, TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL,
+    OLLIE_CLIENT_VERSION,
 };
 
 /// Declarative ACP dialect configuration for translating unified modes & config option IDs.
@@ -453,6 +455,101 @@ fn enrich_acp_model_efforts_from_available_models(
     }
 }
 
+struct SessionCapabilities {
+    fork: bool,
+    close: bool,
+    resume: bool,
+    load: bool,
+}
+
+impl SessionCapabilities {
+    fn from_init(init: &Value) -> Self {
+        let caps = init
+            .pointer("/result/agentCapabilities")
+            .or_else(|| init.pointer("/result/agent_capabilities"));
+        let session = caps.and_then(|c| {
+            c.get("sessionCapabilities")
+                .or_else(|| c.get("session_capabilities"))
+        });
+        let supported = |value: Option<&Value>| {
+            value.is_some_and(|v| v.is_object() || v.as_bool() == Some(true))
+        };
+        let supports = |key: &str| supported(session.and_then(|s| s.get(key)));
+        let load = supports("load")
+            || supported(caps.and_then(|c| c.get("loadSession").or_else(|| c.get("load_session"))))
+            || caps.is_none();
+        Self {
+            fork: supports("fork"),
+            close: supports("close"),
+            resume: supports("resume"),
+            load,
+        }
+    }
+
+    async fn restore(&self, rpc: &Rpc, params: Value) -> Result<Value, AgentError> {
+        let timeout = Duration::from_secs(20);
+        if self.resume {
+            // A few ACP implementations advertise both methods but only implement load.
+            // A timeout, auth failure or missing session never triggers a second RPC.
+            match rpc.call("session/resume", params.clone(), timeout).await {
+                Err(Failure::Remote {
+                    code: Some(-32601), ..
+                }) if self.load => {}
+                result => return result.map_err(Failure::resume_error),
+            }
+        }
+        if self.load {
+            return rpc
+                .call("session/load", params, timeout)
+                .await
+                .map_err(Failure::resume_error);
+        }
+        Err(AgentError::ResumeUnavailable(
+            "ACP agent does not support session recovery".into(),
+        ))
+    }
+}
+
+/// A fork belongs to the child workspace. Use a separate process so the parent's
+/// warm session and active configuration stay intact. Only keep resumable IDs.
+pub(crate) async fn fork_acp_session(
+    manifest: &AgentManifest,
+    request: &AgentTurnRequest,
+    parent: &str,
+) -> Result<Option<String>, AgentError> {
+    let env = request.sanitized_env(manifest);
+    let proc = WarmAcpProcess::spawn(manifest, &request.workspace_root, &env)?;
+    let result = async {
+        let timeout = Duration::from_secs(20);
+        let init = proc.initialize(timeout).await?;
+        let caps = SessionCapabilities::from_init(&init);
+        if !caps.fork || !(caps.resume || caps.load) {
+            return Ok(None);
+        }
+        let response = proc
+            .rpc
+            .call(
+                "session/fork",
+                json!({
+                    "sessionId": parent,
+                    "cwd": request.workspace_root.to_string_lossy(),
+                    "mcpServers": [],
+                }),
+                timeout,
+            )
+            .await
+            .map_err(Failure::resume_error)?;
+        let child = super::rpc::fork_id(parent, response.pointer("/result/sessionId"))?;
+        if caps.close {
+            proc.close_session(&child).await;
+        }
+        Ok(Some(child))
+    }
+    .await;
+    proc.dispose().await;
+    result
+}
+
 /// Probes the live model catalog from an ACP v1 CLI agent via `initialize` + `session/new`,
 /// then cleanly closes the temporary session and terminates the probe process.
 pub async fn probe_acp_models(
@@ -465,40 +562,20 @@ pub async fn probe_acp_models(
     let step_timeout = timeout.min(Duration::from_secs(12));
 
     let res = async {
-        let init_resp = proc
-            .call_rpc(
-                "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {},
-                    "clientInfo": {
-                        "name": "ollie",
-                        "version": OLLIE_CLIENT_VERSION,
-                    }
-                }),
-                Some(step_timeout),
-            )
-            .await
-            .map_err(AgentError::Protocol)?;
-
-        let supports_close = init_resp
-            .pointer("/result/agentCapabilities/sessionCapabilities/close")
-            .is_some()
-            || init_resp
-                .pointer("/result/agentCapabilities/session_capabilities/close")
-                .is_some();
+        let init_resp = proc.initialize(step_timeout).await?;
+        let supports_close = SessionCapabilities::from_init(&init_resp).close;
 
         let session_resp = proc
-            .call_rpc(
+            .rpc
+            .call(
                 "session/new",
                 json!({
                     "cwd": cwd.to_string_lossy(),
                     "mcpServers": [],
                 }),
-                Some(step_timeout),
+                step_timeout,
             )
-            .await
-            .map_err(AgentError::Protocol)?;
+            .await?;
 
         let catalog = session_resp
             .get("result")
@@ -511,13 +588,7 @@ pub async fn probe_acp_models(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                let _ = proc
-                    .call_rpc(
-                        "session/close",
-                        json!({ "sessionId": sid }),
-                        Some(Duration::from_millis(500)),
-                    )
-                    .await;
+                proc.close_session(sid).await;
             }
         }
 
@@ -538,15 +609,14 @@ pub fn format_acp_permission_response(
         ApprovalDecision::AllowAlways => options
             .iter()
             .find(|o| o.kind == ApprovalOptionKind::AllowAlways)
-            .or_else(|| options.iter().find(|o| o.kind == ApprovalOptionKind::AllowOnce)),
-        ApprovalDecision::Allow => options
-            .iter()
-            .find(|o| o.kind == ApprovalOptionKind::AllowOnce)
             .or_else(|| {
                 options
                     .iter()
-                    .find(|o| o.kind == ApprovalOptionKind::AllowAlways)
+                    .find(|o| o.kind == ApprovalOptionKind::AllowOnce)
             }),
+        ApprovalDecision::Allow => options
+            .iter()
+            .find(|o| o.kind == ApprovalOptionKind::AllowOnce),
         ApprovalDecision::Deny => options.iter().find(|o| o.kind == ApprovalOptionKind::Deny),
     };
 
@@ -566,30 +636,88 @@ pub fn format_acp_permission_response(
     }
 }
 
+fn config_ids(options: &[Value]) -> Vec<String> {
+    options
+        .iter()
+        .filter_map(|opt| {
+            opt.get("id")
+                .or_else(|| opt.get("configId"))?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+// currentValue is the session's own baseline on new/load/resume. The model
+// catalog may synthesize defaults from display order, which is not sufficient
+// evidence to issue a configuration RPC.
+fn current_choice(options: &[Value], id: &str) -> Option<String> {
+    let option = options.iter().find(|opt| {
+        opt.get("id")
+            .or_else(|| opt.get("configId"))
+            .and_then(Value::as_str)
+            == Some(id)
+    })?;
+    let value = option.get("currentValue")?.as_str()?.trim();
+    if value.is_empty()
+        || option
+            .get("options")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.iter().any(|v| extract_option_value(v) == value))
+    {
+        return None;
+    }
+    Some(value.to_owned())
+}
+
+// An omitted preference only needs a write after Ollie applied an override.
+// Without an advertised baseline the session remains under CLI control.
+fn next_choice(
+    requested: Option<&str>,
+    applied: Option<&str>,
+    baseline: Option<&str>,
+) -> Option<String> {
+    requested
+        .filter(|v| !v.is_empty() && *v != "default")
+        .or(applied.and(baseline))
+        .filter(|v| Some(*v) != applied.or(baseline))
+        .map(str::to_owned)
+}
+
 struct WarmAcpState {
-    initialized: bool,
+    prompt_caps: AcpPromptCapabilities,
+    supports_close: bool,
+    options: Vec<String>,
     acp_session_id: Option<String>,
     advertised_modes: Vec<String>,
+    baseline_model: Option<String>,
+    baseline_effort: Option<String>,
     applied_model: Option<String>,
     applied_effort: Option<String>,
     applied_mode: Option<String>,
-    discovered_emitted: bool,
-    active_turn_tx: Option<mpsc::UnboundedSender<String>>,
+
+    active_turn_tx: Option<mpsc::Sender<Frame>>,
     last_used: Instant,
     busy: bool,
     closed: bool,
 }
 
-type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
-
 struct WarmAcpProcess {
-    stdin_tx: mpsc::UnboundedSender<String>,
-    pending_rpc: PendingRpcMap,
-    rpc_seq: AtomicU64,
+    rpc: Arc<Rpc>,
     stderr_buf: Arc<Mutex<String>>,
     state: Arc<Mutex<WarmAcpState>>,
     child: tokio::sync::Mutex<Child>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+// A server request always needs a response, including outside a prompt (e.g.
+// during session/resume). Never reply to notifications or grant file access.
+fn reject_server_request(rpc: &Rpc, frame: &Frame) -> Result<(), Failure> {
+    if let Some(id) = frame.get("id").filter(|id| !id.is_null()) {
+        rpc.send(&json!({"jsonrpc":"2.0","id":id,
+            "error":{"code":-32601,"message":"Unsupported ACP client request"}}))?;
+    }
+    Ok(())
 }
 
 impl WarmAcpProcess {
@@ -620,38 +748,26 @@ impl WarmAcpProcess {
             .take()
             .ok_or_else(|| AgentError::Protocol("missing ACP child stderr".to_string()))?;
 
-        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
-        let pending_rpc: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+        let (stdin_tx, writer_handle) = transport::spawn_writer(stdin, true);
+        let rpc = Arc::new(Rpc::new(stdin_tx));
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let state = Arc::new(Mutex::new(WarmAcpState {
-            initialized: false,
+            prompt_caps: AcpPromptCapabilities::default(),
+            supports_close: false,
+            options: Vec::new(),
             acp_session_id: None,
             advertised_modes: Vec::new(),
+            baseline_model: None,
+            baseline_effort: None,
             applied_model: None,
             applied_effort: None,
             applied_mode: None,
-            discovered_emitted: false,
+
             active_turn_tx: None,
             last_used: Instant::now(),
             busy: false,
             closed: false,
         }));
-
-        // Stdin writer task
-        let writer_handle = tokio::spawn(async move {
-            let mut stdin = stdin;
-            while let Some(line) = stdin_rx.recv().await {
-                if stdin.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-                if stdin.write_all(b"\n").await.is_err() {
-                    break;
-                }
-                if stdin.flush().await.is_err() {
-                    break;
-                }
-            }
-        });
 
         // Stderr drainer task
         let stderr_clone = stderr_buf.clone();
@@ -674,42 +790,31 @@ impl WarmAcpProcess {
         });
 
         // Stdout reader & RPC demultiplexer task
-        let pending_clone = pending_rpc.clone();
+        let reader_rpc = rpc.clone();
         let state_clone = state.clone();
         let stderr_for_exit = stderr_buf.clone();
         let binary_name = binary.to_string();
         let reader_handle = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+                let Ok(Value::Object(frame)) = serde_json::from_str::<Value>(&line) else {
                     continue;
-                }
-                if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
-                    // JSON-RPC response frame (has id, no method)
-                    if obj.contains_key("id") && !obj.contains_key("method") {
-                        if let Some(id_num) = obj.get("id").and_then(Value::as_u64) {
-                            let tx = pending_clone.lock().remove(&id_num);
-                            if let Some(tx) = tx {
-                                if let Some(err) = obj.get("error") {
-                                    let msg = err
-                                        .get("message")
-                                        .and_then(Value::as_str)
-                                        .map(ToString::to_string)
-                                        .unwrap_or_else(|| err.to_string());
-                                    let _ = tx.send(Err(msg));
-                                } else {
-                                    let _ = tx.send(Ok(Value::Object(obj)));
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                }
-
+                };
+                let Some(obj) = reader_rpc.dispatch(frame) else {
+                    continue;
+                };
                 let turn_tx = state_clone.lock().active_turn_tx.clone();
-                if let Some(tx) = turn_tx {
-                    let _ = tx.send(line);
+                let unrouted = if let Some(tx) = turn_tx {
+                    match tx.send(obj).await {
+                        Ok(()) => continue,
+                        Err(err) => err.0,
+                    }
+                } else {
+                    obj
+                };
+                if let Err(err) = reject_server_request(&reader_rpc, &unrouted) {
+                    reader_rpc.fail_all(&err.message());
+                    break;
                 }
             }
 
@@ -727,16 +832,11 @@ impl WarmAcpProcess {
                 st.closed = true;
                 st.active_turn_tx = None;
             }
-            let pending: Vec<_> = pending_clone.lock().drain().collect();
-            for (_, tx) in pending {
-                let _ = tx.send(Err(err_msg.clone()));
-            }
+            reader_rpc.fail_all(&err_msg);
         });
 
         Ok(Arc::new(Self {
-            stdin_tx,
-            pending_rpc,
-            rpc_seq: AtomicU64::new(1),
+            rpc,
             stderr_buf,
             state,
             child: tokio::sync::Mutex::new(child),
@@ -744,49 +844,109 @@ impl WarmAcpProcess {
         }))
     }
 
-    fn is_alive(&self) -> bool {
-        !self.state.lock().closed
-    }
-
-    fn send_json(&self, val: &Value) {
-        if let Ok(serialized) = serde_json::to_string(val) {
-            let _ = self.stdin_tx.send(serialized);
+    async fn initialize(&self, timeout: Duration) -> Result<Value, AgentError> {
+        let init = self
+            .rpc
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1, "clientCapabilities": {},
+                    "clientInfo": {"name":"ollie", "version": OLLIE_CLIENT_VERSION}
+                }),
+                timeout,
+            )
+            .await?;
+        if init
+            .pointer("/result/protocolVersion")
+            .and_then(Value::as_u64)
+            .is_some_and(|version| version != 1)
+        {
+            return Err(AgentError::Protocol("ACP v1 required".into()));
         }
+        Ok(init)
     }
 
-    async fn call_rpc(
+    async fn close_session(&self, id: &str) {
+        let _ = self
+            .rpc
+            .call(
+                "session/close",
+                json!({ "sessionId": id }),
+                Duration::from_millis(500),
+            )
+            .await;
+    }
+
+    async fn configure(
         &self,
-        method: &str,
-        params: Value,
-        timeout: Option<Duration>,
-    ) -> Result<Value, String> {
-        if !self.is_alive() {
-            return Err(format!("ACP process closed when calling '{method}'"));
-        }
-        let id = self.rpc_seq.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending_rpc.lock().insert(id, tx);
-        self.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }));
-
-        match timeout {
-            Some(dur) => match tokio::time::timeout(dur, rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(format!("ACP process closed during '{method}'")),
-                Err(_) => {
-                    self.pending_rpc.lock().remove(&id);
-                    Err(format!("ACP call '{method}' timed out after {dur:?}"))
+        session: &str,
+        config_id: &str,
+        value: &str,
+        legacy: Option<(&'static str, &'static str)>,
+    ) -> Result<Value, AgentError> {
+        let advertised = self.state.lock().options.iter().any(|opt| opt == config_id);
+        let try_legacy = |(method, key): (&'static str, &'static str)| async move {
+            self.rpc
+                .call(
+                    method,
+                    json!({"sessionId":session,(key):value}),
+                    Duration::from_secs(10),
+                )
+                .await
+        };
+        let reply = match legacy {
+            Some(legacy) if !advertised => try_legacy(legacy).await?,
+            _ => {
+                let response = self
+                    .rpc
+                    .call(
+                        "session/set_config_option",
+                        json!({"sessionId":session,"configId":config_id,"value":value}),
+                        Duration::from_secs(10),
+                    )
+                    .await;
+                match (response, legacy) {
+                    (
+                        Err(Failure::Remote {
+                            code: Some(-32601), ..
+                        }),
+                        Some(legacy),
+                    ) => try_legacy(legacy).await?,
+                    (response, _) => response?,
                 }
-            },
-            None => match rx.await {
-                Ok(res) => res,
-                Err(_) => Err(format!("ACP process closed during '{method}'")),
-            },
+            }
+        };
+        if reply.pointer("/result/ok").and_then(Value::as_bool) == Some(false)
+            || reply.get("result").and_then(Value::as_bool) == Some(false)
+        {
+            return Err(AgentError::Protocol(format!(
+                "ACP rejected {config_id}={value}"
+            )));
         }
+        if let Some(options) = reply
+            .pointer("/result/configOptions")
+            .and_then(Value::as_array)
+        {
+            if let Some(current) = options
+                .iter()
+                .find(|opt| {
+                    opt.get("id")
+                        .or_else(|| opt.get("configId"))
+                        .and_then(Value::as_str)
+                        == Some(config_id)
+                })
+                .and_then(|opt| opt.get("currentValue"))
+                .and_then(Value::as_str)
+            {
+                if current != value {
+                    return Err(AgentError::Protocol(format!(
+                        "ACP rejected {config_id}={value} (active: {current})"
+                    )));
+                }
+            }
+            self.state.lock().options = config_ids(options);
+        }
+        Ok(reply)
     }
 
     async fn dispose(&self) {
@@ -795,10 +955,7 @@ impl WarmAcpProcess {
             st.closed = true;
             st.active_turn_tx = None;
         }
-        let pending: Vec<_> = self.pending_rpc.lock().drain().collect();
-        for (_, tx) in pending {
-            let _ = tx.send(Err("ACP process disposed".to_string()));
-        }
+        self.rpc.fail_all("CLI process disposed");
         let handles: Vec<_> = self.tasks.lock().drain(..).collect();
         for h in handles {
             h.abort();
@@ -831,13 +988,22 @@ impl AcpWarmPool {
     fn acquire(
         &self,
         key: &str,
+        native_id: Option<&str>,
         manifest: &AgentManifest,
         cwd: &Path,
         env: &BTreeMap<String, String>,
     ) -> Result<(Arc<WarmAcpProcess>, Option<Arc<WarmAcpProcess>>), AgentError> {
         let mut guard = self.procs.lock();
         if let Some(existing) = guard.get(key) {
-            if existing.is_alive() {
+            let st = existing.state.lock();
+            if st.busy || Arc::strong_count(existing) > 1 {
+                return Err(AgentError::Protocol(
+                    "ACP session already has an active lease".into(),
+                ));
+            }
+            // A replay, fork or revert clears the requested ID. Never attach it to the
+            // old process even if thread, agent and environment have not changed.
+            if !st.closed && native_id.is_some() && st.acp_session_id.as_deref() == native_id {
                 return Ok((existing.clone(), None));
             }
         }
@@ -858,12 +1024,29 @@ impl AcpWarmPool {
 
     /// Reaps warm processes that have remained idle past `idle_ttl`.
     pub async fn sweep_idle(&self) {
+        self.sweep_idle_for(self.idle_ttl).await;
+    }
+
+    pub fn idle_since_times(&self) -> Vec<Instant> {
+        self.procs
+            .lock()
+            .values()
+            .filter_map(|proc| {
+                let st = proc.state.lock();
+                (!st.closed && !st.busy && Arc::strong_count(proc) == 1).then_some(st.last_used)
+            })
+            .collect()
+    }
+
+    pub async fn sweep_idle_for(&self, ttl: Duration) {
         let expired: Vec<Arc<WarmAcpProcess>> = {
             let mut guard = self.procs.lock();
             let mut stale_keys = Vec::new();
             for (k, proc) in guard.iter() {
                 let st = proc.state.lock();
-                if st.closed || (!st.busy && st.last_used.elapsed() >= self.idle_ttl) {
+                if st.closed
+                    || (!st.busy && Arc::strong_count(proc) == 1 && st.last_used.elapsed() >= ttl)
+                {
                     stale_keys.push(k.clone());
                 }
             }
@@ -900,27 +1083,28 @@ pub async fn run_acp_turn(
     permission_gate: Arc<dyn PermissionGate>,
     question_gate: Arc<dyn QuestionGate>,
     cancel_token: CancellationToken,
-    mut steer_rx: mpsc::UnboundedReceiver<String>,
+    steer_rx: mpsc::Receiver<SteerRequest>,
 ) -> Result<AgentTurnOutcome, AgentError> {
-    let base_env = current_host_env();
-    let env = build_sanitized_env(
-        manifest,
-        &base_env,
-        request.account.as_ref(),
-        request.api_key_secret.as_deref(),
-        if request.extra_env.is_empty() {
-            None
-        } else {
-            Some(&request.extra_env)
-        },
-    );
+    let env = request.sanitized_env(manifest);
     let env_hash = compute_env_hash(
         &env,
         request.account.as_ref().map(|a| a.account_id.as_str()),
     );
-    let pool_key = format!("{}::{}::{}", request.thread_id, manifest.id, env_hash);
-
-    let (proc, old_proc) = pool.acquire(&pool_key, manifest, &request.workspace_root, &env)?;
+    let pool_key = format!(
+        "{}::{}::{}::{:?}::{:?}",
+        request.thread_id, manifest.id, env_hash, manifest.command, request.workspace_root
+    );
+    let native_id = request
+        .native_session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    let (proc, old_proc) = pool.acquire(
+        &pool_key,
+        native_id,
+        manifest,
+        &request.workspace_root,
+        &env,
+    )?;
     if let Some(old) = old_proc {
         old.dispose().await;
     }
@@ -930,433 +1114,61 @@ pub async fn run_acp_turn(
         st.busy = true;
     }
 
-    let dialect = get_acp_dialect(manifest.dialect_id.as_deref());
     let watchdog = ActivityWatchdog::new(request.idle_timeout);
     let mut acc = TurnAccumulator::default();
-    let mut compiled_prompt_len = request.prompt.len();
-
     let result: Result<AgentTurnOutcome, AgentError> = async {
-        // 1. Handshake initialize
-        let needs_init = !proc.state.lock().initialized;
-        if needs_init {
-            proc.call_rpc(
-                "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {},
-                    "clientInfo": {
-                        "name": "ollie",
-                        "version": OLLIE_CLIENT_VERSION,
-                    }
-                }),
-                Some(Duration::from_secs(20)),
-            )
-            .await
-            .map_err(AgentError::Protocol)?;
-            proc.state.lock().initialized = true;
+        if cancel_token.is_cancelled() {
+            return Err(AgentError::Cancelled);
         }
-
-        // 2. Session creation or resume + passive catalog discovery
-        let existing_sid = proc.state.lock().acp_session_id.clone();
-        if existing_sid.is_none() {
-            let session_result_val: Option<Value>;
-            let sid: String = if let Some(native_id) = request
-                .native_session_id
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
-                match proc
-                    .call_rpc(
-                        "session/load",
-                        json!({
-                            "sessionId": native_id,
-                            "cwd": request.workspace_root.to_string_lossy(),
-                            "mcpServers": [],
-                        }),
-                        Some(Duration::from_secs(20)),
-                    )
-                    .await
-                {
-                    Ok(resp) => {
-                        session_result_val = resp.get("result").cloned();
-                        native_id.to_string()
-                    }
-                    Err(_) => {
-                        let created = proc
-                            .call_rpc(
-                                "session/new",
-                                json!({
-                                    "cwd": request.workspace_root.to_string_lossy(),
-                                    "mcpServers": [],
-                                }),
-                                Some(Duration::from_secs(25)),
-                            )
-                            .await
-                            .map_err(AgentError::Protocol)?;
-                        session_result_val = created.get("result").cloned();
-                        created
-                            .pointer("/result/sessionId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string()
-                    }
-                }
-            } else {
-                let created = proc
-                    .call_rpc(
-                        "session/new",
-                        json!({
-                            "cwd": request.workspace_root.to_string_lossy(),
-                            "mcpServers": [],
-                        }),
-                        Some(Duration::from_secs(25)),
-                    )
-                    .await
-                    .map_err(AgentError::Protocol)?;
-                session_result_val = created.get("result").cloned();
-                created
-                    .pointer("/result/sessionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string()
-            };
-
-            if sid.is_empty() {
-                return Err(AgentError::Protocol(format!(
-                    "{} did not return a sessionId",
-                    manifest.id
-                )));
-            }
-
-            let mut discovered_models_to_emit: Option<Vec<AgentModelDescriptor>> = None;
-            {
-                let mut st = proc.state.lock();
-                st.acp_session_id = Some(sid);
-                if let Some(ref res_val) = session_result_val {
-                    let catalog = extract_acp_config_catalog(res_val);
-                    if !catalog.modes.is_empty() {
-                        st.advertised_modes = catalog.modes;
-                    }
-                    if !catalog.models.is_empty() && !st.discovered_emitted {
-                        st.discovered_emitted = true;
-                        discovered_models_to_emit = Some(catalog.models);
-                    }
-                }
-            }
-
-            if let Some(models) = discovered_models_to_emit {
-                emit_event(
-                    event_tx,
-                    AgentRuntimeEvent::ModelsDiscovered {
-                        agent_id: manifest.id.clone(),
-                        models,
-                    },
-                );
-            }
+        let acp_session_id = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+            result = prepare_session(&proc, native_id, manifest, request, event_tx) => result?,
+        };
+        if cancel_token.is_cancelled() {
+            return Err(AgentError::Cancelled);
         }
-
-        let acp_session_id = proc
-            .state
-            .lock()
-            .acp_session_id
-            .clone()
-            .ok_or_else(|| AgentError::Protocol("missing ACP sessionId".to_string()))?;
-
         acc.native_session_id = Some(acp_session_id.clone());
         emit_event(
             event_tx,
             AgentRuntimeEvent::SessionReady {
                 native_session_id: acp_session_id.clone(),
             },
-        );
+        )
+        .await;
 
-        // 3. Apply model / thought_level / mode config options on change
-        if let Some(model_id) = request
-            .model_id
-            .as_deref()
-            .filter(|m| !m.is_empty() && *m != "default")
-        {
-            let changed = proc.state.lock().applied_model.as_deref() != Some(model_id);
-            if changed {
-                let res = proc
-                    .call_rpc(
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": acp_session_id,
-                            "configId": dialect.model_config_id,
-                            "value": model_id,
-                        }),
-                        Some(Duration::from_secs(10)),
-                    )
-                    .await;
-                if res.is_err() {
-                    let _ = proc
-                        .call_rpc(
-                            "session/set_model",
-                            json!({
-                                "sessionId": acp_session_id,
-                                "modelId": model_id,
-                            }),
-                            Some(Duration::from_secs(10)),
-                        )
-                        .await;
-                }
-                proc.state.lock().applied_model = Some(model_id.to_string());
-            }
-        }
-
-        if let Some(effort) = request
-            .reasoning_effort
-            .as_deref()
-            .filter(|e| !e.is_empty() && *e != "default")
-        {
-            let changed = proc.state.lock().applied_effort.as_deref() != Some(effort);
-            if changed {
-                let _ = proc
-                    .call_rpc(
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": acp_session_id,
-                            "configId": dialect.thought_config_id,
-                            "value": effort,
-                        }),
-                        Some(Duration::from_secs(10)),
-                    )
-                    .await;
-                proc.state.lock().applied_effort = Some(effort.to_string());
-            }
-        }
-
-        let advertised_modes = proc.state.lock().advertised_modes.clone();
-        let mode_res = map_execution_mode_to_acp(
-            manifest.dialect_id.as_deref(),
-            request.execution_mode,
-            if advertised_modes.is_empty() {
-                None
-            } else {
-                Some(&advertised_modes)
-            },
-        );
-        let mut need_plan_fallback = mode_res.requires_prompt_plan_fallback;
-        if let Some(native_mode) = mode_res.native_mode {
-            let changed = proc.state.lock().applied_mode.as_deref() != Some(native_mode.as_str());
-            if changed {
-                match proc
-                    .call_rpc(
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": acp_session_id,
-                            "configId": dialect.mode_config_id,
-                            "value": native_mode,
-                        }),
-                        Some(Duration::from_secs(10)),
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        proc.state.lock().applied_mode = Some(native_mode);
-                    }
-                    Err(_) if mode_res.mode == AgentExecutionMode::Plan => {
-                        need_plan_fallback = true;
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
-
-        // 4. Compile prompt and stream session/prompt
-        let mut blocks = request.context_blocks.clone();
-        if need_plan_fallback {
-            blocks.insert(0, build_plan_mode_fallback_block());
-        }
-        let compiled_prompt =
-            build_prompt_with_context(&request.prompt, &request.attachments, &blocks);
-        compiled_prompt_len = compiled_prompt.len();
-
-        let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
-        proc.state.lock().active_turn_tx = Some(line_tx);
-
-        let prompt_rpc_id = proc.rpc_seq.fetch_add(1, Ordering::Relaxed);
-        let (prompt_done_tx, mut prompt_done_rx) = oneshot::channel::<Result<Value, String>>();
-        proc.pending_rpc.lock().insert(prompt_rpc_id, prompt_done_tx);
-        proc.send_json(&json!({
-            "jsonrpc": "2.0",
-            "id": prompt_rpc_id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": acp_session_id,
-                "prompt": [{ "type": "text", "text": compiled_prompt }],
-            }
-        }));
-
-        let mut cancelled = false;
-        let mut timed_out = false;
-        let mut rpc_outcome: Option<Result<Value, String>> = None;
-
-        loop {
-            tokio::select! {
-                biased;
-
-                _ = cancel_token.cancelled(), if !cancelled => {
-                    cancelled = true;
-                    proc.send_json(&json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/cancel",
-                        "params": { "sessionId": acp_session_id }
-                    }));
-                    break;
-                }
-
-                maybe_steer = steer_rx.recv() => {
-                    if let Some(note) = maybe_steer {
-                        if !note.trim().is_empty() {
-                            watchdog.touch();
-                            proc.send_json(&json!({
-                                "jsonrpc": "2.0",
-                                "method": "session/prompt",
-                                "params": {
-                                    "sessionId": acp_session_id,
-                                    "prompt": [{ "type": "text", "text": note }],
-                                }
-                            }));
-                        }
-                    }
-                }
-
-                maybe_line = line_rx.recv() => {
-                    match maybe_line {
-                        Some(line) => {
-                            watchdog.touch();
-                            handle_acp_line(
-                                &line,
-                                &proc,
-                                manifest,
-                                request,
-                                event_tx,
-                                &permission_gate,
-                                &question_gate,
-                                &watchdog,
-                                &mut acc,
-                            ).await;
-                        }
-                        None => {
-                            break;
-                        }
-                    }
-                }
-
-                res = &mut prompt_done_rx => {
-                    rpc_outcome = Some(res.unwrap_or_else(|_| Err("ACP prompt channel closed".to_string())));
-                    // Drain any remaining buffered notifications that arrived before response.
-                    while let Ok(line) = line_rx.try_recv() {
-                        handle_acp_line(
-                            &line,
-                            &proc,
-                            manifest,
-                            request,
-                            event_tx,
-                            &permission_gate,
-                            &question_gate,
-                            &watchdog,
-                            &mut acc,
-                        ).await;
-                    }
-                    break;
-                }
-
-                _ = watchdog.wait_expired() => {
-                    timed_out = true;
-                    break;
-                }
-            }
-        }
-
-        if cancelled {
-            return Ok(acc.into_outcome(
-                TurnOutcomeStatus::Cancelled,
-                Some("Turn cancelled by user".to_string()),
-                compiled_prompt_len,
-            ));
-        }
-
-        if timed_out {
-            pool.remove_if_same(&pool_key, &proc);
-            proc.dispose().await;
-            return Ok(acc.into_outcome(
-                TurnOutcomeStatus::Failed,
-                Some(format!(
-                    "ACP turn became silent for {}s",
-                    request.idle_timeout.as_secs()
-                )),
-                compiled_prompt_len,
-            ));
-        }
-
-        match rpc_outcome {
-            Some(Ok(resp)) => {
-                if let Some(usage) = resp
-                    .pointer("/result/usage")
-                    .and_then(extract_usage_from_value)
-                {
-                    acc.usage = Some(usage.clone());
-                    emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage });
-                }
-                if acc.rate_limited.is_some() {
-                    Ok(acc.into_outcome(TurnOutcomeStatus::RateLimited, None, compiled_prompt_len))
-                } else if acc.error_message.is_some() {
-                    Ok(acc.into_outcome(TurnOutcomeStatus::Failed, None, compiled_prompt_len))
-                } else {
-                    Ok(acc.into_outcome(TurnOutcomeStatus::Completed, None, compiled_prompt_len))
-                }
-            }
-            Some(Err(err_msg)) => {
-                if is_rate_limit_message(&err_msg) {
-                    emit_event(
-                        event_tx,
-                        AgentRuntimeEvent::RateLimited {
-                            message: err_msg.clone(),
-                            reset_at: None,
-                        },
-                    );
-                    Ok(acc.into_outcome(
-                        TurnOutcomeStatus::RateLimited,
-                        Some(err_msg),
-                        compiled_prompt_len,
-                    ))
-                } else {
-                    Ok(acc.into_outcome(
-                        TurnOutcomeStatus::Failed,
-                        Some(err_msg),
-                        compiled_prompt_len,
-                    ))
-                }
-            }
-            None => {
-                let stderr = proc.stderr_buf.lock().trim().to_string();
-                let msg = if stderr.is_empty() {
-                    "ACP stream closed unexpectedly".to_string()
-                } else {
-                    stderr
-                };
-                if is_rate_limit_message(&msg) {
-                    Ok(acc.into_outcome(
-                        TurnOutcomeStatus::RateLimited,
-                        Some(msg),
-                        compiled_prompt_len,
-                    ))
-                } else {
-                    Ok(acc.into_outcome(
-                        TurnOutcomeStatus::Failed,
-                        Some(msg),
-                        compiled_prompt_len,
-                    ))
-                }
-            }
-        }
+        run_prompt(
+            &proc,
+            &acp_session_id,
+            manifest,
+            request,
+            event_tx,
+            permission_gate,
+            question_gate,
+            cancel_token,
+            steer_rx,
+            &watchdog,
+            acc,
+        )
+        .await
     }
     .await;
 
     watchdog.stop();
+    if request.is_peer_review() {
+        let session = {
+            let mut st = proc.state.lock();
+            st.active_turn_tx = None;
+            st.acp_session_id.take().filter(|_| st.supports_close)
+        };
+        if let Some(id) = session {
+            proc.close_session(&id).await;
+        }
+    }
+    if result.is_err() {
+        pool.remove_if_same(&pool_key, &proc);
+        proc.dispose().await;
+    }
     {
         let mut st = proc.state.lock();
         st.active_turn_tx = None;
@@ -1364,22 +1176,335 @@ pub async fn run_acp_turn(
         st.last_used = Instant::now();
     }
 
-    // Schedule lightweight idle TTL check
-    let pool_clone = pool.clone();
-    let ttl = pool.idle_ttl;
-    if !ttl.is_zero() {
-        tokio::spawn(async move {
-            tokio::time::sleep(ttl).await;
-            pool_clone.sweep_idle().await;
-        });
+    result
+}
+
+async fn prepare_session(
+    proc: &WarmAcpProcess,
+    native_id: Option<&str>,
+    manifest: &AgentManifest,
+    request: &AgentTurnRequest,
+    event_tx: &AgentEventCallback,
+) -> Result<String, AgentError> {
+    let dialect = get_acp_dialect(manifest.dialect_id.as_deref());
+    let effort_key = |ids: &[String]| {
+        if ids.iter().any(|s| s == "reasoning_effort") {
+            "reasoning_effort"
+        } else {
+            dialect.thought_config_id
+        }
+    };
+    let existing_sid = proc.state.lock().acp_session_id.clone();
+    let acp_session_id = if let Some(id) = existing_sid {
+        id
+    } else {
+        let init = proc.initialize(Duration::from_secs(20)).await?;
+        let caps = SessionCapabilities::from_init(&init);
+        let mut params = json!({"cwd":request.workspace_root.to_string_lossy(),"mcpServers":[]});
+        let response = if let Some(id) = native_id {
+            params["sessionId"] = json!(id);
+            caps.restore(&proc.rpc, params).await?
+        } else {
+            proc.rpc
+                .call("session/new", params, Duration::from_secs(25))
+                .await?
+        };
+        let info = response
+            .get("result")
+            .ok_or_else(|| AgentError::Protocol("Invalid ACP session response".into()))?;
+        let sid = info
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .or(native_id)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| AgentError::Protocol("Missing ACP sessionId".into()))?
+            .to_owned();
+        if native_id.is_some_and(|id| id != sid) {
+            return Err(AgentError::Protocol(
+                "ACP resumed an unexpected session".into(),
+            ));
+        }
+        let catalog = extract_acp_config_catalog(info);
+        {
+            let mut st = proc.state.lock();
+            st.acp_session_id = Some(sid.clone());
+            st.prompt_caps = AcpPromptCapabilities::from_initialize(&init);
+            st.supports_close = caps.close;
+            st.advertised_modes = catalog.modes;
+            if let Some(opts) = info.get("configOptions").and_then(Value::as_array) {
+                st.options = config_ids(opts);
+                st.baseline_model = current_choice(opts, dialect.model_config_id);
+                st.baseline_effort = current_choice(opts, effort_key(&st.options));
+            }
+            // Legacy ACP uses session/set_model and a separate model list.
+            if !st.options.iter().any(|id| id == dialect.model_config_id) {
+                st.baseline_model = info
+                    .pointer("/models/currentModelId")
+                    .and_then(Value::as_str)
+                    .filter(|id| catalog.models.iter().any(|m| m.id == *id))
+                    .map(str::to_owned);
+            }
+        }
+        if !catalog.models.is_empty() {
+            emit_event(
+                event_tx,
+                AgentRuntimeEvent::ModelsDiscovered {
+                    agent_id: manifest.id.clone(),
+                    models: catalog.models,
+                },
+            )
+            .await;
+        }
+        sid
+    };
+
+    // 3. Configuration is committed to the cache only after a positive CLI response.
+    let model = {
+        let st = proc.state.lock();
+        next_choice(
+            request.model_id.as_deref(),
+            st.applied_model.as_deref(),
+            st.baseline_model.as_deref(),
+        )
+    };
+    if let Some(model) = model {
+        let reply = proc
+            .configure(
+                &acp_session_id,
+                dialect.model_config_id,
+                &model,
+                Some(("session/set_model", "modelId")),
+            )
+            .await?;
+        let mut st = proc.state.lock();
+        // The newly selected model may have different effort levels or none.
+        // Never restore a previous model's effort on this one.
+        st.baseline_effort = reply
+            .pointer("/result/configOptions")
+            .and_then(Value::as_array)
+            .and_then(|opts| current_choice(opts, effort_key(&st.options)));
+        st.applied_model = Some(model);
+        st.applied_effort = None;
+        st.applied_mode = None;
+    }
+    let effort = {
+        let st = proc.state.lock();
+        next_choice(
+            request.reasoning_effort.as_deref(),
+            st.applied_effort.as_deref(),
+            st.baseline_effort.as_deref(),
+        )
+    };
+    if let Some(effort) = effort {
+        let option = effort_key(&proc.state.lock().options);
+        proc.configure(&acp_session_id, option, &effort, None)
+            .await?;
+        proc.state.lock().applied_effort = Some(effort);
     }
 
-    result
+    let modes = proc.state.lock().advertised_modes.clone();
+    let resolution = map_execution_mode_to_acp(
+        manifest.dialect_id.as_deref(),
+        request.execution_mode,
+        Some(&modes),
+    );
+    let native_mode = resolution.native_mode.ok_or_else(|| {
+        AgentError::Protocol(format!(
+            "ACP agent does not offer {:?} mode",
+            request.execution_mode
+        ))
+    })?;
+    // Generic ACP agents without any mode API may operate under their default
+    // supervised policy. Never substitute a prompt for a required policy downgrade.
+    let require_mode = !modes.is_empty()
+        || dialect.id == "antigravity"
+        || request.execution_mode != AgentExecutionMode::Supervised
+        || proc.state.lock().applied_mode.is_some();
+    if require_mode && proc.state.lock().applied_mode.as_deref() != Some(native_mode.as_str()) {
+        proc.configure(
+            &acp_session_id,
+            dialect.mode_config_id,
+            &native_mode,
+            Some(("session/set_mode", "modeId")),
+        )
+        .await?;
+        proc.state.lock().applied_mode = Some(native_mode);
+    }
+    Ok(acp_session_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_prompt(
+    proc: &WarmAcpProcess,
+    acp_session_id: &str,
+    manifest: &AgentManifest,
+    request: &AgentTurnRequest,
+    event_tx: &AgentEventCallback,
+    permission_gate: Arc<dyn PermissionGate>,
+    question_gate: Arc<dyn QuestionGate>,
+    cancel_token: CancellationToken,
+    mut steer_rx: mpsc::Receiver<SteerRequest>,
+    watchdog: &ActivityWatchdog,
+    mut acc: TurnAccumulator,
+) -> Result<AgentTurnOutcome, AgentError> {
+    let format = InputFormat::Acp(proc.state.lock().prompt_caps);
+    let (prompt, compiled_prompt_len) =
+        prepare_prompt(request, &request.context_blocks, format, event_tx).await?;
+    let (line_tx, mut line_rx) = mpsc::channel::<Frame>(transport::STDOUT_CAPACITY);
+    proc.state.lock().active_turn_tx = Some(line_tx);
+    if cancel_token.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+    let mut params = json!({"sessionId": acp_session_id});
+    params["prompt"] = prompt;
+    let (_pending, mut prompt_done_rx) = proc.rpc.begin("session/prompt", params)?;
+
+    let mut cancelling = false;
+    let mut timed_out = false;
+    let mut steering = Vec::new();
+    let deadline = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(deadline);
+    watchdog.touch();
+    let rpc_outcome = loop {
+        tokio::select! {
+            biased;
+            _ = cancel_token.cancelled(), if !cancelling => {
+                cancelling = true;
+                proc.rpc.send(&json!({
+                    "jsonrpc":"2.0", "method":"session/cancel",
+                    "params":{"sessionId":acp_session_id}
+                }))?;
+                deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(5));
+            }
+            _ = &mut deadline, if cancelling => {
+                return Err(AgentError::Protocol("ACP cancellation unconfirmed; terminating the worker".into()));
+            }
+            res = &mut prompt_done_rx => {
+                // Notifications and final response share a single stdout reader.
+                while let Ok(line) = line_rx.try_recv() {
+                    handle_acp_line(&line, proc, manifest, request, event_tx, &permission_gate,
+                        &question_gate, watchdog, &cancel_token, &mut acc).await?;
+                }
+                break Some(res.map_err(|_|"ACP response channel closed".to_owned()).and_then(|result|result.map_err(Failure::message)));
+            }
+            maybe_line = line_rx.recv() => {
+                let Some(line) = maybe_line else { break None };
+                watchdog.touch();
+                handle_acp_line(&line, proc, manifest, request, event_tx, &permission_gate,
+                    &question_gate, watchdog, &cancel_token, &mut acc).await?;
+            }
+            _ = proc.rpc.writer_closed() => {
+                return Err(AgentError::Protocol("ACP stdin closed unexpectedly".into()));
+            }
+            Some(control) = steer_rx.recv(), if !cancelling => {
+                if control.expired() { continue; }
+                let SteerRequest { note, ack, .. } = control;
+                watchdog.touch();
+                proc.rpc.steer(&mut steering, "session/prompt", json!({
+                    "sessionId": acp_session_id, "prompt":[{"type":"text","text":note}],
+                }), None, ack);
+            }
+            _ = watchdog.wait_expired(), if !cancelling => {
+                timed_out = true;
+                cancel_token.cancel();
+            }
+        }
+    };
+
+    if timed_out {
+        return Ok(acc.into_outcome(
+            TurnOutcomeStatus::Failed,
+            Some(format!(
+                "ACP turn became silent for {}s",
+                request.idle_timeout.as_secs()
+            )),
+            compiled_prompt_len,
+        ));
+    }
+
+    match rpc_outcome {
+        Some(Ok(resp)) => {
+            if let Some(usage) = resp
+                .pointer("/result/usage")
+                .and_then(extract_usage_from_value)
+            {
+                acc.usage = Some(usage.clone());
+                emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage }).await;
+            }
+            let stop = resp
+                .pointer("/result/stopReason")
+                .or_else(|| resp.pointer("/result/stop_reason"));
+            if matches!(stop.and_then(Value::as_str), Some("cancelled" | "canceled")) {
+                Ok(acc.into_outcome(
+                    TurnOutcomeStatus::Cancelled,
+                    Some("ACP cancelled the turn".into()),
+                    compiled_prompt_len,
+                ))
+            } else if acc.rate_limited.is_some() {
+                Ok(acc.into_outcome(TurnOutcomeStatus::RateLimited, None, compiled_prompt_len))
+            } else if acc.error_message.is_some() {
+                Ok(acc.into_outcome(TurnOutcomeStatus::Failed, None, compiled_prompt_len))
+            } else if let Some(reason) =
+                stop.filter(|v| !matches!(v.as_str(), Some("end_turn" | "endTurn")))
+            {
+                // Partial answers and refusals cannot advance a native cursor
+                // or trigger review. Legacy adapters may omit stopReason.
+                let reason = reason.as_str().unwrap_or("invalid stopReason");
+                Ok(acc.into_outcome(
+                    TurnOutcomeStatus::Failed,
+                    Some(format!("ACP stopped before completion: {reason}")),
+                    compiled_prompt_len,
+                ))
+            } else {
+                Ok(acc.into_outcome(TurnOutcomeStatus::Completed, None, compiled_prompt_len))
+            }
+        }
+        Some(Err(err_msg)) => {
+            if is_rate_limit_message(&err_msg) {
+                emit_event(
+                    event_tx,
+                    AgentRuntimeEvent::RateLimited {
+                        message: err_msg.clone(),
+                        reset_at: None,
+                    },
+                )
+                .await;
+                Ok(acc.into_outcome(
+                    TurnOutcomeStatus::RateLimited,
+                    Some(err_msg),
+                    compiled_prompt_len,
+                ))
+            } else {
+                Ok(acc.into_outcome(
+                    TurnOutcomeStatus::Failed,
+                    Some(err_msg),
+                    compiled_prompt_len,
+                ))
+            }
+        }
+        None => {
+            let stderr = proc.stderr_buf.lock().trim().to_string();
+            let msg = if stderr.is_empty() {
+                "ACP stream closed unexpectedly".to_string()
+            } else {
+                stderr
+            };
+            if is_rate_limit_message(&msg) {
+                Ok(acc.into_outcome(
+                    TurnOutcomeStatus::RateLimited,
+                    Some(msg),
+                    compiled_prompt_len,
+                ))
+            } else {
+                Ok(acc.into_outcome(TurnOutcomeStatus::Failed, Some(msg), compiled_prompt_len))
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_acp_line(
-    line: &str,
+    line: &Frame,
     proc: &WarmAcpProcess,
     manifest: &AgentManifest,
     request: &AgentTurnRequest,
@@ -1387,17 +1512,46 @@ async fn handle_acp_line(
     permission_gate: &Arc<dyn PermissionGate>,
     question_gate: &Arc<dyn QuestionGate>,
     watchdog: &ActivityWatchdog,
+    cancel: &CancellationToken,
     acc: &mut TurnAccumulator,
-) {
-    for ev in parse_protocol_line(line) {
+) -> Result<(), Failure> {
+    if let Some(session_id) = line
+        .get("params")
+        .and_then(|p| p.get("sessionId"))
+        .and_then(Value::as_str)
+    {
+        if Some(session_id) != acc.native_session_id.as_deref() {
+            reject_server_request(&proc.rpc, line)?;
+            return Ok(());
+        }
+    }
+    let events = parse_json_object(line);
+    if line.contains_key("id")
+        && !events.iter().any(|ev| {
+            matches!(
+                ev,
+                ParsedProtocolEvent::PermissionRequest {
+                    rpc_id: Some(_),
+                    ..
+                } | ParsedProtocolEvent::QuestionRequest {
+                    rpc_id: Some(_),
+                    ..
+                }
+            )
+        })
+    {
+        reject_server_request(&proc.rpc, line)?;
+        return Ok(());
+    }
+    for ev in events {
         match ev {
             ParsedProtocolEvent::TextDelta { text, .. } => {
                 acc.answer_text.push_str(&text);
-                emit_event(event_tx, AgentRuntimeEvent::TextDelta { delta: text });
+                emit_event(event_tx, AgentRuntimeEvent::TextDelta { delta: text }).await;
             }
             ParsedProtocolEvent::ReasoningDelta { text, .. } => {
                 acc.reasoning_text.push_str(&text);
-                emit_event(event_tx, AgentRuntimeEvent::ReasoningDelta { delta: text });
+                emit_event(event_tx, AgentRuntimeEvent::ReasoningDelta { delta: text }).await;
             }
             ParsedProtocolEvent::ToolStarted {
                 call_id,
@@ -1408,7 +1562,8 @@ async fn handle_acp_line(
                 emit_event(
                     event_tx,
                     AgentRuntimeEvent::ToolCallStarted { tool_call: rec },
-                );
+                )
+                .await;
             }
             ParsedProtocolEvent::ToolOutputDelta {
                 call_id,
@@ -1423,7 +1578,8 @@ async fn handle_acp_line(
                         delta: text,
                         stream,
                     },
-                );
+                )
+                .await;
             }
             ParsedProtocolEvent::ToolCompleted {
                 call_id,
@@ -1453,15 +1609,16 @@ async fn handle_acp_line(
                         files_modified,
                         command_run,
                     },
-                );
+                )
+                .await;
             }
             ParsedProtocolEvent::PlanUpdated { plan_items } => {
                 acc.plan_items = plan_items.clone();
-                emit_event(event_tx, AgentRuntimeEvent::PlanUpdated { plan_items });
+                emit_event(event_tx, AgentRuntimeEvent::PlanUpdated { plan_items }).await;
             }
             ParsedProtocolEvent::Usage { usage } => {
                 acc.usage = Some(usage.clone());
-                emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage });
+                emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage }).await;
             }
             ParsedProtocolEvent::PermissionRequest {
                 rpc_id,
@@ -1482,20 +1639,23 @@ async fn handle_acp_line(
                     detail,
                     options: options.clone(),
                 };
-                let decision = evaluate_permission(
-                    request.execution_mode,
-                    permission_gate.as_ref(),
-                    prompt,
-                    watchdog,
-                )
-                .await;
-                let result_payload = format_acp_permission_response(&options, decision);
+                let decision = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    decision = evaluate_permission(request.execution_mode, permission_gate.as_ref(), prompt, watchdog) => Some(decision),
+                };
+                let result_payload = match decision {
+                    Some(d) if !cancel.is_cancelled() => {
+                        format_acp_permission_response(&options, d)
+                    }
+                    _ => json!({"outcome":{"outcome":"cancelled"}}),
+                };
                 if let Some(id) = rpc_id {
-                    proc.send_json(&json!({
+                    proc.rpc.send(&json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": result_payload,
-                    }));
+                    }))?;
                 }
             }
             ParsedProtocolEvent::QuestionRequest {
@@ -1517,7 +1677,11 @@ async fn handle_acp_line(
                     allow_free_text,
                     detail,
                 };
-                let answer = evaluate_question(question_gate.as_ref(), q_prompt, watchdog).await;
+                let answer = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    answer = evaluate_question(question_gate.as_ref(), q_prompt, watchdog) => answer,
+                };
                 let result_payload = match answer {
                     Some(ans) => json!({
                         "outcome": "answered",
@@ -1530,11 +1694,11 @@ async fn handle_acp_line(
                     }),
                 };
                 if let Some(id) = rpc_id {
-                    proc.send_json(&json!({
+                    proc.rpc.send(&json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": result_payload,
-                    }));
+                    }))?;
                 }
             }
             ParsedProtocolEvent::RateLimited { message, reset_at } => {
@@ -1542,7 +1706,8 @@ async fn handle_acp_line(
                 emit_event(
                     event_tx,
                     AgentRuntimeEvent::RateLimited { message, reset_at },
-                );
+                )
+                .await;
             }
             ParsedProtocolEvent::Error { message } => {
                 acc.error_message = Some(message);
@@ -1554,7 +1719,8 @@ async fn handle_acp_line(
                     AgentRuntimeEvent::SessionReady {
                         native_session_id: session_ref,
                     },
-                );
+                )
+                .await;
             }
             ParsedProtocolEvent::FinalAnswer { text, usage, .. } => {
                 if !text.is_empty() {
@@ -1562,9 +1728,10 @@ async fn handle_acp_line(
                 }
                 if let Some(u) = usage {
                     acc.usage = Some(u.clone());
-                    emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage: u });
+                    emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage: u }).await;
                 }
             }
         }
     }
+    Ok(())
 }

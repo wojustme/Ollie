@@ -1,10 +1,13 @@
 //! Protocol core abstractions, gates, cancellation, activity watchdog, and runners.
 
 pub mod acp;
+mod attachments;
 pub mod claude;
 pub mod codex;
 pub mod normalizer;
+mod rpc;
 pub mod stdio;
+mod transport;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -44,6 +47,9 @@ pub enum AgentError {
     Process(#[from] ProcessError),
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// The requested session is definitively unavailable. No prompt has been sent.
+    #[error("native session unavailable: {0}")]
+    ResumeUnavailable(String),
     #[error("turn timed out after {0:?} of inactivity")]
     IdleTimeout(Duration),
     #[error("turn cancelled by user")]
@@ -60,6 +66,7 @@ pub enum AgentError {
 pub enum AgentRuntimeEvent {
     #[serde(rename_all = "camelCase")]
     SessionReady { native_session_id: String },
+    AttachmentNotice { message: String },
     #[serde(rename_all = "camelCase")]
     TextDelta { delta: String },
     #[serde(rename_all = "camelCase")]
@@ -95,8 +102,24 @@ pub enum AgentRuntimeEvent {
     },
 }
 
-/// Unbounded channel sender used to stream `AgentRuntimeEvent` frames to the host engine.
-pub type AgentEventCallback = mpsc::UnboundedSender<AgentRuntimeEvent>;
+/// Space for control messages is independent of streamed text and tool output.
+pub(crate) const STEER_CAPACITY: usize = 16;
+
+pub struct SteerRequest {
+    pub note: String,
+    pub ack: tokio::sync::oneshot::Sender<Result<(), String>>,
+    pub detached: bool,
+}
+
+impl SteerRequest {
+    /// A confirmed command may expire while an approval is waiting for input.
+    fn expired(&self) -> bool {
+        !self.detached && self.ack.is_closed()
+    }
+}
+
+/// Bounded channel sender used to stream `AgentRuntimeEvent` frames to the host engine.
+pub type AgentEventCallback = mpsc::Sender<AgentRuntimeEvent>;
 
 /// Semantic classification of an ACP permission option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +128,7 @@ pub enum ApprovalOptionKind {
     AllowOnce,
     AllowAlways,
     Deny,
+    RejectAlways,
     Other,
 }
 
@@ -149,6 +173,12 @@ pub struct QuestionPrompt {
 #[async_trait]
 pub trait PermissionGate: Send + Sync {
     async fn request_approval(&self, prompt: ApprovalPrompt) -> ApprovalDecision;
+
+    /// Expanding the sandbox needs a dedicated, explicit user decision. Ordinary
+    /// auto-approval policies and non-interactive hosts must never opt into it.
+    async fn request_turn_permissions(&self, _prompt: ApprovalPrompt) -> ApprovalDecision {
+        ApprovalDecision::Deny
+    }
 }
 
 /// Host-provided interactive question gate (`AskUserQuestion` / `requestUserInput`).
@@ -272,6 +302,21 @@ pub struct AgentTurnRequest {
 }
 
 impl AgentTurnRequest {
+    pub(crate) fn is_peer_review(&self) -> bool {
+        self.context_blocks.iter().any(|b| b.kind == "peer_review")
+    }
+
+    /// Fork and the first subsequent turn must resolve the same account home and CLI environment.
+    fn sanitized_env(&self, manifest: &crate::manifest::AgentManifest) -> BTreeMap<String, String> {
+        crate::manifest::build_sanitized_env(
+            manifest,
+            &crate::manifest::current_host_env(),
+            self.account.as_ref(),
+            self.api_key_secret.as_deref(),
+            Some(&self.extra_env),
+        )
+    }
+
     /// Creates a request with sensible defaults (15-minute idle watchdog, supervised mode).
     pub fn new(
         thread_id: impl Into<String>,
@@ -804,7 +849,8 @@ pub fn build_prompt_with_context(
     if !prompt.trim().is_empty() {
         sections.push(prompt.to_string());
     } else if !attachments.is_empty() {
-        sections.push("Please inspect the attached files listed in <ollie_attachments>.".to_string());
+        sections
+            .push("Please inspect the attached files listed in <ollie_attachments>.".to_string());
     } else {
         sections.push(prompt.to_string());
     }
@@ -1022,6 +1068,6 @@ pub fn extract_usage_from_value(val: &Value) -> Option<TokenUsage> {
 }
 
 /// Emits an event to the channel if the receiver is still open.
-pub fn emit_event(tx: &AgentEventCallback, event: AgentRuntimeEvent) {
-    let _ = tx.send(event);
+pub async fn emit_event(tx: &AgentEventCallback, event: AgentRuntimeEvent) {
+    let _ = tx.send(event).await;
 }

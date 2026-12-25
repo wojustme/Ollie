@@ -9,7 +9,7 @@ use crate::{WorkspaceError, WorkspaceResult};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 #[cfg(windows)]
@@ -40,6 +40,19 @@ fn build_git_command(cwd: Option<&Path>, args: &[&str], opts: &GitRunOptions<'_>
         cmd.current_dir(dir);
     }
     cmd.args(args);
+    // A desktop client launched from a shell may inherit another repository's
+    // environment. Always resolve Git state from the requested working tree.
+    for var in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        cmd.env_remove(var);
+    }
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GCM_INTERACTIVE", "never");
     cmd.env("LC_ALL", "C");
@@ -64,6 +77,59 @@ fn build_git_command(cwd: Option<&Path>, args: &[&str], opts: &GitRunOptions<'_>
     }
 
     cmd
+}
+
+/// Limit patch bytes in the pipe, before materializing a potentially enormous
+/// stdout string. Drain errors concurrently so warnings can't block the child.
+pub(crate) async fn read_patch(
+    cwd: &Path,
+    args: &[&str],
+    limit: usize,
+) -> WorkspaceResult<(String, bool)> {
+    let opts = GitRunOptions {
+        optional_locks_zero: true,
+        ..GitRunOptions::default()
+    };
+    let mut child = build_git_command(Some(cwd), args, &opts)
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child.stdout.take().expect("Git stdout is piped");
+    let mut stderr = child.stderr.take().expect("Git stderr is piped");
+    let mut bytes = Vec::new();
+    let mut errors = Vec::new();
+    let drain = async {
+        let mut buffer = [0u8; 8192];
+        loop {
+            let read = stderr.read(&mut buffer).await?;
+            if read == 0 {
+                return Ok::<_, std::io::Error>(());
+            }
+            if errors.len() < 16384 {
+                errors.extend_from_slice(&buffer[..read]);
+            }
+        }
+    };
+    let read = async {
+        stdout
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > limit {
+            let _ = child.start_kill();
+        }
+        child.wait().await
+    };
+    let (status, ()) = tokio::try_join!(read, drain)?;
+    let truncated = bytes.len() > limit;
+    if !status.success() && !truncated {
+        return Err(WorkspaceError::GitCommandFailed {
+            args: args.join(" "),
+            exit_code: status.code(),
+            stderr: String::from_utf8_lossy(&errors).trim().to_owned(),
+        });
+    }
+    bytes.truncate(limit);
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
 
 /// Execute `git` with explicit arguments and custom options.
@@ -200,7 +266,8 @@ pub async fn current_branch(repo_root: impl AsRef<Path>) -> WorkspaceResult<Opti
     if !is_git_repo(repo_root).await {
         return Ok(None);
     }
-    let out = run_git_allow_failure(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+    let out =
+        run_git_allow_failure(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
     if out.success {
         let name = out.stdout.trim();
         if !name.is_empty() {
@@ -227,7 +294,12 @@ pub async fn detect_default_branch(repo_root: impl AsRef<Path>) -> WorkspaceResu
     // 1. Check origin/HEAD symbolic ref
     let origin_head = run_git_allow_failure(
         repo_root,
-        &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
     )
     .await?;
     if origin_head.success {
@@ -244,11 +316,9 @@ pub async fn detect_default_branch(repo_root: impl AsRef<Path>) -> WorkspaceResu
     // 2. Prefer local `main` then `master`
     for candidate in ["main", "master"] {
         let ref_path = format!("refs/heads/{candidate}");
-        let check = run_git_allow_failure(
-            repo_root,
-            &["show-ref", "--verify", "--quiet", &ref_path],
-        )
-        .await?;
+        let check =
+            run_git_allow_failure(repo_root, &["show-ref", "--verify", "--quiet", &ref_path])
+                .await?;
         if check.success {
             return Ok(Some(candidate.to_string()));
         }
@@ -262,7 +332,12 @@ pub async fn detect_default_branch(repo_root: impl AsRef<Path>) -> WorkspaceResu
     // 4. First local branch in refs/heads
     let refs = run_git_allow_failure(
         repo_root,
-        &["for-each-ref", "--count=1", "--format=%(refname:short)", "refs/heads"],
+        &[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname:short)",
+            "refs/heads",
+        ],
     )
     .await?;
     if refs.success {
@@ -281,7 +356,8 @@ pub async fn current_head_sha(repo_root: impl AsRef<Path>) -> WorkspaceResult<Op
     if !is_git_repo(repo_root).await {
         return Ok(None);
     }
-    let out = run_git_allow_failure(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
+    let out =
+        run_git_allow_failure(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
     if out.success {
         let sha = out.stdout.trim();
         if !sha.is_empty() {

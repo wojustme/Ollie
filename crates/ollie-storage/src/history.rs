@@ -1,0 +1,210 @@
+//! Indexed projections for history, handoff and durable per-agent session cursors.
+use super::*;
+
+#[derive(Debug, Clone)]
+pub struct SessionBinding {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub agent_id: String,
+    pub session_id: String,
+    pub account_id: Option<String>,
+    pub workspace_root: String,
+    pub epoch: i64,
+    pub instructions: Option<String>,
+}
+
+impl OllieStore {
+    pub fn bind_session(&self, b: &SessionBinding) -> OllieResult<()> {
+        self.conn.lock().execute(
+            "INSERT OR REPLACE INTO session_bindings
+             (thread_id, turn_id, agent_id, session_id, account_id, workspace_root, epoch, instructions)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![b.thread_id,b.turn_id,b.agent_id,b.session_id,b.account_id,b.workspace_root,b.epoch,b.instructions],
+        ).map_err(storage_err)?;
+        Ok(())
+    }
+
+    /// Return a session only when it covers the exact tip, with no pending reviews.
+    pub fn latest_session(&self, thread_id: &str) -> OllieResult<Option<SessionBinding>> {
+        Ok(self
+            .session_cursor(thread_id, None, 0)?
+            .map(|(binding, _)| binding))
+    }
+
+    /// Resume across a short handoff only if the CLI has not received another
+    /// writing prompt since this cursor. An interrupted turn may have changed
+    /// remote state and is never safe to resume. Reviews have independent IDs.
+    pub fn session_cursor(
+        &self,
+        thread_id: &str,
+        agent_id: Option<&str>,
+        max_gap: i64,
+    ) -> OllieResult<Option<(SessionBinding, i64)>> {
+        self.conn.lock().query_row(
+            "WITH tip AS (SELECT MAX(seq) AS seq FROM turns WHERE thread_id=?1)
+             SELECT b.turn_id,b.agent_id,b.session_id,b.account_id,b.workspace_root,b.epoch,b.instructions,tip.seq-t.seq
+             FROM session_bindings b JOIN turns t ON t.turn_id=b.turn_id
+             JOIN threads th ON th.thread_id=b.thread_id CROSS JOIN tip
+             WHERE b.thread_id=?1 AND (?2 IS NULL OR b.agent_id=?2)
+               AND t.thread_id=b.thread_id AND t.agent_id=b.agent_id
+               AND t.status='completed' AND t.review_of_seq IS NULL AND th.history_epoch=b.epoch
+               AND tip.seq-t.seq BETWEEN 0 AND ?3
+               AND ((t.seq=tip.seq AND th.native_session_id=b.session_id AND th.native_session_agent_id=b.agent_id)
+                    OR (t.seq<tip.seq AND NOT EXISTS(
+                        SELECT 1 FROM turns u WHERE u.thread_id=b.thread_id AND u.seq>t.seq
+                        AND u.review_of_seq IS NULL AND (u.agent_id=b.agent_id OR u.status!='completed'))))
+               AND (th.active_model_id IS NOT NULL OR t.model_id IS NULL)
+               AND (th.reasoning_effort IS NOT NULL OR t.reasoning_effort IS NULL)
+               AND (th.inference_speed IS NOT NULL OR t.inference_speed IS NULL)",
+            params![thread_id,agent_id,max_gap], |r| Ok((SessionBinding {
+                thread_id:thread_id.into(),turn_id:r.get(0)?,agent_id:r.get(1)?,
+                session_id:r.get(2)?,account_id:r.get(3)?,workspace_root:r.get(4)?,epoch:r.get(5)?,instructions:r.get(6)?
+            },r.get(7)?))
+        ).optional().map_err(storage_err)
+    }
+
+    /// Reviews run in separate sessions. An agent's own review does not mean
+    /// its writing session already received the preceding conversation.
+    pub fn handoff_from_agent(
+        &self,
+        thread_id: &str,
+        recipient: &str,
+    ) -> OllieResult<Option<String>> {
+        let previous: Option<String> = self
+            .conn
+            .lock()
+            .query_row(
+                "SELECT agent_id FROM turns WHERE thread_id=?1 AND status='completed'
+                 AND (review_of_seq IS NULL OR agent_id<>?2) ORDER BY seq DESC LIMIT 1",
+                params![thread_id, recipient],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        Ok(previous.filter(|id| id != recipient))
+    }
+
+    pub fn writer_at_or_before(&self, thread_id: &str, seq: i64) -> OllieResult<Option<i64>> {
+        self.conn.lock().query_row(
+            "SELECT MAX(seq) FROM turns WHERE thread_id=?1 AND seq<=?2 AND review_of_seq IS NULL",
+            params![thread_id,seq], |r| r.get(0)
+        ).map_err(storage_err)
+    }
+
+    pub fn list_snapshot_seqs(&self, thread_id: &str) -> OllieResult<Vec<i64>> {
+        let conn = self.conn.lock();
+        let mut stmt=conn.prepare_cached(
+            "SELECT seq FROM turns WHERE thread_id=?1 AND pre_snapshot_ref IS NOT NULL AND post_snapshot_ref IS NOT NULL ORDER BY seq"
+        ).map_err(storage_err)?;
+        let rows = stmt
+            .query_map([thread_id], |r| r.get(0))
+            .map_err(storage_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)
+    }
+
+    pub fn turn_at(&self, thread_id: &str, seq: i64) -> OllieResult<TurnRecord> {
+        self.list_turns_page(thread_id, Some(seq.saturating_add(1)), 1)?
+            .pop()
+            .filter(|turn| turn.seq == seq)
+            .ok_or_else(|| OllieError::NotFound(format!("turn #{seq}")))
+    }
+
+    pub fn list_turns_page(
+        &self,
+        thread_id: &str,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> OllieResult<Vec<TurnRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt=conn.prepare_cached(
+            "SELECT turn_id, thread_id, seq, agent_id, model_id, reasoning_effort, execution_mode,
+                    prompt, attachments_json, steering_notes_json, assistant_text, reasoning_text,
+                    tool_calls_json, plan_items_json, status, error_message, pre_snapshot_ref,
+                    post_snapshot_ref, footprint_json, usage_json, context_mode, started_at, completed_at,
+                    inference_speed, review_of_seq, handoff_from_agent_id FROM turns WHERE thread_id=?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3"
+        ).map_err(storage_err)?;
+        let mut rows = stmt
+            .query_map(
+                params![
+                    thread_id,
+                    before_seq.unwrap_or(i64::MAX),
+                    limit.clamp(1, 200)
+                ],
+                map_turn_row,
+            )
+            .map_err(storage_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage_err)?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub fn snapshot_refs(
+        &self,
+        thread_id: &str,
+        seq: i64,
+    ) -> OllieResult<Option<(Option<String>, Option<String>)>> {
+        self.conn.lock().query_row("SELECT pre_snapshot_ref,post_snapshot_ref FROM turns WHERE thread_id=?1 AND seq=?2",
+            params![thread_id,seq],|r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(storage_err)
+    }
+
+    /// No tool payloads, reasoning or large assistant bodies are decoded for cold history.
+    pub fn cold_history(&self, thread_id: &str, through: i64, after: i64) -> OllieResult<String> {
+        let conn = self.conn.lock();
+        let mut stmt=conn.prepare(
+          "SELECT seq, substr(prompt,1,120), substr(assistant_text,1,180),
+                  CASE WHEN json_valid(footprint_json) THEN substr(json_extract(footprint_json,'$.filesModified'),1,240) END
+           FROM turns WHERE thread_id=?1 AND seq<=?2 AND seq>?3 ORDER BY seq DESC LIMIT 32"
+        ).map_err(storage_err)?;
+        let mut lines = stmt
+            .query_map(params![thread_id, through, after], |r| {
+                let (seq, prompt, reply, files): (i64, String, String, Option<String>) =
+                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+                Ok(
+                    format!("#{seq} {prompt} → {reply} {}", files.unwrap_or_default())
+                        .replace(['\r', '\n'], " "),
+                )
+            })
+            .map_err(storage_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage_err)?;
+        lines.reverse();
+        Ok(lines.join("\n"))
+    }
+
+    pub fn earlier_steering(
+        &self,
+        thread_id: &str,
+        through: i64,
+    ) -> OllieResult<Vec<(i64, Vec<String>)>> {
+        let conn = self.conn.lock();
+        let mut stmt=conn.prepare("SELECT seq,steering_notes_json FROM turns WHERE thread_id=?1 AND seq<=?2 AND steering_notes_json!='[]' ORDER BY seq").map_err(storage_err)?;
+        let mut notes = Vec::new();
+        let mut rows = stmt
+            .query(params![thread_id, through])
+            .map_err(storage_err)?;
+        while let Some(row) = rows.next().map_err(storage_err)? {
+            let raw: String = row.get(1).map_err(storage_err)?;
+            notes.push((
+                row.get(0).map_err(storage_err)?,
+                serde_json::from_str(&raw)?,
+            ));
+        }
+        Ok(notes)
+    }
+
+    pub fn append_steering(&self, turn_id: &str, note: &str) -> OllieResult<()> {
+        self.conn.lock().execute(
+            "UPDATE turns SET steering_notes_json=json_insert(steering_notes_json,'$[#]',?2) WHERE turn_id=?1",
+            params![turn_id,note]).map_err(storage_err)?;
+        Ok(())
+    }
+
+    pub fn mark_interrupted(&self, thread_id: &str) -> OllieResult<()> {
+        self.conn.lock().execute(
+            "UPDATE turns SET status='cancelled',completed_at=?2,error_message='Interrupted by application exit'
+             WHERE thread_id=?1 AND status IN ('running','pending')",params![thread_id,now_rfc3339()]
+        ).map_err(storage_err)?;
+        Ok(())
+    }
+}

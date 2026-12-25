@@ -2418,9 +2418,10 @@ dependencies = [
 
 [[package]]
 name = "ollie-agents"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "dirs 6.0.0",
  "hex",
@@ -2433,13 +2434,14 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+ "url",
  "uuid",
  "which",
 ]
 
 [[package]]
 name = "ollie-core"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -2453,10 +2455,33 @@ dependencies = [
 
 [[package]]
 name = "ollie-desktop"
-version = "1.0.1"
+version = "1.1.0"
+dependencies = [
+ "ollie-agents",
+ "ollie-core",
+ "ollie-engine",
+ "ollie-storage",
+ "ollie-workspace",
+ "parking_lot",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-notification",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "ollie-engine"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "core-foundation 0.10.1",
  "dirs 6.0.0",
  "keyring",
  "ollie-agents",
@@ -2464,23 +2489,17 @@ dependencies = [
  "ollie-storage",
  "ollie-workspace",
  "parking_lot",
- "serde",
  "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-notification",
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "which",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "ollie-storage"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "ollie-core",
  "parking_lot",
@@ -2492,7 +2511,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-workspace"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "hex",
  "ollie-core",

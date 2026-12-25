@@ -442,6 +442,9 @@ fn format_hot_turn(turn: &TurnRecord) -> String {
         turn.seq, turn.agent_id, turn.status
     ));
     out.push_str(&format!("**User:** {}\n", turn.prompt.trim()));
+    if let Some(metadata) = crate::attachments::handoff_metadata(&turn.attachments) {
+        out.push_str(&format!("**Attachments:** {metadata}\n"));
+    }
 
     if !turn.steering_notes.is_empty() {
         for note in &turn.steering_notes {
@@ -899,6 +902,8 @@ mod tests {
 
     fn make_turn(seq: i64, agent_id: &str, prompt: &str, assistant: &str) -> TurnRecord {
         TurnRecord {
+            review_of_seq: None,
+            handoff_from_agent_id: None,
             turn_id: format!("turn_{seq}"),
             thread_id: "thr_1".to_string(),
             seq,

@@ -1,6 +1,7 @@
 //! Core domain types, errors, cross-platform paths, dual-mode context compaction,
 //! and BYOS account selection for Ollie Desktop.
 
+pub mod attachments;
 pub mod byos;
 pub mod context;
 pub mod error;

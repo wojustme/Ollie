@@ -18,6 +18,9 @@ import { formatRelativeTime, formatTokens, useI18n } from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
 import type { ThreadRecord } from "../ipc/types";
 import { AgentIcon } from "../components/AgentBadge";
+import { getAgentMeta } from "../utils/agents";
+
+const sidebarWidth = (width: number) => Math.max(220, Math.min(420, Math.round(width)));
 
 export const Sidebar: React.FC = () => {
   const { t, locale } = useI18n();
@@ -26,6 +29,7 @@ export const Sidebar: React.FC = () => {
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
   const pendingApprovals = useStoreSelector((s) => s.pendingApprovals);
   const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
+  const preparingThreads = useStoreSelector((s) => s.preparingThreads);
   const savedWidth = useStoreSelector((s) => s.settings.sidebarWidth);
   const isPreviewMode = useStoreSelector((s) => s.isPreviewMode);
   const activeTab = useStoreSelector((s) => s.activeTab);
@@ -35,21 +39,13 @@ export const Sidebar: React.FC = () => {
     [doctorItems]
   );
 
-  const [width, setWidth] = useState(savedWidth || 276);
-  const [dragging, setDragging] = useState(false);
+  const width = sidebarWidth(savedWidth || 280);
+  const sidebar = useRef<HTMLElement>(null);
+  const drag = useRef<{ pointerId: number; offset: number } | null>(null);
   const [collapsedProjects, setCollapsedProjects] = useState<
     Record<string, boolean>
   >({});
   const [showArchived, setShowArchived] = useState(false);
-  const widthRef = useRef(width);
-  widthRef.current = width;
-
-  // Keep local width synced if bootstrap loads persisted width
-  React.useEffect(() => {
-    if (!dragging && savedWidth && savedWidth >= 220 && savedWidth <= 440) {
-      setWidth(savedWidth);
-    }
-  }, [savedWidth, dragging]);
 
   const pendingCountByThread = useMemo(() => {
     const map: Record<string, number> = {};
@@ -86,30 +82,28 @@ export const Sidebar: React.FC = () => {
   }, [threads]);
 
   const handlePointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
+    if (drag.current || ev.button !== 0 || !ev.isPrimary) return;
     ev.preventDefault();
-    const target = ev.currentTarget;
-    target.setPointerCapture(ev.pointerId);
-    setDragging(true);
-    const startX = ev.clientX;
-    const startWidth = widthRef.current;
+    ev.currentTarget.setPointerCapture(ev.pointerId);
+    drag.current = { pointerId: ev.pointerId, offset: width - ev.clientX };
+  };
 
-    const onMove = (moveEv: PointerEvent) => {
-      const next = Math.min(
-        420,
-        Math.max(220, Math.round(startWidth + (moveEv.clientX - startX)))
-      );
-      setWidth(next);
-    };
+  // Resize the pane directly without rendering the whole thread list on every
+  // pointer move. The release position is authoritative, even on a quick drag.
+  const resize = (ev: React.PointerEvent<HTMLDivElement>) => {
+    if (drag.current?.pointerId !== ev.pointerId || !sidebar.current) return;
+    const next = sidebarWidth(ev.clientX + drag.current.offset);
+    sidebar.current.style.width = `${next}px`;
+    if (ev.type === "pointerup") {
+      drag.current = null;
+      if (next !== width) void storeActions.updateSettings({ sidebarWidth: next });
+    }
+  };
 
-    const onUp = () => {
-      setDragging(false);
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      void storeActions.updateSettings({ sidebarWidth: widthRef.current });
-    };
-
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+  const cancelResize = (ev: React.PointerEvent<HTMLDivElement>) => {
+    if (drag.current?.pointerId !== ev.pointerId) return;
+    drag.current = null;
+    if (sidebar.current) sidebar.current.style.width = `${width}px`;
   };
 
   const handleCreateDefaultThread = async (projectId?: string) => {
@@ -128,6 +122,7 @@ export const Sidebar: React.FC = () => {
     const isActive = thread.threadId === activeThreadId;
     const gateCount = pendingCountByThread[thread.threadId] ?? 0;
     const totalTokens = thread.totalInputTokens + thread.totalOutputTokens;
+    const preparing = preparingThreads[thread.threadId];
 
     return (
       <div
@@ -152,13 +147,21 @@ export const Sidebar: React.FC = () => {
             {thread.status === "running" && (
               <span className="status-dot running" title={t("runningLabel")} />
             )}
+            {preparing && thread.status !== "running" && (
+              <span
+                className="status-dot awaiting"
+                title={preparing.kind === "review"
+                  ? t("reviewQueued", { agent: getAgentMeta(preparing.agentId).name, seq: preparing.turnSeq })
+                  : t("preparingTurn")}
+              />
+            )}
             {(gateCount > 0 ||
               thread.status === "awaiting_approval" ||
               thread.status === "awaiting_question") && (
               <span className="status-dot awaiting" title={t("tabApprovals")} />
             )}
             {thread.status === "error" && <span className="status-dot error" />}
-            <span className="thread-item-title">{thread.title}</span>
+            <span className="thread-item-title" title={thread.title}>{thread.title}</span>
             {thread.pinned && (
               <Pin
                 size={11}
@@ -228,7 +231,7 @@ export const Sidebar: React.FC = () => {
   };
 
   return (
-    <aside className="sidebar" style={{ width }}>
+    <aside ref={sidebar} className="sidebar" style={{ width }}>
       <div className="sidebar-top">
         <div className="sidebar-brand-row">
           <div className="brand-mark">
@@ -427,8 +430,12 @@ export const Sidebar: React.FC = () => {
       </div>
 
       <div
-        className={`sidebar-resizer${dragging ? " dragging" : ""}`}
+        className="sidebar-resizer"
         onPointerDown={handlePointerDown}
+        onPointerMove={resize}
+        onPointerUp={resize}
+        onPointerCancel={cancelResize}
+        onLostPointerCapture={cancelResize}
       />
     </aside>
   );

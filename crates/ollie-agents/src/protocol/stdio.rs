@@ -1,11 +1,12 @@
 //! Generic line-delimited stdio and DeepSeek Harness (`dsh --profile headless --json`) runner
 //! with flexible NDJSON and plain-text fallback parsing, Fail-Closed approvals, and watchdog.
 
+use super::{transport, SteerRequest};
 use ollie_core::{AgentExecutionMode, AgentProtocolKind, ApprovalDecision};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::manifest::{build_sanitized_env, current_host_env, AgentManifest};
@@ -128,7 +129,7 @@ pub async fn run_stdio_turn(
     permission_gate: Arc<dyn PermissionGate>,
     question_gate: Arc<dyn QuestionGate>,
     cancel_token: CancellationToken,
-    mut steer_rx: mpsc::UnboundedReceiver<String>,
+    mut steer_rx: mpsc::Receiver<SteerRequest>,
 ) -> Result<AgentTurnOutcome, AgentError> {
     let binary = manifest
         .binary()
@@ -161,7 +162,7 @@ pub async fn run_stdio_turn(
     );
 
     let mut child = spawn_agent_process(binary, &args, &request.workspace_root, &env)?;
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| AgentError::Protocol("missing stdio child stdin".to_string()))?;
@@ -181,36 +182,10 @@ pub async fn run_stdio_turn(
     );
     let compiled_prompt_len = compiled_prompt.len();
 
-    // Write prompt to stdin. For generic-stdio we close stdin (EOF) so simple one-shot
-    // CLIs read to EOF and proceed; for DSH headless we write the prompt line and keep stdin
-    // open for interactive permission_response frames.
-    let _ = stdin.write_all(compiled_prompt.as_bytes()).await;
-    let _ = stdin.write_all(b"\n").await;
-    let _ = stdin.flush().await;
-
-    let stdin_opt = if is_dsh {
-        Some(stdin)
-    } else {
-        drop(stdin);
-        None
-    };
-
-    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
-    let writer_handle = tokio::spawn(async move {
-        if let Some(mut s) = stdin_opt {
-            while let Some(line) = stdin_rx.recv().await {
-                if s.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-                if s.write_all(b"\n").await.is_err() {
-                    break;
-                }
-                if s.flush().await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
+    // Start draining stdout immediately. Generic CLIs need EOF after the first
+    // line; only DSH keeps the pipe open for interactive commands.
+    let (stdin_tx, writer_handle) = transport::spawn_writer(stdin, is_dsh);
+    transport::enqueue(&stdin_tx, compiled_prompt).map_err(AgentError::Protocol)?;
 
     let stderr_buf = Arc::new(Mutex::new(String::new()));
     let stderr_clone = stderr_buf.clone();
@@ -232,7 +207,7 @@ pub async fn run_stdio_turn(
     let mut cancelled = false;
     let mut timed_out = false;
 
-    loop {
+    'turn: loop {
         tokio::select! {
             biased;
 
@@ -241,13 +216,20 @@ pub async fn run_stdio_turn(
                 break;
             }
 
-            maybe_steer = steer_rx.recv() => {
-                if let Some(note) = maybe_steer {
-                    if !note.trim().is_empty() && is_dsh {
-                        watchdog.touch();
-                        let _ = stdin_tx.send(note);
-                    }
-                }
+            _ = stdin_tx.closed(), if is_dsh => {
+                acc.error_message = Some("DSH stdin closed unexpectedly".into());
+                break;
+            }
+
+            Some(control) = steer_rx.recv() => {
+                if control.expired() { continue; }
+                let result = if is_dsh {
+                    watchdog.touch();
+                    transport::enqueue(&stdin_tx, control.note)
+                } else {
+                    Err("One-shot stdio does not support steering".into())
+                };
+                let _ = control.ack.send(result);
             }
 
             line_res = stdout_lines.next_line() => {
@@ -264,18 +246,18 @@ pub async fn run_stdio_turn(
                                         AgentRuntimeEvent::SessionReady {
                                             native_session_id: session_ref,
                                         },
-                                    );
+                                    ).await;
                                 }
                                 ParsedProtocolEvent::TextDelta { text, .. } => {
                                     acc.answer_text.push_str(&text);
-                                    emit_event(event_tx, AgentRuntimeEvent::TextDelta { delta: text });
+                                    emit_event(event_tx, AgentRuntimeEvent::TextDelta { delta: text }).await;
                                 }
                                 ParsedProtocolEvent::ReasoningDelta { text, .. } => {
                                     acc.reasoning_text.push_str(&text);
                                     emit_event(
                                         event_tx,
                                         AgentRuntimeEvent::ReasoningDelta { delta: text },
-                                    );
+                                    ).await;
                                 }
                                 ParsedProtocolEvent::ToolStarted {
                                     call_id,
@@ -286,7 +268,7 @@ pub async fn run_stdio_turn(
                                     emit_event(
                                         event_tx,
                                         AgentRuntimeEvent::ToolCallStarted { tool_call: rec },
-                                    );
+                                    ).await;
                                 }
                                 ParsedProtocolEvent::ToolOutputDelta {
                                     call_id,
@@ -301,7 +283,7 @@ pub async fn run_stdio_turn(
                                             delta: text,
                                             stream,
                                         },
-                                    );
+                                    ).await;
                                 }
                                 ParsedProtocolEvent::ToolCompleted {
                                     call_id,
@@ -331,18 +313,18 @@ pub async fn run_stdio_turn(
                                             files_modified,
                                             command_run,
                                         },
-                                    );
+                                    ).await;
                                 }
                                 ParsedProtocolEvent::PlanUpdated { plan_items } => {
                                     acc.plan_items = plan_items.clone();
                                     emit_event(
                                         event_tx,
                                         AgentRuntimeEvent::PlanUpdated { plan_items },
-                                    );
+                                    ).await;
                                 }
                                 ParsedProtocolEvent::Usage { usage } => {
                                     acc.usage = Some(usage.clone());
-                                    emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage });
+                                    emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage }).await;
                                 }
                                 ParsedProtocolEvent::PermissionRequest {
                                     request_id,
@@ -378,8 +360,9 @@ pub async fn run_stdio_turn(
                                         decision,
                                         None,
                                     );
-                                    if let Ok(serialized) = serde_json::to_string(&resp) {
-                                        let _ = stdin_tx.send(serialized);
+                                    if let Err(err) = transport::enqueue(&stdin_tx, resp.to_string()) {
+                                        acc.error_message = Some(err);
+                                        break 'turn;
                                     }
                                 }
                                 ParsedProtocolEvent::QuestionRequest {
@@ -412,8 +395,9 @@ pub async fn run_stdio_turn(
                                         "request_id": request_id,
                                         "answer": answer,
                                     });
-                                    if let Ok(serialized) = serde_json::to_string(&resp) {
-                                        let _ = stdin_tx.send(serialized);
+                                    if let Err(err) = transport::enqueue(&stdin_tx, resp.to_string()) {
+                                        acc.error_message = Some(err);
+                                        break 'turn;
                                     }
                                 }
                                 ParsedProtocolEvent::FinalAnswer {
@@ -428,7 +412,7 @@ pub async fn run_stdio_turn(
                                             AgentRuntimeEvent::SessionReady {
                                                 native_session_id: sid,
                                             },
-                                        );
+                                        ).await;
                                     }
                                     if !text.is_empty() {
                                         acc.final_answer_override = Some(text);
@@ -438,7 +422,7 @@ pub async fn run_stdio_turn(
                                         emit_event(
                                             event_tx,
                                             AgentRuntimeEvent::UsageUpdated { usage: u },
-                                        );
+                                        ).await;
                                     }
                                     saw_final = true;
                                 }
@@ -447,7 +431,7 @@ pub async fn run_stdio_turn(
                                     emit_event(
                                         event_tx,
                                         AgentRuntimeEvent::RateLimited { message, reset_at },
-                                    );
+                                    ).await;
                                     saw_final = true;
                                 }
                                 ParsedProtocolEvent::Error { message } => {
@@ -476,7 +460,7 @@ pub async fn run_stdio_turn(
     drop(stdin_tx);
     writer_handle.abort();
 
-    if cancelled || timed_out {
+    if cancelled || timed_out || acc.error_message.is_some() {
         terminate_child(&mut child).await;
     }
 
@@ -520,7 +504,8 @@ pub async fn run_stdio_turn(
                 message: stderr_tail.clone(),
                 reset_at: None,
             },
-        );
+        )
+        .await;
         return Ok(acc.into_outcome(
             TurnOutcomeStatus::RateLimited,
             Some(stderr_tail),

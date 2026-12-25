@@ -3,30 +3,40 @@
 **高性能纯 Rust 原生多智能体编程桌面客户端（macOS & Windows 11）**  
 **High-Performance Native Multi-Agent Coding Desktop Client for macOS & Windows 11**
 
-Ollie Desktop v1.0 采用 **Tauri v2 + 纯 Rust 内置引擎 + 轻量 React 19 / Vite 前端** 从零构建。每个平台编译为单一原生二进制应用——**零内置运行时开销、零本地监听服务**，直接通过 Tauri 进程内 IPC 驱动嵌入式 SQLite、Git Worktree 隔离、零拷贝隐藏引用快照与多 CLI 编程智能体运行时。
+Ollie Desktop 使用 **Tauri v2、Rust 进程内引擎和 React 19**，通过系统 WebView 显示界面，调用本地安装的 Git 和智能体 CLI。支持 macOS 13.5 及以上版本的 Intel 和 Apple Silicon，以及 Windows 11 x64。
 
-Built from scratch on **Tauri v2 + pure Rust in-process engine + React 19 / Vite**, Ollie ships as a single native binary per platform—**zero sidecar runtime, zero local server**—running embedded SQLite WAL/FTS5, Git worktree isolation, zero-copy hidden-ref snapshots, and an async Tokio multi-agent runtime directly inside the desktop host.
+Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebView. It connects to locally installed Git and agent CLIs without a local HTTP server or bundled Node.js runtime.
 
 ---
 
 ## 核心特性 / Key Features
 
 - **纯 Rust 零 Sidecar 架构 / Pure-Rust Zero-Sidecar Architecture**  
-  无独立后台进程、无外部运行环境依赖；前端通过 29 个强类型 Tauri IPC 命令与单一 `ollie://event` 事件通道直连内核，辅以 `useSyncExternalStore` 细粒度订阅与 `requestAnimationFrame` 60fps 流式合帧。
+  前端通过 Tauri IPC 和 `ollie://event` 连接独立的 `ollie-engine` 模块。聊天与 Arena 每次读取 40 轮，采用虚拟滚动和增量 Markdown 渲染。
+- **MacBook 性能设置 / Performance modes**
+  默认均衡模式可同时运行 2 个任务，在 Mac 使用电池时自动采用节能限制。节能模式运行 1 个任务，精简动画、缩小补丁缓存并在下次清理时释放空闲 CLI。高性能模式最多运行 4 个任务，窗口在前台时会提前探测已启用且已安装的 Codex 和 Antigravity 模型。在 Diff 中停留后还会预读下一份补丁。窗口失焦时，流式文本和工具输出合并为每秒约 4 次刷新，审批和终态仍即时处理。
 - **内置 4 大 CLI 编程智能体 + 自定义扩展 / 4 Built-in CLI Agents + Custom ACP/Stdio**  
-  原生适配 **Codex** (`codex app-server` 热进程池)、**Claude Code** (`stream-json` 双向控制流)、**Antigravity** (`agy acp`)、**DeepSeek Harness** (`dsh --profile acp`)，并支持注册任意自定义 ACP v1 或 Stdio CLI 智能体；内置并行 **Agent Doctor**（<300ms 检测本地安装状态、版本与模型目录）。
-- **Git Worktree 隔离与零拷贝隐藏引用快照 / Isolated Git Worktrees & Zero-Copy Hidden-Ref Snapshots**  
-  支持按线程自动创建隔离分支与 Worktree（`ollie/<short_id>`）；每轮对话前后通过临时 `GIT_INDEX_FILE` 将完整工作区写入 `refs/ollie/threads/<id>/turns/<seq>/{pre,post}`，**绝不污染用户真实的 `.git/index`、暂存区或 `HEAD`**。内置每轮/实时 Diff 查看器、一键精准回滚（Revert）与分支合入（Land Worktree）。
+  原生适配 **Codex** (`codex app-server` 热进程池)、**Claude Code** (`stream-json` 双向控制流)、**Antigravity** (`agy acp`)、**DeepSeek Harness** (`dsh --profile acp`)，并支持注册任意自定义 ACP v1 或 Stdio CLI 智能体。**Agent Doctor** 并行检查安装状态和版本，默认按需加载模型列表。
+- **Git Worktree 隔离与快照 / Isolated Git Worktrees & Hidden-Ref Snapshots**
+  每个工作树复用加锁的私有 Git 索引。快照与回滚保留用户的暂存区，回滚前另存 `refs/ollie/rescue/<commit>`。Diff 首次打开会同时读取文件统计和所选文件的补丁。
 - **双模上下文引擎 / Dual-Mode Context Engine**  
-  同一智能体且历史未失效时自动走 **Native Resume**（零重放开销）；跨智能体切换、Fork 或 Revert 后自动编译 **Replay Folded** 三温区上下文（Cold 检查点摘要 + Warm 代码块规则折叠 + Hot 近期完整对话与受保护的 Steering 指令）。
+  Codex 与 Antigravity 分别保存原生会话。切换回来时，绑定有效且间隔不超过 10 轮，补充期间的可见对话和审查意见。会话失效、回滚或间隔过长时，使用本地摘要和近期对话恢复。
 - **四级安全执行模式与 Fail-Closed 审批 / 4-Tier Execution Modes & Fail-Closed Gates**  
-  统一提供 `Plan` < `Supervised` < `Accept Edits` < `Auto` 四级权限，支持项目级上限锁定（`max_execution_mode`）；工具权限审批与 `QuestionGate` 提问均采用 Fail-Closed 阻塞机制，并支持运行中实时 Steering 纠偏。
+  统一提供 `Plan` < `Supervised` < `Accept Edits` < `Auto` 四级权限，支持项目级上限锁定（`max_execution_mode`）；工具权限审批与 `QuestionGate` 提问均采用 Fail-Closed 阻塞机制，并支持运行中实时 Steering 纠偏。Codex 申请额外文件或网络权限时，须在审批卡上明确允许，仅在当前轮生效。Plan 和独立审查会拒绝此类申请。
 - **BYOS 多账号池与系统钥匙串 / BYOS Multi-Account Pool & OS Keychain**  
   按智能体隔离账号配置目录（`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`GEMINI_CLI_HOME`、`DSH_HOME`），不覆盖系统 `HOME`/`USERPROFILE`；可选 API Key 托管于 macOS Keychain / Windows Credential Manager，支持优先级轮询与 HTTP 429 自动冷却切换。
 - **原生桌面体验 / Native Desktop Experience**  
   嵌入式 SQLite WAL + FTS5 秒级全文检索（`Cmd/Ctrl+Shift+F`）、命令面板（`Cmd/Ctrl+K`）、Arena 双线程同屏对比、防休眠（Keep-Awake）、一键外部 IDE 打开与 Finder/Explorer 定位、暖羊皮纸浅色 / 深墨暗色主题，以及完整中英双语界面。
 
 ---
+
+## Codex 与 Antigravity 协作
+
+- **交接**。在同一会话切换智能体，发送前会标明上下文来源。切换时清空上一智能体的模型、推理强度和速度选项。
+- **审查**。发送前点「自动审查」，本轮成功后由另一套 CLI 额外调用一次模型。开关默认关闭，每次发送单独选择。也可从已完成的编写轮发起手动审查。审查会在独立临时目录运行，接收该轮请求、追加说明、回答和可用的限长补丁。原始附件、工具日志及其他轮次不会随审查请求发出。请在启用前确认这些内容适合共享给另一家服务商。
+- **分叉**。最新编写轮与远端会话匹配时使用原生 Fork。编写后如果只有独立审查，最多可跨过 10 轮审查，子会话首次续聊时会补上审查意见。选择更早的轮次或 CLI 不支持时，从所选范围重建对话。隔离工作树从对应快照恢复文件，共享目录继续使用现有文件。
+- **附件**。可在输入框粘贴图片、从访达拖入文件，或用「+」选择附件。同一会话切换智能体时会保留草稿和附件，退出应用后未发送的草稿不会恢复。Codex 可接收本地图片和文本。Antigravity 根据 ACP 握手结果接收图片、音频和嵌入文本。最多 8 个文件，单个不超过 8 MiB，总量不超过 12 MiB。无法直接发送的格式或超出内联预算的文本会改用本地路径并提示，CLI 需要有权读取该路径。
+- **跨服务共享**。交接和审查可包含附件名、类型及大小，不自动转发原件。如果先前的提问、回答或代码补丁引用了附件内容，相应文字仍可能被另一套 CLI 看到。
 
 ## 平台支持 / Supported Platforms
 
@@ -67,7 +77,11 @@ pnpm dev
 # 构建当前平台的原生安装包 / Build native desktop bundle for current OS
 pnpm tauri:build
 
-# 运行全量检查（TypeScript 类型检查 + Vite 构建 + Rust 全工作区测试）/ Full local check
+# 在 macOS 上构建 Intel 版本 / Build the Intel app on macOS
+rustup target add x86_64-apple-darwin
+MACOSX_DEPLOYMENT_TARGET=13.5 pnpm run tauri:build --bundles app --target x86_64-apple-darwin
+
+# 运行全量检查（TypeScript 类型检查 + 前端测试 + Vite 构建 + Rust 全工作区测试）/ Full local check
 pnpm run check
 ```
 
@@ -77,6 +91,20 @@ Rust 侧完整静态检查与测试：
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+### CLI 协议兼容性
+
+执行 `uv run scripts/check-cli.py`，从本机 Codex 导出协议 Schema 并校验 Ollie 发出的测试请求，同时检查 Antigravity ACP 版本及能力声明。无需发送模型任务。详见[已验证版本和 CI 配置](docs/cli-compatibility.md)。
+
+### 本机真实 CLI 验证
+
+在 macOS 上安装并登录 `codex` 和 `agy` 后，可显式运行以下测试。测试通过 Ollie 引擎调用两套 CLI，使用临时 Git 仓库、独立 SQLite 数据库和合成附件。图片和语音样本由 Swift、`say` 和 `afconvert` 生成。测试会消耗模型额度，CLI 可能在自己的历史记录中保留测试对话。常规测试不会触发这些请求。
+
+```bash
+OLLIE_LIVE_TEST=1 cargo test --locked -p ollie-engine live_tests -- --ignored --nocapture --test-threads=1
+```
+
+用 `live_handoff`、`live_review_fork` 或 `live_media` 替换 `live_tests` 可分别验证双向交接、自动审查后原生分叉、附件识别和跨 CLI 文件名交接。分叉测试会退出空闲 CLI 进程，再验证子会话能恢复原生上下文，且新增文件只出现在子工作树。
 
 ---
 
@@ -90,12 +118,13 @@ Ollie 使用 GitHub Actions（[.github/workflows/release-desktop.yml](.github/wo
    - [src-tauri/tauri.conf.json](src-tauri/tauri.conf.json) (`version`)
 2. 创建并推送对应标签 / Tag and push the release:
    ```bash
-   git tag v1.0.0
-   git push origin v1.0.0
+   tag="v$(node -p 'require("./package.json").version')"
+   git tag "$tag"
+   git push origin "$tag"
    ```
 3. `Release Desktop` 工作流会自动校验版本号一致性，并在原生 Runner 上并行产出：
-   - `Ollie_<version>_macos_aarch64.dmg`（`macos-15`，支持 Apple 签名/公证 Secrets，未配置时自动使用 ad-hoc `-` 签名）
-   - `Ollie_<version>_macos_x64.dmg`（`macos-15`，交叉编译 `x86_64-apple-darwin`）
+   - `Ollie_<version>_macos_aarch64.dmg`（`macos-15-intel`，交叉编译，支持 Apple 签名/公证 Secrets，未配置时自动使用 ad-hoc `-` 签名）
+   - `Ollie_<version>_macos_x64.dmg`（`macos-15-intel`，原生编译）
    - `Ollie_<version>_windows_x64-setup.exe`（`windows-latest`，NSIS 安装包）
    - `SHA256SUMS.txt` 并自动发布至对应 GitHub Release。
 
@@ -104,6 +133,7 @@ Ollie 使用 GitHub Actions（[.github/workflows/release-desktop.yml](.github/wo
 ## 文档 / Documentation
 
 - [架构与性能设计文档 / Architecture Guide](docs/architecture.md)
+- [macOS 原生性能压测与采样 / Native performance tests](docs/performance.md)
 - [Tauri v2 IPC 命令与事件契约 / IPC Contract](docs/ipc-contract.md)
 
 ## License

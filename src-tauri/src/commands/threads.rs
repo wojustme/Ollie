@@ -7,6 +7,7 @@ use ollie_core::{
     UpdateThreadInput,
 };
 use std::sync::Arc;
+use tauri::ipc::{InvokeBody, Request};
 use tauri::State;
 
 #[tauri::command]
@@ -18,11 +19,15 @@ pub fn create_thread(
 }
 
 #[tauri::command]
-pub fn update_thread(
+pub async fn update_thread(
     engine: State<'_, Arc<OllieEngine>>,
     input: UpdateThreadInput,
 ) -> Result<ThreadRecord, String> {
-    engine.update_thread(input).map_err(err_to_string)
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.update_thread(input))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err_to_string)
 }
 
 #[tauri::command]
@@ -30,22 +35,26 @@ pub async fn delete_thread(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
 ) -> Result<(), String> {
-    engine.delete_thread(&thread_id).await.map_err(err_to_string)
+    engine
+        .delete_thread(&thread_id)
+        .await
+        .map_err(err_to_string)
 }
 
 #[tauri::command]
-pub fn fork_thread(
+pub async fn fork_thread(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
     through_seq: Option<i64>,
 ) -> Result<ThreadRecord, String> {
     engine
         .fork_thread(&thread_id, through_seq)
+        .await
         .map_err(err_to_string)
 }
 
 #[tauri::command]
-pub fn list_turns(
+pub async fn list_turns(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
 ) -> Result<Vec<TurnRecord>, String> {
@@ -53,40 +62,115 @@ pub fn list_turns(
 }
 
 #[tauri::command]
+pub async fn list_snapshot_seqs(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+) -> Result<Vec<i64>, String> {
+    engine.list_snapshot_seqs(&thread_id).map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn list_turns_page(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    before_seq: Option<i64>,
+    limit: Option<usize>,
+) -> Result<Vec<TurnRecord>, String> {
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || {
+        engine.list_turns_page(&thread_id, before_seq, limit.unwrap_or(40))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err_to_string)
+}
+
+#[tauri::command]
 pub async fn send_message(
     engine: State<'_, Arc<OllieEngine>>,
     input: SendMessageInput,
 ) -> Result<TurnRecord, String> {
-    engine.inner().send_message(input).await.map_err(err_to_string)
+    engine
+        .inner()
+        .send_message(input)
+        .await
+        .map_err(err_to_string)
 }
 
 #[tauri::command]
-pub fn steer_turn(
+pub async fn review_turn(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    turn_seq: i64,
+) -> Result<TurnRecord, String> {
+    engine
+        .inner()
+        .review_turn(&thread_id, turn_seq)
+        .await
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn steer_turn(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
     note: String,
 ) -> Result<(), String> {
-    engine.steer_turn(&thread_id, note).map_err(err_to_string)
+    engine
+        .steer_turn(&thread_id, note)
+        .await
+        .map_err(err_to_string)
 }
 
 #[tauri::command]
-pub fn cancel_turn(
-    engine: State<'_, Arc<OllieEngine>>,
-    thread_id: String,
-) -> Result<(), String> {
+pub fn cancel_turn(engine: State<'_, Arc<OllieEngine>>, thread_id: String) -> Result<(), String> {
     engine.cancel_turn(&thread_id).map_err(err_to_string)
 }
 
 #[tauri::command]
-pub fn stage_attachment(
+pub async fn stage_attachment(
     engine: State<'_, Arc<OllieEngine>>,
     source_path: String,
 ) -> Result<AttachmentRef, String> {
-    engine.stage_attachment(&source_path).map_err(err_to_string)
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.stage_attachment(&source_path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err_to_string)
 }
 
 #[tauri::command]
-pub fn search_threads(
+pub async fn stage_attachment_bytes(
+    engine: State<'_, Arc<OllieEngine>>,
+    request: Request<'_>,
+) -> Result<AttachmentRef, String> {
+    let InvokeBody::Raw(data) = request.body() else {
+        return Err("Expected a binary attachment".into());
+    };
+    // Reject oversized input before taking ownership for the blocking task.
+    if data.len() as u64 > ollie_core::attachments::MAX_FILE_BYTES {
+        return Err("Each attachment may be at most 8 MiB".into());
+    }
+    let encoded = request
+        .headers()
+        .get("x-ollie-filename")
+        .and_then(|value| value.to_str().ok())
+        .filter(|name| name.len() <= 3 * 1024)
+        .ok_or("Missing or invalid attachment name")?;
+    let name = percent_encoding::percent_decode_str(encoded)
+        .decode_utf8()
+        .map_err(|_| "Invalid attachment name")?
+        .into_owned();
+    let engine = Arc::clone(engine.inner());
+    let data = data.clone();
+    tokio::task::spawn_blocking(move || engine.stage_attachment_bytes(&name, &data))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn search_threads(
     engine: State<'_, Arc<OllieEngine>>,
     query: String,
     limit: Option<usize>,

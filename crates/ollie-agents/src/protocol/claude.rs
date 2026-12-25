@@ -3,6 +3,7 @@
 //! with Fail-Closed `control_request` (`can_use_tool`) & `AskUserQuestion` handling,
 //! warm process reuse, and streaming event normalization.
 
+use super::{transport, SteerRequest};
 use ollie_core::{AgentExecutionMode, AgentModelDescriptor, ApprovalDecision};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -229,14 +230,14 @@ fn trim_utf8_tail(buf: &mut String, max_bytes: usize) {
 struct WarmClaudeState {
     signature: String,
     applied_perm_mode: Option<&'static str>,
-    active_turn_tx: Option<mpsc::UnboundedSender<String>>,
+    active_turn_tx: Option<mpsc::Sender<String>>,
     last_used: Instant,
     busy: bool,
     closed: bool,
 }
 
 struct WarmClaudeProcess {
-    stdin_tx: mpsc::UnboundedSender<String>,
+    stdin_tx: mpsc::Sender<String>,
     stderr_buf: Arc<Mutex<String>>,
     state: Arc<Mutex<WarmClaudeState>>,
     child: tokio::sync::Mutex<Child>,
@@ -266,7 +267,7 @@ impl WarmClaudeProcess {
             .take()
             .ok_or_else(|| AgentError::Protocol("missing Claude child stderr".to_string()))?;
 
-        let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
+        let (stdin_tx, writer_handle) = transport::spawn_writer(stdin, true);
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let state = Arc::new(Mutex::new(WarmClaudeState {
             signature,
@@ -276,21 +277,6 @@ impl WarmClaudeProcess {
             busy: false,
             closed: false,
         }));
-
-        let writer_handle = tokio::spawn(async move {
-            let mut stdin = stdin;
-            while let Some(line) = stdin_rx.recv().await {
-                if stdin.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-                if stdin.write_all(b"\n").await.is_err() {
-                    break;
-                }
-                if stdin.flush().await.is_err() {
-                    break;
-                }
-            }
-        });
 
         let stderr_clone = stderr_buf.clone();
         let stderr_handle = tokio::spawn(async move {
@@ -311,7 +297,7 @@ impl WarmClaudeProcess {
             while let Ok(Some(line)) = reader.next_line().await {
                 let turn_tx = state_clone.lock().active_turn_tx.clone();
                 if let Some(tx) = turn_tx {
-                    let _ = tx.send(line);
+                    let _ = tx.send(line).await;
                 }
             }
             let mut st = state_clone.lock();
@@ -332,10 +318,13 @@ impl WarmClaudeProcess {
         !self.state.lock().closed
     }
 
-    fn send_frame(&self, frame: &Value) {
-        if let Ok(serialized) = serde_json::to_string(frame) {
-            let _ = self.stdin_tx.send(serialized);
+    async fn send_frame(&self, frame: &Value) -> Result<(), AgentError> {
+        if let Err(message) = transport::enqueue(&self.stdin_tx, frame.to_string()) {
+            // A missing permission response or mode change makes reuse unsafe.
+            self.dispose().await;
+            return Err(AgentError::Protocol(message));
         }
+        Ok(())
     }
 
     async fn dispose(&self) {
@@ -391,14 +380,8 @@ impl ClaudeWarmPool {
             }
         }
         let old = guard.remove(key);
-        let fresh = WarmClaudeProcess::spawn(
-            binary,
-            args,
-            cwd,
-            env,
-            signature.to_string(),
-            perm_mode,
-        )?;
+        let fresh =
+            WarmClaudeProcess::spawn(binary, args, cwd, env, signature.to_string(), perm_mode)?;
         guard.insert(key.to_string(), fresh.clone());
         Ok((fresh, old, false))
     }
@@ -413,12 +396,29 @@ impl ClaudeWarmPool {
     }
 
     pub async fn sweep_idle(&self) {
+        self.sweep_idle_for(self.idle_ttl).await;
+    }
+
+    pub fn idle_since_times(&self) -> Vec<Instant> {
+        self.procs
+            .lock()
+            .values()
+            .filter_map(|proc| {
+                let st = proc.state.lock();
+                (!st.closed && !st.busy && Arc::strong_count(proc) == 1).then_some(st.last_used)
+            })
+            .collect()
+    }
+
+    pub async fn sweep_idle_for(&self, ttl: Duration) {
         let expired: Vec<Arc<WarmClaudeProcess>> = {
             let mut guard = self.procs.lock();
             let mut stale = Vec::new();
             for (k, proc) in guard.iter() {
                 let st = proc.state.lock();
-                if st.closed || (!st.busy && st.last_used.elapsed() >= self.idle_ttl) {
+                if st.closed
+                    || (!st.busy && Arc::strong_count(proc) == 1 && st.last_used.elapsed() >= ttl)
+                {
                     stale.push(k.clone());
                 }
             }
@@ -590,7 +590,7 @@ pub async fn run_claude_turn(
     permission_gate: Arc<dyn PermissionGate>,
     question_gate: Arc<dyn QuestionGate>,
     cancel_token: CancellationToken,
-    mut steer_rx: mpsc::UnboundedReceiver<String>,
+    mut steer_rx: mpsc::Receiver<SteerRequest>,
 ) -> Result<AgentTurnOutcome, AgentError> {
     let binary = manifest
         .binary()
@@ -641,7 +641,7 @@ pub async fn run_claude_turn(
         old.dispose().await;
     }
 
-    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
+    let (line_tx, mut line_rx) = mpsc::channel(transport::STDOUT_CAPACITY);
     {
         let mut st = proc.state.lock();
         st.busy = true;
@@ -653,7 +653,6 @@ pub async fn run_claude_turn(
     if reused {
         let prev_mode = proc.state.lock().applied_perm_mode;
         if prev_mode != perm_mode {
-            proc.state.lock().applied_perm_mode = perm_mode;
             proc.send_frame(&json!({
                 "type": "control_request",
                 "request_id": format!("ollie-mode-{}", &Uuid::new_v4().to_string()[..8]),
@@ -661,7 +660,9 @@ pub async fn run_claude_turn(
                     "subtype": "set_permission_mode",
                     "mode": perm_mode.unwrap_or("default"),
                 }
-            }));
+            }))
+            .await?;
+            proc.state.lock().applied_perm_mode = perm_mode;
         }
     }
 
@@ -679,7 +680,8 @@ pub async fn run_claude_turn(
             "role": "user",
             "content": compiled_prompt,
         }
-    }));
+    }))
+    .await?;
 
     let watchdog = ActivityWatchdog::new(request.idle_timeout);
     let mut acc = TurnAccumulator::default();
@@ -701,19 +703,21 @@ pub async fn run_claude_turn(
                 break;
             }
 
-            maybe_steer = steer_rx.recv() => {
-                if let Some(note) = maybe_steer {
-                    if !note.trim().is_empty() {
-                        watchdog.touch();
-                        proc.send_frame(&json!({
-                            "type": "user",
-                            "message": {
-                                "role": "user",
-                                "content": note,
-                            }
-                        }));
-                    }
-                }
+            _ = proc.stdin_tx.closed() => {
+                pool.remove_if_same(&pool_key, &proc);
+                proc.dispose().await;
+                return Err(AgentError::Protocol("Claude stdin closed unexpectedly".into()));
+            }
+
+            Some(control) = steer_rx.recv() => {
+                if control.expired() { continue; }
+                watchdog.touch();
+                let frame = json!({
+                    "type": "user",
+                    "message": { "role": "user", "content": control.note }
+                });
+                let result = transport::enqueue(&proc.stdin_tx, frame.to_string());
+                let _ = control.ack.send(result);
             }
 
             maybe_line = line_rx.recv() => {
@@ -731,7 +735,7 @@ pub async fn run_claude_turn(
                                         AgentRuntimeEvent::SessionReady {
                                             native_session_id: session_ref,
                                         },
-                                    );
+                                    ).await;
                                 }
                                 ParsedProtocolEvent::TextDelta {
                                     text,
@@ -746,7 +750,7 @@ pub async fn run_claude_turn(
                                         received_partial_text = true;
                                     }
                                     acc.answer_text.push_str(&text);
-                                    emit_event(event_tx, AgentRuntimeEvent::TextDelta { delta: text });
+                                    emit_event(event_tx, AgentRuntimeEvent::TextDelta { delta: text }).await;
                                 }
                                 ParsedProtocolEvent::ReasoningDelta {
                                     text,
@@ -764,7 +768,7 @@ pub async fn run_claude_turn(
                                     emit_event(
                                         event_tx,
                                         AgentRuntimeEvent::ReasoningDelta { delta: text },
-                                    );
+                                    ).await;
                                 }
                                 ParsedProtocolEvent::ToolStarted {
                                     call_id,
@@ -775,7 +779,7 @@ pub async fn run_claude_turn(
                                     emit_event(
                                         event_tx,
                                         AgentRuntimeEvent::ToolCallStarted { tool_call: rec },
-                                    );
+                                    ).await;
                                 }
                                 ParsedProtocolEvent::ToolOutputDelta {
                                     call_id,
@@ -790,7 +794,7 @@ pub async fn run_claude_turn(
                                             delta: text,
                                             stream,
                                         },
-                                    );
+                                    ).await;
                                 }
                                 ParsedProtocolEvent::ToolCompleted {
                                     call_id,
@@ -822,18 +826,18 @@ pub async fn run_claude_turn(
                                             files_modified,
                                             command_run,
                                         },
-                                    );
+                                    ).await;
                                 }
                                 ParsedProtocolEvent::PlanUpdated { plan_items } => {
                                     acc.plan_items = plan_items.clone();
                                     emit_event(
                                         event_tx,
                                         AgentRuntimeEvent::PlanUpdated { plan_items },
-                                    );
+                                    ).await;
                                 }
                                 ParsedProtocolEvent::Usage { usage } => {
                                     acc.usage = Some(usage.clone());
-                                    emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage });
+                                    emit_event(event_tx, AgentRuntimeEvent::UsageUpdated { usage }).await;
                                 }
                                 ParsedProtocolEvent::PermissionRequest {
                                     request_id,
@@ -869,7 +873,7 @@ pub async fn run_claude_turn(
                                         decision,
                                         None,
                                     );
-                                    proc.send_frame(&resp_frame);
+                                    proc.send_frame(&resp_frame).await?;
                                 }
                                 ParsedProtocolEvent::QuestionRequest {
                                     request_id,
@@ -901,14 +905,14 @@ pub async fn run_claude_turn(
                                         &detail,
                                         answer.as_deref(),
                                     );
-                                    proc.send_frame(&resp_frame);
+                                    proc.send_frame(&resp_frame).await?;
                                 }
                                 ParsedProtocolEvent::RateLimited { message, reset_at } => {
                                     acc.rate_limited = Some((message.clone(), reset_at.clone()));
                                     emit_event(
                                         event_tx,
                                         AgentRuntimeEvent::RateLimited { message, reset_at },
-                                    );
+                                    ).await;
                                     saw_terminal = true;
                                 }
                                 ParsedProtocolEvent::FinalAnswer {
@@ -924,7 +928,7 @@ pub async fn run_claude_turn(
                                                 AgentRuntimeEvent::SessionReady {
                                                     native_session_id: sid,
                                                 },
-                                            );
+                                            ).await;
                                         }
                                     }
                                     if !text.is_empty() {
@@ -935,7 +939,7 @@ pub async fn run_claude_turn(
                                         emit_event(
                                             event_tx,
                                             AgentRuntimeEvent::UsageUpdated { usage: u },
-                                        );
+                                        ).await;
                                     }
                                     saw_terminal = true;
                                 }
@@ -976,15 +980,6 @@ pub async fn run_claude_turn(
         st.last_used = Instant::now();
     }
 
-    let pool_clone = pool.clone();
-    let ttl = pool.idle_ttl;
-    if !ttl.is_zero() {
-        tokio::spawn(async move {
-            tokio::time::sleep(ttl).await;
-            pool_clone.sweep_idle().await;
-        });
-    }
-
     if cancelled {
         return Ok(acc.into_outcome(
             TurnOutcomeStatus::Cancelled,
@@ -1016,7 +1011,8 @@ pub async fn run_claude_turn(
                 message: stderr_tail.clone(),
                 reset_at: None,
             },
-        );
+        )
+        .await;
         return Ok(acc.into_outcome(
             TurnOutcomeStatus::RateLimited,
             Some(stderr_tail),

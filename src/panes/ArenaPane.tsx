@@ -7,12 +7,13 @@ import {
   EXECUTION_MODE_ORDER,
   formatModeLabel,
   getAgentMeta,
-  getModelsForAgent,
   getSelectableAgents,
   isDoctorReady,
   toAgentSelectOption,
 } from "../utils/agents";
 import { AgentBadge } from "../components/AgentBadge";
+import { AttachmentList } from "../components/AttachmentList";
+import { TurnList } from "../components/TurnList";
 import { MarkdownView } from "../components/MarkdownView";
 import { Select } from "../components/Select";
 
@@ -31,12 +32,15 @@ const ArenaThreadColumn: React.FC<{
   );
 
   const thread = threads.find((th) => th.threadId === threadId) ?? null;
+  const preparing = useStoreSelector((s) => threadId ? s.preparingThreads[threadId] : undefined);
+  const running = turns.at(-1)?.status === "running";
 
   useEffect(() => {
     if (threadId) void storeActions.loadTurns(threadId);
   }, [threadId]);
 
   const totalCost = useMemo(() => {
+    if (turns.length !== turns.at(-1)?.seq) return null;
     let sum = 0;
     let has = false;
     for (const turn of turns) {
@@ -75,6 +79,15 @@ const ArenaThreadColumn: React.FC<{
 
         {thread && (
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {running && (
+              <button
+                type="button"
+                className="btn btn-danger btn-xs"
+                onClick={() => void storeActions.cancelTurn(thread.threadId)}
+              >
+                {t("stop")}
+              </button>
+            )}
             <AgentBadge agentId={thread.activeAgentId} />
             <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
               {formatTokens(thread.totalInputTokens + thread.totalOutputTokens)}
@@ -99,49 +112,70 @@ const ArenaThreadColumn: React.FC<{
           <div className="empty-state">
             <p>{t("selectThread")}</p>
           </div>
+        ) : preparing && thread.status !== "running" ? (
+          <div className="empty-state">
+            <p role="status">
+              {preparing.kind === "review"
+                ? t("reviewQueued", { agent: getAgentMeta(preparing.agentId).name, seq: preparing.turnSeq })
+                : t("preparingTurn")}
+            </p>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void storeActions.cancelTurn(thread.threadId)}
+            >
+              {t("stop")}
+            </button>
+          </div>
         ) : turns.length === 0 ? (
           <div className="empty-state">
             <p>{t("emptyChatTitle")}</p>
           </div>
         ) : (
-          turns.map((turn) => (
-            <div key={turn.turnId} className="turn-block">
-              <div
-                style={{
-                  padding: "8px 11px",
-                  borderRadius: "var(--radius-sm)",
-                  background: "var(--bg-muted)",
-                  fontSize: 12.5,
-                  color: "var(--ink-primary)",
-                }}
-              >
-                <span className="mono" style={{ color: "var(--ink-muted)", marginRight: 6 }}>
-                  #{turn.seq}
-                </span>
-                {turn.prompt}
-              </div>
-              <div className="assistant-card">
-                <MarkdownView
-                  content={turn.assistantText}
-                  streaming={turn.status === "running"}
-                />
-                <div className="turn-meta-bar">
-                  <div className="turn-meta-left">
-                    <AgentBadge agentId={turn.agentId} />
-                    {turn.modelId && (
-                      <span className="badge badge-neutral mono">{turn.modelId}</span>
+          <TurnList
+            key={thread.threadId}
+            threadId={thread.threadId}
+            turns={turns}
+            renderTurn={(turn) => (
+              <div key={turn.turnId} className="turn-block">
+                <AttachmentList files={turn.attachments} agentId={turn.agentId} />
+                <div
+                  style={{
+                    padding: "8px 11px",
+                    borderRadius: "var(--radius-sm)",
+                    background: "var(--bg-muted)",
+                    fontSize: 12.5,
+                    color: "var(--ink-primary)",
+                  }}
+                >
+                  <span className="mono" style={{ color: "var(--ink-muted)", marginRight: 6 }}>
+                    #{turn.seq}
+                  </span>
+                  {turn.reviewOfSeq != null ? t("reviewOf", { seq: turn.reviewOfSeq }) : turn.prompt}
+                </div>
+                <div className="assistant-card">
+                  <MarkdownView
+                    content={turn.assistantText}
+                    streaming={turn.status === "running"}
+                  />
+                  <div className="turn-meta-bar">
+                    <div className="turn-meta-left">
+                      <AgentBadge agentId={turn.agentId} />
+                      {turn.modelId && (
+                        <span className="badge badge-neutral mono">{turn.modelId}</span>
+                      )}
+                    </div>
+                    {turn.usage && (
+                      <span className="mono">
+                        {formatTokens(turn.usage.inputTokens)}↓ /{" "}
+                        {formatTokens(turn.usage.outputTokens)}↑
+                      </span>
                     )}
                   </div>
-                  {turn.usage && (
-                    <span className="mono">
-                      {formatTokens(turn.usage.inputTokens)}↓ /{" "}
-                      {formatTokens(turn.usage.outputTokens)}↑
-                    </span>
-                  )}
                 </div>
               </div>
-            </div>
-          ))
+            )}
+          />
         )}
       </div>
     </div>
@@ -155,7 +189,6 @@ export const ArenaPane: React.FC = () => {
   const rightId = useStoreSelector((s) => s.arenaRightThreadId);
   const doctorItems = useStoreSelector((s) => s.doctorItems);
   const doctorLoading = useStoreSelector((s) => s.doctorLoading);
-  const discoveredModels = useStoreSelector((s) => s.discoveredModels);
   const customAgents = useStoreSelector((s) => s.customAgents);
   const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
 
@@ -228,18 +261,13 @@ export const ArenaPane: React.FC = () => {
 
     setLaunching(true);
     try {
-      const modelA =
-        getModelsForAgent(agentA, doctorItems, discoveredModels, agentOverrides)[0]?.id ?? null;
-      const modelB =
-        getModelsForAgent(agentB, doctorItems, discoveredModels, agentOverrides)[0]?.id ?? null;
-
       const [tA, tB] = await Promise.all([
         storeActions.createThread(
           {
             projectId: targetProject,
             title: `[Arena ${agentA}] ${text.slice(0, 32)}`,
             agentId: agentA,
-            modelId: modelA,
+            modelId: null,
             executionMode: mode,
           },
           false
@@ -249,7 +277,7 @@ export const ArenaPane: React.FC = () => {
             projectId: targetProject,
             title: `[Arena ${agentB}] ${text.slice(0, 32)}`,
             agentId: agentB,
-            modelId: modelB,
+            modelId: null,
             executionMode: mode,
           },
           false
@@ -258,23 +286,25 @@ export const ArenaPane: React.FC = () => {
 
       if (tA && tB) {
         storeActions.setArenaThreads(tA.threadId, tB.threadId);
-        await Promise.all([
+        const accepted = await Promise.all([
           storeActions.sendMessage({
             threadId: tA.threadId,
             prompt: text,
             agentId: agentA,
-            modelId: modelA,
+            modelId: null,
             executionMode: mode,
           }),
           storeActions.sendMessage({
             threadId: tB.threadId,
             prompt: text,
             agentId: agentB,
-            modelId: modelB,
+            modelId: null,
             executionMode: mode,
           }),
         ]);
-        setPrompt("");
+        if (accepted.every(Boolean)) {
+          setPrompt((current) => current === prompt ? "" : current);
+        }
       }
     } finally {
       setLaunching(false);

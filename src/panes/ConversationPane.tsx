@@ -16,19 +16,22 @@ import {
   GitFork,
   RotateCcw,
   FileDiff,
-  ArrowDown,
-  Paperclip,
+  ScanSearch,
   Compass,
   Sparkles,
   Plus,
 } from "lucide-react";
 import { formatCost, formatTokens, useI18n } from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
+import { historyActions, reviewerForTurn } from "../ipc/collaboration";
+import { getAgentMeta, isAgentEnabled, isAgentInstalled } from "../utils/agents";
 import type { ToolCallKind, ToolCallRecord, TurnRecord } from "../ipc/types";
 import { AgentBadge } from "../components/AgentBadge";
+import { AttachmentList } from "../components/AttachmentList";
 import { MarkdownView } from "../components/MarkdownView";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { QuestionCard } from "../components/QuestionCard";
+import { TurnList } from "../components/TurnList";
 import { Composer } from "../components/Composer";
 
 const EMPTY_TURNS: TurnRecord[] = [];
@@ -85,19 +88,46 @@ const ToolCallItem: React.FC<{ call: ToolCallRecord }> = React.memo(({ call }) =
 
 interface TurnViewProps {
   turn: TurnRecord;
+  busy: boolean;
+  canFork: boolean;
+  canRevert: boolean;
   onFork: (seq: number) => void;
   onRevert: (seq: number) => void;
   onViewDiff: (seq: number) => void;
 }
 
 const TurnView: React.FC<TurnViewProps> = React.memo(
-  ({ turn, onFork, onRevert, onViewDiff }) => {
+  ({ turn, busy, canFork, canRevert, onFork, onRevert, onViewDiff }) => {
     const { t } = useI18n();
     const isRunning = turn.status === "running" || turn.status === "pending";
     const [reasoningOpen, setReasoningOpen] = useState(
       isRunning && !turn.assistantText
     );
     const [confirmingRevert, setConfirmingRevert] = useState(false);
+    const [confirmingReview, setConfirmingReview] = useState(false);
+    const reviewPanel = useRef<HTMLDivElement>(null);
+    const reviewer = reviewerForTurn(turn);
+    const reviewerName = reviewer ? getAgentMeta(reviewer).name : "";
+    const reviewAvailable = useStoreSelector((s) => !!reviewer &&
+      isAgentInstalled(reviewer, s.doctorItems) && isAgentEnabled(reviewer, s.settings)
+    );
+    const reviewSeq = turn.reviewOfSeq;
+    const from = turn.handoffFromAgentId;
+
+    useEffect(() => {
+      if (busy) {
+        setConfirmingReview(false);
+        setConfirmingRevert(false);
+      }
+    }, [busy]);
+
+    useEffect(() => {
+      if (!confirmingReview) return;
+      const frame = requestAnimationFrame(() => {
+        reviewPanel.current?.scrollIntoView({ block: "nearest" });
+      });
+      return () => cancelAnimationFrame(frame);
+    }, [confirmingReview]);
 
     useEffect(() => {
       if (isRunning && turn.reasoningText && !turn.assistantText) {
@@ -106,24 +136,27 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     }, [isRunning, turn.reasoningText, turn.assistantText]);
 
     const costText = formatCost(turn.usage?.totalCostUsd);
-    const hasSnapshot = !!(turn.preSnapshotRef || turn.postSnapshotRef);
+    const hasSnapshot = !!(turn.preSnapshotRef && turn.postSnapshotRef);
 
     return (
       <article className="turn-block" data-turn-seq={turn.seq}>
         {/* User Prompt Bubble */}
         <div className="user-bubble-wrap">
-          {turn.attachments.length > 0 && (
-            <div className="attachment-row">
-              {turn.attachments.map((att) => (
-                <span key={att.attachmentId} className="attachment-chip">
-                  <Paperclip size={11} />
-                  <span>{att.name}</span>
-                </span>
-              ))}
-            </div>
+          <AttachmentList files={turn.attachments} agentId={turn.agentId} />
+          {reviewSeq != null ? (
+            <button
+              type="button"
+              className="btn btn-sm review-source"
+              title={t("sourceTurn", { seq: reviewSeq })}
+              onClick={() => storeActions.selectThread(turn.threadId, { turnSeq: reviewSeq })}
+            >
+              <ScanSearch size={13} />
+              {t("reviewOf", { seq: reviewSeq })}
+              <AgentBadge agentId={turn.agentId} />
+            </button>
+          ) : (
+            turn.prompt && <div className="user-bubble">{turn.prompt}</div>
           )}
-
-          <div className="user-bubble">{turn.prompt}</div>
 
           {turn.steeringNotes.length > 0 && (
             <div className="steering-pills">
@@ -218,16 +251,19 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                 #{turn.seq}
               </span>
               <AgentBadge agentId={turn.agentId} />
+              {from && (
+                <span className="badge badge-info">
+                  {t("handoffFrom", { agent: getAgentMeta(from).name })}
+                </span>
+              )}
               {turn.modelId && (
                 <span className="badge badge-neutral mono">{turn.modelId}</span>
               )}
-              <span
-                className={`badge ${turn.contextMode === "native_resume" ? "badge-ok" : "badge-info"}`}
-              >
-                {turn.contextMode === "native_resume"
-                  ? t("nativeResume")
-                  : t("replayFolded")}
-              </span>
+              {reviewSeq == null && (
+                <span className={`badge ${turn.contextMode === "native_resume" ? "badge-ok" : "badge-info"}`}>
+                  {turn.contextMode === "native_resume" ? t("nativeResume") : t("replayFolded")}
+                </span>
+              )}
               {turn.status === "cancelled" && (
                 <span className="badge badge-warn">{t("cancelledLabel")}</span>
               )}
@@ -255,17 +291,37 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                 </button>
               )}
 
+              {reviewer && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  title={t(reviewAvailable ? "reviewBy" : "reviewUnavailable", {
+                    agent: reviewerName, seq: turn.seq,
+                  })}
+                  aria-expanded={confirmingReview}
+                  disabled={busy || !reviewAvailable}
+                  onClick={() => {
+                    setConfirmingRevert(false);
+                    setConfirmingReview((value) => !value);
+                  }}
+                >
+                  <ScanSearch size={13} />
+                  {t("review")}
+                </button>
+              )}
+
               <button
                 type="button"
                 className="btn btn-ghost btn-xs"
                 onClick={() => onFork(turn.seq)}
-                title={t("forkFromTurn")}
+                disabled={busy || isRunning || !canFork}
+                title={t(canFork ? "forkDetail" : "snapshotUnavailable")}
               >
                 <GitFork size={12} />
                 <span>{t("forkFromTurn")}</span>
               </button>
 
-              {confirmingRevert ? (
+              {reviewSeq == null && (confirmingRevert && canRevert ? (
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                   <button
                     type="button"
@@ -289,16 +345,47 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                 <button
                   type="button"
                   className="btn btn-ghost btn-xs"
-                  disabled={isRunning}
-                  onClick={() => setConfirmingRevert(true)}
-                  title={t("revertToTurn")}
+                  disabled={busy || isRunning || !canRevert}
+                  onClick={() => {
+                    setConfirmingReview(false);
+                    setConfirmingRevert(true);
+                  }}
+                  title={t(canRevert ? "revertToTurn" : "snapshotUnavailable")}
                 >
                   <RotateCcw size={12} />
                   <span>{t("revertToTurn")}</span>
                 </button>
-              )}
+              ))}
             </div>
           </div>
+          {confirmingReview && reviewer && !busy && (
+            <div ref={reviewPanel} className="collaboration-note review-confirm">
+              <div>
+                <strong>{t("reviewBy", { agent: reviewerName, seq: turn.seq })}</strong>
+                <div>{t("reviewScope")}</div>
+              </div>
+              <div className="turn-meta-right">
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => setConfirmingReview(false)}
+                >
+                  {t("cancel")}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-xs"
+                  disabled={!reviewAvailable}
+                  onClick={() => {
+                    setConfirmingReview(false);
+                    void storeActions.reviewTurn(turn);
+                  }}
+                >
+                  {t("reviewStart")}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </article>
     );
@@ -308,7 +395,9 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
 export const ConversationPane: React.FC = () => {
   const { t } = useI18n();
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
-  const threads = useStoreSelector((s) => s.threads);
+  const thread = useStoreSelector((s) =>
+    s.threads.find((th) => th.threadId === s.activeThreadId)
+  );
   const projects = useStoreSelector((s) => s.projects);
   const turns = useStoreSelector((s) =>
     s.activeThreadId ? s.turnsByThread[s.activeThreadId] ?? EMPTY_TURNS : EMPTY_TURNS
@@ -316,8 +405,13 @@ export const ConversationPane: React.FC = () => {
   const pendingApprovals = useStoreSelector((s) => s.pendingApprovals);
   const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
   const scrollToTurnSeq = useStoreSelector((s) => s.scrollToTurnSeq);
+  const preparing = useStoreSelector((s) =>
+    !!s.activeThreadId && !!(s.preparingThreads[s.activeThreadId] || s.forkingThreads[s.activeThreadId])
+  );
+  const loaded = useStoreSelector((s) =>
+    s.activeThreadId ? s.loadedTurnThreads[s.activeThreadId] : undefined
+  );
 
-  const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
   const project = thread
     ? projects.find((p) => p.projectId === thread.projectId)
     : undefined;
@@ -338,58 +432,14 @@ export const ConversationPane: React.FC = () => {
     [pendingQuestions, activeThreadId]
   );
 
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const autoScrollRef = useRef(true);
-  const [showJumpBottom, setShowJumpBottom] = useState(false);
-
   const isTurnRunning = useMemo(() => {
     if (!thread) return false;
-    if (thread.status === "running") return true;
+    if (["running", "awaiting_approval", "awaiting_question"].includes(thread.status)) {
+      return true;
+    }
     const last = turns[turns.length - 1];
     return !!last && (last.status === "running" || last.status === "pending");
   }, [thread, turns]);
-
-  const scrollToBottom = useCallback((smooth = false) => {
-    const el = scrollRef.current;
-    if (!el) return;
-    el.scrollTo({
-      top: el.scrollHeight,
-      behavior: smooth ? "smooth" : "auto",
-    });
-    autoScrollRef.current = true;
-    setShowJumpBottom(false);
-  }, []);
-
-  const handleScroll = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const atBottom = distance < 64;
-    autoScrollRef.current = atBottom;
-    setShowJumpBottom(!atBottom);
-  }, []);
-
-  // Auto-scroll when turns update if user has not scrolled up
-  const lastTurn = turns[turns.length - 1];
-  const tailKey = `${turns.length}:${lastTurn?.assistantText.length ?? 0}:${lastTurn?.reasoningText.length ?? 0}:${lastTurn?.toolCalls.length ?? 0}:${threadApprovals.length}:${threadQuestions.length}`;
-
-  useEffect(() => {
-    if (autoScrollRef.current) {
-      scrollToBottom(false);
-    }
-  }, [tailKey, activeThreadId, scrollToBottom]);
-
-  // Jump to specific turn (e.g. from SearchModal)
-  useEffect(() => {
-    if (scrollToTurnSeq == null || !scrollRef.current) return;
-    const target = scrollRef.current.querySelector<HTMLElement>(
-      `[data-turn-seq="${scrollToTurnSeq}"]`
-    );
-    if (target) {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
-      storeActions.clearScrollTarget();
-    }
-  }, [scrollToTurnSeq, turns.length]);
 
   const handleFork = useCallback(
     (seq: number) => {
@@ -411,12 +461,43 @@ export const ConversationPane: React.FC = () => {
     storeActions.setActiveTab("diff", seq);
   }, []);
 
-  const jumpToTurn = (seq: number) => {
-    const target = scrollRef.current?.querySelector<HTMLElement>(
-      `[data-turn-seq="${seq}"]`
-    );
-    target?.scrollIntoView({ behavior: "smooth", block: "start" });
-  };
+  // Switching a CLI or model should not re-render the two virtualized lists
+  // or re-run their scroll effects. No thread settings affect history here.
+  const busy = preparing || isTurnRunning;
+  const worktreePath = thread?.worktreePath ?? null;
+  const history = useMemo(() => activeThreadId && turns.length ? (
+    <TurnList
+      key={activeThreadId}
+      threadId={activeThreadId}
+      turns={turns}
+      navigate
+      targetSeq={scrollToTurnSeq}
+      renderTurn={(turn) => (
+        <TurnView
+          key={turn.turnId}
+          turn={turn}
+          busy={busy}
+          {...historyActions(turn, turns, project, worktreePath)}
+          onFork={handleFork}
+          onRevert={handleRevert}
+          onViewDiff={handleViewDiff}
+        />
+      )}
+      footer={
+        <>
+          {threadApprovals.map((appr) => (
+            <ApprovalCard key={appr.approvalId} approval={appr} />
+          ))}
+          {threadQuestions.map((ques) => (
+            <QuestionCard key={ques.questionId} question={ques} />
+          ))}
+        </>
+      }
+    />
+  ) : null, [
+    activeThreadId, turns, scrollToTurnSeq, busy, project, worktreePath,
+    handleFork, handleRevert, handleViewDiff, threadApprovals, threadQuestions,
+  ]);
 
   if (!thread) {
     return (
@@ -449,72 +530,33 @@ export const ConversationPane: React.FC = () => {
   return (
     <div className="conversation-shell">
       <div className="conversation-body-wrap">
-        <div
-          ref={scrollRef}
-          className="conversation-scroll"
-          onScroll={handleScroll}
-        >
-          {turns.length === 0 ? (
-            <div className="empty-state" style={{ minHeight: "55vh" }}>
-              <div className="empty-state-icon">
-                <Sparkles size={22} />
-              </div>
-              <h3>{t("emptyChatTitle")}</h3>
-              <p>{t("emptyChatSubtitle")}</p>
-            </div>
-          ) : (
-            <div className="conversation-column">
-              {turns.map((turn) => (
-                <TurnView
-                  key={turn.turnId}
-                  turn={turn}
-                  onFork={handleFork}
-                  onRevert={handleRevert}
-                  onViewDiff={handleViewDiff}
-                />
-              ))}
-
-              {/* Inline Fail-Closed Approval & QuestionGate Cards */}
-              {threadApprovals.map((appr) => (
-                <ApprovalCard key={appr.approvalId} approval={appr} />
-              ))}
-              {threadQuestions.map((ques) => (
-                <QuestionCard key={ques.questionId} question={ques} />
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Turn Navigator Rail for multi-turn conversations */}
-        {turns.length >= 2 && (
-          <nav className="turn-nav-rail" aria-label="Turn Navigator">
-            {turns.map((turn) => (
+        {!loaded && turns.length === 0 ? (
+          <div className="empty-state">
+            {loaded === false ? (
               <button
-                key={turn.turnId}
                 type="button"
-                className={`turn-nav-dot${turn.status === "running" ? " running" : ""}`}
-                title={`#${turn.seq}: ${turn.prompt.slice(0, 60)}`}
-                onClick={() => jumpToTurn(turn.seq)}
+                className="btn btn-sm"
+                onClick={() => void storeActions.loadTurns(thread.threadId)}
               >
-                {turn.seq}
+                {t("retryLoad")}
               </button>
-            ))}
-          </nav>
-        )}
-
-        {showJumpBottom && (
-          <button
-            type="button"
-            className="jump-bottom-btn"
-            onClick={() => scrollToBottom(true)}
-          >
-            <ArrowDown size={13} />
-            <span>{t("jumpToBottom")}</span>
-          </button>
-        )}
+            ) : (
+              <p>{t("loadingHistory")}</p>
+            )}
+          </div>
+        ) : turns.length === 0 ? (
+          <div className="empty-state">
+            <div className="empty-state-icon">
+              <Sparkles size={22} />
+            </div>
+            <h3>{t("emptyChatTitle")}</h3>
+            <p>{t("emptyChatSubtitle")}</p>
+          </div>
+        ) : history}
       </div>
 
       <Composer
+        key={thread.threadId}
         thread={thread}
         project={project}
         isTurnRunning={isTurnRunning}

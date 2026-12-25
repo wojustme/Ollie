@@ -18,6 +18,8 @@ hex.workspace = true
 which.workspace = true
 async-trait.workspace = true
 dirs.workspace = true
+base64 = "0.23"
+url = "2"
 
 [dev-dependencies]
 tempfile.workspace = true

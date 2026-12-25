@@ -206,7 +206,10 @@ fn parse_jsonrpc_frame(
                 }]
             }
         }
-        "item/reasoning/delta" | "item/reasoning/summaryTextDelta" | "thinking/delta" => {
+        "item/reasoning/textDelta"
+        | "item/reasoning/delta"
+        | "item/reasoning/summaryTextDelta"
+        | "thinking/delta" => {
             let delta = str_field(params, "delta")
                 .or_else(|| str_field(params, "text"))
                 .unwrap_or_default();
@@ -301,6 +304,7 @@ fn parse_jsonrpc_frame(
             }
             Vec::new()
         }
+        "error" if params.get("willRetry").and_then(Value::as_bool) == Some(true) => Vec::new(),
         "error" => {
             let err_obj = params.get("error").and_then(Value::as_object);
             let msg = err_obj
@@ -320,7 +324,7 @@ fn parse_jsonrpc_frame(
             let total = params
                 .get("tokenUsage")
                 .and_then(Value::as_object)
-                .and_then(|tu| tu.get("total"))
+                .and_then(|tu| tu.get("last").or_else(|| tu.get("total")))
                 .or_else(|| params.get("usage"));
             total
                 .and_then(extract_usage_from_value)
@@ -546,7 +550,10 @@ fn parse_codex_item_completed(params: &serde_json::Map<String, Value>) -> Vec<Pa
         .and_then(Value::as_object)
         .and_then(|c| c.get("exitCode"))
         .and_then(Value::as_i64)
-        .or_else(|| item.and_then(|it| it.get("exitCode")).and_then(Value::as_i64));
+        .or_else(|| {
+            item.and_then(|it| it.get("exitCode"))
+                .and_then(Value::as_i64)
+        });
 
     let files_read = params
         .get("filesRead")
@@ -589,7 +596,9 @@ fn parse_codex_item_completed(params: &serde_json::Map<String, Value>) -> Vec<Pa
     let param_status = params.get("status").and_then(Value::as_str).unwrap_or("");
     let is_failed = matches!(item_status, "failed" | "declined")
         || matches!(param_status, "failed" | "error")
-        || item.and_then(|it| it.get("error")).is_some_and(|e| !e.is_null())
+        || item
+            .and_then(|it| it.get("error"))
+            .is_some_and(|e| !e.is_null())
         || params.get("isError").and_then(Value::as_bool) == Some(true)
         || exit_code.is_some_and(|c| c != 0);
 
@@ -639,8 +648,7 @@ fn parse_typed_frame(
         "content_block_start" => {
             if let Some(block) = obj.get("content_block").and_then(Value::as_object) {
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                    let tool_name =
-                        str_field(block, "name").unwrap_or_else(|| "tool".to_string());
+                    let tool_name = str_field(block, "name").unwrap_or_else(|| "tool".to_string());
                     let summary = block
                         .get("input")
                         .map(|inp| summarize_tool_input(&tool_name, inp))
@@ -682,10 +690,7 @@ fn parse_typed_frame(
             .map(|usage| vec![ParsedProtocolEvent::Usage { usage }])
             .unwrap_or_default(),
         "assistant" => {
-            let msg = obj
-                .get("message")
-                .and_then(Value::as_object)
-                .unwrap_or(obj);
+            let msg = obj.get("message").and_then(Value::as_object).unwrap_or(obj);
             let mut events = Vec::new();
             if let Some(content) = msg.get("content").and_then(Value::as_array) {
                 for block in content {
@@ -756,10 +761,7 @@ fn parse_typed_frame(
             events
         }
         "user" => {
-            let msg = obj
-                .get("message")
-                .and_then(Value::as_object)
-                .unwrap_or(obj);
+            let msg = obj.get("message").and_then(Value::as_object).unwrap_or(obj);
             let mut events = Vec::new();
             if let Some(content) = msg.get("content").and_then(Value::as_array) {
                 for block in content {
@@ -820,7 +822,10 @@ fn parse_typed_frame(
             }]
         }
         "tool_result" => {
-            let is_err = obj.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+            let is_err = obj
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
                 || obj.get("isError").and_then(Value::as_bool).unwrap_or(false)
                 || matches!(
                     obj.get("status").and_then(Value::as_str),
@@ -888,10 +893,7 @@ fn parse_typed_frame(
             usage: obj.get("usage").and_then(extract_usage_from_value),
         }],
         "control_request" | "permission_request" => {
-            let req = obj
-                .get("request")
-                .and_then(Value::as_object)
-                .unwrap_or(obj);
+            let req = obj.get("request").and_then(Value::as_object).unwrap_or(obj);
             let tool_name = str_field(req, "tool_name")
                 .or_else(|| str_field(req, "toolName"))
                 .or_else(|| str_field(req, "tool"))
@@ -950,7 +952,10 @@ fn parse_typed_frame(
             }]
         }
         "result" => {
-            let is_error = obj.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            let is_error = obj
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let result_text = str_field(obj, "result").unwrap_or_default();
             if is_error && is_rate_limit_message(&result_text) {
                 return vec![ParsedProtocolEvent::RateLimited {
@@ -1069,14 +1074,12 @@ fn extract_approval_options(params: &serde_json::Map<String, Value>) -> Vec<Appr
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
-        let kind = if raw_kind.contains("allow_always") || raw_kind.contains("always") {
-            ApprovalOptionKind::AllowAlways
-        } else if raw_kind.contains("allow") {
-            ApprovalOptionKind::AllowOnce
-        } else if raw_kind.contains("reject") || raw_kind.contains("deny") {
-            ApprovalOptionKind::Deny
-        } else {
-            ApprovalOptionKind::Other
+        let kind = match raw_kind.as_str() {
+            "allow_once" | "allow" => ApprovalOptionKind::AllowOnce,
+            "allow_always" => ApprovalOptionKind::AllowAlways,
+            "reject_once" | "reject" | "deny" => ApprovalOptionKind::Deny,
+            "reject_always" => ApprovalOptionKind::RejectAlways,
+            _ => ApprovalOptionKind::Other,
         };
         out.push(ApprovalOptionHint {
             option_id,
@@ -1087,7 +1090,7 @@ fn extract_approval_options(params: &serde_json::Map<String, Value>) -> Vec<Appr
     out
 }
 
-fn extract_question_payload(
+pub(super) fn extract_question_payload(
     params: &serde_json::Map<String, Value>,
 ) -> Option<(String, Vec<QuestionOption>, bool, bool)> {
     if let Some(arr) = params.get("questions").and_then(Value::as_array) {
@@ -1283,7 +1286,10 @@ fn extract_acp_tool_summary(update: &serde_json::Map<String, Value>) -> String {
     }
     let locs = extract_acp_locations(update);
     if !locs.is_empty() {
-        return truncate_text(&locs.into_iter().take(3).collect::<Vec<_>>().join(", "), 160);
+        return truncate_text(
+            &locs.into_iter().take(3).collect::<Vec<_>>().join(", "),
+            160,
+        );
     }
     String::new()
 }

@@ -36,6 +36,7 @@ pub async fn run_doctor_with_overrides(
             manifests.push(manifest_from_custom(cfg));
         }
     }
+    manifests.retain(|m| overrides.get(&m.id).is_none_or(|o| o.enabled));
     for manifest in &mut manifests {
         if let Some(ov) = overrides.get(&manifest.id) {
             manifest.apply_override(ov);
@@ -139,7 +140,10 @@ pub async fn probe_manifest(
                 // wait_with_output dropped child (with kill_on_drop(true)), so it is terminated.
                 (
                     None,
-                    Some(format!("--version timed out after {}ms", timeout.as_millis())),
+                    Some(format!(
+                        "--version timed out after {}ms",
+                        timeout.as_millis()
+                    )),
                 )
             }
         },
@@ -151,7 +155,7 @@ pub async fn probe_manifest(
         display_name: manifest.display_name.clone(),
         protocol: manifest.protocol,
         custom: manifest.custom,
-        installed: true,
+        installed: probe_error.is_none(),
         binary_path: Some(binary_path_str),
         version,
         models: manifest.fallback_models.clone(),

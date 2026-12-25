@@ -1,44 +1,74 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
-  Paperclip,
-  Send,
-  Square,
-  Compass,
-  X,
-  Lock,
-  Shield,
-  Cpu,
-  Gauge,
-  Zap,
   AlertTriangle,
-  ArrowRight,
+  ArrowRightLeft,
+  Bold,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Code,
+  Compass,
+  FolderClosed,
+  Italic,
+  List,
+  Lock,
+  Maximize,
+  Minimize,
+  Paperclip,
+  Plus,
+  ScanSearch,
+  Shield,
+  Square,
+  X,
 } from "lucide-react";
+import "./composer.css";
 import { Select, type SelectOption } from "./Select";
+import { ComposerPopover } from "./ComposerPopover";
+import { ConversationConfig, useModelChoices } from "./ConversationConfig";
+import { formatSelection, type ComposeFormat } from "../utils/composeFormat";
+import { AttachmentList } from "./AttachmentList";
+import { MAX_ATTACHMENTS } from "../ipc/attachmentBatch";
+import { useComposerAttachments } from "./useComposerAttachments";
 import { useI18n } from "../i18n";
 import * as cmd from "../ipc/commands";
-import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
-import type {
-  AgentExecutionMode,
-  AttachmentRef,
-  ProjectRecord,
-  ThreadRecord,
-} from "../ipc/types";
+import { handoffFrom, reviewerFor } from "../ipc/collaboration";
+import { composerDrafts } from "../ipc/drafts";
+import { pushToast, storeActions, usePendingThreadUpdate, useStoreSelector } from "../ipc/store";
+import type { AgentExecutionMode, ProjectRecord, ThreadRecord } from "../ipc/types";
 import {
   clampExecutionMode,
   EXECUTION_MODE_ORDER,
-  formatEffortLabel,
   formatModeDescription,
   formatModeLabel,
-  formatSpeedLabel,
-  getEffortsForModel,
-  getModelsForAgent,
+  getAgentMeta,
   getSelectableAgents,
-  getSpeedsForModel,
-  isAgentInstalled,
   isDoctorReady,
   isModeAllowedByCeiling,
-  toAgentSelectOption,
+  resolveModelTiers,
 } from "../utils/agents";
+
+const supportsFieldSizing = globalThis.CSS?.supports("field-sizing", "content");
+
+// Older WebKit builds need a manual measurement. Keep the dock at its
+// current height while measuring so the history doesn't temporarily expand
+// and clamp the user's scroll position on each keystroke.
+function fitDraft(editor: HTMLTextAreaElement) {
+  const box = editor.parentElement;
+  if (!box) return;
+  box.style.minHeight = `${box.offsetHeight}px`;
+  editor.style.height = "auto";
+  editor.style.height = `${editor.scrollHeight}px`;
+  box.style.removeProperty("min-height");
+}
+
+const formatActions = [
+  { kind: "bold", label: "composeBold", icon: Bold },
+  { kind: "italic", label: "composeItalic", icon: Italic },
+  { kind: "code", label: "composeCode", icon: Code },
+  { kind: "list", label: "composeList", icon: List },
+] as const;
+const mac = /Mac/.test(navigator.platform);
+type EditorSize = "folded" | "normal" | "expanded";
 
 interface ComposerProps {
   thread: ThreadRecord;
@@ -46,535 +76,481 @@ interface ComposerProps {
   isTurnRunning: boolean;
 }
 
-export const Composer: React.FC<ComposerProps> = React.memo(
-  ({ thread, project, isTurnRunning }) => {
-    const { t } = useI18n();
-    const sendShortcut = useStoreSelector((s) => s.settings.sendShortcut);
-    const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
-    const doctorItems = useStoreSelector((s) => s.doctorItems);
-    const doctorLoading = useStoreSelector((s) => s.doctorLoading);
-    const discoveredModels = useStoreSelector((s) => s.discoveredModels);
-    const customAgents = useStoreSelector((s) => s.customAgents);
+export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, isTurnRunning }) => {
+  const { t } = useI18n();
+  const sendShortcut = useStoreSelector((s) => s.settings.sendShortcut);
+  const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
+  const doctorItems = useStoreSelector((s) => s.doctorItems);
+  const doctorLoading = useStoreSelector((s) => s.doctorLoading);
+  const customAgents = useStoreSelector((s) => s.customAgents);
+  const preparing = useStoreSelector((s) => s.preparingThreads[thread.threadId]);
+  const forking = useStoreSelector((s) => !!s.forkingThreads[thread.threadId]);
+  const lastAgent = useStoreSelector((s) => s.turnsByThread[thread.threadId]?.at(-1)?.agentId);
+  const reviewSeq = useStoreSelector((s) => s.turnsByThread[thread.threadId]?.at(-1)?.reviewOfSeq);
+  const busy = !!preparing || isTurnRunning || forking;
+  const reviewing = isTurnRunning && reviewSeq != null;
 
-    const [prompt, setPrompt] = useState("");
-    const [attachments, setAttachments] = useState<AttachmentRef[]>([]);
-    const [submitting, setSubmitting] = useState(false);
-    const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-    const doctorRequestedRef = useRef(false);
+  const draft = useMemo(() => composerDrafts.forThread(thread.threadId), [thread.threadId]);
+  const snapshot = useSyncExternalStore(draft.subscribe, draft.read);
+  const { prompt, attachments, pending } = snapshot;
+  const staging = pending?.kind === "stage";
+  const submitting = !!pending && !staging;
+  const [autoReview, setAutoReview] = useState(false);
+  const [size, setSize] = useState<EditorSize>("normal");
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const fileInput = useComposerAttachments(draft, busy || pickingFolder);
+  const restoreSize = useRef<EditorSize>("normal");
+  const folded = size === "folded" && !busy;
+  const expanded = size === "expanded";
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const doctorRequestedRef = useRef(false);
 
-    const [agentId, setAgentId] = useState(thread.activeAgentId);
-    const [modelId, setModelId] = useState<string>(thread.activeModelId ?? "");
-    const [effort, setEffort] = useState<string>(thread.reasoningEffort ?? "");
-    const [speed, setSpeed] = useState<string>(thread.inferenceSpeed ?? "");
-    const [mode, setMode] = useState<AgentExecutionMode>(
-      clampExecutionMode(thread.executionMode, project?.maxExecutionMode)
-    );
+  // A thread can be reopened while the previous composer is still saving.
+  const pendingChoice = usePendingThreadUpdate(thread.threadId);
+  const options = pendingChoice ? { ...thread, ...pendingChoice } : thread;
+  const agentId = options.activeAgentId;
+  const modelId = options.activeModelId ?? "";
+  const effort = options.reasoningEffort ?? "";
+  const speed = options.inferenceSpeed ?? "";
+  const mode = clampExecutionMode(options.executionMode, project?.maxExecutionMode);
 
-    // Sync controls when switching threads
-    useEffect(() => {
-      setAgentId(thread.activeAgentId);
-      setModelId(thread.activeModelId ?? "");
-      setEffort(thread.reasoningEffort ?? "");
-      setSpeed(thread.inferenceSpeed ?? "");
-      setMode(clampExecutionMode(thread.executionMode, project?.maxExecutionMode));
-    }, [
-      thread.threadId,
-      thread.activeAgentId,
-      thread.activeModelId,
-      thread.reasoningEffort,
-      thread.inferenceSpeed,
-      thread.executionMode,
-      project?.maxExecutionMode,
-    ]);
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (supportsFieldSizing || !el || folded) return;
+    if (expanded || !prompt) el.style.removeProperty("height");
+    else fitDraft(el);
+  }, [prompt, expanded, folded]);
 
-    // Auto-grow textarea height smoothly
-    useEffect(() => {
-      const el = textareaRef.current;
-      if (!el) return;
-      el.style.height = "auto";
-      el.style.height = `${Math.min(220, Math.max(44, el.scrollHeight))}px`;
-    }, [prompt]);
-
-    // Ensure doctor has run at least once
-    useEffect(() => {
-      if (doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
-        doctorRequestedRef.current = true;
-        void storeActions.runDoctor();
+  // WebKit retains a pixel offset when text rewraps. Keep the end visible
+  // when resizing a long draft, unless the user scrolled away from it.
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el?.parentElement) return;
+    let atEnd = true;
+    const rememberScroll = () => {
+      if (el.clientHeight) atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+    };
+    let width = 0;
+    const observer = new ResizeObserver(([entry]) => {
+      if (!entry || !entry.contentRect.width || el.hidden) return;
+      if (!supportsFieldSizing && width !== entry.contentRect.width &&
+          el.value && !el.parentElement?.classList.contains("is-expanded")) {
+        fitDraft(el);
       }
-    }, [doctorItems.length, doctorLoading]);
+      width = entry.contentRect.width;
+      if (atEnd && el.selectionEnd === el.value.length) el.scrollTop = el.scrollHeight;
+    });
+    el.addEventListener("scroll", rememberScroll);
+    observer.observe(el, { box: "border-box" });
+    return () => {
+      observer.disconnect();
+      el.removeEventListener("scroll", rememberScroll);
+    };
+  }, []);
 
-    const doctorReady = isDoctorReady(doctorItems);
-    const agentInstalled =
-      Boolean(agentId) && doctorReady && isAgentInstalled(agentId, doctorItems);
+  function resizeEditor(next: EditorSize) {
+    if (next === "folded") restoreSize.current = size;
+    setSize(next);
+    if (next !== "folded") requestAnimationFrame(() => textareaRef.current?.focus());
+  }
 
-    // Ensure live models are fetched only for locally installed agents
-    useEffect(() => {
-      if (agentId && agentInstalled) {
-        void storeActions.refreshAgentModels(agentId);
-      }
-    }, [agentId, agentInstalled]);
+  function editPrompt(text: string, start: number, end = start) {
+    if (folded) setSize(restoreSize.current);
+    draft.setPrompt(text);
+    requestAnimationFrame(() => {
+      const editor = textareaRef.current;
+      if (!editor || editor.value !== text) return;
+      editor.focus();
+      editor.setSelectionRange(start, end);
+    });
+  }
 
-    const selectableAgents = useMemo(
-      () =>
-        getSelectableAgents({
-          doctorItems,
-          settings: { agentOverrides },
-          customAgents,
-          currentAgentId: agentId,
-        }),
-      [doctorItems, agentOverrides, customAgents, agentId]
-    );
+  function handleFormat(kind: ComposeFormat) {
+    const editor = textareaRef.current;
+    if (!editor) return;
+    const result = formatSelection(prompt, editor.selectionStart, editor.selectionEnd, kind);
+    editPrompt(result.text, result.start, result.end);
+  }
 
-    const noInstalledAgents = useMemo(
-      () =>
-        doctorReady &&
-        selectableAgents.every((a) => a.unavailableReason !== null),
-      [doctorReady, selectableAgents]
-    );
+  async function handleFolder() {
+    const editor = textareaRef.current;
+    if (!editor || pickingFolder) return;
+    const { selectionStart: start, selectionEnd: end } = editor;
+    setPickingFolder(true);
+    try {
+      const path = await cmd.pickDirectory(thread.worktreePath ?? project?.repoRootPath);
+      if (!path || editor !== textareaRef.current || draft.read() !== snapshot) return;
+      // A visible path reference only. Never stage a whole directory.
+      const reference = formatSelection(path, 0, path.length, "code").text + " ";
+      editPrompt(prompt.slice(0, start) + reference + prompt.slice(end), start + reference.length);
+    } catch (err) {
+      pushToast(String(err), "error");
+    } finally {
+      setPickingFolder(false);
+    }
+  }
 
-    const models = useMemo(
-      () => getModelsForAgent(agentId, doctorItems, discoveredModels, agentOverrides),
-      [agentId, doctorItems, discoveredModels, agentOverrides]
-    );
+  // Ensure doctor has run at least once
+  useEffect(() => {
+    if (doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
+      doctorRequestedRef.current = true;
+      void storeActions.runDoctor();
+    }
+  }, [doctorItems.length, doctorLoading]);
 
-    const effortProfile = useMemo(
-      () =>
-        getEffortsForModel(
-          agentId,
-          modelId || null,
-          doctorItems,
-          discoveredModels
-        ),
-      [agentId, modelId, doctorItems, discoveredModels]
-    );
-    const efforts = effortProfile.efforts;
-
-    const speeds = useMemo(
-      () =>
-        getSpeedsForModel(
-          agentId,
-          modelId || null,
-          doctorItems,
-          discoveredModels
-        ),
-      [agentId, modelId, doctorItems, discoveredModels]
-    );
-
-    // Reset invalid or legacy inference speed (e.g. legacy "flex") when supported speeds change
-    useEffect(() => {
-      if (speed && !speeds.includes(speed)) {
-        setSpeed("");
-      }
-    }, [speed, speeds]);
-
-    const handleAgentChange = (nextAgent: string) => {
-      setAgentId(nextAgent);
-      const nextModels = getModelsForAgent(
-        nextAgent,
+  const doctorReady = isDoctorReady(doctorItems);
+  const selectableAgents = useMemo(
+    () =>
+      getSelectableAgents({
         doctorItems,
-        discoveredModels,
-        agentOverrides
-      );
-      const defaultModel =
-        nextModels.find((m) => m.isDefault)?.id ?? nextModels[0]?.id ?? "";
-      setModelId(defaultModel);
+        settings: { agentOverrides },
+        customAgents,
+        currentAgentId: agentId,
+      }),
+    [doctorItems, agentOverrides, customAgents, agentId]
+  );
 
-      const nextEffortProfile = getEffortsForModel(
-        nextAgent,
-        defaultModel || null,
-        doctorItems,
-        discoveredModels
-      );
-      const resolvedEffort =
-        effort && nextEffortProfile.efforts.includes(effort) ? effort : "";
-      setEffort(resolvedEffort);
+  const noInstalledAgents = useMemo(
+    () => doctorReady && selectableAgents.every((a) => a.unavailableReason !== null),
+    [doctorReady, selectableAgents]
+  );
+  const unavailable =
+    doctorReady &&
+    !selectableAgents.some((agent) => agent.id === agentId && agent.unavailableReason === null);
+  const reviewer = reviewerFor(agentId);
+  const reviewAvailable =
+    !!reviewer && selectableAgents.some((a) => a.id === reviewer && a.unavailableReason === null);
+  const reviewerName = reviewer ? getAgentMeta(reviewer).name : "";
+  const previousAgent = useStoreSelector((s) => handoffFrom(s.turnsByThread[thread.threadId], agentId));
+  const handoff = previousAgent && !busy;
+  const canSubmit =
+    !pickingFolder &&
+    !unavailable &&
+    !submitting &&
+    !staging &&
+    (!autoReview || reviewAvailable) &&
+    (!!prompt.trim() || attachments.length > 0);
 
-      const nextSpeeds = getSpeedsForModel(
-        nextAgent,
-        defaultModel || null,
-        doctorItems,
-        discoveredModels
-      );
-      const resolvedSpeed = speed && nextSpeeds.includes(speed) ? speed : "";
-      setSpeed(resolvedSpeed);
+  // Consent to a second call is specific to this author and this send.
+  useEffect(() => setAutoReview(false), [agentId]);
 
-      void storeActions.updateThread({
-        threadId: thread.threadId,
-        activeAgentId: nextAgent,
-        activeModelId: defaultModel || null,
-        reasoningEffort: resolvedEffort || null,
-        inferenceSpeed: resolvedSpeed || null,
-      });
-    };
+  const choices = useModelChoices(agentId, modelId);
+  const selected = useMemo(() => ({ agentId, modelId, effort, speed }), [agentId, modelId, effort, speed]);
 
-    const handleModelChange = (nextModel: string) => {
-      setModelId(nextModel);
-      const nextEffortProfile = getEffortsForModel(
-        agentId,
-        nextModel || null,
-        doctorItems,
-        discoveredModels
-      );
-      const resolvedEffort =
-        effort && nextEffortProfile.efforts.includes(effort) ? effort : "";
-      if (resolvedEffort !== effort) {
-        setEffort(resolvedEffort);
-      }
-      const nextSpeeds = getSpeedsForModel(
-        agentId,
-        nextModel || null,
-        doctorItems,
-        discoveredModels
-      );
-      const resolvedSpeed = speed && nextSpeeds.includes(speed) ? speed : "";
-      if (resolvedSpeed !== speed) {
-        setSpeed(resolvedSpeed);
-      }
-      void storeActions.updateThread({
-        threadId: thread.threadId,
-        activeModelId: nextModel || null,
-        reasoningEffort: resolvedEffort || null,
-        inferenceSpeed: resolvedSpeed || null,
-      });
-    };
+  const handleModeChange = (nextMode: AgentExecutionMode) => {
+    const clamped = clampExecutionMode(nextMode, project?.maxExecutionMode);
+    void storeActions.updateThread({ threadId: thread.threadId, executionMode: clamped });
+  };
 
-    const handleEffortChange = (nextEffort: string) => {
-      setEffort(nextEffort);
-      void storeActions.updateThread({
-        threadId: thread.threadId,
-        reasoningEffort: nextEffort || null,
-      });
-    };
-
-    const handleSpeedChange = (nextSpeed: string) => {
-      setSpeed(nextSpeed);
-      void storeActions.updateThread({
-        threadId: thread.threadId,
-        inferenceSpeed: nextSpeed || null,
-      });
-    };
-
-    const handleModeChange = (nextMode: AgentExecutionMode) => {
-      const clamped = clampExecutionMode(nextMode, project?.maxExecutionMode);
-      setMode(clamped);
-      void storeActions.updateThread({
-        threadId: thread.threadId,
-        executionMode: clamped,
-      });
-    };
-
-    const handlePickFiles = async () => {
-      try {
-        const paths = await cmd.pickFiles();
-        if (paths.length === 0) return;
-        const staged = await Promise.all(
-          paths.map((p) => cmd.stageAttachment(p))
-        );
-        setAttachments((prev) => [...prev, ...staged]);
-      } catch (err) {
-        pushToast(
-          err instanceof Error ? err.message : "Failed to attach file",
-          "error"
-        );
-      }
-    };
-
-    const handleSubmit = async () => {
-      const text = prompt.trim();
-      if (!text && attachments.length === 0) return;
-      if (submitting) return;
-      setSubmitting(true);
-      try {
-        if (isTurnRunning) {
-          if (text) {
-            await storeActions.steerTurn(thread.threadId, text);
-            setPrompt("");
-          }
-        } else {
-          await storeActions.sendMessage({
-            threadId: thread.threadId,
-            prompt: text,
-            agentId,
-            modelId: modelId || null,
-            reasoningEffort: efforts.length > 0 ? effort || null : null,
-            inferenceSpeed:
-              speeds.length > 0 && speed && speeds.includes(speed) ? speed : null,
-            executionMode: mode,
-            attachments: attachments.length > 0 ? attachments : undefined,
-          });
-          setPrompt("");
-          setAttachments([]);
-        }
-      } finally {
-        setSubmitting(false);
-      }
-    };
-
-    const handleKeyDown = (ev: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (ev.nativeEvent.isComposing) return;
-      const isMod = ev.metaKey || ev.ctrlKey;
-      if (sendShortcut === "enter") {
-        if (ev.key === "Enter" && !ev.shiftKey && !isMod) {
-          ev.preventDefault();
-          void handleSubmit();
-        }
+  const handleSubmit = async () => {
+    const text = prompt.trim();
+    if (!text && attachments.length === 0) return;
+    if (unavailable && !isTurnRunning) {
+      pushToast(t("savedAgentMissingHint"), "warn");
+      return;
+    }
+    if (submitting || preparing || forking || reviewing || staging || pickingFolder) return;
+    if (!isTurnRunning && !canSubmit) return;
+    if (isTurnRunning && !text) return;
+    const finish = draft.begin(snapshot, isTurnRunning ? "steer" : "send");
+    if (!finish) return;
+    let accepted = false;
+    try {
+      if (isTurnRunning) {
+        accepted = await storeActions.steerTurn(thread.threadId, text);
       } else {
-        if (ev.key === "Enter" && isMod) {
-          ev.preventDefault();
-          void handleSubmit();
-        }
+        accepted = await storeActions.sendMessage({
+          threadId: thread.threadId,
+          prompt: text ? prompt : "",
+          agentId,
+          modelId: modelId || null,
+          ...resolveModelTiers(choices, effort, speed),
+          executionMode: mode,
+          attachments: attachments.length > 0 ? attachments : undefined,
+          autoReview,
+        });
+        if (accepted) setAutoReview(false);
       }
-    };
+    } finally {
+      finish(accepted);
+    }
+  };
 
-    const modeLabel = (m: AgentExecutionMode) => {
-      switch (m) {
-        case "plan":
-          return t("modePlan");
-        case "supervised":
-          return t("modeSupervised");
-        case "accept_edits":
-          return t("modeAcceptEdits");
-        case "auto":
-          return t("modeAuto");
+  const handleKeyDown = (ev: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (ev.nativeEvent.isComposing || ev.keyCode === 229) return;
+    if (ev.key === "Escape" && expanded) {
+      ev.preventDefault();
+      resizeEditor("normal");
+      return;
+    }
+    const isMod = ev.metaKey || ev.ctrlKey;
+    if (sendShortcut === "enter") {
+      if (ev.key === "Enter" && !ev.shiftKey && !isMod) {
+        ev.preventDefault();
+        void handleSubmit();
       }
-    };
+    } else {
+      if (ev.key === "Enter" && isMod) {
+        ev.preventDefault();
+        void handleSubmit();
+      }
+    }
+  };
 
-    const agentOptions = useMemo<SelectOption[]>(
-      () => selectableAgents.map((item) => toAgentSelectOption(item, t)),
-      [selectableAgents, t]
-    );
+  const modeOptions = useMemo<SelectOption<AgentExecutionMode>[]>(
+    () =>
+      EXECUTION_MODE_ORDER.map((m) => {
+        const allowed = isModeAllowedByCeiling(m, project?.maxExecutionMode);
+        return {
+          value: m,
+          label: formatModeLabel(m, t),
+          description: formatModeDescription(m, t),
+          disabled: !allowed,
+          locked: !allowed,
+        };
+      }),
+    [project?.maxExecutionMode, t]
+  );
 
-    const modelOptions = useMemo<SelectOption[]>(
-      () => [
-        { value: "", label: t("modelDefault") },
-        ...models.map((m) => ({
-          value: m.id,
-          label: m.displayName,
-          badge: m.isDefault ? "Default" : undefined,
-          description: m.contextWindow
-            ? `${Math.round(m.contextWindow / 1000)}k ctx`
-            : undefined,
-        })),
-      ],
-      [models, t]
-    );
+  return (
+    <div className="composer-dock">
+      <div
+        ref={fileInput.box}
+        onPaste={fileInput.onPaste}
+        className={`composer-box${expanded ? " is-expanded" : ""}${folded ? " is-folded" : ""}`}
+      >
+        {handoff && (
+          <div className="collaboration-note" role="status">
+            <ArrowRightLeft size={13} />
+            {t("handoffPending", {
+              from: getAgentMeta(previousAgent, customAgents).name,
+              to: getAgentMeta(agentId, customAgents).name,
+            })}
+          </div>
+        )}
+        {mode !== "supervised" && (
+          <div className="compose-mode-note" title={formatModeDescription(mode, t)}>
+            <Shield size={12} />
+            {formatModeLabel(mode, t)}
+          </div>
+        )}
+        {folded ? (
+          (prompt || attachments.length > 0) && (
+            <button type="button" className="compose-summary" onClick={() => resizeEditor(restoreSize.current)}>
+              <span>{prompt.trimStart().slice(0, 160) || t("composeExpand")}</span>
+              {attachments.length > 0 && (
+                <strong><Paperclip size={13} />{t("attachmentCount", { count: attachments.length })}</strong>
+              )}
+            </button>
+          )
+        ) : (
+          <AttachmentList
+            files={attachments}
+            agentId={agentId}
+            onRemove={!busy && !pending ? draft.remove : undefined}
+          />
+        )}
 
-    const effortOptions = useMemo<SelectOption[]>(() => {
-      const autoLabel = effortProfile.defaultEffort
-        ? `${t("effortAuto")} (${formatEffortLabel(effortProfile.defaultEffort, t)})`
-        : t("effortAuto");
-      return [
-        { value: "", label: autoLabel },
-        ...efforts.map((ef) => ({
-          value: ef,
-          label: formatEffortLabel(ef, t),
-          badge: ef === effortProfile.defaultEffort ? "Default" : undefined,
-        })),
-      ];
-    }, [efforts, effortProfile.defaultEffort, t]);
-
-    const speedOptions = useMemo<SelectOption[]>(
-      () => [
-        { value: "", label: t("speedAuto") },
-        ...speeds.map((sp) => ({
-          value: sp,
-          label: formatSpeedLabel(sp, t),
-        })),
-      ],
-      [speeds, t]
-    );
-
-    const modeOptions = useMemo<SelectOption<AgentExecutionMode>[]>(
-      () =>
-        EXECUTION_MODE_ORDER.map((m) => {
-          const allowed = isModeAllowedByCeiling(m, project?.maxExecutionMode);
-          return {
-            value: m,
-            label: formatModeLabel(m, t),
-            description: formatModeDescription(m, t),
-            disabled: !allowed,
-            locked: !allowed,
-          };
-        }),
-      [project?.maxExecutionMode, t]
-    );
-
-    return (
-      <div className="composer-dock">
-        <div className="composer-box">
-          {attachments.length > 0 && (
-            <div className="attachment-row">
-              {attachments.map((att) => (
-                <span key={att.attachmentId} className="attachment-chip">
-                  <Paperclip size={11} />
-                  <span>{att.name}</span>
-                  <button
-                    type="button"
-                    className="icon-btn icon-btn-sm"
-                    style={{ width: 16, height: 16 }}
-                    onClick={() =>
-                      setAttachments((prev) =>
-                        prev.filter((a) => a.attachmentId !== att.attachmentId)
-                      )
-                    }
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-
-          <textarea
-            ref={textareaRef}
-            className="composer-textarea"
-            rows={1}
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder={
-              isTurnRunning
+        <textarea
+          ref={textareaRef}
+          className="composer-textarea"
+          rows={1}
+          hidden={folded}
+          value={prompt}
+          onChange={(e) => draft.setPrompt(e.target.value)}
+          onKeyDown={handleKeyDown}
+          placeholder={
+            reviewing || preparing?.kind === "review"
+              ? t("reviewDraft")
+              : isTurnRunning
                 ? t("composerSteerPlaceholder")
                 : t("composerPlaceholder")
-            }
-          />
+          }
+        />
 
-          <div className="composer-toolbar">
-            <div className="composer-controls">
-              {/* Agent Selector */}
-              <Select
-                size="compact"
-                value={agentId}
-                options={agentOptions}
-                onChange={handleAgentChange}
-                disabled={isTurnRunning}
-                ariaLabel="Agent"
-                menuMinWidth={216}
-                emptyContent={(close) => (
-                  <>
-                    <span>{t("noInstalledAgents")}</span>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-primary"
-                      onClick={() => {
-                        close();
-                        storeActions.setActiveTab("agents");
-                      }}
-                    >
-                      <span>{t("openAgentsManager")}</span>
-                      <ArrowRight size={11} />
-                    </button>
-                  </>
-                )}
-                footer={(close) => (
+        {autoReview && !busy && (
+          <div role="status" className="collaboration-note">
+            <ScanSearch size={14} />
+            <span>
+              <strong>
+                {t(reviewAvailable ? "reviewOnceDetail" : "reviewUnavailable", { agent: reviewerName })}
+              </strong>{" "}
+              {t("reviewScope")}
+            </span>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setAutoReview(false)}
+              aria-label={t("cancel")}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+        <div className="composer-toolbar">
+          <div className="composer-controls">
+            <ComposerPopover
+              label={t("composeTools")}
+              title={`${t("composeTools")} · ${formatModeLabel(mode, t)}`}
+              panelClass="compose-tools-menu"
+              disabled={busy || !!pending}
+              trigger={<Plus size={19} strokeWidth={1.9} />}
+            >
+              {(close) => (
+                <>
                   <button
                     type="button"
-                    className="ui-select-footer-btn"
+                    className="compose-menu-item"
+                    title={t("attachmentsLimit")}
+                    disabled={attachments.length >= MAX_ATTACHMENTS}
                     onClick={() => {
                       close();
-                      storeActions.setActiveTab("agents");
+                      void fileInput.pickFiles();
                     }}
                   >
-                    <span>{t("manageAgentsLink")}</span>
-                    <ArrowRight size={12} />
+                    <Paperclip size={15} /> {t("attachFiles")}
                   </button>
-                )}
-              />
+                  {reviewer && (
+                    <button
+                      type="button"
+                      className="compose-menu-item"
+                      aria-pressed={autoReview}
+                      disabled={!autoReview && !reviewAvailable}
+                      title={t(reviewAvailable ? "reviewOnceDetail" : "reviewUnavailable", {
+                        agent: reviewerName,
+                      })}
+                      onClick={() => {
+                        setAutoReview(!autoReview);
+                        close();
+                      }}
+                    >
+                      <ScanSearch size={15} /> {t("reviewOnce")}
+                      {autoReview && <Check size={14} className="compose-check" />}
+                    </button>
+                  )}
+                  <div className="compose-permissions">
+                    <div className="field-label">
+                      {t("composePermissions")}
+                      {project?.maxExecutionMode && (
+                        <span
+                          title={`${t("modeCappedByProject")} · ${formatModeLabel(project.maxExecutionMode, t)}`}
+                        >
+                          <Lock size={12} />
+                        </span>
+                      )}
+                    </div>
+                    <Select
+                      prefix={<Shield size={13} />}
+                      value={mode}
+                      options={modeOptions}
+                      onChange={handleModeChange}
+                      ariaLabel={t("composePermissions")}
+                      menuMinWidth={250}
+                    />
+                  </div>
+                </>
+              )}
+            </ComposerPopover>
 
-              {noInstalledAgents && (
+            <ComposerPopover
+              label={t("composeFormat")}
+              panelClass="compose-format-menu"
+              trigger={<span className="compose-aa">Aa</span>}
+            >
+              {(close) => (
+                <>
+                  {formatActions.map(({ kind, label, icon: Icon }) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      className="compose-menu-item"
+                      onClick={() => {
+                        close();
+                        handleFormat(kind);
+                      }}
+                    >
+                      <Icon size={15} /> {t(label)}
+                    </button>
+                  ))}
+                </>
+              )}
+            </ComposerPopover>
+
+            <button
+              type="button"
+              className="icon-btn"
+              title={t("composeFolder")}
+              aria-label={t("composeFolder")}
+              disabled={!!pending || pickingFolder}
+              onClick={() => void handleFolder()}
+            >
+              <FolderClosed size={15} strokeWidth={2.3} />
+            </button>
+
+            <ConversationConfig
+              threadId={thread.threadId}
+              value={selected}
+              choices={choices}
+              agents={selectableAgents}
+              disabled={busy || submitting}
+            />
+            {noInstalledAgents && (
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => storeActions.setActiveTab("agents")}
+                title={t("noInstalledAgentsHint")}
+              >
+                <AlertTriangle size={12} /> {t("openAgentsManager")}
+              </button>
+            )}
+          </div>
+          <div className="composer-actions">
+            {!busy && !staging && (
+              <>
                 <button
                   type="button"
-                  className="btn btn-xs"
-                  onClick={() => storeActions.setActiveTab("agents")}
-                  title={t("noInstalledAgentsHint")}
-                  style={{
-                    color: "var(--status-danger)",
-                    borderColor: "color-mix(in srgb, var(--status-danger) 35%, transparent)",
-                  }}
+                  className="btn btn-ghost btn-sm compose-fold"
+                  aria-expanded={!folded}
+                  aria-label={t(folded ? "composeExpand" : "collapse")}
+                  onClick={() => resizeEditor(folded ? restoreSize.current : "folded")}
                 >
-                  <AlertTriangle size={11} />
-                  <span>{t("openAgentsManager")}</span>
+                  <span>{t(folded ? "composeExpand" : "collapse")}</span>
+                  {folded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                 </button>
-              )}
-
-              {/* Model Selector */}
-              <Select
-                size="compact"
-                prefix={<Cpu size={12} />}
-                value={modelId}
-                options={modelOptions}
-                onChange={handleModelChange}
-                disabled={isTurnRunning}
-                ariaLabel="Model"
-                menuMinWidth={224}
-                maxWidth={196}
-              />
-
-              {/* Effort Selector (cascades with selected Model; hidden when model has no effort setting) */}
-              {efforts.length > 0 && (
-                <Select
-                  size="compact"
-                  prefix={<Gauge size={12} />}
-                  value={effort}
-                  options={effortOptions}
-                  onChange={handleEffortChange}
-                  disabled={isTurnRunning}
-                  ariaLabel="Reasoning Effort"
-                  menuMinWidth={190}
-                />
-              )}
-
-              {/* Inference Speed Selector (cascades with selected Model; hidden when unsupported) */}
-              {speeds.length > 0 && (
-                <Select
-                  size="compact"
-                  prefix={<Zap size={12} />}
-                  value={speeds.includes(speed) ? speed : ""}
-                  options={speedOptions}
-                  onChange={handleSpeedChange}
-                  disabled={isTurnRunning}
-                  ariaLabel="Inference Speed"
-                  menuMinWidth={160}
-                />
-              )}
-
-              {/* 4-tier Execution Mode Selector */}
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                <Select
-                  size="compact"
-                  prefix={<Shield size={12} />}
-                  value={mode}
-                  options={modeOptions}
-                  onChange={handleModeChange}
-                  disabled={isTurnRunning}
-                  ariaLabel="Execution Mode"
-                  menuMinWidth={228}
-                />
-                {project?.maxExecutionMode && (
-                  <span
-                    title={`${t("modeCappedByProject")}: ${modeLabel(project.maxExecutionMode)}`}
-                    style={{ color: "var(--ink-muted)", display: "inline-flex" }}
-                  >
-                    <Lock size={12} />
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <div className="composer-actions">
-              {!isTurnRunning && (
                 <button
                   type="button"
                   className="icon-btn"
-                  title={t("attachFiles")}
-                  onClick={() => void handlePickFiles()}
+                  aria-label={t(expanded ? "composeRestore" : "composeMaximize")}
+                  title={t(expanded ? "composeRestore" : "composeMaximize")}
+                  onClick={() => resizeEditor(expanded ? "normal" : "expanded")}
                 >
-                  <Paperclip size={15} />
+                  {expanded ? <Minimize size={18} /> : <Maximize size={18} />}
                 </button>
-              )}
-
-              {isTurnRunning ? (
-                <>
+              </>
+            )}
+            {forking || (staging && !busy) ? (
+              <span role="status" className="badge badge-neutral">
+                {t(forking ? "forking" : "stagingFiles")}
+              </span>
+            ) : busy ? (
+              <>
+                {preparing?.kind === "review" ? (
+                  <span role="status" className="badge badge-info">
+                    {t("reviewQueued", {
+                      agent: getAgentMeta(preparing.agentId).name,
+                      seq: preparing.turnSeq,
+                    })}
+                  </span>
+                ) : reviewing && lastAgent ? (
+                  <span role="status" className="badge badge-info">
+                    {t("reviewing", { agent: getAgentMeta(lastAgent).name, seq: reviewSeq })}
+                  </span>
+                ) : preparing && !isTurnRunning ? (
+                  <span role="status" className="badge badge-neutral">
+                    {t("preparingTurn")}
+                  </span>
+                ) : (
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -584,30 +560,66 @@ export const Composer: React.FC<ComposerProps> = React.memo(
                     <Compass size={13} />
                     <span>{t("steer")}</span>
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-sm"
-                    onClick={() => void storeActions.cancelTurn(thread.threadId)}
-                  >
-                    <Square size={12} fill="currentColor" />
-                    <span>{t("stop")}</span>
-                  </button>
-                </>
-              ) : (
+                )}
                 <button
                   type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={(!prompt.trim() && attachments.length === 0) || submitting}
+                  className="btn btn-danger btn-sm"
+                  onClick={() => void storeActions.cancelTurn(thread.threadId)}
+                >
+                  <Square size={12} fill="currentColor" />
+                  <span>{t("stop")}</span>
+                </button>
+              </>
+            ) : (
+              <div className="btn-split-group compose-send">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-split-main compose-send-main"
+                  disabled={!canSubmit}
+                  title={
+                    unavailable
+                      ? t("savedAgentMissingHint")
+                      : t(sendShortcut === "enter" ? "shortcutEnter" : "shortcutModEnter")
+                  }
+                  aria-label={t("send")}
                   onClick={() => void handleSubmit()}
                 >
-                  <Send size={13} />
                   <span>{t("send")}</span>
+                  <kbd>{sendShortcut === "enter" ? "Enter" : mac ? "⌘ Enter" : "Ctrl+Enter"}</kbd>
                 </button>
-              )}
-            </div>
+                <ComposerPopover
+                  buttonClass="btn btn-split-caret compose-send-toggle"
+                  label={t("sendShortcut")}
+                  trigger={<ChevronDown size={15} className="compose-chevron" />}
+                  alignRight
+                  panelClass="compose-shortcuts"
+                >
+                  {(close) => (
+                    <>
+                      {(["enter", "mod_enter"] as const).map((key) => (
+                        <button
+                          type="button"
+                          key={key}
+                          className="compose-menu-item"
+                          aria-pressed={sendShortcut === key}
+                          onClick={() => {
+                            close();
+                            if (sendShortcut !== key)
+                              void storeActions.updateSettings({ sendShortcut: key });
+                          }}
+                        >
+                          {t(key === "enter" ? "shortcutEnter" : "shortcutModEnter")}
+                          {sendShortcut === key && <Check size={14} className="compose-check" />}
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </ComposerPopover>
+              </div>
+            )}
           </div>
         </div>
       </div>
-    );
-  }
-);
+    </div>
+  );
+});

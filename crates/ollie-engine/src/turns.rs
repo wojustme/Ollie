@@ -1,0 +1,606 @@
+use super::*;
+use crate::collaboration::peer;
+use crate::scheduler::Lease;
+use crate::session_manager::{replay, SessionPlan};
+use ollie_agents::protocol::{CancelQuestionGate, FailClosedPermissionGate};
+use ollie_agents::AgentError;
+use ollie_core::ContextExecutionMode;
+use ollie_storage::SessionBinding;
+
+pub(super) enum TurnRole {
+    Writer {
+        binding: SessionBinding,
+        reviewer: Option<&'static str>,
+    },
+    // Keep the isolated working directory alive until the CLI exits.
+    Reviewer {
+        _workspace: tempfile::TempDir,
+    },
+}
+
+fn preference(
+    patch: Option<Option<String>>,
+    prior: &Option<String>,
+    same_agent: bool,
+) -> Option<String> {
+    patch
+        .unwrap_or_else(|| prior.clone().filter(|_| same_agent))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+impl OllieEngine {
+    pub async fn send_message(
+        self: &Arc<Self>,
+        input: SendMessageInput,
+    ) -> OllieResult<TurnRecord> {
+        let prompt_trimmed = input.prompt.trim();
+        if prompt_trimmed.is_empty() && input.attachments.is_empty() {
+            return Err(OllieError::InvalidInput(
+                "message prompt cannot be empty".to_string(),
+            ));
+        }
+
+        self.refresh_power();
+        let mut lease = self.scheduler.acquire(&input.thread_id).await?;
+        let mut thread = self.store.get_thread(&input.thread_id)?;
+        let project = self.store.get_project(&thread.project_id)?;
+
+        let agent_id = input
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| thread.active_agent_id.clone());
+
+        if self.agents.resolve_manifest(&agent_id).is_none() {
+            return Err(OllieError::InvalidInput(format!(
+                "unknown or disabled agent '{agent_id}'"
+            )));
+        }
+
+        let reviewer = if input.auto_review {
+            Some(peer(&agent_id)?)
+        } else {
+            None
+        };
+        crate::attachments::validate_attachments(&self.paths, &self.store, &input.attachments)
+            .await?;
+        lease.check()?;
+        let same_agent = agent_id == thread.active_agent_id;
+        let model_id = preference(input.model_id, &thread.active_model_id, same_agent);
+        let reasoning_effort =
+            preference(input.reasoning_effort, &thread.reasoning_effort, same_agent);
+        let inference_speed =
+            preference(input.inference_speed, &thread.inference_speed, same_agent);
+
+        let execution_mode = input
+            .execution_mode
+            .unwrap_or(thread.execution_mode)
+            .clamp_to_ceiling(project.max_execution_mode);
+
+        // Persist updated active agent/model/effort/speed/mode selection on the thread.
+        if agent_id != thread.active_agent_id
+            || model_id != thread.active_model_id
+            || reasoning_effort != thread.reasoning_effort
+            || inference_speed != thread.inference_speed
+            || execution_mode != thread.execution_mode
+        {
+            thread = self.store.update_thread(UpdateThreadInput {
+                thread_id: thread.thread_id.clone(),
+                title: None,
+                active_agent_id: Some(agent_id.clone()),
+                active_model_id: Some(model_id.clone()),
+                reasoning_effort: Some(reasoning_effort.clone()),
+                inference_speed: Some(inference_speed.clone()),
+                execution_mode: Some(execution_mode),
+                pinned: None,
+                archived: None,
+            })?;
+        }
+
+        lease.check()?;
+        let (workspace_dir, wt_path_update, wt_branch_update) =
+            if let Some(path) = thread.worktree_path.as_ref() {
+                let branch = thread
+                    .worktree_branch
+                    .as_deref()
+                    .ok_or_else(|| OllieError::Git("missing linked worktree branch".into()))?;
+                if branch != WorktreeEngine::thread_branch(&thread.thread_id) {
+                    return Err(OllieError::Git("incorrect worktree for this thread".into()));
+                }
+                ollie_workspace::validate_worktree(&project.repo_root_path, path, branch)
+                    .await
+                    .map_err(|e| OllieError::Git(e.to_string()))?;
+                (PathBuf::from(path), None, None)
+            } else {
+                let prepared = WorktreeEngine::ensure_thread_worktree(
+                    &project.repo_root_path,
+                    self.paths.worktrees_dir(),
+                    &project.project_id,
+                    &thread.thread_id,
+                    project.worktree_policy,
+                    project.default_branch.as_deref(),
+                )
+                .await
+                .map_err(|e| OllieError::Git(e.to_string()))?;
+                let path = prepared.workspace_path;
+                let binding = prepared
+                    .is_isolated
+                    .then(|| Some(path.to_string_lossy().into_owned()));
+                (
+                    path,
+                    binding,
+                    prepared.is_isolated.then_some(prepared.branch),
+                )
+            };
+        lease.lock_workspace(&workspace_dir)?;
+        let turn_id = new_id("turn");
+        let plan = SessionPlan::prepare(
+            &self.store,
+            &thread,
+            &project,
+            &agent_id,
+            &workspace_dir,
+            &turn_id,
+        )?;
+        let context_mode = plan.mode();
+        let SessionPlan {
+            account: selected_account,
+            native_id: native_session_id,
+            context: context_blocks,
+            binding,
+            handoff,
+        } = plan;
+        if native_session_id.is_none() || handoff.is_some() {
+            self.clear_allow_always_for_thread(&thread.thread_id);
+        }
+        let api_key_secret = selected_account
+            .as_ref()
+            .and_then(|acc| keychain::load_account_secret(&acc.account_id));
+        if let Some(ref acc) = selected_account {
+            if let Ok(updated_acc) = self.store.mark_account_used(&acc.account_id, None) {
+                self.emit(EngineEvent::AccountUpdated {
+                    account: updated_acc,
+                });
+            }
+        }
+
+        // A known Git workspace must remain recoverable before we let a CLI edit it.
+        let seq = self.store.next_turn_seq(&thread.thread_id)?;
+        let pre_snapshot_ref =
+            capture_snapshot(&workspace_dir, &thread.thread_id, seq, SnapshotPhase::Pre)
+                .await
+                .map_err(|err| {
+                    OllieError::Git(format!("Cannot create pre-turn snapshot: {err}"))
+                })?;
+        if project.is_git_repo && pre_snapshot_ref.is_none() {
+            return Err(OllieError::Git(
+                "Git workspace unavailable. Restore the repository before starting a turn.".into(),
+            ));
+        }
+
+        lease.check()?;
+        let turn = TurnRecord {
+            review_of_seq: None,
+            handoff_from_agent_id: handoff,
+            turn_id,
+            thread_id: thread.thread_id.clone(),
+            seq,
+            agent_id: agent_id.clone(),
+            model_id: model_id.clone(),
+            reasoning_effort: reasoning_effort.clone(),
+            inference_speed: inference_speed.clone(),
+            execution_mode,
+            prompt: input.prompt.clone(),
+            attachments: input.attachments.clone(),
+            steering_notes: Vec::new(),
+            assistant_text: String::new(),
+            reasoning_text: String::new(),
+            tool_calls: Vec::new(),
+            plan_items: Vec::new(),
+            status: TurnStatus::Running,
+            error_message: None,
+            pre_snapshot_ref,
+            post_snapshot_ref: None,
+            footprint: None,
+            usage: None,
+            context_mode,
+            started_at: now_rfc3339(),
+            completed_at: None,
+        };
+        let persisted_turn = self.store.create_turn(&turn)?;
+
+        let auto_title = if seq == 1 && is_default_thread_title(&thread.title) {
+            Some(build_heuristic_title(&input.prompt))
+        } else {
+            None
+        };
+
+        let updated_thread = self.store.update_thread_runtime_state(
+            &thread.thread_id,
+            ThreadRuntimeUpdate {
+                status: Some(ThreadStatus::Running),
+                worktree_path: wt_path_update,
+                worktree_branch: wt_branch_update,
+                title: auto_title,
+                ..Default::default()
+            },
+        )?;
+
+        self.announce_turn(&persisted_turn, updated_thread);
+
+        // Spawn asynchronous turn runner task.
+        let engine = Arc::clone(self);
+        let request = AgentTurnRequest {
+            thread_id: thread.thread_id.clone(),
+            turn_id: persisted_turn.turn_id.clone(),
+            agent_id,
+            workspace_root: workspace_dir.clone(),
+            prompt: input.prompt,
+            attachments: input.attachments,
+            context_blocks,
+            model_id,
+            reasoning_effort,
+            inference_speed,
+            execution_mode,
+            native_session_id,
+            account: selected_account,
+            api_key_secret,
+            extra_env: BTreeMap::new(),
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        };
+
+        let turn_for_task = persisted_turn.clone();
+        tokio::spawn(async move {
+            let follow_up = engine
+                .execute_turn_task(
+                    turn_for_task,
+                    request,
+                    TurnRole::Writer { binding, reviewer },
+                    lease,
+                )
+                .await;
+            if let Some(lease) = follow_up {
+                engine.run_queued_review(lease, seq).await;
+            }
+        });
+
+        Ok(persisted_turn)
+    }
+
+    pub(super) fn announce_turn(&self, persisted_turn: &TurnRecord, updated_thread: ThreadRecord) {
+        self.running_turns.lock().insert(
+            persisted_turn.thread_id.clone(),
+            persisted_turn.turn_id.clone(),
+        );
+        self.refresh_keep_awake_and_tray();
+
+        self.emit(EngineEvent::TurnStarted {
+            turn: persisted_turn.clone(),
+        });
+        self.emit(EngineEvent::ThreadUpdated {
+            thread: updated_thread,
+        });
+    }
+
+    pub(super) async fn execute_turn_task(
+        self: &Arc<Self>,
+        mut turn: TurnRecord,
+        mut request: AgentTurnRequest,
+        mut role: TurnRole,
+        mut lease: Lease,
+    ) -> Option<Lease> {
+        let thread_id = turn.thread_id.clone();
+        let turn_id = turn.turn_id.clone();
+        let agent_id = turn.agent_id.clone();
+
+        let (binding, reviewer) = match &mut role {
+            TurnRole::Writer { binding, reviewer } => (Some(binding), *reviewer),
+            TurnRole::Reviewer { .. } => (None, None),
+        };
+        let is_review = binding.is_none();
+        let (permission_gate, question_gate): (Arc<dyn PermissionGate>, Arc<dyn QuestionGate>) =
+            if is_review {
+                (
+                    Arc::new(FailClosedPermissionGate),
+                    Arc::new(CancelQuestionGate),
+                )
+            } else {
+                (
+                    Arc::new(EnginePermissionGate {
+                        engine: Arc::clone(self),
+                        execution_mode: request.execution_mode,
+                    }),
+                    Arc::new(EngineQuestionGate {
+                        engine: Arc::clone(self),
+                    }),
+                )
+            };
+        let (event_tx, event_rx) = mpsc::channel(128);
+        let drive = async {
+            let result = self
+                .agents
+                .run_controlled(
+                    &request,
+                    event_tx.clone(),
+                    permission_gate.clone(),
+                    question_gate.clone(),
+                    lease.cancel.clone(),
+                )
+                .await;
+            let result = if let (Err(AgentError::ResumeUnavailable(_)), Some(binding)) =
+                (&result, binding.as_deref())
+            {
+                // Only a definitive missing session before submission can be retried.
+                self.clear_allow_always_for_thread(&thread_id);
+                let context = self.store.get_thread(&thread_id).and_then(|thread| {
+                    replay(
+                        &self.store,
+                        &thread,
+                        binding.instructions.clone(),
+                        Some(turn.seq),
+                    )
+                });
+                match context {
+                    Ok(blocks) if !lease.cancel.is_cancelled() => {
+                        request.context_blocks = blocks;
+                        request.native_session_id = None;
+                        turn.context_mode = ContextExecutionMode::ReplayFolded;
+                        self.emit(EngineEvent::SystemNotice {
+                            level: "info".into(),
+                            message: "Session unavailable. Restoring conversation history.".into(),
+                            meta: None,
+                        });
+                        self.agents
+                            .run_controlled(
+                                &request,
+                                event_tx.clone(),
+                                permission_gate,
+                                question_gate,
+                                lease.cancel.clone(),
+                            )
+                            .await
+                    }
+                    Ok(_) => Err(AgentError::Cancelled),
+                    Err(err) => Err(AgentError::Protocol(err.to_string())),
+                }
+            } else {
+                result
+            };
+            drop(event_tx);
+            result
+        };
+        let (result, ()) = tokio::join!(drive, self.forward_events(&thread_id, &turn_id, event_rx));
+        let selected_account = request.account;
+        let workspace_dir = request.workspace_root;
+
+        // Clean up any lingering pending approvals/questions belonging to this thread.
+        self.clear_pending_gates_for_thread(&thread_id);
+
+        // Reload persisted steering notes that may have been appended mid-turn.
+        if let Ok(latest_turn) = self.store.get_turn(&turn_id) {
+            turn.steering_notes = latest_turn.steering_notes;
+        }
+
+        // Capture post-turn Git snapshot.
+        let post_snapshot_ref = if is_review {
+            None
+        } else {
+            match capture_snapshot(&workspace_dir, &thread_id, turn.seq, SnapshotPhase::Post).await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    warn!(
+                        thread_id = %thread_id,
+                        seq = turn.seq,
+                        error = %err,
+                        "post-turn git snapshot capture failed"
+                    );
+                    None
+                }
+            }
+        };
+        turn.post_snapshot_ref = post_snapshot_ref;
+        if turn.pre_snapshot_ref.is_some() && turn.post_snapshot_ref.is_none() {
+            self.emit(EngineEvent::SystemNotice {
+                level: "warning".into(),
+                message: format!("Git could not save the end of turn #{}. Diff and restore to this turn are unavailable.", turn.seq),
+                meta: None,
+            });
+        }
+        turn.completed_at = Some(now_rfc3339());
+
+        let mut thread_update = ThreadRuntimeUpdate {
+            status: Some(ThreadStatus::Idle),
+            native_session_id: (!is_review).then_some(None),
+            native_session_agent_id: (!is_review).then_some(None),
+            ..Default::default()
+        };
+
+        let mut hit_rate_limit: Option<(String, Option<String>)> = None;
+
+        match result {
+            Ok(outcome) => {
+                turn.assistant_text = outcome.answer_text;
+                turn.reasoning_text = outcome.reasoning_text;
+                turn.tool_calls = outcome.tool_calls;
+                turn.plan_items = outcome.plan_items;
+                turn.error_message = outcome.error_message.clone();
+                turn.usage = outcome.usage.clone();
+
+                // Merge protocol-reported artifact footprint with rule-based extraction.
+                let extracted = extract_footprint(&turn.tool_calls, &turn.assistant_text);
+                turn.footprint = Some(merge_footprints(outcome.footprint, extracted));
+
+                if let (Some(binding), Some(sid)) = (
+                    binding,
+                    outcome.native_session_id.filter(|s| {
+                        !s.is_empty() && outcome.status == TurnOutcomeStatus::Completed
+                    }),
+                ) {
+                    binding.session_id = sid.clone();
+                    thread_update.native_session_id = Some(Some(sid));
+                    thread_update.native_session_agent_id = Some(Some(agent_id.clone()));
+                }
+
+                if let Some(ref usage) = turn.usage {
+                    thread_update.add_input_tokens = usage.input_tokens as i64;
+                    thread_update.add_output_tokens = usage.output_tokens as i64;
+                }
+
+                match outcome.status {
+                    TurnOutcomeStatus::Completed => {
+                        turn.status = TurnStatus::Completed;
+                        thread_update.status = Some(ThreadStatus::Idle);
+                    }
+                    TurnOutcomeStatus::Cancelled => {
+                        turn.status = TurnStatus::Cancelled;
+                        thread_update.status = Some(ThreadStatus::Idle);
+                    }
+                    TurnOutcomeStatus::RateLimited => {
+                        turn.status = TurnStatus::Failed;
+                        thread_update.status = Some(ThreadStatus::Error);
+                        hit_rate_limit = Some((
+                            outcome
+                                .error_message
+                                .unwrap_or_else(|| "HTTP 429 rate limit exceeded".to_string()),
+                            outcome.rate_limit_reset_at,
+                        ));
+                    }
+                    TurnOutcomeStatus::Failed => {
+                        turn.status = TurnStatus::Failed;
+                        thread_update.status = Some(ThreadStatus::Error);
+                        if let Some(ref msg) = turn.error_message {
+                            if is_rate_limit_message(msg) {
+                                hit_rate_limit = Some((msg.clone(), outcome.rate_limit_reset_at));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                let is_cancelled = matches!(err, ollie_agents::AgentError::Cancelled);
+                turn.status = if is_cancelled {
+                    TurnStatus::Cancelled
+                } else {
+                    TurnStatus::Failed
+                };
+                turn.error_message = Some(err_str.clone());
+                thread_update.status = Some(if is_cancelled {
+                    ThreadStatus::Idle
+                } else {
+                    ThreadStatus::Error
+                });
+                if !is_cancelled && is_rate_limit_message(&err_str) {
+                    hit_rate_limit = Some((err_str, None));
+                }
+            }
+        }
+
+        // Put BYOS account into cooldown on 429 / rate-limit errors.
+        if let (Some(acc), Some((err_msg, reset_at))) = (selected_account, hit_rate_limit) {
+            let cooldown_until = resolve_cooldown_timestamp(Utc::now(), reset_at.as_deref());
+            match self
+                .store
+                .set_account_cooldown(&acc.account_id, &cooldown_until, Some(&err_msg))
+            {
+                Ok(updated_acc) => {
+                    self.emit(EngineEvent::AccountUpdated {
+                        account: updated_acc,
+                    });
+                    self.emit(EngineEvent::SystemNotice {
+                        level: "warning".to_string(),
+                        message: format!(
+                            "Account '{}' hit rate limit and entered cooldown until {cooldown_until}",
+                            acc.label
+                        ),
+                        meta: None,
+                    });
+                }
+                Err(e) => warn!(error = %e, "failed to set BYOS account cooldown"),
+            }
+        }
+
+        let persisted = self.store.update_turn(&turn);
+        if let Err(ref err) = persisted {
+            warn!(turn_id = %turn.turn_id, error = %err, "failed to persist finalized turn");
+        }
+
+        if let TurnRole::Writer { binding, .. } = &role {
+            if !binding.session_id.is_empty() && persisted.is_ok() {
+                if let Err(err) = self.store.bind_session(binding) {
+                    warn!(error=%err,"failed to persist session binding");
+                }
+            }
+        }
+        let updated_thread = self
+            .store
+            .update_thread_runtime_state(&thread_id, thread_update)
+            .ok();
+
+        self.running_turns.lock().remove(&thread_id);
+        self.refresh_keep_awake_and_tray();
+        let follow_up = if let Some(agent) = reviewer.filter(|_| {
+            turn.status == TurnStatus::Completed
+                && persisted.is_ok()
+                && updated_thread.is_some()
+                && lease.check().is_ok()
+        }) {
+            lease.enqueue_review();
+            self.emit(EngineEvent::ReviewQueued {
+                thread_id: thread_id.clone(),
+                turn_seq: turn.seq,
+                agent_id: agent.into(),
+            });
+            Some(lease)
+        } else {
+            drop(lease);
+            None
+        };
+
+        self.emit(EngineEvent::TurnFinished { turn });
+        if let Some(thread) = updated_thread {
+            self.emit(EngineEvent::ThreadUpdated { thread });
+        }
+        follow_up
+    }
+
+    pub async fn steer_turn(&self, thread_id: &str, note: String) -> OllieResult<()> {
+        let trimmed = note.trim();
+        if trimmed.is_empty() {
+            return Err(OllieError::InvalidInput(
+                "steering note cannot be empty".to_string(),
+            ));
+        }
+
+        let active_turn_id = self.running_turns.lock().get(thread_id).cloned();
+        let Some(turn_id) = active_turn_id else {
+            return Err(OllieError::InvalidInput(
+                "no active turn is running on this thread".to_string(),
+            ));
+        };
+
+        if self.store.get_turn(&turn_id)?.review_of_seq.is_some() {
+            return Err(OllieError::PermissionDenied(
+                "Cannot steer a read-only review".into(),
+            ));
+        }
+        self.agents
+            .steer_confirmed(thread_id, trimmed.into())
+            .await
+            .map_err(|e| OllieError::Agent(e.to_string()))?;
+        self.store.append_steering(&turn_id, trimmed)?;
+        Ok(())
+    }
+
+    pub fn cancel_turn(&self, thread_id: &str) -> OllieResult<()> {
+        self.scheduler.cancel(thread_id);
+        let _ = self.agents.cancel_turn(thread_id);
+        self.clear_pending_gates_for_thread(thread_id);
+        self.refresh_tray();
+        Ok(())
+    }
+}

@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { useI18n } from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
-import { ApprovalCard } from "../components/ApprovalCard";
+import { ApprovalCard, TURN_PERMISSIONS } from "../components/ApprovalCard";
 import { QuestionCard } from "../components/QuestionCard";
 
 export const ApprovalsPane: React.FC = () => {
@@ -42,6 +42,9 @@ export const ApprovalsPane: React.FC = () => {
         setFocusIdx((i) => Math.min(pendingApprovals.length - 1, i + 1));
       } else if (ev.key === "k" || ev.key === "ArrowUp") {
         setFocusIdx((i) => Math.max(0, i - 1));
+      } else if (current.toolName === TURN_PERMISSIONS && ev.key !== "d") {
+        // Expanding the sandbox requires an explicit choice on the card.
+        return;
       } else if (ev.key === "A" && ev.shiftKey) {
         ev.preventDefault();
         void storeActions.resolveApproval(current.approvalId, "allow_always");
@@ -83,7 +86,8 @@ export const ApprovalsPane: React.FC = () => {
                 {t("approvalsInbox")} ({pendingApprovals.length})
               </span>
               <span style={{ fontSize: 11.5, fontWeight: 500, textTransform: "none" }}>
-                {t("approvalShortcutsHint")}
+                {pendingApprovals[Math.min(focusIdx, pendingApprovals.length - 1)]?.toolName !== TURN_PERMISSIONS &&
+                  t("approvalShortcutsHint")}
               </span>
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>

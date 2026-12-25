@@ -1,0 +1,341 @@
+//! Reserve a thread before the first await. The same lease spans preparation,
+//! streaming, cancellation acknowledgement and the final snapshot.
+use super::*;
+use ollie_agents::CancellationToken;
+use ollie_core::PerformanceMode;
+use std::{collections::VecDeque, time::Duration};
+use tokio::sync::Notify;
+
+impl PerformancePolicy {
+    pub fn for_mode(mode: PerformanceMode) -> Self {
+        let (parallel, warm, ttl, fps) = match mode {
+            PerformanceMode::Eco => (1, 0, 30, 15),
+            PerformanceMode::Balanced => (2, 1, 120, 30),
+            PerformanceMode::Performance => (4, 2, 600, 60),
+        };
+        Self {
+            parallel,
+            warm,
+            ttl: Duration::from_secs(ttl),
+            interval: Duration::from_micros(1_000_000 / fps),
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub struct PerformancePolicy {
+    pub parallel: usize,
+    pub warm: usize,
+    pub ttl: Duration,
+    pub interval: Duration,
+}
+
+#[derive(Default)]
+struct State {
+    mode: PerformanceMode,
+    battery: bool,
+    backgrounded: bool,
+    pending: VecDeque<String>,
+    background: VecDeque<String>,
+    active_review: Option<String>,
+    interactive_streak: u8,
+    reserved: HashMap<String, CancellationToken>,
+    active: HashSet<String>,
+    workspaces: HashSet<PathBuf>,
+    closed: bool,
+}
+impl State {
+    fn policy(&self) -> PerformancePolicy {
+        let mut policy = PerformancePolicy::for_mode(
+            if self.mode == PerformanceMode::Balanced && self.battery {
+                PerformanceMode::Eco
+            } else {
+                self.mode
+            },
+        );
+        // Slow only coalescible UI output. Never suspend the CLI, an approval
+        // or a queued review just because the user switched apps.
+        if self.backgrounded {
+            policy.interval = Duration::from_millis(250);
+        }
+        policy
+    }
+}
+
+#[derive(Default)]
+pub struct TurnScheduler {
+    state: Mutex<State>,
+    changed: Notify,
+    pub(super) foregrounded: Notify,
+}
+pub struct Lease {
+    owner: Arc<TurnScheduler>,
+    thread: String,
+    workspace: Vec<PathBuf>,
+    pub cancel: CancellationToken,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut state = self.owner.state.lock();
+        state.reserved.remove(&self.thread);
+        state.pending.retain(|t| t != &self.thread);
+        state.active.remove(&self.thread);
+        state.background.retain(|id| id != &self.thread);
+        if state.active_review.as_ref() == Some(&self.thread) {
+            state.active_review = None;
+        }
+        for path in &self.workspace {
+            state.workspaces.remove(path);
+        }
+        drop(state);
+        self.owner.changed.notify_waiters();
+    }
+}
+impl Lease {
+    pub fn thread(&self) -> &str {
+        &self.thread
+    }
+    pub fn lock_workspace(&mut self, path: &Path) -> OllieResult<()> {
+        let key = path.canonicalize()?;
+        if !self.owner.state.lock().workspaces.insert(key.clone()) {
+            return Err(OllieError::InvalidInput(
+                "workspace already in use by another operation".into(),
+            ));
+        }
+        self.workspace.push(key);
+        Ok(())
+    }
+    /// Release the expensive slot while keeping the same cancellation token
+    /// and thread reservation across the writer → reviewer transition.
+    pub fn enqueue_review(&mut self) {
+        let mut s = self.owner.state.lock();
+        s.active.remove(&self.thread);
+        for path in self.workspace.drain(..) {
+            s.workspaces.remove(&path);
+        }
+        s.background.push_back(self.thread.clone());
+        self.owner.changed.notify_waiters();
+    }
+
+    pub async fn wait_for_slot(&self) -> OllieResult<()> {
+        loop {
+            let changed = self.owner.changed.notified();
+            {
+                let mut s = self.owner.state.lock();
+                self.check()?;
+                let background = s.active_review.is_none()
+                    && !s.background.is_empty()
+                    && (s.pending.is_empty() || s.interactive_streak >= 3);
+                let next = if background {
+                    s.background.front()
+                } else {
+                    s.pending.front()
+                };
+                if next == Some(&self.thread) && s.active.len() < s.policy().parallel {
+                    if background {
+                        s.active_review = s.background.pop_front();
+                        s.interactive_streak = 0;
+                    } else {
+                        s.pending.pop_front();
+                        if !s.background.is_empty() {
+                            s.interactive_streak = s.interactive_streak.saturating_add(1);
+                        }
+                    }
+                    s.active.insert(self.thread.clone());
+                    self.owner.changed.notify_waiters();
+                    return Ok(());
+                }
+            }
+            tokio::select! { _=changed=>(), _=self.cancel.cancelled()=>self.check()? }
+        }
+    }
+    pub fn check(&self) -> OllieResult<()> {
+        if self.cancel.is_cancelled() {
+            Err(OllieError::Cancelled("task cancelled".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+impl TurnScheduler {
+    pub fn set_mode(&self, mode: PerformanceMode) {
+        self.state.lock().mode = mode;
+        self.changed.notify_waiters();
+    }
+    pub fn policy(&self) -> PerformancePolicy {
+        self.state.lock().policy()
+    }
+    pub fn shutdown(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        for token in state.reserved.values() {
+            token.cancel();
+        }
+        self.changed.notify_waiters();
+    }
+    pub fn cancel(&self, id: &str) {
+        if let Some(cancel) = self.state.lock().reserved.get(id) {
+            cancel.cancel();
+        }
+    }
+    fn register(self: &Arc<Self>, id: &str, queued: bool) -> OllieResult<Lease> {
+        let mut s = self.state.lock();
+        if s.closed || s.reserved.contains_key(id) {
+            return Err(OllieError::InvalidInput(
+                "thread is busy or shutting down".into(),
+            ));
+        }
+        let cancel = CancellationToken::new();
+        s.reserved.insert(id.into(), cancel.clone());
+        if queued {
+            s.pending.push_back(id.into());
+        }
+        Ok(Lease {
+            owner: self.clone(),
+            thread: id.into(),
+            cancel,
+            workspace: Vec::new(),
+        })
+    }
+    pub fn exclusive(self: &Arc<Self>, id: &str) -> OllieResult<Lease> {
+        self.register(id, false)
+    }
+    pub async fn acquire(self: &Arc<Self>, id: &str) -> OllieResult<Lease> {
+        let lease = self.register(id, true)?;
+        lease.wait_for_slot().await?;
+        Ok(lease)
+    }
+}
+
+impl OllieEngine {
+    pub(super) fn refresh_power(&self) -> bool {
+        let on_battery = platform::power::on_battery();
+        let mut state = self.scheduler.state.lock();
+        if state.battery != on_battery {
+            state.battery = on_battery;
+            drop(state);
+            self.scheduler.changed.notify_waiters();
+            self.emit(EngineEvent::PowerChanged { on_battery });
+        }
+        on_battery
+    }
+
+    pub fn set_window_focused(&self, focused: bool) {
+        let mut state = self.scheduler.state.lock();
+        if state.backgrounded == focused {
+            state.backgrounded = !focused;
+            if focused {
+                self.scheduler.foregrounded.notify_waiters();
+            }
+        }
+    }
+
+    /// One weak maintenance task also covers agents started solely to discover models.
+    pub async fn maintain_resources(engine: std::sync::Weak<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let Some(engine) = engine.upgrade() else {
+                break;
+            };
+            if engine.is_quitting() {
+                break;
+            }
+            // Idle CLI processes (including probes) must also respond to a
+            // switch to battery power between turns.
+            engine.refresh_power();
+            let policy = engine.scheduler.policy();
+            engine.agents.trim_idle(policy.ttl, policy.warm).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn background_only_limits_streaming_and_preserves_power_policy() {
+        for mode in [
+            PerformanceMode::Eco,
+            PerformanceMode::Balanced,
+            PerformanceMode::Performance,
+        ] {
+            let mut state = State {
+                mode,
+                ..State::default()
+            };
+            let normal = state.policy();
+            state.backgrounded = true;
+            let hidden = state.policy();
+            assert_eq!(hidden.interval, Duration::from_millis(250));
+            assert_eq!(hidden.parallel, normal.parallel);
+            assert_eq!(hidden.warm, normal.warm);
+            state.battery = true;
+            state.backgrounded = false;
+            let restored = state.policy();
+            let expected = if mode == PerformanceMode::Balanced {
+                PerformancePolicy::for_mode(PerformanceMode::Eco)
+            } else {
+                normal
+            };
+            assert_eq!(restored.interval, expected.interval);
+            assert_eq!(restored.warm, expected.warm);
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_cancels_and_releases_reservations() {
+        let scheduler = Arc::new(TurnScheduler::default());
+        scheduler.set_mode(PerformanceMode::Eco);
+        let first = scheduler.acquire("first").await.unwrap();
+        assert!(scheduler.exclusive("first").is_err());
+        let other = scheduler.clone();
+        let wait = tokio::spawn(async move { other.acquire("second").await });
+        tokio::task::yield_now().await;
+        assert!(!wait.is_finished());
+        scheduler.cancel("second");
+        assert!(matches!(wait.await.unwrap(), Err(OllieError::Cancelled(_))));
+        scheduler.set_mode(PerformanceMode::Balanced);
+        let second = scheduler.acquire("second").await.unwrap();
+        drop((first, second));
+        assert!(scheduler.exclusive("first").is_ok());
+    }
+
+    #[tokio::test]
+    async fn review_yields_to_interactive_work_and_stays_cancellable() {
+        let s = Arc::new(TurnScheduler::default());
+        s.set_mode(PerformanceMode::Eco);
+        let mut first = s.acquire("a").await.unwrap();
+        let other = s.register("b", true).unwrap();
+        first.enqueue_review();
+        assert!(s.exclusive("a").is_err());
+        tokio::time::timeout(Duration::from_secs(1), other.wait_for_slot())
+            .await
+            .unwrap()
+            .unwrap();
+        s.cancel("a");
+        assert!(matches!(
+            first.wait_for_slot().await,
+            Err(OllieError::Cancelled(_))
+        ));
+        drop((other, first));
+        assert!(s.acquire("a").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn only_one_automatic_review_runs_at_once() {
+        let s = Arc::new(TurnScheduler::default());
+        let mut first = s.acquire("a").await.unwrap();
+        let mut second = s.acquire("b").await.unwrap();
+        first.enqueue_review();
+        second.enqueue_review();
+        first.wait_for_slot().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), second.wait_for_slot())
+                .await
+                .is_err()
+        );
+        let user = s.acquire("user").await.unwrap();
+        drop(first);
+        second.wait_for_slot().await.unwrap();
+        drop(user);
+    }
+}

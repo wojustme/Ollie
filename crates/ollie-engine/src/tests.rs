@@ -1,0 +1,867 @@
+use super::*;
+use ollie_core::{QuestionOption, RiskLevel};
+
+struct MockHostBridge {
+    events: Mutex<Vec<EngineEvent>>,
+    notifications: Mutex<Vec<(String, String)>>,
+}
+
+impl MockHostBridge {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            events: Mutex::new(Vec::new()),
+            notifications: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl HostBridge for MockHostBridge {
+    fn emit_event(&self, event: &EngineEvent) {
+        self.events.lock().push(event.clone());
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        self.notifications
+            .lock()
+            .push((title.to_string(), body.to_string()));
+    }
+
+    fn update_tray(
+        &self,
+        _running_turns: usize,
+        _pending_approvals: usize,
+        _mode: KeepAwakeMode,
+        _active: bool,
+    ) {
+    }
+}
+
+fn make_test_engine() -> (tempfile::TempDir, Arc<OllieEngine>, Arc<MockHostBridge>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = OlliePaths::new(tmp.path());
+    paths.ensure_dirs().unwrap();
+    let store = Arc::new(OllieStore::open_in_memory().unwrap());
+    let agents = Arc::new(AgentRuntime::new());
+    let keep_awake = Arc::new(KeepAwakeController::new_simulated(KeepAwakeMode::Auto));
+    let bridge = MockHostBridge::new();
+    let engine = OllieEngine::new(
+        paths,
+        store,
+        agents,
+        keep_awake,
+        bridge.clone() as Arc<dyn HostBridge>,
+    );
+    (tmp, engine, bridge)
+}
+
+#[tokio::test]
+async fn permission_gate_enforces_modes_and_interactive_allow_always() {
+    let (tmp, engine, bridge) = make_test_engine();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let project = engine
+        .create_project(CreateProjectInput {
+            name: "Demo".to_string(),
+            repo_root_path: repo_dir.to_string_lossy().into_owned(),
+            default_agent_id: Some("codex".to_string()),
+            default_execution_mode: Some(AgentExecutionMode::Supervised),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let thread = engine
+        .create_thread(CreateThreadInput {
+            project_id: project.project_id.clone(),
+            execution_mode: Some(AgentExecutionMode::Supervised),
+            ..Default::default()
+        })
+        .unwrap();
+    let turn = engine
+        .store
+        .create_turn(&TurnRecord {
+            review_of_seq: None,
+            handoff_from_agent_id: None,
+            turn_id: "turn_1".to_string(),
+            thread_id: thread.thread_id.clone(),
+            seq: 1,
+            agent_id: "codex".to_string(),
+            model_id: None,
+            reasoning_effort: None,
+            inference_speed: None,
+            execution_mode: AgentExecutionMode::Supervised,
+            prompt: "Run tests".to_string(),
+            attachments: vec![],
+            steering_notes: vec![],
+            assistant_text: String::new(),
+            reasoning_text: String::new(),
+            tool_calls: vec![],
+            plan_items: vec![],
+            status: TurnStatus::Running,
+            error_message: None,
+            pre_snapshot_ref: None,
+            post_snapshot_ref: None,
+            footprint: None,
+            usage: None,
+            context_mode: ollie_core::ContextExecutionMode::ReplayFolded,
+            started_at: now_rfc3339(),
+            completed_at: None,
+        })
+        .unwrap();
+    let _ = turn;
+
+    // 1. Plan mode hard-denies mutating shell tools immediately.
+    let plan_gate = EnginePermissionGate {
+        engine: Arc::clone(&engine),
+        execution_mode: AgentExecutionMode::Plan,
+    };
+    let denied = plan_gate
+        .request_approval(ApprovalPrompt {
+            thread_id: thread.thread_id.clone(),
+            turn_id: "turn_1".to_string(),
+            agent_id: "codex".to_string(),
+            tool_name: "bash".to_string(),
+            risk_level: RiskLevel::High,
+            target_summary: "rm -rf build".to_string(),
+            detail: serde_json::json!({}),
+            options: vec![],
+        })
+        .await;
+    assert_eq!(denied, ApprovalDecision::Deny);
+
+    // 2. AcceptEdits auto-allows edits without prompting.
+    let edit_gate = EnginePermissionGate {
+        engine: Arc::clone(&engine),
+        execution_mode: AgentExecutionMode::AcceptEdits,
+    };
+    let allowed_edit = edit_gate
+        .request_approval(ApprovalPrompt {
+            thread_id: thread.thread_id.clone(),
+            turn_id: "turn_1".to_string(),
+            agent_id: "codex".to_string(),
+            tool_name: "edit_file".to_string(),
+            risk_level: RiskLevel::Medium,
+            target_summary: "src/main.rs".to_string(),
+            detail: serde_json::json!({}),
+            options: vec![],
+        })
+        .await;
+    assert_eq!(allowed_edit, ApprovalDecision::Allow);
+
+    // 3. Supervised prompts interactively, sends OS notification, and respects AllowAlways.
+    let sup_gate = Arc::new(EnginePermissionGate {
+        engine: Arc::clone(&engine),
+        execution_mode: AgentExecutionMode::Supervised,
+    });
+    let gate_clone = Arc::clone(&sup_gate);
+    let tid = thread.thread_id.clone();
+    let waiter = tokio::spawn(async move {
+        gate_clone
+            .request_approval(ApprovalPrompt {
+                thread_id: tid,
+                turn_id: "turn_1".to_string(),
+                agent_id: "codex".to_string(),
+                tool_name: "bash".to_string(),
+                risk_level: RiskLevel::High,
+                target_summary: "cargo test".to_string(),
+                detail: serde_json::json!({"cmd": "cargo test"}),
+                options: vec![],
+            })
+            .await
+    });
+
+    // Wait briefly for the pending approval to register.
+    let mut approval_id = None;
+    for _ in 0..50 {
+        let pending = engine
+            .store
+            .list_pending_approvals(Some(&thread.thread_id))
+            .unwrap();
+        if let Some(first) = pending.first() {
+            approval_id = Some(first.approval_id.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let aid = approval_id.expect("approval should be persisted");
+    assert!(!bridge.notifications.lock().is_empty());
+
+    engine
+        .resolve_approval(&aid, ApprovalDecision::AllowAlways, None)
+        .unwrap();
+    let decision = waiter.await.unwrap();
+    assert_eq!(decision, ApprovalDecision::AllowAlways);
+
+    // Subsequent bash request on the same thread is auto-allowed by AllowAlways rule!
+    let second = sup_gate
+        .request_approval(ApprovalPrompt {
+            thread_id: thread.thread_id.clone(),
+            turn_id: "turn_2".to_string(),
+            agent_id: "codex".to_string(),
+            tool_name: "bash".to_string(),
+            risk_level: RiskLevel::High,
+            target_summary: "cargo clippy".to_string(),
+            detail: serde_json::json!({}),
+            options: vec![],
+        })
+        .await;
+    assert_eq!(second, ApprovalDecision::Allow);
+
+    // A sandbox expansion is interactive even under Auto. A direct IPC
+    // attempt to escalate it to the whole session leaves the prompt pending.
+    let prompt = ApprovalPrompt {
+        thread_id: thread.thread_id.clone(),
+        turn_id: turn.turn_id.clone(),
+        agent_id: "codex".into(),
+        tool_name: "item/permissions/requestApproval".into(),
+        risk_level: RiskLevel::High,
+        target_summary: "Network access".into(),
+        detail: serde_json::json!({"network":true}),
+        options: vec![],
+    };
+    assert_eq!(
+        plan_gate.request_turn_permissions(prompt.clone()).await,
+        ApprovalDecision::Deny
+    );
+    let auto = EnginePermissionGate {
+        engine: engine.clone(),
+        execution_mode: AgentExecutionMode::Auto,
+    };
+    let pending = auto.request_turn_permissions(prompt);
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("Auto must not grant extra permissions"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let id = engine
+        .store
+        .list_pending_approvals(Some(&thread.thread_id))
+        .unwrap()
+        .remove(0)
+        .approval_id;
+    assert!(engine
+        .resolve_approval(&id, ApprovalDecision::AllowAlways, None)
+        .is_err());
+    engine
+        .resolve_approval(&id, ApprovalDecision::Allow, None)
+        .unwrap();
+    assert_eq!(pending.await, ApprovalDecision::Allow);
+}
+
+#[tokio::test]
+async fn question_gate_roundtrip_resolves_answer() {
+    let (tmp, engine, _bridge) = make_test_engine();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let project = engine
+        .create_project(CreateProjectInput {
+            name: "QDemo".to_string(),
+            repo_root_path: repo_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let thread = engine
+        .create_thread(CreateThreadInput {
+            project_id: project.project_id.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    engine
+        .store
+        .create_turn(&TurnRecord {
+            review_of_seq: None,
+            handoff_from_agent_id: None,
+            turn_id: "turn_1".to_string(),
+            thread_id: thread.thread_id.clone(),
+            seq: 1,
+            agent_id: "claude".to_string(),
+            model_id: None,
+            reasoning_effort: None,
+            inference_speed: None,
+            execution_mode: AgentExecutionMode::Supervised,
+            prompt: "Pick database".to_string(),
+            attachments: vec![],
+            steering_notes: vec![],
+            assistant_text: String::new(),
+            reasoning_text: String::new(),
+            tool_calls: vec![],
+            plan_items: vec![],
+            status: TurnStatus::Running,
+            error_message: None,
+            pre_snapshot_ref: None,
+            post_snapshot_ref: None,
+            footprint: None,
+            usage: None,
+            context_mode: ollie_core::ContextExecutionMode::ReplayFolded,
+            started_at: now_rfc3339(),
+            completed_at: None,
+        })
+        .unwrap();
+
+    let q_gate = EngineQuestionGate {
+        engine: Arc::clone(&engine),
+    };
+    let tid = thread.thread_id.clone();
+    let waiter = tokio::spawn(async move {
+        q_gate
+            .ask_question(QuestionPrompt {
+                thread_id: tid,
+                turn_id: "turn_1".to_string(),
+                agent_id: "claude".to_string(),
+                prompt: "Which database?".to_string(),
+                options: vec![QuestionOption {
+                    id: "sqlite".to_string(),
+                    label: "SQLite".to_string(),
+                    description: None,
+                }],
+                allow_multiple: false,
+                allow_free_text: true,
+                detail: serde_json::json!({}),
+            })
+            .await
+    });
+
+    let mut qid = None;
+    for _ in 0..50 {
+        let pending = engine
+            .store
+            .list_pending_questions(Some(&thread.thread_id))
+            .unwrap();
+        if let Some(first) = pending.first() {
+            qid = Some(first.question_id.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let qid = qid.expect("question should be persisted");
+    engine.answer_question(&qid, "SQLite".to_string()).unwrap();
+
+    let answer = waiter.await.unwrap();
+    assert_eq!(answer.as_deref(), Some("SQLite"));
+}
+
+#[test]
+fn bootstrap_and_settings_update_keep_awake() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let state = engine.bootstrap_state().unwrap();
+    assert!(!state.keep_awake_active);
+    assert!(!state.available_ides.is_empty());
+
+    let (active, mode) = engine.set_keep_awake_mode(KeepAwakeMode::On).unwrap();
+    assert!(active);
+    assert_eq!(mode, KeepAwakeMode::On);
+    assert!(bridge
+        .events
+        .lock()
+        .iter()
+        .any(|e| matches!(e, EngineEvent::KeepAwakeChanged { active: true, .. })));
+}
+
+#[tokio::test]
+async fn fork_revert_account_and_recovery_flows() {
+    let (tmp, engine, _bridge) = make_test_engine();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let project = engine
+        .create_project(CreateProjectInput {
+            name: "FlowTest".to_string(),
+            repo_root_path: repo_dir.to_string_lossy().into_owned(),
+            default_agent_id: Some("codex".to_string()),
+            default_execution_mode: Some(AgentExecutionMode::Supervised),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let thread = engine
+        .create_thread(CreateThreadInput {
+            project_id: project.project_id.clone(),
+            title: Some("Original".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Seed 2 turns and a native session.
+    for seq in 1..=2 {
+        engine
+            .store
+            .create_turn(&TurnRecord {
+                review_of_seq: None,
+                handoff_from_agent_id: None,
+                turn_id: new_id("turn"),
+                thread_id: thread.thread_id.clone(),
+                seq,
+                agent_id: "codex".to_string(),
+                model_id: None,
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: AgentExecutionMode::Supervised,
+                prompt: format!("Prompt {seq}"),
+                attachments: vec![],
+                steering_notes: vec![],
+                assistant_text: format!("Answer {seq}"),
+                reasoning_text: String::new(),
+                tool_calls: vec![],
+                plan_items: vec![],
+                status: TurnStatus::Completed,
+                error_message: None,
+                pre_snapshot_ref: None,
+                post_snapshot_ref: None,
+                footprint: None,
+                usage: None,
+                context_mode: ollie_core::ContextExecutionMode::ReplayFolded,
+                started_at: now_rfc3339(),
+                completed_at: Some(now_rfc3339()),
+            })
+            .unwrap();
+    }
+    engine
+        .store
+        .update_thread_runtime_state(
+            &thread.thread_id,
+            ThreadRuntimeUpdate {
+                status: Some(ThreadStatus::Running),
+                native_session_id: Some(Some("sess_abc".to_string())),
+                native_session_agent_id: Some(Some("codex".to_string())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Recovery resets crashed Running thread back to Idle.
+    engine.recover_interrupted_state();
+    let recovered = engine.store.get_thread(&thread.thread_id).unwrap();
+    assert_eq!(recovered.status, ThreadStatus::Idle);
+
+    // Fork through seq 1.
+    let forked = engine
+        .fork_thread(&thread.thread_id, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(engine.list_turns(&forked.thread_id).unwrap().len(), 1);
+    assert!(forked.native_session_id.is_none());
+
+    // Revert original to seq 1 bumps history_epoch and clears native_session_id.
+    let reverted = engine
+        .revert_thread_to_turn(&thread.thread_id, 1)
+        .await
+        .unwrap();
+    assert_eq!(reverted.history_epoch, 1);
+    assert!(reverted.native_session_id.is_none());
+    assert_eq!(engine.list_turns(&thread.thread_id).unwrap().len(), 1);
+
+    // Create & delete BYOS account creates and cleans isolated home directory.
+    let acc = engine
+        .create_account(CreateAccountInput {
+            agent_id: "codex".to_string(),
+            label: "Work".to_string(),
+            priority: Some(0),
+            api_key_secret: None,
+        })
+        .unwrap();
+    assert!(Path::new(&acc.home_dir).is_dir());
+    engine.delete_account(&acc.account_id).unwrap();
+    assert!(!Path::new(&acc.home_dir).exists());
+
+    // Pure helper sanity checks.
+    assert_eq!(build_short_code("appr_abcdef123456"), "ABCDEF");
+    assert!(is_default_thread_title("New Thread"));
+    assert!(is_default_thread_title("新对话"));
+    assert!(!is_default_thread_title("Fix OAuth bug"));
+}
+
+#[tokio::test]
+async fn doctor_only_probes_models_on_demand() {
+    let py = ["python3", "python"]
+        .into_iter()
+        .find(|c| which::which(c).is_ok());
+    let Some(py) = py else {
+        return;
+    };
+
+    let (tmp, engine, bridge) = make_test_engine();
+    let script_path = tmp.path().join("mock_engine_acp.py");
+    fs::write(
+        &script_path,
+        r#"
+import json, sys, time
+
+if "--version" in sys.argv[1:]:
+    print("mock-engine-acp 2.1.0", flush=True)
+    sys.exit(0)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"close": {}}}}}), flush=True)
+    elif method == "session/new":
+        time.sleep(0.35)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "sessionId": "s-engine",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": "engine-live-model",
+                        "options": [
+                            {"value": "engine-live-model", "name": "Engine Live Model"}
+                        ]
+                    }
+                ]
+            }
+        }), flush=True)
+    elif method == "session/close":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+"#,
+    )
+    .unwrap();
+
+    engine
+        .upsert_custom_agent(CustomAgentConfig {
+            agent_id: "mock-engine-acp".to_string(),
+            display_name: "Mock Engine ACP".to_string(),
+            command: vec![py.to_string(), script_path.to_string_lossy().into_owned()],
+            protocol: ollie_core::AgentProtocolKind::Acp,
+            env_allowlist: Vec::new(),
+            enabled: true,
+            created_at: now_rfc3339(),
+        })
+        .unwrap();
+
+    let items = engine.run_agent_doctor().await;
+    let mock_item = items
+        .iter()
+        .find(|i| i.agent_id == "mock-engine-acp")
+        .expect("custom agent included in doctor items");
+    assert!(mock_item.installed);
+    assert!(!mock_item.models_live);
+
+    assert!(!bridge
+        .events
+        .lock()
+        .iter()
+        .any(|ev| matches!(ev, EngineEvent::ModelsDiscovered { .. })));
+    engine
+        .refresh_agent_models("mock-engine-acp", false)
+        .await
+        .unwrap();
+    let mut saw_live_event = false;
+    for _ in 0..80 {
+        if bridge.events.lock().iter().any(|ev| {
+            matches!(
+                ev,
+                EngineEvent::ModelsDiscovered { agent_id, models }
+                    if agent_id == "mock-engine-acp"
+                        && models.iter().any(|m| m.id == "engine-live-model")
+            )
+        }) {
+            saw_live_event = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_live_event,
+        "expected on-demand ModelsDiscovered event for mock-engine-acp"
+    );
+
+    // Updating default_agent_id via update_settings preserves cached live models.
+    let mut settings = engine.bootstrap_state().unwrap().settings;
+    settings.default_agent_id = "mock-engine-acp".to_string();
+    let saved = engine.update_settings(settings).unwrap();
+    assert_eq!(saved.default_agent_id, "mock-engine-acp");
+
+    let cached_items = engine.run_agent_doctor().await;
+    let cached_mock = cached_items
+        .iter()
+        .find(|i| i.agent_id == "mock-engine-acp")
+        .unwrap();
+    assert!(cached_mock.models_live);
+    assert!(cached_mock
+        .models
+        .iter()
+        .any(|m| m.id == "engine-live-model"));
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn refocusing_flushes_sleeping_deltas_before_the_background_deadline() {
+    use std::time::Duration;
+    let (_tmp, engine, bridge) = make_test_engine();
+    engine.set_window_focused(false);
+    assert_eq!(engine.scheduler.policy().interval, Duration::from_millis(250));
+    let (tx, rx) = mpsc::channel(8);
+    for delta in ["first", "second", "third"] {
+        tx.try_send(AgentRuntimeEvent::TextDelta {
+            delta: delta.into(),
+        })
+        .unwrap();
+    }
+    let forward = engine.forward_events("thread", "turn", rx);
+    tokio::pin!(forward);
+    tokio::select! {
+        biased;
+        _ = &mut forward => panic!("closed early"),
+        _ = std::future::ready(()) => (),
+    }
+    assert_eq!(bridge.events.lock().len(), 1);
+    engine.set_window_focused(true);
+    tokio::select! {
+        _ = &mut forward => panic!("closed early"),
+        _ = tokio::time::sleep(Duration::from_millis(40)) => (),
+    }
+    assert!(matches!(&bridge.events.lock()[1],
+        EngineEvent::TurnDelta { text_delta: Some(s), .. } if s == "secondthird"));
+    drop(tx);
+    forward.await;
+}
+
+#[tokio::test]
+async fn batching_preserves_all_text_and_flushes_on_close() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let (tx, rx) = tokio::sync::mpsc::channel(128);
+    let send = async move {
+        for _ in 0..1000 {
+            tx.send(AgentRuntimeEvent::TextDelta {
+                delta: "你好".into(),
+            })
+            .await
+            .unwrap();
+        }
+        tx.send(AgentRuntimeEvent::ReasoningDelta {
+            delta: "done".into(),
+        })
+        .await
+        .unwrap();
+    };
+    tokio::join!(send, engine.forward_events("t", "u", rx));
+    let events = bridge.events.lock();
+    let mut text = String::new();
+    let mut thought = String::new();
+    for event in events.iter() {
+        if let EngineEvent::TurnDelta {
+            text_delta,
+            reasoning_delta,
+            ..
+        } = event
+        {
+            text.push_str(text_delta.as_deref().unwrap_or(""));
+            thought.push_str(reasoning_delta.as_deref().unwrap_or(""));
+        }
+    }
+    assert_eq!(text, "你好".repeat(1000));
+    assert_eq!(thought, "done");
+    assert!(events.len() < 100);
+}
+
+#[tokio::test]
+async fn session_miss_replays_once_and_does_not_duplicate_current_prompt() {
+    use ollie_core::ContextExecutionMode;
+    let (tmp, engine, _) = make_test_engine();
+    let Some(py) = ["python3", "python"]
+        .into_iter()
+        .find(|x| which::which(x).is_ok())
+    else {
+        return;
+    };
+    let script = tmp.path().join("server.py");
+    fs::write(&script,r#"
+import sys,json
+def send(**payload):
+    print(json.dumps(payload),flush=True)
+for line in sys.stdin:
+    m=json.loads(line)
+    mid=m.get("id")
+    method=m["method"]
+    if method=="initialize":
+        send(id=mid,result={"protocolVersion":1,"agentCapabilities":{"loadSession":True}})
+    elif method=="session/new":
+        send(id=mid,result={"sessionId":"native"})
+    elif method=="session/load":
+        send(id=mid,error={"code":-32602,"message":"session not found"})
+    elif method=="session/prompt":
+        with open("prompts.jsonl","a") as f:
+            print(json.dumps(m["params"]["prompt"][0]["text"]), file=f)
+        send(method="session/update", params={"sessionId":"native","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"previous-answer"}}})
+        send(id=mid,result={"stopReason":"end_turn"})
+"#).unwrap();
+    let dir = tmp.path().join("project");
+    fs::create_dir(&dir).unwrap();
+    engine
+        .upsert_custom_agent(CustomAgentConfig {
+            agent_id: "mock".into(),
+            display_name: "Mock".into(),
+            command: vec![py.into(), script.to_string_lossy().into_owned()],
+            protocol: ollie_core::AgentProtocolKind::Acp,
+            env_allowlist: vec![],
+            enabled: true,
+            created_at: now_rfc3339(),
+        })
+        .unwrap();
+    let project = engine
+        .create_project(CreateProjectInput {
+            name: "test".into(),
+            repo_root_path: dir.display().to_string(),
+            default_agent_id: Some("mock".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let thread = engine
+        .create_thread(CreateThreadInput {
+            project_id: project.project_id.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    for i in 1..=3 {
+        let turn = engine
+            .send_message(SendMessageInput {
+                thread_id: thread.thread_id.clone(),
+                prompt: format!("prompt-{i}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        if i > 1 {
+            assert_eq!(turn.context_mode, ContextExecutionMode::NativeResume);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while engine.running_turns.lock().contains_key(&thread.thread_id) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let finished = engine.store.get_turn(&turn.turn_id).unwrap();
+        assert_eq!(
+            finished.status,
+            TurnStatus::Completed,
+            "{:?}",
+            finished.error_message
+        );
+        if i == 2 {
+            assert_eq!(finished.context_mode, ContextExecutionMode::NativeResume);
+            engine.agents.trim_idle(std::time::Duration::ZERO, 0).await;
+        }
+        if i == 3 {
+            assert_eq!(finished.context_mode, ContextExecutionMode::ReplayFolded);
+        }
+    }
+    let prompts = fs::read_to_string(dir.join("prompts.jsonl")).unwrap();
+    let rows: Vec<_> = prompts.lines().collect();
+    assert_eq!(rows.len(), 3);
+    assert!(!rows[1].contains("prompt-1"));
+    assert!(rows[2].contains("prompt-1") && rows[2].contains("previous-answer"));
+    assert_eq!(rows[2].matches("prompt-3").count(), 1);
+    let last = engine.list_turns_page(&thread.thread_id, None, 2).unwrap();
+    assert_eq!(last.iter().map(|t| t.seq).collect::<Vec<_>>(), [2, 3]);
+    let first = engine
+        .list_turns_page(&thread.thread_id, Some(2), 2)
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    engine
+        .store
+        .append_steering(&first[0].turn_id, "preserve-me")
+        .unwrap();
+    for i in 4..=80 {
+        let mut record = last[0].clone();
+        record.seq = i;
+        record.turn_id = new_id("turn");
+        record.prompt = format!("message-{i}");
+        engine.store.create_turn(&record).unwrap();
+    }
+    assert!(engine
+        .store
+        .latest_session(&thread.thread_id)
+        .unwrap()
+        .is_none());
+    let replay = session_manager::replay(&engine.store, &thread, None, None).unwrap();
+    assert!(replay.iter().any(|b| b.content.contains("preserve-me")));
+    assert!(replay.iter().any(|b| b.content.contains("message-80")));
+    assert_eq!(
+        engine
+            .store
+            .latest_checkpoint(&thread.thread_id)
+            .unwrap()
+            .unwrap()
+            .through_seq,
+        70
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_git_repository_stops_before_spawning_an_agent() {
+    let (tmp, engine, _) = make_test_engine();
+    let dir = tmp.path().join("project");
+    fs::create_dir(&dir).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&dir)
+        .status()
+        .unwrap()
+        .success());
+    let project = engine
+        .create_project(CreateProjectInput {
+            name: "test".into(),
+            repo_root_path: dir.display().to_string(),
+            default_agent_id: Some("codex".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(project.is_git_repo);
+    let thread = engine
+        .create_thread(CreateThreadInput {
+            project_id: project.project_id.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    fs::rename(dir.join(".git"), tmp.path().join("saved.git")).unwrap();
+    let result = engine
+        .send_message(SendMessageInput {
+            thread_id: thread.thread_id.clone(),
+            prompt: "test".into(),
+            ..Default::default()
+        })
+        .await;
+    assert!(matches!(result, Err(OllieError::Git(_))));
+    assert!(engine
+        .list_turns_page(&thread.thread_id, None, 1)
+        .unwrap()
+        .is_empty());
+    assert!(engine.running_turns.lock().is_empty());
+    engine.shutdown().await;
+}
+
+#[cfg(unix)]
+#[path = "collaboration_tests.rs"]
+mod collaboration_tests;
+
+#[path = "live_tests.rs"]
+mod live_tests;
+
+#[cfg(unix)]
+#[test]
+fn staging_preserves_trailing_spaces_in_selected_filename() {
+    let (tmp, engine, _) = make_test_engine();
+    let selected = tmp.path().join("note.txt ");
+    fs::write(tmp.path().join("note.txt"), "unselected").unwrap();
+    fs::write(&selected, "selected").unwrap();
+    let file = engine.stage_attachment(selected.to_str().unwrap()).unwrap();
+    assert_eq!(file.name, "note.txt ");
+    assert_eq!(fs::read(file.path).unwrap(), b"selected");
+    assert!(engine.stage_attachment("   ").is_err());
+}

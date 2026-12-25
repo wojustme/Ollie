@@ -235,6 +235,41 @@ ALTER TABLE threads ADD COLUMN inference_speed TEXT;
 ALTER TABLE turns ADD COLUMN inference_speed TEXT;
 "#;
 
+const SCHEMA_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS session_bindings (
+    thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL REFERENCES turns(turn_id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    account_id TEXT,
+    workspace_root TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    instructions TEXT
+);
+"#;
+
+// A writing session for each agent can survive a round trip through the other CLI.
+// Copy all v3 bindings inside the migration transaction, including old custom agents.
+const SCHEMA_V4_SQL: &str = r#"
+ALTER TABLE turns ADD COLUMN review_of_seq INTEGER;
+ALTER TABLE turns ADD COLUMN handoff_from_agent_id TEXT;
+CREATE TABLE agent_sessions (
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL REFERENCES turns(turn_id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    account_id TEXT,
+    workspace_root TEXT NOT NULL,
+    epoch INTEGER NOT NULL,
+    instructions TEXT,
+    PRIMARY KEY(thread_id, agent_id)
+);
+INSERT INTO agent_sessions SELECT thread_id,turn_id,agent_id,session_id,account_id,workspace_root,epoch,instructions
+    FROM session_bindings;
+DROP TABLE session_bindings;
+ALTER TABLE agent_sessions RENAME TO session_bindings;
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -251,17 +286,20 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     let migrations: &[(i64, &str, &str)] = &[
         (1, "initial_schema", SCHEMA_V1_SQL),
         (2, "add_effort_and_speed_columns", SCHEMA_V2_SQL),
+        (3, "native_session_binding", SCHEMA_V3_SQL),
+        (4, "peer_review_and_agent_sessions", SCHEMA_V4_SQL),
     ];
 
     for &(version, name, sql) in migrations {
-        let already_applied: bool = conn
-            .query_row(
+        let already_applied: bool =
+            conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
                 params![version],
                 |row| row.get::<_, i64>(0),
             )
-            .map_err(|e| OllieError::Storage(format!("failed to check migration v{version}: {e}")))?
-            != 0;
+            .map_err(|e| {
+                OllieError::Storage(format!("failed to check migration v{version}: {e}"))
+            })? != 0;
 
         if already_applied {
             continue;
@@ -271,16 +309,54 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         let tx = conn
             .transaction()
             .map_err(|e| OllieError::Storage(format!("failed to start migration tx: {e}")))?;
-        tx.execute_batch(sql)
-            .map_err(|e| OllieError::Storage(format!("migration v{version} ({name}) failed: {e}")))?;
+        tx.execute_batch(sql).map_err(|e| {
+            OllieError::Storage(format!("migration v{version} ({name}) failed: {e}"))
+        })?;
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
             params![version, name, now_rfc3339()],
         )
         .map_err(|e| OllieError::Storage(format!("failed to record migration v{version}: {e}")))?;
-        tx.commit()
-            .map_err(|e| OllieError::Storage(format!("failed to commit migration v{version}: {e}")))?;
+        tx.commit().map_err(|e| {
+            OllieError::Storage(format!("failed to commit migration v{version}: {e}"))
+        })?;
     }
 
     Ok(())
+}
+
+#[test]
+fn v3_sessions_survive_the_peer_migration_and_keep_foreign_keys() {
+    let mut db = Connection::open_in_memory().unwrap();
+    apply_pragmas(&db).unwrap();
+    for schema in [SCHEMA_V1_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL] {
+        db.execute_batch(schema).unwrap();
+    }
+    db.execute_batch("
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+        INSERT INTO schema_migrations VALUES (1,'initial_schema','now'),(2,'add_effort_and_speed_columns','now'),(3,'native_session_binding','now');
+        INSERT INTO projects(project_id,name,repo_root_path,default_agent_id,default_execution_mode,worktree_policy,created_at,updated_at)
+            VALUES ('p','Test','/tmp','codex','plan','shared_in_place','now','now');
+        INSERT INTO threads(thread_id,project_id,title,status,active_agent_id,execution_mode,created_at,updated_at)
+            VALUES ('t','p','Test','idle','codex','plan','now','now');
+        INSERT INTO turns(turn_id,thread_id,seq,agent_id,execution_mode,prompt,status,context_mode,started_at)
+            VALUES ('u','t',1,'codex','plan','hello','completed','replay_folded','now');
+        INSERT INTO session_bindings VALUES('t','u','codex','s',NULL,'/tmp',0,NULL);
+    ").unwrap();
+    run_migrations(&mut db).unwrap();
+    run_migrations(&mut db).unwrap();
+    let id: String = db
+        .query_row(
+            "SELECT session_id FROM session_bindings WHERE thread_id='t' AND agent_id='codex'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(id, "s");
+    db.execute("DELETE FROM turns WHERE turn_id='u'", [])
+        .unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM session_bindings", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
 }

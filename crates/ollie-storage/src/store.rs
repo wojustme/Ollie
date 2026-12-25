@@ -3,7 +3,7 @@
 
 use crate::schema::{apply_pragmas, is_incompatible_legacy_db, run_migrations};
 use ollie_core::{
-    new_id, now_rfc3339, sha256_file_hex, AgentExecutionMode, AgentProtocolKind, AppSettings,
+    new_id, now_rfc3339, AgentExecutionMode, AgentProtocolKind, AppSettings,
     ApprovalDecision, ApprovalRequest, ApprovalStatus, AttachmentRef, ByosAccount,
     ContextCheckpoint, ContextExecutionMode, CreateAccountInput, CreateProjectInput,
     CreateThreadInput, CustomAgentConfig, OllieError, OllieResult, PlanItem, ProjectRecord,
@@ -18,6 +18,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, warn};
+
+#[path = "attachments.rs"]
+mod attachments;
+#[path = "history.rs"]
+mod history;
+pub use history::SessionBinding;
 
 const SETTINGS_KEY: &str = "app_settings";
 
@@ -337,6 +343,7 @@ impl OllieStore {
             .unwrap_or(project.default_execution_mode)
             .clamp_to_ceiling(project.max_execution_mode);
 
+        let use_defaults = input.agent_id.as_deref().is_none_or(|id| id.trim().is_empty() || id.trim() == project.default_agent_id);
         let record = ThreadRecord {
             thread_id: new_id("thr"),
             project_id: project.project_id.clone(),
@@ -351,11 +358,11 @@ impl OllieStore {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| project.default_agent_id.clone()),
-            active_model_id: clean_opt_string(input.model_id).or(project.default_model_id.clone()),
+            active_model_id: clean_opt_string(input.model_id).or_else(|| project.default_model_id.clone().filter(|_| use_defaults)),
             reasoning_effort: clean_opt_string(input.reasoning_effort)
-                .or(project.default_reasoning_effort.clone()),
+                .or_else(|| project.default_reasoning_effort.clone().filter(|_| use_defaults)),
             inference_speed: clean_opt_string(input.inference_speed)
-                .or(project.default_inference_speed.clone()),
+                .or_else(|| project.default_inference_speed.clone().filter(|_| use_defaults)),
             execution_mode,
             native_session_id: None,
             native_session_agent_id: None,
@@ -425,7 +432,6 @@ impl OllieStore {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
         let mut thread = get_thread_tx(&tx, &input.thread_id)?;
-        let project = get_project_tx(&tx, &thread.project_id)?;
         let mut title_changed = false;
 
         if let Some(title) = input.title {
@@ -437,7 +443,10 @@ impl OllieStore {
         }
         if let Some(agent_id) = input.active_agent_id {
             let trimmed = agent_id.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && trimmed != thread.active_agent_id {
+                thread.active_model_id = None;
+                thread.reasoning_effort = None;
+                thread.inference_speed = None;
                 thread.active_agent_id = trimmed.to_string();
             }
         }
@@ -451,6 +460,7 @@ impl OllieStore {
             thread.inference_speed = clean_opt_string(speed_opt);
         }
         if let Some(mode) = input.execution_mode {
+            let project = get_project_tx(&tx, &thread.project_id)?;
             thread.execution_mode = mode.clamp_to_ceiling(project.max_execution_mode);
         }
         if let Some(pinned) = input.pinned {
@@ -572,27 +582,38 @@ impl OllieStore {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
         let source = get_thread_tx(&tx, thread_id)?;
-        let source_turns = list_turns_tx(&tx, thread_id)?;
+        // Keep large tool transcripts and assistant bodies inside SQLite. A fork
+        // needs new local IDs, not a decoded copy of every historical turn.
+        let (max_copied_seq,total_in,total_out):(i64,i64,i64)=tx.query_row(
+            "SELECT COALESCE(MAX(seq),0),
+                    COALESCE(SUM(json_extract(usage_json,'$.inputTokens')),0),
+                    COALESCE(SUM(json_extract(usage_json,'$.outputTokens')),0)
+             FROM turns WHERE thread_id=?1 AND seq<=?2",
+            params![thread_id,through_seq.unwrap_or(i64::MAX)],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).map_err(storage_err)?;
 
-        let copied_turns: Vec<TurnRecord> = source_turns
-            .into_iter()
-            .filter(|t| through_seq.is_none_or(|max_s| t.seq <= max_s))
-            .collect();
-
-        let (total_in, total_out) = copied_turns.iter().fold((0i64, 0i64), |acc, t| {
-            let (i, o) = t
-                .usage
-                .as_ref()
-                .map(|u| (u.input_tokens as i64, u.output_tokens as i64))
-                .unwrap_or((0, 0));
-            (acc.0.saturating_add(i), acc.1.saturating_add(o))
-        });
-
+        // Keep sibling branches identifiable, even if the same turn is forked
+        // twice. Choose the label inside the insert transaction.
+        let base = format!("{} (Fork #{max_copied_seq})", source.title);
+        let titles = tx
+            .prepare("SELECT title FROM threads WHERE project_id=?1 AND instr(title, ?2)=1")
+            .map_err(storage_err)?
+            .query_map(params![source.project_id, base], |row| row.get::<_, String>(0))
+            .map_err(storage_err)?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(storage_err)?;
+        let mut title = base.clone();
+        let mut copy = 2;
+        while titles.contains(&title) {
+            title = format!("{base} · {copy}");
+            copy += 1;
+        }
         let now = now_rfc3339();
         let forked = ThreadRecord {
             thread_id: new_id("thr"),
             project_id: source.project_id.clone(),
-            title: format!("{} (Fork)", source.title),
+            title,
             status: ThreadStatus::Idle,
             active_agent_id: source.active_agent_id.clone(),
             active_model_id: source.active_model_id.clone(),
@@ -615,13 +636,28 @@ impl OllieStore {
         insert_thread_tx(&tx, &forked)?;
         upsert_thread_search_index(&tx, &forked)?;
 
-        let max_copied_seq = copied_turns.last().map(|t| t.seq).unwrap_or(0);
-        for mut turn in copied_turns {
-            turn.turn_id = new_id("turn");
-            turn.thread_id = forked.thread_id.clone();
-            insert_turn_tx(&tx, &turn)?;
-            upsert_turn_search_index(&tx, &forked, &turn)?;
-        }
+        // Snapshot refs are owned by the source thread. The engine can pin a
+        // new pair for the fork point after creating an isolated worktree.
+        tx.execute(
+            "INSERT INTO turns (
+                turn_id,thread_id,seq,agent_id,model_id,reasoning_effort,inference_speed,execution_mode,
+                prompt,attachments_json,steering_notes_json,assistant_text,reasoning_text,tool_calls_json,
+                plan_items_json,status,error_message,footprint_json,usage_json,context_mode,started_at,
+                completed_at,review_of_seq,handoff_from_agent_id)
+             SELECT 'turn_'||lower(hex(randomblob(16))),?1,seq,agent_id,model_id,reasoning_effort,
+                inference_speed,execution_mode,prompt,attachments_json,steering_notes_json,assistant_text,
+                reasoning_text,tool_calls_json,plan_items_json,status,error_message,footprint_json,usage_json,
+                context_mode,started_at,completed_at,review_of_seq,handoff_from_agent_id
+             FROM turns WHERE thread_id=?2 AND seq<=?3",
+            params![forked.thread_id,thread_id,max_copied_seq],
+        ).map_err(storage_err)?;
+        tx.execute(
+            "INSERT INTO search_index (thread_id,turn_id,project_id,title,body)
+             SELECT thread_id,turn_id,?2,?3,prompt||char(10)||
+                COALESCE((SELECT group_concat(value,char(10)) FROM json_each(turns.steering_notes_json)),'')
+                ||char(10)||assistant_text FROM turns WHERE thread_id=?1",
+            params![forked.thread_id,forked.project_id,forked.title],
+        ).map_err(storage_err)?;
 
         // Copy checkpoints within the forked turn range.
         if max_copied_seq > 0 {
@@ -705,7 +741,7 @@ impl OllieStore {
                     prompt, attachments_json, steering_notes_json, assistant_text, reasoning_text,
                     tool_calls_json, plan_items_json, status, error_message, pre_snapshot_ref,
                     post_snapshot_ref, footprint_json, usage_json, context_mode, started_at, completed_at,
-                    inference_speed
+                    inference_speed, review_of_seq, handoff_from_agent_id
              FROM turns WHERE turn_id = ?1",
             params![turn_id],
             map_turn_row,
@@ -734,7 +770,7 @@ impl OllieStore {
                     execution_mode = ?5,
                     prompt = ?6,
                     attachments_json = ?7,
-                    steering_notes_json = ?8,
+                    steering_notes_json = CASE WHEN json_array_length(steering_notes_json)>json_array_length(?8) THEN steering_notes_json ELSE ?8 END,
                     assistant_text = ?9,
                     reasoning_text = ?10,
                     tool_calls_json = ?11,
@@ -1569,76 +1605,6 @@ impl OllieStore {
 
         Ok(results)
     }
-
-    // -------------------------------------------------------------------------
-    // Attachments (SHA-256 content-addressed staging)
-    // -------------------------------------------------------------------------
-
-    pub fn stage_attachment_blob(
-        &self,
-        blobs_dir: &Path,
-        source_path: &Path,
-    ) -> OllieResult<AttachmentRef> {
-        if !source_path.is_file() {
-            return Err(OllieError::NotFound(format!(
-                "attachment source file {}",
-                source_path.display()
-            )));
-        }
-
-        let (sha256, size_bytes) = sha256_file_hex(source_path)?;
-        let name = source_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("attachment")
-            .to_string();
-        let ext = source_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .filter(|s| !s.is_empty() && s.len() <= 16 && s.chars().all(|c| c.is_ascii_alphanumeric()));
-
-        let bucket_dir = blobs_dir.join(&sha256[..2]);
-        fs::create_dir_all(&bucket_dir)?;
-
-        let blob_filename = match &ext {
-            Some(e) => format!("{sha256}.{e}"),
-            None => sha256.clone(),
-        };
-        let dest_path = bucket_dir.join(blob_filename);
-        if !dest_path.exists() {
-            fs::copy(source_path, &dest_path)?;
-        }
-
-        let mime_type = guess_mime_type(ext.as_deref()).to_string();
-        let attachment = AttachmentRef {
-            attachment_id: new_id("att"),
-            name,
-            mime_type,
-            path: dest_path.to_string_lossy().to_string(),
-            size_bytes,
-        };
-
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO attachments (
-                attachment_id, sha256, name, mime_type, path, size_bytes, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                attachment.attachment_id,
-                sha256,
-                attachment.name,
-                attachment.mime_type,
-                attachment.path,
-                attachment.size_bytes as i64,
-                now_rfc3339(),
-            ],
-        )
-        .map_err(storage_err)?;
-
-        Ok(attachment)
-    }
 }
 
 // =============================================================================
@@ -1802,8 +1768,9 @@ fn insert_turn_tx(tx: &Transaction<'_>, turn: &TurnRecord) -> OllieResult<()> {
             turn_id, thread_id, seq, agent_id, model_id, reasoning_effort, inference_speed, execution_mode,
             prompt, attachments_json, steering_notes_json, assistant_text, reasoning_text,
             tool_calls_json, plan_items_json, status, error_message, pre_snapshot_ref,
-            post_snapshot_ref, footprint_json, usage_json, context_mode, started_at, completed_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+            post_snapshot_ref, footprint_json, usage_json, context_mode, started_at, completed_at,
+            review_of_seq, handoff_from_agent_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         params![
             turn.turn_id,
             turn.thread_id,
@@ -1832,6 +1799,8 @@ fn insert_turn_tx(tx: &Transaction<'_>, turn: &TurnRecord) -> OllieResult<()> {
             context_mode_to_str(turn.context_mode),
             turn.started_at,
             turn.completed_at,
+            turn.review_of_seq,
+            turn.handoff_from_agent_id,
         ],
     )
     .map_err(storage_err)?;
@@ -1845,7 +1814,7 @@ fn list_turns_tx(conn: &Connection, thread_id: &str) -> OllieResult<Vec<TurnReco
                     prompt, attachments_json, steering_notes_json, assistant_text, reasoning_text,
                     tool_calls_json, plan_items_json, status, error_message, pre_snapshot_ref,
                     post_snapshot_ref, footprint_json, usage_json, context_mode, started_at, completed_at,
-                    inference_speed
+                    inference_speed, review_of_seq, handoff_from_agent_id
              FROM turns
              WHERE thread_id = ?1
              ORDER BY seq ASC",
@@ -2071,6 +2040,8 @@ fn map_turn_row(row: &Row<'_>) -> rusqlite::Result<TurnRecord> {
         model_id: row.get(4)?,
         reasoning_effort: row.get(5)?,
         inference_speed: row.get(23)?,
+        review_of_seq: row.get(24)?,
+        handoff_from_agent_id: row.get(25)?,
         execution_mode: AgentExecutionMode::parse_flexible(&mode_str),
         prompt: row.get(7)?,
         attachments,
@@ -2316,30 +2287,6 @@ fn protocol_from_str(s: &str) -> AgentProtocolKind {
     }
 }
 
-fn guess_mime_type(ext: Option<&str>) -> &'static str {
-    match ext {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("svg") => "image/svg+xml",
-        Some("pdf") => "application/pdf",
-        Some("json") => "application/json",
-        Some("md" | "markdown") => "text/markdown",
-        Some("txt" | "log") => "text/plain",
-        Some("csv") => "text/csv",
-        Some("html" | "htm") => "text/html",
-        Some("xml") => "application/xml",
-        Some("yaml" | "yml") => "application/yaml",
-        Some("toml") => "application/toml",
-        Some("rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "c" | "cpp" | "h" | "sh") => {
-            "text/plain"
-        }
-        Some("zip") => "application/zip",
-        _ => "application/octet-stream",
-    }
-}
-
 fn archive_legacy_db_files(path: &Path) -> OllieResult<PathBuf> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2392,6 +2339,8 @@ mod tests {
 
     fn sample_turn(thread_id: &str, seq: i64, prompt: &str, assistant: &str) -> TurnRecord {
         TurnRecord {
+            review_of_seq: None,
+            handoff_from_agent_id: None,
             turn_id: new_id("turn"),
             thread_id: thread_id.to_string(),
             seq,
@@ -2532,6 +2481,9 @@ mod tests {
 
         // Fork through seq 2 -> bumps epoch, clears native_session_id, copies turns 1..=2 & checkpoint
         let forked = store.fork_thread(&thread.thread_id, Some(2)).unwrap();
+        assert_eq!(forked.title, format!("{} (Fork #2)", thread.title));
+        let again = store.fork_thread(&thread.thread_id, Some(2)).unwrap();
+        assert_eq!(again.title, format!("{} · 2", forked.title));
         assert_eq!(forked.history_epoch, 1);
         assert!(forked.native_session_id.is_none());
         assert_eq!(forked.total_input_tokens, 200);
@@ -2806,7 +2758,7 @@ mod tests {
         let store = OllieStore::open(&db_path).unwrap();
 
         let src_file = tmp.path().join("diagram.png");
-        fs::write(&src_file, b"fake-png-payload-12345").unwrap();
+        fs::write(&src_file, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR123456").unwrap();
 
         let att1 = store.stage_attachment_blob(&blobs_dir, &src_file).unwrap();
         let att2 = store.stage_attachment_blob(&blobs_dir, &src_file).unwrap();

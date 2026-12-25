@@ -1,6 +1,6 @@
 //! Cross-platform OS sleep prevention controller.
 //!
-//! - macOS: manages a child `caffeinate -i -d` process cleanly, terminating on disable or drop.
+//! - macOS: manages a child `caffeinate -i` process cleanly, terminating on disable or drop.
 //! - Windows 11: maintains a dedicated power-state thread calling `SetThreadExecutionState`
 //!   with `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` so execution state stays pinned to one OS thread.
 //! - Other platforms: tracks logical active state safely as a no-op.
@@ -24,7 +24,7 @@ struct KeepAwakeInner {
     #[cfg(target_os = "macos")]
     caffeinate_child: Option<Child>,
     #[cfg(windows)]
-    win_tx: Option<mpsc::Sender<bool>>,
+    win_tx: Option<mpsc::SyncSender<bool>>,
 }
 
 /// Thread-safe controller managing OS keep-awake assertions according to [`KeepAwakeMode`].
@@ -166,7 +166,7 @@ fn activate_os(st: &mut KeepAwakeInner) {
         return;
     }
     match Command::new("caffeinate")
-        .args(["-i", "-d"])
+        .arg("-i")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -195,7 +195,8 @@ fn activate_os(st: &mut KeepAwakeInner) {
         let _ = tx.send(true);
         return;
     }
-    let (tx, rx) = mpsc::channel::<bool>();
+    // Only a single state change needs to wait for the power helper.
+    let (tx, rx) = mpsc::sync_channel::<bool>(1);
     let spawn_res = std::thread::Builder::new()
         .name("ollie-keep-awake".to_string())
         .spawn(move || {

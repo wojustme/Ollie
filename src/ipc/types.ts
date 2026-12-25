@@ -188,6 +188,8 @@ export interface TurnRecord {
   footprint: TurnArtifactFootprint | null;
   usage: TokenUsage | null;
   contextMode: ContextExecutionMode;
+  reviewOfSeq?: number | null;
+  handoffFromAgentId?: string | null;
   startedAt: string;
   completedAt: string | null;
 }
@@ -201,6 +203,7 @@ export interface SendMessageInput {
   inferenceSpeed?: string | null;
   executionMode?: AgentExecutionMode;
   attachments?: AttachmentRef[];
+  autoReview?: boolean;
 }
 
 export type RiskLevel = "low" | "medium" | "high";
@@ -355,6 +358,7 @@ export interface AgentOverrideConfig {
 }
 
 export interface AppSettings {
+  performanceMode: "eco" | "balanced" | "performance";
   locale: "zh-CN" | "en-US";
   theme: "light" | "dark" | "system";
   sendShortcut: "enter" | "mod_enter";
@@ -384,6 +388,7 @@ export interface BootstrapState {
   accounts: ByosAccount[];
   customAgents: CustomAgentConfig[];
   keepAwakeActive: boolean;
+  onBattery: boolean;
   availableIdes: IdeDescriptor[];
 }
 
@@ -392,6 +397,8 @@ export type EngineEvent =
   | { type: "project_deleted"; projectId: string }
   | { type: "thread_updated"; thread: ThreadRecord }
   | { type: "thread_deleted"; threadId: string }
+  | { type: "review_queued"; threadId: string; turnSeq: number; agentId: string }
+  | { type: "review_skipped"; threadId: string; turnSeq: number; reason: string }
   | { type: "turn_started"; turn: TurnRecord }
   | {
       type: "turn_delta";
@@ -425,6 +432,7 @@ export type EngineEvent =
       models: AgentModelDescriptor[];
     }
   | { type: "keep_awake_changed"; active: boolean; mode: KeepAwakeMode }
+  | { type: "power_changed"; onBattery: boolean }
   | { type: "settings_updated"; settings: AppSettings }
   | {
       type: "system_notice";

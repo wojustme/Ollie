@@ -1,0 +1,744 @@
+//! In-process `OllieEngine`: coordinates SQLite storage, Git worktrees & hidden-ref snapshots,
+//! dual-mode context compaction, BYOS accounts + Keychain, multi-CLI `AgentRuntime`,
+//! Fail-Closed `PermissionGate` / `QuestionGate`, Keep-Awake, OS notifications, and System Tray.
+
+mod attachments;
+mod collaboration;
+mod events;
+mod fork;
+mod permissions;
+pub mod platform;
+mod scheduler;
+mod session_manager;
+#[cfg(test)]
+mod tests;
+mod turns;
+mod workspace;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use ollie_agents::protocol::{
+    classify_tool_kind, is_mutating_tool, is_rate_limit_message, AgentRuntimeEvent,
+    AgentTurnRequest, ApprovalPrompt, ContextBlock, PermissionGate, QuestionGate, QuestionPrompt,
+    TurnOutcomeStatus, DEFAULT_IDLE_TIMEOUT,
+};
+use ollie_agents::{AgentModelProbeResult, AgentRuntime};
+use ollie_core::{
+    build_heuristic_title, compile_context_plan, compute_cooldown_until, extract_footprint, new_id,
+    now_rfc3339, sanitize_path_segment, select_best_account, AgentDoctorItem, AgentExecutionMode,
+    AppSettings, ApprovalDecision, ApprovalRequest, ApprovalStatus, AttachmentRef, BootstrapState,
+    ByosAccount, ContextCompileOptions, CreateAccountInput, CreateProjectInput, CreateThreadInput,
+    CustomAgentConfig, EngineEvent, KeepAwakeMode, LandWorktreeResult, OllieError, OlliePaths,
+    OllieResult, ProjectRecord, QuestionRequest, QuestionStatus, SearchHit, SendMessageInput,
+    ThreadRecord, ThreadStatus, ToolCallKind, ToolCallRecord, TurnArtifactFootprint, TurnRecord,
+    TurnStatus, UpdateProjectInput, UpdateThreadInput, WorktreeDiffResponse,
+};
+use ollie_storage::{OllieStore, ThreadRuntimeUpdate};
+use ollie_workspace::{
+    capture_snapshot, delete_thread_snapshots, detect_default_branch, is_git_repo,
+    land_worktree as ws_land_worktree, revert_to_snapshot, SnapshotPhase, WorktreeEngine,
+};
+use parking_lot::Mutex;
+use permissions::{EnginePermissionGate, EngineQuestionGate};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot};
+use tracing::{info, warn};
+
+use crate::platform::keep_awake::KeepAwakeController;
+use crate::platform::{ide, keychain, terminal};
+
+/// Host UI bridge decoupling `OllieEngine` from Tauri windowing for deterministic unit testing.
+pub trait HostBridge: Send + Sync {
+    fn emit_event(&self, event: &EngineEvent);
+    fn notify(&self, title: &str, body: &str);
+    fn update_tray(
+        &self,
+        running_turns: usize,
+        pending_approvals: usize,
+        mode: KeepAwakeMode,
+        active: bool,
+    );
+}
+
+struct PendingApprovalEntry {
+    options: Vec<ollie_agents::ApprovalOptionHint>,
+    thread_id: String,
+    tx: oneshot::Sender<ApprovalDecision>,
+}
+
+struct PendingQuestionEntry {
+    thread_id: String,
+    tx: oneshot::Sender<Option<String>>,
+}
+
+/// Core in-process orchestration engine for Ollie Desktop.
+pub struct OllieEngine {
+    paths: OlliePaths,
+    store: Arc<OllieStore>,
+    agents: Arc<AgentRuntime>,
+    keep_awake: Arc<KeepAwakeController>,
+    bridge: Arc<dyn HostBridge>,
+    scheduler: Arc<scheduler::TurnScheduler>,
+    running_turns: Mutex<HashMap<String, String>>,
+    pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
+    pending_questions: Mutex<HashMap<String, PendingQuestionEntry>>,
+    allow_always_rules: Mutex<HashSet<(String, String)>>,
+    quitting: AtomicBool,
+}
+
+impl OllieEngine {
+    pub fn new(
+        paths: OlliePaths,
+        store: Arc<OllieStore>,
+        agents: Arc<AgentRuntime>,
+        keep_awake: Arc<KeepAwakeController>,
+        bridge: Arc<dyn HostBridge>,
+    ) -> Arc<Self> {
+        let scheduler = Arc::new(scheduler::TurnScheduler::default());
+        if let Ok(settings) = store.get_settings() {
+            scheduler.set_mode(settings.performance_mode);
+            agents.set_agent_overrides(settings.agent_overrides);
+        }
+        Arc::new(Self {
+            paths,
+            store,
+            agents,
+            keep_awake,
+            bridge,
+            scheduler,
+            running_turns: Mutex::new(HashMap::new()),
+            pending_approvals: Mutex::new(HashMap::new()),
+            pending_questions: Mutex::new(HashMap::new()),
+            allow_always_rules: Mutex::new(HashSet::new()),
+            quitting: AtomicBool::new(false),
+        })
+    }
+
+    /// Cleanly reset any threads/approvals/questions left mid-flight from a prior crash.
+    pub fn recover_interrupted_state(&self) {
+        if let Ok(threads) = self.store.list_threads(None, true) {
+            for thread in threads {
+                if matches!(
+                    thread.status,
+                    ThreadStatus::Running
+                        | ThreadStatus::AwaitingApproval
+                        | ThreadStatus::AwaitingQuestion
+                ) {
+                    let _ = self.store.mark_interrupted(&thread.thread_id);
+                    let _ = self.store.expire_pending_for_thread(&thread.thread_id);
+                    let _ = self.store.cancel_pending_for_thread(&thread.thread_id);
+                    let _ = self.store.update_thread_runtime_state(
+                        &thread.thread_id,
+                        ThreadRuntimeUpdate {
+                            status: Some(ThreadStatus::Idle),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        self.refresh_tray();
+    }
+
+    pub fn emit(&self, event: EngineEvent) {
+        self.bridge.emit_event(&event);
+    }
+
+    pub fn keep_awake_mode(&self) -> KeepAwakeMode {
+        self.keep_awake.mode()
+    }
+
+    pub fn keep_awake_active(&self) -> bool {
+        self.keep_awake.is_active()
+    }
+
+    pub fn mark_quitting(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
+    pub fn should_minimize_to_tray(&self) -> bool {
+        self.store
+            .get_settings()
+            .map(|s| s.minimize_to_tray)
+            .unwrap_or(true)
+    }
+
+    fn refresh_keep_awake_and_tray(&self) {
+        let running = self.running_turns.lock().len();
+        let (changed, active) = self.keep_awake.set_running_turns(running);
+        if changed {
+            self.emit(EngineEvent::KeepAwakeChanged {
+                active,
+                mode: self.keep_awake.mode(),
+            });
+        }
+        self.refresh_tray();
+    }
+
+    pub fn refresh_tray(&self) {
+        let running = self.running_turns.lock().len();
+        let pending_approvals = self.pending_approvals.lock().len();
+        self.bridge.update_tray(
+            running,
+            pending_approvals,
+            self.keep_awake.mode(),
+            self.keep_awake.is_active(),
+        );
+    }
+
+    // =========================================================================
+    // Bootstrap & Settings
+    // =========================================================================
+
+    pub fn bootstrap_state(&self) -> OllieResult<BootstrapState> {
+        let settings = self.store.get_settings()?;
+        let projects = self.store.list_projects()?;
+        let threads = self.store.list_threads(None, true)?;
+        let pending_approvals = self.store.list_pending_approvals(None)?;
+        let pending_questions = self.store.list_pending_questions(None)?;
+        let accounts = self.store.list_accounts(None)?;
+        let custom_agents = self.store.list_custom_agents()?;
+
+        Ok(BootstrapState {
+            platform: platform::platform_name().to_string(),
+            arch: platform::arch_name().to_string(),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            settings,
+            projects,
+            threads,
+            pending_approvals,
+            pending_questions,
+            accounts,
+            custom_agents,
+            keep_awake_active: self.keep_awake.is_active(),
+            on_battery: self.refresh_power(),
+            available_ides: ide::detect_available_ides(),
+        })
+    }
+
+    pub fn update_settings(&self, settings: AppSettings) -> OllieResult<AppSettings> {
+        let saved = self.store.save_settings(&settings)?;
+        self.scheduler.set_mode(saved.performance_mode);
+        self.agents
+            .set_agent_overrides(saved.agent_overrides.clone());
+        let (ka_changed, active) = self.keep_awake.set_mode(saved.keep_awake_mode);
+        if ka_changed {
+            self.emit(EngineEvent::KeepAwakeChanged {
+                active,
+                mode: saved.keep_awake_mode,
+            });
+        }
+        self.emit(EngineEvent::SettingsUpdated {
+            settings: saved.clone(),
+        });
+        self.refresh_tray();
+        Ok(saved)
+    }
+
+    pub fn set_keep_awake_mode(&self, mode: KeepAwakeMode) -> OllieResult<(bool, KeepAwakeMode)> {
+        let mut settings = self.store.get_settings()?;
+        settings.keep_awake_mode = mode;
+        let saved = self.store.save_settings(&settings)?;
+        let (_, active) = self.keep_awake.set_mode(mode);
+        self.emit(EngineEvent::KeepAwakeChanged { active, mode });
+        self.emit(EngineEvent::SettingsUpdated { settings: saved });
+        self.refresh_tray();
+        Ok((active, mode))
+    }
+
+    // =========================================================================
+    // Projects
+    // =========================================================================
+
+    pub async fn create_project(&self, input: CreateProjectInput) -> OllieResult<ProjectRecord> {
+        let root_path = PathBuf::from(input.repo_root_path.trim());
+        if !root_path.exists() {
+            return Err(OllieError::InvalidInput(format!(
+                "project directory does not exist: {}",
+                root_path.display()
+            )));
+        }
+
+        let is_git = is_git_repo(&root_path).await;
+        let default_branch = if is_git {
+            detect_default_branch(&root_path).await.ok().flatten()
+        } else {
+            None
+        };
+
+        let project = self.store.create_project(input, is_git, default_branch)?;
+        self.emit(EngineEvent::ProjectUpdated {
+            project: project.clone(),
+        });
+        Ok(project)
+    }
+
+    pub fn update_project(&self, input: UpdateProjectInput) -> OllieResult<ProjectRecord> {
+        let project = self.store.update_project(input)?;
+        self.emit(EngineEvent::ProjectUpdated {
+            project: project.clone(),
+        });
+        Ok(project)
+    }
+
+    pub async fn delete_project(&self, project_id: &str) -> OllieResult<()> {
+        let project = self.store.get_project(project_id)?;
+        let threads = self.store.list_threads(Some(project_id), true)?;
+
+        let _leases = threads
+            .iter()
+            .map(|thread| self.scheduler.exclusive(&thread.thread_id))
+            .collect::<OllieResult<Vec<_>>>()?;
+        for thread in &threads {
+            self.cleanup_thread_workspace(&project, thread).await;
+        }
+
+        self.store.delete_project(project_id)?;
+        self.emit(EngineEvent::ProjectDeleted {
+            project_id: project_id.to_string(),
+        });
+        Ok(())
+    }
+
+    // =========================================================================
+    // Threads & Turns
+    // =========================================================================
+
+    pub fn create_thread(&self, input: CreateThreadInput) -> OllieResult<ThreadRecord> {
+        let thread = self.store.create_thread(input)?;
+        self.emit(EngineEvent::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        Ok(thread)
+    }
+
+    pub fn update_thread(&self, input: UpdateThreadInput) -> OllieResult<ThreadRecord> {
+        let thread = self.store.update_thread(input)?;
+        self.emit(EngineEvent::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        Ok(thread)
+    }
+
+    pub async fn delete_thread(&self, thread_id: &str) -> OllieResult<()> {
+        let thread = self.store.get_thread(thread_id)?;
+        let project = self.store.get_project(&thread.project_id).ok();
+
+        let _lease = self.scheduler.exclusive(thread_id)?;
+        self.clear_allow_always_for_thread(thread_id);
+
+        if let Some(ref proj) = project {
+            self.cleanup_thread_workspace(proj, &thread).await;
+        }
+
+        self.store.delete_thread(thread_id)?;
+        self.emit(EngineEvent::ThreadDeleted {
+            thread_id: thread_id.to_string(),
+        });
+        Ok(())
+    }
+
+    pub fn list_snapshot_seqs(&self, thread_id: &str) -> OllieResult<Vec<i64>> {
+        self.store.list_snapshot_seqs(thread_id)
+    }
+
+    pub fn list_turns(&self, thread_id: &str) -> OllieResult<Vec<TurnRecord>> {
+        self.store.list_turns(thread_id)
+    }
+
+    pub fn list_turns_page(
+        &self,
+        thread_id: &str,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> OllieResult<Vec<TurnRecord>> {
+        self.store.list_turns_page(thread_id, before_seq, limit)
+    }
+
+    pub fn stage_attachment(&self, source_path: &str) -> OllieResult<AttachmentRef> {
+        if source_path.trim().is_empty() {
+            return Err(OllieError::InvalidInput(
+                "attachment source_path cannot be empty".to_string(),
+            ));
+        }
+        self.store
+            .stage_attachment_blob(&self.paths.blobs_dir(), Path::new(source_path))
+    }
+
+    pub fn stage_attachment_bytes(&self, name: &str, data: &[u8]) -> OllieResult<AttachmentRef> {
+        self.store
+            .stage_attachment_bytes(&self.paths.blobs_dir(), name, data)
+    }
+
+    // =========================================================================
+    // Approvals & QuestionGate
+    // =========================================================================
+
+    pub fn resolve_approval(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+        reason: Option<&str>,
+    ) -> OllieResult<ApprovalRequest> {
+        let approval = {
+            use ollie_agents::ApprovalOptionKind;
+            let mut pending = self.pending_approvals.lock();
+            let entry = pending
+                .get(approval_id)
+                .ok_or_else(|| OllieError::InvalidInput("approval is no longer active".into()))?;
+            let native = !entry.options.is_empty();
+            let required = match decision {
+                ApprovalDecision::Allow => Some(ApprovalOptionKind::AllowOnce),
+                ApprovalDecision::AllowAlways => Some(ApprovalOptionKind::AllowAlways),
+                ApprovalDecision::Deny => None,
+            };
+            if native
+                && required.is_some_and(|kind| !entry.options.iter().any(|item| item.kind == kind))
+            {
+                return Err(OllieError::PermissionDenied(
+                    "the CLI did not offer that permission scope".into(),
+                ));
+            }
+            let approval = self.store.resolve_approval(approval_id, decision, reason)?;
+            // ACP owns remembered decisions and their scope. A local rule for an
+            // entire tool would silently widen a one-command or one-path grant.
+            if !native && decision == ApprovalDecision::AllowAlways {
+                self.allow_always_rules.lock().insert((
+                    approval.thread_id.clone(),
+                    approval.tool_name.to_ascii_lowercase(),
+                ));
+            }
+            if let Some(entry) = pending.remove(approval_id) {
+                let _ = entry.tx.send(decision);
+            }
+            approval
+        };
+
+        self.emit(EngineEvent::ApprovalResolved {
+            approval: approval.clone(),
+        });
+        self.refresh_tray();
+        Ok(approval)
+    }
+
+    pub fn answer_question(
+        &self,
+        question_id: &str,
+        answer: String,
+    ) -> OllieResult<QuestionRequest> {
+        let question = self.store.answer_question(question_id, &answer)?;
+
+        if let Some(entry) = self.pending_questions.lock().remove(question_id) {
+            let _ = entry.tx.send(Some(answer));
+        }
+
+        self.emit(EngineEvent::QuestionResolved {
+            question: question.clone(),
+        });
+        self.refresh_tray();
+        Ok(question)
+    }
+
+    fn is_tool_allowed_always(&self, thread_id: &str, tool_name: &str) -> bool {
+        self.allow_always_rules
+            .lock()
+            .contains(&(thread_id.to_string(), tool_name.to_ascii_lowercase()))
+    }
+
+    fn clear_allow_always_for_thread(&self, thread_id: &str) {
+        self.allow_always_rules
+            .lock()
+            .retain(|(tid, _)| tid != thread_id);
+    }
+
+    fn clear_pending_gates_for_thread(&self, thread_id: &str) {
+        let expired_approvals = {
+            let mut map = self.pending_approvals.lock();
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, entry)| entry.thread_id == thread_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in &keys {
+                if let Some(entry) = map.remove(key) {
+                    let _ = entry.tx.send(ApprovalDecision::Deny);
+                }
+            }
+            keys
+        };
+
+        let cancelled_questions = {
+            let mut map = self.pending_questions.lock();
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, entry)| entry.thread_id == thread_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in &keys {
+                if let Some(entry) = map.remove(key) {
+                    let _ = entry.tx.send(None);
+                }
+            }
+            keys
+        };
+
+        if !expired_approvals.is_empty() {
+            let pending = self
+                .store
+                .list_pending_approvals(Some(thread_id))
+                .unwrap_or_default();
+            let _ = self.store.expire_pending_for_thread(thread_id);
+            for mut appr in pending {
+                appr.status = ApprovalStatus::Expired;
+                appr.decided_at = Some(now_rfc3339());
+                self.emit(EngineEvent::ApprovalResolved { approval: appr });
+            }
+        }
+
+        if !cancelled_questions.is_empty() {
+            let pending = self
+                .store
+                .list_pending_questions(Some(thread_id))
+                .unwrap_or_default();
+            let _ = self.store.cancel_pending_for_thread(thread_id);
+            for mut q in pending {
+                q.status = QuestionStatus::Cancelled;
+                q.answered_at = Some(now_rfc3339());
+                self.emit(EngineEvent::QuestionResolved { question: q });
+            }
+        }
+    }
+
+    // =========================================================================
+    // Search
+    // =========================================================================
+
+    pub fn search_threads(&self, query: &str, limit: Option<usize>) -> OllieResult<Vec<SearchHit>> {
+        self.store.search_threads(query, limit.unwrap_or(20))
+    }
+
+    // =========================================================================
+    // Agents & Doctor
+    // =========================================================================
+
+    pub async fn run_agent_doctor(&self) -> Vec<AgentDoctorItem> {
+        self.agents.run_doctor_fast().await
+    }
+
+    pub async fn refresh_agent_models(
+        &self,
+        agent_id: &str,
+        force: bool,
+    ) -> OllieResult<AgentModelProbeResult> {
+        let res = self
+            .agents
+            .refresh_agent_models(agent_id, force)
+            .await
+            .map_err(|e| OllieError::Agent(e.to_string()))?;
+        if res.live && !res.models.is_empty() {
+            self.emit(EngineEvent::ModelsDiscovered {
+                agent_id: agent_id.to_string(),
+                models: res.models.clone(),
+            });
+        }
+        Ok(res)
+    }
+
+    pub fn upsert_custom_agent(&self, config: CustomAgentConfig) -> OllieResult<CustomAgentConfig> {
+        let saved = self.store.upsert_custom_agent(&config)?;
+        self.agents.upsert_custom_agent(saved.clone());
+        Ok(saved)
+    }
+
+    pub fn delete_custom_agent(&self, agent_id: &str) -> OllieResult<()> {
+        self.store.delete_custom_agent(agent_id)?;
+        self.agents.remove_custom_agent(agent_id);
+        Ok(())
+    }
+
+    // =========================================================================
+    // BYOS Accounts & Keychain
+    // =========================================================================
+
+    pub fn create_account(&self, input: CreateAccountInput) -> OllieResult<ByosAccount> {
+        let secret = input.api_key_secret.clone();
+        let slug = format!(
+            "{}-{}",
+            sanitize_path_segment(&input.label),
+            &new_id("home")[5..13]
+        );
+        let home_dir = self.paths.account_home_dir(&input.agent_id, &slug);
+        fs::create_dir_all(&home_dir)?;
+
+        let home_dir_str = home_dir.to_string_lossy().into_owned();
+        let account = self.store.create_account(input, &home_dir_str)?;
+
+        if let Some(raw_secret) = secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = keychain::store_account_secret(&account.account_id, raw_secret);
+        }
+
+        self.emit(EngineEvent::AccountUpdated {
+            account: account.clone(),
+        });
+        Ok(account)
+    }
+
+    pub fn update_account(
+        &self,
+        account_id: &str,
+        label: Option<String>,
+        priority: Option<i32>,
+        enabled: Option<bool>,
+    ) -> OllieResult<ByosAccount> {
+        let account = self
+            .store
+            .update_account(account_id, label, priority, enabled)?;
+        self.emit(EngineEvent::AccountUpdated {
+            account: account.clone(),
+        });
+        Ok(account)
+    }
+
+    pub fn clear_account_cooldown(&self, account_id: &str) -> OllieResult<ByosAccount> {
+        let account = self.store.clear_account_cooldown(account_id)?;
+        self.emit(EngineEvent::AccountUpdated {
+            account: account.clone(),
+        });
+        Ok(account)
+    }
+
+    pub fn delete_account(&self, account_id: &str) -> OllieResult<()> {
+        let account = self.store.get_account(account_id)?;
+        keychain::delete_account_secret(account_id);
+        self.store.delete_account(account_id)?;
+
+        // Clean up isolated account home directory if it resides under Ollie's accounts dir.
+        let home_path = PathBuf::from(&account.home_dir);
+        if home_path.starts_with(self.paths.accounts_dir()) && home_path.exists() {
+            let _ = fs::remove_dir_all(&home_path);
+        }
+
+        self.emit(EngineEvent::AccountDeleted {
+            account_id: account_id.to_string(),
+        });
+        Ok(())
+    }
+
+    pub fn launch_account_login_terminal(&self, account_id: &str) -> OllieResult<()> {
+        let account = self.store.get_account(account_id)?;
+        let home_env_keys = self
+            .agents
+            .resolve_manifest(&account.agent_id)
+            .map(|m| m.account_home_env_keys)
+            .unwrap_or_default();
+        terminal::launch_account_login_terminal(
+            &account.agent_id,
+            &home_env_keys,
+            Path::new(&account.home_dir),
+        )
+        .map_err(OllieError::Config)
+    }
+
+    // =========================================================================
+    // Native OS Actions
+    // =========================================================================
+
+    pub fn open_in_ide(&self, path: &str, ide_id: Option<&str>) -> OllieResult<()> {
+        let resolved_ide = match ide_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => id.to_string(),
+            None => self.store.get_settings()?.preferred_ide,
+        };
+        ide::open_in_ide(Path::new(path), &resolved_ide).map_err(OllieError::Config)
+    }
+
+    pub fn reveal_in_file_manager(&self, path: &str) -> OllieResult<()> {
+        ide::reveal_in_file_manager(Path::new(path)).map_err(OllieError::Config)
+    }
+
+    // =========================================================================
+    // Clean Shutdown
+    // =========================================================================
+
+    pub async fn shutdown(&self) {
+        info!("shutting down OllieEngine");
+        self.mark_quitting();
+        self.scheduler.shutdown();
+
+        let thread_ids: Vec<String> = self.running_turns.lock().keys().cloned().collect();
+        for tid in thread_ids {
+            self.clear_pending_gates_for_thread(&tid);
+        }
+
+        self.agents.shutdown().await;
+        self.keep_awake.disable();
+    }
+}
+
+fn is_default_thread_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("new thread")
+        || trimmed == "新对话"
+        || trimmed == "新建会话"
+}
+
+fn build_short_code(approval_id: &str) -> String {
+    let suffix = approval_id.rsplit('_').next().unwrap_or(approval_id);
+    suffix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(6)
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+fn resolve_cooldown_timestamp(now: DateTime<Utc>, reset_at: Option<&str>) -> String {
+    if let Some(raw) = reset_at.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(parsed) = DateTime::parse_from_rfc3339(raw) {
+            let utc = parsed.with_timezone(&Utc);
+            if utc > now {
+                return utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            }
+        }
+    }
+    compute_cooldown_until(now, None)
+}
+
+fn merge_footprints(
+    primary: TurnArtifactFootprint,
+    extracted: TurnArtifactFootprint,
+) -> TurnArtifactFootprint {
+    let mut files_read: BTreeSet<String> = primary.files_read.into_iter().collect();
+    files_read.extend(extracted.files_read);
+
+    let mut files_modified: BTreeSet<String> = primary.files_modified.into_iter().collect();
+    files_modified.extend(extracted.files_modified);
+
+    let mut commands_run = primary.commands_run;
+    for cmd in extracted.commands_run {
+        if !commands_run.contains(&cmd) {
+            commands_run.push(cmd);
+        }
+    }
+
+    let summary = if !extracted.summary.trim().is_empty() {
+        extracted.summary
+    } else {
+        primary.summary
+    };
+
+    TurnArtifactFootprint {
+        files_read: files_read.into_iter().collect(),
+        files_modified: files_modified.into_iter().collect(),
+        commands_run,
+        summary,
+    }
+}

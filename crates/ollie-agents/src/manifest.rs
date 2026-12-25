@@ -456,7 +456,7 @@ pub fn builtin_manifest(agent_id: &str) -> Option<AgentManifest> {
             capabilities: AgentCapabilities {
                 resume: true,
                 steer: true,
-                fork: false,
+                fork: true,
                 revert: false,
                 models: true,
                 usage: true,

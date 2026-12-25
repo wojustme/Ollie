@@ -470,6 +470,8 @@ fn codex_execution_mode_mapping_and_model_list_parsing() {
     assert_eq!(models[0].supported_speeds, None);
     assert_eq!(models[1].id, "gpt-6-astra");
     assert_eq!(models[1].supported_speeds, None);
+    let missing_default = parse_codex_model_list_response(&json!({"data":[{"id":"first"}]}));
+    assert!(!missing_default[0].is_default);
 }
 
 #[test]
@@ -857,7 +859,7 @@ for line in sys.stdin:
         created_at: "2026-01-01T00:00:00Z".to_string(),
     });
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(128);
     let req = AgentTurnRequest::new("th-acp", "turn-1", "mock-acp", tmp.path(), "Run check");
 
     let outcome = runtime
@@ -957,7 +959,7 @@ for line in sys.stdin:
         calls: AtomicUsize::new(0),
     });
 
-    let (tx1, _rx1) = mpsc::unbounded_channel();
+    let (tx1, _rx1) = mpsc::channel(128);
     let req1 = AgentTurnRequest::new("th-c", "t1", "mock-codex", tmp.path(), "Turn 1");
     let out1 = runtime
         .run_turn(req1, tx1, perm_gate.clone(), q_gate.clone())
@@ -970,7 +972,7 @@ for line in sys.stdin:
     assert_eq!(q_gate.calls.load(Ordering::SeqCst), 1);
 
     // Second turn reuses the SAME warm codex process (same PID!)
-    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let (tx2, _rx2) = mpsc::channel(128);
     let mut req2 = AgentTurnRequest::new("th-c", "t2", "mock-codex", tmp.path(), "Turn 2");
     req2.native_session_id = out1.native_session_id.clone();
     let out2 = runtime
@@ -1039,7 +1041,7 @@ print(json.dumps({
     });
 
     // Plan mode must force Fail-Closed deny for Write tool even if gate would auto-allow!
-    let (tx, _rx) = mpsc::unbounded_channel();
+    let (tx, _rx) = mpsc::channel(128);
     let mut req = AgentTurnRequest::new("th-cl", "t1", "mock-claude", tmp.path(), "Write a file");
     req.execution_mode = AgentExecutionMode::Plan;
     let out = runtime
@@ -1074,7 +1076,7 @@ print(json.dumps({
         created_at: "2026-01-01T00:00:00Z".to_string(),
     });
 
-    let (tx_s, _rx_s) = mpsc::unbounded_channel();
+    let (tx_s, _rx_s) = mpsc::channel(128);
     let req_s = AgentTurnRequest::new("th-s", "t1", "mock-stdio", tmp.path(), "Hello stdio");
     let out_s = runtime
         .run_turn(
@@ -1143,7 +1145,7 @@ for line in sys.stdin:
         created_at: "2026-01-01T00:00:00Z".to_string(),
     });
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(128);
     let rt_clone = runtime.clone();
     let ws = tmp.path().to_path_buf();
     let turn_task = tokio::spawn(async move {
@@ -1189,7 +1191,7 @@ for line in sys.stdin:
         created_at: "2026-01-01T00:00:00Z".to_string(),
     });
 
-    let (tx_c, mut rx_c) = mpsc::unbounded_channel();
+    let (tx_c, mut rx_c) = mpsc::channel(128);
     let rt_cancel = runtime.clone();
     let ws2 = tmp.path().to_path_buf();
     let cancel_task = tokio::spawn(async move {
@@ -1233,7 +1235,7 @@ print(json.dumps({"type": "error", "message": "HTTP 429 rate limit exceeded", "r
         enabled: true,
         created_at: "2026-01-01T00:00:00Z".to_string(),
     });
-    let (tx_d, _rx_d) = mpsc::unbounded_channel();
+    let (tx_d, _rx_d) = mpsc::channel(128);
     let req_d = AgentTurnRequest::new("th-dsh", "t1", "mock-dsh", tmp.path(), "hello");
     let dsh_out = runtime
         .run_turn(
@@ -1656,8 +1658,8 @@ for line in sys.stdin:
         created_at: "2026-01-01T00:00:00Z".to_string(),
     });
 
-    // 1. "fast" -> serviceTier="priority" on thread/start & turn/start
-    let (tx1, _rx1) = mpsc::unbounded_channel();
+    // Fast is per-turn only so a later default will not inherit priority.
+    let (tx1, _rx1) = mpsc::channel(128);
     let mut req1 = AgentTurnRequest::new("th-tier-1", "t1", "mock-codex-tiers", tmp.path(), "Fast");
     req1.inference_speed = Some("fast".to_string());
     let out1 = runtime
@@ -1672,11 +1674,11 @@ for line in sys.stdin:
     assert_eq!(out1.status, TurnOutcomeStatus::Completed);
     assert_eq!(
         out1.answer_text,
-        "tid=th-priority serviceTier=priority serviceTierForTurn=None"
+        "tid=th-None serviceTier=None serviceTierForTurn=priority"
     );
 
     // 2. Explicit "standard" -> serviceTier omitted on thread/start, serviceTierForTurn="default" on turn/start
-    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let (tx2, _rx2) = mpsc::channel(128);
     let mut req2 = AgentTurnRequest::new(
         "th-tier-1",
         "t2",
@@ -1698,11 +1700,11 @@ for line in sys.stdin:
     assert_eq!(out2.status, TurnOutcomeStatus::Completed);
     assert_eq!(
         out2.answer_text,
-        "tid=th-priority serviceTier=None serviceTierForTurn=default"
+        "tid=th-None serviceTier=None serviceTierForTurn=default"
     );
 
     // 3. Legacy "flex" -> gracefully ignored (neither serviceTier nor serviceTierForTurn sent)
-    let (tx3, _rx3) = mpsc::unbounded_channel();
+    let (tx3, _rx3) = mpsc::channel(128);
     let mut req3 = AgentTurnRequest::new("th-tier-2", "t3", "mock-codex-tiers", tmp.path(), "Flex");
     req3.inference_speed = Some("flex".to_string());
     let out3 = runtime
