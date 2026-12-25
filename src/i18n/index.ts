@@ -99,6 +99,12 @@ const enUS = {
   turnStatusCompleted: "Completed",
   turnStatusCancelled: "Cancelled",
   turnStatusFailed: "Failed",
+  turnNavigator: "Turn Navigator",
+  turnNavCounter: "Turn {seq} / {total}",
+  turnNavClickHint: "Click tick to jump",
+  turnNavKeyHint: "↑ ↓ Browse turns",
+  turnNavLoading: "Loading turn preview…",
+  turnNavEmptyPrompt: "(No message text)",
   thinkingAndProgress: "Thinking & Progress",
   thinkingLiveUpdating: "Live updating",
   thinkingProcessRecord: "Process log",
@@ -565,6 +571,12 @@ const zhCN: Dictionary = {
   turnStatusCompleted: "已完成",
   turnStatusCancelled: "已取消",
   turnStatusFailed: "失败",
+  turnNavigator: "轮次导航",
+  turnNavCounter: "第 {seq} 轮 / {total}",
+  turnNavClickHint: "点击刻度跳转",
+  turnNavKeyHint: "↑ ↓ 浏览轮次",
+  turnNavLoading: "正在加载该轮预览…",
+  turnNavEmptyPrompt: "（无文本内容）",
   thinkingAndProgress: "思考与进展",
   thinkingLiveUpdating: "实时更新",
   thinkingProcessRecord: "过程记录",
@@ -984,6 +996,77 @@ export function formatTurnTimestamp(iso: string): string {
   if (Number.isNaN(date.getTime())) return "";
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+export function formatTurnNavCounter(seq: number, total: number, locale: Locale): string {
+  const safeSeq = Math.max(0, Math.trunc(seq));
+  const safeTotal = Math.max(0, Math.trunc(total));
+  const padded = String(safeSeq).padStart(2, "0");
+  return createTranslator(locale)("turnNavCounter", { seq: padded, total: safeTotal });
+}
+
+function stripInlineMarkdown(text: string): string {
+  return text
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`+([^`]+)`+/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/(^|[^\w])__([^_]+)__(?=[^\w]|$)/g, "$1$2")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/\*([^*\n]+)\*/g, "$1")
+    .replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, "$1$2");
+}
+
+function cleanMarkdownLines(raw: string): string {
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // Skip horizontal rules and Markdown table separator rows
+    if (/^(?:[-*_]\s*){3,}$/.test(trimmed)) continue;
+    if (/^\|?[\s:]*-{3,}[\s:]*(?:\|[\s:]*-{3,}[\s:]*)+\|?$/.test(trimmed)) continue;
+
+    let cleaned = trimmed
+      .replace(/^>+\s?/, "")
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^[-*+]\s+/, "");
+
+    // Strip Markdown table pipes into clean inline text
+    if (cleaned.includes("|")) {
+      cleaned = cleaned
+        .replace(/^\|/, "")
+        .replace(/\|$/, "")
+        .split("|")
+        .map((cell) => cell.trim())
+        .filter(Boolean)
+        .join(" ");
+    }
+
+    cleaned = stripInlineMarkdown(cleaned).replace(/\s+/g, " ").trim();
+    if (cleaned) out.push(cleaned);
+  }
+  return out.join(" ").replace(/\s+/g, " ").trim();
+}
+
+export function extractPlainTextSnippet(raw: string, maxLength = 260): string {
+  if (!raw || !raw.trim()) return "";
+  const normalized = raw.replace(/\r\n?/g, "\n");
+  // Remove fenced code blocks (complete or unclosed while streaming)
+  const withoutFences = normalized.replace(
+    /(?:^|\n)[ \t]*(?:```+|~~~+)[^\n]*(?:\n[\s\S]*?(?:\n[ \t]*(?:```+|~~~+)[ \t]*(?=\n|$)|$)|$)/g,
+    "\n"
+  );
+  let text = cleanMarkdownLines(withoutFences);
+  if (!text) {
+    // Fallback for code-only replies: drop fence markers and keep compact code text
+    const strippedFenceLines = normalized.replace(/^[ \t]*(?:```+|~~~+)[^\n]*$/gm, "");
+    text = strippedFenceLines.replace(/\s+/g, " ").trim();
+  }
+  if (maxLength > 0 && text.length > maxLength) {
+    return `${text.slice(0, maxLength - 1).trimEnd()}…`;
+  }
+  return text;
 }
 
 export function formatRelativeTime(iso: string, locale: Locale): string {

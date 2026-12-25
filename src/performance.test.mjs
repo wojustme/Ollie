@@ -2,7 +2,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { effectiveMode, modelWarmup, patchBudget } from "./ipc/performance.ts";
-import { formatTurnTimestamp } from "./i18n/index.ts";
+import {
+  extractPlainTextSnippet,
+  formatTurnNavCounter,
+  formatTurnTimestamp,
+} from "./i18n/index.ts";
 import { PAGE_SIZE, seekPage, mergeLatestPage, mergeTurnPage } from "./ipc/history.ts";
 import { reviewerFor, reviewerForTurn, clearPreparing, handoffFrom, historyActions } from "./ipc/collaboration.ts";
 import { previewBackend } from "./ipc/preview.ts";
@@ -522,4 +526,60 @@ test("formatTurnTimestamp formats local YYYY-MM-DD HH:mm:ss and rejects invalid 
   const singleDigits = new Date(2026, 0, 5, 4, 7, 9);
   assert.equal(formatTurnTimestamp(singleDigits.toISOString()), "2026-01-05 04:07:09");
   assert.equal(formatTurnTimestamp("not-a-timestamp"), "");
+});
+
+test("formatTurnNavCounter zero-pads single-digit turns in zh-CN and en-US", () => {
+  assert.equal(formatTurnNavCounter(7, 7, "zh-CN"), "第 07 轮 / 7");
+  assert.equal(formatTurnNavCounter(7, 7, "en-US"), "Turn 07 / 7");
+  assert.equal(formatTurnNavCounter(1, 12, "zh-CN"), "第 01 轮 / 12");
+  assert.equal(formatTurnNavCounter(12, 12, "en-US"), "Turn 12 / 12");
+  assert.equal(formatTurnNavCounter(105, 120, "zh-CN"), "第 105 轮 / 120");
+});
+
+test("extractPlainTextSnippet strips markdown fences, headings, tables, and emphasis while preserving identifiers", () => {
+  const rich = [
+    "### Key Changes",
+    "- **Coalesced Streaming (`src/ipc/store.ts`)**: `turn_delta` buffers in `cis_md_manager`.",
+    "> Note: [docs](https://example.com) and ![chart](https://example.com/a.png)",
+    "",
+    "| 日期 | 天气 | 气温 |",
+    "| --- | :---: | ---: |",
+    "| 12月25日 | 小雨 | 25～30°C |",
+    "",
+    "```ts",
+    "function hiddenCode() { return 42; }",
+    "```",
+    "",
+    "Tail _emphasis_ and __strong__ text.",
+  ].join("\n");
+
+  const plain = extractPlainTextSnippet(rich);
+  assert.ok(!plain.includes("###"));
+  assert.ok(!plain.includes("```"));
+  assert.ok(!plain.includes("hiddenCode"));
+  assert.ok(!plain.includes("|"));
+  assert.ok(!plain.includes("**"));
+  assert.ok(plain.includes("Key Changes"));
+  assert.ok(plain.includes("turn_delta"));
+  assert.ok(plain.includes("cis_md_manager"));
+  assert.ok(plain.includes("12月25日 小雨 25～30°C"));
+  assert.ok(plain.includes("Tail emphasis and strong text."));
+
+  // Unclosed streaming fence should still be stripped cleanly
+  assert.equal(
+    extractPlainTextSnippet("Checking status:\n~~~json\n{\"pending\": true"),
+    "Checking status:"
+  );
+
+  // Code-only replies fall back to compact code text without fence markers
+  assert.equal(
+    extractPlainTextSnippet("```sql\nSELECT * FROM turns_fts;\n```"),
+    "SELECT * FROM turns_fts;"
+  );
+
+  // Long snippets truncate with ellipsis within maxLength
+  const truncated = extractPlainTextSnippet("a".repeat(40), 12);
+  assert.equal(truncated.length, 12);
+  assert.ok(truncated.endsWith("…"));
+  assert.equal(extractPlainTextSnippet("   \n  "), "");
 });

@@ -564,6 +564,228 @@ function createInitialDb(): PreviewDb {
       turnId: "turn_2",
       threadId: t1.threadId,
       seq: 2,
+      agentId: "codex",
+      modelId: "gpt-5.3-codex",
+      reasoningEffort: "high",
+      executionMode: "supervised",
+      prompt:
+        "对比 rAF 合并与 16ms setTimeout 节流在高吞吐流式输出下的帧耗时和首字延迟，给出推荐阈值。",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText:
+        "Comparing frame-aligned requestAnimationFrame batching against fixed timer throttling on 60Hz and 120Hz ProMotion displays.",
+      toolCalls: [
+        {
+          callId: "tc_2_1",
+          name: "read_file",
+          kind: "read",
+          inputSummary: "src/ipc/performance.ts",
+          outputPreview: "export function effectiveMode(...) { ... }",
+          status: "completed",
+          startedAt: nowIso(-520_000),
+          completedAt: nowIso(-518_000),
+        },
+      ],
+      planItems: [],
+      assistantText:
+        "结论先说：**主线程优先用 `requestAnimationFrame` 合并**，只有在后台标签页（`document.hidden === true`）被 WebKit 暂停帧回调时才触发 64 KiB 上限保护刷新。\n\n" +
+        "| 策略 | 60Hz 帧抖动 | 120Hz ProMotion | 后台内存上限 |\n" +
+        "| --- | --- | --- | --- |\n" +
+        "| **rAF Coalescing** | 极低（严格对齐 VSync） | 自动适配 8.3ms | 需配合 hidden 阈值 |\n" +
+        "| **16ms setTimeout** | 偶尔掉帧（跨帧提交） | 锁定 60fps | 自动排空 |\n\n" +
+        "当前 `enqueueTurnDelta` 已经兼顾了这两种场景，既保证前台丝滑跟手，也避免后台积压。",
+      status: "completed",
+      errorMessage: null,
+      preSnapshotRef: "refs/ollie/snapshots/t2-pre-4c91",
+      postSnapshotRef: "refs/ollie/snapshots/t2-post-7b20",
+      footprint: null,
+      usage: {
+        inputTokens: 9840,
+        outputTokens: 2150,
+        cacheReadTokens: 5200,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.0195,
+      },
+      contextMode: "native_resume",
+      startedAt: nowIso(-530_000),
+      completedAt: nowIso(-495_000),
+    },
+    {
+      turnId: "turn_3",
+      threadId: t1.threadId,
+      seq: 3,
+      agentId: "antigravity",
+      modelId: "gemini-2.5-pro",
+      reasoningEffort: "medium",
+      executionMode: "plan",
+      prompt: "",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText:
+        "Auditing delta queue flush ordering during rapid thread switch and hidden-tab fallback.",
+      toolCalls: [],
+      planItems: [],
+      assistantText:
+        "### Read-Only Peer Review (#2)\n\n" +
+        "- **Ordering looks solid**: `pendingDeltas.delete(turnId)` on `turn_finished` prevents stale chunks from overwriting canonical SQLite records.\n" +
+        "- **Minor edge case**: When `document.hidden` flushes immediately, verify `deltaRafId` is reset to `null` inside `flushPendingDeltas` so subsequent visible frames re-arm cleanly (already handled on line 242).",
+      status: "completed",
+      errorMessage: null,
+      preSnapshotRef: null,
+      postSnapshotRef: null,
+      footprint: null,
+      usage: {
+        inputTokens: 6420,
+        outputTokens: 1410,
+        cacheReadTokens: 1800,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.0114,
+      },
+      contextMode: "replay_folded",
+      reviewOfSeq: 2,
+      handoffFromAgentId: "codex",
+      startedAt: nowIso(-460_000),
+      completedAt: nowIso(-435_000),
+    },
+    {
+      turnId: "turn_4",
+      threadId: t1.threadId,
+      seq: 4,
+      agentId: "codex",
+      modelId: "gpt-5.3-codex",
+      reasoningEffort: "medium",
+      executionMode: "supervised",
+      prompt:
+        "顺便帮我把整个历史消息列表改成 IndexedDB 离线镜像缓存，同时支持跨设备同步。",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText:
+        "Evaluating whether adding an IndexedDB mirror duplicates the native SQLite store unnecessarily.",
+      toolCalls: [],
+      planItems: [],
+      assistantText:
+        "正在梳理 SQLite 与前端窗口缓存的边界——由于 Ollie 桌面端本地持久化已由原生 SQLite 负责，前端引入 IndexedDB 会增加双写一致性负担……",
+      status: "cancelled",
+      errorMessage: null,
+      preSnapshotRef: "refs/ollie/snapshots/t4-pre-7b20",
+      postSnapshotRef: null,
+      footprint: null,
+      usage: {
+        inputTokens: 4120,
+        outputTokens: 320,
+        cacheReadTokens: 2800,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.0042,
+      },
+      contextMode: "native_resume",
+      startedAt: nowIso(-400_000),
+      completedAt: nowIso(-385_000),
+    },
+    {
+      turnId: "turn_5",
+      threadId: t1.threadId,
+      seq: 5,
+      agentId: "codex",
+      modelId: "gpt-5.3-codex",
+      reasoningEffort: "high",
+      executionMode: "supervised",
+      prompt:
+        "跑一下远端 staging 压测脚本，确认 5,000 轮历史记录下的虚拟滚动和分页回溯内存占用。",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText:
+        "Attempting to invoke remote benchmark probe endpoint before falling back to local synthetic dataset.",
+      toolCalls: [
+        {
+          callId: "tc_5_1",
+          name: "run_shell",
+          kind: "shell",
+          inputSummary: "pnpm run bench:staging --turns 5000",
+          outputPreview: "Error: ECONNREFUSED 127.0.0.1:4179 (staging bench daemon offline)",
+          status: "failed",
+          startedAt: nowIso(-340_000),
+          completedAt: nowIso(-332_000),
+        },
+      ],
+      planItems: [],
+      assistantText: "",
+      status: "failed",
+      errorMessage:
+        "Staging benchmark daemon unavailable (ECONNREFUSED 127.0.0.1:4179). Run the local synthetic benchmark instead.",
+      preSnapshotRef: "refs/ollie/snapshots/t5-pre-7b20",
+      postSnapshotRef: null,
+      footprint: null,
+      usage: {
+        inputTokens: 3890,
+        outputTokens: 210,
+        cacheReadTokens: 2400,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.0036,
+      },
+      contextMode: "native_resume",
+      startedAt: nowIso(-345_000),
+      completedAt: nowIso(-330_000),
+    },
+    {
+      turnId: "turn_6",
+      threadId: t1.threadId,
+      seq: 6,
+      agentId: "codex",
+      modelId: "gpt-5.3-codex",
+      reasoningEffort: "high",
+      executionMode: "supervised",
+      prompt:
+        "改用本地 5,000 轮合成数据集验证 seekPage 分页窗口和长对话内存上限，并给出优化后的指标结论。",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText:
+        "Verified PAGE_SIZE=40 sliding window caps cached turns at 4*PAGE_SIZE while pinning the latest page.",
+      toolCalls: [
+        {
+          callId: "tc_6_1",
+          name: "run_shell",
+          kind: "shell",
+          inputSummary: "pnpm run test:frontend",
+          outputPreview: "pass 22, fail 0 — seekPage & mergeTurnPage bounded at <= 160 turns",
+          status: "completed",
+          startedAt: nowIso(-260_000),
+          completedAt: nowIso(-250_000),
+        },
+      ],
+      planItems: [
+        { id: "p6_1", title: "Run local 5,000-turn seekPage pagination test", status: "completed" },
+        { id: "p6_2", title: "Confirm bounded cache & zero layout thrash", status: "completed" },
+      ],
+      assistantText:
+        "本地合成压测全部通过，关键结论如下：\n\n" +
+        "1. **分页缓存有界**：任意跳转第 1 轮至第 5,000 轮，内存中常驻轮次严格控制在 `<= 160` 条（4 × PAGE_SIZE），同时始终保留最新一页。\n" +
+        "2. **跳转无闪烁**：显式跳转先预取目标页再驱动 `Virtuoso.scrollToIndex`，普通滚动则保留 60ms 防抖避免快速划过时发出冗余 SQLite 查询。\n" +
+        "3. **帧率稳定**：连续切换 40 个跨页锚点平均主线程耗时 **4.2 ms**，满足 60fps 目标。",
+      status: "completed",
+      errorMessage: null,
+      preSnapshotRef: "refs/ollie/snapshots/t6-pre-7b20",
+      postSnapshotRef: "refs/ollie/snapshots/t6-post-3f18",
+      footprint: {
+        filesRead: ["src/ipc/history.ts", "src/performance.test.mjs"],
+        filesModified: ["src/components/TurnList.tsx"],
+        commandsRun: ["pnpm run test:frontend"],
+        summary: "Verified 5,000-turn bounded history paging and virtualized navigation",
+      },
+      usage: {
+        inputTokens: 11420,
+        outputTokens: 2680,
+        cacheReadTokens: 6100,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.0221,
+      },
+      contextMode: "native_resume",
+      startedAt: nowIso(-270_000),
+      completedAt: nowIso(-230_000),
+    },
+    {
+      turnId: "turn_7",
+      threadId: t1.threadId,
+      seq: 7,
       agentId: "claude",
       modelId: "claude-sonnet-4-5",
       reasoningEffort: "medium",
@@ -605,7 +827,7 @@ function createInitialDb(): PreviewDb {
         "Before running the verification build and test suite, please confirm the pending approval gate below.",
       status: "running",
       errorMessage: null,
-      preSnapshotRef: "refs/ollie/snapshots/t2-pre-4c91",
+      preSnapshotRef: "refs/ollie/snapshots/t7-pre-3f18",
       postSnapshotRef: null,
       footprint: null,
       usage: {
@@ -750,7 +972,7 @@ function createInitialDb(): PreviewDb {
       approvalId: "appr_1",
       shortCode: "A-742",
       threadId: t1.threadId,
-      turnId: "turn_2",
+      turnId: "turn_7",
       agentId: "claude",
       toolName: "run_shell",
       riskLevel: "high",
@@ -771,7 +993,7 @@ function createInitialDb(): PreviewDb {
     {
       questionId: "ques_1",
       threadId: t1.threadId,
-      turnId: "turn_2",
+      turnId: "turn_7",
       agentId: "claude",
       prompt: "When landing the isolated worktree back to `main`, which merge strategy should Ollie default to?",
       options: [
@@ -1562,7 +1784,7 @@ export const previewBackend = {
       }
       turn.status = "completed";
       turn.completedAt = nowIso();
-      turn.postSnapshotRef = "refs/ollie/snapshots/t2-post-9e12";
+      turn.postSnapshotRef = `refs/ollie/snapshots/t${turn.seq}-post-9e12`;
       turn.assistantText +=
         decision === "deny"
           ? "\n\n> Command execution was denied. No changes were executed."

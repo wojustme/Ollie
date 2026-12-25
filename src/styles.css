@@ -71,6 +71,10 @@
   --turn-completed-ink: #227a4d;
   --turn-working-dot: #7c95ad;
   --turn-working-ink: #64717e;
+  --turn-tick-default: #c5bfb3;
+  --turn-tick-active: #3b82f6;
+  --turn-popover-bg: #ffffff;
+  --turn-popover-shadow: 0 10px 28px rgba(24, 20, 14, 0.10), 0 2px 6px rgba(24, 20, 14, 0.05);
   --md-table-head-bg: #f0f4ee;
   --md-table-cell-bg: #ffffff;
   --md-table-border: #e5e1d8;
@@ -151,6 +155,10 @@
   --turn-completed-ink: #6ee7a8;
   --turn-working-dot: #7ea6d6;
   --turn-working-ink: #a29888;
+  --turn-tick-default: #595348;
+  --turn-tick-active: #60a5fa;
+  --turn-popover-bg: #221f1a;
+  --turn-popover-shadow: 0 12px 32px rgba(0, 0, 0, 0.44), 0 2px 8px rgba(0, 0, 0, 0.28);
   --md-table-head-bg: rgba(148, 179, 152, 0.12);
   --md-table-cell-bg: var(--bg-elevated);
   --md-table-border: var(--border-subtle);
@@ -1644,8 +1652,8 @@ pre,
   scroll-behavior: auto;
 }
 
-/* Keep history and the editor on the same 860px column with 24px gutters. */
-.conversation-column,
+/* Keep history and the editor on the same 860px column, while preserving
+   a left gutter on narrow windows so the left tick rail never overlaps cards. */
 .composer-box {
   width: calc(100% - 48px);
   max-width: 860px;
@@ -1653,49 +1661,222 @@ pre,
 }
 
 .conversation-column {
+  width: min(860px, calc(100% - 72px));
+  max-width: 860px;
+  margin-left: max(48px, calc((100% - 860px) / 2));
+  margin-right: auto;
   padding-block: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 22px;
 }
 
-.turn-nav-rail {
-  width: 44px;
-  flex-shrink: 0;
-  border-left: 1px solid var(--border-subtle);
-  background: color-mix(in srgb, var(--bg-surface) 60%, transparent);
+/* Left-Side Tick-Bar Turn Navigator & Floating Question Popover */
+@keyframes ollie-tick-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+
+@keyframes ollie-tick-popover-in {
+  from {
+    opacity: 0;
+    transform: translateX(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.turn-tick-rail {
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 20;
   display: flex;
   flex-direction: column;
-  padding: 12px 0;
-  text-align: center;
-  overflow: hidden;
+  padding: 4px 0;
 }
 
-.turn-nav-dot {
-  width: 32px;
-  height: 24px;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  color: var(--ink-secondary);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 600;
-  display: inline-flex;
+.turn-tick-rail-list {
+  display: flex;
+  flex-direction: column;
+  max-height: min(62vh, 380px);
+  overflow-y: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+}
+
+.turn-tick-rail-list::-webkit-scrollbar,
+.turn-tick-rail-virtual::-webkit-scrollbar {
+  display: none;
+}
+
+.turn-tick-rail-virtual {
+  width: 28px;
+  height: min(62vh, 380px);
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+}
+
+.turn-tick-btn {
+  width: 28px;
+  height: 16px;
+  display: flex;
   align-items: center;
-  justify-content: center;
-  transition: all 100ms ease;
+  padding: 0 0 0 4px;
+  border: none;
+  background: transparent;
+  flex-shrink: 0;
+  outline: none;
 }
 
-.turn-nav-dot:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-  background: var(--accent-soft);
+.turn-tick-bar {
+  display: block;
+  width: 11px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--turn-tick-default);
+  transition: width 150ms cubic-bezier(0.2, 0, 0, 1),
+    height 150ms cubic-bezier(0.2, 0, 0, 1),
+    background-color 150ms ease,
+    opacity 150ms ease,
+    box-shadow 150ms ease;
 }
 
-.turn-nav-dot.running {
-  border-color: var(--status-ok);
-  color: var(--status-ok);
+.turn-tick-btn.is-running .turn-tick-bar {
+  background: var(--turn-tick-active);
+  animation: ollie-tick-pulse 1.6s ease-in-out infinite;
+}
+
+.turn-tick-btn.is-active .turn-tick-bar,
+.turn-tick-btn.is-previewed .turn-tick-bar,
+.turn-tick-btn:hover .turn-tick-bar,
+.turn-tick-btn:focus-visible .turn-tick-bar {
+  width: 20px;
+  height: 2.5px;
+  background: var(--turn-tick-active);
+}
+
+.turn-tick-rail.has-preview .turn-tick-btn.is-active:not(.is-previewed) .turn-tick-bar {
+  width: 15px;
+  height: 2px;
+  opacity: 0.65;
+}
+
+.turn-tick-btn:focus-visible .turn-tick-bar {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--turn-tick-active) 28%, transparent);
+}
+
+.turn-tick-popover {
+  position: absolute;
+  left: 42px;
+  top: 12px;
+  z-index: 25;
+  width: 300px;
+  max-width: calc(100% - 54px);
+  border-radius: 12px;
+  padding: 12px 14px;
+  background: var(--turn-popover-bg);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--turn-popover-shadow);
+  animation: ollie-tick-popover-in 120ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+[data-theme="dark"] .turn-tick-popover {
+  border-color: var(--border-default);
+}
+
+.turn-tick-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 7px;
+}
+
+.turn-tick-popover-counter {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+
+.turn-tick-popover-status {
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+.turn-tick-popover-status.completed {
+  color: var(--ink-muted);
+}
+
+.turn-tick-popover-status.running {
+  color: var(--turn-tick-active);
+  font-weight: 550;
+}
+
+.turn-tick-popover-status.cancelled {
+  color: var(--status-warn);
+  font-weight: 550;
+}
+
+.turn-tick-popover-status.failed {
+  color: var(--status-danger);
+  font-weight: 550;
+}
+
+.turn-tick-popover-question {
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.48;
+  color: var(--ink-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.turn-tick-popover-snippet {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.52;
+  color: var(--ink-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.turn-tick-popover-loading {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-muted);
+  padding: 4px 0 2px;
+}
+
+.turn-tick-popover-footer {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--ink-muted);
 }
 
 .jump-bottom-btn {
@@ -4206,6 +4387,8 @@ pre,
 @media (prefers-reduced-motion: reduce) {
   .working-dots > span,
   .turn-status-pill.running .turn-status-dot,
+  .turn-tick-btn.is-running .turn-tick-bar,
+  .turn-tick-popover,
   .tool-ops-active-dot,
   .status-dot.running,
   .status-dot.awaiting,
