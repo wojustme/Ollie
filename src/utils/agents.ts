@@ -27,7 +27,7 @@ export const BUILTIN_AGENT_META: Record<string, AgentMeta> = {
     name: "Codex",
     short: "CX",
     colorVar: "var(--agent-codex)",
-    fallbackColor: "#254c68",
+    fallbackColor: "#233b54",
     defaultModels: [
       {
         id: "gpt-6.1-sol",
@@ -95,7 +95,7 @@ export const BUILTIN_AGENT_META: Record<string, AgentMeta> = {
     name: "Claude Code",
     short: "CL",
     colorVar: "var(--agent-claude)",
-    fallbackColor: "#a35136",
+    fallbackColor: "#b05536",
     defaultModels: [
       {
         id: "claude-sonnet-4-6",
@@ -135,7 +135,7 @@ export const BUILTIN_AGENT_META: Record<string, AgentMeta> = {
     name: "Antigravity",
     short: "AG",
     colorVar: "var(--agent-antigravity)",
-    fallbackColor: "#3a5fc8",
+    fallbackColor: "#2f5cc4",
     defaultModels: [
       {
         id: "gemini-4-neon",
@@ -203,7 +203,7 @@ export const BUILTIN_AGENT_META: Record<string, AgentMeta> = {
     name: "DeepSeek Harness",
     short: "DS",
     colorVar: "var(--agent-dsh)",
-    fallbackColor: "#34519c",
+    fallbackColor: "#33529e",
     defaultModels: [
       {
         id: "deepseek-flash",
@@ -246,7 +246,7 @@ export function getAgentMeta(
     name,
     short: name.slice(0, 2).toUpperCase(),
     colorVar: "var(--agent-custom)",
-    fallbackColor: "#6f5289",
+    fallbackColor: "#6c4f8a",
     defaultModels: [],
     defaultEfforts: ["low", "medium", "high"],
     defaultSpeeds: [],

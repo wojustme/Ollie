@@ -29,7 +29,7 @@
 .composer-box:has(.composer-textarea:focus),
 .composer-box.is-dropping {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2.5px var(--accent-soft);
+  box-shadow: 0 0 0 3px var(--accent-ring), var(--shadow-sm);
 }
 .composer-box.is-dropping {
   outline: 2px dashed var(--accent);
@@ -125,11 +125,7 @@
 }
 .composer-rich-editor::selection,
 .composer-rich-editor *::selection {
-  background: var(--accent-soft);
-}
-[data-theme="dark"] .composer-rich-editor::selection,
-[data-theme="dark"] .composer-rich-editor *::selection {
-  background: rgba(212, 154, 71, 0.28);
+  background: var(--accent-ring);
 }
 
 .composer-rich-editor > *:first-child {
@@ -170,11 +166,8 @@
   padding-left: 2px;
 }
 .composer-rich-editor li::marker {
-  color: var(--ink-secondary);
+  color: var(--ink-muted);
   font-weight: 500;
-}
-[data-theme="dark"] .composer-rich-editor li::marker {
-  color: var(--ink-secondary);
 }
 
 .composer-rich-editor h1,
@@ -183,7 +176,7 @@
   margin: 5px 0 3px;
   font-weight: 700;
   line-height: 1.32;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
   color: var(--ink-primary);
 }
 .composer-rich-editor h1 {
@@ -198,15 +191,10 @@
 
 .composer-rich-editor blockquote {
   margin: 4px 0;
-  padding: 3px 10px;
-  border-left: 3px solid var(--accent);
-  background: var(--bg-muted);
+  padding: 5px 11px;
+  border-left: 3px solid var(--md-quote-border);
+  background: var(--md-quote-bg);
   border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
-  color: var(--ink-secondary);
-}
-[data-theme="dark"] .composer-rich-editor blockquote {
-  background: rgba(212, 154, 71, 0.09);
-  border-left-color: var(--accent);
   color: var(--ink-secondary);
 }
 .composer-rich-editor blockquote p {
@@ -231,27 +219,24 @@
 .composer-rich-editor code:not(pre code) {
   font-family: var(--font-mono);
   font-size: 0.87em;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--bg-code);
-  border: 1px solid var(--border-subtle);
-  color: var(--ink-primary);
-}
-[data-theme="dark"] .composer-rich-editor code:not(pre code) {
-  border-color: var(--border-default);
+  padding: 1.5px 5.5px;
+  border-radius: 5px;
+  background: var(--md-inline-code-bg);
+  border: 1px solid var(--md-inline-code-border);
+  color: var(--md-inline-code-ink);
 }
 
 .composer-rich-editor pre {
   position: relative;
   margin: 5px 0;
-  padding: 8px 10px;
+  padding: 8px 11px;
   border-radius: var(--radius-sm);
-  background: var(--bg-code);
-  border: 1px solid var(--border-default);
+  background: var(--md-code-bg);
+  border: 1px solid var(--md-code-border);
   overflow-x: auto;
   font-family: var(--font-mono);
-  font-size: 12.4px;
-  line-height: 1.5;
+  font-size: 12.3px;
+  line-height: 1.55;
   tab-size: 2;
 }
 .composer-rich-editor pre[data-lang]:not([data-lang=""]) {
@@ -344,6 +329,9 @@
   color: var(--ink-inverse);
   border-radius: var(--radius-xs);
 }
+[data-theme="dark"] .config-agent-mark {
+  box-shadow: inset 0 0 0 99px rgba(12, 16, 24, 0.22);
+}
 .config-pill-model {
   padding-left: 7px;
   border-left: 1px solid var(--border-default);
@@ -353,17 +341,49 @@
 .config-pill-detail { font-size: 11.5px; font-weight: 500; margin-left: 6px; }
 .composer-config-trigger > svg { flex: none; margin-left: 3px; }
 
+.compose-send {
+  border-radius: 8px;
+}
+.compose-send:has(.compose-send-main:not(:disabled)) {
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--accent-solid) 32%, transparent);
+}
 .compose-send-main { padding-inline: 11px; }
 .compose-send-main:disabled {
   opacity: 1;
   background: var(--bg-muted);
-  color: var(--ink-secondary);
+  color: var(--ink-muted);
   border-color: var(--border-default);
+  box-shadow: none;
 }
-.compose-send-main kbd { font: 500 11.5px var(--font-sans); opacity: .8; }
+.compose-send-main kbd { font: 500 11.5px var(--font-sans); opacity: .82; }
+.compose-send-main:disabled kbd { opacity: .72; }
 .compose-send-toggle { color: var(--ink-secondary); }
-.compose-send-main:disabled + .composer-anchor .compose-send-toggle:not(:hover),
-.compose-send-toggle[aria-expanded="true"] { background: var(--bg-muted); }
+.compose-send-main:not(:disabled) + .composer-anchor .compose-send-toggle {
+  background: var(--accent-solid);
+  color: rgba(255, 255, 255, 0.88);
+  border-color: transparent;
+  border-left: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+.compose-send-main:not(:disabled) + .composer-anchor .compose-send-toggle:hover:not(:disabled),
+.compose-send-main:not(:disabled) + .composer-anchor .compose-send-toggle[aria-expanded="true"] {
+  background: var(--accent-solid-hover);
+  color: var(--ink-inverse);
+}
+.compose-send-main:not(:disabled) + .composer-anchor .compose-send-toggle[aria-expanded="true"] > .compose-chevron {
+  color: var(--ink-inverse);
+}
+.compose-send-main:disabled + .composer-anchor .compose-send-toggle {
+  background: var(--bg-muted);
+  border-color: var(--border-default);
+  border-left: 1px solid var(--border-subtle);
+  box-shadow: none;
+}
+.compose-send-main:disabled + .composer-anchor .compose-send-toggle:hover:not(:disabled),
+.compose-send-main:disabled + .composer-anchor .compose-send-toggle[aria-expanded="true"] {
+  background: var(--bg-elevated-hover);
+  color: var(--ink-primary);
+}
 
 /* Popovers follow the bottom toolbar, including in the expanded editor. */
 .composer-popover {
@@ -380,6 +400,8 @@
   padding: 5px;
   color: var(--ink-primary);
   background: var(--popover-bg);
+  backdrop-filter: blur(18px) saturate(1.25);
+  -webkit-backdrop-filter: blur(18px) saturate(1.25);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);

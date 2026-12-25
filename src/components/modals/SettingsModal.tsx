@@ -123,12 +123,12 @@ export const SettingsModal: React.FC = () => {
               {
                 value: "light",
                 label: t("themeLight"),
-                description: "Warm Parchment",
+                description: "Warm Alabaster",
               },
               {
                 value: "dark",
                 label: t("themeDark"),
-                description: "Deep Ink",
+                description: "Obsidian Slate",
               },
               { value: "system", label: t("themeSystem") },
             ]}

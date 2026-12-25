@@ -65,8 +65,8 @@ pub(crate) fn native_theme(preference: &str) -> Option<Theme> {
 pub(crate) fn sync_background(window: &Window, theme: Theme) {
     // Match --bg-canvas in src/styles.css, including system appearance changes.
     let color = match theme {
-        Theme::Dark => Color(0x16, 0x14, 0x11, 255),
-        _ => Color(0xf5, 0xf1, 0xe7, 255),
+        Theme::Dark => Color(0x12, 0x14, 0x17, 255),
+        _ => Color(0xf6, 0xf5, 0xf0, 255),
     };
     if let Err(err) = window.set_background_color(Some(color)) {
         debug!(error = %err, "failed to apply macOS window background");
