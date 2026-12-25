@@ -93,11 +93,9 @@ export const App: React.FC = () => {
         const activeThread = s.threads.find(
           (th) => th.threadId === s.activeThreadId
         );
-        if (activeThread?.projectId) {
-          void storeActions.createThread({ projectId: activeThread.projectId });
-        } else {
-          void storeActions.createThread({ projectId: null });
-        }
+        const targetProjectId =
+          activeThread?.projectId ?? s.draftThread?.projectId ?? null;
+        storeActions.startDraftThread(targetProjectId);
       }
     };
 

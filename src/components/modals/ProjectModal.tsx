@@ -400,7 +400,7 @@ export const ProjectModal: React.FC = () => {
           systemPrompt: systemPrompt.trim() || null,
         });
         if (created) {
-          await storeActions.createThread({ projectId: created.projectId });
+          storeActions.startDraftThread(created.projectId);
         }
       }
       storeActions.closeModal();

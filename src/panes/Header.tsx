@@ -6,6 +6,7 @@ import {
   ShieldCheck,
   Swords,
   Code2,
+  Folder,
   FolderOpen,
   Coffee,
   Sun,
@@ -26,6 +27,7 @@ import type { KeepAwakeMode } from "../ipc/types";
 export const Header: React.FC = () => {
   const { t, locale } = useI18n();
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
+  const draftThread = useStoreSelector((s) => s.draftThread);
   const threads = useStoreSelector((s) => s.threads);
   const projects = useStoreSelector((s) => s.projects);
   const activeTab = useStoreSelector((s) => s.activeTab);
@@ -40,11 +42,15 @@ export const Header: React.FC = () => {
   const keepAwakeActive = useStoreSelector((s) => s.keepAwakeActive);
 
   const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
-  const isDirectChat = !!thread && thread.projectId === null;
-  const project =
-    thread && thread.projectId
-      ? projects.find((p) => p.projectId === thread.projectId) ?? null
-      : null;
+  const activeDraft = thread ? null : draftThread;
+  const isDirectChat =
+    (!!thread && thread.projectId === null) ||
+    (!!activeDraft && activeDraft.projectId === null);
+  const hideDiffTab = isDirectChat || !!activeDraft;
+  const projectId = thread?.projectId ?? activeDraft?.projectId ?? null;
+  const project = projectId
+    ? projects.find((p) => p.projectId === projectId) ?? null
+    : null;
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -136,7 +142,7 @@ export const Header: React.FC = () => {
     warn?: boolean;
   }[] = [
     { id: "chat", label: t("tabChat"), icon: <MessageSquare size={13} /> },
-    ...(!isDirectChat
+    ...(!hideDiffTab
       ? [
           {
             id: "diff" as const,
@@ -198,6 +204,28 @@ export const Header: React.FC = () => {
                 <span className="branch-pill" title={thread.worktreePath ?? ""}>
                   <GitBranch size={11} />
                   <span>{thread.worktreeBranch}</span>
+                </span>
+              )
+            )}
+          </>
+        ) : activeDraft ? (
+          <>
+            <span className="header-title-static">
+              {activeDraft.projectId === null
+                ? t("draftDirectTitle")
+                : t("draftProjectTitle")}
+            </span>
+
+            {activeDraft.projectId === null ? (
+              <span className="branch-pill direct-chat-pill" title={t("directChatHint")}>
+                <MessageSquare size={11} />
+                <span>{t("directChat")}</span>
+              </span>
+            ) : (
+              project && (
+                <span className="branch-pill draft-project-pill" title={project.repoRootPath}>
+                  <Folder size={11} />
+                  <span>{project.name}</span>
                 </span>
               )
             )}

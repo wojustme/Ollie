@@ -19,6 +19,8 @@ import {
   FileDiff,
   ScanSearch,
   Compass,
+  Folder,
+  MessageSquare,
   Sparkles,
   Plus,
   FolderPlus,
@@ -40,7 +42,7 @@ import {
   isAgentInstalled,
   resolveTurnHeaderMeta,
 } from "../utils/agents";
-import type { ToolCallKind, ToolCallRecord, TurnRecord } from "../ipc/types";
+import type { ThreadRecord, ToolCallKind, ToolCallRecord, TurnRecord } from "../ipc/types";
 import { AgentBadge, AgentIcon } from "../components/AgentBadge";
 import { AttachmentList } from "../components/AttachmentList";
 import { MarkdownView } from "../components/MarkdownView";
@@ -794,6 +796,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
 export const ConversationPane: React.FC = () => {
   const { t } = useI18n();
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
+  const draftThread = useStoreSelector((s) => s.draftThread);
   const thread = useStoreSelector((s) =>
     s.threads.find((th) => th.threadId === s.activeThreadId)
   );
@@ -816,6 +819,38 @@ export const ConversationPane: React.FC = () => {
     thread && thread.projectId
       ? projects.find((p) => p.projectId === thread.projectId)
       : undefined;
+  const draftProject =
+    draftThread && draftThread.projectId
+      ? projects.find((p) => p.projectId === draftThread.projectId)
+      : undefined;
+  const virtualDraftThread = useMemo<ThreadRecord | null>(() => {
+    if (!draftThread) return null;
+    return {
+      threadId: draftThread.draftKey,
+      projectId: draftThread.projectId,
+      title:
+        draftThread.projectId === null
+          ? t("draftDirectTitle")
+          : t("draftProjectTitle"),
+      status: "idle",
+      activeAgentId: draftThread.activeAgentId,
+      activeModelId: draftThread.activeModelId,
+      reasoningEffort: draftThread.reasoningEffort,
+      inferenceSpeed: draftThread.inferenceSpeed,
+      executionMode: draftThread.executionMode,
+      nativeSessionId: null,
+      nativeSessionAgentId: null,
+      historyEpoch: 1,
+      pinned: false,
+      archived: false,
+      worktreePath: null,
+      worktreeBranch: null,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      createdAt: "",
+      updatedAt: "",
+    };
+  }, [draftThread, t]);
 
   const threadApprovals = useMemo(
     () =>
@@ -902,6 +937,51 @@ export const ConversationPane: React.FC = () => {
     handleFork, handleRevert, handleViewDiff, threadApprovals, threadQuestions,
   ]);
 
+  if (!thread && draftThread && virtualDraftThread) {
+    const isDraftDirect = draftThread.projectId === null;
+    return (
+      <div className="conversation-shell">
+        <div className="conversation-body-wrap">
+          <div className="empty-state">
+            <div className="empty-state-icon">
+              <Sparkles size={22} />
+            </div>
+            {isDraftDirect ? (
+              <span className="branch-pill direct-chat-pill" title={t("directChatHint")}>
+                <MessageSquare size={11} />
+                <span>{t("directChat")}</span>
+              </span>
+            ) : draftProject ? (
+              <span className="branch-pill draft-project-pill" title={draftProject.repoRootPath}>
+                <Folder size={11} />
+                <span>{draftProject.name}</span>
+              </span>
+            ) : null}
+            <h3>
+              {isDraftDirect
+                ? t("emptyDirectChatTitle")
+                : draftProject
+                  ? t("emptyProjectDraftTitle", { project: draftProject.name })
+                  : t("emptyChatTitle")}
+            </h3>
+            <p>
+              {isDraftDirect
+                ? t("emptyDirectChatSubtitle")
+                : t("emptyChatSubtitle")}
+            </p>
+          </div>
+        </div>
+
+        <Composer
+          key={virtualDraftThread.threadId}
+          thread={virtualDraftThread}
+          project={draftProject}
+          isTurnRunning={false}
+        />
+      </div>
+    );
+  }
+
   if (!thread) {
     return (
       <div className="empty-state">
@@ -914,7 +994,7 @@ export const ConversationPane: React.FC = () => {
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void storeActions.createThread({ projectId: null })}
+            onClick={() => storeActions.startDraftThread(null)}
           >
             <Plus size={14} />
             <span>{t("newChat")}</span>

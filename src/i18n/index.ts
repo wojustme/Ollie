@@ -11,6 +11,8 @@ const enUS = {
   newDirectChat: "New Direct Chat",
   newProjectThread: "New Project Thread",
   newThread: "New Thread",
+  draftDirectTitle: "New Chat",
+  draftProjectTitle: "New Thread",
   newProject: "New Project",
   directChats: "Direct Chats",
   directChat: "Direct Chat",
@@ -50,6 +52,7 @@ const enUS = {
   renameThreadHint: "Click to rename thread",
   // Conversation
   emptyChatTitle: "Start a multi-agent session",
+  emptyProjectDraftTitle: "Start a session in {project}",
   emptyChatSubtitle:
     "Pick an agent, model, and execution mode below. Switch agents mid-thread with automatic Native Resume or Replay Folded handoff.",
   emptyDirectChatTitle: "Start a direct chat",
@@ -496,6 +499,8 @@ const zhCN: Dictionary = {
   newDirectChat: "新建单聊",
   newProjectThread: "在当前项目新建线程",
   newThread: "新建会话",
+  draftDirectTitle: "新对话",
+  draftProjectTitle: "新会话",
   newProject: "新建项目",
   directChats: "单聊",
   directChat: "单聊",
@@ -535,6 +540,7 @@ const zhCN: Dictionary = {
   renameThreadHint: "点击重命名会话",
   // Conversation
   emptyChatTitle: "开启多智能体编程会话",
+  emptyProjectDraftTitle: "在 {project} 开启新会话",
   emptyChatSubtitle:
     "在下方选择智能体、模型与执行权限。支持会话内随时切换智能体，自动采用原生续接或折叠回放。",
   emptyDirectChatTitle: "开启独立单聊",

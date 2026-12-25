@@ -7,6 +7,7 @@ import { composerDrafts } from "./drafts";
 import { createThreadUpdates, shouldApplyThreadUpdate } from "./threadUpdates";
 import { MAX_CACHED_THREADS, mergeLatestPage, mergeTurnPage, PAGE_SIZE, seekPage } from "./history";
 import {
+  clampExecutionMode,
   isAgentInstalled,
   isDoctorReady,
   mergeTurnMetadata,
@@ -14,6 +15,7 @@ import {
 } from "../utils/agents";
 import type {
   AgentDoctorItem,
+  AgentExecutionMode,
   AgentModelDescriptor,
   AppSettings,
   ApprovalDecision,
@@ -46,6 +48,38 @@ export type ActiveModal =
   | "search"
   | "command"
   | "settings";
+
+export const DRAFT_THREAD_PREFIX = "__draft__:";
+
+export function draftKeyForProject(projectId: string | null): string {
+  const normalized = projectId?.trim() || null;
+  return normalized
+    ? `${DRAFT_THREAD_PREFIX}${normalized}`
+    : `${DRAFT_THREAD_PREFIX}direct`;
+}
+
+export function isDraftThreadId(id: string | null | undefined): boolean {
+  return typeof id === "string" && id.startsWith(DRAFT_THREAD_PREFIX);
+}
+
+export interface DraftThread {
+  draftKey: string;
+  projectId: string | null;
+  activeAgentId: string;
+  activeModelId: string | null;
+  reasoningEffort: string | null;
+  inferenceSpeed: string | null;
+  executionMode: AgentExecutionMode;
+}
+
+export interface UpdateDraftThreadPatch {
+  draftKey?: string;
+  activeAgentId?: string;
+  activeModelId?: string | null;
+  reasoningEffort?: string | null;
+  inferenceSpeed?: string | null;
+  executionMode?: AgentExecutionMode;
+}
 
 export interface ToastItem {
   id: string;
@@ -81,6 +115,8 @@ export interface OllieState {
   onBattery: boolean;
   availableIdes: IdeDescriptor[];
   activeThreadId: string | null;
+  draftThread: DraftThread | null;
+  composerFocusSeq: number;
   activeTab: ActiveTab;
   activeModal: ActiveModal;
   editingProjectId: string | null;
@@ -143,6 +179,8 @@ let state: OllieState = {
   onBattery: false,
   availableIdes: [],
   activeThreadId: null,
+  draftThread: null,
+  composerFocusSeq: 0,
   activeTab: "chat",
   activeModal: null,
   editingProjectId: null,
@@ -166,6 +204,8 @@ function notify() {
 const recentlyViewed = new Set<string>();
 const pageRequests = new Map<string, Map<number, Promise<boolean>>>();
 const diffRequests = new Map<string, symbol>();
+const draftConfigsByKey = new Map<string, DraftThread>();
+const draftUserModifiedKeys = new Set<string>();
 
 function touchThread(threadId: string) {
   recentlyViewed.delete(threadId);
@@ -310,6 +350,10 @@ function enqueueTurnDelta(
   if (tool) entry.tools.set(tool.callId, tool);
   // WebKit may suspend animation frames while hidden. Bound pending UI work
   // even if the CLI keeps streaming until the user restores the window.
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    flushPendingDeltas();
+    return;
+  }
   if (document.hidden && (entry.text.length + entry.reasoning.length >= 65536 || entry.tools.size >= 128)) {
     if (deltaRafId !== null) window.cancelAnimationFrame(deltaRafId);
     flushPendingDeltas();
@@ -347,9 +391,17 @@ export function pushToast(
     ...prev,
     toasts: [...prev.toasts.slice(-3), { id, level, message }],
   }));
-  window.setTimeout(() => {
+  const timer: unknown = globalThis.setTimeout(() => {
     dismissToast(id);
   }, 4200);
+  if (
+    typeof timer === "object" &&
+    timer !== null &&
+    "unref" in timer &&
+    typeof (timer as { unref?: unknown }).unref === "function"
+  ) {
+    (timer as { unref: () => void }).unref();
+  }
 }
 
 export function dismissToast(id: string) {
@@ -391,6 +443,85 @@ export function usePendingThreadUpdate(threadId: string) {
 }
 
 // The native host emits a single project_deleted event for a cascading delete.
+function forgetProjectDraft(projectId: string) {
+  const key = draftKeyForProject(projectId);
+  draftConfigsByKey.delete(key);
+  draftUserModifiedKeys.delete(key);
+  composerDrafts.discard(key);
+  setState((prev) => {
+    const clearDraft = prev.draftThread?.projectId === projectId;
+    const hasPrep = key in prev.preparingThreads;
+    if (!clearDraft && !hasPrep) return prev;
+    let preparingThreads = prev.preparingThreads;
+    if (hasPrep) {
+      preparingThreads = { ...prev.preparingThreads };
+      delete preparingThreads[key];
+    }
+    return {
+      ...prev,
+      draftThread: clearDraft ? null : prev.draftThread,
+      preparingThreads,
+    };
+  });
+}
+
+function syncProjectDraftCeiling(proj: ProjectRecord) {
+  const key = draftKeyForProject(proj.projectId);
+  const cached = draftConfigsByKey.get(key);
+  if (!cached) return;
+  const clamped = clampExecutionMode(cached.executionMode, proj.maxExecutionMode);
+  if (clamped === cached.executionMode) return;
+  const updated: DraftThread = { ...cached, executionMode: clamped };
+  draftConfigsByKey.set(key, updated);
+  setState((prev) =>
+    prev.draftThread?.draftKey === key ? { ...prev, draftThread: updated } : prev
+  );
+}
+
+function buildFreshDraft(projectId: string | null): DraftThread {
+  const normalizedProjectId = projectId?.trim() || null;
+  const draftKey = draftKeyForProject(normalizedProjectId);
+  const proj = normalizedProjectId
+    ? state.projects.find((p) => p.projectId === normalizedProjectId)
+    : undefined;
+
+  const preferredAgent = proj?.defaultAgentId ?? state.settings.defaultAgentId;
+  let activeAgentId = preferredAgent;
+  let activeModelId = proj?.defaultModelId ?? null;
+  let reasoningEffort = proj?.defaultReasoningEffort ?? null;
+  let inferenceSpeed = proj?.defaultInferenceSpeed ?? null;
+
+  if (isDoctorReady(state.doctorItems)) {
+    const resolved = resolveDefaultSelectableAgent(
+      [proj?.defaultAgentId, state.settings.defaultAgentId],
+      state.doctorItems,
+      state.settings,
+      state.customAgents
+    );
+    if (resolved && resolved !== preferredAgent) {
+      activeAgentId = resolved;
+      activeModelId = null;
+      reasoningEffort = null;
+      inferenceSpeed = null;
+    }
+  }
+
+  const executionMode = clampExecutionMode(
+    proj?.defaultExecutionMode ?? "supervised",
+    proj?.maxExecutionMode
+  );
+
+  return {
+    draftKey,
+    projectId: normalizedProjectId,
+    activeAgentId,
+    activeModelId,
+    reasoningEffort,
+    inferenceSpeed,
+    executionMode,
+  };
+}
+
 function forgetThreads(ids: Set<string>) {
   if (!ids.size) return;
   for (const id of ids) {
@@ -437,9 +568,11 @@ export function handleEngineEvent(event: EngineEvent) {
         ...prev,
         projects: upsertById(prev.projects, event.project, (p) => p.projectId),
       }));
+      syncProjectDraftCeiling(event.project);
       break;
 
     case "project_deleted":
+      forgetProjectDraft(event.projectId);
       forgetThreads(new Set(state.threads
         .filter((thread) => thread.projectId !== null && thread.projectId === event.projectId)
         .map((thread) => thread.threadId)));
@@ -811,7 +944,9 @@ async function bootstrap() {
       keepAwakeActive: boot.keepAwakeActive,
       onBattery: boot.onBattery,
       availableIdes: boot.availableIdes,
-      activeThreadId: prev.activeThreadId ?? firstThread?.threadId ?? null,
+      activeThreadId: prev.draftThread
+        ? null
+        : (prev.activeThreadId ?? firstThread?.threadId ?? null),
       arenaLeftThreadId: prev.arenaLeftThreadId ?? firstThread?.threadId ?? null,
       arenaRightThreadId:
         prev.arenaRightThreadId ?? secondThread?.threadId ?? null,
@@ -968,11 +1103,109 @@ export const storeActions = {
       return {
         ...prev,
         activeThreadId: threadId,
+        draftThread: null,
         activeTab: nextTab,
         scrollToTurnSeq: opts?.turnSeq ?? null,
         diffTurnSeq: null,
       };
     });
+  },
+
+  startDraftThread(projectId: string | null = null): DraftThread {
+    const normalizedProjectId = projectId?.trim() || null;
+    const draftKey = draftKeyForProject(normalizedProjectId);
+    const proj = normalizedProjectId
+      ? state.projects.find((p) => p.projectId === normalizedProjectId)
+      : undefined;
+    const cached = draftConfigsByKey.get(draftKey);
+    const shouldRecomputeFromDoctor =
+      !!cached &&
+      !draftUserModifiedKeys.has(draftKey) &&
+      isDoctorReady(state.doctorItems) &&
+      !isAgentInstalled(cached.activeAgentId, state.doctorItems);
+    const draft: DraftThread =
+      cached && !shouldRecomputeFromDoctor
+        ? {
+            ...cached,
+            executionMode: clampExecutionMode(
+              cached.executionMode,
+              proj?.maxExecutionMode
+            ),
+          }
+        : buildFreshDraft(normalizedProjectId);
+    draftConfigsByKey.set(draftKey, draft);
+    setState((prev) => ({
+      ...prev,
+      activeThreadId: null,
+      draftThread: draft,
+      activeTab: "chat",
+      scrollToTurnSeq: null,
+      diffTurnSeq: null,
+      composerFocusSeq: prev.composerFocusSeq + 1,
+    }));
+    return draft;
+  },
+
+  updateDraftThread(patch: UpdateDraftThreadPatch): boolean {
+    const targetKey = patch.draftKey ?? state.draftThread?.draftKey;
+    if (!targetKey) return false;
+    const current =
+      state.draftThread?.draftKey === targetKey
+        ? state.draftThread
+        : draftConfigsByKey.get(targetKey) ?? null;
+    if (!current) return false;
+
+    const project = current.projectId
+      ? state.projects.find((p) => p.projectId === current.projectId)
+      : undefined;
+    const agentChanged =
+      patch.activeAgentId !== undefined &&
+      patch.activeAgentId !== current.activeAgentId;
+    const nextAgentId = patch.activeAgentId ?? current.activeAgentId;
+    const nextModelId =
+      patch.activeModelId !== undefined
+        ? patch.activeModelId
+        : agentChanged
+          ? null
+          : current.activeModelId;
+    const nextEffort =
+      patch.reasoningEffort !== undefined
+        ? patch.reasoningEffort
+        : agentChanged
+          ? null
+          : current.reasoningEffort;
+    const nextSpeed =
+      patch.inferenceSpeed !== undefined
+        ? patch.inferenceSpeed
+        : agentChanged
+          ? null
+          : current.inferenceSpeed;
+    const nextMode = clampExecutionMode(
+      patch.executionMode ?? current.executionMode,
+      project?.maxExecutionMode
+    );
+
+    const nextDraft: DraftThread = {
+      ...current,
+      activeAgentId: nextAgentId,
+      activeModelId: nextModelId,
+      reasoningEffort: nextEffort,
+      inferenceSpeed: nextSpeed,
+      executionMode: nextMode,
+    };
+
+    if (patch.activeAgentId !== undefined || patch.activeModelId !== undefined) {
+      draftUserModifiedKeys.add(targetKey);
+    }
+    draftConfigsByKey.set(targetKey, nextDraft);
+    if (state.draftThread?.draftKey === targetKey) {
+      setState((prev) =>
+        prev.draftThread?.draftKey === targetKey
+          ? { ...prev, draftThread: nextDraft }
+          : prev
+      );
+    }
+    return true;
   },
 
   clearScrollTarget() {
@@ -982,11 +1215,16 @@ export const storeActions = {
   },
 
   setActiveTab(tab: ActiveTab, diffTurnSeq?: number | null) {
-    setState((prev) => ({
-      ...prev,
-      activeTab: tab,
-      diffTurnSeq: diffTurnSeq !== undefined ? diffTurnSeq : prev.diffTurnSeq,
-    }));
+    setState((prev) => {
+      if (tab === "diff" && !prev.activeThreadId && prev.draftThread) {
+        return prev;
+      }
+      return {
+        ...prev,
+        activeTab: tab,
+        diffTurnSeq: diffTurnSeq !== undefined ? diffTurnSeq : prev.diffTurnSeq,
+      };
+    });
   },
 
   setDiffTurnSeq(turnSeq: number | null) {
@@ -1062,6 +1300,7 @@ export const storeActions = {
         ...prev,
         projects: upsertById(prev.projects, proj, (p) => p.projectId),
       }));
+      syncProjectDraftCeiling(proj);
       return proj;
     } catch (err) {
       pushToast(`Update project failed: ${errorMessage(err)}`, "error");
@@ -1072,6 +1311,7 @@ export const storeActions = {
   async deleteProject(projectId: string) {
     try {
       await cmd.deleteProject(projectId);
+      forgetProjectDraft(projectId);
       forgetThreads(
         new Set(
           state.threads
@@ -1124,6 +1364,7 @@ export const storeActions = {
         turnsByThread: { ...prev.turnsByThread, [thread.threadId]: [] },
         loadedTurnThreads: { ...prev.loadedTurnThreads, [thread.threadId]: true },
         activeThreadId: select ? thread.threadId : prev.activeThreadId,
+        draftThread: select ? null : prev.draftThread,
         activeTab: select ? "chat" : prev.activeTab,
       }));
       return thread;
@@ -1134,6 +1375,16 @@ export const storeActions = {
   },
 
   async updateThread(input: UpdateThreadInput) {
+    if (isDraftThreadId(input.threadId)) {
+      return storeActions.updateDraftThread({
+        draftKey: input.threadId,
+        activeAgentId: input.activeAgentId,
+        activeModelId: input.activeModelId,
+        reasoningEffort: input.reasoningEffort,
+        inferenceSpeed: input.inferenceSpeed,
+        executionMode: input.executionMode,
+      });
+    }
     const agent = input.activeAgentId
       ? state.threads.find((thread) => thread.threadId === input.threadId)?.activeAgentId
       : undefined;
@@ -1182,7 +1433,127 @@ export const storeActions = {
     }
   },
 
+  async sendDraftMessage(input: SendMessageInput): Promise<boolean> {
+    if (!isDraftThreadId(input.threadId)) {
+      return storeActions.sendMessage(input);
+    }
+    const draftKey = input.threadId;
+    if (state.preparingThreads[draftKey] || state.forkingThreads[draftKey]) {
+      return false;
+    }
+    const draft =
+      state.draftThread?.draftKey === draftKey
+        ? state.draftThread
+        : draftConfigsByKey.get(draftKey) ?? null;
+    if (!draft) {
+      return false;
+    }
+
+    const job: PendingTurn = { kind: "message" };
+    setState((prev) => ({
+      ...prev,
+      preparingThreads: { ...prev.preparingThreads, [draftKey]: job },
+    }));
+
+    const project = draft.projectId
+      ? state.projects.find((p) => p.projectId === draft.projectId)
+      : undefined;
+    const effectiveMode = clampExecutionMode(
+      input.executionMode ?? draft.executionMode,
+      project?.maxExecutionMode
+    );
+
+    let created: ThreadRecord;
+    try {
+      created = await cmd.createThread({
+        projectId: draft.projectId,
+        agentId: input.agentId ?? draft.activeAgentId,
+        modelId: input.modelId !== undefined ? input.modelId : draft.activeModelId,
+        reasoningEffort:
+          input.reasoningEffort !== undefined
+            ? input.reasoningEffort
+            : draft.reasoningEffort,
+        inferenceSpeed:
+          input.inferenceSpeed !== undefined
+            ? input.inferenceSpeed
+            : draft.inferenceSpeed,
+        executionMode: effectiveMode,
+      });
+    } catch (err) {
+      setState((prev) => {
+        const preparingThreads = clearPreparing(prev.preparingThreads, draftKey, job);
+        return preparingThreads === prev.preparingThreads
+          ? prev
+          : { ...prev, preparingThreads };
+      });
+      const t = createTranslator(state.settings.locale);
+      pushToast(t("sendFailed", { reason: errorMessage(err) }), "error");
+      return false;
+    }
+
+    touchThread(created.threadId);
+    draftConfigsByKey.delete(draftKey);
+    draftUserModifiedKeys.delete(draftKey);
+    setState((prev) => {
+      const stillOnDraft = prev.draftThread?.draftKey === draftKey;
+      const preparingThreads = clearPreparing(prev.preparingThreads, draftKey, job);
+      return {
+        ...prev,
+        threads: upsertById(prev.threads, created, (t) => t.threadId),
+        turnsByThread: {
+          ...prev.turnsByThread,
+          [created.threadId]: prev.turnsByThread[created.threadId] ?? [],
+        },
+        loadedTurnThreads: { ...prev.loadedTurnThreads, [created.threadId]: true },
+        preparingThreads,
+        activeThreadId: stillOnDraft ? created.threadId : prev.activeThreadId,
+        draftThread: stillOnDraft ? null : prev.draftThread,
+        activeTab: stillOnDraft ? "chat" : prev.activeTab,
+        scrollToTurnSeq: stillOnDraft ? null : prev.scrollToTurnSeq,
+        diffTurnSeq: stillOnDraft ? null : prev.diffTurnSeq,
+      };
+    });
+
+    const sent = await submitTurn(
+      created.threadId,
+      { kind: "message" },
+      () =>
+        cmd.sendMessage({
+          ...input,
+          threadId: created.threadId,
+          executionMode: effectiveMode,
+        })
+    );
+
+    if (sent) {
+      composerDrafts.discard(draftKey);
+      return true;
+    }
+
+    // Zero-data-loss fallback: keep the materialized thread selected and move
+    // any unsent prompt/attachments over so the user can retry without retyping.
+    const targetDraft = composerDrafts.forThread(created.threadId);
+    const currentTarget = targetDraft.read();
+    if (input.prompt && !currentTarget.prompt) {
+      targetDraft.setPrompt(input.prompt);
+    }
+    if (input.attachments && input.attachments.length > 0) {
+      const latestTarget = targetDraft.read();
+      const existingIds = new Set(latestTarget.attachments.map((a) => a.attachmentId));
+      const missing = input.attachments.filter((a) => !existingIds.has(a.attachmentId));
+      if (missing.length > 0) {
+        const completeStage = targetDraft.begin(latestTarget, "stage");
+        completeStage?.(true, missing);
+      }
+    }
+    composerDrafts.discard(draftKey);
+    return false;
+  },
+
   async sendMessage(input: SendMessageInput) {
+    if (isDraftThreadId(input.threadId)) {
+      return storeActions.sendDraftMessage(input);
+    }
     return submitTurn(input.threadId, { kind: "message" }, () => cmd.sendMessage(input));
   },
 
@@ -1205,6 +1576,7 @@ export const storeActions = {
   },
 
   async cancelTurn(threadId: string) {
+    if (isDraftThreadId(threadId)) return;
     try {
       await cmd.cancelTurn(threadId);
     } catch (err) {
@@ -1271,12 +1643,39 @@ export const storeActions = {
               lastModelFetchAt.set(item.agentId, now);
             }
           }
+          let nextDraftThread = prev.draftThread;
+          if (
+            nextDraftThread &&
+            !draftUserModifiedKeys.has(nextDraftThread.draftKey) &&
+            !isAgentInstalled(nextDraftThread.activeAgentId, items)
+          ) {
+            const proj = nextDraftThread.projectId
+              ? prev.projects.find((p) => p.projectId === nextDraftThread!.projectId)
+              : undefined;
+            const resolved = resolveDefaultSelectableAgent(
+              [proj?.defaultAgentId, prev.settings.defaultAgentId],
+              items,
+              prev.settings,
+              prev.customAgents
+            );
+            if (resolved && resolved !== nextDraftThread.activeAgentId) {
+              nextDraftThread = {
+                ...nextDraftThread,
+                activeAgentId: resolved,
+                activeModelId: null,
+                reasoningEffort: null,
+                inferenceSpeed: null,
+              };
+              draftConfigsByKey.set(nextDraftThread.draftKey, nextDraftThread);
+            }
+          }
           return {
             ...prev,
             doctorItems: items,
             discoveredModels: nextDiscovered,
             modelsLiveByAgent: nextLive,
             doctorLoading: false,
+            draftThread: nextDraftThread,
           };
         });
       } catch (err) {

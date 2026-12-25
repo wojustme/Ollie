@@ -16,16 +16,22 @@ export const CommandPalette: React.FC = () => {
   const threads = useStoreSelector((s) => s.threads);
   const projects = useStoreSelector((s) => s.projects);
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
+  const draftThread = useStoreSelector((s) => s.draftThread);
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
 
   const actions = useMemo<PaletteAction[]>(() => {
     const activeThread =
       threads.find((th) => th.threadId === activeThreadId) ?? null;
-    const isDirectChat = !!activeThread && activeThread.projectId === null;
+    const activeScopeProjectId =
+      activeThread?.projectId ?? draftThread?.projectId ?? null;
+    const isDirectChat =
+      (!!activeThread && activeThread.projectId === null) ||
+      (!!draftThread && draftThread.projectId === null);
+    const hideDiffTab = isDirectChat || !!draftThread;
     const activeProject =
-      (activeThread?.projectId
-        ? projects.find((p) => p.projectId === activeThread.projectId)
+      (activeScopeProjectId
+        ? projects.find((p) => p.projectId === activeScopeProjectId)
         : null) ??
       projects[0] ??
       null;
@@ -35,9 +41,9 @@ export const CommandPalette: React.FC = () => {
         id: "new-direct-chat",
         label: t("newDirectChat"),
         group: "Action",
-        shortcut: !activeThread?.projectId ? "⌘N" : undefined,
+        shortcut: !activeScopeProjectId ? "⌘N" : undefined,
         run: () => {
-          void storeActions.createThread({ projectId: null });
+          storeActions.startDraftThread(null);
         },
       },
       ...(activeProject
@@ -46,11 +52,9 @@ export const CommandPalette: React.FC = () => {
               id: "new-project-thread",
               label: `${t("newProjectThread")} · ${activeProject.name}`,
               group: "Action",
-              shortcut: activeThread?.projectId ? "⌘N" : undefined,
+              shortcut: activeScopeProjectId ? "⌘N" : undefined,
               run: () => {
-                void storeActions.createThread({
-                  projectId: activeProject.projectId,
-                });
+                storeActions.startDraftThread(activeProject.projectId);
               },
             },
           ]
@@ -67,7 +71,7 @@ export const CommandPalette: React.FC = () => {
         group: "View",
         run: () => storeActions.setActiveTab("chat"),
       },
-      ...(!isDirectChat
+      ...(!hideDiffTab
         ? [
             {
               id: "tab-diff",
@@ -144,7 +148,7 @@ export const CommandPalette: React.FC = () => {
     }
 
     return base;
-  }, [threads, projects, activeThreadId, t, locale]);
+  }, [threads, projects, activeThreadId, draftThread, t, locale]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

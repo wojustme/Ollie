@@ -28,6 +28,7 @@ export const Sidebar: React.FC = () => {
   const projects = useStoreSelector((s) => s.projects);
   const threads = useStoreSelector((s) => s.threads);
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
+  const draftThread = useStoreSelector((s) => s.draftThread);
   const pendingApprovals = useStoreSelector((s) => s.pendingApprovals);
   const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
   const preparingThreads = useStoreSelector((s) => s.preparingThreads);
@@ -112,17 +113,19 @@ export const Sidebar: React.FC = () => {
     if (sidebar.current) sidebar.current.style.width = `${width}px`;
   };
 
-  const handleCreateDirectChat = async () => {
+  const handleCreateDirectChat = () => {
     setDirectCollapsed(false);
-    await storeActions.createThread({ projectId: null });
+    storeActions.startDraftThread(null);
   };
 
-  const handleCreateProjectThread = async (projectId: string) => {
+  const handleCreateProjectThread = (projectId: string) => {
     setCollapsedProjects((prev) =>
       prev[projectId] ? { ...prev, [projectId]: false } : prev
     );
-    await storeActions.createThread({ projectId });
+    storeActions.startDraftThread(projectId);
   };
+
+  const isDirectDraftActive = !!draftThread && draftThread.projectId === null;
 
   const renderThreadRow = (thread: ThreadRecord) => {
     const isActive = thread.threadId === activeThreadId;
@@ -253,7 +256,7 @@ export const Sidebar: React.FC = () => {
           <button
             type="button"
             className="btn btn-primary btn-sm"
-            onClick={() => void handleCreateDirectChat()}
+            onClick={handleCreateDirectChat}
             title={`${t("newChat")} (${t("directChat")})`}
           >
             <Plus size={14} />
@@ -272,7 +275,7 @@ export const Sidebar: React.FC = () => {
 
       <div className="sidebar-scroll">
         <div className="project-group direct-chats-group">
-          <div className="project-header">
+          <div className={`project-header${isDirectDraftActive ? " is-draft-target" : ""}`}>
             <button
               type="button"
               className="project-toggle"
@@ -299,7 +302,7 @@ export const Sidebar: React.FC = () => {
                 type="button"
                 className="icon-btn icon-btn-sm"
                 title={t("newDirectChat")}
-                onClick={() => void handleCreateDirectChat()}
+                onClick={handleCreateDirectChat}
               >
                 <Plus size={12} />
               </button>
@@ -339,9 +342,10 @@ export const Sidebar: React.FC = () => {
           projects.map((proj) => {
             const collapsed = !!collapsedProjects[proj.projectId];
             const list = activeByProject[proj.projectId] ?? [];
+            const isProjectDraftActive = draftThread?.projectId === proj.projectId;
             return (
               <div key={proj.projectId} className="project-group">
-                <div className="project-header">
+                <div className={`project-header${isProjectDraftActive ? " is-draft-target" : ""}`}>
                   <button
                     type="button"
                     className="project-toggle"
@@ -364,9 +368,7 @@ export const Sidebar: React.FC = () => {
                       type="button"
                       className="icon-btn icon-btn-sm"
                       title={t("newThread")}
-                      onClick={() =>
-                        void handleCreateProjectThread(proj.projectId)
-                      }
+                      onClick={() => handleCreateProjectThread(proj.projectId)}
                     >
                       <Plus size={12} />
                     </button>

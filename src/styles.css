@@ -1217,6 +1217,15 @@ pre,
   color: var(--ink-primary);
 }
 
+.project-header.is-draft-target {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.project-header.is-draft-target .project-header-actions {
+  opacity: 1;
+}
+
 .project-toggle {
   display: flex;
   align-items: center;
@@ -1455,6 +1464,17 @@ pre,
   border-color: var(--border-subtle);
 }
 
+.header-title-static {
+  padding: 3px 6px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 340px;
+}
+
 .header-title-input {
   min-width: 0;
   width: 260px;
@@ -1487,6 +1507,11 @@ pre,
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
+}
+
+.draft-project-pill {
+  font-family: var(--font-sans);
+  font-weight: 550;
 }
 
 .header-tabs {

@@ -42,7 +42,13 @@ import { useI18n } from "../i18n";
 import * as cmd from "../ipc/commands";
 import { handoffFrom, reviewerFor } from "../ipc/collaboration";
 import { composerDrafts } from "../ipc/drafts";
-import { pushToast, storeActions, usePendingThreadUpdate, useStoreSelector } from "../ipc/store";
+import {
+  isDraftThreadId,
+  pushToast,
+  storeActions,
+  usePendingThreadUpdate,
+  useStoreSelector,
+} from "../ipc/store";
 import type { AgentExecutionMode, ProjectRecord, ThreadRecord } from "../ipc/types";
 import {
   clampExecutionMode,
@@ -77,6 +83,7 @@ const formatActions: ReadonlyArray<{
   { kind: "codeBlock", label: "composeCodeBlock", icon: SquareCode },
 ];
 const mac = /Mac/.test(navigator.platform);
+let lastConsumedFocusSeq = 0;
 type EditorSize = "folded" | "normal" | "expanded";
 
 interface ComposerProps {
@@ -96,6 +103,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const forking = useStoreSelector((s) => !!s.forkingThreads[thread.threadId]);
   const lastAgent = useStoreSelector((s) => s.turnsByThread[thread.threadId]?.at(-1)?.agentId);
   const reviewSeq = useStoreSelector((s) => s.turnsByThread[thread.threadId]?.at(-1)?.reviewOfSeq);
+  const composerFocusSeq = useStoreSelector((s) => s.composerFocusSeq);
+  const isDraft = isDraftThreadId(thread.threadId);
   const busy = !!preparing || isTurnRunning || forking;
   const reviewing = isTurnRunning && reviewSeq != null;
 
@@ -167,6 +176,17 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
       void storeActions.runDoctor();
     }
   }, [doctorItems.length, doctorLoading]);
+
+  // Focus composer immediately whenever user opens or re-clicks a draft entry point
+  useEffect(() => {
+    if (!isDraft || composerFocusSeq <= lastConsumedFocusSeq) return;
+    setSize((cur) => (cur === "folded" ? restoreSize.current : cur));
+    const frame = requestAnimationFrame(() => {
+      lastConsumedFocusSeq = Math.max(lastConsumedFocusSeq, composerFocusSeq);
+      editorRef.current?.focus("end");
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [composerFocusSeq, isDraft]);
 
   const doctorReady = isDoctorReady(doctorItems);
   const selectableAgents = useMemo(
@@ -521,14 +541,16 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                     <span>{t("steer")}</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  onClick={() => void storeActions.cancelTurn(thread.threadId)}
-                >
-                  <Square size={12} fill="currentColor" />
-                  <span>{t("stop")}</span>
-                </button>
+                {!isDraft && (
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => void storeActions.cancelTurn(thread.threadId)}
+                  >
+                    <Square size={12} fill="currentColor" />
+                    <span>{t("stop")}</span>
+                  </button>
+                )}
               </>
             ) : (
               <div className="btn-split-group compose-send">

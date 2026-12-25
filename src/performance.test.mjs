@@ -1,6 +1,9 @@
 // Run with Node 22.6+ using pnpm test:frontend. No WebView or CLI is required.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { fileURLToPath } from "node:url";
 import { effectiveMode, modelWarmup, patchBudget } from "./ipc/performance.ts";
 import {
   createTranslator,
@@ -271,7 +274,7 @@ test("preview reviews preserve the writer configuration, isolate inputs and skip
   assert.deepEqual(await previewBackend.listSnapshotSeqs(threadId), before);
 });
 
-import { createDraftCache } from "./ipc/drafts.ts";
+import { composerDrafts, createDraftCache } from "./ipc/drafts.ts";
 
 test("drafts restore text and picked files only in the originating thread", () => {
   const drafts = createDraftCache();
@@ -1021,4 +1024,297 @@ test("mergeTurnMetadata applies incremental turn_metadata_updated patches withou
     }),
     step2
   );
+});
+
+let storeModulePromise = null;
+function loadStoreModule() {
+  if (!storeModulePromise) {
+    if (typeof registerHooks === "function") {
+      registerHooks({
+        resolve(specifier, context, nextResolve) {
+          try {
+            return nextResolve(specifier, context);
+          } catch (err) {
+            if (
+              context.parentURL &&
+              (specifier.startsWith("./") || specifier.startsWith("../"))
+            ) {
+              for (const suffix of [".ts", "/index.ts"]) {
+                const candidate = new URL(specifier + suffix, context.parentURL);
+                if (existsSync(fileURLToPath(candidate))) {
+                  return nextResolve(candidate.href, context);
+                }
+              }
+            }
+            throw err;
+          }
+        },
+      });
+    }
+    storeModulePromise = import("./ipc/store.ts");
+  }
+  return storeModulePromise;
+}
+
+test("lazy draft helpers classify direct and project draft keys accurately", async () => {
+  const { DRAFT_THREAD_PREFIX, draftKeyForProject, isDraftThreadId } =
+    await loadStoreModule();
+
+  assert.equal(DRAFT_THREAD_PREFIX, "__draft__:");
+  assert.equal(draftKeyForProject(null), "__draft__:direct");
+  assert.equal(draftKeyForProject(""), "__draft__:direct");
+  assert.equal(draftKeyForProject("   "), "__draft__:direct");
+  assert.equal(draftKeyForProject("proj_alpha"), "__draft__:proj_alpha");
+  assert.equal(draftKeyForProject("  proj_alpha  "), "__draft__:proj_alpha");
+
+  assert.equal(isDraftThreadId("__draft__:direct"), true);
+  assert.equal(isDraftThreadId("__draft__:proj_alpha"), true);
+  assert.equal(isDraftThreadId("thr_123"), false);
+  assert.equal(isDraftThreadId(""), false);
+  assert.equal(isDraftThreadId(null), false);
+  assert.equal(isDraftThreadId(undefined), false);
+});
+
+test("repeated startDraftThread calls create 0 persisted threads until first message is sent", async () => {
+  const {
+    draftKeyForProject,
+    getState,
+    handleEngineEvent,
+    isDraftThreadId,
+    storeActions,
+  } = await loadStoreModule();
+
+  await storeActions.init();
+  await storeActions.runDoctor();
+
+  const initialThreadCount = getState().threads.length;
+  const initialBackendCount = (await previewBackend.bootstrapState()).threads.length;
+  const initialFocusSeq = getState().composerFocusSeq;
+
+  // Create a dedicated project with a maxExecutionMode ceiling to verify project-scoped drafts
+  const proj = await storeActions.createProject({
+    name: "draft-ceiling-proj",
+    repoRootPath: "/tmp/draft-ceiling-proj",
+    defaultAgentId: "codex",
+    defaultModelId: "gpt-5.3-codex",
+    defaultReasoningEffort: "high",
+    defaultInferenceSpeed: "standard",
+    defaultExecutionMode: "supervised",
+    maxExecutionMode: "accept_edits",
+  });
+  assert.ok(proj);
+  // Simulate full native ProjectRecord metadata (including effort & speed defaults)
+  handleEngineEvent({
+    type: "project_updated",
+    project: {
+      ...proj,
+      defaultReasoningEffort: "high",
+      defaultInferenceSpeed: "standard",
+    },
+  });
+
+  try {
+    // Clicking + repeatedly across direct & project scopes creates ZERO persisted threads
+    for (let i = 0; i < 10; i++) {
+      const draft = storeActions.startDraftThread(null);
+      assert.equal(draft.draftKey, "__draft__:direct");
+      assert.equal(draft.projectId, null);
+    }
+    for (let i = 0; i < 5; i++) {
+      const draft = storeActions.startDraftThread(proj.projectId);
+      assert.equal(draft.draftKey, draftKeyForProject(proj.projectId));
+      assert.equal(draft.projectId, proj.projectId);
+    }
+
+    assert.equal(getState().threads.length, initialThreadCount);
+    assert.equal(
+      (await previewBackend.bootstrapState()).threads.length,
+      initialBackendCount
+    );
+    assert.equal(getState().activeThreadId, null);
+    assert.equal(getState().activeTab, "chat");
+    assert.equal(getState().composerFocusSeq, initialFocusSeq + 15);
+    assert.ok(getState().draftThread && isDraftThreadId(getState().draftThread.draftKey));
+
+    // Draft config updates delegate through updateThread with clamping & agent-switch resets
+    const projDraftKey = draftKeyForProject(proj.projectId);
+    assert.equal(getState().draftThread.activeAgentId, "codex");
+    assert.equal(getState().draftThread.activeModelId, "gpt-5.3-codex");
+    assert.equal(getState().draftThread.reasoningEffort, "high");
+    assert.equal(getState().draftThread.inferenceSpeed, "standard");
+
+    const modeSaved = await storeActions.updateThread({
+      threadId: projDraftKey,
+      executionMode: "auto",
+    });
+    assert.equal(modeSaved, true);
+    assert.equal(getState().draftThread.executionMode, "accept_edits");
+
+    // Switching agent clears model, effort, and speed
+    assert.equal(
+      storeActions.updateDraftThread({ activeAgentId: "claude" }),
+      true
+    );
+    assert.equal(getState().draftThread.activeAgentId, "claude");
+    assert.equal(getState().draftThread.activeModelId, null);
+    assert.equal(getState().draftThread.reasoningEffort, null);
+    assert.equal(getState().draftThread.inferenceSpeed, null);
+
+    // Update model + composer text, switch away to an existing thread, then return to same draft
+    await storeActions.updateThread({
+      threadId: projDraftKey,
+      activeAgentId: "claude",
+      activeModelId: "claude-opus-4-6",
+      reasoningEffort: "high",
+      inferenceSpeed: null,
+    });
+    composerDrafts.forThread(projDraftKey).setPrompt("unsent project draft");
+
+    const existingThreadId = getState().threads[0].threadId;
+    storeActions.selectThread(existingThreadId);
+    assert.equal(getState().activeThreadId, existingThreadId);
+    assert.equal(getState().draftThread, null);
+
+    const restored = storeActions.startDraftThread(proj.projectId);
+    assert.equal(restored.activeAgentId, "claude");
+    assert.equal(restored.activeModelId, "claude-opus-4-6");
+    assert.equal(restored.reasoningEffort, "high");
+    assert.equal(restored.executionMode, "accept_edits");
+    assert.equal(
+      composerDrafts.forThread(projDraftKey).read().prompt,
+      "unsent project draft"
+    );
+
+    // Still ZERO threads created!
+    assert.equal(getState().threads.length, initialThreadCount);
+    assert.equal(
+      (await previewBackend.bootstrapState()).threads.length,
+      initialBackendCount
+    );
+
+    // Materialize a Direct Chat draft on first sendMessage
+    const directDraft = storeActions.startDraftThread(null);
+    await storeActions.updateThread({
+      threadId: directDraft.draftKey,
+      activeAgentId: "claude",
+      activeModelId: "claude-sonnet-4-6",
+      reasoningEffort: "medium",
+      executionMode: "plan",
+    });
+    composerDrafts.forThread(directDraft.draftKey).setPrompt("First lazy direct message");
+
+    const sent = await storeActions.sendMessage({
+      threadId: directDraft.draftKey,
+      prompt: "First lazy direct message",
+      agentId: "claude",
+      modelId: "claude-sonnet-4-6",
+      reasoningEffort: "medium",
+      inferenceSpeed: null,
+      executionMode: "plan",
+    });
+    assert.equal(sent, true);
+
+    const materializedId = getState().activeThreadId;
+    assert.ok(materializedId && !isDraftThreadId(materializedId));
+    assert.equal(getState().draftThread, null);
+    assert.equal(getState().threads.length, initialThreadCount + 1);
+    assert.equal(
+      (await previewBackend.bootstrapState()).threads.length,
+      initialBackendCount + 1
+    );
+    const materialized = getState().threads.find((t) => t.threadId === materializedId);
+    assert.equal(materialized.projectId, null);
+    assert.equal(materialized.activeAgentId, "claude");
+    assert.equal(materialized.activeModelId, "claude-sonnet-4-6");
+    assert.equal(materialized.executionMode, "plan");
+    assert.equal(composerDrafts.forThread(directDraft.draftKey).read().prompt, "");
+
+    // Next Direct Chat draft starts fresh (old cached config was cleared on materialization)
+    const freshDirect = storeActions.startDraftThread(null);
+    assert.equal(freshDirect.executionMode, "supervised");
+
+    await storeActions.cancelTurn(materializedId);
+    await storeActions.deleteThread(materializedId);
+
+    // Deleting the project clears its cached draft, composer draft, and active draftThread
+    storeActions.startDraftThread(proj.projectId);
+    assert.equal(getState().draftThread?.projectId, proj.projectId);
+    await storeActions.deleteProject(proj.projectId);
+    assert.equal(getState().draftThread, null);
+    assert.equal(composerDrafts.forThread(projDraftKey).read().prompt, "");
+  } finally {
+    if (getState().projects.some((p) => p.projectId === proj.projectId)) {
+      await storeActions.deleteProject(proj.projectId);
+    }
+  }
+});
+
+test("lazy draft send preserves prompt and attachments on createThread or sendMessage failure", async () => {
+  const { getState, isDraftThreadId, storeActions } = await loadStoreModule();
+  await storeActions.init();
+  await storeActions.runDoctor();
+
+  const sampleAttachment = {
+    attachmentId: "att_draft_err_1",
+    name: "spec.md",
+    mimeType: "text/markdown",
+    path: "/tmp/spec.md",
+    sizeBytes: 128,
+  };
+
+  // Case 1: createThread fails -> draftThread, prompt, and attachments remain intact
+  const direct = storeActions.startDraftThread(null);
+  const directDraft = composerDrafts.forThread(direct.draftKey);
+  directDraft.setPrompt("Must survive create failure");
+  directDraft.begin(directDraft.read(), "stage")(true, [sampleAttachment]);
+
+  const origCreateThread = previewBackend.createThread;
+  const beforeCount = getState().threads.length;
+  previewBackend.createThread = async () => {
+    throw new Error("disk full");
+  };
+  try {
+    const ok = await storeActions.sendMessage({
+      threadId: direct.draftKey,
+      prompt: "Must survive create failure",
+      attachments: [sampleAttachment],
+    });
+    assert.equal(ok, false);
+    assert.equal(getState().draftThread?.draftKey, direct.draftKey);
+    assert.equal(getState().activeThreadId, null);
+    assert.equal(getState().threads.length, beforeCount);
+    assert.equal(directDraft.read().prompt, "Must survive create failure");
+    assert.deepEqual(directDraft.read().attachments, [sampleAttachment]);
+  } finally {
+    previewBackend.createThread = origCreateThread;
+  }
+
+  // Case 2: createThread succeeds but sendMessage fails -> materialized thread selected
+  // and prompt + attachments migrated to the new thread's composerDrafts
+  const origSendMessage = previewBackend.sendMessage;
+  previewBackend.sendMessage = async () => {
+    throw new Error("agent offline");
+  };
+  let createdId = null;
+  try {
+    const ok = await storeActions.sendMessage({
+      threadId: direct.draftKey,
+      prompt: "Must migrate on send failure",
+      attachments: [sampleAttachment],
+    });
+    assert.equal(ok, false);
+    createdId = getState().activeThreadId;
+    assert.ok(createdId && !isDraftThreadId(createdId));
+    assert.equal(getState().draftThread, null);
+    assert.equal(directDraft.read().prompt, "");
+    assert.deepEqual(directDraft.read().attachments, []);
+    const migrated = composerDrafts.forThread(createdId).read();
+    assert.equal(migrated.prompt, "Must migrate on send failure");
+    assert.deepEqual(migrated.attachments, [sampleAttachment]);
+  } finally {
+    previewBackend.sendMessage = origSendMessage;
+    if (createdId) {
+      await storeActions.deleteThread(createdId);
+    }
+  }
 });
