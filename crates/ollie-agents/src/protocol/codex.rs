@@ -22,11 +22,12 @@ use crate::manifest::AgentManifest;
 use crate::process::{spawn_agent_process, terminate_child};
 use crate::protocol::normalizer::{parse_json_object, ParsedProtocolEvent};
 use crate::protocol::{
-    build_plan_mode_fallback_block, classify_risk_level, compute_env_hash, emit_event,
-    evaluate_permission, evaluate_question, is_rate_limit_message, ActivityWatchdog, AgentError,
-    AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest, ApprovalPrompt,
-    CancellationToken, PermissionGate, QuestionGate, QuestionPrompt, TurnAccumulator,
-    TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL, OLLIE_CLIENT_VERSION,
+    build_plan_mode_fallback_block, classify_risk_level, compute_env_hash, compute_mcp_signature,
+    emit_event, evaluate_permission, evaluate_question, is_rate_limit_message, ActivityWatchdog,
+    AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest,
+    ApprovalPrompt, CancellationToken, PermissionGate, QuestionGate, QuestionPrompt,
+    ResolvedMcpServer, TurnAccumulator, TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL,
+    OLLIE_CLIENT_VERSION,
 };
 
 /// Codex `codex app-server` execution mode parameters derived from Ollie's unified 4-tier mode.
@@ -280,21 +281,117 @@ struct WarmCodexServer {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
+fn encode_toml_basic_string(raw: &str) -> String {
+    let json_quoted = serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_string());
+    // TOML 1.0 forbids unescaped DEL (U+007F) in basic strings.
+    json_quoted.replace('\x7f', "\\u007F")
+}
+
+fn is_bare_toml_key(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn sanitize_codex_mcp_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "mcp_server".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Builds deterministic CLI arguments (excluding binary name) for `codex app-server`.
+///
+/// Codex does not spawn MCP servers from `thread/start.config`; instead, MCP server
+/// overrides are passed via `-c mcp_servers.<safe_id>.*` TOML CLI flags on spawn.
+pub fn build_codex_spawn_args(
+    manifest_command: &[String],
+    mcp_servers: &[ResolvedMcpServer],
+) -> Vec<String> {
+    let mut args: Vec<String> = if manifest_command.len() > 1 {
+        manifest_command[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    if mcp_servers.is_empty() {
+        return args;
+    }
+
+    let mut used_ids: HashSet<String> = HashSet::new();
+    for srv in mcp_servers {
+        if srv.command.trim().is_empty() {
+            continue;
+        }
+        let base_id = sanitize_codex_mcp_id(&srv.id);
+        let mut safe_id = base_id.clone();
+        let mut suffix = 2usize;
+        while !used_ids.insert(safe_id.clone()) {
+            safe_id = format!("{base_id}_{suffix}");
+            suffix += 1;
+        }
+
+        args.push("-c".to_string());
+        args.push(format!(
+            "mcp_servers.{safe_id}.command={}",
+            encode_toml_basic_string(&srv.command)
+        ));
+
+        if !srv.args.is_empty() {
+            let encoded_args: Vec<String> = srv
+                .args
+                .iter()
+                .map(|a| encode_toml_basic_string(a))
+                .collect();
+            args.push("-c".to_string());
+            args.push(format!(
+                "mcp_servers.{safe_id}.args=[{}]",
+                encoded_args.join(",")
+            ));
+        }
+
+        for (k, v) in &srv.env {
+            let key_segment = if is_bare_toml_key(k) {
+                k.clone()
+            } else {
+                encode_toml_basic_string(k)
+            };
+            args.push("-c".to_string());
+            args.push(format!(
+                "mcp_servers.{safe_id}.env.{key_segment}={}",
+                encode_toml_basic_string(v)
+            ));
+        }
+    }
+
+    args
+}
+
 impl WarmCodexServer {
     fn spawn(
         manifest: &AgentManifest,
         cwd: &Path,
         env: &BTreeMap<String, String>,
+        mcp_servers: &[ResolvedMcpServer],
     ) -> Result<Arc<Self>, AgentError> {
         let binary = manifest
             .binary()
             .ok_or_else(|| AgentError::Protocol("empty Codex command".to_string()))?;
-        let args = if manifest.command.len() > 1 {
-            &manifest.command[1..]
-        } else {
-            &[]
-        };
-        let mut child = spawn_agent_process(binary, args, cwd, env)?;
+        let args = build_codex_spawn_args(&manifest.command, mcp_servers);
+        let mut child = spawn_agent_process(binary, &args, cwd, env)?;
         let stdin = child
             .stdin
             .take()
@@ -617,13 +714,15 @@ impl CodexWarmPool {
         cwd: &Path,
         env: &BTreeMap<String, String>,
         account_id: Option<&str>,
+        mcp_servers: &[ResolvedMcpServer],
     ) -> Result<Arc<WarmCodexServer>, AgentError> {
         // Only the pool holds a strong reference while idle. Reserve a process for the
         // duration of a turn so a hard cancellation cannot kill an unrelated thread.
         let identity = format!(
-            "{:?}:{}",
+            "{:?}:{}:{}",
             manifest.command,
-            compute_env_hash(env, account_id)
+            compute_env_hash(env, account_id),
+            compute_mcp_signature(mcp_servers),
         );
         let (key, server) = {
             let mut servers = self.servers.lock();
@@ -637,7 +736,7 @@ impl CodexWarmPool {
                     }
                     Some(_) => slot += 1,
                     None => {
-                        let srv = WarmCodexServer::spawn(manifest, cwd, env)?;
+                        let srv = WarmCodexServer::spawn(manifest, cwd, env, mcp_servers)?;
                         servers.insert(key.clone(), srv.clone());
                         break (key, srv);
                     }
@@ -712,7 +811,7 @@ pub async fn probe_codex_models(
     account_id: Option<&str>,
     force_refresh: bool,
 ) -> Result<Vec<AgentModelDescriptor>, AgentError> {
-    let server = pool.acquire(manifest, cwd, env, account_id).await?;
+    let server = pool.acquire(manifest, cwd, env, account_id, &[]).await?;
     server
         .fetch_models(env, force_refresh)
         .await
@@ -873,7 +972,13 @@ pub(crate) async fn fork_codex_thread(
     let env = request.sanitized_env(manifest);
     let account_id = request.account.as_ref().map(|a| a.account_id.as_str());
     let server = pool
-        .acquire(manifest, &request.workspace_root, &env, account_id)
+        .acquire(
+            manifest,
+            &request.workspace_root,
+            &env,
+            account_id,
+            request.effective_mcp_servers(),
+        )
         .await?;
     let mode = map_execution_mode_to_codex(request.execution_mode);
     let params = codex_thread_params(request, mode, Some(parent));
@@ -920,10 +1025,11 @@ pub async fn run_codex_turn(
 ) -> Result<AgentTurnOutcome, AgentError> {
     let env = request.sanitized_env(manifest);
     let account_id = request.account.as_ref().map(|a| a.account_id.as_str());
+    let effective_mcp = request.effective_mcp_servers();
     let server = tokio::select! {
         biased;
         _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-        result = pool.acquire(manifest, &request.workspace_root, &env, account_id) => result?,
+        result = pool.acquire(manifest, &request.workspace_root, &env, account_id, effective_mcp) => result?,
     };
 
     let peer_review = request.is_peer_review();

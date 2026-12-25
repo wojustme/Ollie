@@ -21,10 +21,11 @@ use crate::process::{spawn_agent_process, terminate_child};
 use crate::protocol::normalizer::{parse_protocol_line, ParsedProtocolEvent};
 use crate::protocol::{
     build_prompt_with_context, classify_risk_level, collect_attachment_dirs, compute_env_hash,
-    emit_event, evaluate_permission, evaluate_question, is_rate_limit_message, ActivityWatchdog,
-    AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest,
-    ApprovalPrompt, CancellationToken, PermissionGate, QuestionGate, QuestionPrompt,
-    TurnAccumulator, TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL,
+    compute_mcp_signature, emit_event, evaluate_permission, evaluate_question,
+    is_rate_limit_message, ActivityWatchdog, AgentError, AgentEventCallback, AgentRuntimeEvent,
+    AgentTurnOutcome, AgentTurnRequest, ApprovalPrompt, CancellationToken, PermissionGate,
+    QuestionGate, QuestionPrompt, ResolvedMcpServer, TurnAccumulator, TurnOutcomeStatus,
+    DEFAULT_WARM_POOL_TTL,
 };
 
 const CLAUDE_VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
@@ -37,6 +38,46 @@ pub fn normalize_claude_permission_mode(mode: AgentExecutionMode) -> Option<&'st
         AgentExecutionMode::AcceptEdits => Some("acceptEdits"),
         AgentExecutionMode::Auto => Some("auto"),
     }
+}
+
+/// Serializes resolved MCP servers into Claude Code's `--mcp-config` JSON payload.
+///
+/// Returns `None` when no valid servers are present.
+pub fn build_claude_mcp_config_json(servers: &[ResolvedMcpServer]) -> Option<String> {
+    let mut map = BTreeMap::new();
+    for srv in servers {
+        let id = srv.id.trim();
+        let command = srv.command.trim();
+        if id.is_empty() || command.is_empty() {
+            continue;
+        }
+        map.insert(
+            id.to_string(),
+            json!({
+                "command": srv.command,
+                "args": srv.args,
+                "env": srv.env,
+            }),
+        );
+    }
+    if map.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&json!({ "mcpServers": map })).ok()
+}
+
+/// Computes the warm-process reuse signature for a Claude Code session.
+pub fn build_claude_process_signature(request: &AgentTurnRequest, env_hash: &str) -> String {
+    let attach_dirs = collect_attachment_dirs(&request.attachments);
+    let mcp_sig = compute_mcp_signature(request.effective_mcp_servers());
+    format!(
+        "model={};effort={};env={};dirs={};mcp={}",
+        request.model_id.as_deref().unwrap_or("default"),
+        request.reasoning_effort.as_deref().unwrap_or(""),
+        env_hash,
+        attach_dirs.join(","),
+        mcp_sig,
+    )
 }
 
 /// Builds deterministic CLI arguments (excluding binary name) for Claude Code `stream-json`.
@@ -97,6 +138,11 @@ pub fn build_claude_spawn_args(
     for dir in collect_attachment_dirs(&request.attachments) {
         args.push("--add-dir".to_string());
         args.push(dir);
+    }
+
+    if let Some(mcp_config_json) = build_claude_mcp_config_json(request.effective_mcp_servers()) {
+        args.push("--mcp-config".to_string());
+        args.push(mcp_config_json);
     }
 
     args
@@ -611,14 +657,7 @@ pub async fn run_claude_turn(
         &env,
         request.account.as_ref().map(|a| a.account_id.as_str()),
     );
-    let attach_dirs = collect_attachment_dirs(&request.attachments);
-    let signature = format!(
-        "model={};effort={};env={};dirs={}",
-        request.model_id.as_deref().unwrap_or("default"),
-        request.reasoning_effort.as_deref().unwrap_or(""),
-        env_hash,
-        attach_dirs.join(","),
-    );
+    let signature = build_claude_process_signature(request, &env_hash);
     let pool_key = format!("{}::{}", request.thread_id, manifest.id);
 
     let args = build_claude_spawn_args(

@@ -82,6 +82,26 @@ impl OlliePaths {
         self.root.join("config.toml")
     }
 
+    /// Managed browser root directory (`browser`).
+    pub fn browser_dir(&self) -> PathBuf {
+        self.root.join("browser")
+    }
+
+    /// Persistent managed browser profile directory (`browser/profile`).
+    pub fn browser_profile_dir(&self) -> PathBuf {
+        self.browser_dir().join("profile")
+    }
+
+    /// Active managed browser CDP endpoint descriptor file (`browser/endpoint.json`).
+    pub fn browser_endpoint_path(&self) -> PathBuf {
+        self.browser_dir().join("endpoint.json")
+    }
+
+    /// Captured browser screenshots directory (`browser/screenshots`).
+    pub fn browser_screenshots_dir(&self) -> PathBuf {
+        self.browser_dir().join("screenshots")
+    }
+
     /// Create all required Ollie directories safely if they do not yet exist.
     pub fn ensure_dirs(&self) -> OllieResult<()> {
         for dir in [
@@ -91,6 +111,7 @@ impl OlliePaths {
             self.worktrees_dir().as_path(),
             self.accounts_dir().as_path(),
             self.logs_dir().as_path(),
+            self.browser_dir().as_path(),
         ] {
             fs::create_dir_all(dir)?;
         }
@@ -252,6 +273,19 @@ mod tests {
         assert_eq!(paths.accounts_dir(), tmp.join("accounts"));
         assert_eq!(paths.logs_dir(), tmp.join("logs"));
         assert_eq!(paths.config_path(), tmp.join("config.toml"));
+        assert_eq!(paths.browser_dir(), tmp.join("browser"));
+        assert_eq!(
+            paths.browser_profile_dir(),
+            tmp.join("browser").join("profile")
+        );
+        assert_eq!(
+            paths.browser_endpoint_path(),
+            tmp.join("browser").join("endpoint.json")
+        );
+        assert_eq!(
+            paths.browser_screenshots_dir(),
+            tmp.join("browser").join("screenshots")
+        );
 
         paths.ensure_dirs().unwrap();
         assert!(paths.state_dir().is_dir());
@@ -259,6 +293,7 @@ mod tests {
         assert!(paths.worktrees_dir().is_dir());
         assert!(paths.accounts_dir().is_dir());
         assert!(paths.logs_dir().is_dir());
+        assert!(paths.browser_dir().is_dir());
 
         let _ = fs::remove_dir_all(&tmp);
     }

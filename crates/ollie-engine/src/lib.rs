@@ -6,6 +6,7 @@ mod attachments;
 mod collaboration;
 mod events;
 mod fork;
+mod mcp;
 mod permissions;
 pub mod platform;
 mod scheduler;
@@ -14,6 +15,8 @@ mod session_manager;
 mod tests;
 mod turns;
 mod workspace;
+
+pub use mcp::{browser_config_from_settings, resolve_mcp_servers, BUILTIN_BROWSER_MCP_ID};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -678,6 +681,7 @@ impl OllieEngine {
         }
 
         self.agents.shutdown().await;
+        let _ = ollie_browser::shutdown_if_headless(&self.paths.browser_dir()).await;
         self.keep_awake.disable();
     }
 }

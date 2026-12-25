@@ -23,10 +23,10 @@ pub use process::{
     CREATE_NO_WINDOW,
 };
 pub use protocol::{
-    ActivityWatchdog, AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome,
-    AgentTurnRequest, ApprovalOptionHint, ApprovalOptionKind, ApprovalPrompt,
+    compute_mcp_signature, ActivityWatchdog, AgentError, AgentEventCallback, AgentRuntimeEvent,
+    AgentTurnOutcome, AgentTurnRequest, ApprovalOptionHint, ApprovalOptionKind, ApprovalPrompt,
     AutoAllowPermissionGate, CancelQuestionGate, CancellationToken, ContextBlock,
-    FailClosedPermissionGate, PermissionGate, QuestionGate, QuestionPrompt, TurnOutcomeStatus,
-    DEFAULT_IDLE_TIMEOUT, DEFAULT_WARM_POOL_TTL,
+    FailClosedPermissionGate, PermissionGate, QuestionGate, QuestionPrompt, ResolvedMcpServer,
+    TurnOutcomeStatus, DEFAULT_IDLE_TIMEOUT, DEFAULT_WARM_POOL_TTL,
 };
 pub use runtime::{AgentModelProbeResult, AgentRuntime};

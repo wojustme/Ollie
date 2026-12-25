@@ -596,6 +596,75 @@ fn default_true() -> bool {
     true
 }
 
+fn default_viewport_width() -> u32 {
+    1280
+}
+
+fn default_viewport_height() -> u32 {
+    800
+}
+
+/// Built-in Browser-Use MCP settings stored inside [`AppSettings`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserUseSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub headless: bool,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub cdp_endpoint: Option<String>,
+    #[serde(default = "default_viewport_width")]
+    pub viewport_width: u32,
+    #[serde(default = "default_viewport_height")]
+    pub viewport_height: u32,
+}
+
+impl Default for BrowserUseSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            headless: false,
+            binary_path: None,
+            cdp_endpoint: None,
+            viewport_width: default_viewport_width(),
+            viewport_height: default_viewport_height(),
+        }
+    }
+}
+
+/// User-configured external stdio MCP server definition stored inside [`AppSettings`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerConfig {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Diagnostic status for local browser discovery and managed CDP runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserDoctorStatus {
+    pub installed: bool,
+    pub browser_name: Option<String>,
+    pub binary_path: Option<String>,
+    pub version: Option<String>,
+    pub managed_running: bool,
+    pub managed_headless: Option<bool>,
+    pub active_endpoint: Option<String>,
+    pub profile_dir: String,
+    pub error: Option<String>,
+}
+
 /// Per-agent user overrides stored inside `AppSettings.agent_overrides`.
 ///
 /// Supports enabling/hiding builtin agents in pickers, overriding the CLI executable path
@@ -636,6 +705,10 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     #[serde(default)]
     pub agent_overrides: BTreeMap<String, AgentOverrideConfig>,
+    #[serde(default)]
+    pub browser_use: BrowserUseSettings,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 impl Default for AppSettings {
@@ -651,6 +724,8 @@ impl Default for AppSettings {
             sidebar_width: 280,
             minimize_to_tray: true,
             agent_overrides: BTreeMap::new(),
+            browser_use: BrowserUseSettings::default(),
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -782,4 +857,72 @@ fn ipc_patch_distinguishes_clear_from_missing() {
     let msg: SendMessageInput = serde_json::from_str(r#"{"threadId":"t","prompt":"test","reasoningEffort":null}"#).unwrap();
     assert_eq!(msg.reasoning_effort, Some(None));
     assert_eq!(msg.model_id,None);
+}
+
+#[test]
+fn app_settings_backwards_compatible_without_browser_use_or_mcp_servers() {
+    let legacy_json = r#"{
+        "locale": "en-US",
+        "theme": "dark",
+        "sendShortcut": "enter",
+        "keepAwakeMode": "auto",
+        "preferredIde": "vscode",
+        "defaultAgentId": "claude",
+        "sidebarWidth": 300,
+        "minimizeToTray": false
+    }"#;
+    let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.locale, "en-US");
+    assert_eq!(parsed.default_agent_id, "claude");
+    assert_eq!(parsed.browser_use, BrowserUseSettings::default());
+    assert!(parsed.browser_use.enabled);
+    assert!(!parsed.browser_use.headless);
+    assert_eq!(parsed.browser_use.binary_path, None);
+    assert_eq!(parsed.browser_use.cdp_endpoint, None);
+    assert_eq!(parsed.browser_use.viewport_width, 1280);
+    assert_eq!(parsed.browser_use.viewport_height, 800);
+    assert!(parsed.mcp_servers.is_empty());
+}
+
+#[test]
+fn browser_use_mcp_and_doctor_types_use_camel_case_and_defaults() {
+    let partial_browser: BrowserUseSettings =
+        serde_json::from_str(r#"{"headless":true}"#).unwrap();
+    assert!(partial_browser.enabled);
+    assert!(partial_browser.headless);
+    assert_eq!(partial_browser.viewport_width, 1280);
+    assert_eq!(partial_browser.viewport_height, 800);
+
+    let mcp: McpServerConfig =
+        serde_json::from_str(r#"{"id":"fs","name":"Filesystem","command":"mcp-fs"}"#).unwrap();
+    assert!(mcp.enabled);
+    assert!(mcp.args.is_empty());
+    assert!(mcp.env.is_empty());
+
+    let serialized_mcp = serde_json::to_value(&mcp).unwrap();
+    assert_eq!(serialized_mcp["id"], "fs");
+    assert_eq!(serialized_mcp["enabled"], true);
+
+    let doctor = BrowserDoctorStatus {
+        installed: true,
+        browser_name: Some("Google Chrome".to_string()),
+        binary_path: Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".to_string()),
+        version: Some("135.0.0.0".to_string()),
+        managed_running: true,
+        managed_headless: Some(false),
+        active_endpoint: Some("ws://127.0.0.1:9222/devtools/browser/abc".to_string()),
+        profile_dir: "/Users/test/.ollie/browser/profile".to_string(),
+        error: None,
+    };
+    let doctor_json = serde_json::to_value(&doctor).unwrap();
+    assert_eq!(doctor_json["browserName"], "Google Chrome");
+    assert_eq!(doctor_json["managedRunning"], true);
+    assert_eq!(doctor_json["managedHeadless"], false);
+    assert_eq!(
+        doctor_json["activeEndpoint"],
+        "ws://127.0.0.1:9222/devtools/browser/abc"
+    );
+    assert_eq!(doctor_json["profileDir"], "/Users/test/.ollie/browser/profile");
+    let roundtrip: BrowserDoctorStatus = serde_json::from_value(doctor_json).unwrap();
+    assert_eq!(roundtrip, doctor);
 }

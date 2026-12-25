@@ -280,6 +280,18 @@ pub struct ContextBlock {
     pub content: String,
 }
 
+/// Runtime-resolved stdio MCP server definition passed to CLI protocol adapters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedMcpServer {
+    pub id: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
 /// Full input specification for executing a single agent turn.
 #[derive(Debug, Clone)]
 pub struct AgentTurnRequest {
@@ -298,12 +310,25 @@ pub struct AgentTurnRequest {
     pub account: Option<ByosAccount>,
     pub api_key_secret: Option<String>,
     pub extra_env: BTreeMap<String, String>,
+    pub mcp_servers: Vec<ResolvedMcpServer>,
     pub idle_timeout: Duration,
 }
 
 impl AgentTurnRequest {
     pub(crate) fn is_peer_review(&self) -> bool {
         self.context_blocks.iter().any(|b| b.kind == "peer_review")
+    }
+
+    /// Returns the effective MCP servers for this turn.
+    ///
+    /// Peer-review turns run in an isolated read-only sandbox and MUST NEVER receive
+    /// any MCP servers.
+    pub fn effective_mcp_servers(&self) -> &[ResolvedMcpServer] {
+        if self.is_peer_review() {
+            &[]
+        } else {
+            &self.mcp_servers
+        }
     }
 
     /// Fork and the first subsequent turn must resolve the same account home and CLI environment.
@@ -341,6 +366,7 @@ impl AgentTurnRequest {
             account: None,
             api_key_secret: None,
             extra_env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
         }
     }
@@ -730,6 +756,39 @@ pub fn compute_env_hash(env: &BTreeMap<String, String>, account_id: Option<&str>
     }
     let digest = hex::encode(hasher.finalize());
     digest.chars().take(16).collect()
+}
+
+/// Computes a deterministic SHA-256 fingerprint over a sorted set of resolved MCP servers.
+pub fn compute_mcp_signature(servers: &[ResolvedMcpServer]) -> String {
+    let mut sorted: Vec<&ResolvedMcpServer> = servers.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| a.command.cmp(&b.command))
+            .then_with(|| a.args.cmp(&b.args))
+            .then_with(|| a.env.cmp(&b.env))
+    });
+
+    let mut hasher = Sha256::new();
+    hasher.update((sorted.len() as u64).to_le_bytes());
+    for srv in sorted {
+        for field in [&srv.id, &srv.command] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field.as_bytes());
+        }
+        hasher.update((srv.args.len() as u64).to_le_bytes());
+        for arg in &srv.args {
+            hasher.update((arg.len() as u64).to_le_bytes());
+            hasher.update(arg.as_bytes());
+        }
+        hasher.update((srv.env.len() as u64).to_le_bytes());
+        for (k, v) in &srv.env {
+            hasher.update((k.len() as u64).to_le_bytes());
+            hasher.update(k.as_bytes());
+            hasher.update((v.len() as u64).to_le_bytes());
+            hasher.update(v.as_bytes());
+        }
+    }
+    hex::encode(hasher.finalize())
 }
 
 /// Detects HTTP 429 / rate-limit / usage-limit errors across all CLI agents.

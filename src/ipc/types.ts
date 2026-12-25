@@ -357,6 +357,36 @@ export interface AgentOverrideConfig {
   customModels: AgentModelDescriptor[];
 }
 
+export interface BrowserUseSettings {
+  enabled: boolean;
+  headless: boolean;
+  binaryPath?: string | null;
+  cdpEndpoint?: string | null;
+  viewportWidth: number;
+  viewportHeight: number;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  enabled: boolean;
+}
+
+export interface BrowserDoctorStatus {
+  installed: boolean;
+  browserName: string | null;
+  binaryPath: string | null;
+  version: string | null;
+  managedRunning: boolean;
+  managedHeadless: boolean | null;
+  activeEndpoint: string | null;
+  profileDir: string;
+  error: string | null;
+}
+
 export interface AppSettings {
   performanceMode: "eco" | "balanced" | "performance";
   locale: "zh-CN" | "en-US";
@@ -368,6 +398,8 @@ export interface AppSettings {
   sidebarWidth: number;
   minimizeToTray: boolean;
   agentOverrides?: Record<string, AgentOverrideConfig>;
+  browserUse?: BrowserUseSettings;
+  mcpServers?: McpServerConfig[];
 }
 
 export interface IdeDescriptor {

@@ -20,12 +20,12 @@ use crate::manifest::AgentManifest;
 use crate::process::{spawn_agent_process, terminate_child};
 use crate::protocol::normalizer::{parse_json_object, ParsedProtocolEvent};
 use crate::protocol::{
-    classify_risk_level, compute_env_hash, emit_event, evaluate_permission, evaluate_question,
-    extract_usage_from_value, is_rate_limit_message, ActivityWatchdog, AgentError,
-    AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest, ApprovalOptionHint,
-    ApprovalOptionKind, ApprovalPrompt, CancellationToken, PermissionGate, QuestionGate,
-    QuestionPrompt, TurnAccumulator, TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL,
-    OLLIE_CLIENT_VERSION,
+    classify_risk_level, compute_env_hash, compute_mcp_signature, emit_event, evaluate_permission,
+    evaluate_question, extract_usage_from_value, is_rate_limit_message, ActivityWatchdog,
+    AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest,
+    ApprovalOptionHint, ApprovalOptionKind, ApprovalPrompt, CancellationToken, PermissionGate,
+    QuestionGate, QuestionPrompt, ResolvedMcpServer, TurnAccumulator, TurnOutcomeStatus,
+    DEFAULT_WARM_POOL_TTL, OLLIE_CLIENT_VERSION,
 };
 
 /// Declarative ACP dialect configuration for translating unified modes & config option IDs.
@@ -510,6 +510,47 @@ impl SessionCapabilities {
     }
 }
 
+/// Formats resolved MCP servers for ACP v1 `session/*` (`mcpServers` array).
+///
+/// Resolves each server's `command` to an absolute path via [`crate::process::resolve_executable`]
+/// (required by ACP servers such as `dsh --profile acp`), falling back to `server.command` when
+/// it is already absolute or cannot be resolved in `env`.
+pub fn build_acp_mcp_servers_json(
+    servers: &[ResolvedMcpServer],
+    env: &BTreeMap<String, String>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for srv in servers {
+        let id = srv.id.trim();
+        let command = srv.command.trim();
+        if id.is_empty() || command.is_empty() {
+            continue;
+        }
+        let abs_cmd = crate::process::resolve_executable(command, env, None)
+            .map(|p| {
+                if p.is_absolute() {
+                    p
+                } else {
+                    std::fs::canonicalize(&p).unwrap_or(p)
+                }
+            })
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| command.to_string());
+        let env_entries: Vec<Value> = srv
+            .env
+            .iter()
+            .map(|(k, v)| json!({ "name": k, "value": v }))
+            .collect();
+        out.push(json!({
+            "name": id,
+            "command": abs_cmd,
+            "args": srv.args,
+            "env": env_entries,
+        }));
+    }
+    out
+}
+
 /// A fork belongs to the child workspace. Use a separate process so the parent's
 /// warm session and active configuration stay intact. Only keep resumable IDs.
 pub(crate) async fn fork_acp_session(
@@ -526,6 +567,7 @@ pub(crate) async fn fork_acp_session(
         if !caps.fork || !(caps.resume || caps.load) {
             return Ok(None);
         }
+        let mcp_servers = build_acp_mcp_servers_json(request.effective_mcp_servers(), &env);
         let response = proc
             .rpc
             .call(
@@ -533,7 +575,7 @@ pub(crate) async fn fork_acp_session(
                 json!({
                     "sessionId": parent,
                     "cwd": request.workspace_root.to_string_lossy(),
-                    "mcpServers": [],
+                    "mcpServers": mcp_servers,
                 }),
                 timeout,
             )
@@ -1090,9 +1132,10 @@ pub async fn run_acp_turn(
         &env,
         request.account.as_ref().map(|a| a.account_id.as_str()),
     );
+    let mcp_sig = compute_mcp_signature(request.effective_mcp_servers());
     let pool_key = format!(
-        "{}::{}::{}::{:?}::{:?}",
-        request.thread_id, manifest.id, env_hash, manifest.command, request.workspace_root
+        "{}::{}::{}::{}::{:?}::{:?}",
+        request.thread_id, manifest.id, env_hash, mcp_sig, manifest.command, request.workspace_root
     );
     let native_id = request
         .native_session_id
@@ -1123,7 +1166,7 @@ pub async fn run_acp_turn(
         let acp_session_id = tokio::select! {
             biased;
             _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-            result = prepare_session(&proc, native_id, manifest, request, event_tx) => result?,
+            result = prepare_session(&proc, native_id, manifest, request, &env, event_tx) => result?,
         };
         if cancel_token.is_cancelled() {
             return Err(AgentError::Cancelled);
@@ -1184,6 +1227,7 @@ async fn prepare_session(
     native_id: Option<&str>,
     manifest: &AgentManifest,
     request: &AgentTurnRequest,
+    env: &BTreeMap<String, String>,
     event_tx: &AgentEventCallback,
 ) -> Result<String, AgentError> {
     let dialect = get_acp_dialect(manifest.dialect_id.as_deref());
@@ -1200,7 +1244,11 @@ async fn prepare_session(
     } else {
         let init = proc.initialize(Duration::from_secs(20)).await?;
         let caps = SessionCapabilities::from_init(&init);
-        let mut params = json!({"cwd":request.workspace_root.to_string_lossy(),"mcpServers":[]});
+        let mcp_servers = build_acp_mcp_servers_json(request.effective_mcp_servers(), env);
+        let mut params = json!({
+            "cwd": request.workspace_root.to_string_lossy(),
+            "mcpServers": mcp_servers,
+        });
         let response = if let Some(id) = native_id {
             params["sessionId"] = json!(id);
             caps.restore(&proc.rpc, params).await?

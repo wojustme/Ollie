@@ -2,7 +2,7 @@
 
 use crate::commands::err_to_string;
 use crate::engine::OllieEngine;
-use ollie_core::{AgentDoctorItem, AgentModelDescriptor, CustomAgentConfig};
+use ollie_core::{AgentDoctorItem, AgentModelDescriptor, BrowserDoctorStatus, CustomAgentConfig};
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::State;
@@ -59,4 +59,18 @@ pub fn delete_custom_agent(
     engine
         .delete_custom_agent(&agent_id)
         .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn probe_browser_doctor(
+    engine: State<'_, Arc<OllieEngine>>,
+) -> Result<BrowserDoctorStatus, String> {
+    engine.probe_browser_doctor().await.map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn close_managed_browser(
+    engine: State<'_, Arc<OllieEngine>>,
+) -> Result<BrowserDoctorStatus, String> {
+    engine.close_managed_browser().await.map_err(err_to_string)
 }

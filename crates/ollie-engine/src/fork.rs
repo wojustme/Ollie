@@ -136,6 +136,7 @@ impl OllieEngine {
         request.execution_mode = child
             .execution_mode
             .clamp_to_ceiling(project.max_execution_mode);
+        request.mcp_servers = self.resolve_turn_mcp_servers(request.execution_mode);
         request.model_id = child.active_model_id.clone();
         request.reasoning_effort = child.reasoning_effort.clone();
         request.inference_speed = child.inference_speed.clone();

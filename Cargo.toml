@@ -4,7 +4,9 @@ members = [
   "crates/ollie-core",
   "crates/ollie-storage",
   "crates/ollie-workspace",
+  "crates/ollie-mcp",
   "crates/ollie-agents",
+  "crates/ollie-browser",
   "crates/ollie-engine",
   "src-tauri",
 ]
@@ -18,7 +20,9 @@ ollie-engine = { path = "crates/ollie-engine" }
 ollie-core = { path = "crates/ollie-core" }
 ollie-storage = { path = "crates/ollie-storage" }
 ollie-workspace = { path = "crates/ollie-workspace" }
+ollie-mcp = { path = "crates/ollie-mcp" }
 ollie-agents = { path = "crates/ollie-agents" }
+ollie-browser = { path = "crates/ollie-browser" }
 
 tokio = { version = "1.45", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }

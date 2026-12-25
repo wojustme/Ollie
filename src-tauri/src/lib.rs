@@ -28,9 +28,28 @@ fn init_tracing() {
         .try_init();
 }
 
+/// Extract trailing CLI flags when invoked as a self-hosted stdio MCP server
+/// (`ollie-desktop mcp-stdio ...` or `ollie-desktop --mcp-stdio ...`).
+pub fn extract_mcp_stdio_args(args: &[String]) -> Option<&[String]> {
+    match args.get(1).map(String::as_str) {
+        Some("mcp-stdio" | "--mcp-stdio") => Some(&args[2..]),
+        _ => None,
+    }
+}
+
+/// Execute the headless stdio MCP server without starting Tauri, Dock icon, or tray.
+pub fn run_mcp_stdio(args: &[String]) -> i32 {
+    ollie_mcp::run_stdio_from_args(args)
+}
+
 /// Launch the Ollie Native Desktop Application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(mcp_args) = extract_mcp_stdio_args(&args) {
+        std::process::exit(run_mcp_stdio(mcp_args));
+    }
+
     init_tracing();
 
     let paths = OlliePaths::resolve().expect("failed to resolve Ollie data directories");
@@ -173,6 +192,8 @@ pub fn run() {
             commands::agents::refresh_agent_models,
             commands::agents::upsert_custom_agent,
             commands::agents::delete_custom_agent,
+            commands::agents::probe_browser_doctor,
+            commands::agents::close_managed_browser,
             // BYOS Accounts & Keychain
             commands::accounts::create_account,
             commands::accounts::update_account,
@@ -196,4 +217,43 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_mcp_stdio_args;
+
+    #[test]
+    fn detects_mcp_stdio_first_arg_and_preserves_trailing_flags() {
+        let args: Vec<String> = [
+            "ollie-desktop",
+            "mcp-stdio",
+            "--execution-mode",
+            "plan",
+            "--headless",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            extract_mcp_stdio_args(&args),
+            Some(&args[2..])
+        );
+
+        let flag_args: Vec<String> = ["ollie-desktop", "--mcp-stdio", "--headed"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            extract_mcp_stdio_args(&flag_args),
+            Some(&flag_args[2..])
+        );
+
+        let gui_args: Vec<String> = ["ollie-desktop", "--other"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(extract_mcp_stdio_args(&gui_args), None);
+        assert_eq!(extract_mcp_stdio_args(&[]), None);
+    }
 }

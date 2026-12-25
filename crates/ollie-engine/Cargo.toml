@@ -9,6 +9,7 @@ ollie-core.workspace = true
 ollie-storage.workspace = true
 ollie-workspace.workspace = true
 ollie-agents.workspace = true
+ollie-browser.workspace = true
 tokio.workspace = true
 async-trait.workspace = true
 chrono.workspace = true

@@ -2440,6 +2440,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ollie-browser"
+version = "1.1.0"
+dependencies = [
+ "base64 0.21.7",
+ "bytes",
+ "chrono",
+ "dirs 6.0.0",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "which",
+]
+
+[[package]]
 name = "ollie-core"
 version = "1.1.0"
 dependencies = [
@@ -2460,6 +2480,7 @@ dependencies = [
  "ollie-agents",
  "ollie-core",
  "ollie-engine",
+ "ollie-mcp",
  "ollie-storage",
  "ollie-workspace",
  "parking_lot",
@@ -2485,6 +2506,7 @@ dependencies = [
  "dirs 6.0.0",
  "keyring",
  "ollie-agents",
+ "ollie-browser",
  "ollie-core",
  "ollie-storage",
  "ollie-workspace",
@@ -2495,6 +2517,23 @@ dependencies = [
  "tracing",
  "which",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "ollie-mcp"
+version = "1.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.21.7",
+ "ollie-browser",
+ "ollie-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

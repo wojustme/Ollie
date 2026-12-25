@@ -233,6 +233,7 @@ impl OllieEngine {
 
         // Spawn asynchronous turn runner task.
         let engine = Arc::clone(self);
+        let mcp_servers = self.resolve_turn_mcp_servers(execution_mode);
         let request = AgentTurnRequest {
             thread_id: thread.thread_id.clone(),
             turn_id: persisted_turn.turn_id.clone(),
@@ -249,6 +250,7 @@ impl OllieEngine {
             account: selected_account,
             api_key_secret,
             extra_env: BTreeMap::new(),
+            mcp_servers,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
         };
 

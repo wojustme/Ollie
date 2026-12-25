@@ -7,6 +7,7 @@ import type {
   ApprovalRequest,
   AttachmentRef,
   BootstrapState,
+  BrowserDoctorStatus,
   ByosAccount,
   CreateAccountInput,
   CreateProjectInput,
@@ -111,6 +112,7 @@ interface PreviewDb {
   accounts: ByosAccount[];
   customAgents: CustomAgentConfig[];
   doctorItems: AgentDoctorItem[];
+  browserStatus: BrowserDoctorStatus;
 }
 
 function createInitialDb(): PreviewDb {
@@ -708,6 +710,15 @@ function createInitialDb(): PreviewDb {
       defaultAgentId: "codex",
       sidebarWidth: 276,
       minimizeToTray: true,
+      browserUse: {
+        enabled: true,
+        headless: false,
+        binaryPath: null,
+        cdpEndpoint: null,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+      },
+      mcpServers: [],
     },
     keepAwakeActive: true,
     projects: [proj1, proj2],
@@ -723,6 +734,17 @@ function createInitialDb(): PreviewDb {
     accounts,
     customAgents,
     doctorItems,
+    browserStatus: {
+      installed: true,
+      browserName: "Google Chrome",
+      binaryPath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      version: "136.0.7103.93",
+      managedRunning: true,
+      managedHeadless: false,
+      activeEndpoint: "ws://127.0.0.1:9222/devtools/browser/preview-session",
+      profileDir: "~/.ollie/browser/profile",
+      error: null,
+    },
   };
 }
 
@@ -1466,6 +1488,30 @@ export const previewBackend = {
   async deleteCustomAgent(agentId: string): Promise<void> {
     db.customAgents = db.customAgents.filter((c) => c.agentId !== agentId);
     db.doctorItems = db.doctorItems.filter((d) => d.agentId !== agentId);
+  },
+
+  async probeBrowserDoctor(): Promise<BrowserDoctorStatus> {
+    const customPath = db.settings.browserUse?.binaryPath?.trim() || null;
+    const customCdp = db.settings.browserUse?.cdpEndpoint?.trim() || null;
+    const headless = db.settings.browserUse?.headless ?? false;
+    return clone({
+      ...db.browserStatus,
+      binaryPath: customPath ?? db.browserStatus.binaryPath,
+      managedHeadless: db.browserStatus.managedRunning ? headless : null,
+      activeEndpoint: db.browserStatus.managedRunning
+        ? (customCdp ?? db.browserStatus.activeEndpoint)
+        : customCdp,
+    });
+  },
+
+  async closeManagedBrowser(): Promise<BrowserDoctorStatus> {
+    db.browserStatus = {
+      ...db.browserStatus,
+      managedRunning: false,
+      managedHeadless: null,
+      activeEndpoint: null,
+    };
+    return previewBackend.probeBrowserDoctor();
   },
 
   async createAccount(input: CreateAccountInput): Promise<ByosAccount> {

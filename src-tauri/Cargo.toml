@@ -17,6 +17,7 @@ ollie-storage.workspace = true
 ollie-engine.workspace = true
 ollie-workspace.workspace = true
 ollie-agents.workspace = true
+ollie-mcp.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"

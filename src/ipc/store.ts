@@ -17,6 +17,8 @@ import type {
   AppSettings,
   ApprovalDecision,
   ApprovalRequest,
+  BrowserDoctorStatus,
+  BrowserUseSettings,
   ByosAccount,
   CreateAccountInput,
   CreateProjectInput,
@@ -69,6 +71,8 @@ export interface OllieState {
   customAgents: CustomAgentConfig[];
   doctorItems: AgentDoctorItem[];
   doctorLoading: boolean;
+  browserStatus: BrowserDoctorStatus | null;
+  browserLoading: boolean;
   discoveredModels: Record<string, AgentModelDescriptor[]>;
   modelsLoadingByAgent: Record<string, boolean>;
   modelsLiveByAgent: Record<string, boolean>;
@@ -87,6 +91,15 @@ export interface OllieState {
   toasts: ToastItem[];
 }
 
+export const DEFAULT_BROWSER_USE_SETTINGS: BrowserUseSettings = {
+  enabled: true,
+  headless: false,
+  binaryPath: null,
+  cdpEndpoint: null,
+  viewportWidth: 1280,
+  viewportHeight: 800,
+};
+
 const DEFAULT_SETTINGS: AppSettings = {
   performanceMode: "balanced",
   locale: "zh-CN",
@@ -97,6 +110,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultAgentId: "codex",
   sidebarWidth: 276,
   minimizeToTray: true,
+  browserUse: { ...DEFAULT_BROWSER_USE_SETTINGS },
+  mcpServers: [],
 };
 
 let state: OllieState = {
@@ -118,6 +133,8 @@ let state: OllieState = {
   customAgents: [],
   doctorItems: [],
   doctorLoading: false,
+  browserStatus: null,
+  browserLoading: false,
   discoveredModels: {},
   modelsLoadingByAgent: {},
   modelsLiveByAgent: {},
@@ -672,6 +689,8 @@ export function handleEngineEvent(event: EngineEvent) {
 
 let initTask: Promise<void> | null = null;
 let inFlightDoctor: Promise<void> | null = null;
+let inFlightBrowserDoctor: Promise<void> | null = null;
+let browserRequestSeq = 0;
 const inFlightModelRefreshes = new Map<string, Promise<void>>();
 const lastModelFetchAt = new Map<string, number>();
 const MODEL_REFRESH_TTL_MS = 60_000;
@@ -1196,6 +1215,54 @@ export const storeActions = {
     })();
     inFlightDoctor = task;
     return task;
+  },
+
+  async probeBrowserDoctor(): Promise<void> {
+    if (inFlightBrowserDoctor) {
+      return inFlightBrowserDoctor;
+    }
+    const reqSeq = ++browserRequestSeq;
+    const task = (async () => {
+      setState((prev) => ({ ...prev, browserLoading: true }));
+      try {
+        const status = await cmd.probeBrowserDoctor();
+        if (reqSeq !== browserRequestSeq) return;
+        setState((prev) => ({
+          ...prev,
+          browserStatus: status,
+          browserLoading: false,
+        }));
+      } catch (err) {
+        if (reqSeq !== browserRequestSeq) return;
+        setState((prev) => ({ ...prev, browserLoading: false }));
+        const t = createTranslator(state.settings.locale);
+        pushToast(t("browserDoctorFailed", { reason: errorMessage(err) }), "error");
+      } finally {
+        inFlightBrowserDoctor = null;
+      }
+    })();
+    inFlightBrowserDoctor = task;
+    return task;
+  },
+
+  async closeManagedBrowser(): Promise<void> {
+    const reqSeq = ++browserRequestSeq;
+    setState((prev) => ({ ...prev, browserLoading: true }));
+    const t = createTranslator(state.settings.locale);
+    try {
+      const status = await cmd.closeManagedBrowser();
+      if (reqSeq !== browserRequestSeq) return;
+      setState((prev) => ({
+        ...prev,
+        browserStatus: status,
+        browserLoading: false,
+      }));
+      pushToast(t("browserClosedToast"), "info");
+    } catch (err) {
+      if (reqSeq !== browserRequestSeq) return;
+      setState((prev) => ({ ...prev, browserLoading: false }));
+      pushToast(t("browserCloseFailed", { reason: errorMessage(err) }), "error");
+    }
   },
 
   async refreshAgentModels(agentId: string, force = false): Promise<void> {

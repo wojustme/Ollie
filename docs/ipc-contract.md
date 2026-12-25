@@ -11,6 +11,23 @@ All frontend-to-backend communication uses Tauri v2 `invoke(command, args)` and 
 
 `AppSettings.performanceMode` accepts `eco`, `balanced` (default) and `performance`. The host reports `BootstrapState.onBattery` and subsequent `power_changed { onBattery }` events. On battery, Balanced uses Eco limits and keeps the saved preference unchanged.
 
+`AppSettings.browserUse` configures the built-in pure-Rust CDP Browser-Use MCP server (`ollie_browser`):
+- `enabled: boolean` (default `true`)
+- `headless: boolean` (default `false`; visible managed window reusing `~/.ollie/browser/profile`)
+- `binaryPath?: string | null` (optional override for local Chrome/Edge/Brave/Chromium binary)
+- `cdpEndpoint?: string | null` (optional external `http://` or `ws://` remote debugging endpoint)
+- `viewportWidth: number`, `viewportHeight: number` (default `1280 x 800`, clamped to `320..=7680` / `240..=7680`)
+
+`AppSettings.mcpServers` is a list of user-configured external stdio MCP servers (`McpServerConfig`):
+- `id: string` (unique identifier; `"ollie_browser"` is reserved and ignored if supplied)
+- `name: string`
+- `command: string` (blank commands are ignored)
+- `args: string[]`
+- `env: Record<string, string>`
+- `enabled: boolean` (default `true`)
+
+Enabled MCP servers are injected automatically into Codex (`-c mcp_servers.*`), Claude Code (`--mcp-config`), and ACP (`session/*` `mcpServers`) turns and native forks. Peer-review turns never receive MCP servers, and Plan mode enforces server-side read-only filtering on built-in tools.
+
 ### Projects
 - `create_project(input: CreateProjectInput) -> ProjectRecord`
 - `update_project(input: UpdateProjectInput) -> ProjectRecord`
@@ -65,11 +82,26 @@ The file viewer sets `omitRawDiff` to `true` to receive an empty `rawDiff` while
 ### Search (SQLite FTS5)
 - `search_threads(query: string, limit?: number | null) -> SearchHit[]`
 
-### Agents & Doctor
+### Agents, Doctor & Browser-Use MCP
 - `run_agent_doctor() -> AgentDoctorItem[]`
 - `refresh_agent_models(agentId: string, force?: boolean) -> RefreshAgentModelsResponse`
 - `upsert_custom_agent(config: CustomAgentConfig) -> CustomAgentConfig`
 - `delete_custom_agent(agentId: string) -> void`
+- `probe_browser_doctor() -> BrowserDoctorStatus`
+- `close_managed_browser() -> BrowserDoctorStatus`
+
+`BrowserDoctorStatus` reports local Chromium discovery and managed CDP runtime status:
+- `installed: boolean`
+- `browserName: string | null`
+- `binaryPath: string | null`
+- `version: string | null`
+- `managedRunning: boolean`
+- `managedHeadless: boolean | null`
+- `activeEndpoint: string | null`
+- `profileDir: string`
+- `error: string | null`
+
+`probe_browser_doctor` inspects browser availability and any live managed/external CDP endpoint without launching a browser. `close_managed_browser` closes an active managed Chromium session via CDP `Browser.close`, removes `endpoint.json`, and returns the refreshed `BrowserDoctorStatus`.
 
 ### BYOS Accounts & Keychain
 - `create_account(input: CreateAccountInput) -> ByosAccount`

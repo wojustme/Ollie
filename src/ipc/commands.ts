@@ -10,6 +10,7 @@ import type {
   ApprovalRequest,
   AttachmentRef,
   BootstrapState,
+  BrowserDoctorStatus,
   ByosAccount,
   CreateAccountInput,
   CreateProjectInput,
@@ -308,6 +309,17 @@ export async function upsertCustomAgent(
 export async function deleteCustomAgent(agentId: string): Promise<void> {
   if (!isTauriRuntime()) return previewBackend.deleteCustomAgent(agentId);
   return invoke<void>("delete_custom_agent", { agentId });
+}
+
+// Browser-Use & MCP Doctor
+export async function probeBrowserDoctor(): Promise<BrowserDoctorStatus> {
+  if (!isTauriRuntime()) return previewBackend.probeBrowserDoctor();
+  return invoke<BrowserDoctorStatus>("probe_browser_doctor");
+}
+
+export async function closeManagedBrowser(): Promise<BrowserDoctorStatus> {
+  if (!isTauriRuntime()) return previewBackend.closeManagedBrowser();
+  return invoke<BrowserDoctorStatus>("close_managed_browser");
 }
 
 // BYOS Accounts

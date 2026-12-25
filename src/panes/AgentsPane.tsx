@@ -20,15 +20,32 @@ import {
   Save,
   Clock,
   ArrowRight,
+  Globe,
+  Plug,
+  Monitor,
+  EyeOff,
+  Power,
+  ChevronDown,
+  ChevronRight,
+  Server,
+  ShieldCheck,
+  X,
 } from "lucide-react";
 import { useI18n } from "../i18n";
-import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
+import {
+  DEFAULT_BROWSER_USE_SETTINGS,
+  pushToast,
+  storeActions,
+  useStoreSelector,
+} from "../ipc/store";
 import {
   BUILTIN_AGENT_IDS,
   type AgentModelDescriptor,
   type AgentOverrideConfig,
   type AgentProtocolKind,
+  type BrowserUseSettings,
   type CustomAgentConfig,
+  type McpServerConfig,
 } from "../ipc/types";
 import {
   formatEffortLabel,
@@ -44,7 +61,95 @@ import {
 import { AgentIcon } from "../components/AgentBadge";
 import { Select } from "../components/Select";
 
+type PaneMode = "cli" | "mcp";
 type DetailSubTab = "overview" | "models" | "accounts";
+
+const RESERVED_MCP_IDS = new Set(["ollie_browser"]);
+const MCP_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+const CDP_URL_PATTERN = /^(http|ws):\/\//i;
+
+function parseMcpArgs(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (/[\r\n]/.test(trimmed)) {
+    return trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+  const args: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        args.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (escaped) current += "\\";
+  if (current.length > 0) args.push(current);
+  return args;
+}
+
+function formatMcpArgs(args: string[]): string {
+  if (args.length === 0) return "";
+  const needsLines = args.some((a) => /[\s"'\\]/.test(a));
+  return args.join(needsLines ? "\n" : " ");
+}
+
+function parseMcpEnv(
+  raw: string
+): { env: Record<string, string>; invalidLine: string | null } {
+  const env: Record<string, string> = {};
+  const lines = raw.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx <= 0) {
+      return { env: {}, invalidLine: line };
+    }
+    const key = line.slice(0, eqIdx).trim();
+    if (!key || /\s/.test(key)) {
+      return { env: {}, invalidLine: line };
+    }
+    env[key] = line.slice(eqIdx + 1);
+  }
+  return { env, invalidLine: null };
+}
+
+function formatMcpEnv(env: Record<string, string>): string {
+  return Object.entries(env)
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+}
 
 interface AgentListEntry {
   id: string;
@@ -63,6 +168,8 @@ export const AgentsPane: React.FC = () => {
   const { t } = useI18n();
   const doctorItems = useStoreSelector((s) => s.doctorItems);
   const doctorLoading = useStoreSelector((s) => s.doctorLoading);
+  const browserStatus = useStoreSelector((s) => s.browserStatus);
+  const browserLoading = useStoreSelector((s) => s.browserLoading);
   const customAgents = useStoreSelector((s) => s.customAgents);
   const discoveredModels = useStoreSelector((s) => s.discoveredModels);
   const modelsLoadingByAgent = useStoreSelector((s) => s.modelsLoadingByAgent);
@@ -70,6 +177,7 @@ export const AgentsPane: React.FC = () => {
   const accounts = useStoreSelector((s) => s.accounts);
   const settings = useStoreSelector((s) => s.settings);
 
+  const [paneMode, setPaneMode] = useState<PaneMode>("cli");
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string>(
     settings.defaultAgentId || "codex"
@@ -100,6 +208,44 @@ export const AgentsPane: React.FC = () => {
   const [accApiKey, setAccApiKey] = useState("");
   const [creatingAcc, setCreatingAcc] = useState(false);
   const doctorRequestedRef = useRef(false);
+  const browserProbedRef = useRef(false);
+
+  // Browser-Use advanced settings drafts
+  const browserUse = useMemo<BrowserUseSettings>(
+    () => ({
+      ...DEFAULT_BROWSER_USE_SETTINGS,
+      ...(settings.browserUse ?? {}),
+    }),
+    [settings.browserUse]
+  );
+  const [browserAdvancedOpen, setBrowserAdvancedOpen] = useState(false);
+  const [viewportWidthDraft, setViewportWidthDraft] = useState(
+    String(browserUse.viewportWidth)
+  );
+  const [viewportHeightDraft, setViewportHeightDraft] = useState(
+    String(browserUse.viewportHeight)
+  );
+  const [browserBinaryDraft, setBrowserBinaryDraft] = useState(
+    browserUse.binaryPath ?? ""
+  );
+  const [browserCdpDraft, setBrowserCdpDraft] = useState(
+    browserUse.cdpEndpoint ?? ""
+  );
+  const [browserAdvError, setBrowserAdvError] = useState<string | null>(null);
+  const [copiedBrowserPath, setCopiedBrowserPath] = useState(false);
+
+  // External MCP Server inline Add / Edit form
+  const mcpServers = useMemo<McpServerConfig[]>(
+    () => settings.mcpServers ?? [],
+    [settings.mcpServers]
+  );
+  const [mcpFormMode, setMcpFormMode] = useState<null | "new" | string>(null);
+  const [mcpIdDraft, setMcpIdDraft] = useState("");
+  const [mcpNameDraft, setMcpNameDraft] = useState("");
+  const [mcpCommandDraft, setMcpCommandDraft] = useState("");
+  const [mcpArgsDraft, setMcpArgsDraft] = useState("");
+  const [mcpEnvDraft, setMcpEnvDraft] = useState("");
+  const [mcpFormError, setMcpFormError] = useState<string | null>(null);
 
   const doctorReady = isDoctorReady(doctorItems);
   const isDetecting = !doctorReady && doctorLoading;
@@ -110,6 +256,31 @@ export const AgentsPane: React.FC = () => {
       void storeActions.runDoctor();
     }
   }, [doctorItems.length, doctorLoading]);
+
+  useEffect(() => {
+    if (
+      paneMode === "mcp" &&
+      !browserStatus &&
+      !browserLoading &&
+      !browserProbedRef.current
+    ) {
+      browserProbedRef.current = true;
+      void storeActions.probeBrowserDoctor();
+    }
+  }, [paneMode, browserStatus, browserLoading]);
+
+  useEffect(() => {
+    setViewportWidthDraft(String(browserUse.viewportWidth));
+    setViewportHeightDraft(String(browserUse.viewportHeight));
+    setBrowserBinaryDraft(browserUse.binaryPath ?? "");
+    setBrowserCdpDraft(browserUse.cdpEndpoint ?? "");
+    setBrowserAdvError(null);
+  }, [
+    browserUse.viewportWidth,
+    browserUse.viewportHeight,
+    browserUse.binaryPath,
+    browserUse.cdpEndpoint,
+  ]);
 
   const accountsByAgent = useMemo(() => {
     const map: Record<string, typeof accounts> = {};
@@ -367,6 +538,216 @@ export const AgentsPane: React.FC = () => {
     }
   };
 
+  const handleCopyBrowserPath = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedBrowserPath(true);
+      window.setTimeout(() => setCopiedBrowserPath(false), 1600);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleToggleBrowserUse = async (nextEnabled: boolean) => {
+    await storeActions.updateSettings({
+      browserUse: { ...browserUse, enabled: nextEnabled },
+    });
+    pushToast(
+      t(nextEnabled ? "browserUseEnabledToast" : "browserUseDisabledToast"),
+      "info"
+    );
+  };
+
+  const handleSelectBrowserHeadless = async (headless: boolean) => {
+    if (browserUse.headless === headless) return;
+    await storeActions.updateSettings({
+      browserUse: { ...browserUse, headless },
+    });
+    pushToast(t("browserSettingsSavedToast"), "info");
+    void storeActions.probeBrowserDoctor();
+  };
+
+  const hasCustomBrowserAdvanced =
+    browserUse.viewportWidth !== DEFAULT_BROWSER_USE_SETTINGS.viewportWidth ||
+    browserUse.viewportHeight !== DEFAULT_BROWSER_USE_SETTINGS.viewportHeight ||
+    Boolean(browserUse.binaryPath) ||
+    Boolean(browserUse.cdpEndpoint);
+
+  const hasBrowserAdvDirty =
+    viewportWidthDraft.trim() !== String(browserUse.viewportWidth) ||
+    viewportHeightDraft.trim() !== String(browserUse.viewportHeight) ||
+    browserBinaryDraft.trim() !== (browserUse.binaryPath ?? "") ||
+    browserCdpDraft.trim() !== (browserUse.cdpEndpoint ?? "");
+
+  const handleSaveBrowserAdvanced = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    const width = Number(viewportWidthDraft.trim());
+    const height = Number(viewportHeightDraft.trim());
+    if (
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width < 320 ||
+      width > 7680 ||
+      height < 320 ||
+      height > 7680
+    ) {
+      setBrowserAdvError(t("browserViewportInvalid"));
+      return;
+    }
+    const cdp = browserCdpDraft.trim();
+    if (cdp && !CDP_URL_PATTERN.test(cdp)) {
+      setBrowserAdvError(t("browserCdpInvalid"));
+      return;
+    }
+    setBrowserAdvError(null);
+    await storeActions.updateSettings({
+      browserUse: {
+        ...browserUse,
+        viewportWidth: Math.round(width),
+        viewportHeight: Math.round(height),
+        binaryPath: browserBinaryDraft.trim() || null,
+        cdpEndpoint: cdp || null,
+      },
+    });
+    pushToast(t("browserSettingsSavedToast"), "info");
+    void storeActions.probeBrowserDoctor();
+  };
+
+  const handleResetBrowserAdvanced = async () => {
+    setBrowserAdvError(null);
+    await storeActions.updateSettings({
+      browserUse: {
+        ...browserUse,
+        viewportWidth: DEFAULT_BROWSER_USE_SETTINGS.viewportWidth,
+        viewportHeight: DEFAULT_BROWSER_USE_SETTINGS.viewportHeight,
+        binaryPath: null,
+        cdpEndpoint: null,
+      },
+    });
+    pushToast(t("browserSettingsSavedToast"), "info");
+    void storeActions.probeBrowserDoctor();
+  };
+
+  const openNewMcpForm = () => {
+    setMcpFormMode("new");
+    setMcpIdDraft("");
+    setMcpNameDraft("");
+    setMcpCommandDraft("");
+    setMcpArgsDraft("");
+    setMcpEnvDraft("");
+    setMcpFormError(null);
+  };
+
+  const openEditMcpForm = (srv: McpServerConfig) => {
+    setMcpFormMode(srv.id);
+    setMcpIdDraft(srv.id);
+    setMcpNameDraft(srv.name);
+    setMcpCommandDraft(srv.command);
+    setMcpArgsDraft(formatMcpArgs(srv.args));
+    setMcpEnvDraft(formatMcpEnv(srv.env));
+    setMcpFormError(null);
+  };
+
+  const closeMcpForm = () => {
+    setMcpFormMode(null);
+    setMcpFormError(null);
+  };
+
+  const handleSaveMcpServer = async (ev: React.FormEvent) => {
+    ev.preventDefault();
+    const id = mcpIdDraft.trim();
+    const name = mcpNameDraft.trim();
+    const command = mcpCommandDraft.trim();
+
+    if (!id) {
+      setMcpFormError(t("mcpValidationIdRequired"));
+      return;
+    }
+    if (!MCP_ID_PATTERN.test(id)) {
+      setMcpFormError(t("mcpValidationIdFormat"));
+      return;
+    }
+    if (RESERVED_MCP_IDS.has(id.toLowerCase())) {
+      setMcpFormError(t("mcpValidationIdReserved"));
+      return;
+    }
+    const editingOriginalId =
+      mcpFormMode && mcpFormMode !== "new" ? mcpFormMode : null;
+    const duplicate = mcpServers.some(
+      (srv) =>
+        srv.id.toLowerCase() === id.toLowerCase() &&
+        srv.id !== editingOriginalId
+    );
+    if (duplicate) {
+      setMcpFormError(t("mcpValidationIdDuplicate", { id }));
+      return;
+    }
+    if (!name) {
+      setMcpFormError(t("mcpValidationNameRequired"));
+      return;
+    }
+    if (!command) {
+      setMcpFormError(t("mcpValidationCommandRequired"));
+      return;
+    }
+    const parsedEnv = parseMcpEnv(mcpEnvDraft);
+    if (parsedEnv.invalidLine !== null) {
+      setMcpFormError(t("mcpValidationEnvLine", { line: parsedEnv.invalidLine }));
+      return;
+    }
+
+    const args = parseMcpArgs(mcpArgsDraft);
+    const existing = editingOriginalId
+      ? mcpServers.find((srv) => srv.id === editingOriginalId)
+      : undefined;
+
+    const nextServer: McpServerConfig = {
+      id,
+      name,
+      command,
+      args,
+      env: parsedEnv.env,
+      enabled: existing?.enabled ?? true,
+    };
+
+    const nextList = editingOriginalId
+      ? mcpServers.map((srv) => (srv.id === editingOriginalId ? nextServer : srv))
+      : [...mcpServers, nextServer];
+
+    setMcpFormError(null);
+    await storeActions.updateSettings({ mcpServers: nextList });
+    setMcpFormMode(null);
+    pushToast(
+      t(editingOriginalId ? "mcpServerUpdatedToast" : "mcpServerAddedToast", {
+        name: nextServer.name,
+      }),
+      "info"
+    );
+  };
+
+  const handleToggleMcpServer = async (srv: McpServerConfig) => {
+    const nextEnabled = !srv.enabled;
+    const nextList = mcpServers.map((item) =>
+      item.id === srv.id ? { ...item, enabled: nextEnabled } : item
+    );
+    await storeActions.updateSettings({ mcpServers: nextList });
+    pushToast(
+      t(nextEnabled ? "mcpServerEnabledToast" : "mcpServerDisabledToast", {
+        name: srv.name,
+      }),
+      "info"
+    );
+  };
+
+  const handleDeleteMcpServer = async (srv: McpServerConfig) => {
+    const nextList = mcpServers.filter((item) => item.id !== srv.id);
+    if (mcpFormMode === srv.id) {
+      setMcpFormMode(null);
+    }
+    await storeActions.updateSettings({ mcpServers: nextList });
+    pushToast(t("mcpServerDeletedToast", { name: srv.name }), "info");
+  };
+
   const builtinFiltered = useMemo(() => {
     const list = filteredEntries.filter((e) => !e.custom);
     if (!doctorReady) return list;
@@ -414,6 +795,9 @@ export const AgentsPane: React.FC = () => {
     : [];
 
   const installedCount = entries.filter((e) => e.installed).length;
+  const enabledExternalMcpCount = mcpServers.filter((s) => s.enabled).length;
+  const activeMcpTotalCount =
+    (browserUse.enabled ? 1 : 0) + enabledExternalMcpCount;
 
   const renderLeftItem = (entry: AgentListEntry) => {
     const isSelected = !editingCustomMode && selectedEntry?.id === entry.id;
@@ -482,37 +866,765 @@ export const AgentsPane: React.FC = () => {
             <Bot size={17} style={{ color: "var(--accent)" }} />
             <h2 className="agents-pane-title">{t("agentsManageTitle")}</h2>
           </div>
-          {isDetecting ? (
-            <span className="badge badge-neutral">{t("checking")}</span>
-          ) : (
-            <span
-              className={`badge ${
-                installedCount === 0 ? "badge-danger" : "badge-ok"
-              }`}
+
+          <div
+            className="agents-mode-tabs"
+            role="tablist"
+            aria-label={t("agentsManageTitle")}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={paneMode === "cli"}
+              className={`agents-mode-tab${paneMode === "cli" ? " active" : ""}`}
+              onClick={() => setPaneMode("cli")}
             >
-              {installedCount}/{entries.length} {t("installed")}
-            </span>
-          )}
-          <span className="badge badge-neutral">
-            {t("customAgentsShort")}: {customAgents.length}
-          </span>
+              <Bot size={13} />
+              <span>{t("agentsModeCli")}</span>
+              <span className="tab-count">
+                {isDetecting ? "…" : `${installedCount}/${entries.length}`}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={paneMode === "mcp"}
+              className={`agents-mode-tab${paneMode === "mcp" ? " active" : ""}`}
+              onClick={() => setPaneMode("mcp")}
+            >
+              <Plug size={13} />
+              <span>{t("agentsModeMcp")}</span>
+              <span className="tab-count">{activeMcpTotalCount}</span>
+            </button>
+          </div>
         </div>
 
         <div className="agents-toolbar-right">
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={doctorLoading}
-            onClick={() => void storeActions.runDoctor()}
-          >
-            <RefreshCw size={13} className={doctorLoading ? "spin" : ""} />
-            <span>{doctorLoading ? t("checking") : t("runDoctor")}</span>
-          </button>
+          {paneMode === "cli" ? (
+            <>
+              {isDetecting ? (
+                <span className="badge badge-neutral">{t("checking")}</span>
+              ) : (
+                <span
+                  className={`badge ${
+                    installedCount === 0 ? "badge-danger" : "badge-ok"
+                  }`}
+                >
+                  {installedCount}/{entries.length} {t("installed")}
+                </span>
+              )}
+              <span className="badge badge-neutral">
+                {t("customAgentsShort")}: {customAgents.length}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={doctorLoading}
+                onClick={() => void storeActions.runDoctor()}
+              >
+                <RefreshCw size={13} className={doctorLoading ? "spin" : ""} />
+                <span>{doctorLoading ? t("checking") : t("runDoctor")}</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <span
+                className={`badge ${
+                  browserUse.enabled ? "badge-ok" : "badge-neutral"
+                }`}
+              >
+                <Globe size={11} />
+                <span>
+                  {browserUse.enabled
+                    ? t("browserUseBuiltinBadge")
+                    : t("disabled")}
+                </span>
+              </span>
+              <span className="badge badge-neutral">
+                {t("mcpServersCount", {
+                  enabled: enabledExternalMcpCount,
+                  total: mcpServers.length,
+                })}
+              </span>
+            </>
+          )}
         </div>
       </div>
 
-      {/* Master-Detail Split */}
-      <div className="agents-md-split">
+      {paneMode === "mcp" ? (
+        <div className="agents-pane-scroll">
+          <div className="agents-mcp-inner">
+            {/* Built-in Browser-Use (ollie_browser) Card */}
+            <div className="agents-detail-card mcp-section-card">
+              <div className="mcp-card-header">
+                <div className="mcp-card-identity">
+                  <div className="mcp-icon-box">
+                    <Globe size={18} />
+                  </div>
+                  <div className="mcp-card-titles">
+                    <div className="mcp-card-title-row">
+                      <h3 className="mcp-card-title">{t("browserUseTitle")}</h3>
+                      <span className="badge badge-accent mono">
+                        {t("browserUseBuiltinBadge")}
+                      </span>
+                      {!browserUse.enabled && (
+                        <span className="badge badge-neutral">
+                          {t("disabled")}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mcp-card-subtitle">{t("browserUseSubtitle")}</p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={browserUse.enabled}
+                  aria-label={t("browserUseTitle")}
+                  title={browserUse.enabled ? t("enabled") : t("disabled")}
+                  className={`ui-switch${browserUse.enabled ? " checked" : ""}`}
+                  onClick={() => void handleToggleBrowserUse(!browserUse.enabled)}
+                >
+                  <span className="ui-switch-thumb" />
+                </button>
+              </div>
+
+              {/* Live Browser Doctor Status Banner */}
+              <div
+                className={`browser-doctor-banner${
+                  !browserStatus
+                    ? " neutral"
+                    : browserStatus.installed && !browserStatus.error
+                      ? " ok"
+                      : " warn"
+                }`}
+              >
+                <div className="browser-doctor-main">
+                  {browserLoading && !browserStatus ? (
+                    <div className="browser-doctor-top">
+                      <RefreshCw size={14} className="spin" />
+                      <span className="browser-doctor-name">
+                        {t("browserDoctorChecking")}
+                      </span>
+                    </div>
+                  ) : browserStatus?.installed ? (
+                    <>
+                      <div className="browser-doctor-top">
+                        {browserStatus.error ? (
+                          <AlertTriangle
+                            size={15}
+                            style={{ color: "var(--status-warn)", flexShrink: 0 }}
+                          />
+                        ) : (
+                          <CheckCircle2
+                            size={15}
+                            style={{ color: "var(--status-ok)", flexShrink: 0 }}
+                          />
+                        )}
+                        <span className="browser-doctor-name">
+                          {browserStatus.browserName || "Chromium"}
+                        </span>
+                        {browserStatus.version && (
+                          <span className="badge badge-neutral mono">
+                            {browserStatus.version}
+                          </span>
+                        )}
+                        {browserStatus.managedRunning ? (
+                          <span className="badge badge-ok">
+                            <span className="status-dot running" />
+                            <span>
+                              {browserStatus.managedHeadless
+                                ? t("browserStatusRunningHeadless")
+                                : t("browserStatusRunningVisible")}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="badge badge-neutral">
+                            {t("browserStatusIdle")}
+                          </span>
+                        )}
+                      </div>
+
+                      {browserStatus.binaryPath && (
+                        <div className="browser-doctor-path-row">
+                          <span
+                            className="mono browser-doctor-meta-val"
+                            title={browserStatus.binaryPath}
+                          >
+                            {browserStatus.binaryPath}
+                          </span>
+                          <button
+                            type="button"
+                            className="icon-btn icon-btn-sm"
+                            title={t("copyCode")}
+                            onClick={() =>
+                              void handleCopyBrowserPath(browserStatus.binaryPath!)
+                            }
+                          >
+                            {copiedBrowserPath ? (
+                              <Check
+                                size={12}
+                                style={{ color: "var(--status-ok)" }}
+                              />
+                            ) : (
+                              <Copy size={12} />
+                            )}
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="browser-doctor-meta-rows">
+                        <div className="browser-doctor-meta-row">
+                          <span className="browser-doctor-meta-key">
+                            {t("browserProfileDirLabel")}
+                          </span>
+                          <span
+                            className="mono browser-doctor-meta-val"
+                            title={browserStatus.profileDir}
+                          >
+                            {browserStatus.profileDir}
+                          </span>
+                        </div>
+                        {browserStatus.activeEndpoint && (
+                          <div className="browser-doctor-meta-row">
+                            <span className="browser-doctor-meta-key">
+                              {t("browserActiveEndpointLabel")}
+                            </span>
+                            <span
+                              className="mono browser-doctor-meta-val"
+                              title={browserStatus.activeEndpoint}
+                            >
+                              {browserStatus.activeEndpoint}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="browser-doctor-top">
+                        <AlertTriangle
+                          size={15}
+                          style={{ color: "var(--status-warn)", flexShrink: 0 }}
+                        />
+                        <span className="browser-doctor-name">
+                          {t("browserDoctorNotDetected")}
+                        </span>
+                      </div>
+                      <div className="field-hint">
+                        {t("browserDoctorNotDetectedHint")}
+                      </div>
+                    </>
+                  )}
+                  {browserStatus?.error && (
+                    <div className="agent-error-text">
+                      {browserStatus.error}
+                    </div>
+                  )}
+                </div>
+
+                <div className="browser-doctor-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={browserLoading}
+                    onClick={() => void storeActions.probeBrowserDoctor()}
+                  >
+                    <RefreshCw
+                      size={12}
+                      className={browserLoading ? "spin" : ""}
+                    />
+                    <span>{t("browserRefresh")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm${
+                      browserStatus?.managedRunning ? " btn-danger" : ""
+                    }`}
+                    disabled={!browserStatus?.managedRunning || browserLoading}
+                    onClick={() => void storeActions.closeManagedBrowser()}
+                  >
+                    <Power size={12} />
+                    <span>{t("browserClose")}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Window Mode Selector */}
+              <div className="field-group">
+                <span className="field-label" style={{ fontSize: 12.5 }}>
+                  {t("browserWindowModeLabel")}
+                </span>
+                <div
+                  className="browser-mode-grid"
+                  role="radiogroup"
+                  aria-label={t("browserWindowModeLabel")}
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={!browserUse.headless}
+                    className={`browser-mode-option${
+                      !browserUse.headless ? " selected" : ""
+                    }`}
+                    onClick={() => void handleSelectBrowserHeadless(false)}
+                  >
+                    <div className="browser-mode-option-head">
+                      <Monitor size={14} className="browser-mode-icon" />
+                      <span className="browser-mode-title">
+                        {t("browserModeVisible")}
+                      </span>
+                      <span className="badge badge-accent">
+                        {t("browserModeVisibleRecommended")}
+                      </span>
+                    </div>
+                    <p className="browser-mode-desc">
+                      {t("browserModeVisibleDesc", {
+                        profileDir:
+                          browserStatus?.profileDir ?? "~/.ollie/browser/profile",
+                      })}
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={browserUse.headless}
+                    className={`browser-mode-option${
+                      browserUse.headless ? " selected" : ""
+                    }`}
+                    onClick={() => void handleSelectBrowserHeadless(true)}
+                  >
+                    <div className="browser-mode-option-head">
+                      <EyeOff size={14} className="browser-mode-icon" />
+                      <span className="browser-mode-title">
+                        {t("browserModeHeadless")}
+                      </span>
+                    </div>
+                    <p className="browser-mode-desc">
+                      {t("browserModeHeadlessDesc")}
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              {/* Collapsible Advanced Settings */}
+              <div className="browser-advanced-section">
+                <button
+                  type="button"
+                  className="browser-advanced-toggle"
+                  aria-expanded={browserAdvancedOpen}
+                  onClick={() => setBrowserAdvancedOpen((open) => !open)}
+                >
+                  {browserAdvancedOpen ? (
+                    <ChevronDown size={14} />
+                  ) : (
+                    <ChevronRight size={14} />
+                  )}
+                  <span>{t("browserAdvancedToggle")}</span>
+                  <span className="badge badge-neutral mono">
+                    {browserUse.viewportWidth} × {browserUse.viewportHeight}
+                  </span>
+                  {hasCustomBrowserAdvanced && (
+                    <span className="badge badge-info">
+                      {t("browserAdvancedCustomized")}
+                    </span>
+                  )}
+                </button>
+
+                {browserAdvancedOpen && (
+                  <form
+                    noValidate
+                    className="browser-advanced-body"
+                    onSubmit={(e) => void handleSaveBrowserAdvanced(e)}
+                  >
+                    <div className="field-group">
+                      <label className="field-label">
+                        {t("browserViewportLabel")}
+                      </label>
+                      <div className="browser-viewport-row">
+                        <div className="browser-viewport-field">
+                          <span className="field-hint">
+                            {t("browserViewportWidthLabel")}
+                          </span>
+                          <input
+                            type="number"
+                            min={320}
+                            max={7680}
+                            className="input mono"
+                            value={viewportWidthDraft}
+                            onChange={(e) => {
+                              setViewportWidthDraft(e.target.value);
+                              setBrowserAdvError(null);
+                            }}
+                          />
+                        </div>
+                        <span className="browser-viewport-sep">×</span>
+                        <div className="browser-viewport-field">
+                          <span className="field-hint">
+                            {t("browserViewportHeightLabel")}
+                          </span>
+                          <input
+                            type="number"
+                            min={320}
+                            max={7680}
+                            className="input mono"
+                            value={viewportHeightDraft}
+                            onChange={(e) => {
+                              setViewportHeightDraft(e.target.value);
+                              setBrowserAdvError(null);
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="field-group">
+                      <label className="field-label">
+                        {t("browserBinaryPathLabel")}
+                      </label>
+                      <input
+                        type="text"
+                        className="input mono"
+                        value={browserBinaryDraft}
+                        onChange={(e) => {
+                          setBrowserBinaryDraft(e.target.value);
+                          setBrowserAdvError(null);
+                        }}
+                        placeholder={t("browserBinaryPathPlaceholder")}
+                      />
+                      <div className="field-hint">
+                        {t("browserBinaryPathHint")}
+                      </div>
+                    </div>
+
+                    <div className="field-group">
+                      <label className="field-label">
+                        {t("browserCdpEndpointLabel")}
+                      </label>
+                      <input
+                        type="text"
+                        className="input mono"
+                        value={browserCdpDraft}
+                        onChange={(e) => {
+                          setBrowserCdpDraft(e.target.value);
+                          setBrowserAdvError(null);
+                        }}
+                        placeholder={t("browserCdpEndpointPlaceholder")}
+                      />
+                      <div className="field-hint">
+                        {t("browserCdpEndpointHint")}
+                      </div>
+                    </div>
+
+                    {browserAdvError && (
+                      <div className="agent-error-text">{browserAdvError}</div>
+                    )}
+
+                    <div className="mcp-form-actions">
+                      {hasCustomBrowserAdvanced && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => void handleResetBrowserAdvanced()}
+                        >
+                          <RotateCcw size={12} />
+                          <span>{t("browserResetAdvanced")}</span>
+                        </button>
+                      )}
+                      <button
+                        type="submit"
+                        className="btn btn-primary btn-sm"
+                        disabled={!hasBrowserAdvDirty}
+                      >
+                        <Save size={12} />
+                        <span>{t("browserSaveSettings")}</span>
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            </div>
+
+            {/* External MCP Servers Card */}
+            <div className="agents-detail-card mcp-section-card">
+              <div className="mcp-card-header">
+                <div className="mcp-card-identity">
+                  <div className="mcp-icon-box neutral">
+                    <Server size={18} />
+                  </div>
+                  <div className="mcp-card-titles">
+                    <div className="mcp-card-title-row">
+                      <h3 className="mcp-card-title">{t("mcpServersTitle")}</h3>
+                      <span className="badge badge-neutral">
+                        {t("mcpServersCount", {
+                          enabled: enabledExternalMcpCount,
+                          total: mcpServers.length,
+                        })}
+                      </span>
+                    </div>
+                    <p className="mcp-card-subtitle">{t("mcpServersSubtitle")}</p>
+                  </div>
+                </div>
+
+                {mcpFormMode === null && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={openNewMcpForm}
+                  >
+                    <Plus size={13} />
+                    <span>{t("mcpAddServer")}</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Inline Add / Edit Form */}
+              {mcpFormMode !== null && (
+                <form
+                  noValidate
+                  className="mcp-server-form"
+                  onSubmit={(e) => void handleSaveMcpServer(e)}
+                >
+                  <div className="card-row">
+                    <strong style={{ fontSize: 13 }}>
+                      {mcpFormMode === "new"
+                        ? t("mcpAddServer")
+                        : t("mcpEditServer")}
+                    </strong>
+                    <button
+                      type="button"
+                      className="icon-btn icon-btn-sm"
+                      title={t("cancel")}
+                      onClick={closeMcpForm}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+
+                  <div className="form-grid-2">
+                    <div className="field-group">
+                      <label className="field-label">
+                        {t("mcpServerIdLabel")}
+                      </label>
+                      <input
+                        type="text"
+                        className="input mono"
+                        value={mcpIdDraft}
+                        onChange={(e) => {
+                          setMcpIdDraft(e.target.value);
+                          setMcpFormError(null);
+                        }}
+                        placeholder={t("mcpServerIdPlaceholder")}
+                        required
+                      />
+                      <div className="field-hint">{t("mcpServerIdHint")}</div>
+                    </div>
+
+                    <div className="field-group">
+                      <label className="field-label">
+                        {t("mcpServerNameLabel")}
+                      </label>
+                      <input
+                        type="text"
+                        className="input"
+                        value={mcpNameDraft}
+                        onChange={(e) => {
+                          setMcpNameDraft(e.target.value);
+                          setMcpFormError(null);
+                        }}
+                        placeholder={t("mcpServerNamePlaceholder")}
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  <div className="field-group">
+                    <label className="field-label">
+                      {t("mcpServerCommandLabel")}
+                    </label>
+                    <input
+                      type="text"
+                      className="input mono"
+                      value={mcpCommandDraft}
+                      onChange={(e) => {
+                        setMcpCommandDraft(e.target.value);
+                        setMcpFormError(null);
+                      }}
+                      placeholder={t("mcpServerCommandPlaceholder")}
+                      required
+                    />
+                  </div>
+
+                  <div className="field-group">
+                    <label className="field-label">
+                      {t("mcpServerArgsLabel")}
+                    </label>
+                    <textarea
+                      rows={2}
+                      className="textarea mono"
+                      value={mcpArgsDraft}
+                      onChange={(e) => {
+                        setMcpArgsDraft(e.target.value);
+                        setMcpFormError(null);
+                      }}
+                      placeholder={t("mcpServerArgsPlaceholder")}
+                    />
+                    <div className="field-hint">{t("mcpServerArgsHint")}</div>
+                  </div>
+
+                  <div className="field-group">
+                    <label className="field-label">
+                      {t("mcpServerEnvLabel")}
+                    </label>
+                    <textarea
+                      rows={3}
+                      className="textarea mono"
+                      value={mcpEnvDraft}
+                      onChange={(e) => {
+                        setMcpEnvDraft(e.target.value);
+                        setMcpFormError(null);
+                      }}
+                      placeholder={t("mcpServerEnvPlaceholder")}
+                    />
+                    <div className="field-hint">{t("mcpServerEnvHint")}</div>
+                  </div>
+
+                  {mcpFormError && (
+                    <div className="agent-error-text">{mcpFormError}</div>
+                  )}
+
+                  <div className="mcp-form-actions">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={closeMcpForm}
+                    >
+                      {t("cancel")}
+                    </button>
+                    <button type="submit" className="btn btn-primary btn-sm">
+                      <Save size={12} />
+                      <span>{t("mcpSaveServer")}</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* Server List or Empty State */}
+              {mcpServers.length === 0 ? (
+                mcpFormMode === null && (
+                  <div className="mcp-empty-state">
+                    <div className="mcp-empty-head">
+                      <ShieldCheck
+                        size={16}
+                        style={{ color: "var(--accent)", flexShrink: 0 }}
+                      />
+                      <span className="mcp-empty-title">
+                        {t("mcpEmptyTitle")}
+                      </span>
+                    </div>
+                    <p className="mcp-empty-hint">{t("mcpEmptyHint")}</p>
+                  </div>
+                )
+              ) : (
+                <>
+                  <div className="agents-model-list">
+                    {mcpServers.map((srv) => {
+                      const envKeys = Object.keys(srv.env);
+                      const cmdPreview = [srv.command, ...srv.args].join(" ");
+                      return (
+                        <div
+                          key={srv.id}
+                          className={`agents-model-row${
+                            !srv.enabled ? " dimmed" : ""
+                          }`}
+                        >
+                          <div className="agents-model-row-main">
+                            <div className="agents-model-row-top">
+                              <span className="agents-model-title">
+                                {srv.name}
+                              </span>
+                              <span className="badge badge-neutral mono">
+                                {srv.id}
+                              </span>
+                              {srv.enabled ? (
+                                <span className="badge badge-ok">
+                                  {t("mcpEnabledBadge")}
+                                </span>
+                              ) : (
+                                <span className="badge badge-neutral">
+                                  {t("disabled")}
+                                </span>
+                              )}
+                              {envKeys.length > 0 && (
+                                <span
+                                  className="badge badge-info mono"
+                                  title={envKeys.join(", ")}
+                                >
+                                  {t("mcpEnvCount", { count: envKeys.length })}
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              className="mono agents-model-efforts"
+                              title={cmdPreview}
+                            >
+                              {cmdPreview}
+                            </div>
+                          </div>
+
+                          <div className="mcp-server-row-actions">
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={srv.enabled}
+                              aria-label={srv.name}
+                              title={srv.enabled ? t("enabled") : t("disabled")}
+                              className={`ui-switch${
+                                srv.enabled ? " checked" : ""
+                              }`}
+                              onClick={() => void handleToggleMcpServer(srv)}
+                            >
+                              <span className="ui-switch-thumb" />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn icon-btn-sm"
+                              title={t("mcpEditAction")}
+                              onClick={() => openEditMcpForm(srv)}
+                            >
+                              <Pencil size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn icon-btn-sm"
+                              title={t("mcpDeleteAction")}
+                              onClick={() => void handleDeleteMcpServer(srv)}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="mcp-injection-footnote">
+                    <ShieldCheck
+                      size={13}
+                      style={{ color: "var(--accent)", flexShrink: 0, marginTop: 1 }}
+                    />
+                    <span>{t("mcpInjectionFootnote")}</span>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : (
+        /* Master-Detail Split */
+        <div className="agents-md-split">
         {/* Left Master Directory */}
         <aside className="agents-md-left">
           <div className="agents-search-wrap">
@@ -1344,6 +2456,7 @@ export const AgentsPane: React.FC = () => {
           ) : null}
         </section>
       </div>
+      )}
     </div>
   );
 };
