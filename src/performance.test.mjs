@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { effectiveMode, modelWarmup, patchBudget } from "./ipc/performance.ts";
+import { formatTurnTimestamp } from "./i18n/index.ts";
 import { PAGE_SIZE, seekPage, mergeLatestPage, mergeTurnPage } from "./ipc/history.ts";
 import { reviewerFor, reviewerForTurn, clearPreparing, handoffFrom, historyActions } from "./ipc/collaboration.ts";
 import { previewBackend } from "./ipc/preview.ts";
@@ -511,5 +512,14 @@ test("folded code remains independent across blocks, locales, cache eviction and
   const updated = renderMarkdownCached(body.replace(first, "x"), "Copy", "Expand", false);
   assert.deepEqual(updated.folded, [second]);
   assert.ok(updated.html.includes(">x</code>"));
+  assert.equal(saved.folded.length, 2);
   assert.deepEqual(saved.folded, [first, second]);
+});
+
+test("formatTurnTimestamp formats local YYYY-MM-DD HH:mm:ss and rejects invalid input", () => {
+  const sample = new Date(2026, 11, 25, 21, 0, 57);
+  assert.equal(formatTurnTimestamp(sample.toISOString()), "2026-12-25 21:00:57");
+  const singleDigits = new Date(2026, 0, 5, 4, 7, 9);
+  assert.equal(formatTurnTimestamp(singleDigits.toISOString()), "2026-01-05 04:07:09");
+  assert.equal(formatTurnTimestamp("not-a-timestamp"), "");
 });

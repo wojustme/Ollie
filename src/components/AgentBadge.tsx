@@ -4,18 +4,19 @@ import { getAgentMeta } from "../utils/agents";
 
 interface AgentIconProps {
   agentId: string;
-  size?: "sm" | "md";
+  size?: "sm" | "md" | "lg";
 }
 
 export const AgentIcon: React.FC<AgentIconProps> = React.memo(
   ({ agentId, size = "md" }) => {
     const customAgents = useStoreSelector((s) => s.customAgents);
     const meta = getAgentMeta(agentId, customAgents);
-    const px = size === "sm" ? 11 : 13;
+    const px = size === "sm" ? 11 : size === "lg" ? 18 : 13;
 
     return (
       <span
-        className={`agent-icon-wrap${size === "sm" ? " sm" : ""}`}
+        className={`agent-icon-wrap${size !== "md" ? ` ${size}` : ""}`}
+        data-agent={agentId}
         style={{ ["--agent-color" as string]: meta.colorVar }}
         title={meta.name}
       >

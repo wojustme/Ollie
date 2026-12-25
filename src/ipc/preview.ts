@@ -170,6 +170,50 @@ function createInitialDb(): PreviewDb {
     updatedAt: nowIso(-420_000),
   };
 
+  const tDirectWeather: ThreadRecord = {
+    threadId: "thr_direct_weather",
+    projectId: null,
+    title: "新加坡未来6天天气预报",
+    status: "idle",
+    activeAgentId: "codex",
+    activeModelId: "gpt-5.3-codex",
+    reasoningEffort: "xhigh",
+    executionMode: "supervised",
+    nativeSessionId: "sess_codex_weather_4d9",
+    nativeSessionAgentId: "codex",
+    historyEpoch: 1,
+    pinned: false,
+    archived: false,
+    worktreePath: null,
+    worktreeBranch: null,
+    totalInputTokens: 6840,
+    totalOutputTokens: 1290,
+    createdAt: nowIso(-280_000),
+    updatedAt: nowIso(-235_000),
+  };
+
+  const tDirectLive: ThreadRecord = {
+    threadId: "thr_direct_live",
+    projectId: null,
+    title: "新加坡最近6天天气怎么样?",
+    status: "running",
+    activeAgentId: "codex",
+    activeModelId: "gpt-5.3-codex",
+    reasoningEffort: "xhigh",
+    executionMode: "supervised",
+    nativeSessionId: "sess_codex_live_8c2",
+    nativeSessionAgentId: "codex",
+    historyEpoch: 1,
+    pinned: false,
+    archived: false,
+    worktreePath: null,
+    worktreeBranch: null,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    createdAt: nowIso(-45_000),
+    updatedAt: nowIso(-5_000),
+  };
+
   const t1: ThreadRecord = {
     threadId: "thr_perf",
     projectId: proj1.projectId,
@@ -299,6 +343,141 @@ function createInitialDb(): PreviewDb {
       contextMode: "native_resume",
       startedAt: nowIso(-5380_000),
       completedAt: nowIso(-5360_000),
+    },
+  ];
+
+  const turnsDirectWeather: TurnRecord[] = [
+    {
+      turnId: "turn_direct_weather_1",
+      threadId: tDirectWeather.threadId,
+      seq: 1,
+      agentId: "codex",
+      modelId: "gpt-5.3-codex",
+      reasoningEffort: "xhigh",
+      executionMode: "supervised",
+      prompt: "新加坡最近6天天气怎么样?",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText:
+        "我先按“今天起的 6 天”查新加坡天气，重点看每天的气温、降雨和雷暴时段，再汇总成简明表格方便快速查看。",
+      toolCalls: [
+        {
+          callId: "tc_weather_1",
+          name: "web_search",
+          kind: "web",
+          inputSummary: "Singapore 6-day weather forecast NEA Dec 25-30",
+          outputPreview: "Fetched 6-day synoptic outlook from NEA Meteorological Service Singapore.",
+          status: "completed",
+          startedAt: nowIso(-268_000),
+          completedAt: nowIso(-262_000),
+        },
+        {
+          callId: "tc_weather_2",
+          name: "fetch_forecast",
+          kind: "web",
+          inputSummary: "daily min/max temperature & rain probability (Singapore)",
+          outputPreview: "Daily temperatures 23–33°C with humid afternoons and frequent showers.",
+          status: "completed",
+          startedAt: nowIso(-261_000),
+          completedAt: nowIso(-254_000),
+        },
+        {
+          callId: "tc_weather_3",
+          name: "fetch_radar",
+          kind: "web",
+          inputSummary: "afternoon thunderstorm & northeast monsoon shower windows",
+          outputPreview: "Afternoon thundery showers concentrated Dec 26, 28, and 29.",
+          status: "completed",
+          startedAt: nowIso(-253_000),
+          completedAt: nowIso(-246_000),
+        },
+        {
+          callId: "tc_weather_4",
+          name: "verify_alerts",
+          kind: "web",
+          inputSummary: "NEA heavy rain & gusty wind advisories Singapore",
+          outputPreview: "Dec 30 shows elevated 92% rain probability with breezy intervals.",
+          status: "completed",
+          startedAt: nowIso(-245_000),
+          completedAt: nowIso(-238_000),
+        },
+      ],
+      planItems: [],
+      assistantText:
+        "新加坡未来6天（**12月25日—12月30日**）整体比较闷热潮湿，几乎每天都有雨，气温在 **23～33°C** 之间。\n\n" +
+        "| 日期 | 天气 | 气温 |\n" +
+        "| --- | --- | --- |\n" +
+        "| 12月25日 周五 | 🌧️ 今晚小到中雨 | 25～30°C |\n" +
+        "| 12月26日 周六 | ⛈️ 上午多云，午后雷阵雨 | 24～33°C |\n" +
+        "| 12月27日 周日 | 🌧️ 有风，间歇性阵雨 | 23～31°C |\n" +
+        "| 12月28日 周一 | ⛈️ 午后雷阵雨 | 24～33°C |\n" +
+        "| 12月29日 周二 | ⛈️ 午后雷阵雨 | 24～33°C |\n" +
+        "| 12月30日 周三 | 🌧️ 有雨，降雨概率92% | 24～29°C |",
+      status: "completed",
+      errorMessage: null,
+      preSnapshotRef: null,
+      postSnapshotRef: null,
+      footprint: null,
+      usage: {
+        inputTokens: 6840,
+        outputTokens: 1290,
+        cacheReadTokens: 2400,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.0124,
+      },
+      contextMode: "native_resume",
+      startedAt: nowIso(-270_000),
+      completedAt: nowIso(-235_000),
+    },
+  ];
+
+  const turnsDirectLive: TurnRecord[] = [
+    {
+      turnId: "turn_direct_live_1",
+      threadId: tDirectLive.threadId,
+      seq: 1,
+      agentId: "codex",
+      modelId: "gpt-5.3-codex",
+      reasoningEffort: "xhigh",
+      executionMode: "supervised",
+      prompt: "新加坡最近6天天气怎么样?",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText:
+        "我先按“今天起的 6 天”查新加坡天气，重点看每天的气温、降雨和雷暴时段。",
+      toolCalls: [
+        {
+          callId: "tc_live_1",
+          name: "web_search",
+          kind: "web",
+          inputSummary: "Singapore 6-day weather forecast temperature rain thunderstorm",
+          outputPreview: "Fetched 6-day forecast overview from NEA / Open-Meteo.",
+          status: "completed",
+          startedAt: nowIso(-35_000),
+          completedAt: nowIso(-29_000),
+        },
+        {
+          callId: "tc_live_2",
+          name: "fetch_forecast",
+          kind: "web",
+          inputSummary: "hourly precipitation & thunderstorm window (Singapore)",
+          outputPreview: "Parsed afternoon thundery showers and daily high/low ranges.",
+          status: "completed",
+          startedAt: nowIso(-28_000),
+          completedAt: nowIso(-21_000),
+        },
+      ],
+      planItems: [],
+      assistantText: "",
+      status: "running",
+      errorMessage: null,
+      preSnapshotRef: null,
+      postSnapshotRef: null,
+      footprint: null,
+      usage: null,
+      contextMode: "native_resume",
+      startedAt: nowIso(-40_000),
+      completedAt: null,
     },
   ];
 
@@ -788,10 +967,12 @@ function createInitialDb(): PreviewDb {
     },
     keepAwakeActive: true,
     projects: [proj1, proj2],
-    threads: [t1, tDirect, t2, t3, t4],
+    threads: [t1, tDirect, tDirectWeather, tDirectLive, t2, t3, t4],
     turnsByThread: {
       [t1.threadId]: turnsT1,
       [tDirect.threadId]: turnsDirect,
+      [tDirectWeather.threadId]: turnsDirectWeather,
+      [tDirectLive.threadId]: turnsDirectLive,
       [t2.threadId]: turnsT2,
       [t3.threadId]: turnsT3,
       [t4.threadId]: turnsT4,

@@ -92,6 +92,22 @@ const enUS = {
   reasoning: "Reasoning",
   toolCalls: "Tool Calls",
   planProgress: "Plan Progress",
+  userSpeaker: "You",
+  reEdit: "Re-edit",
+  turnReasoningMeta: "Reasoning {effort}",
+  turnStatusRunning: "Running",
+  turnStatusCompleted: "Completed",
+  turnStatusCancelled: "Cancelled",
+  turnStatusFailed: "Failed",
+  thinkingAndProgress: "Thinking & Progress",
+  thinkingLiveUpdating: "Live updating",
+  thinkingProcessRecord: "Process log",
+  processNotes: "Process Notes",
+  taskPlan: "Plan",
+  toolOperationsSingle: "1 tool operation",
+  toolOperationsCount: "{count} tool operations",
+  toolsRunningCount: "{count} running",
+  workingOnTask: "Working on task...",
   nativeResume: "Native Resume",
   replayFolded: "Replay Folded",
   forkFromTurn: "Fork",
@@ -542,6 +558,22 @@ const zhCN: Dictionary = {
   reasoning: "思考过程",
   toolCalls: "工具调用",
   planProgress: "执行计划",
+  userSpeaker: "你",
+  reEdit: "重编辑",
+  turnReasoningMeta: "推理 {effort}",
+  turnStatusRunning: "执行中",
+  turnStatusCompleted: "已完成",
+  turnStatusCancelled: "已取消",
+  turnStatusFailed: "失败",
+  thinkingAndProgress: "思考与进展",
+  thinkingLiveUpdating: "实时更新",
+  thinkingProcessRecord: "过程记录",
+  processNotes: "过程说明",
+  taskPlan: "任务计划",
+  toolOperationsSingle: "1 项工具操作",
+  toolOperationsCount: "{count} 项工具操作",
+  toolsRunningCount: "{count} 项运行中",
+  workingOnTask: "正在执行任务...",
   nativeResume: "原生续接",
   replayFolded: "折叠回放",
   forkFromTurn: "分支",
@@ -945,6 +977,13 @@ export function formatCost(usd: number | null | undefined): string | null {
   if (usd == null || Number.isNaN(usd)) return null;
   if (usd < 0.0001) return "<$0.0001";
   return `$${usd.toFixed(4)}`;
+}
+
+export function formatTurnTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
 export function formatRelativeTime(iso: string, locale: Locale): string {

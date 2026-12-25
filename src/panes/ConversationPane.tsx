@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ChevronDown,
   ChevronRight,
-  Brain,
   FileText,
   Pencil,
   Terminal,
@@ -10,8 +9,10 @@ import {
   Globe,
   Cpu,
   Wrench,
+  Check,
   CheckCircle2,
   Circle,
+  Copy,
   Loader2,
   GitFork,
   RotateCcw,
@@ -21,13 +22,20 @@ import {
   Sparkles,
   Plus,
   FolderPlus,
+  User,
 } from "lucide-react";
-import { formatCost, formatTokens, useI18n } from "../i18n";
+import { formatCost, formatTokens, formatTurnTimestamp, useI18n } from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
+import { composerDrafts } from "../ipc/drafts";
 import { historyActions, reviewerForTurn } from "../ipc/collaboration";
-import { getAgentMeta, isAgentEnabled, isAgentInstalled } from "../utils/agents";
+import {
+  formatSpeedLabel,
+  getAgentMeta,
+  isAgentEnabled,
+  isAgentInstalled,
+} from "../utils/agents";
 import type { ToolCallKind, ToolCallRecord, TurnRecord } from "../ipc/types";
-import { AgentBadge } from "../components/AgentBadge";
+import { AgentBadge, AgentIcon } from "../components/AgentBadge";
 import { AttachmentList } from "../components/AttachmentList";
 import { MarkdownView } from "../components/MarkdownView";
 import { ApprovalCard } from "../components/ApprovalCard";
@@ -56,6 +64,10 @@ function toolKindIcon(kind: ToolCallKind) {
   }
 }
 
+function compactSpeedLabel(speed: string, t: ReturnType<typeof useI18n>["t"]): string {
+  return formatSpeedLabel(speed, t).replace(/\s+\([^()]+\)$/, "");
+}
+
 const ToolCallItem: React.FC<{ call: ToolCallRecord }> = React.memo(({ call }) => {
   const [open, setOpen] = useState(false);
   const statusClass =
@@ -73,9 +85,7 @@ const ToolCallItem: React.FC<{ call: ToolCallRecord }> = React.memo(({ call }) =
         onClick={() => setOpen((v) => !v)}
       >
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        <span style={{ color: "var(--accent)", display: "inline-flex" }}>
-          {toolKindIcon(call.kind)}
-        </span>
+        <span className="tool-card-kind-icon">{toolKindIcon(call.kind)}</span>
         <span className="tool-card-name">{call.name}</span>
         <span className="tool-card-summary">{call.inputSummary}</span>
         <span className={`badge ${statusClass}`}>{call.status}</span>
@@ -101,20 +111,36 @@ interface TurnViewProps {
 const TurnView: React.FC<TurnViewProps> = React.memo(
   ({ turn, busy, allowDiff, canFork, canRevert, onFork, onRevert, onViewDiff }) => {
     const { t } = useI18n();
+    const customAgents = useStoreSelector((s) => s.customAgents);
     const isRunning = turn.status === "running" || turn.status === "pending";
+    const hasThinking = Boolean(turn.reasoningText) || turn.planItems.length > 0;
     const [reasoningOpen, setReasoningOpen] = useState(
-      isRunning && !turn.assistantText
+      isRunning && hasThinking && !turn.assistantText
     );
+    const userToggledReasoning = useRef(false);
+    const [toolsOpen, setToolsOpen] = useState(false);
+    const [copiedPrompt, setCopiedPrompt] = useState(false);
+    const [copiedAnswer, setCopiedAnswer] = useState(false);
+    const promptCopyTimer = useRef<number | null>(null);
+    const answerCopyTimer = useRef<number | null>(null);
     const [confirmingRevert, setConfirmingRevert] = useState(false);
     const [confirmingReview, setConfirmingReview] = useState(false);
     const reviewPanel = useRef<HTMLDivElement>(null);
     const reviewer = reviewerForTurn(turn);
-    const reviewerName = reviewer ? getAgentMeta(reviewer).name : "";
+    const reviewerName = reviewer ? getAgentMeta(reviewer, customAgents).name : "";
     const reviewAvailable = useStoreSelector((s) => !!reviewer &&
       isAgentInstalled(reviewer, s.doctorItems) && isAgentEnabled(reviewer, s.settings)
     );
     const reviewSeq = turn.reviewOfSeq;
     const from = turn.handoffFromAgentId;
+    const agentMeta = getAgentMeta(turn.agentId, customAgents);
+
+    useEffect(() => {
+      return () => {
+        if (promptCopyTimer.current !== null) window.clearTimeout(promptCopyTimer.current);
+        if (answerCopyTimer.current !== null) window.clearTimeout(answerCopyTimer.current);
+      };
+    }, []);
 
     useEffect(() => {
       if (busy) {
@@ -132,13 +158,89 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     }, [confirmingReview]);
 
     useEffect(() => {
-      if (isRunning && turn.reasoningText && !turn.assistantText) {
-        setReasoningOpen(true);
-      }
-    }, [isRunning, turn.reasoningText, turn.assistantText]);
+      if (userToggledReasoning.current) return;
+      setReasoningOpen(isRunning && hasThinking && !turn.assistantText);
+    }, [isRunning, hasThinking, turn.assistantText]);
 
+    const handleCopyPrompt = useCallback(() => {
+      if (!turn.prompt) return;
+      void navigator.clipboard?.writeText(turn.prompt).then(() => {
+        setCopiedPrompt(true);
+        if (promptCopyTimer.current !== null) window.clearTimeout(promptCopyTimer.current);
+        promptCopyTimer.current = window.setTimeout(() => {
+          promptCopyTimer.current = null;
+          setCopiedPrompt(false);
+        }, 1500);
+      }).catch(() => {});
+    }, [turn.prompt]);
+
+    const handleCopyAnswer = useCallback(() => {
+      if (!turn.assistantText) return;
+      void navigator.clipboard?.writeText(turn.assistantText).then(() => {
+        setCopiedAnswer(true);
+        if (answerCopyTimer.current !== null) window.clearTimeout(answerCopyTimer.current);
+        answerCopyTimer.current = window.setTimeout(() => {
+          answerCopyTimer.current = null;
+          setCopiedAnswer(false);
+        }, 1500);
+      }).catch(() => {});
+    }, [turn.assistantText]);
+
+    const handleReEdit = useCallback(() => {
+      if (busy || isRunning || !turn.prompt) return;
+      composerDrafts.forThread(turn.threadId).setPrompt(turn.prompt);
+      const focusComposer = () => {
+        const textarea = document.querySelector<HTMLTextAreaElement>(".composer-textarea");
+        if (textarea && !textarea.hidden) {
+          textarea.focus();
+          const end = textarea.value.length;
+          textarea.setSelectionRange(end, end);
+        }
+      };
+      requestAnimationFrame(() => {
+        const foldBtn = document.querySelector<HTMLButtonElement>(
+          ".composer-box.is-folded .compose-fold"
+        );
+        if (foldBtn) {
+          foldBtn.click();
+          requestAnimationFrame(focusComposer);
+        } else {
+          focusComposer();
+        }
+      });
+    }, [busy, isRunning, turn.prompt, turn.threadId]);
+
+    const timestampText = formatTurnTimestamp(turn.startedAt);
     const costText = formatCost(turn.usage?.totalCostUsd);
     const hasSnapshot = allowDiff && !!(turn.preSnapshotRef && turn.postSnapshotRef);
+    const headerMetaParts = [
+      turn.modelId || null,
+      turn.reasoningEffort ? t("turnReasoningMeta", { effort: turn.reasoningEffort }) : null,
+      turn.inferenceSpeed ? compactSpeedLabel(turn.inferenceSpeed, t) : null,
+    ].filter((part): part is string => Boolean(part));
+
+    const completedPlans = turn.planItems.filter((p) => p.status === "completed").length;
+    const runningTools = turn.toolCalls.filter((c) => c.status === "running");
+
+    const statusTone = isRunning
+      ? "running"
+      : turn.status === "completed"
+        ? "completed"
+        : turn.status === "cancelled"
+          ? "cancelled"
+          : "failed";
+    const statusLabel = isRunning
+      ? t("turnStatusRunning")
+      : turn.status === "completed"
+        ? t("turnStatusCompleted")
+        : turn.status === "cancelled"
+          ? t("turnStatusCancelled")
+          : t("turnStatusFailed");
+
+    const toolOpsLabel =
+      turn.toolCalls.length === 1
+        ? t("toolOperationsSingle")
+        : t("toolOperationsCount", { count: turn.toolCalls.length });
 
     return (
       <article className="turn-block" data-turn-seq={turn.seq}>
@@ -157,7 +259,41 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
               <AgentBadge agentId={turn.agentId} />
             </button>
           ) : (
-            turn.prompt && <div className="user-bubble">{turn.prompt}</div>
+            turn.prompt && (
+              <div className="user-bubble">
+                <div className="user-bubble-header">
+                  <div className="user-bubble-meta">
+                    <User size={13} strokeWidth={1.9} className="user-bubble-icon" />
+                    <span className="user-bubble-author">{t("userSpeaker")}</span>
+                    {timestampText && (
+                      <time className="user-bubble-time" dateTime={turn.startedAt}>
+                        {timestampText}
+                      </time>
+                    )}
+                  </div>
+                  <div className="user-bubble-actions">
+                    <button
+                      type="button"
+                      className="user-bubble-action"
+                      onClick={handleCopyPrompt}
+                    >
+                      {copiedPrompt ? <Check size={12.5} /> : <Copy size={12.5} />}
+                      <span>{copiedPrompt ? t("copied") : t("copyCode")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="user-bubble-action"
+                      disabled={busy || isRunning}
+                      onClick={handleReEdit}
+                    >
+                      <Pencil size={12.5} />
+                      <span>{t("reEdit")}</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="user-bubble-body">{turn.prompt}</div>
+              </div>
+            )
           )}
 
           {turn.steeringNotes.length > 0 && (
@@ -174,220 +310,327 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
           )}
         </div>
 
-        {/* Assistant Response Card */}
-        <div className={`assistant-card${isRunning ? " running" : ""}`}>
-          {/* Collapsible Reasoning */}
-          {turn.reasoningText && (
-            <div className="reasoning-card">
-              <button
-                type="button"
-                className="reasoning-header"
-                onClick={() => setReasoningOpen((v) => !v)}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <Brain size={13} />
-                  <span>{t("reasoning")}</span>
-                </span>
-                {reasoningOpen ? (
-                  <ChevronDown size={13} />
-                ) : (
-                  <ChevronRight size={13} />
-                )}
-              </button>
-              {reasoningOpen && (
-                <div className="reasoning-body">{turn.reasoningText}</div>
-              )}
-            </div>
-          )}
-
-          {/* Plan Progress Checklist */}
-          {turn.planItems.length > 0 && (
-            <div className="plan-card">
-              <div className="plan-title">
-                <span>{t("planProgress")}</span>
-                <span>
-                  {turn.planItems.filter((p) => p.status === "completed").length}/
-                  {turn.planItems.length}
-                </span>
-              </div>
-              {turn.planItems.map((item) => (
-                <div
-                  key={item.id}
-                  className={`plan-item${item.status === "completed" ? " completed" : ""}`}
-                >
-                  {item.status === "completed" ? (
-                    <CheckCircle2 size={14} style={{ color: "var(--status-ok)", flexShrink: 0 }} />
-                  ) : item.status === "in_progress" ? (
-                    <Loader2 size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                  ) : (
-                    <Circle size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+        {/* Assistant Execution Card */}
+        <div className={`assistant-card has-header${isRunning ? " running" : ""}`}>
+          {/* Card Header */}
+          <div className="assistant-card-header">
+            <div className="assistant-card-identity">
+              <AgentIcon agentId={turn.agentId} size="lg" />
+              <div className="assistant-card-titles">
+                <div className="assistant-card-name-row">
+                  <span className="assistant-card-name">{agentMeta.name}</span>
+                  {from && (
+                    <span className="badge badge-info">
+                      {t("handoffFrom", { agent: getAgentMeta(from, customAgents).name })}
+                    </span>
                   )}
-                  <span>{item.title}</span>
                 </div>
-              ))}
-            </div>
-          )}
-
-          {/* Tool Calls */}
-          {turn.toolCalls.length > 0 && (
-            <div className="tool-calls-stack">
-              {turn.toolCalls.map((call) => (
-                <ToolCallItem key={call.callId} call={call} />
-              ))}
-            </div>
-          )}
-
-          {/* Assistant Markdown Output */}
-          {(turn.assistantText || isRunning) && (
-            <MarkdownView content={turn.assistantText} streaming={isRunning} />
-          )}
-
-          {turn.status === "failed" && turn.errorMessage && (
-            <div className="turn-error-banner">{turn.errorMessage}</div>
-          )}
-
-          {/* Metadata Bar */}
-          <div className="turn-meta-bar">
-            <div className="turn-meta-left">
-              <span className="mono" style={{ fontWeight: 600 }}>
-                #{turn.seq}
-              </span>
-              <AgentBadge agentId={turn.agentId} />
-              {from && (
-                <span className="badge badge-info">
-                  {t("handoffFrom", { agent: getAgentMeta(from).name })}
-                </span>
-              )}
-              {turn.modelId && (
-                <span className="badge badge-neutral mono">{turn.modelId}</span>
-              )}
-              {reviewSeq == null && (
-                <span className={`badge ${turn.contextMode === "native_resume" ? "badge-ok" : "badge-info"}`}>
-                  {turn.contextMode === "native_resume" ? t("nativeResume") : t("replayFolded")}
-                </span>
-              )}
-              {turn.status === "cancelled" && (
-                <span className="badge badge-warn">{t("cancelledLabel")}</span>
-              )}
-              {turn.usage && (
-                <span className="mono">
-                  {formatTokens(turn.usage.inputTokens)}↓ /{" "}
-                  {formatTokens(turn.usage.outputTokens)}↑
-                </span>
-              )}
-              {costText && <span className="mono">{costText}</span>}
+                {headerMetaParts.length > 0 && (
+                  <div className="assistant-card-meta">
+                    {headerMetaParts.join(" · ")}
+                  </div>
+                )}
+              </div>
             </div>
 
-            <div className="turn-meta-right">
-              {hasSnapshot && (
+            <span className={`turn-status-pill ${statusTone}`}>
+              <span className="turn-status-dot" aria-hidden="true" />
+              <span>{statusLabel}</span>
+            </span>
+          </div>
+
+          <div className="assistant-card-body">
+            {/* Collapsible Thinking & Progress Inset Panel */}
+            {hasThinking && (
+              <div className="turn-inset-panel thinking-panel">
                 <button
                   type="button"
-                  className="btn btn-ghost btn-xs mono"
-                  title={t("viewTurnDiff")}
-                  onClick={() => onViewDiff(turn.seq)}
-                >
-                  <FileDiff size={12} />
-                  <span>
-                    {(turn.postSnapshotRef ?? turn.preSnapshotRef ?? "").slice(-7)}
-                  </span>
-                </button>
-              )}
-
-              {reviewer && (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-xs"
-                  title={t(reviewAvailable ? "reviewBy" : "reviewUnavailable", {
-                    agent: reviewerName, seq: turn.seq,
-                  })}
-                  aria-expanded={confirmingReview}
-                  disabled={busy || !reviewAvailable}
+                  className="turn-inset-header"
+                  aria-expanded={reasoningOpen}
                   onClick={() => {
-                    setConfirmingRevert(false);
-                    setConfirmingReview((value) => !value);
+                    userToggledReasoning.current = true;
+                    setReasoningOpen((v) => !v);
                   }}
                 >
-                  <ScanSearch size={13} />
-                  {t("review")}
+                  <span className="turn-inset-title">
+                    {reasoningOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    <span>{t("thinkingAndProgress")}</span>
+                  </span>
+                  <span className="turn-inset-status">
+                    {isRunning
+                      ? t("thinkingLiveUpdating")
+                      : turn.planItems.length > 0
+                        ? `${completedPlans}/${turn.planItems.length} · ${t("thinkingProcessRecord")}`
+                        : t("thinkingProcessRecord")}
+                  </span>
                 </button>
-              )}
 
-              <button
-                type="button"
-                className="btn btn-ghost btn-xs"
-                onClick={() => onFork(turn.seq)}
-                disabled={busy || isRunning || !canFork}
-                title={t(canFork ? "forkDetail" : "snapshotUnavailable")}
-              >
-                <GitFork size={12} />
-                <span>{t("forkFromTurn")}</span>
-              </button>
+                {reasoningOpen && (
+                  <div className="turn-inset-body">
+                    <div className="turn-inset-divider" />
+                    <div className="turn-inset-content">
+                      {turn.reasoningText && (
+                        <div className="thinking-section">
+                          <div className="turn-inset-sublabel">{t("processNotes")}</div>
+                          <div className="thinking-notes">{turn.reasoningText}</div>
+                        </div>
+                      )}
 
-              {reviewSeq == null && (confirmingRevert && canRevert ? (
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-xs"
-                    onClick={() => {
-                      setConfirmingRevert(false);
-                      onRevert(turn.seq);
-                    }}
-                  >
-                    {t("confirm")}
-                  </button>
+                      {turn.planItems.length > 0 && (
+                        <div
+                          className={`thinking-section${turn.reasoningText ? " with-sep" : ""}`}
+                        >
+                          <div className="turn-inset-sublabel-row">
+                            <span className="turn-inset-sublabel">{t("taskPlan")}</span>
+                            {isRunning && (
+                              <span className="turn-inset-count mono">
+                                {completedPlans}/{turn.planItems.length}
+                              </span>
+                            )}
+                          </div>
+                          <div className="thinking-plan-list">
+                            {turn.planItems.map((item) => (
+                              <div
+                                key={item.id}
+                                className={`plan-item${item.status === "completed" ? " completed" : ""}`}
+                              >
+                                {item.status === "completed" ? (
+                                  <CheckCircle2
+                                    size={14}
+                                    style={{ color: "var(--status-ok)", flexShrink: 0 }}
+                                  />
+                                ) : item.status === "in_progress" ? (
+                                  <Loader2
+                                    size={14}
+                                    className="spin"
+                                    style={{ color: "var(--turn-running-ink)", flexShrink: 0 }}
+                                  />
+                                ) : (
+                                  <Circle
+                                    size={14}
+                                    style={{ color: "var(--ink-muted)", flexShrink: 0 }}
+                                  />
+                                )}
+                                <span>{item.title}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Collapsed Tool Operations Summary Panel */}
+            {turn.toolCalls.length > 0 && (
+              <div className="turn-inset-panel tool-ops-panel">
+                <button
+                  type="button"
+                  className="turn-inset-header"
+                  aria-expanded={toolsOpen}
+                  onClick={() => setToolsOpen((v) => !v)}
+                >
+                  <span className="turn-inset-title">
+                    {toolsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    <span>{toolOpsLabel}</span>
+                  </span>
+                  {runningTools.length > 0 && (
+                    <span
+                      className="tool-ops-active-badge"
+                      title={runningTools.map((c) => c.name).join(", ")}
+                    >
+                      <span className="tool-ops-active-dot" aria-hidden="true" />
+                      <span>
+                        {t("toolsRunningCount", { count: runningTools.length })}
+                      </span>
+                    </span>
+                  )}
+                </button>
+
+                {toolsOpen && (
+                  <div className="turn-inset-body">
+                    <div className="turn-inset-divider" />
+                    <div className="tool-ops-list">
+                      {turn.toolCalls.map((call) => (
+                        <ToolCallItem key={call.callId} call={call} />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Running Indicator or Assistant Markdown Output */}
+            {isRunning && !turn.assistantText ? (
+              <div className="turn-working-indicator" role="status" aria-live="polite">
+                <span className="working-dots" aria-hidden="true">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+                <span>{t("workingOnTask")}</span>
+              </div>
+            ) : turn.assistantText ? (
+              <MarkdownView content={turn.assistantText} streaming={isRunning} />
+            ) : null}
+
+            {turn.status === "failed" && turn.errorMessage && (
+              <div className="turn-error-banner">{turn.errorMessage}</div>
+            )}
+
+            {/* Footer Metadata & Actions Bar (hidden while running) */}
+            {!isRunning && (
+              <div className="turn-meta-bar">
+                <div className="turn-meta-left">
+                  <span className="mono" style={{ fontWeight: 600 }}>
+                    #{turn.seq}
+                  </span>
+                  {reviewSeq == null && (
+                    <span
+                      className={`badge ${turn.contextMode === "native_resume" ? "badge-ok" : "badge-info"}`}
+                    >
+                      {turn.contextMode === "native_resume"
+                        ? t("nativeResume")
+                        : t("replayFolded")}
+                    </span>
+                  )}
+                  {turn.usage && (
+                    <span className="mono">
+                      {formatTokens(turn.usage.inputTokens)}↓ /{" "}
+                      {formatTokens(turn.usage.outputTokens)}↑
+                    </span>
+                  )}
+                  {costText && <span className="mono">{costText}</span>}
+                </div>
+
+                <div className="turn-meta-right">
+                  {turn.assistantText && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-xs"
+                      onClick={handleCopyAnswer}
+                    >
+                      {copiedAnswer ? <Check size={12} /> : <Copy size={12} />}
+                      <span>{copiedAnswer ? t("copied") : t("copyCode")}</span>
+                    </button>
+                  )}
+
+                  {hasSnapshot && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-xs mono"
+                      title={t("viewTurnDiff")}
+                      onClick={() => onViewDiff(turn.seq)}
+                    >
+                      <FileDiff size={12} />
+                      <span>
+                        {(turn.postSnapshotRef ?? turn.preSnapshotRef ?? "").slice(-7)}
+                      </span>
+                    </button>
+                  )}
+
+                  {reviewer && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-xs"
+                      title={t(reviewAvailable ? "reviewBy" : "reviewUnavailable", {
+                        agent: reviewerName,
+                        seq: turn.seq,
+                      })}
+                      aria-expanded={confirmingReview}
+                      disabled={busy || !reviewAvailable}
+                      onClick={() => {
+                        setConfirmingRevert(false);
+                        setConfirmingReview((value) => !value);
+                      }}
+                    >
+                      <ScanSearch size={13} />
+                      {t("review")}
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     className="btn btn-ghost btn-xs"
-                    onClick={() => setConfirmingRevert(false)}
+                    onClick={() => onFork(turn.seq)}
+                    disabled={busy || isRunning || !canFork}
+                    title={t(canFork ? "forkDetail" : "snapshotUnavailable")}
+                  >
+                    <GitFork size={12} />
+                    <span>{t("forkFromTurn")}</span>
+                  </button>
+
+                  {reviewSeq == null &&
+                    (confirmingRevert && canRevert ? (
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-xs"
+                          onClick={() => {
+                            setConfirmingRevert(false);
+                            onRevert(turn.seq);
+                          }}
+                        >
+                          {t("confirm")}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          onClick={() => setConfirmingRevert(false)}
+                        >
+                          {t("cancel")}
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        disabled={busy || isRunning || !canRevert}
+                        onClick={() => {
+                          setConfirmingReview(false);
+                          setConfirmingRevert(true);
+                        }}
+                        title={t(canRevert ? "revertToTurn" : "snapshotUnavailable")}
+                      >
+                        <RotateCcw size={12} />
+                        <span>{t("revertToTurn")}</span>
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
+
+            {confirmingReview && reviewer && !busy && (
+              <div ref={reviewPanel} className="collaboration-note review-confirm">
+                <div>
+                  <strong>{t("reviewBy", { agent: reviewerName, seq: turn.seq })}</strong>
+                  <div>{t("reviewScope")}</div>
+                </div>
+                <div className="turn-meta-right">
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => setConfirmingReview(false)}
                   >
                     {t("cancel")}
                   </button>
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-xs"
-                  disabled={busy || isRunning || !canRevert}
-                  onClick={() => {
-                    setConfirmingReview(false);
-                    setConfirmingRevert(true);
-                  }}
-                  title={t(canRevert ? "revertToTurn" : "snapshotUnavailable")}
-                >
-                  <RotateCcw size={12} />
-                  <span>{t("revertToTurn")}</span>
-                </button>
-              ))}
-            </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-xs"
+                    disabled={!reviewAvailable}
+                    onClick={() => {
+                      setConfirmingReview(false);
+                      void storeActions.reviewTurn(turn);
+                    }}
+                  >
+                    {t("reviewStart")}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
-          {confirmingReview && reviewer && !busy && (
-            <div ref={reviewPanel} className="collaboration-note review-confirm">
-              <div>
-                <strong>{t("reviewBy", { agent: reviewerName, seq: turn.seq })}</strong>
-                <div>{t("reviewScope")}</div>
-              </div>
-              <div className="turn-meta-right">
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  onClick={() => setConfirmingReview(false)}
-                >
-                  {t("cancel")}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-xs"
-                  disabled={!reviewAvailable}
-                  onClick={() => {
-                    setConfirmingReview(false);
-                    void storeActions.reviewTurn(turn);
-                  }}
-                >
-                  {t("reviewStart")}
-                </button>
-              </div>
-            </div>
-          )}
         </div>
       </article>
     );
