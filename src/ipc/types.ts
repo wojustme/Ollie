@@ -75,7 +75,7 @@ export type ThreadStatus =
 
 export interface ThreadRecord {
   threadId: string;
-  projectId: string;
+  projectId: string | null;
   title: string;
   status: ThreadStatus;
   activeAgentId: string;
@@ -97,7 +97,7 @@ export interface ThreadRecord {
 }
 
 export interface CreateThreadInput {
-  projectId: string;
+  projectId?: string | null;
   title?: string;
   agentId?: string;
   modelId?: string | null;
@@ -342,7 +342,7 @@ export interface LandWorktreeResult {
 export interface SearchHit {
   threadId: string;
   threadTitle: string;
-  projectId: string;
+  projectId: string | null;
   turnId: string | null;
   turnSeq: number | null;
   snippet: string;

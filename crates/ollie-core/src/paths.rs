@@ -60,6 +60,16 @@ impl OlliePaths {
         self.root.join("worktrees")
     }
 
+    /// Isolated scratch workspaces for standalone (project-less) direct chats (`chats`).
+    pub fn chats_dir(&self) -> PathBuf {
+        self.root.join("chats")
+    }
+
+    /// Isolated scratch workspace for a specific standalone direct chat (`chats/<thread_id>`).
+    pub fn chat_workspace_dir(&self, thread_id: &str) -> PathBuf {
+        self.chats_dir().join(sanitize_path_segment(thread_id))
+    }
+
     /// Isolated BYOS account home directories (`accounts`).
     pub fn accounts_dir(&self) -> PathBuf {
         self.root.join("accounts")
@@ -109,6 +119,7 @@ impl OlliePaths {
             self.state_dir().as_path(),
             self.blobs_dir().as_path(),
             self.worktrees_dir().as_path(),
+            self.chats_dir().as_path(),
             self.accounts_dir().as_path(),
             self.logs_dir().as_path(),
             self.browser_dir().as_path(),
@@ -270,6 +281,11 @@ mod tests {
         assert_eq!(paths.db_path(), tmp.join("state").join("ollie.db"));
         assert_eq!(paths.blobs_dir(), tmp.join("state").join("blobs"));
         assert_eq!(paths.worktrees_dir(), tmp.join("worktrees"));
+        assert_eq!(paths.chats_dir(), tmp.join("chats"));
+        assert_eq!(
+            paths.chat_workspace_dir("thr_abc"),
+            tmp.join("chats").join("thr_abc")
+        );
         assert_eq!(paths.accounts_dir(), tmp.join("accounts"));
         assert_eq!(paths.logs_dir(), tmp.join("logs"));
         assert_eq!(paths.config_path(), tmp.join("config.toml"));
@@ -291,6 +307,7 @@ mod tests {
         assert!(paths.state_dir().is_dir());
         assert!(paths.blobs_dir().is_dir());
         assert!(paths.worktrees_dir().is_dir());
+        assert!(paths.chats_dir().is_dir());
         assert!(paths.accounts_dir().is_dir());
         assert!(paths.logs_dir().is_dir());
         assert!(paths.browser_dir().is_dir());

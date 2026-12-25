@@ -410,11 +410,21 @@ function forgetThreads(ids: Set<string>) {
       delete loadedTurnThreads[id];
       delete diffCountByThread[id];
     }
+    const nextActiveId =
+      prev.activeThreadId && ids.has(prev.activeThreadId)
+        ? threads.find((thread) => !thread.archived)?.threadId ?? null
+        : prev.activeThreadId;
+    const nextActiveThread = nextActiveId
+      ? threads.find((thread) => thread.threadId === nextActiveId)
+      : null;
+    const nextTab =
+      nextActiveThread && nextActiveThread.projectId === null && prev.activeTab === "diff"
+        ? "chat"
+        : prev.activeTab;
     return {
       ...prev, threads, turnsByThread, preparingThreads, loadedTurnThreads, diffCountByThread,
-      activeThreadId: prev.activeThreadId && ids.has(prev.activeThreadId)
-        ? threads.find((thread) => !thread.archived)?.threadId ?? null
-        : prev.activeThreadId,
+      activeThreadId: nextActiveId,
+      activeTab: nextTab,
     };
   });
 }
@@ -430,7 +440,7 @@ export function handleEngineEvent(event: EngineEvent) {
 
     case "project_deleted":
       forgetThreads(new Set(state.threads
-        .filter((thread) => thread.projectId === event.projectId)
+        .filter((thread) => thread.projectId !== null && thread.projectId === event.projectId)
         .map((thread) => thread.threadId)));
       setState((prev) => ({
         ...prev,
@@ -883,6 +893,11 @@ export const storeActions = {
   },
 
   async refreshDiffCount(threadId: string, afterTurnSeq: number | null = null) {
+    const thread = state.threads.find((th) => th.threadId === threadId);
+    if (thread && thread.projectId === null) {
+      storeActions.setDiffCount(threadId, 0);
+      return;
+    }
     if (afterTurnSeq == null && diffRequests.has(threadId)) return;
     const id = Symbol();
     diffRequests.set(threadId, id);
@@ -899,20 +914,31 @@ export const storeActions = {
 
   setDiffCount(threadId: string, count: number) {
     diffRequests.delete(threadId);
-    setState((prev) => ({
-      ...prev,
-      diffCountByThread: { ...prev.diffCountByThread, [threadId]: count },
-    }));
+    setState((prev) =>
+      prev.diffCountByThread[threadId] === count
+        ? prev
+        : {
+            ...prev,
+            diffCountByThread: { ...prev.diffCountByThread, [threadId]: count },
+          }
+    );
   },
 
   selectThread(threadId: string, opts?: { tab?: ActiveTab; turnSeq?: number | null }) {
-    setState((prev) => ({
-      ...prev,
-      activeThreadId: threadId,
-      activeTab: opts?.tab ?? prev.activeTab,
-      scrollToTurnSeq: opts?.turnSeq ?? null,
-      diffTurnSeq: null,
-    }));
+    setState((prev) => {
+      const target = prev.threads.find((th) => th.threadId === threadId);
+      let nextTab = opts?.tab ?? prev.activeTab;
+      if (target && target.projectId === null && nextTab === "diff") {
+        nextTab = "chat";
+      }
+      return {
+        ...prev,
+        activeThreadId: threadId,
+        activeTab: nextTab,
+        scrollToTurnSeq: opts?.turnSeq ?? null,
+        diffTurnSeq: null,
+      };
+    });
   },
 
   clearScrollTarget() {
@@ -1012,6 +1038,13 @@ export const storeActions = {
   async deleteProject(projectId: string) {
     try {
       await cmd.deleteProject(projectId);
+      forgetThreads(
+        new Set(
+          state.threads
+            .filter((th) => th.projectId !== null && th.projectId === projectId)
+            .map((th) => th.threadId)
+        )
+      );
       setState((prev) => ({
         ...prev,
         projects: prev.projects.filter((p) => p.projectId !== projectId),
@@ -1023,9 +1056,15 @@ export const storeActions = {
 
   async createThread(input: CreateThreadInput, select = true): Promise<ThreadRecord | null> {
     try {
-      let effectiveInput = input;
+      const normalizedProjectId = input.projectId?.trim() || null;
+      let effectiveInput: CreateThreadInput = {
+        ...input,
+        projectId: normalizedProjectId,
+      };
       if (!input.agentId && isDoctorReady(state.doctorItems)) {
-        const proj = state.projects.find((p) => p.projectId === input.projectId);
+        const proj = normalizedProjectId
+          ? state.projects.find((p) => p.projectId === normalizedProjectId)
+          : undefined;
         const preferred = proj?.defaultAgentId ?? state.settings.defaultAgentId;
         const resolved = resolveDefaultSelectableAgent(
           [proj?.defaultAgentId, state.settings.defaultAgentId],
@@ -1035,7 +1074,7 @@ export const storeActions = {
         );
         if (resolved && resolved !== preferred) {
           effectiveInput = {
-            ...input,
+            ...effectiveInput,
             agentId: resolved,
             modelId: null,
             reasoningEffort: null,

@@ -18,6 +18,7 @@ import { MarkdownView } from "../components/MarkdownView";
 import { Select } from "../components/Select";
 
 const EMPTY_TURNS: TurnRecord[] = [];
+const DIRECT_CHAT_SCOPE = "__direct__";
 
 const ArenaThreadColumn: React.FC<{
   sideLabel: string;
@@ -26,10 +27,17 @@ const ArenaThreadColumn: React.FC<{
 }> = ({ sideLabel, threadId, onSelectThread }) => {
   const { t } = useI18n();
   const threads = useStoreSelector((s) => s.threads);
+  const projects = useStoreSelector((s) => s.projects);
   const customAgents = useStoreSelector((s) => s.customAgents);
   const turns = useStoreSelector((s) =>
     threadId ? s.turnsByThread[threadId] ?? EMPTY_TURNS : EMPTY_TURNS
   );
+
+  const projectNameById = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const p of projects) map[p.projectId] = p.name;
+    return map;
+  }, [projects]);
 
   const thread = threads.find((th) => th.threadId === threadId) ?? null;
   const preparing = useStoreSelector((s) => threadId ? s.preparingThreads[threadId] : undefined);
@@ -72,6 +80,11 @@ const ArenaThreadColumn: React.FC<{
                   value: th.threadId,
                   label: th.title,
                   dotColor: getAgentMeta(th.activeAgentId, customAgents).colorVar,
+                  badge:
+                    th.projectId === null
+                      ? t("directChat")
+                      : projectNameById[th.projectId],
+                  badgeTone: th.projectId === null ? ("accent" as const) : ("neutral" as const),
                 })),
             ]}
           />
@@ -185,6 +198,10 @@ const ArenaThreadColumn: React.FC<{
 export const ArenaPane: React.FC = () => {
   const { t } = useI18n();
   const projects = useStoreSelector((s) => s.projects);
+  const activeThreadProjectId = useStoreSelector((s) => {
+    const active = s.threads.find((th) => th.threadId === s.activeThreadId);
+    return active ? active.projectId : undefined;
+  });
   const leftId = useStoreSelector((s) => s.arenaLeftThreadId);
   const rightId = useStoreSelector((s) => s.arenaRightThreadId);
   const doctorItems = useStoreSelector((s) => s.doctorItems);
@@ -205,7 +222,11 @@ export const ArenaPane: React.FC = () => {
     [doctorItems, agentOverrides, customAgents]
   );
 
-  const [projectId, setProjectId] = useState(projects[0]?.projectId ?? "");
+  const [scopeId, setScopeId] = useState<string>(() => {
+    if (activeThreadProjectId === null) return DIRECT_CHAT_SCOPE;
+    if (activeThreadProjectId) return activeThreadProjectId;
+    return projects[0]?.projectId ?? DIRECT_CHAT_SCOPE;
+  });
   const [agentA, setAgentA] = useState(
     () => (doctorReady ? selectableAgents[0]?.id ?? "" : "")
   );
@@ -228,10 +249,13 @@ export const ArenaPane: React.FC = () => {
   }, [doctorItems.length, doctorLoading]);
 
   useEffect(() => {
-    if (!projectId && projects[0]) {
-      setProjectId(projects[0].projectId);
+    if (
+      scopeId !== DIRECT_CHAT_SCOPE &&
+      !projects.some((p) => p.projectId === scopeId)
+    ) {
+      setScopeId(projects[0]?.projectId ?? DIRECT_CHAT_SCOPE);
     }
-  }, [projectId, projects]);
+  }, [scopeId, projects]);
 
   useEffect(() => {
     if (!doctorReady) return;
@@ -256,15 +280,16 @@ export const ArenaPane: React.FC = () => {
   const handleLaunchParallel = async (ev: React.FormEvent) => {
     ev.preventDefault();
     const text = prompt.trim();
-    const targetProject = projectId || projects[0]?.projectId;
-    if (!text || !targetProject || launching || !agentA || !agentB) return;
+    if (!text || launching || !agentA || !agentB) return;
+    const targetProjectId =
+      scopeId === DIRECT_CHAT_SCOPE ? null : scopeId || null;
 
     setLaunching(true);
     try {
       const [tA, tB] = await Promise.all([
         storeActions.createThread(
           {
-            projectId: targetProject,
+            projectId: targetProjectId,
             title: `[Arena ${agentA}] ${text.slice(0, 32)}`,
             agentId: agentA,
             modelId: null,
@@ -274,7 +299,7 @@ export const ArenaPane: React.FC = () => {
         ),
         storeActions.createThread(
           {
-            projectId: targetProject,
+            projectId: targetProjectId,
             title: `[Arena ${agentB}] ${text.slice(0, 32)}`,
             agentId: agentB,
             modelId: null,
@@ -323,13 +348,16 @@ export const ArenaPane: React.FC = () => {
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <Select
               size="compact"
-              value={projectId}
-              onChange={setProjectId}
-              menuMinWidth={168}
-              options={projects.map((p) => ({
-                value: p.projectId,
-                label: p.name,
-              }))}
+              value={scopeId}
+              onChange={setScopeId}
+              menuMinWidth={184}
+              options={[
+                { value: DIRECT_CHAT_SCOPE, label: t("arenaDirectChat") },
+                ...projects.map((p) => ({
+                  value: p.projectId,
+                  label: p.name,
+                })),
+              ]}
             />
 
             <Select
@@ -435,14 +463,17 @@ export const ArenaPane: React.FC = () => {
             className="input"
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
-            placeholder={t("arenaPromptPlaceholder")}
+            placeholder={
+              scopeId === DIRECT_CHAT_SCOPE
+                ? t("arenaDirectPromptPlaceholder")
+                : t("arenaPromptPlaceholder")
+            }
           />
           <button
             type="submit"
             className="btn btn-primary"
             disabled={
               !prompt.trim() ||
-              projects.length === 0 ||
               launching ||
               detectingAgents ||
               !agentA ||

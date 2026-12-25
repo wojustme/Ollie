@@ -333,13 +333,27 @@ impl OllieEngine {
 
     pub async fn delete_thread(&self, thread_id: &str) -> OllieResult<()> {
         let thread = self.store.get_thread(thread_id)?;
-        let project = self.store.get_project(&thread.project_id).ok();
+        let project = thread
+            .project_id
+            .as_deref()
+            .and_then(|pid| self.store.get_project(pid).ok());
 
         let _lease = self.scheduler.exclusive(thread_id)?;
         self.clear_allow_always_for_thread(thread_id);
 
         if let Some(ref proj) = project {
             self.cleanup_thread_workspace(proj, &thread).await;
+        } else if thread.project_id.is_none() {
+            let chat_dir = self.paths.chat_workspace_dir(&thread.thread_id);
+            if chat_dir.starts_with(self.paths.chats_dir()) && chat_dir.exists() {
+                if let Err(err) = fs::remove_dir_all(&chat_dir) {
+                    warn!(
+                        thread_id = %thread.thread_id,
+                        error = %err,
+                        "failed to remove standalone chat workspace during cleanup"
+                    );
+                }
+            }
         }
 
         self.store.delete_thread(thread_id)?;
@@ -690,8 +704,11 @@ fn is_default_thread_title(title: &str) -> bool {
     let trimmed = title.trim();
     trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("new thread")
+        || trimmed.eq_ignore_ascii_case("new chat")
         || trimmed == "新对话"
         || trimmed == "新建会话"
+        || trimmed == "新单聊"
+        || trimmed == "新建单聊"
 }
 
 fn build_short_code(approval_id: &str) -> String {

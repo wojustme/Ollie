@@ -878,7 +878,7 @@ mod tests {
     ) -> ThreadRecord {
         ThreadRecord {
             thread_id: "thr_1".to_string(),
-            project_id: "proj_1".to_string(),
+            project_id: Some("proj_1".to_string()),
             title: "Test Thread".to_string(),
             status: ThreadStatus::Idle,
             active_agent_id: agent_id.to_string(),

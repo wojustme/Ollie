@@ -7,10 +7,18 @@ const enUS = {
   appTitle: "Ollie",
   previewMode: "Preview",
   // Sidebar
+  newChat: "New Chat",
+  newDirectChat: "New Direct Chat",
+  newProjectThread: "New Project Thread",
   newThread: "New Thread",
   newProject: "New Project",
+  directChats: "Direct Chats",
+  directChat: "Direct Chat",
+  directChatHint: "Standalone chat without a bound Git project",
+  noDirectChats: "No direct chats yet",
   projects: "Projects",
   noProjects: "No projects yet",
+  noProjectsCompactHint: "Add a project to bind a Git repo & worktrees",
   noThreadsInProject: "No active threads",
   archivedThreads: "Archived",
   pinThread: "Pin",
@@ -44,9 +52,12 @@ const enUS = {
   emptyChatTitle: "Start a multi-agent session",
   emptyChatSubtitle:
     "Pick an agent, model, and execution mode below. Switch agents mid-thread with automatic Native Resume or Replay Folded handoff.",
+  emptyDirectChatTitle: "Start a direct chat",
+  emptyDirectChatSubtitle:
+    "Chat directly with any installed agent without binding a repository. Attachments, MCP tools, Browser-Use, and mid-chat agent switching all work here.",
   noThreadSelectedTitle: "Select or create a thread",
   noThreadSelectedSubtitle:
-    "Create a project workspace or pick a thread from the sidebar to start coding with Codex, Claude, Antigravity, or DSH.",
+    "Start a Direct Chat right away or pick a project thread from the sidebar to collaborate with Codex, Claude, Antigravity, or DSH.",
   jumpToBottom: "Jump to bottom",
   performanceMode: "Performance mode",
   eco: "Energy saver",
@@ -212,13 +223,20 @@ const enUS = {
   landAction: "Merge & Land",
   noDiffChanges: "No diff changes in this view",
   noDiffSubtitle: "Working tree matches the base ref cleanly.",
+  directChatNoDiffTitle: "No Git workspace for Direct Chat",
+  directChatNoDiffSubtitle:
+    "Direct chats run in an isolated scratch directory without a bound Git repository, so file diffs and worktree merges are unavailable.",
+  backToChat: "Back to Chat",
   filesChanged: "{count} files",
   // Arena
   arenaTitle: "Dual-Agent Arena",
+  arenaDirectChat: "Direct Chat (No Project)",
   arenaCompareExisting: "Compare Existing",
   arenaLaunchNew: "Parallel Run",
   arenaPromptPlaceholder:
     "Enter a prompt to run simultaneously on two agents in isolated worktrees…",
+  arenaDirectPromptPlaceholder:
+    "Enter a prompt to compare two agents side by side in Direct Chat…",
   arenaStartRun: "Run Arena",
   arenaLeftPane: "Agent A",
   arenaRightPane: "Agent B",
@@ -439,10 +457,18 @@ const zhCN: Dictionary = {
   appTitle: "Ollie",
   previewMode: "预览模式",
   // Sidebar
+  newChat: "新建对话",
+  newDirectChat: "新建单聊",
+  newProjectThread: "在当前项目新建线程",
   newThread: "新建会话",
   newProject: "新建项目",
+  directChats: "单聊",
+  directChat: "单聊",
+  directChatHint: "独立单聊，未绑定 Git 项目工作区",
+  noDirectChats: "暂无单聊",
   projects: "项目列表",
   noProjects: "暂无项目",
+  noProjectsCompactHint: "添加项目以绑定 Git 仓库与独立工作树",
   noThreadsInProject: "暂无活跃会话",
   archivedThreads: "已归档",
   pinThread: "置顶",
@@ -476,9 +502,12 @@ const zhCN: Dictionary = {
   emptyChatTitle: "开启多智能体编程会话",
   emptyChatSubtitle:
     "在下方选择智能体、模型与执行权限。支持会话内随时切换智能体，自动采用原生续接或折叠回放。",
+  emptyDirectChatTitle: "开启独立单聊",
+  emptyDirectChatSubtitle:
+    "无需绑定代码仓库，直接与任意已安装智能体对话。支持附件、MCP 工具、Browser-Use 与随时切换智能体。",
   noThreadSelectedTitle: "选择或新建一个会话",
   noThreadSelectedSubtitle:
-    "从左侧选择项目会话，或新建会话以协同调用 Codex、Claude、Antigravity 与 DSH。",
+    "直接发起独立单聊，或从左侧选择项目会话，协同调用 Codex、Claude、Antigravity 与 DSH。",
   jumpToBottom: "回到底部",
   performanceMode: "性能模式",
   eco: "节能",
@@ -644,13 +673,20 @@ const zhCN: Dictionary = {
   landAction: "合并并落盘",
   noDiffChanges: "当前视图无文件变更",
   noDiffSubtitle: "工作区与基准提交完全一致。",
+  directChatNoDiffTitle: "单聊模式没有 Git 工作区",
+  directChatNoDiffSubtitle:
+    "单聊运行在独立的临时目录中，未绑定 Git 仓库，因此不包含文件变更对比与分支合并功能。",
+  backToChat: "返回对话",
   filesChanged: "{count} 个文件",
   // Arena
   arenaTitle: "双智能体对比竞技场",
+  arenaDirectChat: "单聊（无项目）",
   arenaCompareExisting: "对比已有会话",
   arenaLaunchNew: "并行发起对比",
   arenaPromptPlaceholder:
     "输入同一提示词，同时在两个隔离 Worktree 中启动两个智能体并行作答…",
+  arenaDirectPromptPlaceholder:
+    "输入同一提示词，在单聊模式下同时启动两个智能体并行对比作答…",
   arenaStartRun: "开始对比",
   arenaLeftPane: "智能体 A",
   arenaRightPane: "智能体 B",

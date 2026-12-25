@@ -48,7 +48,18 @@ impl OllieEngine {
         view: DiffView<'_>,
     ) -> OllieResult<WorktreeDiffResponse> {
         let thread = self.store.get_thread(thread_id)?;
-        let project = self.store.get_project(&thread.project_id)?;
+        let Some(ref project_id) = thread.project_id else {
+            return Ok(WorktreeDiffResponse {
+                thread_id: thread_id.into(),
+                base_ref: String::new(),
+                head_ref: String::new(),
+                files: Vec::new(),
+                raw_diff: String::new(),
+                total_additions: 0,
+                total_deletions: 0,
+            });
+        };
+        let project = self.store.get_project(project_id)?;
         let Some(workspace_dir) = bound_workspace(&project, &thread)? else {
             // An isolated thread acquires its first worktree on first send.
             return Ok(WorktreeDiffResponse {
@@ -127,43 +138,47 @@ impl OllieEngine {
             return Err(OllieError::InvalidInput("Invalid turn number".into()));
         }
         let thread = self.store.get_thread(thread_id)?;
-        let project = self.store.get_project(&thread.project_id)?;
-        let workspace_dir = bound_workspace(&project, &thread)?
-            .ok_or_else(|| OllieError::Git("No worktree bound to this thread".into()))?;
-        lease.lock_workspace(&workspace_dir)?;
-        let seq = turn_seq.max(1);
-        let (before, after) = self.turn_snapshots(thread_id, seq)?;
-        let (target, phase) = if turn_seq == 0 {
-            (before, SnapshotPhase::Pre)
-        } else {
-            (after, SnapshotPhase::Post)
-        };
-        // Only projects that have genuinely never had Git snapshots may
-        // rewind history alone. A missing worktree or snapshot is an error.
-        if project.is_git_repo
-            || thread.worktree_path.is_some()
-            || target.is_some()
-            || is_git_repo(&workspace_dir).await
-        {
-            let expected = snapshot_ref_name(thread_id, seq, phase);
-            if target.as_deref() != Some(&expected) {
-                return Err(OllieError::Git(format!(
-                    "No matching snapshot for turn {turn_seq}. Files and history left unchanged."
-                )));
-            }
-            if thread.worktree_path.is_some() {
-                let branch = WorktreeEngine::thread_branch(thread_id);
-                if thread.worktree_branch.as_ref() != Some(&branch) {
-                    return Err(OllieError::Git("Thread worktree branch mismatch".into()));
+        if let Some(ref project_id) = thread.project_id {
+            let project = self.store.get_project(project_id)?;
+            let workspace_dir = bound_workspace(&project, &thread)?
+                .ok_or_else(|| OllieError::Git("No worktree bound to this thread".into()))?;
+            lease.lock_workspace(&workspace_dir)?;
+            let seq = turn_seq.max(1);
+            let (before, after) = self.turn_snapshots(thread_id, seq)?;
+            let (target, phase) = if turn_seq == 0 {
+                (before, SnapshotPhase::Pre)
+            } else {
+                (after, SnapshotPhase::Post)
+            };
+            // Only projects that have genuinely never had Git snapshots may
+            // rewind history alone. A missing worktree or snapshot is an error.
+            if project.is_git_repo
+                || thread.worktree_path.is_some()
+                || target.is_some()
+                || is_git_repo(&workspace_dir).await
+            {
+                let expected = snapshot_ref_name(thread_id, seq, phase);
+                if target.as_deref() != Some(&expected) {
+                    return Err(OllieError::Git(format!(
+                        "No matching snapshot for turn {turn_seq}. Files and history left unchanged."
+                    )));
                 }
-                validate_worktree(&project.repo_root_path, &workspace_dir, &branch)
+                if thread.worktree_path.is_some() {
+                    let branch = WorktreeEngine::thread_branch(thread_id);
+                    if thread.worktree_branch.as_ref() != Some(&branch) {
+                        return Err(OllieError::Git("Thread worktree branch mismatch".into()));
+                    }
+                    validate_worktree(&project.repo_root_path, &workspace_dir, &branch)
+                        .await
+                        .map_err(git_error)?;
+                }
+                lease.check()?;
+                revert_to_snapshot(&workspace_dir, &expected)
                     .await
                     .map_err(git_error)?;
             }
-            lease.check()?;
-            revert_to_snapshot(&workspace_dir, &expected)
-                .await
-                .map_err(git_error)?;
+        } else if turn_seq > 0 {
+            self.store.turn_at(thread_id, turn_seq)?;
         }
 
         self.clear_allow_always_for_thread(thread_id);
@@ -188,7 +203,12 @@ impl OllieEngine {
     ) -> OllieResult<LandWorktreeResult> {
         let mut lease = self.scheduler.exclusive(thread_id)?;
         let thread = self.store.get_thread(thread_id)?;
-        let project = self.store.get_project(&thread.project_id)?;
+        let Some(ref project_id) = thread.project_id else {
+            return Err(OllieError::InvalidInput(
+                "standalone chat does not use a Git worktree".into(),
+            ));
+        };
+        let project = self.store.get_project(project_id)?;
         let Some(ref wt_path) = thread.worktree_path else {
             return Err(OllieError::InvalidInput(
                 "thread does not use an isolated Git worktree".to_string(),

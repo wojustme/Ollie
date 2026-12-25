@@ -20,24 +20,41 @@ export const CommandPalette: React.FC = () => {
   const [selectedIdx, setSelectedIdx] = useState(0);
 
   const actions = useMemo<PaletteAction[]>(() => {
-    const activeProjId =
-      threads.find((th) => th.threadId === activeThreadId)?.projectId ??
-      projects[0]?.projectId;
+    const activeThread =
+      threads.find((th) => th.threadId === activeThreadId) ?? null;
+    const isDirectChat = !!activeThread && activeThread.projectId === null;
+    const activeProject =
+      (activeThread?.projectId
+        ? projects.find((p) => p.projectId === activeThread.projectId)
+        : null) ??
+      projects[0] ??
+      null;
 
     const base: PaletteAction[] = [
       {
-        id: "new-thread",
-        label: t("newThread"),
+        id: "new-direct-chat",
+        label: t("newDirectChat"),
         group: "Action",
-        shortcut: "⌘N",
+        shortcut: !activeThread?.projectId ? "⌘N" : undefined,
         run: () => {
-          if (activeProjId) {
-            void storeActions.createThread({ projectId: activeProjId });
-          } else {
-            storeActions.openModal("project", null);
-          }
+          void storeActions.createThread({ projectId: null });
         },
       },
+      ...(activeProject
+        ? [
+            {
+              id: "new-project-thread",
+              label: `${t("newProjectThread")} · ${activeProject.name}`,
+              group: "Action",
+              shortcut: activeThread?.projectId ? "⌘N" : undefined,
+              run: () => {
+                void storeActions.createThread({
+                  projectId: activeProject.projectId,
+                });
+              },
+            },
+          ]
+        : []),
       {
         id: "new-project",
         label: t("newProject"),
@@ -50,12 +67,16 @@ export const CommandPalette: React.FC = () => {
         group: "View",
         run: () => storeActions.setActiveTab("chat"),
       },
-      {
-        id: "tab-diff",
-        label: `View: ${t("tabDiff")}`,
-        group: "View",
-        run: () => storeActions.setActiveTab("diff"),
-      },
+      ...(!isDirectChat
+        ? [
+            {
+              id: "tab-diff",
+              label: `View: ${t("tabDiff")}`,
+              group: "View",
+              run: () => storeActions.setActiveTab("diff"),
+            },
+          ]
+        : []),
       {
         id: "tab-approvals",
         label: `View: ${t("tabApprovals")}`,

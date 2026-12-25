@@ -147,6 +147,80 @@ test("forked history disables only actions that cannot recover the selected work
     { canFork: true, canRevert: false });
   assert.deepEqual(historyActions(copied, turns, { ...git, isGitRepo: false }, null),
     { canFork: true, canRevert: true });
+  assert.deepEqual(historyActions(copied, turns, undefined, null),
+    { canFork: true, canRevert: true });
+  assert.deepEqual(historyActions(oldReview, turns, undefined, null),
+    { canFork: true, canRevert: false });
+});
+
+test("preview backend supports project-less direct chats end-to-end without affecting projects", async () => {
+  const initial = await previewBackend.bootstrapState();
+  const sampleDirect = initial.threads.find((t) => t.projectId === null);
+  assert.ok(sampleDirect, "initial preview includes a sample standalone direct chat");
+  assert.equal(sampleDirect.worktreePath, null);
+  assert.equal(sampleDirect.worktreeBranch, null);
+
+  const created = await previewBackend.createThread({ projectId: null });
+  assert.equal(created.projectId, null);
+  assert.equal(created.worktreePath, null);
+  assert.equal(created.worktreeBranch, null);
+  assert.equal(created.activeAgentId, initial.settings.defaultAgentId);
+
+  const createdUndefined = await previewBackend.createThread({ title: "Ad-hoc Question" });
+  assert.equal(createdUndefined.projectId, null);
+  assert.equal(createdUndefined.title, "Ad-hoc Question");
+  assert.equal(createdUndefined.worktreePath, null);
+  assert.equal(createdUndefined.worktreeBranch, null);
+
+  const directDiff = await previewBackend.getThreadDiff(created.threadId);
+  assert.deepEqual(directDiff.files, []);
+  assert.equal(directDiff.totalAdditions, 0);
+  assert.equal(directDiff.totalDeletions, 0);
+  await assert.rejects(previewBackend.landWorktree(created.threadId));
+
+  const startedTurn = await previewBackend.sendMessage({
+    threadId: created.threadId,
+    prompt: "Explain Rust Pin<T> in three sentences",
+  });
+  assert.equal(startedTurn.preSnapshotRef, null);
+  assert.equal(startedTurn.postSnapshotRef, null);
+  await previewBackend.cancelTurn(created.threadId);
+  const titled = (await previewBackend.bootstrapState()).threads.find(
+    (t) => t.threadId === created.threadId
+  );
+  assert.equal(titled.title, "Explain Rust Pin<T> in three sentences");
+  assert.deepEqual(await previewBackend.listSnapshotSeqs(created.threadId), []);
+
+  const forked = await previewBackend.forkThread(sampleDirect.threadId, 1);
+  assert.equal(forked.projectId, null);
+  assert.equal(forked.worktreePath, null);
+  assert.equal(forked.worktreeBranch, null);
+
+  const reverted = await previewBackend.revertThreadToTurn(forked.threadId, 1);
+  assert.equal(reverted.projectId, null);
+  assert.equal(reverted.historyEpoch, forked.historyEpoch + 1);
+
+  const hits = await previewBackend.searchThreads("Ad-hoc Question", 10);
+  assert.ok(hits.some((h) => h.threadId === createdUndefined.threadId && h.projectId === null));
+
+  const tempProj = await previewBackend.createProject({
+    name: "temp-cleanup-proj",
+    repoRootPath: "/tmp/temp-cleanup-proj",
+  });
+  const projThread = await previewBackend.createThread({ projectId: tempProj.projectId });
+  await previewBackend.deleteProject(tempProj.projectId);
+  const afterDelete = await previewBackend.bootstrapState();
+  assert.ok(!afterDelete.threads.some((t) => t.threadId === projThread.threadId));
+  assert.ok(afterDelete.threads.some((t) => t.threadId === created.threadId));
+  assert.ok(afterDelete.threads.some((t) => t.threadId === sampleDirect.threadId));
+
+  await previewBackend.deleteThread(created.threadId);
+  await previewBackend.deleteThread(createdUndefined.threadId);
+  await previewBackend.deleteThread(forked.threadId);
+  const finalState = await previewBackend.bootstrapState();
+  assert.ok(!finalState.threads.some((t) => t.threadId === created.threadId));
+  assert.ok(!finalState.threads.some((t) => t.threadId === createdUndefined.threadId));
+  assert.ok(!finalState.threads.some((t) => t.threadId === forked.threadId));
 });
 
 test("a late send acknowledgement cannot release a queued peer review", () => {

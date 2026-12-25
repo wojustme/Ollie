@@ -105,7 +105,7 @@ async fn fixture(
         .unwrap();
     let thread = e
         .create_thread(CreateThreadInput {
-            project_id: project.project_id,
+            project_id: Some(project.project_id),
             ..Default::default()
         })
         .unwrap();
@@ -455,5 +455,54 @@ async fn disabled_reviewer_is_skipped_and_writer_is_still_resumable() {
     assert_eq!(e.list_turns(id).unwrap().len(), 1);
     let next = send(&e, id, "codex", "continue", false).await;
     assert_eq!(next.context_mode, ContextExecutionMode::NativeResume);
+    e.shutdown().await;
+}
+
+#[tokio::test]
+async fn standalone_direct_chat_supports_peer_review_and_native_fork() {
+    let (temp, e, _, _project_thread) = fixture(false).await;
+    let chat = e
+        .create_thread(CreateThreadInput {
+            project_id: None,
+            title: Some("Standalone Review & Fork".into()),
+            agent_id: Some("codex".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(chat.project_id, None);
+    let id = &chat.thread_id;
+
+    // 1. Send with auto_review on a standalone chat: writer runs in chats/<id> without snapshots,
+    //    and peer reviewer reviews prompt + response without a Git patch.
+    let review = send(&e, id, "codex", "write-one", true).await;
+    assert_eq!(review.agent_id, "antigravity");
+    assert_eq!(review.review_of_seq, Some(1));
+    assert!(review.pre_snapshot_ref.is_none());
+    assert!(review.post_snapshot_ref.is_none());
+    let writer_turn = e.store.turn_at(id, 1).unwrap();
+    assert!(writer_turn.pre_snapshot_ref.is_none());
+    assert!(writer_turn.post_snapshot_ref.is_none());
+    let agy_prompts = log_lines(temp.path(), "agy-prompts");
+    assert!(agy_prompts[0][1]
+        .as_str()
+        .unwrap()
+        .contains("No snapshot pair"));
+
+    // 2. Native fork on standalone chat preserves native_session_id, gets its own chats/<child_id>,
+    //    and resumes natively on the next turn.
+    let child = e.fork_thread(id, None).await.unwrap();
+    assert_eq!(child.project_id, None);
+    assert_eq!(child.native_session_id.as_deref(), Some("codex-child"));
+    assert!(e.paths.chat_workspace_dir(&child.thread_id).is_dir());
+    let child_turn = send(&e, &child.thread_id, "codex", "follow-up", false).await;
+    assert_eq!(child_turn.context_mode, ContextExecutionMode::NativeResume);
+
+    // 3. Cleanup deletes standalone scratch directories.
+    let parent_dir = e.paths.chat_workspace_dir(id);
+    let child_dir = e.paths.chat_workspace_dir(&child.thread_id);
+    e.delete_thread(id).await.unwrap();
+    e.delete_thread(&child.thread_id).await.unwrap();
+    assert!(!parent_dir.exists());
+    assert!(!child_dir.exists());
     e.shutdown().await;
 }

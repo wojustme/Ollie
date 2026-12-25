@@ -11,6 +11,7 @@ pub(super) enum TurnRole {
     Writer {
         binding: SessionBinding,
         reviewer: Option<&'static str>,
+        capture_snapshots: bool,
     },
     // Keep the isolated working directory alive until the CLI exits.
     Reviewer {
@@ -44,7 +45,10 @@ impl OllieEngine {
         self.refresh_power();
         let mut lease = self.scheduler.acquire(&input.thread_id).await?;
         let mut thread = self.store.get_thread(&input.thread_id)?;
-        let project = self.store.get_project(&thread.project_id)?;
+        let project = match thread.project_id.as_deref() {
+            Some(pid) => Some(self.store.get_project(pid)?),
+            None => None,
+        };
 
         let agent_id = input
             .agent_id
@@ -78,7 +82,7 @@ impl OllieEngine {
         let execution_mode = input
             .execution_mode
             .unwrap_or(thread.execution_mode)
-            .clamp_to_ceiling(project.max_execution_mode);
+            .clamp_to_ceiling(project.as_ref().and_then(|p| p.max_execution_mode));
 
         // Persist updated active agent/model/effort/speed/mode selection on the thread.
         if agent_id != thread.active_agent_id
@@ -101,7 +105,7 @@ impl OllieEngine {
         }
 
         lease.check()?;
-        let (workspace_dir, wt_path_update, wt_branch_update) =
+        let (workspace_dir, wt_path_update, wt_branch_update) = if let Some(ref proj) = project {
             if let Some(path) = thread.worktree_path.as_ref() {
                 let branch = thread
                     .worktree_branch
@@ -110,18 +114,18 @@ impl OllieEngine {
                 if branch != WorktreeEngine::thread_branch(&thread.thread_id) {
                     return Err(OllieError::Git("incorrect worktree for this thread".into()));
                 }
-                ollie_workspace::validate_worktree(&project.repo_root_path, path, branch)
+                ollie_workspace::validate_worktree(&proj.repo_root_path, path, branch)
                     .await
                     .map_err(|e| OllieError::Git(e.to_string()))?;
                 (PathBuf::from(path), None, None)
             } else {
                 let prepared = WorktreeEngine::ensure_thread_worktree(
-                    &project.repo_root_path,
+                    &proj.repo_root_path,
                     self.paths.worktrees_dir(),
-                    &project.project_id,
+                    &proj.project_id,
                     &thread.thread_id,
-                    project.worktree_policy,
-                    project.default_branch.as_deref(),
+                    proj.worktree_policy,
+                    proj.default_branch.as_deref(),
                 )
                 .await
                 .map_err(|e| OllieError::Git(e.to_string()))?;
@@ -134,13 +138,18 @@ impl OllieEngine {
                     binding,
                     prepared.is_isolated.then_some(prepared.branch),
                 )
-            };
+            }
+        } else {
+            let dir = self.paths.chat_workspace_dir(&thread.thread_id);
+            fs::create_dir_all(&dir)?;
+            (dir, None, None)
+        };
         lease.lock_workspace(&workspace_dir)?;
         let turn_id = new_id("turn");
         let plan = SessionPlan::prepare(
             &self.store,
             &thread,
-            &project,
+            project.as_ref(),
             &agent_id,
             &workspace_dir,
             &turn_id,
@@ -168,18 +177,26 @@ impl OllieEngine {
         }
 
         // A known Git workspace must remain recoverable before we let a CLI edit it.
+        // Standalone (project-less) direct chats do not track Git snapshots.
         let seq = self.store.next_turn_seq(&thread.thread_id)?;
-        let pre_snapshot_ref =
-            capture_snapshot(&workspace_dir, &thread.thread_id, seq, SnapshotPhase::Pre)
-                .await
-                .map_err(|err| {
-                    OllieError::Git(format!("Cannot create pre-turn snapshot: {err}"))
-                })?;
-        if project.is_git_repo && pre_snapshot_ref.is_none() {
-            return Err(OllieError::Git(
-                "Git workspace unavailable. Restore the repository before starting a turn.".into(),
-            ));
-        }
+        let capture_snapshots = project.is_some();
+        let pre_snapshot_ref = if let Some(ref proj) = project {
+            let snapshot =
+                capture_snapshot(&workspace_dir, &thread.thread_id, seq, SnapshotPhase::Pre)
+                    .await
+                    .map_err(|err| {
+                        OllieError::Git(format!("Cannot create pre-turn snapshot: {err}"))
+                    })?;
+            if proj.is_git_repo && snapshot.is_none() {
+                return Err(OllieError::Git(
+                    "Git workspace unavailable. Restore the repository before starting a turn."
+                        .into(),
+                ));
+            }
+            snapshot
+        } else {
+            None
+        };
 
         lease.check()?;
         let turn = TurnRecord {
@@ -260,7 +277,11 @@ impl OllieEngine {
                 .execute_turn_task(
                     turn_for_task,
                     request,
-                    TurnRole::Writer { binding, reviewer },
+                    TurnRole::Writer {
+                        binding,
+                        reviewer,
+                        capture_snapshots,
+                    },
                     lease,
                 )
                 .await;
@@ -298,9 +319,13 @@ impl OllieEngine {
         let turn_id = turn.turn_id.clone();
         let agent_id = turn.agent_id.clone();
 
-        let (binding, reviewer) = match &mut role {
-            TurnRole::Writer { binding, reviewer } => (Some(binding), *reviewer),
-            TurnRole::Reviewer { .. } => (None, None),
+        let (binding, reviewer, capture_snapshots) = match &mut role {
+            TurnRole::Writer {
+                binding,
+                reviewer,
+                capture_snapshots,
+            } => (Some(binding), *reviewer, *capture_snapshots),
+            TurnRole::Reviewer { .. } => (None, None, false),
         };
         let is_review = binding.is_none();
         let (permission_gate, question_gate): (Arc<dyn PermissionGate>, Arc<dyn QuestionGate>) =
@@ -386,8 +411,8 @@ impl OllieEngine {
             turn.steering_notes = latest_turn.steering_notes;
         }
 
-        // Capture post-turn Git snapshot.
-        let post_snapshot_ref = if is_review {
+        // Capture post-turn Git snapshot (skipped for reviews and standalone direct chats).
+        let post_snapshot_ref = if is_review || !capture_snapshots {
             None
         } else {
             match capture_snapshot(&workspace_dir, &thread_id, turn.seq, SnapshotPhase::Post).await

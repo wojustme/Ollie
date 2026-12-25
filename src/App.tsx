@@ -90,13 +90,13 @@ export const App: React.FC = () => {
       } else if (lower === "n" && !ev.shiftKey) {
         ev.preventDefault();
         const s = getState();
-        const projId =
-          s.threads.find((th) => th.threadId === s.activeThreadId)?.projectId ??
-          s.projects[0]?.projectId;
-        if (projId) {
-          void storeActions.createThread({ projectId: projId });
+        const activeThread = s.threads.find(
+          (th) => th.threadId === s.activeThreadId
+        );
+        if (activeThread?.projectId) {
+          void storeActions.createThread({ projectId: activeThread.projectId });
         } else {
-          storeActions.openModal("project", null);
+          void storeActions.createThread({ projectId: null });
         }
       }
     };

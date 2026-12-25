@@ -93,19 +93,7 @@ impl OllieStore {
 
     pub fn get_settings(&self) -> OllieResult<AppSettings> {
         let conn = self.conn.lock();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value_json FROM settings WHERE key = ?1",
-                params![SETTINGS_KEY],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(storage_err)?;
-
-        match raw {
-            Some(json) => Ok(serde_json::from_str(&json)?),
-            None => Ok(AppSettings::default()),
-        }
+        get_settings_tx(&conn)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> OllieResult<AppSettings> {
@@ -308,10 +296,13 @@ impl OllieStore {
     }
 
     pub fn delete_project(&self, project_id: &str) -> OllieResult<()> {
+        if project_id.trim().is_empty() {
+            return Err(OllieError::NotFound(format!("project {project_id}")));
+        }
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
         tx.execute(
-            "DELETE FROM search_index WHERE project_id = ?1",
+            "DELETE FROM search_index WHERE project_id = ?1 AND project_id != ''",
             params![project_id],
         )
         .map_err(storage_err)?;
@@ -335,46 +326,96 @@ impl OllieStore {
     pub fn create_thread(&self, input: CreateThreadInput) -> OllieResult<ThreadRecord> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
-        let project = get_project_tx(&tx, &input.project_id)?;
-
+        let normalized_project_id = clean_opt_string(input.project_id);
         let now = now_rfc3339();
-        let execution_mode = input
-            .execution_mode
-            .unwrap_or(project.default_execution_mode)
-            .clamp_to_ceiling(project.max_execution_mode);
 
-        let use_defaults = input.agent_id.as_deref().is_none_or(|id| id.trim().is_empty() || id.trim() == project.default_agent_id);
-        let record = ThreadRecord {
-            thread_id: new_id("thr"),
-            project_id: project.project_id.clone(),
-            title: input
-                .title
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "New Thread".to_string()),
-            status: ThreadStatus::Idle,
-            active_agent_id: input
-                .agent_id
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| project.default_agent_id.clone()),
-            active_model_id: clean_opt_string(input.model_id).or_else(|| project.default_model_id.clone().filter(|_| use_defaults)),
-            reasoning_effort: clean_opt_string(input.reasoning_effort)
-                .or_else(|| project.default_reasoning_effort.clone().filter(|_| use_defaults)),
-            inference_speed: clean_opt_string(input.inference_speed)
-                .or_else(|| project.default_inference_speed.clone().filter(|_| use_defaults)),
-            execution_mode,
-            native_session_id: None,
-            native_session_agent_id: None,
-            history_epoch: 0,
-            pinned: false,
-            archived: false,
-            worktree_path: None,
-            worktree_branch: None,
-            total_input_tokens: 0,
-            total_output_tokens: 0,
-            created_at: now.clone(),
-            updated_at: now,
+        let record = if let Some(pid) = normalized_project_id {
+            let project = get_project_tx(&tx, &pid)?;
+            let execution_mode = input
+                .execution_mode
+                .unwrap_or(project.default_execution_mode)
+                .clamp_to_ceiling(project.max_execution_mode);
+
+            let use_defaults = input.agent_id.as_deref().is_none_or(|id| {
+                id.trim().is_empty() || id.trim() == project.default_agent_id
+            });
+            ThreadRecord {
+                thread_id: new_id("thr"),
+                project_id: Some(project.project_id.clone()),
+                title: input
+                    .title
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "New Thread".to_string()),
+                status: ThreadStatus::Idle,
+                active_agent_id: input
+                    .agent_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| project.default_agent_id.clone()),
+                active_model_id: clean_opt_string(input.model_id)
+                    .or_else(|| project.default_model_id.clone().filter(|_| use_defaults)),
+                reasoning_effort: clean_opt_string(input.reasoning_effort).or_else(|| {
+                    project
+                        .default_reasoning_effort
+                        .clone()
+                        .filter(|_| use_defaults)
+                }),
+                inference_speed: clean_opt_string(input.inference_speed).or_else(|| {
+                    project
+                        .default_inference_speed
+                        .clone()
+                        .filter(|_| use_defaults)
+                }),
+                execution_mode,
+                native_session_id: None,
+                native_session_agent_id: None,
+                history_epoch: 0,
+                pinned: false,
+                archived: false,
+                worktree_path: None,
+                worktree_branch: None,
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                created_at: now.clone(),
+                updated_at: now,
+            }
+        } else {
+            let settings = get_settings_tx(&tx)?;
+            let fallback_agent = clean_opt_string(Some(settings.default_agent_id))
+                .unwrap_or_else(|| "codex".to_string());
+            ThreadRecord {
+                thread_id: new_id("thr"),
+                project_id: None,
+                title: input
+                    .title
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "New Chat".to_string()),
+                status: ThreadStatus::Idle,
+                active_agent_id: input
+                    .agent_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(fallback_agent),
+                active_model_id: clean_opt_string(input.model_id),
+                reasoning_effort: clean_opt_string(input.reasoning_effort),
+                inference_speed: clean_opt_string(input.inference_speed),
+                execution_mode: input
+                    .execution_mode
+                    .unwrap_or(AgentExecutionMode::Supervised),
+                native_session_id: None,
+                native_session_agent_id: None,
+                history_epoch: 0,
+                pinned: false,
+                archived: false,
+                worktree_path: None,
+                worktree_branch: None,
+                total_input_tokens: 0,
+                total_output_tokens: 0,
+                created_at: now.clone(),
+                updated_at: now,
+            }
         };
 
         insert_thread_tx(&tx, &record)?;
@@ -460,8 +501,12 @@ impl OllieStore {
             thread.inference_speed = clean_opt_string(speed_opt);
         }
         if let Some(mode) = input.execution_mode {
-            let project = get_project_tx(&tx, &thread.project_id)?;
-            thread.execution_mode = mode.clamp_to_ceiling(project.max_execution_mode);
+            let ceiling = if let Some(ref pid) = thread.project_id {
+                get_project_tx(&tx, pid)?.max_execution_mode
+            } else {
+                None
+            };
+            thread.execution_mode = mode.clamp_to_ceiling(ceiling);
         }
         if let Some(pinned) = input.pinned {
             thread.pinned = pinned;
@@ -596,13 +641,21 @@ impl OllieStore {
         // Keep sibling branches identifiable, even if the same turn is forked
         // twice. Choose the label inside the insert transaction.
         let base = format!("{} (Fork #{max_copied_seq})", source.title);
-        let titles = tx
-            .prepare("SELECT title FROM threads WHERE project_id=?1 AND instr(title, ?2)=1")
-            .map_err(storage_err)?
-            .query_map(params![source.project_id, base], |row| row.get::<_, String>(0))
-            .map_err(storage_err)?
-            .collect::<Result<HashSet<_>, _>>()
-            .map_err(storage_err)?;
+        let titles: HashSet<String> = if let Some(ref pid) = source.project_id {
+            tx.prepare("SELECT title FROM threads WHERE project_id = ?1 AND instr(title, ?2) = 1")
+                .map_err(storage_err)?
+                .query_map(params![pid, base], |row| row.get::<_, String>(0))
+                .map_err(storage_err)?
+                .collect::<Result<HashSet<_>, _>>()
+                .map_err(storage_err)?
+        } else {
+            tx.prepare("SELECT title FROM threads WHERE project_id IS NULL AND instr(title, ?1) = 1")
+                .map_err(storage_err)?
+                .query_map(params![base], |row| row.get::<_, String>(0))
+                .map_err(storage_err)?
+                .collect::<Result<HashSet<_>, _>>()
+                .map_err(storage_err)?
+        };
         let mut title = base.clone();
         let mut copy = 2;
         while titles.contains(&title) {
@@ -651,12 +704,13 @@ impl OllieStore {
              FROM turns WHERE thread_id=?2 AND seq<=?3",
             params![forked.thread_id,thread_id,max_copied_seq],
         ).map_err(storage_err)?;
+        let fts_project_id = forked.project_id.as_deref().unwrap_or("");
         tx.execute(
             "INSERT INTO search_index (thread_id,turn_id,project_id,title,body)
              SELECT thread_id,turn_id,?2,?3,prompt||char(10)||
                 COALESCE((SELECT group_concat(value,char(10)) FROM json_each(turns.steering_notes_json)),'')
                 ||char(10)||assistant_text FROM turns WHERE thread_id=?1",
-            params![forked.thread_id,forked.project_id,forked.title],
+            params![forked.thread_id, fts_project_id, forked.title],
         ).map_err(storage_err)?;
 
         // Copy checkpoints within the forked turn range.
@@ -1470,7 +1524,9 @@ impl OllieStore {
                 .query_map(params![fts_query, max_hits as i64], |row| {
                     let thread_id: String = row.get(0)?;
                     let thread_title: String = row.get(1)?;
-                    let project_id: String = row.get(2)?;
+                    let project_id: Option<String> = row
+                        .get::<_, Option<String>>(2)?
+                        .filter(|s| !s.is_empty());
                     let turn_id: Option<String> = row.get(3)?;
                     let turn_seq: Option<i64> = row.get(4)?;
                     let body_snip: String = row.get(5)?;
@@ -1529,7 +1585,9 @@ impl OllieStore {
                 .query_map(params![like_pattern, remaining * 2], |row| {
                     let thread_id: String = row.get(0)?;
                     let thread_title: String = row.get(1)?;
-                    let project_id: String = row.get(2)?;
+                    let project_id: Option<String> = row
+                        .get::<_, Option<String>>(2)?
+                        .filter(|s| !s.is_empty());
                     let turn_id: String = row.get(3)?;
                     let turn_seq: i64 = row.get(4)?;
                     let prompt: String = row.get(5)?;
@@ -1576,7 +1634,9 @@ impl OllieStore {
                     .query_map(params![like_pattern, remaining * 2], |row| {
                         let thread_id: String = row.get(0)?;
                         let thread_title: String = row.get(1)?;
-                        let project_id: String = row.get(2)?;
+                        let project_id: Option<String> = row
+                            .get::<_, Option<String>>(2)?
+                            .filter(|s| !s.is_empty());
                         let updated_at: String = row.get(3)?;
                         Ok(SearchHit {
                             thread_id,
@@ -1610,6 +1670,22 @@ impl OllieStore {
 // =============================================================================
 // Internal DB helpers & row mappers
 // =============================================================================
+
+fn get_settings_tx(conn: &Connection) -> OllieResult<AppSettings> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![SETTINGS_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?;
+
+    match raw {
+        Some(json) => Ok(serde_json::from_str(&json)?),
+        None => Ok(AppSettings::default()),
+    }
+}
 
 fn get_project_tx(conn: &Connection, project_id: &str) -> OllieResult<ProjectRecord> {
     conn.query_row(
@@ -1837,7 +1913,11 @@ fn upsert_thread_search_index(tx: &Transaction<'_>, thread: &ThreadRecord) -> Ol
     tx.execute(
         "INSERT INTO search_index (thread_id, turn_id, project_id, title, body)
          VALUES (?1, '', ?2, ?3, '')",
-        params![thread.thread_id, thread.project_id, thread.title],
+        params![
+            thread.thread_id,
+            thread.project_id.as_deref().unwrap_or(""),
+            thread.title
+        ],
     )
     .map_err(storage_err)?;
     Ok(())
@@ -1885,7 +1965,7 @@ fn upsert_turn_search_index(
         params![
             thread.thread_id,
             turn.turn_id,
-            thread.project_id,
+            thread.project_id.as_deref().unwrap_or(""),
             thread.title,
             body
         ],
@@ -1989,7 +2069,9 @@ fn map_thread_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
     let mode_str: String = row.get(7)?;
     Ok(ThreadRecord {
         thread_id: row.get(0)?,
-        project_id: row.get(1)?,
+        project_id: row
+            .get::<_, Option<String>>(1)?
+            .filter(|s| !s.is_empty()),
         title: row.get(2)?,
         status: thread_status_from_str(&status_str),
         active_agent_id: row.get(4)?,
@@ -2423,7 +2505,7 @@ mod tests {
 
         let thread = store
             .create_thread(CreateThreadInput {
-                project_id: proj.project_id.clone(),
+                project_id: Some(proj.project_id.clone()),
                 title: Some("Refactor Storage".to_string()),
                 execution_mode: Some(AgentExecutionMode::Auto), // clamped to AcceptEdits
                 ..Default::default()
@@ -2511,7 +2593,7 @@ mod tests {
         let proj = sample_project(&store);
         let thread = store
             .create_thread(CreateThreadInput {
-                project_id: proj.project_id.clone(),
+                project_id: Some(proj.project_id.clone()),
                 title: Some("Approvals Test".to_string()),
                 ..Default::default()
             })
@@ -2638,7 +2720,7 @@ mod tests {
 
         let t1 = store
             .create_thread(CreateThreadInput {
-                project_id: proj.project_id.clone(),
+                project_id: Some(proj.project_id.clone()),
                 title: Some("修复数据库连接池泄漏问题".to_string()),
                 ..Default::default()
             })
@@ -2692,7 +2774,7 @@ mod tests {
 
             let t1 = store
                 .create_thread(CreateThreadInput {
-                    project_id: proj.project_id.clone(),
+                    project_id: Some(proj.project_id.clone()),
                     title: Some("AlphaOldTitle".to_string()),
                     ..Default::default()
                 })
@@ -2722,7 +2804,7 @@ mod tests {
             // Create archived thread
             let t2 = store
                 .create_thread(CreateThreadInput {
-                    project_id: proj.project_id.clone(),
+                    project_id: Some(proj.project_id.clone()),
                     title: Some("Archived Thread".to_string()),
                     ..Default::default()
                 })
@@ -2795,5 +2877,129 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".legacy-"))
             .collect();
         assert_eq!(backups.len(), 1);
+    }
+
+    #[test]
+    fn standalone_direct_chat_crud_fork_search_and_project_delete_isolation() {
+        let store = OllieStore::open_in_memory().unwrap();
+
+        // Configure custom default agent in settings; standalone threads should inherit it.
+        let mut settings = store.get_settings().unwrap();
+        settings.default_agent_id = "claude".to_string();
+        store.save_settings(&settings).unwrap();
+
+        // 1. Create standalone chat with project_id: None and blank project_id: Some("   ").
+        let chat1 = store
+            .create_thread(CreateThreadInput {
+                project_id: None,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(chat1.project_id, None);
+        assert_eq!(chat1.title, "New Chat");
+        assert_eq!(chat1.active_agent_id, "claude");
+        assert_eq!(chat1.execution_mode, AgentExecutionMode::Supervised);
+
+        let chat2 = store
+            .create_thread(CreateThreadInput {
+                project_id: Some("   ".to_string()),
+                title: Some("纯单聊架构探讨".to_string()),
+                agent_id: Some("codex".to_string()),
+                execution_mode: Some(AgentExecutionMode::Auto),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(chat2.project_id, None);
+        assert_eq!(chat2.title, "纯单聊架构探讨");
+        assert_eq!(chat2.active_agent_id, "codex");
+        assert_eq!(chat2.execution_mode, AgentExecutionMode::Auto);
+
+        // Also create a real project and a project-scoped thread alongside standalone chats.
+        let proj = sample_project(&store);
+        let proj_thread = store
+            .create_thread(CreateThreadInput {
+                project_id: Some(proj.project_id.clone()),
+                title: Some("Project Thread".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(proj_thread.project_id.as_deref(), Some(proj.project_id.as_str()));
+
+        // 2. list_threads(None, ...) includes both standalone & project threads;
+        //    list_threads(Some(pid), ...) includes ONLY that project's threads.
+        let all_threads = store.list_threads(None, false).unwrap();
+        assert_eq!(all_threads.len(), 3);
+        let proj_only = store.list_threads(Some(&proj.project_id), false).unwrap();
+        assert_eq!(proj_only.len(), 1);
+        assert_eq!(proj_only[0].thread_id, proj_thread.thread_id);
+
+        // 3. update_thread works without project ceiling clamping and reindexes title in FTS5.
+        let updated_chat1 = store
+            .update_thread(UpdateThreadInput {
+                thread_id: chat1.thread_id.clone(),
+                title: Some("Standalone Quantum Notes".to_string()),
+                execution_mode: Some(AgentExecutionMode::Auto),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated_chat1.project_id, None);
+        assert_eq!(updated_chat1.execution_mode, AgentExecutionMode::Auto);
+        assert_eq!(updated_chat1.title, "Standalone Quantum Notes");
+
+        // Add turns to standalone chat and project thread.
+        store
+            .create_turn(&sample_turn(
+                &chat1.thread_id,
+                1,
+                "Explain entanglement_token_alpha",
+                "Quantum entanglement answer with 量子纠缠细节",
+            ))
+            .unwrap();
+        store
+            .create_turn(&sample_turn(
+                &proj_thread.thread_id,
+                1,
+                "Project prompt project_token_beta",
+                "Project response",
+            ))
+            .unwrap();
+
+        // 4. fork_thread preserves project_id = None and deduplicates sibling titles where project_id IS NULL.
+        let fork1 = store.fork_thread(&chat1.thread_id, Some(1)).unwrap();
+        assert_eq!(fork1.project_id, None);
+        assert_eq!(fork1.title, "Standalone Quantum Notes (Fork #1)");
+        assert_eq!(store.list_turns(&fork1.thread_id).unwrap().len(), 1);
+
+        let fork2 = store.fork_thread(&chat1.thread_id, Some(1)).unwrap();
+        assert_eq!(fork2.project_id, None);
+        assert_eq!(fork2.title, "Standalone Quantum Notes (Fork #1) · 2");
+
+        // 5. search_threads returns project_id = None for standalone hits (both FTS5 and CJK LIKE fallback).
+        let fts_hits = store.search_threads("entanglement_token_alpha", 10).unwrap();
+        assert!(!fts_hits.is_empty());
+        assert!(fts_hits.iter().all(|h| h.project_id.is_none()));
+
+        let cjk_hits = store.search_threads("量子纠缠细节", 10).unwrap();
+        assert!(!cjk_hits.is_empty());
+        assert!(cjk_hits.iter().all(|h| h.project_id.is_none()));
+
+        let title_hits = store.search_threads("纯单聊架构", 10).unwrap();
+        assert!(!title_hits.is_empty());
+        assert_eq!(title_hits[0].thread_id, chat2.thread_id);
+        assert_eq!(title_hits[0].project_id, None);
+
+        // 6. Deleting the project (or trying to delete empty project_id) MUST NOT touch standalone threads or their search_index!
+        assert!(store.delete_project("").is_err());
+        store.delete_project(&proj.project_id).unwrap();
+
+        assert!(store.get_thread(&proj_thread.thread_id).is_err());
+        assert!(store.search_threads("project_token_beta", 10).unwrap().is_empty());
+
+        // Standalone threads and their search hits remain completely intact!
+        let remaining = store.list_threads(None, true).unwrap();
+        assert_eq!(remaining.len(), 4); // chat1, chat2, fork1, fork2
+        assert!(remaining.iter().all(|t| t.project_id.is_none()));
+        assert!(!store.search_threads("entanglement_token_alpha", 10).unwrap().is_empty());
+        assert!(!store.search_threads("Standalone Quantum Notes", 10).unwrap().is_empty());
     }
 }

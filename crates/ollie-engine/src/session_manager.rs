@@ -29,12 +29,13 @@ impl SessionPlan {
     pub fn prepare(
         store: &OllieStore,
         thread: &ThreadRecord,
-        project: &ProjectRecord,
+        project: Option<&ProjectRecord>,
         agent: &str,
         workspace: &Path,
         turn_id: &str,
     ) -> OllieResult<Self> {
         let root = workspace.canonicalize()?.to_string_lossy().into_owned();
+        let instructions = project.and_then(|p| p.system_prompt.clone());
         let gap_limit = if matches!(agent, "codex" | "antigravity") {
             MAX_HANDOFF_GAP
         } else {
@@ -42,7 +43,7 @@ impl SessionPlan {
         };
         let previous = store
             .session_cursor(&thread.thread_id, Some(agent), gap_limit)?
-            .filter(|(b, _)| b.workspace_root == root && b.instructions == project.system_prompt);
+            .filter(|(b, _)| b.workspace_root == root && b.instructions == instructions);
         let account = choose_account(store, agent, previous.as_ref().map(|(b, _)| b))?;
         let account_id = account.as_ref().map(|a| a.account_id.clone());
         let previous = previous.filter(|(b, _)| b.account_id == account_id);
@@ -67,10 +68,7 @@ impl SessionPlan {
             }
             (Some(binding.session_id), blocks)
         } else {
-            (
-                None,
-                replay(store, thread, project.system_prompt.clone(), None)?,
-            )
+            (None, replay(store, thread, instructions.clone(), None)?)
         };
         Ok(Self {
             handoff,
@@ -85,7 +83,7 @@ impl SessionPlan {
                 account_id,
                 workspace_root: root,
                 epoch: thread.history_epoch,
-                instructions: project.system_prompt.clone(),
+                instructions,
             },
         })
     }

@@ -52,7 +52,7 @@ impl Live {
             .unwrap();
         let id = engine
             .create_thread(CreateThreadInput {
-                project_id: project.project_id,
+                project_id: Some(project.project_id),
                 ..Default::default()
             })
             .unwrap()

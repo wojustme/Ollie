@@ -17,49 +17,70 @@ impl OllieEngine {
         self.refresh_power();
         let mut lease = self.scheduler.acquire(thread_id).await?;
         let parent = self.store.get_thread(thread_id)?;
-        let project = self.store.get_project(&parent.project_id)?;
+        let project = match parent.project_id.as_deref() {
+            Some(pid) => Some(self.store.get_project(pid)?),
+            None => None,
+        };
         let tip = self.store.next_turn_seq(thread_id)? - 1;
         let seq = through_seq.unwrap_or(tip);
         if !(0..=tip).contains(&seq) {
             return Err(OllieError::InvalidInput("Invalid fork point".into()));
         }
-        let source = parent
-            .worktree_path
-            .as_deref()
-            .unwrap_or(&project.repo_root_path);
-        lease.lock_workspace(Path::new(source))?;
-        if parent.worktree_path.is_some() {
-            let branch = WorktreeEngine::thread_branch(thread_id);
-            if parent.worktree_branch.as_ref() != Some(&branch) {
-                return Err(OllieError::Git("Mismatched parent worktree".into()));
+        let (source, seed) = if let Some(ref proj) = project {
+            let source_path = PathBuf::from(
+                parent
+                    .worktree_path
+                    .as_deref()
+                    .unwrap_or(&proj.repo_root_path),
+            );
+            lease.lock_workspace(&source_path)?;
+            if parent.worktree_path.is_some() {
+                let branch = WorktreeEngine::thread_branch(thread_id);
+                if parent.worktree_branch.as_ref() != Some(&branch) {
+                    return Err(OllieError::Git("Mismatched parent worktree".into()));
+                }
+                validate_worktree(&proj.repo_root_path, &source_path, &branch)
+                    .await
+                    .map_err(git_err)?;
             }
-            validate_worktree(&project.repo_root_path, source, &branch)
-                .await
-                .map_err(git_err)?;
-        }
-        let isolated =
-            project.worktree_policy == WorktreePolicy::IsolatedWorktree && project.is_git_repo;
-        if isolated && !is_git_repo(&project.repo_root_path).await {
-            return Err(OllieError::Git("Parent Git repository unavailable".into()));
-        }
-        // An unborn repository has no base commit for a linked checkout.
-        let seed = isolated
-            && seq > 0
-            && ollie_workspace::current_head_sha(&project.repo_root_path)
-                .await
-                .map_err(git_err)?
-                .is_some();
+            let isolated =
+                proj.worktree_policy == WorktreePolicy::IsolatedWorktree && proj.is_git_repo;
+            if isolated && !is_git_repo(&proj.repo_root_path).await {
+                return Err(OllieError::Git("Parent Git repository unavailable".into()));
+            }
+            // An unborn repository has no base commit for a linked checkout.
+            let seed = isolated
+                && seq > 0
+                && ollie_workspace::current_head_sha(&proj.repo_root_path)
+                    .await
+                    .map_err(git_err)?
+                    .is_some();
+            (source_path, seed)
+        } else {
+            let source_path = self.paths.chat_workspace_dir(&parent.thread_id);
+            fs::create_dir_all(&source_path)?;
+            lease.lock_workspace(&source_path)?;
+            (source_path, false)
+        };
         let store = self.store.clone();
         let id = thread_id.to_string();
         let mut child = tokio::task::spawn_blocking(move || store.fork_thread(&id, Some(seq)))
             .await
             .map_err(|e| OllieError::Storage(e.to_string()))??;
         let _child_lease = self.scheduler.exclusive(&child.thread_id)?;
-        if seed {
-            if let Err(err) = self.seed_fork(&project, thread_id, &mut child, seq).await {
-                self.cleanup_thread_workspace(&project, &child).await;
-                self.store.delete_thread(&child.thread_id)?;
-                return Err(err);
+        if let Some(ref proj) = project {
+            if seed {
+                if let Err(err) = self.seed_fork(proj, thread_id, &mut child, seq).await {
+                    self.cleanup_thread_workspace(proj, &child).await;
+                    self.store.delete_thread(&child.thread_id)?;
+                    return Err(err);
+                }
+            }
+        } else {
+            let child_dir = self.paths.chat_workspace_dir(&child.thread_id);
+            if let Err(err) = fs::create_dir_all(&child_dir) {
+                let _ = self.store.delete_thread(&child.thread_id);
+                return Err(err.into());
             }
         }
         // Native fork clones the entire remote conversation. Historical
@@ -68,7 +89,10 @@ impl OllieEngine {
             && seq > 0
             && matches!(parent.active_agent_id.as_str(), "codex" | "antigravity")
         {
-            match self.bind_fork(&project, &parent, &child, source, seq).await {
+            match self
+                .bind_fork(project.as_ref(), &parent, &child, &source, seq)
+                .await
+            {
                 Ok(Some(bound)) => child = bound,
                 Ok(None) => {}
                 Err(err) => {
@@ -86,10 +110,10 @@ impl OllieEngine {
 
     async fn bind_fork(
         &self,
-        project: &ProjectRecord,
+        project: Option<&ProjectRecord>,
         parent: &ThreadRecord,
         child: &ThreadRecord,
-        source: &str,
+        source: &Path,
         seq: i64,
     ) -> OllieResult<Option<ThreadRecord>> {
         let Some((mut binding, gap)) = self.store.session_cursor(
@@ -100,6 +124,7 @@ impl OllieEngine {
         else {
             return Ok(None);
         };
+        let instructions = project.and_then(|p| p.system_prompt.clone());
         // Review sessions do not advance the writer's remote conversation. Only
         // skip trailing reviews, never a later write by either agent. Bind the
         // copied writer so the child's first prompt receives the missing reviews.
@@ -108,8 +133,8 @@ impl OllieEngine {
             || parent.native_session_agent_id.as_deref() != Some(binding.agent_id.as_str())
             || (gap > 0
                 && self.store.writer_at_or_before(&parent.thread_id, seq)? != Some(writer_seq))
-            || binding.instructions != project.system_prompt
-            || Path::new(&binding.workspace_root) != Path::new(source).canonicalize()?
+            || binding.instructions != instructions
+            || Path::new(&binding.workspace_root) != source.canonicalize()?
         {
             return Ok(None);
         }
@@ -117,12 +142,19 @@ impl OllieEngine {
         if binding.account_id.as_deref() != account.as_ref().map(|a| a.account_id.as_str()) {
             return Ok(None);
         }
-        let workspace = Path::new(
-            child
-                .worktree_path
-                .as_deref()
-                .unwrap_or(&project.repo_root_path),
-        )
+        let workspace = match project {
+            Some(proj) => PathBuf::from(
+                child
+                    .worktree_path
+                    .as_deref()
+                    .unwrap_or(&proj.repo_root_path),
+            ),
+            None => {
+                let dir = self.paths.chat_workspace_dir(&child.thread_id);
+                fs::create_dir_all(&dir)?;
+                dir
+            }
+        }
         .canonicalize()?;
         let copied = self.store.turn_at(&child.thread_id, writer_seq)?;
         let mut request = AgentTurnRequest::new(
@@ -135,7 +167,7 @@ impl OllieEngine {
         request.native_session_id = Some(binding.session_id.clone());
         request.execution_mode = child
             .execution_mode
-            .clamp_to_ceiling(project.max_execution_mode);
+            .clamp_to_ceiling(project.and_then(|p| p.max_execution_mode));
         request.mcp_servers = self.resolve_turn_mcp_servers(request.execution_mode);
         request.model_id = child.active_model_id.clone();
         request.reasoning_effort = child.reasoning_effort.clone();

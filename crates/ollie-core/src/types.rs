@@ -172,7 +172,7 @@ pub enum ThreadStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadRecord {
     pub thread_id: String,
-    pub project_id: String,
+    pub project_id: Option<String>,
     pub title: String,
     pub status: ThreadStatus,
     pub active_agent_id: String,
@@ -197,7 +197,8 @@ pub struct ThreadRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateThreadInput {
-    pub project_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub title: Option<String>,
     pub agent_id: Option<String>,
     pub model_id: Option<String>,
@@ -576,7 +577,7 @@ pub struct LandWorktreeResult {
 pub struct SearchHit {
     pub thread_id: String,
     pub thread_title: String,
-    pub project_id: String,
+    pub project_id: Option<String>,
     pub turn_id: Option<String>,
     pub turn_seq: Option<i64>,
     pub snippet: String,
@@ -925,4 +926,32 @@ fn browser_use_mcp_and_doctor_types_use_camel_case_and_defaults() {
     assert_eq!(doctor_json["profileDir"], "/Users/test/.ollie/browser/profile");
     let roundtrip: BrowserDoctorStatus = serde_json::from_value(doctor_json).unwrap();
     assert_eq!(roundtrip, doctor);
+}
+
+#[test]
+fn projectless_direct_chat_types_serialize_nullable_project_id() {
+    let omitted: CreateThreadInput = serde_json::from_str(r#"{"title":"Quick Chat"}"#).unwrap();
+    assert_eq!(omitted.project_id, None);
+    assert_eq!(omitted.title.as_deref(), Some("Quick Chat"));
+
+    let explicit_null: CreateThreadInput =
+        serde_json::from_str(r#"{"projectId":null,"agentId":"claude"}"#).unwrap();
+    assert_eq!(explicit_null.project_id, None);
+    assert_eq!(explicit_null.agent_id.as_deref(), Some("claude"));
+
+    let with_project: CreateThreadInput =
+        serde_json::from_str(r#"{"projectId":"proj_123"}"#).unwrap();
+    assert_eq!(with_project.project_id.as_deref(), Some("proj_123"));
+
+    let hit = SearchHit {
+        thread_id: "thr_1".into(),
+        thread_title: "New Chat".into(),
+        project_id: None,
+        turn_id: None,
+        turn_seq: None,
+        snippet: "hello".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let hit_json = serde_json::to_value(&hit).unwrap();
+    assert!(hit_json["projectId"].is_null());
 }

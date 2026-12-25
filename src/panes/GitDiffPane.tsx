@@ -6,6 +6,7 @@ import {
   RotateCcw,
   GitMerge,
   FileDiff,
+  MessageSquare,
   CheckCircle2,
   X,
 } from "lucide-react";
@@ -100,10 +101,20 @@ export const GitDiffPane: React.FC = () => {
   const lastSnapshot = useStoreSelector((s) =>
     s.activeThreadId ? s.turnsByThread[s.activeThreadId]?.at(-1)?.postSnapshotRef : null
   );
+  const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
+  const hasProject = !!thread && thread.projectId !== null;
+  const project =
+    thread && thread.projectId
+      ? projects.find((p) => p.projectId === thread.projectId) ?? null
+      : null;
+
   const [snapshotSeqs, setSnapshotSeqs] = useState<number[]>([]);
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
-    if (!activeThreadId) return;
+    if (!activeThreadId || !hasProject) {
+      setSnapshotSeqs([]);
+      return;
+    }
     let live = true;
     void cmd.listSnapshotSeqs(activeThreadId).then((seqs) => {
       if (live) setSnapshotSeqs(seqs.reverse());
@@ -111,7 +122,7 @@ export const GitDiffPane: React.FC = () => {
       if (live) pushToast(String(err), "error");
     });
     return () => { live = false; };
-  }, [activeThreadId, lastSnapshot, refresh]);
+  }, [activeThreadId, hasProject, lastSnapshot, refresh]);
 
   const scopeOptions = useMemo(() => [
     { value: "live", label: t("liveWorkingTree") },
@@ -120,11 +131,6 @@ export const GitDiffPane: React.FC = () => {
       label: t("turnSnapshot", { seq }),
     })),
   ], [snapshotSeqs, t]);
-
-  const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
-  const project = thread
-    ? projects.find((p) => p.projectId === thread.projectId) ?? null
-    : null;
 
   const [summary, setSummary] = useState<{
     seq: number | null;
@@ -150,7 +156,13 @@ export const GitDiffPane: React.FC = () => {
   }, [project?.defaultBranch]);
 
   useEffect(() => {
-    if (!activeThreadId) return;
+    if (!activeThreadId || !hasProject) {
+      setConfirmRevert(false);
+      setLoadError(null);
+      setSummary(null);
+      setPatch(null);
+      return;
+    }
     let live = true;
     setConfirmRevert(false);
     setLoadError(null);
@@ -168,7 +180,7 @@ export const GitDiffPane: React.FC = () => {
         if (live) setLoadError(String(err));
       });
     return () => { live = false; };
-  }, [activeThreadId, diffTurnSeq, refresh]);
+  }, [activeThreadId, hasProject, diffTurnSeq, refresh]);
 
   const selectedFile = useMemo(
     () => diff?.files.find((f) => f.path === selectedPath) ?? diff?.files[0] ?? null,
@@ -289,6 +301,27 @@ export const GitDiffPane: React.FC = () => {
           <FileDiff size={22} />
         </div>
         <h3>{t("noThreadSelectedTitle")}</h3>
+      </div>
+    );
+  }
+
+  if (!thread.projectId) {
+    return (
+      <div className="empty-state">
+        <div className="empty-state-icon">
+          <MessageSquare size={22} />
+        </div>
+        <h3>{t("directChatNoDiffTitle")}</h3>
+        <p>{t("directChatNoDiffSubtitle")}</p>
+        <button
+          type="button"
+          className="btn btn-primary"
+          style={{ marginTop: 8 }}
+          onClick={() => storeActions.setActiveTab("chat")}
+        >
+          <MessageSquare size={14} />
+          <span>{t("backToChat")}</span>
+        </button>
       </div>
     );
   }

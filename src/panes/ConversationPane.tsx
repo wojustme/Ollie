@@ -20,6 +20,7 @@ import {
   Compass,
   Sparkles,
   Plus,
+  FolderPlus,
 } from "lucide-react";
 import { formatCost, formatTokens, useI18n } from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
@@ -89,6 +90,7 @@ const ToolCallItem: React.FC<{ call: ToolCallRecord }> = React.memo(({ call }) =
 interface TurnViewProps {
   turn: TurnRecord;
   busy: boolean;
+  allowDiff: boolean;
   canFork: boolean;
   canRevert: boolean;
   onFork: (seq: number) => void;
@@ -97,7 +99,7 @@ interface TurnViewProps {
 }
 
 const TurnView: React.FC<TurnViewProps> = React.memo(
-  ({ turn, busy, canFork, canRevert, onFork, onRevert, onViewDiff }) => {
+  ({ turn, busy, allowDiff, canFork, canRevert, onFork, onRevert, onViewDiff }) => {
     const { t } = useI18n();
     const isRunning = turn.status === "running" || turn.status === "pending";
     const [reasoningOpen, setReasoningOpen] = useState(
@@ -136,7 +138,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     }, [isRunning, turn.reasoningText, turn.assistantText]);
 
     const costText = formatCost(turn.usage?.totalCostUsd);
-    const hasSnapshot = !!(turn.preSnapshotRef && turn.postSnapshotRef);
+    const hasSnapshot = allowDiff && !!(turn.preSnapshotRef && turn.postSnapshotRef);
 
     return (
       <article className="turn-block" data-turn-seq={turn.seq}>
@@ -412,9 +414,11 @@ export const ConversationPane: React.FC = () => {
     s.activeThreadId ? s.loadedTurnThreads[s.activeThreadId] : undefined
   );
 
-  const project = thread
-    ? projects.find((p) => p.projectId === thread.projectId)
-    : undefined;
+  const isDirectChat = !!thread && thread.projectId === null;
+  const project =
+    thread && thread.projectId
+      ? projects.find((p) => p.projectId === thread.projectId)
+      : undefined;
 
   const threadApprovals = useMemo(
     () =>
@@ -465,6 +469,7 @@ export const ConversationPane: React.FC = () => {
   // or re-run their scroll effects. No thread settings affect history here.
   const busy = preparing || isTurnRunning;
   const worktreePath = thread?.worktreePath ?? null;
+  const allowDiff = !isDirectChat;
   const history = useMemo(() => activeThreadId && turns.length ? (
     <TurnList
       key={activeThreadId}
@@ -477,6 +482,7 @@ export const ConversationPane: React.FC = () => {
           key={turn.turnId}
           turn={turn}
           busy={busy}
+          allowDiff={allowDiff}
           {...historyActions(turn, turns, project, worktreePath)}
           onFork={handleFork}
           onRevert={handleRevert}
@@ -495,7 +501,7 @@ export const ConversationPane: React.FC = () => {
       }
     />
   ) : null, [
-    activeThreadId, turns, scrollToTurnSeq, busy, project, worktreePath,
+    activeThreadId, turns, scrollToTurnSeq, busy, allowDiff, project, worktreePath,
     handleFork, handleRevert, handleViewDiff, threadApprovals, threadQuestions,
   ]);
 
@@ -507,22 +513,26 @@ export const ConversationPane: React.FC = () => {
         </div>
         <h3>{t("noThreadSelectedTitle")}</h3>
         <p>{t("noThreadSelectedSubtitle")}</p>
-        <button
-          type="button"
-          className="btn btn-primary"
-          style={{ marginTop: 8 }}
-          onClick={() => {
-            const firstProj = projects[0];
-            if (firstProj) {
-              void storeActions.createThread({ projectId: firstProj.projectId });
-            } else {
-              storeActions.openModal("project", null);
-            }
-          }}
-        >
-          <Plus size={14} />
-          <span>{projects.length > 0 ? t("newThread") : t("newProject")}</span>
-        </button>
+        <div className="empty-state-actions">
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => void storeActions.createThread({ projectId: null })}
+          >
+            <Plus size={14} />
+            <span>{t("newChat")}</span>
+          </button>
+          {projects.length === 0 && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => storeActions.openModal("project", null)}
+            >
+              <FolderPlus size={14} />
+              <span>{t("newProject")}</span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -549,8 +559,8 @@ export const ConversationPane: React.FC = () => {
             <div className="empty-state-icon">
               <Sparkles size={22} />
             </div>
-            <h3>{t("emptyChatTitle")}</h3>
-            <p>{t("emptyChatSubtitle")}</p>
+            <h3>{isDirectChat ? t("emptyDirectChatTitle") : t("emptyChatTitle")}</h3>
+            <p>{isDirectChat ? t("emptyDirectChatSubtitle") : t("emptyChatSubtitle")}</p>
           </div>
         ) : history}
       </div>

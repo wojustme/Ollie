@@ -148,6 +148,28 @@ function createInitialDb(): PreviewDb {
     updatedAt: nowIso(-3600_000 * 3),
   };
 
+  const tDirect: ThreadRecord = {
+    threadId: "thr_direct_arch",
+    projectId: null,
+    title: "Compare CRDT vs OT for offline-first collaborative notes",
+    status: "idle",
+    activeAgentId: "claude",
+    activeModelId: "claude-sonnet-4-5",
+    reasoningEffort: "medium",
+    executionMode: "supervised",
+    nativeSessionId: "sess_claude_direct_10a",
+    nativeSessionAgentId: "claude",
+    historyEpoch: 1,
+    pinned: false,
+    archived: false,
+    worktreePath: null,
+    worktreeBranch: null,
+    totalInputTokens: 5420,
+    totalOutputTokens: 1680,
+    createdAt: nowIso(-5400_000),
+    updatedAt: nowIso(-420_000),
+  };
+
   const t1: ThreadRecord = {
     threadId: "thr_perf",
     projectId: proj1.projectId,
@@ -235,6 +257,50 @@ function createInitialDb(): PreviewDb {
     createdAt: nowIso(-86400_000 * 2),
     updatedAt: nowIso(-3600_000 * 5),
   };
+
+  const turnsDirect: TurnRecord[] = [
+    {
+      turnId: "turn_direct_1",
+      threadId: tDirect.threadId,
+      seq: 1,
+      agentId: "claude",
+      modelId: "claude-sonnet-4-5",
+      reasoningEffort: "medium",
+      executionMode: "supervised",
+      prompt:
+        "Give me a concise engineering trade-off table comparing CRDTs (Yjs / Automerge) vs Operational Transformation for an offline-first desktop note editor.",
+      attachments: [],
+      steeringNotes: [],
+      reasoningText:
+        "Weighing peer-to-peer convergence, offline merge durability, memory footprint, and server coordination complexity.",
+      toolCalls: [],
+      planItems: [],
+      assistantText:
+        "### CRDT vs OT for Offline-First Desktop Notes\n\n" +
+        "| Dimension | CRDT (Yjs / Automerge) | Operational Transformation (OT) |\n" +
+        "| --- | --- | --- |\n" +
+        "| **Offline edits** | First-class — arbitrary offline duration merges deterministically | Fragile after long offline divergence without central rebasing |\n" +
+        "| **Server role** | Optional relay / blob persistence | Authoritative ordering coordinator |\n" +
+        "| **Rich text & intent** | Strong with Peritext / Y.XmlFragment | Mature fine-grained intent transforms |\n" +
+        "| **Payload overhead** | Tombstones / Lamport IDs (compacted in v2 codecs) | Compact op logs |\n\n" +
+        "For an offline-first desktop client, **Yjs or Loro** is typically the cleaner default because sync works over any dumb storage or WebSocket relay without complex transform matrices.",
+      status: "completed",
+      errorMessage: null,
+      preSnapshotRef: null,
+      postSnapshotRef: null,
+      footprint: null,
+      usage: {
+        inputTokens: 5420,
+        outputTokens: 1680,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0.0094,
+      },
+      contextMode: "native_resume",
+      startedAt: nowIso(-5380_000),
+      completedAt: nowIso(-5360_000),
+    },
+  ];
 
   const turnsT1: TurnRecord[] = [
     {
@@ -722,9 +788,10 @@ function createInitialDb(): PreviewDb {
     },
     keepAwakeActive: true,
     projects: [proj1, proj2],
-    threads: [t1, t2, t3, t4],
+    threads: [t1, tDirect, t2, t3, t4],
     turnsByThread: {
       [t1.threadId]: turnsT1,
+      [tDirect.threadId]: turnsDirect,
       [t2.threadId]: turnsT2,
       [t3.threadId]: turnsT3,
       [t4.threadId]: turnsT4,
@@ -849,9 +916,11 @@ export const previewBackend = {
   async deleteProject(projectId: string): Promise<void> {
     db.projects = db.projects.filter((p) => p.projectId !== projectId);
     const removedThreads = db.threads
-      .filter((t) => t.projectId === projectId)
+      .filter((t) => t.projectId !== null && t.projectId === projectId)
       .map((t) => t.threadId);
-    db.threads = db.threads.filter((t) => t.projectId !== projectId);
+    db.threads = db.threads.filter(
+      (t) => t.projectId === null || t.projectId !== projectId
+    );
     for (const tid of removedThreads) {
       delete db.turnsByThread[tid];
       emit({ type: "thread_deleted", threadId: tid });
@@ -860,30 +929,41 @@ export const previewBackend = {
   },
 
   async createThread(input: CreateThreadInput): Promise<ThreadRecord> {
-    const proj = db.projects.find((p) => p.projectId === input.projectId);
+    const normalizedProjectId = input.projectId?.trim() || null;
+    const proj = normalizedProjectId
+      ? db.projects.find((p) => p.projectId === normalizedProjectId)
+      : undefined;
     const threadId = uid("thr");
+    const defaultTitle = normalizedProjectId
+      ? "New Thread"
+      : db.settings.locale === "zh-CN"
+        ? "新对话"
+        : "New Chat";
     const thread: ThreadRecord = {
       threadId,
-      projectId: input.projectId,
-      title: input.title?.trim() || "New Thread",
+      projectId: normalizedProjectId,
+      title: input.title?.trim() || defaultTitle,
       status: "idle",
       activeAgentId: input.agentId ?? proj?.defaultAgentId ?? db.settings.defaultAgentId,
       activeModelId: input.modelId ?? proj?.defaultModelId ?? null,
       reasoningEffort: input.reasoningEffort ?? "medium",
+      inferenceSpeed: input.inferenceSpeed ?? null,
       executionMode: input.executionMode ?? proj?.defaultExecutionMode ?? "supervised",
       nativeSessionId: null,
       nativeSessionAgentId: null,
       historyEpoch: 1,
       pinned: false,
       archived: false,
-      worktreePath:
-        proj?.worktreePolicy === "isolated_worktree"
+      worktreePath: proj
+        ? proj.worktreePolicy === "isolated_worktree"
           ? `/Users/dev/.ollie/worktrees/${threadId}`
-          : proj?.repoRootPath ?? null,
-      worktreeBranch:
-        proj?.worktreePolicy === "isolated_worktree"
+          : proj.repoRootPath
+        : null,
+      worktreeBranch: proj
+        ? proj.worktreePolicy === "isolated_worktree"
           ? `ollie/${threadId.slice(-6)}`
-          : proj?.defaultBranch ?? null,
+          : proj.defaultBranch
+        : null,
       totalInputTokens: 0,
       totalOutputTokens: 0,
       createdAt: nowIso(),
@@ -915,6 +995,12 @@ export const previewBackend = {
   },
 
   async deleteThread(threadId: string): Promise<void> {
+    const stream = activeStreams.get(threadId);
+    if (stream) {
+      stream.cancelled = true;
+      activeStreams.delete(threadId);
+    }
+    queuedReviews.delete(threadId);
     db.threads = db.threads.filter((t) => t.threadId !== threadId);
     delete db.turnsByThread[threadId];
     db.pendingApprovals = db.pendingApprovals.filter((a) => a.threadId !== threadId);
@@ -941,6 +1027,7 @@ export const previewBackend = {
     const titles = new Set(db.threads.filter((t) => t.projectId === src.projectId).map((t) => t.title));
     let title = base;
     for (let copy = 2; titles.has(title); copy++) title = `${base} · ${copy}`;
+    const hasProject = src.projectId !== null;
     const forked: ThreadRecord = {
       ...clone(src),
       threadId: newId,
@@ -949,8 +1036,8 @@ export const previewBackend = {
       pinned: false,
       nativeSessionId: native ? uid("sess") : null,
       nativeSessionAgentId: native ? src.activeAgentId : null,
-      worktreeBranch: `ollie/fork-${newId.slice(-5)}`,
-      worktreePath: `/Users/dev/.ollie/worktrees/${newId}`,
+      worktreeBranch: hasProject ? `ollie/fork-${newId.slice(-5)}` : null,
+      worktreePath: hasProject ? `/Users/dev/.ollie/worktrees/${newId}` : null,
       createdAt: nowIso(),
       updatedAt: nowIso(),
     };
@@ -1004,7 +1091,12 @@ export const previewBackend = {
     const contextMode = !source && thread.nativeSessionId && thread.nativeSessionAgentId === agentId
       ? "native_resume" : "replay_folded";
 
-    if (thread.title === "New Thread") {
+    const isDirect = thread.projectId === null;
+    if (
+      thread.title === "New Thread" ||
+      thread.title === "New Chat" ||
+      thread.title === "新对话"
+    ) {
       thread.title = input.prompt.slice(0, 48);
     }
     if (!source) {
@@ -1037,7 +1129,10 @@ export const previewBackend = {
       planItems: [],
       status: "running",
       errorMessage: null,
-      preSnapshotRef: source ? null : `refs/ollie/snapshots/t${nextSeq}-pre-${Math.random().toString(16).slice(2, 6)}`,
+      preSnapshotRef:
+        source || isDirect
+          ? null
+          : `refs/ollie/snapshots/t${nextSeq}-pre-${Math.random().toString(16).slice(2, 6)}`,
       postSnapshotRef: null,
       footprint: null,
       usage: null,
@@ -1055,27 +1150,39 @@ export const previewBackend = {
     const streamToken = { cancelled: false, turnId: turn.turnId };
     activeStreams.set(thread.threadId, streamToken);
 
-    const reasoningChunks = source ? [
-      "Reviewing the provided response and patch without tools or workspace access.",
-    ] : [
-      "Inspecting worktree state and repository symbols…\n",
-      `Selected ${agentId} (${turn.modelId ?? "default"}) in ${turn.executionMode} mode.\n`,
-      "Planning minimal, well-typed edits with snapshot protection.",
-    ];
+    const reasoningChunks = source
+      ? [
+          "Reviewing the provided response and patch without tools or workspace access.",
+        ]
+      : isDirect
+        ? [
+            "Preparing direct chat response in isolated scratch session…\n",
+            `Selected ${agentId} (${turn.modelId ?? "default"}) in ${turn.executionMode} mode.`,
+          ]
+        : [
+            "Inspecting worktree state and repository symbols…\n",
+            `Selected ${agentId} (${turn.modelId ?? "default"}) in ${turn.executionMode} mode.\n`,
+            "Planning minimal, well-typed edits with snapshot protection.",
+          ];
 
     const responseText = source
       ? `**Preview review of #${source.seq}**\n\nCheck error propagation and add a cancellation regression test. No files were modified.`
-      : `Completed analysis for **"${input.prompt.slice(0, 80)}"** using \`${agentId}\`.\n\n` +
-        "### Summary of Proposed Changes\n" +
-        "1. Verified worktree isolation and created pre-turn hidden snapshot.\n" +
-        "2. Scanned affected modules with zero breaking IPC changes.\n" +
-        "3. Ready to apply or verify in the Diff tab.\n\n" +
-        "```ts\nexport const previewStreaming = {\n" +
-        `  agent: "${agentId}",\n` +
-        `  mode: "${turn.executionMode}",\n` +
-        `  contextMode: "${contextMode}",\n` +
-        "  fpsTarget: 60,\n" +
-        "};\n```\n";
+      : isDirect
+        ? `Direct chat reply for **"${input.prompt.slice(0, 80)}"** using \`${agentId}\`.\n\n` +
+          "### Notes\n" +
+          "- Running in standalone **Direct Chat** mode (no bound Git project).\n" +
+          "- Full conversation history, branching (Fork), Revert, and agent handoff remain available.\n"
+        : `Completed analysis for **"${input.prompt.slice(0, 80)}"** using \`${agentId}\`.\n\n` +
+          "### Summary of Proposed Changes\n" +
+          "1. Verified worktree isolation and created pre-turn hidden snapshot.\n" +
+          "2. Scanned affected modules with zero breaking IPC changes.\n" +
+          "3. Ready to apply or verify in the Diff tab.\n\n" +
+          "```ts\nexport const previewStreaming = {\n" +
+          `  agent: "${agentId}",\n` +
+          `  mode: "${turn.executionMode}",\n` +
+          `  contextMode: "${contextMode}",\n` +
+          "  fpsTarget: 60,\n" +
+          "};\n```\n";
 
     void (async () => {
       const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -1092,7 +1199,7 @@ export const previewBackend = {
       }
 
       if (streamToken.cancelled) return;
-      if (!source) {
+      if (!source && !isDirect) {
         const toolCall: TurnRecord["toolCalls"][number] = {
           callId: uid("tc"),
           name: "search_workspace",
@@ -1146,13 +1253,16 @@ export const previewBackend = {
       }
 
       if (streamToken.cancelled) return;
-      turn.planItems = source ? [] : [
+      turn.planItems = source || isDirect ? [] : [
         { id: "s1", title: "Analyze prompt & workspace context", status: "completed" },
         { id: "s2", title: "Draft verified implementation response", status: "completed" },
       ];
       turn.status = "completed";
       turn.completedAt = nowIso();
-      turn.postSnapshotRef = source ? null : `refs/ollie/snapshots/t${nextSeq}-post-${Math.random().toString(16).slice(2, 6)}`;
+      turn.postSnapshotRef =
+        source || isDirect
+          ? null
+          : `refs/ollie/snapshots/t${nextSeq}-post-${Math.random().toString(16).slice(2, 6)}`;
       turn.usage = {
         inputTokens: 1840,
         outputTokens: 420,
@@ -1315,7 +1425,8 @@ export const previewBackend = {
     threadId: string,
     turnSeq?: number | null
   ): Promise<WorktreeDiffResponse> {
-    if (threadId === "thr_ag_bench") {
+    const thread = db.threads.find((t) => t.threadId === threadId);
+    if (!thread || thread.projectId === null || threadId === "thr_ag_bench") {
       return {
         threadId,
         baseRef: "HEAD",
@@ -1382,7 +1493,9 @@ export const previewBackend = {
     emit({
       type: "system_notice",
       level: "info",
-      message: `Reverted worktree and thread history to Turn #${turnSeq}.`,
+      message: thread.projectId
+        ? `Reverted worktree and thread history to Turn #${turnSeq}.`
+        : `Reverted conversation history to Turn #${turnSeq}.`,
     });
     return clone(thread);
   },
@@ -1392,6 +1505,10 @@ export const previewBackend = {
     targetBranch?: string | null,
     _commitMessage?: string | null
   ): Promise<LandWorktreeResult> {
+    const thread = db.threads.find((t) => t.threadId === threadId);
+    if (thread && thread.projectId === null) {
+      throw new Error("Standalone chat does not use a Git worktree");
+    }
     const branch = targetBranch?.trim() || "main";
     emit({
       type: "system_notice",

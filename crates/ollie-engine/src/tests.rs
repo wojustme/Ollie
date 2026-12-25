@@ -72,7 +72,7 @@ async fn permission_gate_enforces_modes_and_interactive_allow_always() {
         .unwrap();
     let thread = engine
         .create_thread(CreateThreadInput {
-            project_id: project.project_id.clone(),
+            project_id: Some(project.project_id.clone()),
             execution_mode: Some(AgentExecutionMode::Supervised),
             ..Default::default()
         })
@@ -265,7 +265,7 @@ async fn question_gate_roundtrip_resolves_answer() {
         .unwrap();
     let thread = engine
         .create_thread(CreateThreadInput {
-            project_id: project.project_id.clone(),
+            project_id: Some(project.project_id.clone()),
             ..Default::default()
         })
         .unwrap();
@@ -379,7 +379,7 @@ async fn fork_revert_account_and_recovery_flows() {
 
     let thread = engine
         .create_thread(CreateThreadInput {
-            project_id: project.project_id.clone(),
+            project_id: Some(project.project_id.clone()),
             title: Some("Original".to_string()),
             ..Default::default()
         })
@@ -470,6 +470,7 @@ async fn fork_revert_account_and_recovery_flows() {
     // Pure helper sanity checks.
     assert_eq!(build_short_code("appr_abcdef123456"), "ABCDEF");
     assert!(is_default_thread_title("New Thread"));
+    assert!(is_default_thread_title("New Chat"));
     assert!(is_default_thread_title("新对话"));
     assert!(!is_default_thread_title("Fix OAuth bug"));
 }
@@ -721,7 +722,7 @@ for line in sys.stdin:
         .unwrap();
     let thread = engine
         .create_thread(CreateThreadInput {
-            project_id: project.project_id.clone(),
+            project_id: Some(project.project_id.clone()),
             ..Default::default()
         })
         .unwrap();
@@ -825,7 +826,7 @@ async fn missing_git_repository_stops_before_spawning_an_agent() {
     assert!(project.is_git_repo);
     let thread = engine
         .create_thread(CreateThreadInput {
-            project_id: project.project_id.clone(),
+            project_id: Some(project.project_id.clone()),
             ..Default::default()
         })
         .unwrap();
@@ -864,4 +865,222 @@ fn staging_preserves_trailing_spaces_in_selected_filename() {
     assert_eq!(file.name, "note.txt ");
     assert_eq!(fs::read(file.path).unwrap(), b"selected");
     assert!(engine.stage_attachment("   ").is_err());
+}
+
+#[tokio::test]
+async fn standalone_direct_chat_lifecycle_with_mock_agent() {
+    use ollie_core::ContextExecutionMode;
+    use ollie_workspace::DiffView;
+
+    let (tmp, engine, bridge) = make_test_engine();
+
+    // 1. Create a standalone direct chat with zero projects in the store.
+    let chat = engine
+        .create_thread(CreateThreadInput {
+            project_id: None,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(chat.project_id, None);
+    assert_eq!(chat.title, "New Chat");
+    assert!(chat.worktree_path.is_none());
+    assert!(chat.worktree_branch.is_none());
+
+    // Diff endpoints return an empty WorktreeDiffResponse cleanly without error.
+    let empty_diff = engine.get_thread_diff(&chat.thread_id, None).await.unwrap();
+    assert!(empty_diff.files.is_empty());
+    assert!(empty_diff.raw_diff.is_empty());
+    let empty_count = engine
+        .get_thread_diff_view(
+            &chat.thread_id,
+            None,
+            DiffView::Count {
+                after_turn_seq: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(empty_count.files.is_empty());
+
+    // land_worktree rejects standalone chats explicitly.
+    let land_err = engine
+        .land_worktree(&chat.thread_id, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(land_err, OllieError::InvalidInput(ref msg) if msg.contains("standalone chat does not use a Git worktree")),
+        "unexpected land_worktree error: {land_err:?}"
+    );
+
+    // 2. If python is available, drive full send_message turns against a mock ACP agent
+    //    and verify isolated chats/<thread_id> workspaces, no Git snapshots, NativeResume,
+    //    auto-titling, fork, revert, and delete cleanup.
+    let py = ["python3", "python"]
+        .into_iter()
+        .find(|x| which::which(x).is_ok());
+
+    let chat_dir = engine.paths.chat_workspace_dir(&chat.thread_id);
+    if let Some(py) = py {
+        let script = tmp.path().join("mock_direct_acp.py");
+        fs::write(
+            &script,
+            r#"
+import json, os, pathlib, sys
+def send(**payload):
+    print(json.dumps(payload), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    mid = m.get("id")
+    method = m["method"]
+    if method == "initialize":
+        send(id=mid, result={"protocolVersion": 1, "agentCapabilities": {"loadSession": True}})
+    elif method == "session/new":
+        send(id=mid, result={"sessionId": "direct-sess-1"})
+    elif method == "session/load":
+        send(id=mid, result={"sessionId": m["params"]["sessionId"]})
+    elif method == "session/prompt":
+        text = m["params"]["prompt"][0]["text"]
+        cwd = os.getcwd()
+        pathlib.Path(cwd, "turn_cwd.txt").write_text(cwd)
+        send(method="session/update", params={"sessionId": "direct-sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": f"reply:{text}"}}})
+        send(id=mid, result={"stopReason": "end_turn"})
+"#,
+        )
+        .unwrap();
+        engine
+            .upsert_custom_agent(CustomAgentConfig {
+                agent_id: "mock-direct".into(),
+                display_name: "Mock Direct".into(),
+                command: vec![py.into(), script.to_string_lossy().into_owned()],
+                protocol: ollie_core::AgentProtocolKind::Acp,
+                env_allowlist: vec![],
+                enabled: true,
+                created_at: now_rfc3339(),
+            })
+            .unwrap();
+
+        for (i, prompt) in [(1, "Explain Rust ownership cleanly"), (2, "Give a short example")] {
+            let turn = engine
+                .send_message(SendMessageInput {
+                    thread_id: chat.thread_id.clone(),
+                    prompt: prompt.into(),
+                    agent_id: Some("mock-direct".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(turn.pre_snapshot_ref.is_none());
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while engine.running_turns.lock().contains_key(&chat.thread_id) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let finished = engine.store.get_turn(&turn.turn_id).unwrap();
+            assert_eq!(
+                finished.status,
+                TurnStatus::Completed,
+                "{:?}",
+                finished.error_message
+            );
+            assert!(finished.pre_snapshot_ref.is_none());
+            assert!(finished.post_snapshot_ref.is_none());
+            assert!(finished.assistant_text.contains(prompt));
+            if i == 2 {
+                assert_eq!(finished.context_mode, ContextExecutionMode::NativeResume);
+            }
+        }
+
+        // Isolated per-thread scratch dir exists and was used as cwd!
+        assert!(chat_dir.is_dir());
+        assert_eq!(
+            fs::read_to_string(chat_dir.join("turn_cwd.txt"))
+                .unwrap()
+                .trim(),
+            chat_dir.canonicalize().unwrap().to_string_lossy()
+        );
+        // Auto-title updated away from default "New Chat".
+        let after_send = engine.store.get_thread(&chat.thread_id).unwrap();
+        assert_ne!(after_send.title, "New Chat");
+        assert!(after_send.worktree_path.is_none());
+    } else {
+        // Fallback when python is unavailable: seed 2 turns and scratch dir directly.
+        fs::create_dir_all(&chat_dir).unwrap();
+        for seq in 1..=2 {
+            engine
+                .store
+                .create_turn(&TurnRecord {
+                    review_of_seq: None,
+                    handoff_from_agent_id: None,
+                    turn_id: new_id("turn"),
+                    thread_id: chat.thread_id.clone(),
+                    seq,
+                    agent_id: "codex".into(),
+                    model_id: None,
+                    reasoning_effort: None,
+                    inference_speed: None,
+                    execution_mode: AgentExecutionMode::Supervised,
+                    prompt: format!("Direct prompt {seq}"),
+                    attachments: vec![],
+                    steering_notes: vec![],
+                    assistant_text: format!("Direct reply {seq}"),
+                    reasoning_text: String::new(),
+                    tool_calls: vec![],
+                    plan_items: vec![],
+                    status: TurnStatus::Completed,
+                    error_message: None,
+                    pre_snapshot_ref: None,
+                    post_snapshot_ref: None,
+                    footprint: None,
+                    usage: None,
+                    context_mode: ContextExecutionMode::ReplayFolded,
+                    started_at: now_rfc3339(),
+                    completed_at: Some(now_rfc3339()),
+                })
+                .unwrap();
+        }
+    }
+
+    // 3. Diff still returns empty even after turns exist.
+    let diff_after = engine.get_thread_diff(&chat.thread_id, Some(1)).await.unwrap();
+    assert!(diff_after.files.is_empty());
+
+    // 4. Fork standalone chat -> creates sibling standalone thread with its own chats/<child_id> dir.
+    let forked = engine.fork_thread(&chat.thread_id, Some(2)).await.unwrap();
+    assert_eq!(forked.project_id, None);
+    assert_eq!(engine.list_turns(&forked.thread_id).unwrap().len(), 2);
+    let forked_dir = engine.paths.chat_workspace_dir(&forked.thread_id);
+    assert!(forked_dir.is_dir());
+    assert_ne!(forked_dir, chat_dir);
+
+    // 5. Revert original standalone chat to seq 1 -> rewinds turns, bumps epoch, emits ThreadUpdated.
+    let reverted = engine
+        .revert_thread_to_turn(&chat.thread_id, 1)
+        .await
+        .unwrap();
+    assert_eq!(reverted.history_epoch, 1);
+    assert!(reverted.native_session_id.is_none());
+    assert_eq!(engine.list_turns(&chat.thread_id).unwrap().len(), 1);
+    assert!(bridge.events.lock().iter().any(|ev| matches!(
+        ev,
+        EngineEvent::ThreadUpdated { thread }
+            if thread.thread_id == chat.thread_id && thread.history_epoch == 1
+    )));
+
+    // Revert to seq 0 clears all turns cleanly.
+    let cleared = engine
+        .revert_thread_to_turn(&chat.thread_id, 0)
+        .await
+        .unwrap();
+    assert_eq!(cleared.history_epoch, 2);
+    assert!(engine.list_turns(&chat.thread_id).unwrap().is_empty());
+
+    // 6. Deleting standalone threads cleans up their chats/<thread_id> directories!
+    engine.delete_thread(&chat.thread_id).await.unwrap();
+    assert!(!chat_dir.exists());
+    engine.delete_thread(&forked.thread_id).await.unwrap();
+    assert!(!forked_dir.exists());
+
+    engine.shutdown().await;
 }

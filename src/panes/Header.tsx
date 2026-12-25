@@ -40,9 +40,11 @@ export const Header: React.FC = () => {
   const keepAwakeActive = useStoreSelector((s) => s.keepAwakeActive);
 
   const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
-  const project = thread
-    ? projects.find((p) => p.projectId === thread.projectId) ?? null
-    : null;
+  const isDirectChat = !!thread && thread.projectId === null;
+  const project =
+    thread && thread.projectId
+      ? projects.find((p) => p.projectId === thread.projectId) ?? null
+      : null;
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -134,12 +136,16 @@ export const Header: React.FC = () => {
     warn?: boolean;
   }[] = [
     { id: "chat", label: t("tabChat"), icon: <MessageSquare size={13} /> },
-    {
-      id: "diff",
-      label: t("tabDiff"),
-      icon: <FileDiff size={13} />,
-      count: diffCount > 0 ? diffCount : undefined,
-    },
+    ...(!isDirectChat
+      ? [
+          {
+            id: "diff" as const,
+            label: t("tabDiff"),
+            icon: <FileDiff size={13} />,
+            count: diffCount > 0 ? diffCount : undefined,
+          },
+        ]
+      : []),
     {
       id: "approvals",
       label: t("tabApprovals"),
@@ -182,11 +188,18 @@ export const Header: React.FC = () => {
               </button>
             )}
 
-            {thread.worktreeBranch && (
-              <span className="branch-pill" title={thread.worktreePath ?? ""}>
-                <GitBranch size={11} />
-                <span>{thread.worktreeBranch}</span>
+            {isDirectChat ? (
+              <span className="branch-pill direct-chat-pill" title={t("directChatHint")}>
+                <MessageSquare size={11} />
+                <span>{t("directChat")}</span>
               </span>
+            ) : (
+              thread.worktreeBranch && (
+                <span className="branch-pill" title={thread.worktreePath ?? ""}>
+                  <GitBranch size={11} />
+                  <span>{thread.worktreeBranch}</span>
+                </span>
+              )
             )}
           </>
         ) : (

@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from "react";
 import {
   Plus,
   FolderPlus,
+  MessageSquare,
   ChevronDown,
   ChevronRight,
   Settings2,
@@ -42,6 +43,7 @@ export const Sidebar: React.FC = () => {
   const width = sidebarWidth(savedWidth || 280);
   const sidebar = useRef<HTMLElement>(null);
   const drag = useRef<{ pointerId: number; offset: number } | null>(null);
+  const [directCollapsed, setDirectCollapsed] = useState(false);
   const [collapsedProjects, setCollapsedProjects] = useState<
     Record<string, boolean>
   >({});
@@ -58,12 +60,15 @@ export const Sidebar: React.FC = () => {
     return map;
   }, [pendingApprovals, pendingQuestions]);
 
-  const { activeByProject, archivedThreads } = useMemo(() => {
+  const { directThreads, activeByProject, archivedThreads } = useMemo(() => {
+    const direct: ThreadRecord[] = [];
     const byProj: Record<string, ThreadRecord[]> = {};
     const archived: ThreadRecord[] = [];
     for (const th of threads) {
       if (th.archived) {
         archived.push(th);
+      } else if (th.projectId === null) {
+        direct.push(th);
       } else {
         const list = byProj[th.projectId] ?? [];
         list.push(th);
@@ -74,11 +79,12 @@ export const Sidebar: React.FC = () => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
     };
+    direct.sort(sortThreads);
     for (const key of Object.keys(byProj)) {
       byProj[key]!.sort(sortThreads);
     }
     archived.sort(sortThreads);
-    return { activeByProject: byProj, archivedThreads: archived };
+    return { directThreads: direct, activeByProject: byProj, archivedThreads: archived };
   }, [threads]);
 
   const handlePointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
@@ -106,16 +112,16 @@ export const Sidebar: React.FC = () => {
     if (sidebar.current) sidebar.current.style.width = `${width}px`;
   };
 
-  const handleCreateDefaultThread = async (projectId?: string) => {
-    const targetProj =
-      projectId ??
-      threads.find((th) => th.threadId === activeThreadId)?.projectId ??
-      projects[0]?.projectId;
-    if (!targetProj) {
-      storeActions.openModal("project", null);
-      return;
-    }
-    await storeActions.createThread({ projectId: targetProj });
+  const handleCreateDirectChat = async () => {
+    setDirectCollapsed(false);
+    await storeActions.createThread({ projectId: null });
+  };
+
+  const handleCreateProjectThread = async (projectId: string) => {
+    setCollapsedProjects((prev) =>
+      prev[projectId] ? { ...prev, [projectId]: false } : prev
+    );
+    await storeActions.createThread({ projectId });
   };
 
   const renderThreadRow = (thread: ThreadRecord) => {
@@ -247,11 +253,11 @@ export const Sidebar: React.FC = () => {
           <button
             type="button"
             className="btn btn-primary btn-sm"
-            onClick={() => void handleCreateDefaultThread()}
-            title={`${t("newThread")} (⌘/Ctrl+N)`}
+            onClick={() => void handleCreateDirectChat()}
+            title={`${t("newChat")} (${t("directChat")})`}
           >
             <Plus size={14} />
-            <span>{t("newThread")}</span>
+            <span>{t("newChat")}</span>
           </button>
           <button
             type="button"
@@ -265,13 +271,64 @@ export const Sidebar: React.FC = () => {
       </div>
 
       <div className="sidebar-scroll">
+        <div className="project-group direct-chats-group">
+          <div className="project-header">
+            <button
+              type="button"
+              className="project-toggle"
+              onClick={() => setDirectCollapsed((v) => !v)}
+            >
+              {directCollapsed ? (
+                <ChevronRight size={13} />
+              ) : (
+                <ChevronDown size={13} />
+              )}
+              <MessageSquare
+                size={12}
+                style={{ color: "var(--accent)", flexShrink: 0 }}
+              />
+              <span className="project-name-text">{t("directChats")}</span>
+              {directThreads.length > 0 && (
+                <span className="sidebar-section-count">
+                  {directThreads.length}
+                </span>
+              )}
+            </button>
+            <div className="project-header-actions">
+              <button
+                type="button"
+                className="icon-btn icon-btn-sm"
+                title={t("newDirectChat")}
+                onClick={() => void handleCreateDirectChat()}
+              >
+                <Plus size={12} />
+              </button>
+            </div>
+          </div>
+
+          {!directCollapsed && (
+            <div className="thread-list">
+              {directThreads.length === 0 ? (
+                <div className="sidebar-empty-hint">{t("noDirectChats")}</div>
+              ) : (
+                directThreads.map(renderThreadRow)
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="sidebar-section-divider" />
+
         {projects.length === 0 ? (
-          <div style={{ padding: "20px 10px", textAlign: "center", color: "var(--ink-muted)", fontSize: 12.5 }}>
-            <div>{t("noProjects")}</div>
+          <div className="sidebar-projects-empty">
+            <div className="sidebar-projects-empty-title">{t("noProjects")}</div>
+            <div className="sidebar-projects-empty-hint">
+              {t("noProjectsCompactHint")}
+            </div>
             <button
               type="button"
               className="btn btn-sm"
-              style={{ marginTop: 10 }}
+              style={{ marginTop: 8 }}
               onClick={() => storeActions.openModal("project", null)}
             >
               <FolderPlus size={13} />
@@ -308,7 +365,7 @@ export const Sidebar: React.FC = () => {
                       className="icon-btn icon-btn-sm"
                       title={t("newThread")}
                       onClick={() =>
-                        void handleCreateDefaultThread(proj.projectId)
+                        void handleCreateProjectThread(proj.projectId)
                       }
                     >
                       <Plus size={12} />
@@ -329,13 +386,7 @@ export const Sidebar: React.FC = () => {
                 {!collapsed && (
                   <div className="thread-list">
                     {list.length === 0 ? (
-                      <div
-                        style={{
-                          padding: "5px 10px",
-                          fontSize: 11.5,
-                          color: "var(--ink-muted)",
-                        }}
-                      >
+                      <div className="sidebar-empty-hint">
                         {t("noThreadsInProject")}
                       </div>
                     ) : (

@@ -270,6 +270,47 @@ DROP TABLE session_bindings;
 ALTER TABLE agent_sessions RENAME TO session_bindings;
 "#;
 
+const SCHEMA_V5_SQL: &str = r#"
+CREATE TABLE threads_new (
+    thread_id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(project_id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    active_agent_id TEXT NOT NULL,
+    active_model_id TEXT,
+    reasoning_effort TEXT,
+    execution_mode TEXT NOT NULL,
+    native_session_id TEXT,
+    native_session_agent_id TEXT,
+    history_epoch INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    worktree_path TEXT,
+    worktree_branch TEXT,
+    total_input_tokens INTEGER NOT NULL DEFAULT 0,
+    total_output_tokens INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    inference_speed TEXT
+);
+INSERT INTO threads_new (
+    thread_id, project_id, title, status, active_agent_id, active_model_id,
+    reasoning_effort, execution_mode, native_session_id, native_session_agent_id,
+    history_epoch, pinned, archived, worktree_path, worktree_branch,
+    total_input_tokens, total_output_tokens, created_at, updated_at, inference_speed
+)
+SELECT
+    thread_id, project_id, title, status, active_agent_id, active_model_id,
+    reasoning_effort, execution_mode, native_session_id, native_session_agent_id,
+    history_epoch, pinned, archived, worktree_path, worktree_branch,
+    total_input_tokens, total_output_tokens, created_at, updated_at, inference_speed
+FROM threads;
+DROP TABLE threads;
+ALTER TABLE threads_new RENAME TO threads;
+CREATE INDEX IF NOT EXISTS idx_threads_project_updated
+    ON threads(project_id, pinned DESC, updated_at DESC);
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -283,14 +324,15 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     )
     .map_err(|e| OllieError::Storage(format!("failed to create schema_migrations table: {e}")))?;
 
-    let migrations: &[(i64, &str, &str)] = &[
-        (1, "initial_schema", SCHEMA_V1_SQL),
-        (2, "add_effort_and_speed_columns", SCHEMA_V2_SQL),
-        (3, "native_session_binding", SCHEMA_V3_SQL),
-        (4, "peer_review_and_agent_sessions", SCHEMA_V4_SQL),
+    let migrations: &[(i64, &str, &str, bool)] = &[
+        (1, "initial_schema", SCHEMA_V1_SQL, false),
+        (2, "add_effort_and_speed_columns", SCHEMA_V2_SQL, false),
+        (3, "native_session_binding", SCHEMA_V3_SQL, false),
+        (4, "peer_review_and_agent_sessions", SCHEMA_V4_SQL, false),
+        (5, "nullable_thread_project_id", SCHEMA_V5_SQL, true),
     ];
 
-    for &(version, name, sql) in migrations {
+    for &(version, name, sql, disable_foreign_keys) in migrations {
         let already_applied: bool =
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
@@ -306,20 +348,81 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         }
 
         debug!(version, name, "applying Ollie SQLite migration");
-        let tx = conn
-            .transaction()
-            .map_err(|e| OllieError::Storage(format!("failed to start migration tx: {e}")))?;
-        tx.execute_batch(sql).map_err(|e| {
-            OllieError::Storage(format!("migration v{version} ({name}) failed: {e}"))
-        })?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-            params![version, name, now_rfc3339()],
-        )
-        .map_err(|e| OllieError::Storage(format!("failed to record migration v{version}: {e}")))?;
-        tx.commit().map_err(|e| {
-            OllieError::Storage(format!("failed to commit migration v{version}: {e}"))
-        })?;
+        if disable_foreign_keys {
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")
+                .map_err(|e| {
+                    OllieError::Storage(format!(
+                        "failed to disable foreign_keys for migration v{version}: {e}"
+                    ))
+                })?;
+        }
+
+        let migration_res = (|| -> OllieResult<()> {
+            let tx = conn
+                .transaction()
+                .map_err(|e| OllieError::Storage(format!("failed to start migration tx: {e}")))?;
+            tx.execute_batch(sql).map_err(|e| {
+                OllieError::Storage(format!("migration v{version} ({name}) failed: {e}"))
+            })?;
+
+            if disable_foreign_keys {
+                let mut stmt = tx.prepare("PRAGMA foreign_key_check").map_err(|e| {
+                    OllieError::Storage(format!(
+                        "failed to prepare foreign_key_check for migration v{version}: {e}"
+                    ))
+                })?;
+                let violations: Vec<String> = stmt
+                    .query_map([], |row| {
+                        let table: String = row.get(0)?;
+                        let rowid: Option<i64> = row.get(1)?;
+                        let parent: String = row.get(2)?;
+                        let fkid: i64 = row.get(3)?;
+                        Ok(format!("{table}(rowid={rowid:?}) -> {parent} (fk {fkid})"))
+                    })
+                    .map_err(|e| {
+                        OllieError::Storage(format!(
+                            "failed to run foreign_key_check for migration v{version}: {e}"
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| {
+                        OllieError::Storage(format!(
+                            "failed to read foreign_key_check row for migration v{version}: {e}"
+                        ))
+                    })?;
+                drop(stmt);
+                if !violations.is_empty() {
+                    return Err(OllieError::Storage(format!(
+                        "migration v{version} ({name}) failed foreign_key_check: {}",
+                        violations.join(", ")
+                    )));
+                }
+            }
+
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                params![version, name, now_rfc3339()],
+            )
+            .map_err(|e| {
+                OllieError::Storage(format!("failed to record migration v{version}: {e}"))
+            })?;
+            tx.commit().map_err(|e| {
+                OllieError::Storage(format!("failed to commit migration v{version}: {e}"))
+            })?;
+            Ok(())
+        })();
+
+        if disable_foreign_keys {
+            let restore_res = conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(|e| {
+                OllieError::Storage(format!(
+                    "failed to re-enable foreign_keys after migration v{version}: {e}"
+                ))
+            });
+            migration_res?;
+            restore_res?;
+        } else {
+            migration_res?;
+        }
     }
 
     Ok(())
@@ -359,4 +462,160 @@ fn v3_sessions_survive_the_peer_migration_and_keep_foreign_keys() {
         .query_row("SELECT count(*) FROM session_bindings", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 0);
+}
+
+#[test]
+fn v4_to_v5_allows_projectless_threads_and_preserves_fks() {
+    let mut db = Connection::open_in_memory().unwrap();
+    apply_pragmas(&db).unwrap();
+    for schema in [SCHEMA_V1_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL, SCHEMA_V4_SQL] {
+        db.execute_batch(schema).unwrap();
+    }
+    db.execute_batch(
+        "
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+        INSERT INTO schema_migrations VALUES
+            (1, 'initial_schema', 'now'),
+            (2, 'add_effort_and_speed_columns', 'now'),
+            (3, 'native_session_binding', 'now'),
+            (4, 'peer_review_and_agent_sessions', 'now');
+        INSERT INTO projects(project_id,name,repo_root_path,default_agent_id,default_execution_mode,worktree_policy,created_at,updated_at)
+            VALUES ('p1','Project One','/tmp/p1','codex','supervised','isolated_worktree','now','now');
+        INSERT INTO threads(
+            thread_id,project_id,title,status,active_agent_id,active_model_id,reasoning_effort,
+            execution_mode,native_session_id,native_session_agent_id,history_epoch,pinned,archived,
+            worktree_path,worktree_branch,total_input_tokens,total_output_tokens,created_at,updated_at,inference_speed
+        ) VALUES (
+            't1','p1','Existing Thread','idle','codex','o3','high',
+            'supervised','sess_1','codex',2,1,0,
+            '/tmp/wt','ollie/t1',120,45,'2026-01-01T00:00:00Z','2026-01-02T00:00:00Z','fast'
+        );
+        INSERT INTO turns(turn_id,thread_id,seq,agent_id,execution_mode,prompt,status,context_mode,started_at)
+            VALUES ('u1','t1',1,'codex','supervised','hello','completed','native_resume','now');
+        INSERT INTO session_bindings VALUES('t1','u1','codex','sess_1',NULL,'/tmp/wt',2,NULL);
+        INSERT INTO approvals(approval_id,short_code,thread_id,turn_id,agent_id,tool_name,risk_level,target_summary,detail_json,status,created_at)
+            VALUES ('a1','A1B2','t1','u1','codex','bash','high','ls','{}','pending','now');
+        INSERT INTO questions(question_id,thread_id,turn_id,agent_id,prompt,status,created_at)
+            VALUES ('q1','t1','u1','codex','which?','pending','now');
+        INSERT INTO context_checkpoints(checkpoint_id,thread_id,through_seq,summary_markdown,token_estimate,created_at)
+            VALUES ('cp1','t1',1,'summary',10,'now');
+        ",
+    )
+    .unwrap();
+
+    // Run twice to confirm idempotency.
+    run_migrations(&mut db).unwrap();
+    run_migrations(&mut db).unwrap();
+
+    // Foreign keys must be restored to ON.
+    let fk_enabled: i64 = db
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(fk_enabled, 1);
+
+    // Existing v4 project/thread/turns/session_bindings/approvals/questions/checkpoints survive with all columns intact.
+    let (pid, speed, pinned, in_tok, out_tok): (Option<String>, Option<String>, i64, i64, i64) = db
+        .query_row(
+            "SELECT project_id, inference_speed, pinned, total_input_tokens, total_output_tokens
+             FROM threads WHERE thread_id = 't1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(pid.as_deref(), Some("p1"));
+    assert_eq!(speed.as_deref(), Some("fast"));
+    assert_eq!(pinned, 1);
+    assert_eq!(in_tok, 120);
+    assert_eq!(out_tok, 45);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM turns WHERE thread_id='t1'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM session_bindings WHERE thread_id='t1'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM approvals WHERE thread_id='t1'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM questions WHERE thread_id='t1'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM context_checkpoints WHERE thread_id='t1'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        1
+    );
+
+    // Inserting a thread with non-existent non-NULL project_id is still rejected by FK!
+    assert!(db
+        .execute(
+            "INSERT INTO threads(thread_id,project_id,title,status,active_agent_id,execution_mode,created_at,updated_at)
+             VALUES ('t_bad','missing_proj','Bad','idle','codex','supervised','now','now')",
+            [],
+        )
+        .is_err());
+
+    // Inserting a standalone project-less thread (project_id = NULL) succeeds cleanly along with child rows.
+    db.execute_batch(
+        "
+        INSERT INTO threads(thread_id,project_id,title,status,active_agent_id,execution_mode,created_at,updated_at)
+            VALUES ('t_direct',NULL,'Direct Chat','idle','codex','supervised','now','now');
+        INSERT INTO turns(turn_id,thread_id,seq,agent_id,execution_mode,prompt,status,context_mode,started_at)
+            VALUES ('u_direct','t_direct',1,'codex','supervised','hi','completed','native_resume','now');
+        INSERT INTO session_bindings VALUES('t_direct','u_direct','codex','sess_direct',NULL,'/tmp/chat',0,NULL);
+        INSERT INTO approvals(approval_id,short_code,thread_id,turn_id,agent_id,tool_name,risk_level,target_summary,detail_json,status,created_at)
+            VALUES ('a_direct','C3D4','t_direct','u_direct','codex','bash','low','pwd','{}','pending','now');
+        ",
+    )
+    .unwrap();
+
+    // Deleting project p1 cascades ONLY t1 and its children, preserving t_direct and its children!
+    db.execute("DELETE FROM projects WHERE project_id = 'p1'", [])
+        .unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM threads WHERE thread_id='t1'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM turns WHERE thread_id='t1'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM session_bindings WHERE thread_id='t1'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM approvals WHERE thread_id='t1'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM threads WHERE thread_id='t_direct' AND project_id IS NULL", [], |r| r.get::<_, i64>(0)).unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM turns WHERE thread_id='t_direct'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM session_bindings WHERE thread_id='t_direct'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        1
+    );
+
+    // Deleting standalone thread t_direct cascades its turns, session_bindings, and approvals!
+    db.execute("DELETE FROM threads WHERE thread_id = 't_direct'", [])
+        .unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM turns WHERE thread_id='t_direct'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM session_bindings WHERE thread_id='t_direct'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM approvals WHERE thread_id='t_direct'", [], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
 }

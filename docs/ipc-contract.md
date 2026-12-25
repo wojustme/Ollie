@@ -47,16 +47,21 @@ Enabled MCP servers are injected automatically into Codex (`-c mcp_servers.*`), 
 - `stage_attachment(sourcePath: string) -> AttachmentRef`
 - `stage_attachment_bytes(raw body, x-ollie-filename header) -> AttachmentRef` accepts a clipboard file as binary data. The header contains a percent-encoded UTF-8 filename without a path.
 
+`CreateThreadInput.projectId?: string | null` and `ThreadRecord.projectId: string | null` support both project-scoped threads and **standalone project-less Direct Chats**:
+- When `projectId` is omitted, `null`, or blank, `create_thread` creates a standalone chat (`ThreadRecord.projectId = null`) inheriting `AppSettings.defaultAgentId` (fallback `"codex"`), default execution mode `supervised`, and default title `"New Chat"`.
+- Standalone chats execute inside an isolated per-thread scratch workspace (`~/.ollie/chats/<threadId>`) with no project `maxExecutionMode` ceiling, no Git worktree, and no Git snapshots. Deleting a standalone thread removes its scratch workspace directory.
+- Deleting a project cascades only threads belonging to that project; standalone chats (`projectId: null`) and their search index entries are never affected.
+
 A page contains the last 40 turns by default, in ascending sequence order. The navigator uses a 12-turn neighbourhood for explicit jumps. Pass the first sequence as the exclusive `beforeSeq` cursor. Limits are clamped to 1–200. On project and thread edits or message submission, omitting a model, reasoning or speed override preserves the previous selection for the same agent. Explicit `null` clears it.
 
 `send_message` can wait in a cancellable queue. A cancelled queued request rejects without creating a turn. After `turn_started`, `cancel_turn` signals the runner and `turn_finished` supplies the final state. Codex and ACP steering only succeeds after a remote acknowledgement.
 
 ### Collaboration
 
-- `SendMessageInput.autoReview?: boolean` defaults to false. A true value schedules one peer call only when the writing turn completes successfully. Manual reviews accept completed Codex or Antigravity writing turns. Each reviewer gets a fresh Plan session and its own working directory.
+- `SendMessageInput.autoReview?: boolean` defaults to false. A true value schedules one peer call only when the writing turn completes successfully. Manual reviews accept completed Codex or Antigravity writing turns. Each reviewer gets a fresh Plan session and its own working directory. On standalone direct chats (where no Git snapshot pair exists), reviews evaluate the prompt and response without a diff patch.
 - A review turn has `reviewOfSeq` set to the source sequence. Other turns use null. `handoffFromAgentId` indicates the source agent. Writers keep their selected model and native session when a review finishes. Reviews accept cancellation but reject steering and nested review.
 - `review_queued { threadId, turnSeq, agentId }` precedes the writer's `turn_finished`. Keep the review pending until `turn_started` identifies that source or `review_skipped { threadId, turnSeq, reason }` arrives. The automatic queue and both runners share one cancellation token.
-- `fork_thread` returns a new thread. A nonempty `nativeSessionId` indicates that the CLI fork succeeded. A null ID selects replay on the next send. The local fork always stops at the inclusive `throughSeq` when supplied.
+- `fork_thread` returns a new thread (preserving `projectId: null` and creating an isolated `~/.ollie/chats/<childThreadId>` workspace for standalone chats). A nonempty `nativeSessionId` indicates that the CLI fork succeeded. A null ID selects replay on the next send. The local fork always stops at the inclusive `throughSeq` when supplied.
 - Attachments must be unmodified receipts from `stage_attachment` or `stage_attachment_bytes`. Send up to eight files (8 MiB each, 12 MiB total). Native payloads are built in Rust after capability negotiation. Path fallback emits a warning.
 
 ### Approvals & QuestionGate
@@ -79,8 +84,15 @@ Omitting `previewPath` returns metadata alone. An empty string requests a bounde
 
 The file viewer sets `omitRawDiff` to `true` to receive an empty `rawDiff` while retaining the bounded patch in `files[].patch`. Omitting the flag preserves the original response. The viewer caches up to eight additional patches per summary, two in Eco. Refreshing, changing scope or losing focus invalidates cached patches. In Performance, a stable selection can warm the next patch using the same immutable summary.
 
+For standalone direct chats (`ThreadRecord.projectId === null`):
+- `get_thread_diff`, `get_thread_diff_summary`, and `get_thread_file_diff` return an empty `WorktreeDiffResponse` cleanly without error; `get_thread_diff_count` returns `0`.
+- `revert_thread_to_turn` skips Git snapshot restoration, rewinds turn history to `turnSeq`, bumps `historyEpoch`, clears any native session binding, and emits `thread_updated`.
+- `land_worktree` rejects with an invalid-input error (`"standalone chat does not use a Git worktree"`).
+
 ### Search (SQLite FTS5)
 - `search_threads(query: string, limit?: number | null) -> SearchHit[]`
+
+`SearchHit.projectId: string | null` is `null` for hits originating from standalone direct chats and the owning project ID for project-scoped thread hits.
 
 ### Agents, Doctor & Browser-Use MCP
 - `run_agent_doctor() -> AgentDoctorItem[]`
