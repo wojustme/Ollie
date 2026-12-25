@@ -23,10 +23,14 @@ Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebVi
   Codex 与 Antigravity 分别保存原生会话。切换回来时，绑定有效且间隔不超过 10 轮，补充期间的可见对话和审查意见。会话失效、回滚或间隔过长时，使用本地摘要和近期对话恢复。
 - **四级安全执行模式与 Fail-Closed 审批 / 4-Tier Execution Modes & Fail-Closed Gates**  
   统一提供 `Plan` < `Supervised` < `Accept Edits` < `Auto` 四级权限，支持项目级上限锁定（`max_execution_mode`）；工具权限审批与 `QuestionGate` 提问均采用 Fail-Closed 阻塞机制，并支持运行中实时 Steering 纠偏。Codex 申请额外文件或网络权限时，须在审批卡上明确允许，仅在当前轮生效。Plan 和独立审查会拒绝此类申请。
+- **内置 MCP 框架与纯 Rust Browser-Use / Built-in MCP & Pure-Rust CDP Browser-Use**  
+  内置纯 Rust `ollie-mcp` stdio 服务（支持 MCP `2024-11-05` / `2025-03-26`，由主程序 `mcp-stdio` 子命令或同目录 `ollie-mcp` 二进制托管）与纯 Rust CDP 浏览器自动化引擎 `ollie-browser`（17 个浏览器工具、持久化独立 Profile、AXTree + DOM 交互快照、CAPTCHA/登录墙检测与外部 `http`/`ws` CDP 接入）。同时支持在设置中管理外部 stdio MCP Servers，按轮次注入至 Codex、Claude Code 与 ACP 智能体，并在 `Plan` 模式下服务端拦截非只读工具。
+- **无项目直聊与懒创建草稿 / Project-less Direct Chat & Lazy Drafts**  
+  无需绑定 Git 仓库或文件夹即可发起独立直聊，每个直聊自动分配 `<OLLIE_HOME>/chats/<thread_id>` 隔离工作目录（SQLite v5/v6）。新建对话在首次发送前仅保持前端懒草稿状态，避免产生空白历史会话。
 - **BYOS 多账号池与系统钥匙串 / BYOS Multi-Account Pool & OS Keychain**  
   按智能体隔离账号配置目录（`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`GEMINI_CLI_HOME`、`DSH_HOME`），不覆盖系统 `HOME`/`USERPROFILE`；可选 API Key 托管于 macOS Keychain / Windows Credential Manager，支持优先级轮询与 HTTP 429 自动冷却切换。
 - **原生桌面体验 / Native Desktop Experience**  
-  嵌入式 SQLite WAL + FTS5 秒级全文检索（`Cmd/Ctrl+Shift+F`）、命令面板（`Cmd/Ctrl+K`）、Arena 双线程同屏对比、防休眠（Keep-Awake）、一键外部 IDE 打开与 Finder/Explorer 定位、暖羊皮纸浅色 / 深墨暗色主题，以及完整中英双语界面。
+  嵌入式 SQLite WAL + FTS5 秒级全文检索（`Cmd/Ctrl+Shift+F`）、命令面板（`Cmd/Ctrl+K`）、实时所见即所得 Markdown 输入框、左侧刻度导航与悬停预览气泡、全新轮次卡片与 Markdown 表格样式、每轮耗时/Token 统计与生效模型/推理强度/速度标识、Arena 双线程同屏对比、防休眠（Keep-Awake）、一键外部 IDE 打开与 Finder/Explorer 定位、Warm Alabaster 浅色 / Obsidian Slate 暗色 WCAG AA 主题，以及完整中英双语界面。
 
 ---
 

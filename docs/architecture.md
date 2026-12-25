@@ -8,25 +8,29 @@ Ollie targets macOS 13.5+ (Intel and Apple Silicon) and Windows 11 x64. The Taur
 React UI → Tauri commands → HostBridge / ollie-engine
    ↑                               ├─ ollie-core       Domain, context and settings
    └──── ollie://event ────────────┤
-                                   ├─ ollie-storage    SQLite and attachments
+                                   ├─ ollie-storage    SQLite (v6) and attachments
                                    ├─ ollie-workspace  Git, snapshots and diffs
-                                   └─ ollie-agents     Adapters, pools and protocols
+                                   ├─ ollie-mcp        Stdio MCP framework & tool suites
+                                   ├─ ollie-browser    Pure-Rust CDP Browser-Use engine
+                                   └─ ollie-agents     Adapters, pools, MCP injection & protocols
 ```
 
 See the [IPC contract](ipc-contract.md) for command signatures and event ordering.
 
 ## 2. Pure-Rust In-Process Engine
 
-Ollie's backend is organized into five workspace crates plus the `src-tauri` desktop host:
+Ollie's backend is organized into seven workspace crates plus the `src-tauri` desktop host:
 
 | Crate | Responsibility |
 | --- | --- |
-| `crates/ollie-core` | Canonical domain types & IPC DTOs, `OllieError`, unified 4-tier execution modes (`Plan < Supervised < AcceptEdits < Auto`) with project ceiling clamping, dual-mode context compiler (`NativeResume` vs `ReplayFolded`), BYOS account selection/cooldown helpers, and cross-platform `OlliePaths`. |
-| `crates/ollie-storage` | Thread-safe `OllieStore` wrapping `parking_lot::Mutex<rusqlite::Connection>` (`rusqlite` with `bundled` + `modern_sqlite`), idempotent schema migrations, WAL pragmas, FTS5 `search_index` with safe query sanitization and LIKE fallback, and SHA-256 content-addressed attachment blob staging. |
+| `crates/ollie-core` | Canonical domain types & IPC DTOs (including MCP/Browser-Use settings and project-less chats), `OllieError`, unified 4-tier execution modes (`Plan < Supervised < AcceptEdits < Auto`) with project ceiling clamping, dual-mode context compiler (`NativeResume` vs `ReplayFolded`), BYOS account selection/cooldown helpers, and cross-platform `OlliePaths`. |
+| `crates/ollie-storage` | Thread-safe `OllieStore` wrapping `parking_lot::Mutex<rusqlite::Connection>` (`rusqlite` with `bundled` + `modern_sqlite`), idempotent schema migrations (v1–v6), WAL pragmas, FTS5 `search_index` with safe query sanitization and LIKE fallback, and SHA-256 content-addressed attachment blob staging. |
 | `crates/ollie-workspace` | Async Git runner (`tokio::process::Command`), `WorktreeEngine` for per-thread isolation and GC, and hidden-ref snapshots, diffs, revert and land operations. |
-| `crates/ollie-agents` | Async Tokio agent runtime, built-in and custom manifests, strict environment sanitization with BYOS isolation, protocol runners, Fail-Closed `PermissionGate` / `QuestionGate`, activity watchdog, and parallel `run_doctor`. |
-| `crates/ollie-engine` | Headless turn orchestration, session bindings, scheduling, event batching, permission gates, account selection and platform helpers. Tests supply a mock `HostBridge`. |
-| `src-tauri` | Command routing, native dialogs, notifications, tray, host lifecycle and UI event delivery. |
+| `crates/ollie-mcp` | Transport-agnostic MCP tool & suite traits (`McpTool`, `McpToolSuite`, `ToolRegistry`), fail-closed Plan-mode enforcement, newline-delimited JSON-RPC 2.0 stdio server (`2024-11-05` / `2025-03-26`), the 17-tool `BrowserToolSuite`, and the `ollie-mcp` CLI entrypoint. |
+| `crates/ollie-browser` | Pure-Rust Chrome DevTools Protocol (CDP) Browser-Use engine with cross-platform Chromium discovery, zero-dependency async RFC 6455 WebSocket & HTTP/1.1 localhost client, multiplexed CDP RPC, managed persistent-profile launching or external `http`/`ws` CDP attachment, AXTree + DOM interactive snapshots with CAPTCHA/login-wall detection, and high-level browser automation actions. |
+| `crates/ollie-agents` | Async Tokio agent runtime, built-in and custom manifests, strict environment sanitization with BYOS isolation, multi-CLI stdio MCP injection, protocol runners, Fail-Closed `PermissionGate` / `QuestionGate`, activity watchdog, and parallel `run_doctor`. |
+| `crates/ollie-engine` | Headless turn orchestration, MCP/Browser-Use resolution, session bindings, scheduling, event batching, permission gates, account selection and platform helpers. Tests supply a mock `HostBridge`. |
+| `src-tauri` | Command routing, self-hosted `mcp-stdio` subcommand dispatch, native dialogs, notifications, tray, host lifecycle and UI event delivery. |
 
 ### Resource policy
 
@@ -53,6 +57,10 @@ The first text delta is immediate. On losing window focus the engine batches tex
 
 Full-text search runs against an embedded FTS5 virtual table (`search_index`) kept in sync transactionally on thread and turn writes. Queries containing punctuation (`-`, `:`, `/`, etc.) are sanitized before hitting FTS5 and gracefully fall back to `LIKE` matching when needed.
 
+Schema migrations run idempotently up to **v6**:
+- **v5 (`nullable_thread_project_id`)**: Rebuilds `threads` with a nullable `project_id` and validates foreign keys so standalone project-less Direct Chats coexist cleanly alongside project-scoped threads.
+- **v6 (`session_binding_override_flags`)**: Adds `has_model_override`, `has_effort_override`, and `has_speed_override` columns to `session_bindings` so resolved effective model/effort/speed metadata can be emitted live and persisted per turn without losing explicit override state.
+
 ---
 
 ## 3. Git Worktrees & Hidden-Ref Snapshots
@@ -67,6 +75,7 @@ Full-text search runs against an embedded FTS5 virtual table (`search_index`) ke
 ### Thread Worktree Isolation (`WorktreeEngine`)
 - **`IsolatedWorktree` (default for Git repos)**: Creates a dedicated branch `ollie/<short_id>` and worktree at `<ollie_home>/worktrees/<project_slug>/<short_id>`. Existing valid worktrees are reused idempotently; repositories with an unborn `HEAD` fall back cleanly to in-place execution.
 - **`SharedInPlace`**: Runs directly in the project root (also used automatically for non-Git directories).
+- **Standalone Direct Chat (`project_id = None`)**: Runs in an isolated scratch workspace at `<ollie_home>/chats/<thread_id>` without creating Git worktrees or snapshot refs, while keeping full agent execution, attachments, MCP tools, and search history.
 - **Cleanup & GC**: Removing a thread cleans up its worktree (`git worktree remove --force`, `git worktree prune`), deletes the temporary branch when safe, and purges thread snapshot refs. `gc_orphaned_worktrees` prunes stale directories.
 
 ### Hidden-Ref Snapshots, Diff, Revert & Land
@@ -84,7 +93,7 @@ Full-text search runs against an embedded FTS5 virtual table (`search_index`) ke
 
 ## 4. Dual-Mode Context Engine
 
-Schema v4 stores a native cursor per thread and agent. Each cursor must match a completed writing turn, account, workspace, project instructions and history epoch. Clearing an override also prevents stale CLI settings from being reused. Codex and Antigravity can resume across up to ten intervening peer turns. Only the missing visible requests, steering, replies and changed paths accompany that resume. A failed or interrupted writing turn invalidates the earlier cursor.
+Schema v4–v6 stores a native cursor per thread and agent together with explicit override flags (`has_model_override`, `has_effort_override`, `has_speed_override`). Each cursor must match a completed writing turn, account, workspace, project instructions and history epoch. Effective model, reasoning effort, and inference speed are resolved by the engine/adapters, emitted live during streaming, and persisted on each turn alongside duration and token metrics. Clearing an override prevents stale CLI settings from being reused. Codex and Antigravity can resume across up to ten intervening peer turns. Only the missing visible requests, steering, replies and changed paths accompany that resume. A failed or interrupted writing turn invalidates the earlier cursor.
 
 A definitive missing-session error before submission triggers one replay. Authentication and transport errors are surfaced to avoid duplicate prompts. Native Fork requires a cursor at the exact thread tip. The engine checks the child ID from Codex `thread/fork` or ACP `session/fork`. Historical forks copy the selected prefix and its search index in SQLite without loading the full conversation into memory.
 
@@ -107,6 +116,15 @@ Replay reads the most recent ten turns plus a rolling digest. Existing conversat
 | `antigravity` | Antigravity | `agy acp` | `acp` (JSON-RPC 2.0 ACP v1, `antigravity` dialect) | `GEMINI_CLI_HOME` |
 | `dsh` | DeepSeek Harness | `dsh --profile acp` | `acp` (JSON-RPC 2.0 ACP v1, `dsh` dialect) / `dsh-headless` | `DSH_HOME` |
 | *(custom)* | User-defined | Custom argv | `acp` or `generic-stdio` | Optional custom env |
+
+### Built-in MCP, Browser-Use & External MCP Servers
+
+Ollie bundles a pure-Rust stdio MCP framework (`crates/ollie-mcp`) and a pure-Rust CDP Browser-Use engine (`crates/ollie-browser`) alongside user-configured external stdio MCP Servers:
+
+- **Per-Turn Server Resolution**: `resolve_mcp_servers` in `ollie-engine` builds the effective server list per turn. When Browser-Use is enabled, it registers the reserved `ollie_browser` server using either the sibling `ollie-mcp` executable or the self-hosted `<app> mcp-stdio --suite browser` entrypoint with the turn's effective `execution_mode`, headless/headed preference, viewport size, and optional custom Chromium binary or `http`/`ws` CDP endpoint. Enabled external stdio MCP Servers are appended and deduplicated.
+- **Multi-CLI Injection & Warm Pool Isolation**: `ollie-agents` injects resolved servers natively per protocol—Codex via `-c mcp_servers.<id>.*` TOML CLI overrides, Claude Code via `--mcp-config` JSON, and ACP agents via `mcpServers` in `session/new` and `session/load`. Warm process pools incorporate `compute_mcp_signature` into their pool keys so server or mode changes recycle CLI processes cleanly.
+- **Browser-Use Engine (`ollie-browser`)**: Discovers local Chromium/Chrome/Edge/Brave binaries or attaches to a validated `http`/`ws` CDP endpoint, launches a managed browser backed by `<ollie_home>/browser/profile` and `endpoint.json`, captures combined AXTree + DOM interactive element snapshots with CAPTCHA/login-wall detection, and exposes 17 tools through `BrowserToolSuite`.
+- **Plan-Mode & Review Defense-in-Depth**: Independent peer reviews receive an empty MCP list. Inside `ollie-mcp`, `ToolRegistry` fails closed in `Plan` mode, permitting only tools annotated with `readOnlyHint = true` and refusing mutating browser actions before execution.
 
 ### Peer reviews and native attachments
 
@@ -164,7 +182,10 @@ The patch table reuses a fixed-height viewport plus 16 guard rows. Eco caches tw
 - **Granular `useSyncExternalStore` Store (`src/ipc/store.ts`)**: Panes subscribe via `useStoreSelector` to only the slices they render, preventing sidebar, header, or inactive pane re-renders during streaming.
 - **`requestAnimationFrame` Delta Coalescing**: Incoming `turn_delta` events from `ollie://event` are buffered in a `pendingDeltas` map and flushed at most once per animation frame (`<= 60 Hz`), coalescing bursty LLM token chunks into a single immutable turn update.
 - **Memoized Markdown & Completed Turns**: `src/utils/markdown.ts` wraps `marked` with an LRU render cache and one-click code copy controls; completed turn items stay memoized while only the active streaming tail updates.
-- **Bilingual & Dual-Theme Design System**: Ships with Warm Parchment & Ink light theme (`#f5f1e7` canvas), Deep Ink dark theme (`#161411` canvas), System theme sync, distinct 4-agent brand tokens, and complete `zh-CN` / `en-US` localization (`src/i18n/`).
+- **Live WYSIWYG Markdown Composer (`src/components/RichMarkdownInput.tsx`, `src/utils/composerMarkdown.ts`)**: Renders Markdown formatting (headings, lists, blockquotes, inline code, links, fenced blocks) live inside the composer while preserving canonical Markdown serialization, undo/redo caret paths, and staged attachments.
+- **Lazy Draft Threads**: New standalone direct chats and project threads remain lightweight client-side drafts in `src/ipc/store.ts` until the first message is sent, avoiding empty SQLite rows or premature scratch/worktree directories.
+- **Conversation Cards, Left Tick Navigator & Turn Telemetry**: Redesigned user bubbles and assistant execution cards with auto-collapsing thinking/progress panels and styled Markdown tables; a left-edge tick rail (`src/components/TurnList.tsx`) with hover preview popovers and keyboard navigation; and per-turn headers/footers displaying resolved model, reasoning effort, inference speed, turn duration, and token stats (also aligned cleanly in narrow Arena columns).
+- **Unified Dual-Theme Design System (WCAG AA)**: Ships with **Warm Alabaster & Slate-Cobalt** light theme (`#f6f5f0` canvas) and **Obsidian Slate** dark theme (`#121417` canvas), System theme sync, WCAG AA contrast tokens across surfaces and controls, distinct 4-agent brand tokens, and complete `zh-CN` / `en-US` localization (`src/i18n/`).
 - **Zero-Backend Preview Mode**: When `window.__TAURI_INTERNALS__` is absent (such as `pnpm dev` in a browser), `src/ipc/preview.ts` provides a realistic in-memory dataset and simulated streaming so every pane, modal, diff, and approval flow can be iterated on rapidly.
 
 ---
@@ -185,11 +206,13 @@ Ollie/
 │   ├── ci.yml                      # macOS arm64/x64 + Windows 11 CI matrix
 │   └── release-desktop.yml         # 3-target native installer release pipeline
 ├── crates/
-│   ├── ollie-engine/               # Scheduler, turn lifecycle, sessions and host bridge
+│   ├── ollie-engine/               # Scheduler, turn lifecycle, MCP resolution, sessions & host bridge
 │   ├── ollie-core/                 # Domain types, context engine, BYOS, paths
-│   ├── ollie-storage/              # Bundled SQLite WAL + FTS5 + blob store
+│   ├── ollie-storage/              # Bundled SQLite WAL (v6) + FTS5 + blob store
 │   ├── ollie-workspace/            # Cross-platform Git worktrees & hidden-ref snapshots
-│   └── ollie-agents/               # Tokio agent runtime, protocols, warm pool, Doctor
+│   ├── ollie-mcp/                  # Pure-Rust stdio MCP framework & BrowserToolSuite
+│   ├── ollie-browser/              # Pure-Rust CDP Browser-Use engine
+│   └── ollie-agents/               # Tokio agent runtime, protocols, MCP injection, warm pool, Doctor
 ├── src-tauri/                      # Tauri v2 native desktop host & platform layer
 │   ├── tauri.conf.json             # App metadata, CSP, macOS/Windows bundle config
 │   └── src/                        # Command handlers, platform modules, tray
@@ -216,6 +239,12 @@ Ollie resolves its local data root via `OlliePaths::resolve()`:
 │   └── blobs/                      # SHA-256 content-addressed staged attachments
 ├── worktrees/
 │   └── <project_slug>/<short_id>/  # Isolated per-thread Git worktrees
+├── chats/
+│   └── <thread_id>/                # Isolated scratch workspaces for standalone direct chats
+├── browser/
+│   ├── profile/                    # Persistent managed Chromium profile
+│   ├── endpoint.json               # Active managed CDP endpoint descriptor
+│   └── screenshots/                # Captured Browser-Use screenshots
 ├── accounts/
 │   └── <agent_id>/<account_id>/    # Isolated BYOS CLI account config directories
 └── logs/                           # Desktop host diagnostics logs
