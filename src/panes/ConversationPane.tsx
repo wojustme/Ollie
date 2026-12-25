@@ -190,11 +190,43 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
       if (busy || isRunning || !turn.prompt) return;
       composerDrafts.forThread(turn.threadId).setPrompt(turn.prompt);
       const focusComposer = () => {
-        const textarea = document.querySelector<HTMLTextAreaElement>(".composer-textarea");
-        if (textarea && !textarea.hidden) {
-          textarea.focus();
-          const end = textarea.value.length;
-          textarea.setSelectionRange(end, end);
+        const editor = document.querySelector<HTMLElement>(".composer-textarea");
+        if (!editor || editor.hidden) return;
+        editor.focus();
+        if (editor instanceof HTMLTextAreaElement) {
+          const end = editor.value.length;
+          editor.setSelectionRange(end, end);
+        } else if (editor.isContentEditable) {
+          let node: Node = editor;
+          while (node.lastChild) {
+            const last = node.lastChild;
+            if (last instanceof HTMLElement && last.tagName === "BR") {
+              if (last.previousSibling) {
+                node = last.previousSibling;
+                continue;
+              }
+              break;
+            }
+            node = last;
+          }
+          const range = document.createRange();
+          if (node.nodeType === Node.TEXT_NODE) {
+            range.setStart(node, node.textContent?.length ?? 0);
+          } else {
+            const offset =
+              node.childNodes.length === 1 &&
+              node.firstChild instanceof HTMLElement &&
+              node.firstChild.tagName === "BR"
+                ? 0
+                : node.childNodes.length;
+            range.setStart(node, offset);
+          }
+          range.collapse(true);
+          const sel = window.getSelection();
+          if (sel) {
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
         }
       };
       requestAnimationFrame(() => {

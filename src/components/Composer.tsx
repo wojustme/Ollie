@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -11,21 +11,30 @@ import {
   FolderClosed,
   Italic,
   List,
+  ListOrdered,
   Lock,
   Maximize,
   Minimize,
   Paperclip,
   Plus,
+  Quote,
   ScanSearch,
   Shield,
   Square,
+  SquareCode,
   X,
 } from "lucide-react";
 import "./composer.css";
 import { Select, type SelectOption } from "./Select";
 import { ComposerPopover } from "./ComposerPopover";
 import { ConversationConfig, useModelChoices } from "./ConversationConfig";
-import { formatSelection, type ComposeFormat } from "../utils/composeFormat";
+import {
+  EMPTY_ACTIVE_FORMATS,
+  RichMarkdownInput,
+  type ActiveFormats,
+  type RichFormatAction,
+  type RichMarkdownInputHandle,
+} from "./RichMarkdownInput";
 import { AttachmentList } from "./AttachmentList";
 import { MAX_ATTACHMENTS } from "../ipc/attachmentBatch";
 import { useComposerAttachments } from "./useComposerAttachments";
@@ -47,26 +56,26 @@ import {
   resolveModelTiers,
 } from "../utils/agents";
 
-const supportsFieldSizing = globalThis.CSS?.supports("field-sizing", "content");
-
-// Older WebKit builds need a manual measurement. Keep the dock at its
-// current height while measuring so the history doesn't temporarily expand
-// and clamp the user's scroll position on each keystroke.
-function fitDraft(editor: HTMLTextAreaElement) {
-  const box = editor.parentElement;
-  if (!box) return;
-  box.style.minHeight = `${box.offsetHeight}px`;
-  editor.style.height = "auto";
-  editor.style.height = `${editor.scrollHeight}px`;
-  box.style.removeProperty("min-height");
-}
-
-const formatActions = [
+const formatActions: ReadonlyArray<{
+  kind: RichFormatAction;
+  label:
+    | "composeBold"
+    | "composeItalic"
+    | "composeCode"
+    | "composeList"
+    | "composeOrderedList"
+    | "composeQuote"
+    | "composeCodeBlock";
+  icon: React.ComponentType<{ size?: number }>;
+}> = [
   { kind: "bold", label: "composeBold", icon: Bold },
   { kind: "italic", label: "composeItalic", icon: Italic },
   { kind: "code", label: "composeCode", icon: Code },
-  { kind: "list", label: "composeList", icon: List },
-] as const;
+  { kind: "bulletList", label: "composeList", icon: List },
+  { kind: "orderedList", label: "composeOrderedList", icon: ListOrdered },
+  { kind: "blockquote", label: "composeQuote", icon: Quote },
+  { kind: "codeBlock", label: "composeCodeBlock", icon: SquareCode },
+];
 const mac = /Mac/.test(navigator.platform);
 type EditorSize = "folded" | "normal" | "expanded";
 
@@ -98,11 +107,12 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const [autoReview, setAutoReview] = useState(false);
   const [size, setSize] = useState<EditorSize>("normal");
   const [pickingFolder, setPickingFolder] = useState(false);
+  const [activeFormats, setActiveFormats] = useState<ActiveFormats>(EMPTY_ACTIVE_FORMATS);
   const fileInput = useComposerAttachments(draft, busy || pickingFolder);
   const restoreSize = useRef<EditorSize>("normal");
   const folded = size === "folded" && !busy;
   const expanded = size === "expanded";
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorRef = useRef<RichMarkdownInputHandle | null>(null);
   const doctorRequestedRef = useRef(false);
 
   // A thread can be reopened while the previous composer is still saving.
@@ -114,75 +124,35 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const speed = options.inferenceSpeed ?? "";
   const mode = clampExecutionMode(options.executionMode, project?.maxExecutionMode);
 
-  useLayoutEffect(() => {
-    const el = textareaRef.current;
-    if (supportsFieldSizing || !el || folded) return;
-    if (expanded || !prompt) el.style.removeProperty("height");
-    else fitDraft(el);
-  }, [prompt, expanded, folded]);
-
-  // WebKit retains a pixel offset when text rewraps. Keep the end visible
-  // when resizing a long draft, unless the user scrolled away from it.
-  useLayoutEffect(() => {
-    const el = textareaRef.current;
-    if (!el?.parentElement) return;
-    let atEnd = true;
-    const rememberScroll = () => {
-      if (el.clientHeight) atEnd = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
-    };
-    let width = 0;
-    const observer = new ResizeObserver(([entry]) => {
-      if (!entry || !entry.contentRect.width || el.hidden) return;
-      if (!supportsFieldSizing && width !== entry.contentRect.width &&
-          el.value && !el.parentElement?.classList.contains("is-expanded")) {
-        fitDraft(el);
-      }
-      width = entry.contentRect.width;
-      if (atEnd && el.selectionEnd === el.value.length) el.scrollTop = el.scrollHeight;
-    });
-    el.addEventListener("scroll", rememberScroll);
-    observer.observe(el, { box: "border-box" });
-    return () => {
-      observer.disconnect();
-      el.removeEventListener("scroll", rememberScroll);
-    };
-  }, []);
-
   function resizeEditor(next: EditorSize) {
     if (next === "folded") restoreSize.current = size;
     setSize(next);
-    if (next !== "folded") requestAnimationFrame(() => textareaRef.current?.focus());
+    if (next !== "folded") requestAnimationFrame(() => editorRef.current?.focus("preserve"));
   }
 
-  function editPrompt(text: string, start: number, end = start) {
-    if (folded) setSize(restoreSize.current);
-    draft.setPrompt(text);
-    requestAnimationFrame(() => {
-      const editor = textareaRef.current;
-      if (!editor || editor.value !== text) return;
-      editor.focus();
-      editor.setSelectionRange(start, end);
-    });
-  }
-
-  function handleFormat(kind: ComposeFormat) {
-    const editor = textareaRef.current;
-    if (!editor) return;
-    const result = formatSelection(prompt, editor.selectionStart, editor.selectionEnd, kind);
-    editPrompt(result.text, result.start, result.end);
+  function handleFormat(kind: RichFormatAction) {
+    if (folded) {
+      setSize(restoreSize.current);
+      requestAnimationFrame(() => editorRef.current?.toggleFormat(kind));
+      return;
+    }
+    editorRef.current?.toggleFormat(kind);
   }
 
   async function handleFolder() {
-    const editor = textareaRef.current;
+    const editor = editorRef.current;
     if (!editor || pickingFolder) return;
-    const { selectionStart: start, selectionEnd: end } = editor;
     setPickingFolder(true);
     try {
       const path = await cmd.pickDirectory(thread.worktreePath ?? project?.repoRootPath);
-      if (!path || editor !== textareaRef.current || draft.read() !== snapshot) return;
+      if (!path || editor !== editorRef.current || draft.read() !== snapshot) return;
       // A visible path reference only. Never stage a whole directory.
-      const reference = formatSelection(path, 0, path.length, "code").text + " ";
-      editPrompt(prompt.slice(0, start) + reference + prompt.slice(end), start + reference.length);
+      if (folded) {
+        setSize(restoreSize.current);
+        requestAnimationFrame(() => editorRef.current?.insertInlineCode(path, true));
+      } else {
+        editor.insertInlineCode(path, true);
+      }
     } catch (err) {
       pushToast(String(err), "error");
     } finally {
@@ -276,25 +246,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     }
   };
 
-  const handleKeyDown = (ev: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (ev.nativeEvent.isComposing || ev.keyCode === 229) return;
-    if (ev.key === "Escape" && expanded) {
-      ev.preventDefault();
-      resizeEditor("normal");
-      return;
-    }
-    const isMod = ev.metaKey || ev.ctrlKey;
-    if (sendShortcut === "enter") {
-      if (ev.key === "Enter" && !ev.shiftKey && !isMod) {
-        ev.preventDefault();
-        void handleSubmit();
-      }
-    } else {
-      if (ev.key === "Enter" && isMod) {
-        ev.preventDefault();
-        void handleSubmit();
-      }
-    }
+  const handleEscape = () => {
+    if (expanded) resizeEditor("normal");
   };
 
   const modeOptions = useMemo<SelectOption<AgentExecutionMode>[]>(
@@ -351,14 +304,16 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           />
         )}
 
-        <textarea
-          ref={textareaRef}
-          className="composer-textarea"
-          rows={1}
+        <RichMarkdownInput
+          ref={editorRef}
+          resetKey={thread.threadId}
           hidden={folded}
           value={prompt}
-          onChange={(e) => draft.setPrompt(e.target.value)}
-          onKeyDown={handleKeyDown}
+          onChange={draft.setPrompt}
+          onSubmit={() => void handleSubmit()}
+          onActiveFormatsChange={setActiveFormats}
+          onEscape={handleEscape}
+          sendShortcut={sendShortcut}
           placeholder={
             reviewing || preparing?.kind === "review"
               ? t("reviewDraft")
@@ -459,19 +414,24 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
             >
               {(close) => (
                 <>
-                  {formatActions.map(({ kind, label, icon: Icon }) => (
-                    <button
-                      key={kind}
-                      type="button"
-                      className="compose-menu-item"
-                      onClick={() => {
-                        close();
-                        handleFormat(kind);
-                      }}
-                    >
-                      <Icon size={15} /> {t(label)}
-                    </button>
-                  ))}
+                  {formatActions.map(({ kind, label, icon: Icon }) => {
+                    const active = activeFormats[kind];
+                    return (
+                      <button
+                        key={kind}
+                        type="button"
+                        className="compose-menu-item"
+                        aria-pressed={active}
+                        onClick={() => {
+                          close();
+                          handleFormat(kind);
+                        }}
+                      >
+                        <Icon size={15} /> {t(label)}
+                        {active && <Check size={14} className="compose-check" />}
+                      </button>
+                    );
+                  })}
                 </>
               )}
             </ComposerPopover>

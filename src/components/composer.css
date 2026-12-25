@@ -95,6 +95,190 @@
   height: min(52vh, 580px);
   max-height: none;
 }
+
+/* Live WYSIWYG Markdown editor inside Composer */
+.composer-rich-editor {
+  position: relative;
+  overflow-y: auto;
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  cursor: text;
+  caret-color: var(--accent);
+}
+.composer-rich-editor[hidden] {
+  display: none;
+}
+.composer-rich-editor[data-empty="true"]::before {
+  content: attr(data-placeholder);
+  position: absolute;
+  top: 2px;
+  left: 7px;
+  right: 7px;
+  color: var(--ink-muted);
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-rich-editor::selection,
+.composer-rich-editor *::selection {
+  background: var(--accent-soft);
+}
+[data-theme="dark"] .composer-rich-editor::selection,
+[data-theme="dark"] .composer-rich-editor *::selection {
+  background: rgba(212, 154, 71, 0.28);
+}
+
+.composer-rich-editor > *:first-child {
+  margin-top: 0;
+}
+.composer-rich-editor > *:last-child {
+  margin-bottom: 0;
+}
+
+.composer-rich-editor p {
+  margin: 0;
+  min-height: 1.55em;
+}
+
+.composer-rich-editor ul,
+.composer-rich-editor ol {
+  margin: 2px 0;
+  padding-left: 22px;
+}
+.composer-rich-editor ul {
+  list-style-type: disc;
+}
+.composer-rich-editor ul ul {
+  list-style-type: circle;
+  margin: 2px 0;
+}
+.composer-rich-editor ul ul ul {
+  list-style-type: square;
+}
+.composer-rich-editor ol {
+  list-style-type: decimal;
+}
+.composer-rich-editor ol ol {
+  margin: 2px 0;
+}
+.composer-rich-editor li {
+  margin: 4px 0;
+  padding-left: 2px;
+}
+.composer-rich-editor li::marker {
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+[data-theme="dark"] .composer-rich-editor li::marker {
+  color: var(--ink-secondary);
+}
+
+.composer-rich-editor h1,
+.composer-rich-editor h2,
+.composer-rich-editor h3 {
+  margin: 5px 0 3px;
+  font-weight: 700;
+  line-height: 1.32;
+  letter-spacing: -0.01em;
+  color: var(--ink-primary);
+}
+.composer-rich-editor h1 {
+  font-size: 1.24em;
+}
+.composer-rich-editor h2 {
+  font-size: 1.13em;
+}
+.composer-rich-editor h3 {
+  font-size: 1.04em;
+}
+
+.composer-rich-editor blockquote {
+  margin: 4px 0;
+  padding: 3px 10px;
+  border-left: 3px solid var(--accent);
+  background: var(--bg-muted);
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+  color: var(--ink-secondary);
+}
+[data-theme="dark"] .composer-rich-editor blockquote {
+  background: rgba(212, 154, 71, 0.09);
+  border-left-color: var(--accent);
+  color: var(--ink-secondary);
+}
+.composer-rich-editor blockquote p {
+  margin: 0;
+}
+
+.composer-rich-editor strong,
+.composer-rich-editor b {
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+.composer-rich-editor em,
+.composer-rich-editor i {
+  font-style: italic;
+}
+.composer-rich-editor del,
+.composer-rich-editor s {
+  text-decoration: line-through;
+  color: var(--ink-secondary);
+}
+
+.composer-rich-editor code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: 0.87em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+}
+[data-theme="dark"] .composer-rich-editor code:not(pre code) {
+  border-color: var(--border-default);
+}
+
+.composer-rich-editor pre {
+  position: relative;
+  margin: 5px 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+  border: 1px solid var(--border-default);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12.4px;
+  line-height: 1.5;
+  tab-size: 2;
+}
+.composer-rich-editor pre[data-lang]:not([data-lang=""]) {
+  padding-top: 22px;
+}
+.composer-rich-editor pre[data-lang]:not([data-lang=""])::before {
+  content: attr(data-lang);
+  position: absolute;
+  top: 4px;
+  right: 8px;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--ink-muted);
+  pointer-events: none;
+  user-select: none;
+}
+.composer-rich-editor pre code {
+  display: block;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: inherit;
+  line-height: inherit;
+  color: var(--ink-primary);
+  white-space: pre;
+}
 .composer-toolbar,
 .composer-controls,
 .composer-actions {
@@ -202,7 +386,7 @@
 }
 .composer-popover.align-right { left: auto; right: 0; }
 .compose-tools-menu { width: 236px; }
-.compose-format-menu { min-width: 144px; }
+.compose-format-menu { min-width: 164px; }
 .compose-menu-item {
   display: flex;
   align-items: center;
@@ -216,7 +400,11 @@
   white-space: nowrap;
 }
 .compose-menu-item:hover:not(:disabled) { background: var(--bg-hover); }
-.compose-menu-item[aria-pressed="true"] { color: var(--accent); }
+.compose-menu-item[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 550;
+}
 .compose-check { margin-left: auto; color: var(--accent); }
 .compose-permissions {
   display: grid;
