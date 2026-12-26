@@ -64,16 +64,7 @@
   flex: none;
   max-height: 11vh;
   overflow-y: auto;
-}
-.composer-box .collaboration-note,
-.compose-mode-note { padding-inline: 7px; }
-.compose-mode-note {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  color: var(--accent);
-  font-size: 12px;
-  font-weight: 550;
+  padding-inline: 7px;
 }
 
 .composer-textarea {
@@ -295,6 +286,35 @@
   color: var(--ink-primary);
 }
 .compose-fold { gap: 3px; padding-inline: 5px; }
+.composer-actions .compose-permissions {
+  padding-inline: 6px;
+  gap: 4px;
+  color: var(--ink-secondary);
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+.composer-actions .compose-permissions:is(:hover:not(:disabled), .open) {
+  background: var(--bg-hover);
+  border-color: transparent;
+}
+.composer-actions .compose-permissions:focus-visible {
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+.compose-permissions :is(.ui-select-prefix, .ui-select-chevron) { color: inherit; }
+.compose-permissions.mode-auto { color: var(--status-warn); }
+.compose-permission-scope {
+  padding: 4px 8px;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.compose-permission-scope strong {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 3px;
+}
 .compose-aa { font-size: 13px; font-weight: 650; }
 .compose-chevron { transition: transform 120ms; }
 [aria-expanded="true"] > .compose-chevron { transform: rotate(180deg); color: var(--accent); }
@@ -407,7 +427,7 @@
   box-shadow: var(--shadow-lg);
 }
 .composer-popover.align-right { left: auto; right: 0; }
-.compose-tools-menu { width: 236px; }
+.compose-tools-menu { min-width: 164px; }
 .compose-format-menu { min-width: 164px; }
 .compose-menu-item {
   display: flex;
@@ -428,13 +448,6 @@
   font-weight: 550;
 }
 .compose-check { margin-left: auto; color: var(--accent); }
-.compose-permissions {
-  display: grid;
-  gap: 5px;
-  margin-top: 5px;
-  border-top: 1px solid var(--border-subtle);
-  padding: 9px 6px 6px;
-}
 
 .composer-config-panel {
   /* Align to the trigger after three tools. Slide left as the available
@@ -484,17 +497,17 @@
 .config-model-name > strong { font-weight: 600; }
 .config-model-name > .mono { color: var(--ink-muted); font-size: 11px; }
 
-@container (max-width: 690px) {
+@container (max-width: 790px) {
   .config-pill-detail { display: none; }
   .composer-config-trigger > strong { max-width: 104px; }
 }
-@container (max-width: 610px) {
+@container (max-width: 680px) {
   .composer-toolbar { --tool-gap: 3px; }
   .compose-fold span, .compose-send-main kbd { display: none; }
   .composer-config-trigger > strong { max-width: 88px; }
   .composer-actions { gap: var(--tool-gap); }
 }
-@container (max-width: 475px) {
+@container (max-width: 540px) {
   .composer-config-trigger { font-size: 12px; gap: 4px; padding-inline: 5px; }
   .composer-config-trigger > svg { margin-left: 0; }
   .config-pill-model { padding-left: 4px; }
@@ -502,9 +515,9 @@
   .composer-config-panel .modal-header,
   .composer-config-panel .modal-footer { padding-inline: 14px; }
 }
-@container (max-width: 400px) {
+@container (max-width: 490px) {
   .config-pill-model { display: none; }
 }
-@container (max-width: 350px) {
+@container (max-width: 460px) {
   .composer-toolbar { flex-wrap: wrap; }
 }

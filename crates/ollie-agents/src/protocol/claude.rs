@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::mpsc;
-use uuid::Uuid;
 
 use crate::manifest::{build_sanitized_env, current_host_env, AgentManifest};
 use crate::process::{spawn_agent_process, terminate_child};
@@ -34,9 +33,12 @@ const CLAUDE_VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"]
 pub fn normalize_claude_permission_mode(mode: AgentExecutionMode) -> Option<&'static str> {
     match mode {
         AgentExecutionMode::Plan => Some("plan"),
-        AgentExecutionMode::Supervised => None,
-        AgentExecutionMode::AcceptEdits => Some("acceptEdits"),
-        AgentExecutionMode::Auto => Some("auto"),
+        // "default" is the backward-compatible spelling of Manual. Omitting the
+        // flag would let a user's defaultMode override the thread's selection.
+        AgentExecutionMode::Supervised => Some("default"),
+        // Native "auto" uses a classifier that can approve actions outside the
+        // workspace. Only allow automatic commands inside the CLI's sandbox.
+        AgentExecutionMode::AcceptEdits | AgentExecutionMode::Auto => Some("acceptEdits"),
     }
 }
 
@@ -71,7 +73,8 @@ pub fn build_claude_process_signature(request: &AgentTurnRequest, env_hash: &str
     let attach_dirs = collect_attachment_dirs(&request.attachments);
     let mcp_sig = compute_mcp_signature(request.effective_mcp_servers());
     format!(
-        "model={};effort={};env={};dirs={};mcp={}",
+        "mode={};model={};effort={};env={};dirs={};mcp={}",
+        request.execution_mode.as_str(),
         request.model_id.as_deref().unwrap_or("default"),
         request.reasoning_effort.as_deref().unwrap_or(""),
         env_hash,
@@ -133,6 +136,18 @@ pub fn build_claude_spawn_args(
     if let Some(perm_mode) = normalize_claude_permission_mode(request.execution_mode) {
         args.push("--permission-mode".to_string());
         args.push(perm_mode.to_string());
+    }
+
+    if request.agent_id == "claude" {
+        // Use the bidirectional host channel, including on older CLIs that
+        // predate --permission-prompts. Leave custom launchers' settings alone.
+        if bidirectional_stream && has_stream_json {
+            args.extend(["--permission-prompt-tool".into(), "stdio".into()]);
+        }
+        if request.execution_mode == AgentExecutionMode::Auto {
+            args.push("--settings".into());
+            args.push(r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}"#.into());
+        }
     }
 
     for dir in collect_attachment_dirs(&request.attachments) {
@@ -321,7 +336,6 @@ fn trim_utf8_tail(buf: &mut String, max_bytes: usize) {
 
 struct WarmClaudeState {
     signature: String,
-    applied_perm_mode: Option<&'static str>,
     resolved_model: Option<String>,
     active_turn_tx: Option<mpsc::Sender<String>>,
     last_used: Instant,
@@ -344,7 +358,6 @@ impl WarmClaudeProcess {
         cwd: &Path,
         env: &BTreeMap<String, String>,
         signature: String,
-        applied_perm_mode: Option<&'static str>,
     ) -> Result<Arc<Self>, AgentError> {
         let mut child = spawn_agent_process(binary, args, cwd, env)?;
         let stdin = child
@@ -364,7 +377,6 @@ impl WarmClaudeProcess {
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let state = Arc::new(Mutex::new(WarmClaudeState {
             signature,
-            applied_perm_mode,
             resolved_model: None,
             active_turn_tx: None,
             last_used: Instant::now(),
@@ -414,7 +426,7 @@ impl WarmClaudeProcess {
 
     async fn send_frame(&self, frame: &Value) -> Result<(), AgentError> {
         if let Err(message) = transport::enqueue(&self.stdin_tx, frame.to_string()) {
-            // A missing permission response or mode change makes reuse unsafe.
+            // A missing permission response makes reuse unsafe.
             self.dispose().await;
             return Err(AgentError::Protocol(message));
         }
@@ -456,7 +468,7 @@ impl ClaudeWarmPool {
         }
     }
 
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::type_complexity)]
     fn acquire(
         &self,
         key: &str,
@@ -465,19 +477,17 @@ impl ClaudeWarmPool {
         args: &[String],
         cwd: &Path,
         env: &BTreeMap<String, String>,
-        perm_mode: Option<&'static str>,
-    ) -> Result<(Arc<WarmClaudeProcess>, Option<Arc<WarmClaudeProcess>>, bool), AgentError> {
+    ) -> Result<(Arc<WarmClaudeProcess>, Option<Arc<WarmClaudeProcess>>), AgentError> {
         let mut guard = self.procs.lock();
         if let Some(existing) = guard.get(key) {
             if existing.is_alive() && existing.state.lock().signature == signature {
-                return Ok((existing.clone(), None, true));
+                return Ok((existing.clone(), None));
             }
         }
         let old = guard.remove(key);
-        let fresh =
-            WarmClaudeProcess::spawn(binary, args, cwd, env, signature.to_string(), perm_mode)?;
+        let fresh = WarmClaudeProcess::spawn(binary, args, cwd, env, signature.to_string())?;
         guard.insert(key.to_string(), fresh.clone());
-        Ok((fresh, old, false))
+        Ok((fresh, old))
     }
 
     fn remove_if_same(&self, key: &str, target: &Arc<WarmClaudeProcess>) {
@@ -714,15 +724,15 @@ pub async fn run_claude_turn(
         request,
         true,
     );
-    let perm_mode = normalize_claude_permission_mode(request.execution_mode);
-    let (proc, old_proc, reused) = pool.acquire(
+    // A mode change starts a fresh process with --resume. A hot change could
+    // be rejected while the previous policy still handles the next prompt.
+    let (proc, old_proc) = pool.acquire(
         &pool_key,
         &signature,
         binary,
         &args,
         &request.workspace_root,
         &env,
-        perm_mode,
     )?;
     if let Some(old) = old_proc {
         old.dispose().await;
@@ -735,23 +745,6 @@ pub async fn run_claude_turn(
         st.active_turn_tx = Some(line_tx);
     }
     proc.stderr_buf.lock().clear();
-
-    // Hot-update permission mode if reusing a warm process across a mode change.
-    if reused {
-        let prev_mode = proc.state.lock().applied_perm_mode;
-        if prev_mode != perm_mode {
-            proc.send_frame(&json!({
-                "type": "control_request",
-                "request_id": format!("ollie-mode-{}", &Uuid::new_v4().to_string()[..8]),
-                "request": {
-                    "subtype": "set_permission_mode",
-                    "mode": perm_mode.unwrap_or("default"),
-                }
-            }))
-            .await?;
-            proc.state.lock().applied_perm_mode = perm_mode;
-        }
-    }
 
     let compiled_prompt = build_prompt_with_context(
         &request.prompt,
@@ -1169,4 +1162,66 @@ pub async fn run_claude_turn(
     }
 
     Ok(acc.into_outcome(TurnOutcomeStatus::Completed, None, compiled_prompt_len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_mode_changes_require_a_fresh_process_with_the_same_session() {
+        let manifest = crate::manifest::builtin_manifest("claude").unwrap();
+        let mut request = AgentTurnRequest::new("thread", "turn", "claude", ".", "task");
+        let mut signatures = HashSet::new();
+        for (mode, native) in [
+            (AgentExecutionMode::Auto, "acceptEdits"),
+            (AgentExecutionMode::AcceptEdits, "acceptEdits"),
+            (AgentExecutionMode::Supervised, "default"),
+            (AgentExecutionMode::Plan, "plan"),
+        ] {
+            request.execution_mode = mode;
+            assert!(signatures.insert(build_claude_process_signature(&request, "env")));
+            let args = build_claude_spawn_args(&manifest.command, Some("session"), &request, true);
+            let arg = |flag: &str| {
+                args.windows(2)
+                    .find(|p| p[0] == flag)
+                    .map(|p| p[1].as_str())
+            };
+            assert_eq!(arg("--resume"), Some("session"));
+            assert_eq!(arg("--permission-mode"), Some(native));
+            assert_eq!(arg("--permission-prompt-tool"), Some("stdio"));
+            if mode == AgentExecutionMode::Auto {
+                let settings: Value = serde_json::from_str(arg("--settings").unwrap()).unwrap();
+                assert_eq!(settings["sandbox"]["enabled"], true);
+                assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], true);
+            } else {
+                assert_eq!(arg("--settings"), None);
+            }
+        }
+    }
+
+    #[test]
+    fn custom_claude_launcher_keeps_its_settings_and_permission_handler() {
+        let mut request = AgentTurnRequest::new("thread", "turn", "custom", ".", "task");
+        request.execution_mode = AgentExecutionMode::Auto;
+        let command = [
+            "custom",
+            "--output-format",
+            "stream-json",
+            "--settings",
+            "existing.json",
+            "--permission-prompt-tool",
+            "custom_handler",
+        ]
+        .map(String::from);
+        let args = build_claude_spawn_args(&command, None, &request, true);
+        assert_eq!(args.iter().filter(|a| *a == "--settings").count(), 1);
+        assert_eq!(
+            args.iter()
+                .filter(|a| *a == "--permission-prompt-tool")
+                .count(),
+            1
+        );
+        assert!(args.starts_with(&command[1..]));
+    }
 }

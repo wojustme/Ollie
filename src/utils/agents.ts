@@ -815,6 +815,28 @@ export const EXECUTION_MODE_ORDER: AgentExecutionMode[] = [
   "auto",
 ];
 
+export function executionModeOptions(
+  t: (k: TranslationKey) => string,
+  ceiling?: AgentExecutionMode | null,
+  { remote, agentId }: { remote?: boolean; agentId?: string } = {}
+): SelectOption<AgentExecutionMode>[] {
+  const acp = agentId === "antigravity" || agentId === "dsh";
+  return EXECUTION_MODE_ORDER
+    .filter((mode) => !remote || mode === "plan" || mode === "supervised")
+    .map((mode) => {
+      const locked = !isModeAllowedByCeiling(mode, ceiling);
+      return {
+        value: mode,
+        label: formatModeLabel(mode, t),
+        description: acp && mode === "auto" ? t("modeAcpAutoDesc")
+          : acp && mode === "accept_edits" ? t("modeAcpEditsDesc")
+          : formatModeDescription(mode, t),
+        disabled: locked,
+        locked,
+      };
+    });
+}
+
 export function isModeAllowedByCeiling(
   mode: AgentExecutionMode,
   ceiling: AgentExecutionMode | null | undefined

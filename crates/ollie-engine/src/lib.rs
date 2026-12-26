@@ -27,9 +27,8 @@ pub use mcp::{browser_config_from_settings, resolve_mcp_servers, BUILTIN_BROWSER
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ollie_agents::protocol::{
-    classify_tool_kind, is_mutating_tool, is_rate_limit_message, AgentRuntimeEvent,
-    AgentTurnRequest, ApprovalPrompt, ContextBlock, PermissionGate, QuestionGate, QuestionPrompt,
-    TurnOutcomeStatus, DEFAULT_IDLE_TIMEOUT,
+    is_rate_limit_message, AgentRuntimeEvent, AgentTurnRequest, ApprovalPrompt, ContextBlock,
+    PermissionGate, QuestionGate, QuestionPrompt, TurnOutcomeStatus, DEFAULT_IDLE_TIMEOUT,
 };
 use ollie_agents::{AgentModelProbeResult, AgentRuntime};
 use ollie_core::{
@@ -39,8 +38,8 @@ use ollie_core::{
     ByosAccount, ContextCompileOptions, CreateAccountInput, CreateProjectInput, CreateThreadInput,
     CustomAgentConfig, EngineEvent, KeepAwakeMode, LandWorktreeResult, OllieError, OlliePaths,
     OllieResult, ProjectRecord, QuestionRequest, QuestionStatus, SearchHit, SendMessageInput,
-    ThreadRecord, ThreadStatus, ToolCallKind, ToolCallRecord, TurnArtifactFootprint, TurnRecord,
-    TurnStatus, UpdateProjectInput, UpdateThreadInput, WorktreeDiffResponse,
+    ThreadRecord, ThreadStatus, ToolCallRecord, TurnArtifactFootprint, TurnRecord, TurnStatus,
+    UpdateProjectInput, UpdateThreadInput, WorktreeDiffResponse,
 };
 use ollie_storage::{OllieStore, ThreadRuntimeUpdate};
 use ollie_workspace::{
@@ -97,7 +96,6 @@ pub struct OllieEngine {
     running_turns: Mutex<HashMap<String, String>>,
     pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
     pending_questions: Mutex<HashMap<String, PendingQuestionEntry>>,
-    allow_always_rules: Mutex<HashSet<(String, String)>>,
     quitting: AtomicBool,
 }
 
@@ -126,7 +124,6 @@ impl OllieEngine {
             running_turns: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
-            allow_always_rules: Mutex::new(HashSet::new()),
             quitting: AtomicBool::new(false),
         })
     }
@@ -413,7 +410,6 @@ impl OllieEngine {
             .and_then(|pid| self.store.get_project(pid).ok());
 
         let _lease = self.scheduler.exclusive(thread_id)?;
-        self.clear_allow_always_for_thread(thread_id);
 
         if let Some(ref proj) = project {
             self.cleanup_thread_workspace(proj, &thread).await;
@@ -485,7 +481,6 @@ impl OllieEngine {
             let entry = pending
                 .get(approval_id)
                 .ok_or_else(|| OllieError::InvalidInput("approval is no longer active".into()))?;
-            let native = !entry.options.is_empty();
             if let Some(ssh) = self.ssh_for_thread(&entry.thread_id)? {
                 if decision == ApprovalDecision::AllowAlways || !self.ssh_status(&ssh) {
                     return Err(OllieError::PermissionDenied(
@@ -493,27 +488,20 @@ impl OllieEngine {
                     ));
                 }
             }
+            // Only a native option may carry a persistent grant. An Ollie
+            // rule keyed by tool name would also match other commands or paths.
             let required = match decision {
+                ApprovalDecision::Allow if entry.options.is_empty() => None,
                 ApprovalDecision::Allow => Some(ApprovalOptionKind::AllowOnce),
                 ApprovalDecision::AllowAlways => Some(ApprovalOptionKind::AllowAlways),
                 ApprovalDecision::Deny => None,
             };
-            if native
-                && required.is_some_and(|kind| !entry.options.iter().any(|item| item.kind == kind))
-            {
+            if required.is_some_and(|kind| !entry.options.iter().any(|item| item.kind == kind)) {
                 return Err(OllieError::PermissionDenied(
                     "the CLI did not offer that permission scope".into(),
                 ));
             }
             let approval = self.store.resolve_approval(approval_id, decision, reason)?;
-            // ACP owns remembered decisions and their scope. A local rule for an
-            // entire tool would silently widen a one-command or one-path grant.
-            if !native && decision == ApprovalDecision::AllowAlways {
-                self.allow_always_rules.lock().insert((
-                    approval.thread_id.clone(),
-                    approval.tool_name.to_ascii_lowercase(),
-                ));
-            }
             if let Some(entry) = pending.remove(approval_id) {
                 let _ = entry.tx.send(decision);
             }
@@ -554,18 +542,6 @@ impl OllieEngine {
         });
         self.refresh_tray();
         Ok(question)
-    }
-
-    fn is_tool_allowed_always(&self, thread_id: &str, tool_name: &str) -> bool {
-        self.allow_always_rules
-            .lock()
-            .contains(&(thread_id.to_string(), tool_name.to_ascii_lowercase()))
-    }
-
-    fn clear_allow_always_for_thread(&self, thread_id: &str) {
-        self.allow_always_rules
-            .lock()
-            .retain(|(tid, _)| tid != thread_id);
     }
 
     fn clear_pending_gates_for_thread(&self, thread_id: &str) {

@@ -50,20 +50,21 @@ pub fn map_execution_mode_to_codex(mode: AgentExecutionMode) -> CodexModeMapping
         },
         AgentExecutionMode::Supervised => CodexModeMapping {
             mode,
-            sandbox: "workspace-write",
+            sandbox: "read-only",
             approval_policy: "on-request",
             collaboration_mode: None,
         },
         AgentExecutionMode::AcceptEdits => CodexModeMapping {
             mode,
             sandbox: "workspace-write",
-            approval_policy: "on-request",
+            approval_policy: "untrusted",
             collaboration_mode: None,
         },
+        // Keep approvals available when an operation exceeds the workspace.
         AgentExecutionMode::Auto => CodexModeMapping {
             mode,
             sandbox: "workspace-write",
-            approval_policy: "never",
+            approval_policy: "on-request",
             collaboration_mode: None,
         },
     }
@@ -878,6 +879,7 @@ fn codex_thread_params(
         "cwd": request.workspace_root.to_string_lossy(),
         "sandbox": mode.sandbox,
         "approvalPolicy": mode.approval_policy,
+        "approvalsReviewer": "user",
     });
     if let Some(model) = request
         .model_id
@@ -1176,8 +1178,9 @@ pub async fn run_codex_turn(
     let mut turn_start_params = json!({
         "threadId": codex_thread_id,
         "cwd": request.workspace_root.to_string_lossy(),
-        "sandboxPolicy": { "type": if mode_mapping.mode == AgentExecutionMode::Plan { "readOnly" } else { "workspaceWrite" } },
+        "sandboxPolicy": { "type": if mode_mapping.sandbox == "workspace-write" { "workspaceWrite" } else { "readOnly" } },
         "approvalPolicy": mode_mapping.approval_policy,
+        "approvalsReviewer": "user",
     });
     let current_model = thread.pointer("/result/model").and_then(Value::as_str);
     let current_effort = thread
@@ -1649,10 +1652,27 @@ async fn handle_codex_line(
                 rpc_id,
                 tool_name,
                 summary,
-                detail,
-                options,
+                mut detail,
                 ..
             } => {
+                // Codex only receives a one-time decision. Do not expose ACP
+                // choices from the shared normalizer to the card or IPC gate.
+                if let Some(params) = detail.as_object_mut() {
+                    params.remove("options");
+                }
+                // Use the RPC method for the approval card and risk level.
+                let tool_name = match line.get("method").and_then(Value::as_str) {
+                    Some(
+                        method @ ("item/commandExecution/requestApproval"
+                        | "item/fileChange/requestApproval"),
+                    ) => method.to_owned(),
+                    _ => tool_name,
+                };
+                let can_accept = match &detail["availableDecisions"] {
+                    Value::Null => true, // Older servers omit the list.
+                    Value::Array(choices) => choices.iter().any(|choice| choice == "accept"),
+                    _ => false,
+                };
                 let risk_level = classify_risk_level(&tool_name, &summary);
                 let prompt = ApprovalPrompt {
                     thread_id: request.thread_id.clone(),
@@ -1662,12 +1682,16 @@ async fn handle_codex_line(
                     risk_level,
                     target_summary: summary,
                     detail,
-                    options,
+                    options: Vec::new(),
                 };
-                let decision = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => ApprovalDecision::Deny,
-                    decision = evaluate_permission(request.execution_mode, permission_gate.as_ref(), prompt, watchdog) => decision,
+                let decision = if can_accept {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => ApprovalDecision::Deny,
+                        decision = evaluate_permission(request.execution_mode, permission_gate.as_ref(), prompt, watchdog) => decision,
+                    }
+                } else {
+                    ApprovalDecision::Deny
                 };
                 let decision_str = match decision {
                     ApprovalDecision::Allow | ApprovalDecision::AllowAlways => "accept",

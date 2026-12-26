@@ -12,8 +12,8 @@ import {
 import { storeActions, useStoreSelector } from "../ipc/store";
 import type { AgentExecutionMode, TurnRecord } from "../ipc/types";
 import {
-  EXECUTION_MODE_ORDER,
-  formatModeLabel,
+  clampExecutionMode,
+  executionModeOptions,
   getAgentMeta,
   getSelectableAgents,
   isDoctorReady,
@@ -311,7 +311,9 @@ export const ArenaPane: React.FC = () => {
         ? selectableAgents[1]?.id ?? selectableAgents[0]?.id ?? ""
         : ""
   );
-  const [mode, setMode] = useState<AgentExecutionMode>("supervised");
+  const [selectedMode, setMode] = useState<AgentExecutionMode>("supervised");
+  const ceiling = projects.find((project) => project.projectId === scopeId)?.maxExecutionMode;
+  const mode = clampExecutionMode(selectedMode, ceiling);
   const [prompt, setPrompt] = useState("");
   const [launching, setLaunching] = useState(false);
   const doctorRequestedRef = useRef(false);
@@ -504,12 +506,10 @@ export const ArenaPane: React.FC = () => {
             <Select
               size="compact"
               value={mode}
-              onChange={(val) => setMode(val as AgentExecutionMode)}
-              menuMinWidth={160}
-              options={EXECUTION_MODE_ORDER.map((m) => ({
-                value: m,
-                label: formatModeLabel(m, t),
-              }))}
+              onChange={setMode}
+              ariaLabel={t("composePermissions")}
+              menuMinWidth={296}
+              options={executionModeOptions(t, ceiling)}
             />
           </div>
         </div>

@@ -187,7 +187,6 @@ impl OllieEngine {
             self.store.turn_at(thread_id, turn_seq)?;
         }
 
-        self.clear_allow_always_for_thread(thread_id);
         let deleted = self.store.delete_turns_after_seq(thread_id, turn_seq)?;
         let updated = if deleted > 0 {
             self.store.get_thread(thread_id)?

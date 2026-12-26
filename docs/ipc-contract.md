@@ -80,6 +80,7 @@ A page contains the last 40 turns by default, in ascending sequence order. The n
 
 ### Approvals & QuestionGate
 - `resolve_approval(approvalId: string, decision: ApprovalDecision, reason?: string | null) -> ApprovalRequest`
+  - Plan rejects permission requests. All other modes, including Auto, require a decision for each request forwarded by a CLI. Only offer `allow_always` when the local CLI supplies that option in `detail.options`. Ollie never remembers an approval by tool name. See the [per-agent permission matrix](permissions.md).
   - For Codex `item/permissions/requestApproval`, show `detail.cwd`, any environment and reason, `read` and `write` paths, and `network`. A positive decision requires an explicit choice of `allow` on this card. Do not offer `allow_always` or a general approval shortcut. The engine enforces turn-only scope and rejects persistent approval.
 - `answer_question(questionId: string, answer: string) -> QuestionRequest`
 

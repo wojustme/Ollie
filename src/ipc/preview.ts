@@ -1,4 +1,5 @@
 import manifest from "../../package.json" with { type: "json" };
+import { approvalChoices } from "./approvals.ts";
 import { handoffFrom, reviewerFor, reviewerForTurn } from "./collaboration.ts";
 import { validPort } from "./ssh.ts";
 import type {
@@ -931,7 +932,7 @@ function createInitialDb(): PreviewDb {
         "| **Plan** | Allowed | Blocked | Blocked |\n" +
         "| **Supervised** | Allowed | Approval required | Approval required |\n" +
         "| **Accept Edits** | Allowed | Auto-allowed in worktree | Approval required |\n" +
-        "| **Auto** | Allowed | Allowed | Allowed (unless capped by project ceiling) |\n\n" +
+        "| **Full access** | Allowed | Workspace | Workspace commands can run automatically. Escalations require approval. |\n\n" +
         "If the approval channel drops or times out, the runtime **always defaults to Deny**.",
       status: "completed",
       errorMessage: null,
@@ -1969,6 +1970,10 @@ export const previewBackend = {
     const ssh = previewSsh(thread);
     if (ssh && (decision === "allow_always" || !sshConnections.has(ssh.identity))) {
       throw new Error("Only a connected SSH session can grant a one-time approval");
+    }
+    const { canAllow, canRemember } = approvalChoices(target);
+    if ((decision === "allow_always" && !canRemember) || (decision === "allow" && !canAllow)) {
+      throw new Error("The CLI did not offer that permission scope");
     }
     target.status = decision === "deny" ? "denied" : "allowed";
     target.decidedAt = nowIso();

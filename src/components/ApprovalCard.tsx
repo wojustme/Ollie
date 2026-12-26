@@ -1,12 +1,11 @@
 import React, { useState } from "react";
 import { ShieldAlert, ChevronDown, ChevronRight, Check, CheckCheck, X, ArrowUpRight } from "lucide-react";
 import { useI18n } from "../i18n";
+import { approvalChoices } from "../ipc/approvals";
 import { storeActions } from "../ipc/store";
 import type { ApprovalDecision, ApprovalRequest } from "../ipc/types";
 import { AgentBadge } from "./AgentBadge";
 import { SshLocation, useThreadDestination } from "./SshStatus";
-
-export const TURN_PERMISSIONS = "item/permissions/requestApproval";
 
 function isPaths(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((path) => typeof path === "string" && path.length > 0);
@@ -26,10 +25,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
     const [showDetail, setShowDetail] = useState(false);
     const [busy, setBusy] = useState(false);
 
-    const options = Array.isArray(approval.detail?.options) ? approval.detail.options : null;
-    const once = options?.find((option) => ["allow_once", "allow"].includes(option?.kind));
-    const always = options?.find((option) => option?.kind === "allow_always");
-    const profile = approval.toolName === TURN_PERMISSIONS;
+    const { profile, canAllow, canRemember, allowLabel, rememberLabel } = approvalChoices(approval);
     const { read, write, network, cwd, environmentId, reason, scope } = approval.detail ?? {};
     const canShowProfile =
       scope === "turn" &&
@@ -159,25 +155,25 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
               <X size={13} />
               <span>{t("deny")}</span>
             </button>
-            {!profile && !ssh && ready && (
+            {canRemember && !ssh && ready && (
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={busy || (!!options && !always)}
+                disabled={busy}
                 onClick={() => void decide("allow_always")}
               >
                 <CheckCheck size={13} />
-                <span>{typeof always?.name === "string" ? always.name : t("allowAlways")}</span>
+                <span>{rememberLabel ?? t("allowAlways")}</span>
               </button>
             )}
             <button
               type="button"
               className="btn btn-ok btn-sm"
-              disabled={busy || !ready || (profile ? !canShowProfile : !!options && !once)}
+              disabled={busy || !ready || !canAllow || (profile && !canShowProfile)}
               onClick={() => void decide("allow")}
             >
               <Check size={13} />
-              <span>{profile ? t("allowTurn") : ssh ? t("sshAllow") : typeof once?.name === "string" ? once.name : t("allow")}</span>
+              <span>{profile ? t("allowTurn") : (!ssh && allowLabel) || t("allowOnce")}</span>
             </button>
           </div>
         </div>

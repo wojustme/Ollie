@@ -8,40 +8,12 @@ pub(super) struct EnginePermissionGate {
 #[async_trait]
 impl PermissionGate for EnginePermissionGate {
     async fn request_approval(&self, prompt: ApprovalPrompt) -> ApprovalDecision {
-        // Hard Plan mode ceiling: always deny mutating tools.
-        if self.execution_mode == AgentExecutionMode::Plan && is_mutating_tool(&prompt.tool_name) {
+        // The CLI already applies our mode to ordinary workspace operations.
+        // A request that reaches Ollie may expand access, even if its tool
+        // name looks like a read or edit. Never infer scope from that name.
+        if self.execution_mode == AgentExecutionMode::Plan {
             return ApprovalDecision::Deny;
         }
-
-        // Check per-thread AllowAlways rules before consulting mode or prompting user.
-        if prompt.options.is_empty()
-            && self
-                .engine
-                .is_tool_allowed_always(&prompt.thread_id, &prompt.tool_name)
-            && self.engine.require_local_thread(&prompt.thread_id).is_ok()
-        {
-            return ApprovalDecision::Allow;
-        }
-
-        let tool_kind = classify_tool_kind(&prompt.tool_name);
-        match self.execution_mode {
-            AgentExecutionMode::Auto => return ApprovalDecision::Allow,
-            AgentExecutionMode::AcceptEdits => {
-                if matches!(
-                    tool_kind,
-                    ToolCallKind::Read | ToolCallKind::Search | ToolCallKind::Edit
-                ) {
-                    return ApprovalDecision::Allow;
-                }
-            }
-            AgentExecutionMode::Plan => {
-                if matches!(tool_kind, ToolCallKind::Read | ToolCallKind::Search) {
-                    return ApprovalDecision::Allow;
-                }
-            }
-            AgentExecutionMode::Supervised => {}
-        }
-
         self.ask_user(prompt).await
     }
 

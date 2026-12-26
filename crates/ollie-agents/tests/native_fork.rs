@@ -39,7 +39,8 @@ for line in sys.stdin.buffer:
         assert "prompt" not in p and "input" not in p
         if method == "thread/fork":
             assert p["threadId"] == "parent" and p["excludeTurns"]
-            assert p["sandbox"] == "workspace-write" and p["approvalPolicy"] == "on-request"
+            assert p["sandbox"] == "read-only" and p["approvalPolicy"] == "on-request"
+            assert p["approvalsReviewer"] == "user"
         else:
             assert p["sessionId"] == "parent" and p["mcpServers"] == []
         if scenario == "unsupported":

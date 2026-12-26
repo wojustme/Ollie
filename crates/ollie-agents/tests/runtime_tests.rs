@@ -219,7 +219,7 @@ fn acp_dialect_mode_mapping_and_plan_fallback() {
         AgentExecutionMode::Auto,
         Some(&advertised),
     );
-    assert_eq!(agy_auto.native_mode.as_deref(), Some("yolo"));
+    assert_eq!(agy_auto.native_mode.as_deref(), Some("acceptEdits"));
     assert!(!agy_auto.requires_prompt_plan_fallback);
 
     let agy_edits = map_execution_mode_to_acp(
@@ -337,7 +337,7 @@ fn claude_arg_builder_and_permission_mode_mapping() {
     );
     assert_eq!(
         normalize_claude_permission_mode(AgentExecutionMode::Supervised),
-        None
+        Some("default")
     );
     assert_eq!(
         normalize_claude_permission_mode(AgentExecutionMode::AcceptEdits),
@@ -345,7 +345,7 @@ fn claude_arg_builder_and_permission_mode_mapping() {
     );
     assert_eq!(
         normalize_claude_permission_mode(AgentExecutionMode::Auto),
-        Some("auto")
+        Some("acceptEdits")
     );
 
     let claude = builtin_manifest("claude").unwrap();
@@ -447,13 +447,17 @@ fn codex_execution_mode_mapping_and_model_list_parsing() {
     assert_eq!(plan.collaboration_mode, Some("plan"));
 
     let supervised = map_execution_mode_to_codex(AgentExecutionMode::Supervised);
-    assert_eq!(supervised.sandbox, "workspace-write");
+    assert_eq!(supervised.sandbox, "read-only");
     assert_eq!(supervised.approval_policy, "on-request");
     assert_eq!(supervised.collaboration_mode, None);
 
+    let edits = map_execution_mode_to_codex(AgentExecutionMode::AcceptEdits);
+    assert_eq!(edits.sandbox, "workspace-write");
+    assert_eq!(edits.approval_policy, "untrusted");
+
     let auto = map_execution_mode_to_codex(AgentExecutionMode::Auto);
     assert_eq!(auto.sandbox, "workspace-write");
-    assert_eq!(auto.approval_policy, "never");
+    assert_eq!(auto.approval_policy, "on-request");
 
     let raw_models = json!({
         "data": [
@@ -755,13 +759,15 @@ fn find_python() -> Option<String> {
 
 struct RecordingPermissionGate {
     decision: ApprovalDecision,
-    calls: AtomicUsize,
+    tools: parking_lot::Mutex<Vec<String>>,
 }
 
 #[async_trait]
 impl PermissionGate for RecordingPermissionGate {
-    async fn request_approval(&self, _prompt: ApprovalPrompt) -> ApprovalDecision {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+    async fn request_approval(&self, prompt: ApprovalPrompt) -> ApprovalDecision {
+        assert!(prompt.options.is_empty());
+        assert!(prompt.detail.get("options").is_none());
+        self.tools.lock().push(prompt.tool_name);
         self.decision
     }
 }
@@ -908,6 +914,7 @@ async fn integration_mock_codex_warm_pool_reuses_process_and_handles_approval_an
 import json, os, sys
 
 pid = os.getpid()
+opened = False
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -916,20 +923,42 @@ for line in sys.stdin:
     method = msg.get("method")
     rpc_id = msg.get("id")
     params = msg.get("params") or {}
+    if method in ("thread/start", "thread/resume", "thread/fork", "turn/start"):
+        assert params["approvalPolicy"] == "on-request" and params["approvalsReviewer"] == "user"
+        if method == "turn/start":
+            assert params["sandboxPolicy"] == {"type": "workspaceWrite"}
+        else:
+            assert params["sandbox"] == "workspace-write"
     if method == "initialize":
         print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"ok": True}}), flush=True)
     elif method == "model/list":
         print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"data": [{"id": "gpt-6.1-sol", "isDefault": True}]}}), flush=True)
     elif method == "thread/start":
+        assert not opened
+        opened = True
         print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"thread": {"id": "codex-th-1"}}}), flush=True)
+    elif method == "thread/fork":
+        assert params["threadId"] == "codex-th-1"
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"thread": {"id": "child"}}}), flush=True)
     elif method == "thread/resume":
+        assert opened and params["threadId"] == "codex-th-1"
         print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"thread": {"id": params.get("threadId", "codex-th-1")}}}), flush=True)
     elif method == "turn/start":
         tid = params.get("threadId", "codex-th-1")
         print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"turnId": "t1"}}), flush=True)
-        print(json.dumps({"jsonrpc": "2.0", "id": 77, "method": "item/commandExecution/requestApproval", "params": {"threadId": tid, "command": "ls -la"}}), flush=True)
-        perm_resp = json.loads(sys.stdin.readline())
-        decision = perm_resp.get("result", {}).get("decision")
+        for key, kind, details, expected in [
+            (75, "commandExecution", {"kind": "command", "command": "ls -la",
+                "availableDecisions": ["acceptForSession", "decline"]}, "decline"),
+            (76, "fileChange", {"toolName": "read", "reason": "Write outside the workspace",
+                "options": [{"optionId": "remember", "kind": "allow_always"}]}, "accept"),
+            (77, "commandExecution", {"kind": "command", "command": "ls -la",
+                "availableDecisions": ["accept", "decline"]}, "accept"),
+        ]:
+            args = dict(threadId=tid, turnId="t1", itemId=str(key), **details)
+            print(json.dumps({"jsonrpc": "2.0", "id": key, "method": f"item/{kind}/requestApproval", "params": args}), flush=True)
+            reply = json.loads(sys.stdin.readline())
+            decision = reply["result"]["decision"]
+            assert reply["id"] == key and decision == expected
         print(json.dumps({"jsonrpc": "2.0", "id": 78, "method": "item/tool/requestUserInput", "params": {"threadId": tid, "questions": [{"id": "q_1", "question": "Continue?"}]}}), flush=True)
         q_resp = json.loads(sys.stdin.readline())
         ans = q_resp.get("result", {}).get("answers", {}).get("q_1", {}).get("answers", ["none"])[0]
@@ -952,7 +981,7 @@ for line in sys.stdin:
 
     let perm_gate = Arc::new(RecordingPermissionGate {
         decision: ApprovalDecision::Allow,
-        calls: AtomicUsize::new(0),
+        tools: Default::default(),
     });
     let q_gate = Arc::new(StaticQuestionGate {
         answer: Some("yes".to_string()),
@@ -960,7 +989,8 @@ for line in sys.stdin:
     });
 
     let (tx1, _rx1) = mpsc::channel(128);
-    let req1 = AgentTurnRequest::new("th-c", "t1", "mock-codex", tmp.path(), "Turn 1");
+    let mut req1 = AgentTurnRequest::new("th-c", "t1", "mock-codex", tmp.path(), "Turn 1");
+    req1.execution_mode = AgentExecutionMode::Auto;
     let out1 = runtime
         .run_turn(req1, tx1, perm_gate.clone(), q_gate.clone())
         .await
@@ -968,19 +998,30 @@ for line in sys.stdin:
 
     assert_eq!(out1.status, TurnOutcomeStatus::Completed);
     assert!(out1.answer_text.contains("decision=accept ans=yes"));
-    assert_eq!(perm_gate.calls.load(Ordering::SeqCst), 1);
+    let expected = [
+        "item/fileChange/requestApproval",
+        "item/commandExecution/requestApproval",
+    ];
+    assert_eq!(perm_gate.tools.lock().as_slice(), expected);
+    perm_gate.tools.lock().clear();
     assert_eq!(q_gate.calls.load(Ordering::SeqCst), 1);
 
     // Second turn reuses the SAME warm codex process (same PID!)
     let (tx2, _rx2) = mpsc::channel(128);
     let mut req2 = AgentTurnRequest::new("th-c", "t2", "mock-codex", tmp.path(), "Turn 2");
+    req2.execution_mode = AgentExecutionMode::Auto;
     req2.native_session_id = out1.native_session_id.clone();
+    assert_eq!(
+        runtime.fork_session(&req2).await.unwrap().as_deref(),
+        Some("child")
+    );
     let out2 = runtime
         .run_turn(req2, tx2, perm_gate.clone(), q_gate.clone())
         .await
         .expect("turn 2");
 
     assert_eq!(out2.status, TurnOutcomeStatus::Completed);
+    assert_eq!(perm_gate.tools.lock().as_slice(), expected);
     assert_eq!(
         out1.answer_text, out2.answer_text,
         "warm pool should reuse the exact same child PID across turns"

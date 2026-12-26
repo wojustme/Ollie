@@ -55,7 +55,7 @@ fn make_test_engine() -> (tempfile::TempDir, Arc<OllieEngine>, Arc<MockHostBridg
 }
 
 #[tokio::test]
-async fn permission_gate_enforces_modes_and_interactive_allow_always() {
+async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() {
     let (tmp, engine, bridge) = make_test_engine();
     let repo_dir = tmp.path().join("repo");
     fs::create_dir_all(&repo_dir).unwrap();
@@ -108,104 +108,103 @@ async fn permission_gate_enforces_modes_and_interactive_allow_always() {
             completed_at: None,
         })
         .unwrap();
-    let _ = turn;
-
-    // 1. Plan mode hard-denies mutating shell tools immediately.
-    let plan_gate = EnginePermissionGate {
+    let gate = |execution_mode| EnginePermissionGate {
         engine: Arc::clone(&engine),
-        execution_mode: AgentExecutionMode::Plan,
+        execution_mode,
     };
-    let denied = plan_gate
-        .request_approval(ApprovalPrompt {
-            thread_id: thread.thread_id.clone(),
-            turn_id: "turn_1".to_string(),
-            agent_id: "codex".to_string(),
-            tool_name: "bash".to_string(),
-            risk_level: RiskLevel::High,
-            target_summary: "rm -rf build".to_string(),
-            detail: serde_json::json!({}),
-            options: vec![],
-        })
-        .await;
-    assert_eq!(denied, ApprovalDecision::Deny);
-
-    // 2. AcceptEdits auto-allows edits without prompting.
-    let edit_gate = EnginePermissionGate {
-        engine: Arc::clone(&engine),
-        execution_mode: AgentExecutionMode::AcceptEdits,
+    let plan_gate = gate(AgentExecutionMode::Plan);
+    let request = |agent: &str, tool: &str| ApprovalPrompt {
+        thread_id: thread.thread_id.clone(),
+        turn_id: turn.turn_id.clone(),
+        agent_id: agent.into(),
+        tool_name: tool.into(),
+        risk_level: RiskLevel::High,
+        target_summary: "Explicit access request".into(),
+        detail: serde_json::json!({}),
+        options: vec![],
     };
-    let allowed_edit = edit_gate
-        .request_approval(ApprovalPrompt {
-            thread_id: thread.thread_id.clone(),
-            turn_id: "turn_1".to_string(),
-            agent_id: "codex".to_string(),
-            tool_name: "edit_file".to_string(),
-            risk_level: RiskLevel::Medium,
-            target_summary: "src/main.rs".to_string(),
-            detail: serde_json::json!({}),
-            options: vec![],
-        })
-        .await;
-    assert_eq!(allowed_edit, ApprovalDecision::Allow);
 
-    // 3. Supervised prompts interactively, sends OS notification, and respects AllowAlways.
-    let sup_gate = Arc::new(EnginePermissionGate {
-        engine: Arc::clone(&engine),
-        execution_mode: AgentExecutionMode::Supervised,
-    });
-    let gate_clone = Arc::clone(&sup_gate);
-    let tid = thread.thread_id.clone();
-    let waiter = tokio::spawn(async move {
-        gate_clone
-            .request_approval(ApprovalPrompt {
-                thread_id: tid,
-                turn_id: "turn_1".to_string(),
-                agent_id: "codex".to_string(),
-                tool_name: "bash".to_string(),
-                risk_level: RiskLevel::High,
-                target_summary: "cargo test".to_string(),
-                detail: serde_json::json!({"cmd": "cargo test"}),
-                options: vec![],
-            })
-            .await
-    });
-
-    // Wait briefly for the pending approval to register.
-    let mut approval_id = None;
-    for _ in 0..50 {
-        let pending = engine
-            .store
-            .list_pending_approvals(Some(&thread.thread_id))
-            .unwrap();
-        if let Some(first) = pending.first() {
-            approval_id = Some(first.approval_id.clone());
-            break;
+    // A CLI may request escalation for a single command, path or network
+    // operation. Neither the tool name nor Auto proves the operation is local.
+    for (agent, tool) in [
+        ("codex", "item/fileChange/requestApproval"),
+        ("codex", "item/commandExecution/requestApproval"),
+        ("claude", "WebSearch"),
+        ("claude", "Edit"),
+        ("antigravity", "execute"),
+        ("dsh", "session/request_permission"),
+    ] {
+        assert_eq!(
+            plan_gate.request_approval(request(agent, tool)).await,
+            ApprovalDecision::Deny
+        );
+        for mode in [
+            AgentExecutionMode::Supervised,
+            AgentExecutionMode::AcceptEdits,
+            AgentExecutionMode::Auto,
+        ] {
+            let gate = gate(mode);
+            let pending = gate.request_approval(request(agent, tool));
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("{agent} {tool} must prompt in {mode:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+            let prompts = engine
+                .store
+                .list_pending_approvals(Some(&thread.thread_id))
+                .unwrap();
+            assert_eq!(prompts.len(), 1);
+            assert_eq!(prompts[0].agent_id, agent);
+            let id = &prompts[0].approval_id;
+            assert!(engine
+                .resolve_approval(id, ApprovalDecision::AllowAlways, None)
+                .is_err());
+            engine
+                .resolve_approval(id, ApprovalDecision::Allow, None)
+                .unwrap();
+            assert_eq!(pending.await, ApprovalDecision::Allow);
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let aid = approval_id.expect("approval should be persisted");
     assert!(!bridge.notifications.lock().is_empty());
 
-    engine
-        .resolve_approval(&aid, ApprovalDecision::AllowAlways, None)
-        .unwrap();
-    let decision = waiter.await.unwrap();
-    assert_eq!(decision, ApprovalDecision::AllowAlways);
-
-    // Subsequent bash request on the same thread is auto-allowed by AllowAlways rule!
-    let second = sup_gate
-        .request_approval(ApprovalPrompt {
-            thread_id: thread.thread_id.clone(),
-            turn_id: "turn_2".to_string(),
-            agent_id: "codex".to_string(),
-            tool_name: "bash".to_string(),
-            risk_level: RiskLevel::High,
-            target_summary: "cargo clippy".to_string(),
-            detail: serde_json::json!({}),
-            options: vec![],
-        })
-        .await;
-    assert_eq!(second, ApprovalDecision::Allow);
+    // A native scoped decision may be sent back, but must not become
+    // a persistent local rule for the same tool name.
+    let auto = gate(AgentExecutionMode::Auto);
+    for native in [true, false] {
+        let mut prompt = request("antigravity", "execute");
+        if native {
+            prompt.options.push(ollie_agents::ApprovalOptionHint {
+                option_id: "rule".into(),
+                label: "Remember this command".into(),
+                kind: ollie_agents::ApprovalOptionKind::AllowAlways,
+            });
+        }
+        let pending = auto.request_approval(prompt);
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("An earlier command must not authorize this one"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let id = engine
+            .store
+            .list_pending_approvals(Some(&thread.thread_id))
+            .unwrap()
+            .remove(0)
+            .approval_id;
+        let decision = if native {
+            assert!(engine
+                .resolve_approval(&id, ApprovalDecision::Allow, None)
+                .is_err());
+            ApprovalDecision::AllowAlways
+        } else {
+            ApprovalDecision::Deny
+        };
+        engine.resolve_approval(&id, decision, None).unwrap();
+        assert_eq!(pending.await, decision);
+    }
 
     // A sandbox expansion is interactive even under Auto. A direct IPC
     // attempt to escalate it to the whole session leaves the prompt pending.
@@ -223,10 +222,6 @@ async fn permission_gate_enforces_modes_and_interactive_allow_always() {
         plan_gate.request_turn_permissions(prompt.clone()).await,
         ApprovalDecision::Deny
     );
-    let auto = EnginePermissionGate {
-        engine: engine.clone(),
-        execution_mode: AgentExecutionMode::Auto,
-    };
     let pending = auto.request_turn_permissions(prompt);
     tokio::pin!(pending);
     tokio::select! {

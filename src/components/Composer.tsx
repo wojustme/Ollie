@@ -21,12 +21,13 @@ import {
   ScanSearch,
   Server,
   Shield,
+  ShieldAlert,
   Square,
   SquareCode,
   X,
 } from "lucide-react";
 import "./composer.css";
-import { Select, type SelectOption } from "./Select";
+import { Select } from "./Select";
 import { ComposerPopover } from "./ComposerPopover";
 import { ConversationConfig, useModelChoices } from "./ConversationConfig";
 import {
@@ -55,13 +56,11 @@ import {
 import type { AgentExecutionMode, ProjectRecord, ThreadRecord } from "../ipc/types";
 import {
   clampExecutionMode,
-  EXECUTION_MODE_ORDER,
-  formatModeDescription,
+  executionModeOptions,
   formatModeLabel,
   getAgentMeta,
   getSelectableAgents,
   isDoctorReady,
-  isModeAllowedByCeiling,
   resolveModelTiers,
 } from "../utils/agents";
 
@@ -235,6 +234,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const selected = useMemo(() => ({ agentId, modelId, effort, speed }), [agentId, modelId, effort, speed]);
 
   const handleModeChange = (nextMode: AgentExecutionMode) => {
+    if (nextMode === mode) return;
     const clamped = clampExecutionMode(nextMode, project?.maxExecutionMode);
     void storeActions.updateThread({ threadId: thread.threadId, executionMode: clamped });
   };
@@ -278,32 +278,15 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     if (expanded) resizeEditor("normal");
   };
 
-  const modeOptions = useMemo<SelectOption<AgentExecutionMode>[]>(
-    () =>
-      EXECUTION_MODE_ORDER.filter((m) => !ssh || m === "supervised" || m === "plan").map((m) => {
-        const allowed = isModeAllowedByCeiling(m, project?.maxExecutionMode);
-        return {
-          value: m,
-          label: formatModeLabel(m, t),
-          description: formatModeDescription(m, t),
-          disabled: !allowed,
-          locked: !allowed,
-        };
-      }),
-    [project?.maxExecutionMode, ssh, t]
+  const modeOptions = useMemo(
+    () => executionModeOptions(t, project?.maxExecutionMode, { remote: !!ssh, agentId }),
+    [project?.maxExecutionMode, ssh, agentId, t]
   );
-  const permissions = (
-    <Select
-      prefix={<Shield size={13} />}
-      value={mode}
-      options={modeOptions}
-      disabled={busy || !!pending}
-      onChange={handleModeChange}
-      ariaLabel={t("composePermissions")}
-      menuMinWidth={250}
-      size={ssh ? "compact" : "default"}
-    />
-  );
+  const genericStdio = customAgents.some((a) => a.agentId === agentId && a.protocol === "generic-stdio");
+  const permissionScope = genericStdio ? "modeStdioScope"
+    : agentId === "dsh" ? "modeDshScope"
+    : agentId === "antigravity" ? "modeAgyScope"
+    : "modeScope";
 
   return (
     <div className="composer-dock">
@@ -320,12 +303,6 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               from: getAgentMeta(previousAgent, customAgents).name,
               to: getAgentMeta(agentId, customAgents).name,
             })}
-          </div>
-        )}
-        {mode !== "supervised" && (
-          <div className="compose-mode-note" title={formatModeDescription(mode, t)}>
-            <Shield size={12} />
-            {formatModeLabel(mode, t)}
           </div>
         )}
         {folded ? (
@@ -385,9 +362,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
         )}
         <div className="composer-toolbar">
           <div className="composer-controls">
-            {ssh ? permissions : <ComposerPopover
+            {!ssh && <ComposerPopover
               label={t("composeTools")}
-              title={`${t("composeTools")} · ${formatModeLabel(mode, t)}`}
               panelClass="compose-tools-menu"
               disabled={busy || !!pending}
               trigger={<Plus size={19} strokeWidth={1.9} />}
@@ -424,19 +400,6 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                       {autoReview && <Check size={14} className="compose-check" />}
                     </button>
                   )}
-                  <div className="compose-permissions">
-                    <div className="field-label">
-                      {t("composePermissions")}
-                      {project?.maxExecutionMode && (
-                        <span
-                          title={`${t("modeCappedByProject")} · ${formatModeLabel(project.maxExecutionMode, t)}`}
-                        >
-                          <Lock size={12} />
-                        </span>
-                      )}
-                    </div>
-                    {permissions}
-                  </div>
                 </>
               )}
             </ComposerPopover>}
@@ -504,6 +467,28 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
             )}
           </div>
           <div className="composer-actions">
+            <Select
+              className={`compose-permissions mode-${mode}`}
+              size="compact"
+              prefix={mode === "auto" ? <ShieldAlert size={14} /> : <Shield size={14} />}
+              value={mode}
+              options={modeOptions}
+              disabled={busy || !!pending}
+              onChange={handleModeChange}
+              ariaLabel={`${t("composePermissions")} · ${formatModeLabel(mode, t)}`}
+              menuMinWidth={296}
+              footer={
+                <div className="compose-permission-scope">
+                  {project?.maxExecutionMode && modeOptions.some((option) => option.locked) && (
+                    <strong>
+                      <Lock size={12} />
+                      {t("modeCappedByProject")} · {formatModeLabel(project.maxExecutionMode, t)}
+                    </strong>
+                  )}
+                  {t(permissionScope)}
+                </div>
+              }
+            />
             {!busy && !staging && (
               <>
                 <button

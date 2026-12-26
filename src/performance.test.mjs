@@ -17,9 +17,11 @@ import {
 import { PAGE_SIZE, seekPage, mergeLatestPage, mergeTurnPage } from "./ipc/history.ts";
 import { reviewerFor, reviewerForTurn, clearPreparing, handoffFrom, historyActions } from "./ipc/collaboration.ts";
 import { previewBackend } from "./ipc/preview.ts";
+import { approvalChoices, TURN_PERMISSIONS } from "./ipc/approvals.ts";
 import { createThreadUpdates, shouldApplyThreadUpdate } from "./ipc/threadUpdates.ts";
 import {
   compactSpeedLabel,
+  executionModeOptions,
   getEffortsForModel,
   getSpeedsForModel,
   mergeTurnMetadata,
@@ -31,6 +33,41 @@ import { updateMarkdownStream, clearMarkdownCache, renderMarkdownCached } from "
 const page = (end) => Array.from({ length: PAGE_SIZE }, (_, i) => ({
   seq: end + i + 1 - PAGE_SIZE, status: "completed",
 }));
+
+test("permission choices use the same project ceiling for every agent and restrict SSH", () => {
+  const zh = createTranslator("zh-CN");
+  const modes = executionModeOptions(zh, "accept_edits");
+  assert.deepEqual(modes.map(({ value, label }) => [value, label]), [
+    ["plan", "规划"], ["supervised", "请求批准"], ["accept_edits", "自动改码"], ["auto", "完全访问"],
+  ]);
+  assert.deepEqual(modes.filter((m) => m.locked && m.disabled).map((m) => m.value), ["auto"]);
+  assert.ok(executionModeOptions(zh).every((m) => !m.disabled));
+  for (const agentId of ["antigravity", "dsh"]) {
+    const options = executionModeOptions(zh, null, { agentId });
+    assert.match(options.find((opt) => opt.value === "accept_edits").description, /执行命令前请你确认/);
+    assert.match(options.find((opt) => opt.value === "auto").description, /运行沙箱内命令/);
+  }
+  for (const agentId of ["codex", "claude"]) {
+    assert.equal(executionModeOptions(zh, null, { agentId }).at(-1).description, zh("modeAutoDesc"));
+  }
+  const remote = executionModeOptions(createTranslator("en-US"), "plan", { remote: true });
+  assert.deepEqual(remote.map((m) => [m.label, m.disabled]), [["Plan", false], ["Ask for approval", true]]);
+});
+
+test("approval cards and shortcuts only offer scopes explicitly supported by the agent", async () => {
+  const one = approvalChoices({ toolName: "Bash", detail: {} });
+  assert.equal(one.canAllow, true);
+  assert.equal(one.canRemember, false);
+  const detail = { options: [{ kind: "allow_always", name: "Remember this command" }] };
+  const native = approvalChoices({ toolName: "execute", detail });
+  assert.equal(native.canAllow, false);
+  assert.equal(native.canRemember, true);
+  assert.equal(native.rememberLabel, "Remember this command");
+  const profile = approvalChoices({ toolName: TURN_PERMISSIONS, detail });
+  assert.equal(profile.canRemember, false);
+  assert.equal(profile.profile, true);
+  await assert.rejects(previewBackend.resolveApproval("appr_1", "allow_always"), /permission scope/);
+});
 
 test("Codex and Antigravity use the selected model's live tiers, including explicit empty lists", () => {
   const catalog = {

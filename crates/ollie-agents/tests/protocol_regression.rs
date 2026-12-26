@@ -1,15 +1,47 @@
 //! Contract checks against CLI stubs. No model, credentials or network access required.
 use ollie_agents::{
     protocol::{
-        acp::format_acp_permission_response,
+        acp::{
+            format_acp_permission_response, map_execution_mode_to_acp, run_acp_turn, AcpWarmPool,
+        },
         normalizer::{parse_protocol_line, ParsedProtocolEvent},
     },
     AgentError, AgentRuntime, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest,
-    CancelQuestionGate, FailClosedPermissionGate, TurnOutcomeStatus,
+    CancelQuestionGate, CancellationToken, FailClosedPermissionGate, TurnOutcomeStatus,
 };
 use ollie_core::{AgentExecutionMode, AgentProtocolKind, ApprovalDecision, CustomAgentConfig};
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
+
+#[test]
+fn acp_workspace_access_never_selects_an_approval_bypass() {
+    let resolve = |dialect, ids: &[&str]| {
+        let ids: Vec<_> = ids.iter().map(|id| id.to_string()).collect();
+        map_execution_mode_to_acp(Some(dialect), AgentExecutionMode::Auto, Some(&ids)).native_mode
+    };
+    for dialect in ["antigravity", "dsh", "generic"] {
+        assert_eq!(
+            resolve(
+                dialect,
+                &["yolo", "full-auto", "bypass", "bypassPermissions"]
+            ),
+            None
+        );
+        assert_eq!(
+            resolve(dialect, &["yolo", "default"]).as_deref(),
+            Some("default")
+        );
+    }
+    assert_eq!(
+        resolve("antigravity", &["default", "auto"]).as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        resolve("generic", &["auto", "workspace-write"]).as_deref(),
+        Some("workspace-write")
+    );
+    assert_eq!(resolve("generic", &["auto"]).as_deref(), Some("auto"));
+}
 
 #[test]
 fn acp_never_upgrades_single_permission_or_treats_rejection_as_an_allow() {
@@ -432,6 +464,129 @@ async fn acp_legacy_reset_uses_current_model_and_never_guesses_missing_defaults(
     let calls = std::fs::read_to_string(dir.path().join("calls.txt")).unwrap();
     assert_eq!(calls.matches("session/set_config_option").count(), 2);
     assert_eq!(calls.matches("session/resume").count(), 2);
+}
+
+#[tokio::test]
+async fn acp_builtin_permissions_survive_warm_downgrades_and_resumes() {
+    use AgentExecutionMode::{AcceptEdits, Auto, Plan, Supervised};
+    let Some(py) = ["python3", "python"]
+        .into_iter()
+        .find(|x| which::which(x).is_ok())
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("acp.py");
+    std::fs::write(&script, r#"
+import json, os, sys, pathlib
+dsh = sys.argv[1] == 'dsh'
+if dsh:
+    mode = os.environ['DSH_PERMISSION_MODE']
+    policy = os.environ['OLLIE_EXECUTION_MODE']
+    patch = json.loads(pathlib.Path(sys.argv[sys.argv.index('--patch') + 1]).read_text())
+    assert patch[0]['insert'][0]['name'].startswith('data:text/javascript;base64,')
+    assert 'ollieGate' in next(row for row in patch if row.get('id') == 'acp')['inject']
+else:
+    assert '--sandbox' in sys.argv
+    name = next(a.split('=',1)[1] for a in sys.argv if a.startswith('--cli_dir_name='))
+    base = pathlib.Path(next(a.split('=',1)[1] for a in sys.argv if a.startswith('--gemini-dir=')))
+    settings = json.loads((base / 'antigravity-cli' / name / 'settings.json').read_text())
+    assert settings['modelProvider'] == 'gemini'
+    assert settings['enableTerminalSandbox'] and not settings['allowNonWorkspaceAccess']
+    assert settings['permissions'] == {'deny':['read_file(secret)'], 'ask':['command(git push)']}
+    assert 'agentMode' not in settings
+    policy = settings['toolPermission']
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, params, result = msg['method'], msg['params'], {}
+    if method == 'initialize':
+        result = {'protocolVersion':1, 'agentCapabilities':{'sessionCapabilities':{'resume':{},'close':{}}}}
+    elif method in ('session/new', 'session/resume'):
+        if dsh:
+            assert not os.path.exists('active')
+            open('active','w').close()
+        opts = [{'id':'model'}, {'id':'reasoning_effort'}]
+        if not dsh:
+            opts.append({'id':'mode','options':['plan','default','accept-edits','auto','yolo']})
+        result = {'sessionId':'one','configOptions':opts}
+    elif method == 'session/set_config_option':
+        assert not dsh and params['configId'] == 'mode'
+        mode = params['value']
+    elif method == 'session/prompt':
+        assert mode + '/' + policy == params['prompt'][0]['text'], (mode, policy, params)
+        result = {'stopReason':'end_turn'}
+    elif method == 'session/close':
+        if dsh: os.unlink('active')
+    else: raise AssertionError(method)
+    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)
+"#).unwrap();
+    let base = dir.path().join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&base).unwrap();
+    let original = serde_json::json!({
+        "modelProvider":"gemini", "agentMode":"auto", "toolPermission":"always-proceed",
+        "allowNonWorkspaceAccess":true,
+        "permissions":{"allow":["command(*)"],"deny":["read_file(secret)"], "ask":["command(git push)"]}
+    }).to_string();
+    std::fs::write(base.join("settings.json"), &original).unwrap();
+    for (agent, expected) in [
+        (
+            "dsh",
+            [
+                "workspace-write/auto",
+                "workspace-write/accept_edits",
+                "workspace-write/auto",
+                "read-only/plan",
+                "read-only/supervised",
+                "workspace-write/accept_edits",
+            ],
+        ),
+        (
+            "antigravity",
+            [
+                "accept-edits/proceed-in-sandbox",
+                "accept-edits/request-review",
+                "accept-edits/proceed-in-sandbox",
+                "plan/request-review",
+                "default/request-review",
+                "accept-edits/request-review",
+            ],
+        ),
+    ] {
+        let pool = Arc::new(AcpWarmPool::default());
+        let mut manifest = ollie_agents::builtin_manifest(agent).unwrap();
+        manifest.command = vec![py.into(), script.display().to_string(), agent.into()];
+        let mut request = AgentTurnRequest::new("thread", "turn", agent, dir.path(), "");
+        request
+            .extra_env
+            .insert("GEMINI_CLI_HOME".into(), dir.path().display().to_string());
+        for (mode, policy) in [Auto, AcceptEdits, Auto, Plan, Supervised, AcceptEdits]
+            .into_iter()
+            .zip(expected)
+        {
+            request.execution_mode = mode;
+            request.prompt = policy.into();
+            let result = run_acp_turn(
+                &pool,
+                &manifest,
+                &request,
+                &mpsc::channel(8).0,
+                Arc::new(FailClosedPermissionGate),
+                Arc::new(CancelQuestionGate),
+                CancellationToken::new(),
+                mpsc::channel(1).1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.status, TurnOutcomeStatus::Completed, "{result:?}");
+            request.native_session_id = result.native_session_id;
+        }
+        pool.shutdown_all().await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(base.join("settings.json")).unwrap(),
+        original
+    );
+    assert_eq!(std::fs::read_dir(base).unwrap().count(), 1);
 }
 
 #[tokio::test]

@@ -35,7 +35,7 @@ def check_acp(work):
         "protocolVersion": 1, "clientCapabilities": {},
         "clientInfo": {"name": "ollie", "version": VERSION},
     }}
-    output = cli(work, "agy", "acp", "--disable-telemetry",
+    output = cli(work, "agy", "acp", "--disable-telemetry", "--sandbox", "--cli_dir_name=ollie-test",
                  f"--app-data-dir={work / 'agy'}", f"--gemini-dir={work / 'gemini'}",
                  stdin=json.dumps(request) + "\n")
     replies = [json.loads(line) for line in output.splitlines() if line.strip()]
@@ -127,7 +127,11 @@ class CodexContract:
 
         cwd = "/tmp/ollie"
         request("thread/fork", cwd=cwd, threadId="parent", sandbox="workspace-write",
-                approvalPolicy="on-request", excludeTurns=True)
+                approvalPolicy="on-request", approvalsReviewer="user", excludeTurns=True)
+        for sandbox, policy in [("read-only", "on-request"), ("workspace-write", "untrusted"),
+                                ("workspace-write", "on-request")]:
+            request("thread/start", cwd=cwd, sandbox=sandbox, approvalPolicy=policy,
+                    approvalsReviewer="user")
         request("thread/start", cwd=cwd, ephemeral=True, sandbox="read-only", approvalPolicy="never")
         request("model/list", cursor="next")
         for speed in ("priority", "default"):

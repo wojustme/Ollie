@@ -2,11 +2,15 @@
 //! passive `configOptions` model discovery, Fail-Closed permissions, warm session reuse,
 //! `session/cancel`, and live steering.
 
+mod dsh_approvals;
+mod permissions;
+
 use super::attachments::{prepare_prompt, AcpPromptCapabilities, InputFormat};
 use super::rpc::{Failure, Frame, Rpc};
 use super::{transport, SteerRequest};
 use ollie_core::{AgentExecutionMode, AgentModelDescriptor, ApprovalDecision};
 use parking_lot::Mutex;
+use permissions::LaunchPolicy;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -57,7 +61,9 @@ pub const ACP_DIALECT_ANTIGRAVITY: AcpDialect = AcpDialect {
     plan_candidates: &["plan", "planning"],
     supervised_candidates: &["default", "ask"],
     accept_edits_candidates: &["accept-edits", "acceptEdits"],
-    auto_candidates: &["auto", "yolo"],
+    // Native auto may approve edits outside the workspace. Keep the terminal
+    // sandbox and let the host see any remaining permission requests.
+    auto_candidates: &["accept-edits", "acceptEdits"],
     thought_config_id: "thought_level",
     model_config_id: "model",
     mode_config_id: "mode",
@@ -66,9 +72,9 @@ pub const ACP_DIALECT_ANTIGRAVITY: AcpDialect = AcpDialect {
 pub const ACP_DIALECT_DSH: AcpDialect = AcpDialect {
     id: "dsh",
     plan_candidates: &["plan", "read-only"],
-    supervised_candidates: &["default"],
+    supervised_candidates: &["default", "read-only"],
     accept_edits_candidates: &["workspace-write", "accept-edits"],
-    auto_candidates: &["auto", "full-auto", "workspace-write"],
+    auto_candidates: &["workspace-write", "accept-edits"],
     thought_config_id: "thought_level",
     model_config_id: "model",
     mode_config_id: "mode",
@@ -82,10 +88,15 @@ pub const ACP_DIALECT_GENERIC: AcpDialect = AcpDialect {
         "accept-edits",
         "acceptEdits",
         "accept_edits",
-        "code",
         "workspace-write",
     ],
-    auto_candidates: &["auto", "yolo", "full-auto", "bypass", "bypassPermissions"],
+    auto_candidates: &[
+        "workspace-write",
+        "accept-edits",
+        "acceptEdits",
+        "accept_edits",
+        "auto",
+    ],
     thought_config_id: "thought_level",
     model_config_id: "model",
     mode_config_id: "mode",
@@ -123,7 +134,15 @@ pub fn map_execution_mode_to_acp(
             .iter()
             .map(|m| (m.to_ascii_lowercase(), m.clone()))
             .collect();
-        for cand in candidates {
+        // A missing editing mode may fall back to an advertised supervised
+        // mode. Never substitute a writable mode for Plan or disable approvals.
+        let fallback = match requested_mode {
+            AgentExecutionMode::AcceptEdits | AgentExecutionMode::Auto => {
+                dialect.supervised_candidates
+            }
+            _ => &[],
+        };
+        for cand in candidates.iter().chain(fallback) {
             if let Some(exact) = lower_map.get(&cand.to_ascii_lowercase()) {
                 return AcpModeResolution {
                     mode: requested_mode,
@@ -134,11 +153,7 @@ pub fn map_execution_mode_to_acp(
         }
         return AcpModeResolution {
             mode: requested_mode,
-            native_mode: if requested_mode == AgentExecutionMode::Supervised {
-                lower_map.get("default").cloned()
-            } else {
-                None
-            },
+            native_mode: None,
             requires_prompt_plan_fallback: requested_mode == AgentExecutionMode::Plan,
         };
     }
@@ -559,7 +574,12 @@ pub(crate) async fn fork_acp_session(
     parent: &str,
 ) -> Result<Option<String>, AgentError> {
     let env = request.sanitized_env(manifest);
-    let proc = WarmAcpProcess::spawn(manifest, &request.workspace_root, &env)?;
+    let proc = WarmAcpProcess::spawn(
+        manifest,
+        &request.workspace_root,
+        &env,
+        &LaunchPolicy::Default,
+    )?;
     let result = async {
         let timeout = Duration::from_secs(20);
         let init = proc.initialize(timeout).await?;
@@ -600,7 +620,7 @@ pub async fn probe_acp_models(
     env: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> Result<AcpDiscoveredCatalog, AgentError> {
-    let proc = WarmAcpProcess::spawn(manifest, cwd, env)?;
+    let proc = WarmAcpProcess::spawn(manifest, cwd, env, &LaunchPolicy::Default)?;
     let step_timeout = timeout.min(Duration::from_secs(12));
 
     let res = async {
@@ -727,6 +747,7 @@ fn next_choice(
 }
 
 struct WarmAcpState {
+    launch_signature: String,
     prompt_caps: AcpPromptCapabilities,
     supports_close: bool,
     options: Vec<String>,
@@ -750,6 +771,8 @@ struct WarmAcpProcess {
     state: Arc<Mutex<WarmAcpState>>,
     child: tokio::sync::Mutex<Child>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    // The CLI may consult its settings again when resuming a session.
+    _settings_dir: Option<tempfile::TempDir>,
 }
 
 // A server request always needs a response, including outside a prompt (e.g.
@@ -767,16 +790,24 @@ impl WarmAcpProcess {
         manifest: &AgentManifest,
         cwd: &Path,
         env: &BTreeMap<String, String>,
+        policy: &LaunchPolicy,
     ) -> Result<Arc<Self>, AgentError> {
         let binary = manifest
             .binary()
             .ok_or_else(|| AgentError::Protocol("empty ACP command".to_string()))?;
-        let args = if manifest.command.len() > 1 {
-            &manifest.command[1..]
-        } else {
-            &[]
-        };
-        let mut child = spawn_agent_process(binary, args, cwd, env)?;
+        let mut args = manifest.command[1..].to_vec();
+        if manifest.dialect_id.as_deref() == Some("antigravity") {
+            args.push("--sandbox".into());
+            // Keep probes, forks and turns on the same account storage.
+            if !manifest.custom {
+                args.push(format!(
+                    "--gemini-dir={}",
+                    permissions::gemini_dir(env)?.display()
+                ));
+            }
+        }
+        let settings_dir = policy.configure(&mut args)?;
+        let mut child = spawn_agent_process(binary, &args, cwd, env)?;
         let stdin = child
             .stdin
             .take()
@@ -794,6 +825,7 @@ impl WarmAcpProcess {
         let rpc = Arc::new(Rpc::new(stdin_tx));
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let state = Arc::new(Mutex::new(WarmAcpState {
+            launch_signature: String::new(),
             prompt_caps: AcpPromptCapabilities::default(),
             supports_close: false,
             options: Vec::new(),
@@ -883,6 +915,7 @@ impl WarmAcpProcess {
             state,
             child: tokio::sync::Mutex::new(child),
             tasks: Mutex::new(vec![writer_handle, stderr_handle, reader_handle]),
+            _settings_dir: settings_dir,
         }))
     }
 
@@ -1030,10 +1063,9 @@ impl AcpWarmPool {
     fn acquire(
         &self,
         key: &str,
+        launch_signature: String,
         native_id: Option<&str>,
-        manifest: &AgentManifest,
-        cwd: &Path,
-        env: &BTreeMap<String, String>,
+        spawn: impl FnOnce() -> Result<Arc<WarmAcpProcess>, AgentError>,
     ) -> Result<(Arc<WarmAcpProcess>, Option<Arc<WarmAcpProcess>>), AgentError> {
         let mut guard = self.procs.lock();
         if let Some(existing) = guard.get(key) {
@@ -1045,13 +1077,17 @@ impl AcpWarmPool {
             }
             // A replay, fork or revert clears the requested ID. Never attach it to the
             // old process even if thread, agent and environment have not changed.
-            if !st.closed && native_id.is_some() && st.acp_session_id.as_deref() == native_id {
+            if !st.closed
+                && st.launch_signature == launch_signature
+                && native_id.is_some()
+                && st.acp_session_id.as_deref() == native_id
+            {
                 return Ok((existing.clone(), None));
             }
         }
-        let old = guard.remove(key);
-        let fresh = WarmAcpProcess::spawn(manifest, cwd, env)?;
-        guard.insert(key.to_string(), fresh.clone());
+        let fresh = spawn()?;
+        fresh.state.lock().launch_signature = launch_signature;
+        let old = guard.insert(key.to_string(), fresh.clone());
         Ok((fresh, old))
     }
 
@@ -1127,28 +1163,38 @@ pub async fn run_acp_turn(
     cancel_token: CancellationToken,
     steer_rx: mpsc::Receiver<SteerRequest>,
 ) -> Result<AgentTurnOutcome, AgentError> {
-    let env = request.sanitized_env(manifest);
+    let mut env = request.sanitized_env(manifest);
+    let policy = LaunchPolicy::for_turn(manifest, request.execution_mode, &mut env)?;
     let env_hash = compute_env_hash(
         &env,
         request.account.as_ref().map(|a| a.account_id.as_str()),
     );
     let mcp_sig = compute_mcp_signature(request.effective_mcp_servers());
-    let pool_key = format!(
-        "{}::{}::{}::{}::{:?}::{:?}",
-        request.thread_id, manifest.id, env_hash, mcp_sig, manifest.command, request.workspace_root
+    // A restored session may only have one writer. Retire its previous
+    // process on policy changes, including when switching back to an old mode.
+    let pool_key = format!("{}::{}", request.thread_id, manifest.id);
+    let launch_signature = format!(
+        "{}::{}::{}::{:?}::{:?}",
+        env_hash,
+        mcp_sig,
+        policy.signature(),
+        manifest.command,
+        request.workspace_root
     );
     let native_id = request
         .native_session_id
         .as_deref()
         .filter(|s| !s.trim().is_empty());
-    let (proc, old_proc) = pool.acquire(
-        &pool_key,
-        native_id,
-        manifest,
-        &request.workspace_root,
-        &env,
-    )?;
+    let (proc, old_proc) = pool.acquire(&pool_key, launch_signature, native_id, || {
+        WarmAcpProcess::spawn(manifest, &request.workspace_root, &env, &policy)
+    })?;
     if let Some(old) = old_proc {
+        if let Some(id) = native_id.filter(|id| {
+            let st = old.state.lock();
+            st.supports_close && st.acp_session_id.as_deref() == Some(*id)
+        }) {
+            old.close_session(id).await;
+        }
         old.dispose().await;
     }
 
@@ -1395,7 +1441,18 @@ async fn prepare_session(
         proc.state.lock().applied_effort = Some(effort);
     }
 
-    let modes = proc.state.lock().advertised_modes.clone();
+    let modes = {
+        let st = proc.state.lock();
+        // DSH 0.2.2 exposes only model and reasoning_effort. Use its startup
+        // policy when neither ACP mode API is advertised.
+        if dialect.id == "dsh"
+            && st.advertised_modes.is_empty()
+            && !st.options.iter().any(|id| id == dialect.mode_config_id)
+        {
+            return Ok(acp_session_id);
+        }
+        st.advertised_modes.clone()
+    };
     let resolution = map_execution_mode_to_acp(
         manifest.dialect_id.as_deref(),
         request.execution_mode,
@@ -1452,6 +1509,8 @@ async fn run_prompt(
     params["prompt"] = prompt;
     let (_pending, mut prompt_done_rx) = proc.rpc.begin("session/prompt", params)?;
 
+    let mut dsh_calls = (manifest.dialect_id.as_deref() == Some("dsh"))
+        .then(|| dsh_approvals::Calls::new(acp_session_id));
     let mut cancelling = false;
     let mut timed_out = false;
     let mut steering = Vec::new();
@@ -1476,7 +1535,7 @@ async fn run_prompt(
                 // Notifications and final response share a single stdout reader.
                 while let Ok(line) = line_rx.try_recv() {
                     handle_acp_line(&line, proc, manifest, request, event_tx, &permission_gate,
-                        &question_gate, watchdog, &cancel_token, &mut acc).await?;
+                        &question_gate, watchdog, &cancel_token, &mut acc, dsh_calls.as_mut()).await?;
                 }
                 break Some(res.map_err(|_|"ACP response channel closed".to_owned()).and_then(|result|result.map_err(Failure::message)));
             }
@@ -1484,7 +1543,7 @@ async fn run_prompt(
                 let Some(line) = maybe_line else { break None };
                 watchdog.touch();
                 handle_acp_line(&line, proc, manifest, request, event_tx, &permission_gate,
-                    &question_gate, watchdog, &cancel_token, &mut acc).await?;
+                    &question_gate, watchdog, &cancel_token, &mut acc, dsh_calls.as_mut()).await?;
             }
             _ = proc.rpc.writer_closed() => {
                 return Err(AgentError::Protocol("ACP stdin closed unexpectedly".into()));
@@ -1607,6 +1666,7 @@ async fn handle_acp_line(
     watchdog: &ActivityWatchdog,
     cancel: &CancellationToken,
     acc: &mut TurnAccumulator,
+    mut dsh_calls: Option<&mut dsh_approvals::Calls<'_>>,
 ) -> Result<(), Failure> {
     if let Some(session_id) = line
         .get("params")
@@ -1651,6 +1711,9 @@ async fn handle_acp_line(
                 tool_name,
                 summary,
             } => {
+                if let Some(calls) = dsh_calls.as_deref_mut() {
+                    calls.started(line, &call_id, acc);
+                }
                 let rec = acc.record_tool_started(call_id, tool_name, summary);
                 emit_event(
                     event_tx,
@@ -1684,6 +1747,9 @@ async fn handle_acp_line(
                 files_modified,
                 command_run,
             } => {
+                if let Some(calls) = dsh_calls.as_deref_mut() {
+                    calls.finished(&call_id);
+                }
                 let rec = acc.record_tool_completed(
                     call_id,
                     tool_name,
@@ -1722,7 +1788,7 @@ async fn handle_acp_line(
                 ..
             } => {
                 let risk_level = classify_risk_level(&tool_name, &summary);
-                let prompt = ApprovalPrompt {
+                let mut prompt = ApprovalPrompt {
                     thread_id: request.thread_id.clone(),
                     turn_id: request.turn_id.clone(),
                     agent_id: manifest.id.clone(),
@@ -1732,6 +1798,12 @@ async fn handle_acp_line(
                     detail,
                     options: options.clone(),
                 };
+                if line.get("method").and_then(Value::as_str) == Some("session/request_permission")
+                {
+                    if let Some(calls) = &dsh_calls {
+                        calls.describe(&mut prompt, &request.workspace_root);
+                    }
+                }
                 let decision = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,

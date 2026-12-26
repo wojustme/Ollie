@@ -191,9 +191,6 @@ impl OllieEngine {
             binding,
             handoff,
         } = plan;
-        if native_session_id.is_none() || handoff.is_some() {
-            self.clear_allow_always_for_thread(&thread.thread_id);
-        }
         let api_key_secret = selected_account
             .as_ref()
             .and_then(|acc| keychain::load_account_secret(&acc.account_id));
@@ -418,7 +415,6 @@ impl OllieEngine {
                 (&result, binding.as_deref())
             {
                 // Only a definitive missing session before submission can be retried.
-                self.clear_allow_always_for_thread(&thread_id);
                 let context = self.store.get_thread(&thread_id).and_then(|thread| {
                     replay(
                         &self.store,

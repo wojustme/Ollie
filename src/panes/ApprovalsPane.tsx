@@ -2,7 +2,8 @@ import React, { useEffect, useMemo, useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { useI18n } from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
-import { ApprovalCard, TURN_PERMISSIONS } from "../components/ApprovalCard";
+import { ApprovalCard } from "../components/ApprovalCard";
+import { approvalChoices } from "../ipc/approvals";
 import { QuestionCard } from "../components/QuestionCard";
 import { useThreadDestination } from "../components/SshStatus";
 
@@ -13,6 +14,7 @@ export const ApprovalsPane: React.FC = () => {
   const threads = useStoreSelector((s) => s.threads);
   const [focusIdx, setFocusIdx] = useState(0);
   const focused = pendingApprovals[Math.min(focusIdx, pendingApprovals.length - 1)];
+  const choices = focused && approvalChoices(focused);
   const { ssh, ready } = useThreadDestination(focused?.threadId ?? "");
   const modalOpen = useStoreSelector((s) => s.activeModal !== null);
 
@@ -41,6 +43,7 @@ export const ApprovalsPane: React.FC = () => {
       const clampedIdx = Math.min(focusIdx, pendingApprovals.length - 1);
       const current = pendingApprovals[clampedIdx];
       if (!current) return;
+      const { profile, canAllow, canRemember } = approvalChoices(current);
 
       if (ev.key === "j" || ev.key === "ArrowDown") {
         setFocusIdx((i) => Math.min(pendingApprovals.length - 1, i + 1));
@@ -50,13 +53,13 @@ export const ApprovalsPane: React.FC = () => {
         // Remote decisions must be made on the card showing the target host
         // and worktree, even when a local request just left the queue.
         return;
-      } else if (current.toolName === TURN_PERMISSIONS && ev.key !== "d") {
+      } else if (profile && ev.key !== "d") {
         // Expanding the sandbox requires an explicit choice on the card.
         return;
-      } else if (ev.key === "A" && ev.shiftKey) {
+      } else if (ev.key === "A" && ev.shiftKey && canRemember) {
         ev.preventDefault();
         void storeActions.resolveApproval(current.approvalId, "allow_always");
-      } else if (ev.key === "a") {
+      } else if (ev.key === "a" && !ev.shiftKey && canAllow) {
         ev.preventDefault();
         void storeActions.resolveApproval(current.approvalId, "allow");
       } else if (ev.key === "d") {
@@ -94,8 +97,8 @@ export const ApprovalsPane: React.FC = () => {
                 {t("approvalsInbox")} ({pendingApprovals.length})
               </span>
               <span style={{ fontSize: 11.5, fontWeight: 500, textTransform: "none" }}>
-                {ready && !ssh && focused?.toolName !== TURN_PERMISSIONS &&
-                  t("approvalShortcutsHint")}
+                {ready && !ssh && choices?.canAllow && !choices.profile &&
+                  t(choices.canRemember ? "approvalShortcutsHint" : "approvalOnceShortcutsHint")}
               </span>
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>

@@ -15,10 +15,8 @@ import * as cmd from "../../ipc/commands";
 import { storeActions, useStoreSelector } from "../../ipc/store";
 import type { AgentExecutionMode, WorktreePolicy } from "../../ipc/types";
 import {
-  EXECUTION_MODE_ORDER,
+  executionModeOptions,
   formatEffortLabel,
-  formatModeDescription,
-  formatModeLabel,
   formatSpeedLabel,
   getEffortsForModel,
   getModelsForAgent,
@@ -334,15 +332,7 @@ export const ProjectModal: React.FC = () => {
     [speeds, t]
   );
 
-  const modeOptions = useMemo<SelectOption<AgentExecutionMode>[]>(
-    () =>
-      EXECUTION_MODE_ORDER.map((m) => ({
-        value: m,
-        label: formatModeLabel(m, t),
-        description: formatModeDescription(m, t),
-      })),
-    [t]
-  );
+  const modeOptions = useMemo(() => executionModeOptions(t), [t]);
 
   const handlePickFolder = async () => {
     const picked = await cmd.pickDirectory(repoRootPath || undefined);
