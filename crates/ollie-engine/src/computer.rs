@@ -1,0 +1,1779 @@
+//! Host-side Computer-Use coordinator for [`OllieEngine`].
+//!
+//! Responsibilities:
+//! - Wraps `Arc<ollie_computer::ComputerManager>` with a refcounted [`HudVisibilityHook`] that
+//!   hides the floating HUD pill (plus a short compositor settle delay) during screenshot capture.
+//! - Maintains one persistent [`ComputerBridge`] per [`AgentExecutionMode`] reused across all
+//!   threads and turns so `compute_mcp_signature` stays 100% invariant when Composer scope changes.
+//! - Tracks active local running turns (`thread_id`, `turn_id`, canonicalized `cwd`, `CancelFlag`)
+//!   and maps incoming bridge `cwd` dynamically at call time.
+//! - Tracks per-thread [`ThreadComputerScope`] in host memory (default `FullDesktop`).
+//! - Serializes interactive tool calls across concurrent turns via a strict FIFO turn-level
+//!   exclusive `ComputerLease` queue while allowing read-only observation calls concurrently.
+//! - Coordinates global emergency stop (releasing held inputs, revoking leases/waiters,
+//!   cancelling active computer-controlling turns, hiding HUD).
+
+use crate::{HostBridge, OllieEngine, BUILTIN_COMPUTER_MCP_ID};
+use async_trait::async_trait;
+use ollie_agents::{CancellationToken, ResolvedMcpServer};
+use ollie_computer::{
+    CancelFlag, ComputerConfig, ComputerManager, ComputerScope, DoctorReport, HudVisibilityHook,
+    PermissionKind, WindowInfo,
+};
+#[cfg(test)]
+use ollie_computer::PlatformBackend;
+use ollie_core::{
+    AgentExecutionMode, AppSettings, ComputerControlStatus, ComputerDoctorStatus,
+    ComputerUseSettings, DesktopDisplayInfo, DesktopWindowInfo, EngineEvent, OllieError,
+    OlliePaths, OllieResult, ThreadComputerScope,
+};
+use ollie_mcp::{
+    ComputerBridge, ComputerLeaseGuard, ComputerLeaseProvider, ComputerToolContext,
+    ComputerToolSuite,
+};
+use parking_lot::{Mutex, RwLock};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::task::AbortHandle;
+use tracing::warn;
+
+const HUD_HIDE_SETTLE_MS: u64 = 30;
+
+/// Convert [`ComputerUseSettings`] + [`OlliePaths`] into an [`ollie_computer::ComputerConfig`].
+pub fn computer_config_from_settings(
+    paths: &OlliePaths,
+    settings: &ComputerUseSettings,
+) -> ComputerConfig {
+    let mut cfg = ComputerConfig::new(paths.computer_screenshots_dir());
+    cfg.max_screenshot_dimension = settings.max_screenshot_dimension;
+    cfg.allow_terminal_apps = settings.allow_terminal_apps;
+    cfg.custom_blocked_apps = settings
+        .custom_blocked_apps
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    cfg
+}
+
+fn to_computer_scope(scope: &ThreadComputerScope) -> ComputerScope {
+    match scope {
+        ThreadComputerScope::FullDesktop => ComputerScope::FullDesktop,
+        ThreadComputerScope::LockedWindow {
+            window_id,
+            app_name,
+            title,
+        } => ComputerScope::LockedWindow {
+            window_id: *window_id,
+            app_name: app_name.clone(),
+            title: title.clone(),
+        },
+        ThreadComputerScope::LockedApp { app_name } => ComputerScope::LockedApp {
+            app_name: app_name.clone(),
+        },
+        ThreadComputerScope::Paused => ComputerScope::Paused,
+    }
+}
+
+fn to_desktop_window_info(win: WindowInfo) -> DesktopWindowInfo {
+    DesktopWindowInfo {
+        window_id: win.window_id,
+        app_name: win.app_name,
+        process_name: win.process_name,
+        pid: win.pid,
+        title: win.title,
+        display_id: win.display_id,
+        x: win.x,
+        y: win.y,
+        width: win.width,
+        height: win.height,
+        is_focused: win.is_focused,
+        blocked_reason: win.blocked_reason,
+    }
+}
+
+fn to_doctor_status(
+    report: DoctorReport,
+    emergency_stop_shortcut: String,
+    shortcut_registered: bool,
+) -> ComputerDoctorStatus {
+    ComputerDoctorStatus {
+        supported: report.supported,
+        platform: report.platform,
+        screen_recording_granted: report.screen_recording_granted,
+        accessibility_granted: report.accessibility_granted,
+        needs_restart_after_grant: report.needs_restart_after_grant,
+        displays: report
+            .displays
+            .into_iter()
+            .map(|d| DesktopDisplayInfo {
+                display_id: d.display_id,
+                name: d.name,
+                x: d.x,
+                y: d.y,
+                width: d.width,
+                height: d.height,
+                scale_factor: d.scale_factor,
+                is_primary: d.is_primary,
+            })
+            .collect(),
+        screenshot_count: report.screenshot_count,
+        screenshot_bytes: report.screenshot_bytes,
+        screenshots_dir: report.screenshots_dir,
+        emergency_stop_shortcut,
+        shortcut_registered,
+        error: report.error,
+    }
+}
+
+fn canonicalize_lossy(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Refcounted HUD visibility hook ensuring the floating Computer-Use status pill stays hidden
+/// across potentially overlapping read-only screenshot captures and settles briefly before capture.
+struct EngineHudHook {
+    bridge: Arc<dyn HostBridge>,
+    hide_depth: AtomicUsize,
+    settle: Duration,
+}
+
+impl EngineHudHook {
+    fn new(bridge: Arc<dyn HostBridge>, settle: Duration) -> Self {
+        Self {
+            bridge,
+            hide_depth: AtomicUsize::new(0),
+            settle,
+        }
+    }
+}
+
+impl HudVisibilityHook for EngineHudHook {
+    fn before_capture(&self) {
+        let prev = self.hide_depth.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            self.bridge.set_computer_hud_hidden_for_capture(true);
+        }
+        if !self.settle.is_zero() {
+            std::thread::sleep(self.settle);
+        }
+    }
+
+    fn after_capture(&self) {
+        let prev = self.hide_depth.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.bridge.set_computer_hud_hidden_for_capture(false);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTurn {
+    thread_id: String,
+    turn_id: String,
+    canonical_cwd: PathBuf,
+    cancel_flag: CancelFlag,
+    turn_cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone)]
+struct LeaseHolder {
+    thread_id: String,
+    turn_id: String,
+    target_app: Option<String>,
+    target_window_title: Option<String>,
+    in_flight_calls: usize,
+}
+
+#[derive(Debug, Clone)]
+struct LeaseWaiter {
+    waiter_id: u64,
+    thread_id: String,
+    turn_id: String,
+    cancel_flag: CancelFlag,
+}
+
+#[derive(Default)]
+struct LeaseState {
+    holder: Option<LeaseHolder>,
+    queue: VecDeque<LeaseWaiter>,
+    next_waiter_id: u64,
+}
+
+/// Shared coordinator state kept separate from [`ComputerBridge`] listeners so bridge accept tasks
+/// never create an `Arc` reference cycle back to [`ComputerCoordinator`].
+struct CoordinatorInner {
+    manager: Arc<ComputerManager>,
+    bridge: Arc<dyn HostBridge>,
+    emergency_stop_shortcut: RwLock<String>,
+    scopes: RwLock<HashMap<String, ThreadComputerScope>>,
+    active_turns: Mutex<HashMap<String, ActiveTurn>>,
+    lease_state: Mutex<LeaseState>,
+    lease_notify: Notify,
+    last_emitted_status: Mutex<Option<ComputerControlStatus>>,
+}
+
+impl CoordinatorInner {
+    fn control_status(&self) -> ComputerControlStatus {
+        let shortcut = self.emergency_stop_shortcut.read().clone();
+        let state = self.lease_state.lock();
+        match &state.holder {
+            Some(holder) => ComputerControlStatus {
+                active: true,
+                thread_id: Some(holder.thread_id.clone()),
+                target_app: holder.target_app.clone(),
+                target_window_title: holder.target_window_title.clone(),
+                queued_count: state.queue.len(),
+                emergency_stop_shortcut: shortcut,
+            },
+            None => ComputerControlStatus {
+                active: false,
+                thread_id: None,
+                target_app: None,
+                target_window_title: None,
+                queued_count: state.queue.len(),
+                emergency_stop_shortcut: shortcut,
+            },
+        }
+    }
+
+    fn publish_control_status(&self, force: bool) {
+        let status = self.control_status();
+        let should_emit = {
+            let mut last = self.last_emitted_status.lock();
+            if !force && last.as_ref() == Some(&status) {
+                false
+            } else {
+                *last = Some(status.clone());
+                true
+            }
+        };
+        if should_emit {
+            self.bridge.set_computer_hud(&status);
+            self.bridge
+                .emit_event(&EngineEvent::ComputerControlChanged { status });
+        }
+    }
+
+    fn thread_scope(&self, thread_id: &str) -> ThreadComputerScope {
+        self.scopes
+            .read()
+            .get(thread_id)
+            .cloned()
+            .unwrap_or(ThreadComputerScope::FullDesktop)
+    }
+
+    /// Dynamically resolve the currently running local turn owning `cwd` (canonicalized).
+    /// Prefers exact canonical path equality and falls back to longest-prefix ancestor match.
+    fn resolve_active_turn_by_cwd(&self, cwd: Option<&Path>) -> Option<ActiveTurn> {
+        let canonical = canonicalize_lossy(cwd?);
+        let turns = self.active_turns.lock();
+
+        if let Some(exact) = turns.values().find(|t| t.canonical_cwd == canonical) {
+            return Some(exact.clone());
+        }
+
+        turns
+            .values()
+            .filter(|t| canonical.starts_with(&t.canonical_cwd))
+            .max_by_key(|t| t.canonical_cwd.as_os_str().len())
+            .cloned()
+    }
+
+    fn is_turn_active(&self, thread_id: &str, turn_id: &str) -> bool {
+        self.active_turns
+            .lock()
+            .get(thread_id)
+            .is_some_and(|t| t.turn_id == turn_id)
+    }
+
+    fn unregister_active_turn(&self, thread_id: &str, turn_id: &str) {
+        let removed_turn = {
+            let mut turns = self.active_turns.lock();
+            if turns.get(thread_id).is_some_and(|t| t.turn_id == turn_id) {
+                turns.remove(thread_id)
+            } else {
+                None
+            }
+        };
+
+        let was_cancelled = removed_turn
+            .as_ref()
+            .is_some_and(|t| t.cancel_flag.is_cancelled() || t.turn_cancel.is_cancelled());
+
+        let (released_holder, removed_waiter) = {
+            let mut state = self.lease_state.lock();
+            let released = if state
+                .holder
+                .as_ref()
+                .is_some_and(|h| h.thread_id == thread_id && h.turn_id == turn_id)
+            {
+                state.holder = None;
+                true
+            } else {
+                false
+            };
+            let before_len = state.queue.len();
+            state
+                .queue
+                .retain(|w| !(w.thread_id == thread_id && w.turn_id == turn_id));
+            let removed = state.queue.len() != before_len;
+            (released, removed)
+        };
+
+        if released_holder && was_cancelled {
+            if let Err(err) = self.manager.emergency_release_all() {
+                warn!(error = %err, "failed to release desktop inputs after turn cancellation");
+            }
+        }
+        if released_holder || removed_waiter {
+            self.lease_notify.notify_waiters();
+            self.publish_control_status(false);
+        }
+    }
+
+    fn cancel_thread(&self, thread_id: &str) {
+        let mut cancelled_any = false;
+        if let Some(turn) = self.active_turns.lock().get(thread_id).cloned() {
+            turn.cancel_flag.cancel();
+            turn.turn_cancel.cancel();
+            cancelled_any = true;
+        }
+        let released_holder = {
+            let mut state = self.lease_state.lock();
+            for w in &state.queue {
+                if w.thread_id == thread_id {
+                    w.cancel_flag.cancel();
+                    cancelled_any = true;
+                }
+            }
+            if state
+                .holder
+                .as_ref()
+                .is_some_and(|h| h.thread_id == thread_id)
+            {
+                state.holder = None;
+                true
+            } else {
+                false
+            }
+        };
+        if released_holder {
+            if let Err(err) = self.manager.emergency_release_all() {
+                warn!(error = %err, "failed to release desktop inputs on thread cancel");
+            }
+        }
+        if cancelled_any || released_holder {
+            self.lease_notify.notify_waiters();
+            self.publish_control_status(false);
+        }
+    }
+
+    fn update_holder_target(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        app_name: Option<&str>,
+        window_title: Option<&str>,
+    ) {
+        let changed = {
+            let mut state = self.lease_state.lock();
+            if let Some(holder) = state
+                .holder
+                .as_mut()
+                .filter(|h| h.thread_id == thread_id && h.turn_id == turn_id)
+            {
+                let next_app = app_name.map(ToString::to_string).or(holder.target_app.clone());
+                let next_title = window_title
+                    .map(ToString::to_string)
+                    .or(holder.target_window_title.clone());
+                if holder.target_app != next_app || holder.target_window_title != next_title {
+                    holder.target_app = next_app;
+                    holder.target_window_title = next_title;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.publish_control_status(false);
+        }
+    }
+
+    fn finish_in_flight_call(&self, thread_id: &str, turn_id: &str) {
+        let notify = {
+            let mut state = self.lease_state.lock();
+            if let Some(holder) = state
+                .holder
+                .as_mut()
+                .filter(|h| h.thread_id == thread_id && h.turn_id == turn_id)
+            {
+                holder.in_flight_calls = holder.in_flight_calls.saturating_sub(1);
+                true
+            } else {
+                false
+            }
+        };
+        if notify {
+            self.lease_notify.notify_waiters();
+        }
+    }
+
+    fn emergency_stop(&self) -> Vec<String> {
+        if let Err(err) = self.manager.emergency_release_all() {
+            warn!(error = %err, "emergency_release_all reported an error");
+        }
+
+        let mut stopped = Vec::new();
+        let mut push_unique = |tid: String| {
+            if !stopped.contains(&tid) {
+                stopped.push(tid);
+            }
+        };
+
+        {
+            let mut state = self.lease_state.lock();
+            if let Some(holder) = state.holder.take() {
+                push_unique(holder.thread_id);
+            }
+            while let Some(waiter) = state.queue.pop_front() {
+                waiter.cancel_flag.cancel();
+                push_unique(waiter.thread_id);
+            }
+        }
+
+        {
+            let turns = self.active_turns.lock();
+            for tid in &stopped {
+                if let Some(turn) = turns.get(tid) {
+                    turn.cancel_flag.cancel();
+                    turn.turn_cancel.cancel();
+                }
+            }
+        }
+
+        self.lease_notify.notify_waiters();
+        self.publish_control_status(true);
+        stopped
+    }
+}
+
+/// RAII guard returned by [`ComputerCoordinator::register_active_turn`].
+///
+/// Guarantees that when a local turn exits, cancels, or unwinds, its active-turn entry is
+/// unregistered, its exclusive `ComputerLease` (if held) is released, held inputs are released on
+/// abort, queued FIFO waiters are notified, and the HUD pill updates immediately.
+pub(crate) struct ComputerTurnGuard {
+    inner: Arc<CoordinatorInner>,
+    thread_id: String,
+    turn_id: String,
+    cancel_forwarder: Option<AbortHandle>,
+}
+
+impl Drop for ComputerTurnGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.cancel_forwarder.take() {
+            handle.abort();
+        }
+        self.inner
+            .unregister_active_turn(&self.thread_id, &self.turn_id);
+    }
+}
+
+struct ActiveCallLeaseGuard {
+    inner: Arc<CoordinatorInner>,
+    thread_id: String,
+    turn_id: String,
+}
+
+impl ComputerLeaseGuard for ActiveCallLeaseGuard {
+    fn update_target(&self, app_name: Option<&str>, window_title: Option<&str>) {
+        self.inner
+            .update_holder_target(&self.thread_id, &self.turn_id, app_name, window_title);
+    }
+}
+
+impl Drop for ActiveCallLeaseGuard {
+    fn drop(&mut self) {
+        self.inner
+            .finish_in_flight_call(&self.thread_id, &self.turn_id);
+    }
+}
+
+/// RAII waiter cleanup guard ensuring dropped/cancelled async futures never stall the FIFO queue.
+struct QueueWaiterGuard {
+    inner: Arc<CoordinatorInner>,
+    waiter_id: u64,
+    armed: bool,
+}
+
+impl QueueWaiterGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for QueueWaiterGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let removed = {
+            let mut state = self.inner.lease_state.lock();
+            let before = state.queue.len();
+            state.queue.retain(|w| w.waiter_id != self.waiter_id);
+            state.queue.len() != before
+        };
+        if removed {
+            self.inner.lease_notify.notify_waiters();
+            self.inner.publish_control_status(false);
+        }
+    }
+}
+
+struct CoordinatorLeaseProvider {
+    inner: Arc<CoordinatorInner>,
+    cwd: Option<PathBuf>,
+}
+
+impl CoordinatorLeaseProvider {
+    fn fallback_session_id(&self) -> String {
+        match &self.cwd {
+            Some(path) => format!("cwd:{}", canonicalize_lossy(path).display()),
+            None => "bridge-unscoped".to_string(),
+        }
+    }
+}
+
+#[async_trait]
+impl ComputerLeaseProvider for CoordinatorLeaseProvider {
+    async fn resolve_context(&self) -> Result<ComputerToolContext, String> {
+        if let Some(turn) = self.inner.resolve_active_turn_by_cwd(self.cwd.as_deref()) {
+            let scope = self.inner.thread_scope(&turn.thread_id);
+            Ok(ComputerToolContext {
+                session_id: turn.thread_id,
+                scope: to_computer_scope(&scope),
+                cancel: Some(turn.cancel_flag),
+            })
+        } else {
+            Ok(ComputerToolContext {
+                session_id: self.fallback_session_id(),
+                scope: ComputerScope::FullDesktop,
+                cancel: None,
+            })
+        }
+    }
+
+    async fn acquire_interactive(
+        &self,
+        _tool_name: &str,
+    ) -> Result<(ComputerToolContext, Box<dyn ComputerLeaseGuard>), String> {
+        let turn = self
+            .inner
+            .resolve_active_turn_by_cwd(self.cwd.as_deref())
+            .ok_or_else(|| {
+                "No active Ollie turn found for this workspace; interactive desktop control is only permitted during an active local turn."
+                    .to_string()
+            })?;
+
+        let check_eligible = || -> Result<ComputerScope, String> {
+            if !self.inner.is_turn_active(&turn.thread_id, &turn.turn_id) {
+                return Err("Turn ended before acquiring desktop control lease.".to_string());
+            }
+            if turn.cancel_flag.is_cancelled() || turn.turn_cancel.is_cancelled() {
+                return Err("Desktop control cancelled by emergency stop or turn abort.".to_string());
+            }
+            let scope = self.inner.thread_scope(&turn.thread_id);
+            if matches!(scope, ThreadComputerScope::Paused) {
+                return Err(
+                    "Computer-Use is paused for this conversation. Resume or select a target window in Ollie before continuing."
+                        .to_string(),
+                );
+            }
+            Ok(to_computer_scope(&scope))
+        };
+
+        let initial_scope = check_eligible()?;
+
+        // Fast-path: either this turn already holds the exclusive lease (with no in-flight call),
+        // or the lease is completely free and the FIFO queue is empty.
+        let mut enqueued_waiter_id: Option<u64> = None;
+        let fast_acquired = {
+            let mut state = self.inner.lease_state.lock();
+            if let Some(holder) = state.holder.as_mut() {
+                if holder.thread_id == turn.thread_id && holder.turn_id == turn.turn_id {
+                    if holder.in_flight_calls == 0 {
+                        holder.in_flight_calls = 1;
+                        Some(false)
+                    } else {
+                        None
+                    }
+                } else {
+                    state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+                    let id = state.next_waiter_id;
+                    state.queue.push_back(LeaseWaiter {
+                        waiter_id: id,
+                        thread_id: turn.thread_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        cancel_flag: turn.cancel_flag.clone(),
+                    });
+                    enqueued_waiter_id = Some(id);
+                    None
+                }
+            } else if state.queue.is_empty() {
+                state.holder = Some(LeaseHolder {
+                    thread_id: turn.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    target_app: None,
+                    target_window_title: None,
+                    in_flight_calls: 1,
+                });
+                Some(true)
+            } else {
+                state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+                let id = state.next_waiter_id;
+                state.queue.push_back(LeaseWaiter {
+                    waiter_id: id,
+                    thread_id: turn.thread_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    cancel_flag: turn.cancel_flag.clone(),
+                });
+                enqueued_waiter_id = Some(id);
+                None
+            }
+        };
+
+        if let Some(newly_acquired) = fast_acquired {
+            if newly_acquired {
+                self.inner.publish_control_status(false);
+            }
+            return Ok((
+                ComputerToolContext {
+                    session_id: turn.thread_id.clone(),
+                    scope: initial_scope,
+                    cancel: Some(turn.cancel_flag.clone()),
+                },
+                Box::new(ActiveCallLeaseGuard {
+                    inner: Arc::clone(&self.inner),
+                    thread_id: turn.thread_id,
+                    turn_id: turn.turn_id,
+                }),
+            ));
+        }
+
+        // If we queued behind another turn, emit updated queued_count for HUD/UI.
+        let mut queue_guard = enqueued_waiter_id.map(|waiter_id| {
+            self.inner.publish_control_status(false);
+            QueueWaiterGuard {
+                inner: Arc::clone(&self.inner),
+                waiter_id,
+                armed: true,
+            }
+        });
+
+        loop {
+            let notified = self.inner.lease_notify.notified();
+            tokio::pin!(notified);
+            // Register waiter before inspecting state under lock to prevent lost wakeups.
+            notified.as_mut().enable();
+
+            let live_scope = check_eligible()?;
+
+            let acquired_now = {
+                let mut state = self.inner.lease_state.lock();
+                match enqueued_waiter_id {
+                    None => {
+                        // Waiting for our own turn's previous in-flight call to complete.
+                        if let Some(holder) = state.holder.as_mut() {
+                            if holder.thread_id == turn.thread_id && holder.turn_id == turn.turn_id {
+                                if holder.in_flight_calls == 0 {
+                                    holder.in_flight_calls = 1;
+                                    Some(false)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                // Lease was revoked while waiting -> enqueue at tail
+                                state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+                                let id = state.next_waiter_id;
+                                state.queue.push_back(LeaseWaiter {
+                                    waiter_id: id,
+                                    thread_id: turn.thread_id.clone(),
+                                    turn_id: turn.turn_id.clone(),
+                                    cancel_flag: turn.cancel_flag.clone(),
+                                });
+                                enqueued_waiter_id = Some(id);
+                                queue_guard = Some(QueueWaiterGuard {
+                                    inner: Arc::clone(&self.inner),
+                                    waiter_id: id,
+                                    armed: true,
+                                });
+                                None
+                            }
+                        } else if state.queue.is_empty() {
+                            state.holder = Some(LeaseHolder {
+                                thread_id: turn.thread_id.clone(),
+                                turn_id: turn.turn_id.clone(),
+                                target_app: None,
+                                target_window_title: None,
+                                in_flight_calls: 1,
+                            });
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                    Some(my_id) => {
+                        if state.holder.is_none()
+                            && state.queue.front().is_some_and(|w| w.waiter_id == my_id)
+                        {
+                            state.queue.pop_front();
+                            state.holder = Some(LeaseHolder {
+                                thread_id: turn.thread_id.clone(),
+                                turn_id: turn.turn_id.clone(),
+                                target_app: None,
+                                target_window_title: None,
+                                in_flight_calls: 1,
+                            });
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+
+            if let Some(status_changed) = acquired_now {
+                if let Some(mut g) = queue_guard.take() {
+                    g.disarm();
+                }
+                if status_changed {
+                    self.inner.publish_control_status(false);
+                }
+                return Ok((
+                    ComputerToolContext {
+                        session_id: turn.thread_id.clone(),
+                        scope: live_scope,
+                        cancel: Some(turn.cancel_flag.clone()),
+                    },
+                    Box::new(ActiveCallLeaseGuard {
+                        inner: Arc::clone(&self.inner),
+                        thread_id: turn.thread_id,
+                        turn_id: turn.turn_id,
+                    }),
+                ));
+            }
+
+            tokio::select! {
+                biased;
+                _ = turn.cancel_flag.cancelled() => {
+                    return Err("Desktop control cancelled by emergency stop or turn abort.".to_string());
+                }
+                _ = turn.turn_cancel.cancelled() => {
+                    return Err("Desktop control cancelled by emergency stop or turn abort.".to_string());
+                }
+                _ = &mut notified => {}
+            }
+        }
+    }
+}
+
+/// Host coordinator owning [`ComputerManager`], per-mode [`ComputerBridge`] listeners,
+/// per-thread scopes, active turn registry, and the turn-level FIFO exclusive lease queue.
+pub(crate) struct ComputerCoordinator {
+    inner: Arc<CoordinatorInner>,
+    bridges: Mutex<HashMap<AgentExecutionMode, ComputerBridge>>,
+}
+
+impl ComputerCoordinator {
+    pub(crate) fn new(
+        paths: &OlliePaths,
+        settings: &ComputerUseSettings,
+        bridge: Arc<dyn HostBridge>,
+    ) -> Self {
+        let config = computer_config_from_settings(paths, settings);
+        let manager = Arc::new(ComputerManager::new(config));
+        Self::from_manager(manager, settings, bridge, Duration::from_millis(HUD_HIDE_SETTLE_MS))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_backend(
+        paths: &OlliePaths,
+        settings: &ComputerUseSettings,
+        bridge: Arc<dyn HostBridge>,
+        backend: Arc<dyn PlatformBackend>,
+        hud_settle: Duration,
+    ) -> Self {
+        let config = computer_config_from_settings(paths, settings);
+        let manager = Arc::new(ComputerManager::with_backend(config, backend));
+        Self::from_manager(manager, settings, bridge, hud_settle)
+    }
+
+    fn from_manager(
+        manager: Arc<ComputerManager>,
+        settings: &ComputerUseSettings,
+        bridge: Arc<dyn HostBridge>,
+        hud_settle: Duration,
+    ) -> Self {
+        let hook = Arc::new(EngineHudHook::new(Arc::clone(&bridge), hud_settle));
+        manager.set_hud_hook(Some(hook));
+
+        let inner = Arc::new(CoordinatorInner {
+            manager,
+            bridge,
+            emergency_stop_shortcut: RwLock::new(settings.emergency_stop_shortcut.clone()),
+            scopes: RwLock::new(HashMap::new()),
+            active_turns: Mutex::new(HashMap::new()),
+            lease_state: Mutex::new(LeaseState::default()),
+            lease_notify: Notify::new(),
+            last_emitted_status: Mutex::new(None),
+        });
+
+        Self {
+            inner,
+            bridges: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn manager(&self) -> Arc<ComputerManager> {
+        Arc::clone(&self.inner.manager)
+    }
+
+    pub(crate) fn emergency_stop_shortcut(&self) -> String {
+        self.inner.emergency_stop_shortcut.read().clone()
+    }
+
+    /// Build a [`ComputerToolSuite`] bound directly to this coordinator for the given `cwd`
+    /// (used by in-process unit tests).
+    #[cfg(test)]
+    pub(crate) fn make_suite_for_cwd(&self, cwd: Option<PathBuf>) -> ComputerToolSuite {
+        let provider = Arc::new(CoordinatorLeaseProvider {
+            inner: Arc::clone(&self.inner),
+            cwd,
+        });
+        ComputerToolSuite::with_provider(Arc::clone(&self.inner.manager), provider)
+    }
+
+    /// Ensure a persistent [`ComputerBridge`] exists for `mode` and inject `ollie_computer`
+    /// into `servers`. Reuses the exact same endpoint & capability token across turns and
+    /// scope changes so warm-pool CLI MCP signatures stay 100% invariant.
+    pub(crate) fn apply_to_turn(
+        &self,
+        mode: AgentExecutionMode,
+        servers: &mut Vec<ResolvedMcpServer>,
+    ) {
+        let Ok(exe) = std::env::current_exe() else {
+            warn!("Could not determine current executable path for ollie_computer bridge");
+            return;
+        };
+
+        let mut bridges = self.bridges.lock();
+        let bridge = match bridges.entry(mode) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let inner = Arc::clone(&self.inner);
+                match ComputerBridge::start(mode, move |cwd| {
+                    let provider = Arc::new(CoordinatorLeaseProvider {
+                        inner: Arc::clone(&inner),
+                        cwd,
+                    });
+                    ComputerToolSuite::with_provider(Arc::clone(&inner.manager), provider)
+                }) {
+                    Ok(b) => entry.insert(b),
+                    Err(error) => {
+                        warn!(%error, mode = mode.as_str(), "Could not start Computer-Use MCP bridge");
+                        return;
+                    }
+                }
+            }
+        };
+
+        let mut env = BTreeMap::new();
+        let (env_k, env_v) = bridge.relay_env();
+        env.insert(env_k, env_v);
+
+        servers.retain(|s| !s.id.eq_ignore_ascii_case(BUILTIN_COMPUTER_MCP_ID));
+        servers.push(ResolvedMcpServer {
+            id: BUILTIN_COMPUTER_MCP_ID.to_string(),
+            command: exe.to_string_lossy().into_owned(),
+            args: vec![
+                "mcp-stdio".to_string(),
+                "--computer-bridge".to_string(),
+                bridge.address().to_string(),
+            ],
+            env,
+        });
+    }
+
+    /// Stop all active [`ComputerBridge`] listeners (e.g., when disabling Computer-Use or shutting down).
+    pub(crate) fn stop_bridges(&self) {
+        self.bridges.lock().clear();
+    }
+
+    /// Sync runtime `ComputerUseSettings` into `ComputerManager` and the shortcut setting.
+    pub(crate) fn sync_settings(&self, paths: &OlliePaths, settings: &ComputerUseSettings) {
+        let cfg = computer_config_from_settings(paths, settings);
+        self.inner.manager.update_config(cfg);
+        let shortcut_changed = {
+            let mut slot = self.inner.emergency_stop_shortcut.write();
+            if *slot != settings.emergency_stop_shortcut {
+                *slot = settings.emergency_stop_shortcut.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if shortcut_changed && self.inner.control_status().active {
+            self.inner.publish_control_status(false);
+        }
+    }
+
+    /// Prune expired/excess screenshots according to retention policy.
+    pub(crate) fn prune_screenshots(&self) {
+        if let Err(err) = self.inner.manager.prune_screenshots() {
+            warn!(error = %err, "failed to prune computer screenshots");
+        }
+    }
+
+    /// Register a local running turn so bridge connections from `workspace_root` dynamically map
+    /// to `(thread_id, turn_id)` and release the exclusive lease automatically when dropped.
+    pub(crate) fn register_active_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        workspace_root: &Path,
+        turn_cancel: CancellationToken,
+    ) -> ComputerTurnGuard {
+        let cancel_flag = CancelFlag::new();
+        if turn_cancel.is_cancelled() {
+            cancel_flag.cancel();
+        }
+        let canonical_cwd = canonicalize_lossy(workspace_root);
+        self.inner.manager.reset_takeover(thread_id);
+
+        self.inner.active_turns.lock().insert(
+            thread_id.to_string(),
+            ActiveTurn {
+                thread_id: thread_id.to_string(),
+                turn_id: turn_id.to_string(),
+                canonical_cwd,
+                cancel_flag: cancel_flag.clone(),
+                turn_cancel: turn_cancel.clone(),
+            },
+        );
+
+        let cancel_forwarder = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            let inner = Arc::clone(&self.inner);
+            let tid = thread_id.to_string();
+            let cf = cancel_flag;
+            let tc = turn_cancel;
+            handle
+                .spawn(async move {
+                    tc.cancelled().await;
+                    cf.cancel();
+                    inner.cancel_thread(&tid);
+                })
+                .abort_handle()
+        });
+
+        ComputerTurnGuard {
+            inner: Arc::clone(&self.inner),
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
+            cancel_forwarder,
+        }
+    }
+
+    pub(crate) fn reset_takeover(&self, thread_id: &str) {
+        self.inner.manager.reset_takeover(thread_id);
+    }
+
+    pub(crate) fn cancel_thread(&self, thread_id: &str) {
+        self.inner.cancel_thread(thread_id);
+    }
+
+    pub(crate) fn get_thread_scope(&self, thread_id: &str) -> ThreadComputerScope {
+        self.inner.thread_scope(thread_id)
+    }
+
+    pub(crate) fn set_thread_scope(
+        &self,
+        thread_id: &str,
+        scope: ThreadComputerScope,
+    ) -> ThreadComputerScope {
+        {
+            let mut scopes = self.inner.scopes.write();
+            if matches!(scope, ThreadComputerScope::FullDesktop) {
+                scopes.remove(thread_id);
+            } else {
+                scopes.insert(thread_id.to_string(), scope.clone());
+            }
+        }
+
+        if matches!(scope, ThreadComputerScope::Paused) {
+            let (released_holder, has_waiter) = {
+                let mut state = self.inner.lease_state.lock();
+                let released = if state
+                    .holder
+                    .as_ref()
+                    .is_some_and(|h| h.thread_id == thread_id)
+                {
+                    state.holder = None;
+                    true
+                } else {
+                    false
+                };
+                let queued = state.queue.iter().any(|w| w.thread_id == thread_id);
+                (released, queued)
+            };
+            if released_holder {
+                if let Err(err) = self.inner.manager.emergency_release_all() {
+                    warn!(error = %err, "failed to release desktop inputs when pausing thread");
+                }
+            }
+            if released_holder || has_waiter {
+                self.inner.lease_notify.notify_waiters();
+                self.inner.publish_control_status(false);
+            }
+        }
+
+        scope
+    }
+
+    pub(crate) fn remove_thread_scope(&self, thread_id: &str) {
+        self.inner.scopes.write().remove(thread_id);
+        self.inner.manager.reset_session(thread_id);
+    }
+
+    pub(crate) fn get_control_status(&self) -> ComputerControlStatus {
+        self.inner.control_status()
+    }
+
+    pub(crate) fn emergency_stop(&self) -> Vec<String> {
+        self.inner.emergency_stop()
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.stop_bridges();
+        let _ = self.inner.emergency_stop();
+        let shortcut = self.emergency_stop_shortcut();
+        let _ = self
+            .inner
+            .bridge
+            .sync_computer_emergency_shortcut(&shortcut, false);
+    }
+}
+
+// =============================================================================
+// OllieEngine Public Computer-Use IPC Methods
+// =============================================================================
+
+impl OllieEngine {
+    /// Initialize Computer-Use background housekeeping at desktop startup:
+    /// syncs settings, registers/unregisters the global emergency-stop shortcut via
+    /// [`HostBridge`], and prunes expired/excess cached screenshots.
+    pub fn start_computer_use(&self) {
+        let settings = self.store.get_settings().unwrap_or_default();
+        self.computer
+            .sync_settings(&self.paths, &settings.computer_use);
+        let _ = self.bridge.sync_computer_emergency_shortcut(
+            &settings.computer_use.emergency_stop_shortcut,
+            settings.computer_use.enabled,
+        );
+        self.computer.prune_screenshots();
+    }
+
+    pub(crate) fn apply_computer_settings_update(
+        &self,
+        previous: Option<&AppSettings>,
+        saved: &AppSettings,
+    ) {
+        self.computer
+            .sync_settings(&self.paths, &saved.computer_use);
+        let shortcut_changed = previous.is_none_or(|p| {
+            p.computer_use.enabled != saved.computer_use.enabled
+                || p.computer_use.emergency_stop_shortcut
+                    != saved.computer_use.emergency_stop_shortcut
+        });
+        if shortcut_changed {
+            let _ = self.bridge.sync_computer_emergency_shortcut(
+                &saved.computer_use.emergency_stop_shortcut,
+                saved.computer_use.enabled,
+            );
+        }
+
+        if !saved.computer_use.enabled {
+            self.computer.stop_bridges();
+            let stopped = self.emergency_stop_computer();
+            if !stopped.is_empty() {
+                tracing::info!(
+                    stopped_threads = ?stopped,
+                    "Stopped active computer-controlling turns after Computer-Use was disabled"
+                );
+            }
+        }
+    }
+
+    /// Non-intrusive OS permission, display, shortcut, and screenshot cache diagnostic probe.
+    pub async fn probe_computer_doctor(&self) -> OllieResult<ComputerDoctorStatus> {
+        let manager = self.computer.manager();
+        let shortcut = self.computer.emergency_stop_shortcut();
+        let shortcut_registered = self.bridge.is_computer_shortcut_registered();
+        let report = tokio::task::spawn_blocking(move || manager.probe_doctor())
+            .await
+            .map_err(|err| OllieError::Config(format!("computer doctor task failed: {err}")))?;
+        Ok(to_doctor_status(report, shortcut, shortcut_registered))
+    }
+
+    /// Request OS Screen Recording or Accessibility permission (must only be triggered by
+    /// explicit user interaction in Settings) and return the refreshed doctor status.
+    pub async fn request_computer_permission(
+        &self,
+        kind: &str,
+    ) -> OllieResult<ComputerDoctorStatus> {
+        let parsed_kind = PermissionKind::from_str(kind)
+            .map_err(|err| OllieError::InvalidInput(err.to_string()))?;
+        let manager = self.computer.manager();
+        let shortcut = self.computer.emergency_stop_shortcut();
+        let shortcut_registered = self.bridge.is_computer_shortcut_registered();
+        let report = tokio::task::spawn_blocking(move || manager.request_permission(parsed_kind))
+            .await
+            .map_err(|err| {
+                OllieError::Config(format!("computer permission request task failed: {err}"))
+            })?
+            .map_err(|err| OllieError::Config(err.to_string()))?;
+        Ok(to_doctor_status(report, shortcut, shortcut_registered))
+    }
+
+    /// List visible desktop windows annotated with `blocked_reason` for the Composer target picker.
+    pub async fn list_desktop_windows(&self) -> OllieResult<Vec<DesktopWindowInfo>> {
+        let manager = self.computer.manager();
+        let windows = tokio::task::spawn_blocking(move || {
+            manager.list_windows(&ComputerScope::FullDesktop, None, true)
+        })
+        .await
+        .map_err(|err| OllieError::Config(format!("list desktop windows task failed: {err}")))?
+        .map_err(|err| OllieError::Config(err.to_string()))?;
+        Ok(windows.into_iter().map(to_desktop_window_info).collect())
+    }
+
+    /// Read the active in-memory Computer-Use scope for `thread_id` (defaults to `FullDesktop`).
+    pub fn get_thread_computer_scope(&self, thread_id: &str) -> ThreadComputerScope {
+        self.computer.get_thread_scope(thread_id)
+    }
+
+    /// Update the in-memory Computer-Use scope for `thread_id` and emit
+    /// [`EngineEvent::ThreadComputerScopeChanged`] without altering CLI MCP signatures.
+    pub fn set_thread_computer_scope(
+        &self,
+        thread_id: &str,
+        scope: ThreadComputerScope,
+    ) -> OllieResult<ThreadComputerScope> {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return Err(OllieError::InvalidInput(
+                "thread_id cannot be empty".to_string(),
+            ));
+        }
+        let saved = self.computer.set_thread_scope(tid, scope);
+        self.emit(EngineEvent::ThreadComputerScopeChanged {
+            thread_id: tid.to_string(),
+            scope: saved.clone(),
+        });
+        Ok(saved)
+    }
+
+    /// Return the live exclusive lease and queue status for HUD pill / UI indicators.
+    pub fn get_computer_control_status(&self) -> ComputerControlStatus {
+        self.computer.get_control_status()
+    }
+
+    /// Immediately release all held desktop inputs, revoke active leases and FIFO waiters,
+    /// hide the HUD pill, cancel every affected computer-controlling turn, and return the
+    /// stopped thread IDs.
+    pub fn emergency_stop_computer(&self) -> Vec<String> {
+        let stopped = self.computer.emergency_stop();
+        for tid in &stopped {
+            let _ = self.cancel_turn(tid);
+        }
+        stopped
+    }
+
+    /// Delete all cached Computer-Use screenshots on disk and return the deleted file count.
+    pub async fn clear_computer_screenshots(&self) -> OllieResult<u32> {
+        let manager = self.computer.manager();
+        let deleted = tokio::task::spawn_blocking(move || manager.clear_screenshots())
+            .await
+            .map_err(|err| {
+                OllieError::Config(format!("clear computer screenshots task failed: {err}"))
+            })?
+            .map_err(|err| OllieError::Config(err.to_string()))?;
+        Ok(u32::try_from(deleted).unwrap_or(u32::MAX))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::keep_awake::KeepAwakeController;
+    use ollie_agents::{compute_mcp_signature, AgentRuntime};
+    use ollie_computer::{MockAction, MockPlatformBackend, MockPlatformState};
+    use ollie_core::{KeepAwakeMode, OlliePaths};
+    use ollie_mcp::ToolRegistry;
+    use ollie_storage::OllieStore;
+    use serde_json::json;
+    use std::sync::atomic::AtomicBool;
+    use tempfile::TempDir;
+
+    struct RecordingBridge {
+        events: Mutex<Vec<EngineEvent>>,
+        hud_statuses: Mutex<Vec<ComputerControlStatus>>,
+        hud_hidden_calls: Mutex<Vec<bool>>,
+        shortcut_syncs: Mutex<Vec<(String, bool)>>,
+        shortcut_registered: AtomicBool,
+    }
+
+    impl RecordingBridge {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                events: Mutex::new(Vec::new()),
+                hud_statuses: Mutex::new(Vec::new()),
+                hud_hidden_calls: Mutex::new(Vec::new()),
+                shortcut_syncs: Mutex::new(Vec::new()),
+                shortcut_registered: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl HostBridge for RecordingBridge {
+        fn emit_event(&self, event: &EngineEvent) {
+            self.events.lock().push(event.clone());
+        }
+        fn notify(&self, _title: &str, _body: &str) {}
+        fn update_tray(
+            &self,
+            _running_turns: usize,
+            _pending_approvals: usize,
+            _mode: KeepAwakeMode,
+            _active: bool,
+        ) {
+        }
+        fn set_computer_hud(&self, status: &ComputerControlStatus) {
+            self.hud_statuses.lock().push(status.clone());
+        }
+        fn set_computer_hud_hidden_for_capture(&self, hidden: bool) {
+            self.hud_hidden_calls.lock().push(hidden);
+        }
+        fn sync_computer_emergency_shortcut(&self, shortcut: &str, enabled: bool) -> bool {
+            self.shortcut_syncs
+                .lock()
+                .push((shortcut.to_string(), enabled));
+            self.shortcut_registered.store(enabled, Ordering::SeqCst);
+            enabled
+        }
+        fn is_computer_shortcut_registered(&self) -> bool {
+            self.shortcut_registered.load(Ordering::SeqCst)
+        }
+    }
+
+    fn sample_window(id: u32, app: &str, title: &str) -> WindowInfo {
+        WindowInfo {
+            window_id: id,
+            app_name: app.to_string(),
+            process_name: app.to_string(),
+            pid: 1000 + id,
+            title: title.to_string(),
+            display_id: Some(1),
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+            is_focused: true,
+            is_minimized: false,
+            blocked_reason: None,
+        }
+    }
+
+    fn make_mock_coordinator() -> (
+        TempDir,
+        OlliePaths,
+        Arc<MockPlatformBackend>,
+        Arc<RecordingBridge>,
+        Arc<ComputerCoordinator>,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let paths = OlliePaths::new(tmp.path());
+        paths.ensure_dirs().unwrap();
+        let state = MockPlatformState {
+            windows: vec![sample_window(10, "Safari", "Ollie Docs")],
+            ..Default::default()
+        };
+        let backend = Arc::new(MockPlatformBackend::with_state(state));
+        let bridge = RecordingBridge::new();
+        let settings = ComputerUseSettings {
+            enabled: true,
+            ..ComputerUseSettings::default()
+        };
+        let coord = Arc::new(ComputerCoordinator::with_backend(
+            &paths,
+            &settings,
+            bridge.clone(),
+            backend.clone(),
+            Duration::from_millis(0),
+        ));
+        (tmp, paths, backend, bridge, coord)
+    }
+
+    #[tokio::test]
+    async fn mcp_signature_stays_100_percent_invariant_across_scope_changes() {
+        let tmp = TempDir::new().unwrap();
+        let paths = OlliePaths::new(tmp.path());
+        paths.ensure_dirs().unwrap();
+        let store = Arc::new(OllieStore::open_in_memory().unwrap());
+        let agents = Arc::new(AgentRuntime::new());
+        let keep_awake = Arc::new(KeepAwakeController::new_simulated(KeepAwakeMode::Auto));
+        let bridge = RecordingBridge::new();
+        let engine = OllieEngine::new(paths, store, agents, keep_awake, bridge.clone());
+
+        let mut settings = engine.store.get_settings().unwrap();
+        settings.browser_use.enabled = false;
+        settings.computer_use.enabled = true;
+        engine.update_settings(settings).unwrap();
+
+        let servers_initial = engine.resolve_turn_mcp_servers(AgentExecutionMode::Auto);
+        assert_eq!(servers_initial.len(), 1);
+        assert_eq!(servers_initial[0].id, BUILTIN_COMPUTER_MCP_ID);
+        assert_eq!(servers_initial[0].args[0], "mcp-stdio");
+        assert_eq!(servers_initial[0].args[1], "--computer-bridge");
+        assert!(servers_initial[0]
+            .env
+            .contains_key(ollie_mcp::COMPUTER_BRIDGE_SESSION_ENV));
+        let sig_initial = compute_mcp_signature(&servers_initial);
+
+        // Switch thread scope across all variants -> MCP server & signature MUST NOT change!
+        for scope in [
+            ThreadComputerScope::LockedWindow {
+                window_id: 10,
+                app_name: "Safari".into(),
+                title: "Docs".into(),
+            },
+            ThreadComputerScope::LockedApp {
+                app_name: "Figma".into(),
+            },
+            ThreadComputerScope::Paused,
+            ThreadComputerScope::FullDesktop,
+        ] {
+            let returned = engine
+                .set_thread_computer_scope("thr_demo", scope.clone())
+                .unwrap();
+            assert_eq!(returned, scope);
+            assert_eq!(engine.get_thread_computer_scope("thr_demo"), scope);
+
+            let servers_after = engine.resolve_turn_mcp_servers(AgentExecutionMode::Auto);
+            assert_eq!(servers_after, servers_initial);
+            assert_eq!(compute_mcp_signature(&servers_after), sig_initial);
+        }
+
+        // Different execution mode gets its own distinct bridge endpoint & token
+        let servers_plan = engine.resolve_turn_mcp_servers(AgentExecutionMode::Plan);
+        assert_eq!(servers_plan.len(), 1);
+        assert_ne!(servers_plan[0].args[2], servers_initial[0].args[2]);
+        assert_ne!(servers_plan[0].env, servers_initial[0].env);
+
+        // Verify ThreadComputerScopeChanged events were emitted
+        let scope_events = bridge
+            .events
+            .lock()
+            .iter()
+            .filter(|ev| matches!(ev, EngineEvent::ThreadComputerScopeChanged { .. }))
+            .count();
+        assert_eq!(scope_events, 4);
+    }
+
+    #[tokio::test]
+    async fn fifo_computer_lease_queues_concurrent_turns_allows_readonly_and_releases_on_turn_drop() {
+        let (tmp, _paths, _backend, bridge, coord) = make_mock_coordinator();
+        let cwd_a = tmp.path().join("ws_a");
+        let cwd_b = tmp.path().join("ws_b");
+        let cwd_c = tmp.path().join("ws_c");
+        std::fs::create_dir_all(&cwd_a).unwrap();
+        std::fs::create_dir_all(&cwd_b).unwrap();
+        std::fs::create_dir_all(&cwd_c).unwrap();
+
+        let guard_a = coord.register_active_turn("thr_a", "turn_a", &cwd_a, CancellationToken::new());
+        let guard_b = coord.register_active_turn("thr_b", "turn_b", &cwd_b, CancellationToken::new());
+        let guard_c = coord.register_active_turn("thr_c", "turn_c", &cwd_c, CancellationToken::new());
+
+        let make_reg = |cwd: PathBuf| {
+            let mut reg = ToolRegistry::new();
+            reg.register_suite(Box::new(coord.make_suite_for_cwd(Some(cwd))));
+            Arc::new(reg)
+        };
+        let reg_a = make_reg(cwd_a);
+        let reg_b = make_reg(cwd_b);
+        let reg_c = make_reg(cwd_c);
+
+        // Turn A takes screenshot (read-only: does NOT acquire lease, hides/restores HUD)
+        let shot_a = reg_a
+            .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
+            .await
+            .unwrap();
+        assert!(!shot_a.is_error);
+        assert!(!coord.get_control_status().active);
+        assert_eq!(*bridge.hud_hidden_calls.lock(), vec![true, false]);
+
+        // Turn A executes first interactive tool -> acquires turn-level exclusive lease
+        let focus_a = reg_a
+            .call_tool(
+                "computer_focus_window",
+                json!({ "window_id": 10 }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!focus_a.is_error);
+        let status_a = coord.get_control_status();
+        assert!(status_a.active);
+        assert_eq!(status_a.thread_id.as_deref(), Some("thr_a"));
+        assert_eq!(status_a.target_app.as_deref(), Some("Safari"));
+        assert_eq!(status_a.queued_count, 0);
+
+        // Turn B read-only observation runs CONCURRENTLY without blocking on Turn A's lease!
+        let win_b = tokio::time::timeout(
+            Duration::from_millis(500),
+            reg_b.call_tool("computer_windows", json!({}), AgentExecutionMode::Auto),
+        )
+        .await
+        .expect("read-only tool must not block on active lease")
+        .unwrap();
+        assert!(!win_b.is_error);
+
+        // Turn A's second interactive call proceeds immediately without re-queuing
+        let click_a = reg_a
+            .call_tool(
+                "computer_click",
+                json!({ "x": 300, "y": 200 }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!click_a.is_error);
+
+        // Turn B and Turn C both call interactive tools -> queued in strict FIFO order [B, C]
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let reg_b_task = Arc::clone(&reg_b);
+        let order_b = Arc::clone(&order);
+        let task_b = tokio::spawn(async move {
+            let res = reg_b_task
+                .call_tool(
+                    "computer_focus_window",
+                    json!({ "window_id": 10 }),
+                    AgentExecutionMode::Auto,
+                )
+                .await
+                .unwrap();
+            assert!(!res.is_error, "Turn B focus failed: {res:?}");
+            order_b.lock().push("B");
+        });
+
+        // Wait until B is visibly queued before spawning C so FIFO order is deterministic
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while coord.get_control_status().queued_count < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let reg_c_task = Arc::clone(&reg_c);
+        let order_c = Arc::clone(&order);
+        let task_c = tokio::spawn(async move {
+            let res = reg_c_task
+                .call_tool(
+                    "computer_focus_window",
+                    json!({ "window_id": 10 }),
+                    AgentExecutionMode::Auto,
+                )
+                .await
+                .unwrap();
+            assert!(!res.is_error, "Turn C focus failed: {res:?}");
+            order_c.lock().push("C");
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while coord.get_control_status().queued_count < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(coord.get_control_status().queued_count, 2);
+        assert!(order.lock().is_empty());
+
+        // Dropping Turn A's guard releases lease -> Turn B acquires next!
+        drop(guard_a);
+        tokio::time::timeout(Duration::from_secs(2), task_b)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*order.lock(), vec!["B"]);
+        assert_eq!(coord.get_control_status().thread_id.as_deref(), Some("thr_b"));
+        assert_eq!(coord.get_control_status().queued_count, 1);
+
+        // Dropping Turn B's guard releases lease -> Turn C acquires next!
+        drop(guard_b);
+        tokio::time::timeout(Duration::from_secs(2), task_c)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*order.lock(), vec!["B", "C"]);
+        assert_eq!(coord.get_control_status().thread_id.as_deref(), Some("thr_c"));
+        assert_eq!(coord.get_control_status().queued_count, 0);
+
+        // Dropping Turn C's guard returns control status to inactive
+        drop(guard_c);
+        let final_status = coord.get_control_status();
+        assert!(!final_status.active);
+        assert_eq!(final_status.thread_id, None);
+        assert_eq!(final_status.queued_count, 0);
+        assert!(!bridge.hud_statuses.lock().last().unwrap().active);
+    }
+
+    #[tokio::test]
+    async fn emergency_stop_releases_inputs_revokes_leases_and_cancels_active_turns() {
+        let (tmp, _paths, backend, bridge, coord) = make_mock_coordinator();
+        let cwd_a = tmp.path().join("ws_a");
+        let cwd_b = tmp.path().join("ws_b");
+        std::fs::create_dir_all(&cwd_a).unwrap();
+        std::fs::create_dir_all(&cwd_b).unwrap();
+
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let _guard_a = coord.register_active_turn("thr_a", "turn_a", &cwd_a, cancel_a.clone());
+        let _guard_b = coord.register_active_turn("thr_b", "turn_b", &cwd_b, cancel_b.clone());
+
+        let mut reg_a = ToolRegistry::new();
+        reg_a.register_suite(Box::new(coord.make_suite_for_cwd(Some(cwd_a))));
+        let mut reg_b = ToolRegistry::new();
+        reg_b.register_suite(Box::new(coord.make_suite_for_cwd(Some(cwd_b))));
+        let reg_a = Arc::new(reg_a);
+        let reg_b = Arc::new(reg_b);
+
+        // Turn A acquires lease and starts a long computer_wait
+        let reg_a_wait = Arc::clone(&reg_a);
+        let wait_task = tokio::spawn(async move {
+            reg_a_wait
+                .call_tool(
+                    "computer_wait",
+                    json!({ "duration_ms": 15_000 }),
+                    AgentExecutionMode::Auto,
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !coord.get_control_status().active {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Turn B queues behind Turn A
+        let reg_b_wait = Arc::clone(&reg_b);
+        let queued_task = tokio::spawn(async move {
+            reg_b_wait
+                .call_tool(
+                    "computer_focus_window",
+                    json!({ "window_id": 10 }),
+                    AgentExecutionMode::Auto,
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while coord.get_control_status().queued_count < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Trigger emergency stop!
+        let stopped = coord.emergency_stop();
+        assert_eq!(stopped, vec!["thr_a".to_string(), "thr_b".to_string()]);
+        assert!(cancel_a.is_cancelled());
+        assert!(cancel_b.is_cancelled());
+
+        // Both active wait and queued interactive call must abort immediately with isError=true
+        let wait_out = tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(wait_out.is_error, "expected cancelled wait error: {wait_out:?}");
+
+        let queued_out = tokio::time::timeout(Duration::from_secs(2), queued_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(queued_out.is_error, "expected cancelled queued call error: {queued_out:?}");
+
+        // Backend received ReleaseAllInputs and HUD was reset to inactive
+        assert!(backend.actions().contains(&MockAction::ReleaseAllInputs));
+        let status = coord.get_control_status();
+        assert!(!status.active);
+        assert_eq!(status.queued_count, 0);
+        assert!(!bridge.hud_statuses.lock().last().unwrap().active);
+    }
+
+    #[tokio::test]
+    async fn paused_scope_refuses_screenshots_and_interactive_calls_dynamically() {
+        let (tmp, _paths, _backend, _bridge, coord) = make_mock_coordinator();
+        let cwd = tmp.path().join("ws_paused");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let _guard = coord.register_active_turn("thr_p", "turn_p", &cwd, CancellationToken::new());
+        let mut reg = ToolRegistry::new();
+        reg.register_suite(Box::new(coord.make_suite_for_cwd(Some(cwd))));
+
+        // Initially FullDesktop: screenshot succeeds
+        let ok_shot = reg
+            .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
+            .await
+            .unwrap();
+        assert!(!ok_shot.is_error);
+
+        // Dynamically switch to Paused without recreating suite or bridge
+        coord.set_thread_scope("thr_p", ThreadComputerScope::Paused);
+
+        let paused_shot = reg
+            .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
+            .await
+            .unwrap();
+        assert!(paused_shot.is_error);
+
+        let paused_click = reg
+            .call_tool(
+                "computer_click",
+                json!({ "x": 100, "y": 100 }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(paused_click.is_error);
+        assert!(!coord.get_control_status().active);
+    }
+
+    #[tokio::test]
+    async fn engine_computer_ipc_methods_emergency_stop_and_shortcut_sync_work() {
+        let tmp = TempDir::new().unwrap();
+        let paths = OlliePaths::new(tmp.path());
+        paths.ensure_dirs().unwrap();
+        let store = Arc::new(OllieStore::open_in_memory().unwrap());
+        let agents = Arc::new(AgentRuntime::new());
+        let keep_awake = Arc::new(KeepAwakeController::new_simulated(KeepAwakeMode::Auto));
+        let bridge = RecordingBridge::new();
+        let state = MockPlatformState {
+            windows: vec![sample_window(77, "Figma", "Canvas")],
+            ..Default::default()
+        };
+        let backend = Arc::new(MockPlatformBackend::with_state(state));
+        let engine = OllieEngine::new_with_computer_backend(
+            paths.clone(),
+            store,
+            agents,
+            keep_awake,
+            bridge.clone(),
+            backend.clone(),
+        );
+
+        // 1. start_computer_use syncs disabled shortcut by default
+        engine.start_computer_use();
+        assert!(!bridge.is_computer_shortcut_registered());
+        let doc_disabled = engine.probe_computer_doctor().await.unwrap();
+        assert!(!doc_disabled.shortcut_registered);
+        assert!(doc_disabled.supported);
+
+        // 2. Enabling Computer-Use via update_settings registers the shortcut
+        let mut settings = engine.store.get_settings().unwrap();
+        settings.computer_use.enabled = true;
+        settings.computer_use.emergency_stop_shortcut = "Alt+Shift+Escape".to_string();
+        engine.update_settings(settings).unwrap();
+        assert!(bridge.is_computer_shortcut_registered());
+        let doc_enabled = engine.probe_computer_doctor().await.unwrap();
+        assert!(doc_enabled.shortcut_registered);
+        assert_eq!(doc_enabled.emergency_stop_shortcut, "Alt+Shift+Escape");
+
+        // 3. list_desktop_windows returns mapped DesktopWindowInfo
+        let windows = engine.list_desktop_windows().await.unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].window_id, 77);
+        assert_eq!(windows[0].app_name, "Figma");
+
+        // 4. request_computer_permission validates input and succeeds on valid kinds
+        assert!(matches!(
+            engine.request_computer_permission("not_a_perm").await,
+            Err(OllieError::InvalidInput(_))
+        ));
+        let granted_doc = engine
+            .request_computer_permission("accessibility")
+            .await
+            .unwrap();
+        assert!(granted_doc.accessibility_granted);
+
+        // 5. clear_computer_screenshots removes files and returns u32 count
+        let shots_dir = paths.computer_screenshots_dir();
+        std::fs::create_dir_all(&shots_dir).unwrap();
+        std::fs::write(shots_dir.join("shot-1.jpg"), [0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+        std::fs::write(shots_dir.join("shot-2.jpg"), [0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+        assert_eq!(engine.clear_computer_screenshots().await.unwrap(), 2);
+        assert_eq!(engine.clear_computer_screenshots().await.unwrap(), 0);
+
+        // 6. emergency_stop_computer cancels an active scheduled turn & releases inputs
+        let ws = tmp.path().join("active-thread-ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let sched_lease = engine.scheduler.acquire("thr_live").await.unwrap();
+        let _turn_guard = engine.computer.register_active_turn(
+            "thr_live",
+            "turn_live",
+            &ws,
+            sched_lease.cancel.clone(),
+        );
+        let mut reg = ToolRegistry::new();
+        reg.register_suite(Box::new(engine.computer.make_suite_for_cwd(Some(ws))));
+        let focus = reg
+            .call_tool(
+                "computer_focus_window",
+                json!({ "window_id": 77 }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!focus.is_error);
+        assert!(engine.get_computer_control_status().active);
+        assert_eq!(
+            engine.get_computer_control_status().thread_id.as_deref(),
+            Some("thr_live")
+        );
+
+        let stopped = engine.emergency_stop_computer();
+        assert_eq!(stopped, vec!["thr_live".to_string()]);
+        assert!(
+            sched_lease.cancel.is_cancelled(),
+            "emergency_stop_computer must cancel the scheduler lease of the controlling turn"
+        );
+        assert!(!engine.get_computer_control_status().active);
+        assert!(backend.actions().contains(&MockAction::ReleaseAllInputs));
+    }
+}

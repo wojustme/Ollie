@@ -2,7 +2,8 @@
 //!
 //! Provides transport-agnostic tool and tool-suite traits, Plan-mode defense-in-depth
 //! enforcement, a newline-delimited JSON-RPC 2.0 stdio server supporting MCP `2024-11-05`
-//! and `2025-03-26`, the built-in `BrowserToolSuite`, and the CLI stdio server entrypoint.
+//! and `2025-03-26`, the built-in `BrowserToolSuite` & `ComputerToolSuite`, local IPC bridges,
+//! and the CLI stdio server entrypoint.
 
 mod bridge;
 pub mod cli;
@@ -11,7 +12,7 @@ pub mod registry;
 pub mod server;
 pub mod suites;
 
-pub use bridge::BrowserBridge;
+pub use bridge::{BrowserBridge, ComputerBridge, COMPUTER_BRIDGE_SESSION_ENV};
 pub use cli::{build_registry, parse_stdio_args, run_stdio_from_args, StdioCliOptions};
 pub use protocol::{
     negotiate_protocol_version, ContentBlock, JsonRpcError, JsonRpcResponse, ToolAnnotations,
@@ -22,4 +23,8 @@ pub use protocol::{
 };
 pub use registry::{McpError, McpTool, McpToolSuite, ToolRegistry};
 pub use server::StdioMcpServer;
-pub use suites::{BrowserToolSuite, BROWSER_TOOL_COUNT};
+pub use suites::{
+    BrowserToolSuite, ComputerLeaseGuard, ComputerLeaseProvider, ComputerToolContext,
+    ComputerToolSuite, DefaultComputerLeaseProvider, BROWSER_TOOL_COUNT, COMPUTER_MCP_SERVER_ID,
+    COMPUTER_TOOL_COUNT,
+};

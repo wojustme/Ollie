@@ -5,8 +5,9 @@
 
 use crate::registry::ToolRegistry;
 use crate::server::StdioMcpServer;
-use crate::suites::BrowserToolSuite;
+use crate::suites::{BrowserToolSuite, ComputerToolSuite};
 use ollie_browser::{BrowserConfig, BrowserManager};
+use ollie_computer::{ComputerConfig, ComputerManager};
 use ollie_core::{AgentExecutionMode, OlliePaths};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,7 +51,7 @@ impl Default for StdioCliOptions {
 /// - `--browser-binary <path>`
 /// - `--cdp-endpoint <url>`
 /// - `--viewport <WxH>`
-/// - `--suite <browser>` (repeatable or comma-separated; defaults to `browser`)
+/// - `--suite <browser|computer>` (repeatable or comma-separated; defaults to `browser`)
 pub fn parse_stdio_args(args: &[String]) -> Result<StdioCliOptions, String> {
     let mut opts = StdioCliOptions::default();
     let mut i = 0;
@@ -130,9 +131,9 @@ pub fn parse_stdio_args(args: &[String]) -> Result<StdioCliOptions, String> {
                     if suite.is_empty() {
                         continue;
                     }
-                    if suite != "browser" {
+                    if !matches!(suite.as_str(), "browser" | "computer") {
                         return Err(format!(
-                            "unknown MCP tool suite '{suite}' (supported: browser)"
+                            "unknown MCP tool suite '{suite}' (supported: browser, computer)"
                         ));
                     }
                     if !opts.suites.contains(&suite) {
@@ -193,7 +194,7 @@ fn parse_viewport(raw: &str) -> Result<(u32, u32), String> {
 fn init_stderr_tracing() {
     // CRITICAL: stdout is exclusively reserved for JSON-RPC 2.0 frames.
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("warn,ollie_mcp=info,ollie_browser=info"));
+        .unwrap_or_else(|_| EnvFilter::new("warn,ollie_mcp=info,ollie_browser=info,ollie_computer=info"));
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
@@ -223,9 +224,17 @@ pub fn build_registry(opts: &StdioCliOptions) -> Result<ToolRegistry, String> {
 
     let mut registry = ToolRegistry::new();
     for suite in &opts.suites {
-        if suite == "browser" {
-            let manager = Arc::new(BrowserManager::new(browser_config.clone()));
-            registry.register_suite(Box::new(BrowserToolSuite::new(manager)));
+        match suite.as_str() {
+            "browser" => {
+                let manager = Arc::new(BrowserManager::new(browser_config.clone()));
+                registry.register_suite(Box::new(BrowserToolSuite::new(manager)));
+            }
+            "computer" => {
+                let computer_config = ComputerConfig::new(paths.computer_screenshots_dir());
+                let manager = Arc::new(ComputerManager::new(computer_config));
+                registry.register_suite(Box::new(ComputerToolSuite::new(manager)));
+            }
+            _ => {}
         }
     }
     Ok(registry)
@@ -237,9 +246,16 @@ pub fn build_registry(opts: &StdioCliOptions) -> Result<ToolRegistry, String> {
 pub fn run_stdio_from_args(args: &[String]) -> i32 {
     init_stderr_tracing();
 
-    if let [flag, address] = args {
+    let relay_args = match args.first().map(String::as_str) {
+        Some("mcp-stdio" | "--mcp-stdio") => &args[1..],
+        _ => args,
+    };
+    if let [flag, address] = relay_args {
         if flag == "--browser-bridge" {
             return crate::bridge::run_stdio_relay(address);
+        }
+        if flag == "--computer-bridge" {
+            return crate::bridge::run_computer_stdio_relay(address);
         }
     }
 
@@ -351,5 +367,34 @@ mod tests {
         assert!(parse_stdio_args(&s(&["--execution-mode", "bogus"])).is_err());
         assert!(parse_stdio_args(&s(&["--suite", "unknown_suite"])).is_err());
         assert!(parse_stdio_args(&s(&["--unknown-flag"])).is_err());
+    }
+
+    #[test]
+    fn parses_computer_and_combined_suites_and_builds_registry() {
+        let computer_only = parse_stdio_args(&s(&["--suite", "computer"])).unwrap();
+        assert_eq!(computer_only.suites, vec!["computer"]);
+
+        let combined = parse_stdio_args(&s(&["--suite", "browser,computer"])).unwrap();
+        assert_eq!(combined.suites, vec!["browser", "computer"]);
+
+        let repeated = parse_stdio_args(&s(&[
+            "--suite",
+            "computer",
+            "--suite",
+            "browser",
+            "--suite",
+            "computer",
+        ]))
+        .unwrap();
+        assert_eq!(repeated.suites, vec!["computer", "browser"]);
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut opts = combined;
+        opts.ollie_home = Some(tmp.path().to_path_buf());
+        let reg = build_registry(&opts).unwrap();
+        assert_eq!(
+            reg.len(),
+            crate::BROWSER_TOOL_COUNT + crate::COMPUTER_TOOL_COUNT
+        );
     }
 }

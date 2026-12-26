@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 ollie-core.workspace = true
 ollie-browser.workspace = true
+ollie-computer.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -31,16 +31,26 @@ impl McpSubprocess {
     }
 
     fn spawn_with_env(args: &[&str], session: Option<(String, String)>) -> Self {
+        Self::spawn_with_env_and_cwd(args, session, None)
+    }
+
+    fn spawn_with_env_and_cwd(
+        args: &[&str],
+        session: Option<(String, String)>,
+        cwd: Option<&std::path::Path>,
+    ) -> Self {
         let bin = env!("CARGO_BIN_EXE_ollie-mcp");
-        let mut child = Command::new(bin)
-            .args(args)
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
             .envs(session)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn ollie-mcp binary");
+            .stderr(Stdio::null());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd.spawn().expect("failed to spawn ollie-mcp binary");
         let stdin = child.stdin.take().expect("child stdin");
         let stdout = BufReader::new(child.stdout.take().expect("child stdout"));
         Self {
@@ -501,4 +511,183 @@ async fn relay_uses_existing_tab_enforces_mode_and_revokes_on_disconnect() {
     let outcome = timeout(Duration::from_secs(50), test).await;
     browser.close_browser().await.unwrap();
     outcome.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_plan_mode() {
+    use ollie_computer::{
+        ComputerConfig, ComputerManager, ComputerScope, MockPlatformBackend, MockPlatformState,
+        WindowInfo,
+    };
+    use ollie_core::AgentExecutionMode;
+    use ollie_mcp::{
+        ComputerBridge, ComputerToolSuite, DefaultComputerLeaseProvider, COMPUTER_TOOL_COUNT,
+    };
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let tmp = TempDir::new().unwrap();
+    let workspace_dir = tmp.path().join("thread-workspace");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    let canonical_workspace = std::fs::canonicalize(&workspace_dir).unwrap();
+
+    let mut cfg = ComputerConfig::new(tmp.path().join("screenshots"));
+    cfg.self_pid = 99999;
+    let mock_state = MockPlatformState {
+        windows: vec![WindowInfo {
+            window_id: 101,
+            app_name: "Figma".to_string(),
+            process_name: "com.figma.Desktop".to_string(),
+            pid: 555,
+            title: "Design".to_string(),
+            display_id: Some(1),
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+            is_focused: true,
+            is_minimized: false,
+            blocked_reason: None,
+        }],
+        ..Default::default()
+    };
+    let manager = Arc::new(ComputerManager::with_backend(
+        cfg,
+        Arc::new(MockPlatformBackend::with_state(mock_state)),
+    ));
+
+    let seen_cwds: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+    let make_bridge = |mode: AgentExecutionMode| {
+        let mgr = Arc::clone(&manager);
+        let cwds = Arc::clone(&seen_cwds);
+        ComputerBridge::start(mode, move |cwd| {
+            cwds.lock().unwrap().push(cwd);
+            ComputerToolSuite::with_provider(
+                Arc::clone(&mgr),
+                Arc::new(DefaultComputerLeaseProvider::new(
+                    "bridge-session",
+                    ComputerScope::FullDesktop,
+                )),
+            )
+        })
+        .unwrap()
+    };
+
+    let plan_bridge = make_bridge(AgentExecutionMode::Plan);
+    let auto_bridge = make_bridge(AgentExecutionMode::Auto);
+
+    // 1. Missing or wrong token disconnects promptly
+    let mut bad_proc = McpSubprocess::spawn_with_env_and_cwd(
+        &["--computer-bridge", plan_bridge.address()],
+        Some(auto_bridge.relay_env()),
+        Some(&workspace_dir),
+    );
+    assert!(timeout(Duration::from_secs(5), bad_proc.child.wait())
+        .await
+        .is_ok());
+
+    // 2. Plan bridge lists all 11 tools, allows read-only tools, denies interactive tools, and records cwd
+    let mut plan_proc = McpSubprocess::spawn_with_env_and_cwd(
+        &["--computer-bridge", plan_bridge.address()],
+        Some(plan_bridge.relay_env()),
+        Some(&workspace_dir),
+    );
+    let init = plan_proc
+        .request(
+            "initialize",
+            Some(json!({ "protocolVersion": "2025-03-26" })),
+        )
+        .await;
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    plan_proc
+        .send_notification("notifications/initialized", None)
+        .await;
+
+    let list = plan_proc.request("tools/list", None).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), COMPUTER_TOOL_COUNT);
+    assert_eq!(tools.len(), 11);
+
+    let win_res = plan_proc.call_tool("computer_windows", json!({})).await;
+    assert_eq!(win_res["isError"], false);
+    assert!(win_res["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Figma"));
+
+    let denied = plan_proc
+        .call_tool("computer_click", json!({ "x": 100, "y": 100 }))
+        .await;
+    assert_eq!(denied["isError"], true);
+    assert!(denied["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Denied in Plan mode"));
+    plan_proc.finish().await;
+
+    // 3. Auto bridge executes screenshot + click with capture_after="screenshot"
+    let mut auto_proc = McpSubprocess::spawn_with_env_and_cwd(
+        &["--computer-bridge", auto_bridge.address()],
+        Some(auto_bridge.relay_env()),
+        Some(&workspace_dir),
+    );
+    let shot = auto_proc.call_tool("computer_screenshot", json!({})).await;
+    assert_eq!(shot["isError"], false);
+    assert_eq!(shot["content"].as_array().unwrap().len(), 2);
+    assert_eq!(shot["content"][1]["mimeType"], "image/jpeg");
+
+    let click = auto_proc
+        .call_tool(
+            "computer_click",
+            json!({
+                "x": 200,
+                "y": 150,
+                "capture_after": "screenshot",
+                "settle_ms": 0
+            }),
+        )
+        .await;
+    assert_eq!(click["isError"], false, "click failed: {click}");
+    assert_eq!(click["content"].as_array().unwrap().len(), 2);
+    assert_eq!(click["content"][1]["mimeType"], "image/jpeg");
+    auto_proc.finish().await;
+
+    // Verify both authenticated handshakes delivered the child's canonical cwd
+    let recorded = seen_cwds.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    for cwd in recorded {
+        let p = cwd.expect("expected handshake cwd");
+        assert_eq!(std::fs::canonicalize(p).unwrap(), canonical_workspace);
+    }
+}
+
+#[tokio::test]
+async fn subprocess_standalone_computer_suite_registers_11_tools_and_enforces_plan_mode() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().to_string_lossy().into_owned();
+    let mut proc = McpSubprocess::spawn(&[
+        "--ollie-home",
+        &home,
+        "--execution-mode",
+        "plan",
+        "--suite",
+        "computer",
+    ]);
+
+    let list = proc.request("tools/list", None).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), ollie_mcp::COMPUTER_TOOL_COUNT);
+
+    let denied = proc
+        .call_tool("computer_key", json!({ "key": "Enter" }))
+        .await;
+    assert_eq!(denied["isError"], true);
+    assert!(denied["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Denied in Plan mode"));
+
+    proc.finish().await;
 }

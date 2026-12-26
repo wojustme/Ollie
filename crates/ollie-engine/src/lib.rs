@@ -7,6 +7,7 @@ mod chrome;
 pub mod chrome_extension;
 mod codex_proxy;
 mod collaboration;
+mod computer;
 mod events;
 mod fork;
 mod mcp;
@@ -27,7 +28,11 @@ mod tests;
 mod turns;
 mod workspace;
 
-pub use mcp::{browser_config_from_settings, resolve_mcp_servers, BUILTIN_BROWSER_MCP_ID};
+pub use computer::computer_config_from_settings;
+pub use mcp::{
+    browser_config_from_settings, resolve_mcp_servers, BUILTIN_BROWSER_MCP_ID,
+    BUILTIN_COMPUTER_MCP_ID,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -75,6 +80,14 @@ pub trait HostBridge: Send + Sync {
         mode: KeepAwakeMode,
         active: bool,
     );
+    fn set_computer_hud(&self, _status: &ollie_core::ComputerControlStatus) {}
+    fn set_computer_hud_hidden_for_capture(&self, _hidden: bool) {}
+    fn sync_computer_emergency_shortcut(&self, _shortcut: &str, _enabled: bool) -> bool {
+        false
+    }
+    fn is_computer_shortcut_registered(&self) -> bool {
+        false
+    }
 }
 
 struct PendingApprovalEntry {
@@ -97,6 +110,7 @@ pub struct OllieEngine {
     agents: Arc<AgentRuntime>,
     chrome: Mutex<chrome::ChromeSession>,
     chrome_ext: chrome_extension::ChromeExtensionRuntime,
+    computer: Arc<computer::ComputerCoordinator>,
     ssh: Mutex<HashMap<String, Arc<remote::Session>>>,
     keep_awake: Arc<KeepAwakeController>,
     bridge: Arc<dyn HostBridge>,
@@ -116,16 +130,69 @@ impl OllieEngine {
         bridge: Arc<dyn HostBridge>,
     ) -> Arc<Self> {
         let scheduler = Arc::new(scheduler::TurnScheduler::default());
-        if let Ok(settings) = store.get_settings() {
+        let initial_computer_settings = if let Ok(settings) = store.get_settings() {
             scheduler.set_mode(settings.performance_mode);
             agents.set_agent_overrides(settings.agent_overrides);
-        }
+            settings.computer_use
+        } else {
+            ollie_core::ComputerUseSettings::default()
+        };
+        let computer = Arc::new(computer::ComputerCoordinator::new(
+            &paths,
+            &initial_computer_settings,
+            Arc::clone(&bridge),
+        ));
         let engine = Arc::new(Self {
             paths,
             store,
             agents,
             chrome: Mutex::default(),
             chrome_ext: chrome_extension::ChromeExtensionRuntime::default(),
+            computer,
+            ssh: Mutex::default(),
+            keep_awake,
+            bridge,
+            scheduler,
+            running_turns: Mutex::new(HashMap::new()),
+            pending_approvals: Mutex::new(HashMap::new()),
+            pending_questions: Mutex::new(HashMap::new()),
+            quitting: AtomicBool::new(false),
+        });
+        engine.chrome_ext.attach_engine(Arc::downgrade(&engine));
+        engine
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_computer_backend(
+        paths: OlliePaths,
+        store: Arc<OllieStore>,
+        agents: Arc<AgentRuntime>,
+        keep_awake: Arc<KeepAwakeController>,
+        bridge: Arc<dyn HostBridge>,
+        backend: Arc<dyn ollie_computer::PlatformBackend>,
+    ) -> Arc<Self> {
+        let scheduler = Arc::new(scheduler::TurnScheduler::default());
+        let initial_computer_settings = if let Ok(settings) = store.get_settings() {
+            scheduler.set_mode(settings.performance_mode);
+            agents.set_agent_overrides(settings.agent_overrides);
+            settings.computer_use
+        } else {
+            ollie_core::ComputerUseSettings::default()
+        };
+        let computer = Arc::new(computer::ComputerCoordinator::with_backend(
+            &paths,
+            &initial_computer_settings,
+            Arc::clone(&bridge),
+            backend,
+            std::time::Duration::from_millis(0),
+        ));
+        let engine = Arc::new(Self {
+            paths,
+            store,
+            agents,
+            chrome: Mutex::default(),
+            chrome_ext: chrome_extension::ChromeExtensionRuntime::default(),
+            computer,
             ssh: Mutex::default(),
             keep_awake,
             bridge,
@@ -266,6 +333,7 @@ impl OllieEngine {
         let previous = self.store.get_settings().ok();
         let saved = self.store.save_settings(&settings)?;
         self.apply_chrome_settings_update(previous.as_ref(), &saved);
+        self.apply_computer_settings_update(previous.as_ref(), &saved);
         self.scheduler.set_mode(saved.performance_mode);
         self.agents
             .set_agent_overrides(saved.agent_overrides.clone());
@@ -437,6 +505,7 @@ impl OllieEngine {
         }
 
         self.store.delete_thread(thread_id)?;
+        self.computer.remove_thread_scope(thread_id);
         self.emit(EngineEvent::ThreadDeleted {
             thread_id: thread_id.to_string(),
         });
@@ -571,6 +640,12 @@ impl OllieEngine {
             (approval, auto_resolved)
         };
 
+        if matches!(
+            decision,
+            ApprovalDecision::Allow | ApprovalDecision::AllowTurn | ApprovalDecision::AllowAlways
+        ) {
+            self.computer.reset_takeover(&approval.thread_id);
+        }
         self.emit(EngineEvent::ApprovalResolved {
             approval: approval.clone(),
         });
@@ -825,6 +900,7 @@ impl OllieEngine {
     pub async fn shutdown(&self) {
         info!("shutting down OllieEngine");
         self.mark_quitting();
+        self.computer.shutdown();
         self.stop_chrome_extension_bridge();
         self.disconnect_current_chrome();
         self.scheduler.shutdown();

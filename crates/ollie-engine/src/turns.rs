@@ -366,6 +366,16 @@ impl OllieEngine {
             TurnRole::Reviewer { .. } => (None, None, false, None),
         };
         let is_review = binding.is_none();
+        let computer_turn_guard = if remote.is_none() && !is_review {
+            Some(self.computer.register_active_turn(
+                &thread_id,
+                &turn_id,
+                &request.workspace_root,
+                lease.cancel.clone(),
+            ))
+        } else {
+            None
+        };
         let (permission_gate, question_gate): (Arc<dyn PermissionGate>, Arc<dyn QuestionGate>) =
             if is_review {
                 (
@@ -453,6 +463,8 @@ impl OllieEngine {
             result
         };
         let (result, ()) = tokio::join!(drive, self.forward_events(&thread_id, &turn_id, event_rx));
+        // Release any active Computer-Use turn lease and hide the HUD as soon as the agent finishes.
+        drop(computer_turn_guard);
         let selected_account = request.account;
         let workspace_dir = request.workspace_root;
 
@@ -694,6 +706,7 @@ impl OllieEngine {
 
     pub fn cancel_turn(&self, thread_id: &str) -> OllieResult<()> {
         self.scheduler.cancel(thread_id);
+        self.computer.cancel_thread(thread_id);
         let _ = self.agents.cancel_turn(thread_id);
         self.clear_pending_gates_for_thread(thread_id);
         self.refresh_tray();

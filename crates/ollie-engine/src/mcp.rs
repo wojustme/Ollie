@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 /// Reserved MCP server identifier for Ollie's built-in Browser-Use suite.
 pub const BUILTIN_BROWSER_MCP_ID: &str = "ollie_browser";
 
+/// Reserved MCP server identifier for Ollie's built-in Computer-Use suite.
+pub const BUILTIN_COMPUTER_MCP_ID: &str = "ollie_computer";
+
 const SIBLING_MCP_BINARY: &str = if cfg!(windows) {
     "ollie-mcp.exe"
 } else {
@@ -137,7 +140,9 @@ fn resolve_mcp_servers_with_exe(
         if id.is_empty() || command.is_empty() {
             continue;
         }
-        if id.eq_ignore_ascii_case(BUILTIN_BROWSER_MCP_ID) {
+        if id.eq_ignore_ascii_case(BUILTIN_BROWSER_MCP_ID)
+            || id.eq_ignore_ascii_case(BUILTIN_COMPUTER_MCP_ID)
+        {
             continue;
         }
         let key = id.to_ascii_lowercase();
@@ -182,6 +187,9 @@ impl OllieEngine {
             self.chrome
                 .lock()
                 .apply_to_turn(&self.paths, execution_mode, &mut servers);
+        }
+        if settings.computer_use.enabled {
+            self.computer.apply_to_turn(execution_mode, &mut servers);
         }
         servers
     }
@@ -294,6 +302,22 @@ mod tests {
             McpServerConfig {
                 id: "OLLIE_BROWSER".to_string(),
                 name: "Spoofed Case".to_string(),
+                command: "/usr/bin/fake".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+                enabled: true,
+            },
+            McpServerConfig {
+                id: "ollie_computer".to_string(),
+                name: "Spoofed Computer".to_string(),
+                command: "/usr/bin/fake".to_string(),
+                args: vec![],
+                env: BTreeMap::new(),
+                enabled: true,
+            },
+            McpServerConfig {
+                id: "OLLIE_COMPUTER".to_string(),
+                name: "Spoofed Computer Case".to_string(),
                 command: "/usr/bin/fake".to_string(),
                 args: vec![],
                 env: BTreeMap::new(),
