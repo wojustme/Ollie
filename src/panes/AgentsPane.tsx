@@ -60,6 +60,8 @@ import {
 } from "../utils/agents";
 import { AgentIcon } from "../components/AgentBadge";
 import { Select } from "../components/Select";
+import { Switch } from "../components/Switch";
+import { formatCustomExtensionIds, parseCustomExtensionIds } from "../ipc/browser";
 import { CurrentChrome, useCurrentChrome } from "./CurrentChrome";
 
 type PaneMode = "cli" | "mcp";
@@ -216,6 +218,15 @@ export const AgentsPane: React.FC = () => {
     () => ({
       ...DEFAULT_BROWSER_USE_SETTINGS,
       ...(settings.browserUse ?? {}),
+      extensionEnabled:
+        settings.browserUse?.extensionEnabled ??
+        DEFAULT_BROWSER_USE_SETTINGS.extensionEnabled,
+      extensionGroupTabs:
+        settings.browserUse?.extensionGroupTabs ??
+        DEFAULT_BROWSER_USE_SETTINGS.extensionGroupTabs,
+      customExtensionIds:
+        settings.browserUse?.customExtensionIds ??
+        DEFAULT_BROWSER_USE_SETTINGS.customExtensionIds,
     }),
     [settings.browserUse]
   );
@@ -232,6 +243,9 @@ export const AgentsPane: React.FC = () => {
   );
   const [browserCdpDraft, setBrowserCdpDraft] = useState(
     browserUse.cdpEndpoint ?? ""
+  );
+  const [customExtensionIdsDraft, setCustomExtensionIdsDraft] = useState(
+    formatCustomExtensionIds(browserUse.customExtensionIds)
   );
   const [browserAdvError, setBrowserAdvError] = useState<string | null>(null);
   const [copiedBrowserPath, setCopiedBrowserPath] = useState(false);
@@ -271,17 +285,23 @@ export const AgentsPane: React.FC = () => {
     }
   }, [paneMode, browserStatus, browserLoading]);
 
+  const serializedCustomExtensionIds = formatCustomExtensionIds(
+    browserUse.customExtensionIds
+  );
+
   useEffect(() => {
     setViewportWidthDraft(String(browserUse.viewportWidth));
     setViewportHeightDraft(String(browserUse.viewportHeight));
     setBrowserBinaryDraft(browserUse.binaryPath ?? "");
     setBrowserCdpDraft(browserUse.cdpEndpoint ?? "");
+    setCustomExtensionIdsDraft(serializedCustomExtensionIds);
     setBrowserAdvError(null);
   }, [
     browserUse.viewportWidth,
     browserUse.viewportHeight,
     browserUse.binaryPath,
     browserUse.cdpEndpoint,
+    serializedCustomExtensionIds,
   ]);
 
   const accountsByAgent = useMemo(() => {
@@ -569,17 +589,35 @@ export const AgentsPane: React.FC = () => {
     void storeActions.probeBrowserDoctor();
   };
 
+  const handleToggleExtensionEnabled = async (nextEnabled: boolean) => {
+    await storeActions.updateSettings({
+      browserUse: { ...browserUse, extensionEnabled: nextEnabled },
+    });
+    pushToast(t("browserSettingsSavedToast"), "info");
+  };
+
+  const handleToggleExtensionGroupTabs = async (nextGroupTabs: boolean) => {
+    await storeActions.updateSettings({
+      browserUse: { ...browserUse, extensionGroupTabs: nextGroupTabs },
+    });
+    pushToast(t("browserSettingsSavedToast"), "info");
+  };
+
   const hasCustomBrowserAdvanced =
     browserUse.viewportWidth !== DEFAULT_BROWSER_USE_SETTINGS.viewportWidth ||
     browserUse.viewportHeight !== DEFAULT_BROWSER_USE_SETTINGS.viewportHeight ||
     Boolean(browserUse.binaryPath) ||
-    Boolean(browserUse.cdpEndpoint);
+    Boolean(browserUse.cdpEndpoint) ||
+    browserUse.extensionEnabled === false ||
+    browserUse.extensionGroupTabs === false ||
+    (browserUse.customExtensionIds?.length ?? 0) > 0;
 
   const hasBrowserAdvDirty =
     viewportWidthDraft.trim() !== String(browserUse.viewportWidth) ||
     viewportHeightDraft.trim() !== String(browserUse.viewportHeight) ||
     browserBinaryDraft.trim() !== (browserUse.binaryPath ?? "") ||
-    browserCdpDraft.trim() !== (browserUse.cdpEndpoint ?? "");
+    browserCdpDraft.trim() !== (browserUse.cdpEndpoint ?? "") ||
+    customExtensionIdsDraft.trim() !== serializedCustomExtensionIds.trim();
 
   const handleSaveBrowserAdvanced = async (ev: React.FormEvent) => {
     ev.preventDefault();
@@ -601,6 +639,13 @@ export const AgentsPane: React.FC = () => {
       setBrowserAdvError(t("browserCdpInvalid"));
       return;
     }
+    const parsedExtensionIds = parseCustomExtensionIds(customExtensionIdsDraft);
+    if (parsedExtensionIds.invalidId !== null) {
+      setBrowserAdvError(
+        t("browserExtensionIdInvalid", { id: parsedExtensionIds.invalidId })
+      );
+      return;
+    }
     setBrowserAdvError(null);
     await storeActions.updateSettings({
       browserUse: {
@@ -609,6 +654,7 @@ export const AgentsPane: React.FC = () => {
         viewportHeight: Math.round(height),
         binaryPath: browserBinaryDraft.trim() || null,
         cdpEndpoint: cdp || null,
+        customExtensionIds: parsedExtensionIds.ids,
       },
     });
     pushToast(t("browserSettingsSavedToast"), "info");
@@ -624,6 +670,9 @@ export const AgentsPane: React.FC = () => {
         viewportHeight: DEFAULT_BROWSER_USE_SETTINGS.viewportHeight,
         binaryPath: null,
         cdpEndpoint: null,
+        extensionEnabled: DEFAULT_BROWSER_USE_SETTINGS.extensionEnabled,
+        extensionGroupTabs: DEFAULT_BROWSER_USE_SETTINGS.extensionGroupTabs,
+        customExtensionIds: [],
       },
     });
     pushToast(t("browserSettingsSavedToast"), "info");
@@ -992,7 +1041,11 @@ export const AgentsPane: React.FC = () => {
                 </button>
               </div>
 
-              <CurrentChrome enabled={browserUse.enabled} session={chrome} />
+              <CurrentChrome
+                enabled={browserUse.enabled}
+                extensionEnabled={browserUse.extensionEnabled !== false}
+                session={chrome}
+              />
 
               {/* Live Browser Doctor Status Banner */}
               <div
@@ -1215,7 +1268,7 @@ export const AgentsPane: React.FC = () => {
               </div>
 
               {/* Collapsible Advanced Settings */}
-              <div className="browser-advanced-section" hidden={chrome.overridesSettings}>
+              <div className="browser-advanced-section">
                 <button
                   type="button"
                   className="browser-advanced-toggle"
@@ -1244,6 +1297,49 @@ export const AgentsPane: React.FC = () => {
                     className="browser-advanced-body"
                     onSubmit={(e) => void handleSaveBrowserAdvanced(e)}
                   >
+                    <div className="browser-advanced-group">
+                      <span className="field-label">
+                        {t("browserExtensionSectionLabel")}
+                      </span>
+                      <Switch
+                        checked={browserUse.extensionEnabled !== false}
+                        onChange={(checked) =>
+                          void handleToggleExtensionEnabled(checked)
+                        }
+                        label={t("browserExtensionEnabledLabel")}
+                        description={t("browserExtensionEnabledDesc")}
+                      />
+                      <Switch
+                        checked={browserUse.extensionGroupTabs !== false}
+                        disabled={browserUse.extensionEnabled === false}
+                        onChange={(checked) =>
+                          void handleToggleExtensionGroupTabs(checked)
+                        }
+                        label={t("browserExtensionGroupTabsLabel")}
+                        description={t("browserExtensionGroupTabsDesc")}
+                      />
+                      <div className="field-group">
+                        <label className="field-label">
+                          {t("browserCustomExtensionIdsLabel")}
+                        </label>
+                        <textarea
+                          rows={2}
+                          className="textarea mono"
+                          value={customExtensionIdsDraft}
+                          onChange={(e) => {
+                            setCustomExtensionIdsDraft(e.target.value);
+                            setBrowserAdvError(null);
+                          }}
+                          placeholder={t("browserCustomExtensionIdsPlaceholder")}
+                        />
+                        <div className="field-hint">
+                          {t("browserCustomExtensionIdsHint")}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="browser-advanced-divider" />
+
                     <div className="field-group">
                       <label className="field-label">
                         {t("browserViewportLabel")}

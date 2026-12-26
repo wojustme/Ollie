@@ -406,12 +406,34 @@ export interface BrowserUseSettings {
   cdpEndpoint?: string | null;
   viewportWidth: number;
   viewportHeight: number;
+  extensionEnabled?: boolean;
+  extensionGroupTabs?: boolean;
+  customExtensionIds?: string[];
+}
+
+export type ChromeConnectionState =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "lost";
+
+export type ChromeConnectionSource = "extension" | "remote_debugging";
+
+export interface ChromeTab {
+  targetId: string;
+  title: string;
+  url: string;
 }
 
 export interface CurrentChromeStatus {
-  state: "disconnected" | "connecting" | "connected" | "lost";
-  tabs: { targetId: string; title: string; url: string }[];
+  state: ChromeConnectionState;
+  tabs: ChromeTab[];
   selectedTargetId: string | null;
+  source?: ChromeConnectionSource | null;
+  extensionVersion?: string | null;
+  nativeHostInstalled?: boolean;
+  extensionDir?: string;
+  builtinExtensionId?: string;
 }
 
 export interface McpServerConfig {
@@ -523,6 +545,7 @@ export type EngineEvent =
   | { type: "keep_awake_changed"; active: boolean; mode: KeepAwakeMode }
   | { type: "power_changed"; onBattery: boolean }
   | { type: "settings_updated"; settings: AppSettings }
+  | { type: "chrome_status_changed"; status: CurrentChromeStatus }
   | {
       type: "system_notice";
       level: string;

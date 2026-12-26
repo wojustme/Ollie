@@ -472,9 +472,47 @@ const enUS = {
   chromeDisabled: "Enable Browser-Use to connect to Chrome.",
   chromeWaiting: "Connecting… If Chrome asks for permission to debug, choose Allow.",
   chromeConnected: "Connected",
+  chromeConnectedExtension: "Connected · Extension v{version}",
+  chromeConnectedExtensionNoVersion: "Connected · Extension",
+  chromeConnectedRemote: "Connected · Remote debugging",
+  chromePauseConnection: "Disconnect",
   chromeTemporary: "This connection temporarily overrides your browser settings. Chrome stays open when you disconnect or quit Ollie.",
+  chromeExtensionConnectedHint:
+    "Connected via the Ollie Chrome Extension. No debugger banner while idle; attaches on demand and auto-detaches after 15s idle. Chrome stays open when you disconnect or quit Ollie.",
+  chromeExtensionIntro:
+    "Install the Ollie Chrome Extension to reuse your open tabs and signed-in accounts automatically—no remote debugging setup required.",
+  chromeExtensionPausedHint:
+    "Chrome Extension auto-connect is disabled in Advanced Settings. Re-enable it below or connect via remote debugging.",
+  chromeAutoNewTabOption: "Auto new tab in 'Ollie' group (Recommended)",
+  chromeAutoNewTabDesc:
+    "Opens a dedicated tab in the blue 'Ollie' group without disrupting your current page",
+  chromeExtensionAutoTabHint:
+    "Agents automatically open a fresh tab in the blue 'Ollie' tab group on first use and can also inspect or switch to other open tabs.",
+  chromeExtensionPinnedTabHint:
+    "Pinned to this starting tab. Switch back to the auto 'Ollie' group option anytime to avoid reusing an existing tab.",
+  chromeExtPanelTitle: "Ollie Chrome Extension",
+  chromeNativeHostReady: "Native Host registered",
+  chromeExtDisabledBadge: "Auto-connect off",
+  chromeExtDirLabel: "Extension folder",
+  chromeOpenExtensionDir: "Open extension folder",
+  chromeExtensionDirOpened: "Opened extension folder: {dir}",
+  chromeExtensionDirOpenFailed: "Failed to open extension folder: {reason}",
+  chromeReconnectExtension: "Reconnect extension",
+  chromeReconnectWaitingToast:
+    "Extension listener active. Waiting for Chrome extension to connect…",
+  chromeExtStep1Prefix: "Open",
+  chromeExtStep1Suffix: "in Chrome and enable Developer Mode.",
+  chromeExtStep2:
+    "Click \"Load unpacked\" and select the opened extension folder.",
+  chromeExtStep3:
+    "Auto-connects immediately without restarting Ollie.",
+  chromeFallbackToggle:
+    "Use chrome://inspect remote debugging without extension (fallback)",
+  chromeConnectRemote: "Connect via remote debugging",
   chromeLost: "Connection lost",
   chromeLostHint: "Browser tools are paused. Reconnect to Chrome or disconnect to restore your previous settings.",
+  chromeLostBanner:
+    "Connection to your Chrome session was lost. Browser tools are paused and Ollie will not silently launch an empty Chrome—reconnect Chrome or click Disconnect to restore managed browser settings.",
   chromeUnavailable: "Ollie couldn’t find a Chrome session with remote debugging enabled.",
   chromeUnconfirmed: "Chrome didn’t accept the connection. Try again and allow debugging if prompted.",
   chromeSetup: "Open this address in Chrome, enable remote debugging, then reconnect.",
@@ -507,6 +545,21 @@ const enUS = {
     "Runs silently in the background without opening a visible window; automatically cleaned up on app exit.",
   browserAdvancedToggle: "Advanced Settings",
   browserAdvancedCustomized: "Customized",
+  browserExtensionSectionLabel: "Chrome Extension Bridge",
+  browserExtensionEnabledLabel: "Allow Chrome Extension auto-connect",
+  browserExtensionEnabledDesc:
+    "Automatically accept Native Messaging connections from the Ollie Chrome Extension when Chrome is running.",
+  browserExtensionGroupTabsLabel: "Group new tabs in the 'Ollie' tab group",
+  browserExtensionGroupTabsDesc:
+    "Automatically organize agent-created tabs into a blue 'Ollie' tab group in the current Chrome window.",
+  browserCustomExtensionIdsLabel:
+    "Additional allowed Chrome Extension IDs (Optional)",
+  browserCustomExtensionIdsPlaceholder:
+    "One per line or comma-separated (32-char a–p IDs)",
+  browserCustomExtensionIdsHint:
+    "For self-signed or unpacked builds with a custom Extension ID. Each ID must be 32 lowercase letters (a–p).",
+  browserExtensionIdInvalid:
+    "Invalid Chrome Extension ID \"{id}\": each ID must be 32 letters from a–p.",
   browserViewportLabel: "Viewport Size (px)",
   browserViewportWidthLabel: "Width",
   browserViewportHeightLabel: "Height",
@@ -1062,9 +1115,44 @@ const zhCN: Dictionary = {
   chromeDisabled: "启用 Browser-Use 后即可连接当前 Chrome。",
   chromeWaiting: "正在连接… 如果 Chrome 弹出调试请求，请点击「允许」。",
   chromeConnected: "已连接",
+  chromeConnectedExtension: "已连接 · Chrome 插件 v{version}",
+  chromeConnectedExtensionNoVersion: "已连接 · Chrome 插件",
+  chromeConnectedRemote: "已连接 · 远程调试",
+  chromePauseConnection: "暂停连接",
   chromeTemporary: "连接期间临时覆盖原有浏览器设置。断开连接或退出 Ollie 都不会关闭 Chrome。",
+  chromeExtensionConnectedHint:
+    "已通过 Ollie Chrome 插件自动待命。平时无黄色调试条，智能体操作时按需挂载并在空闲 15 秒后自动卸载；暂停连接或退出 Ollie 不会关闭 Chrome。",
+  chromeExtensionIntro:
+    "安装 Ollie Chrome 插件后即可自动待命并复用日常已登录标签页，无需手动配置远程调试。",
+  chromeExtensionPausedHint:
+    "已在「高级设置」中关闭 Chrome 插件自动连接。可在下方重新开启，或展开使用备用远程调试连接。",
+  chromeAutoNewTabOption: "自动在「Ollie」标签组新建标签页（推荐）",
+  chromeAutoNewTabDesc:
+    "不覆盖当前阅读页，按需在蓝色「Ollie」标签组中创建专属标签页",
+  chromeExtensionAutoTabHint:
+    "智能体首次操作时会自动在蓝色「Ollie」标签组中新建标签页，同时也可按指令查看或切换其他已打开的标签页。",
+  chromeExtensionPinnedTabHint:
+    "已固定使用该起始标签页。随时可切回「自动在 Ollie 标签组新建标签页」以避免覆盖当前页面。",
+  chromeExtPanelTitle: "Ollie Chrome 插件",
+  chromeNativeHostReady: "Native Host 已自动注册",
+  chromeExtDisabledBadge: "自动连接已关",
+  chromeExtDirLabel: "本地插件目录",
+  chromeOpenExtensionDir: "打开本地插件目录",
+  chromeExtensionDirOpened: "已打开本地插件目录：{dir}",
+  chromeExtensionDirOpenFailed: "打开本地插件目录失败：{reason}",
+  chromeReconnectExtension: "重新检测 / 恢复插件连接",
+  chromeReconnectWaitingToast:
+    "已恢复插件自动监听，正在等待 Chrome 插件接入…",
+  chromeExtStep1Prefix: "在 Chrome 地址栏打开",
+  chromeExtStep1Suffix: "并开启右上角「开发者模式」。",
+  chromeExtStep2: "点击「加载已解压的扩展程序」，选择刚打开的本地插件目录。",
+  chromeExtStep3: "加载完成后立即自动连接，无需重启 Ollie。",
+  chromeFallbackToggle: "使用 chrome://inspect 免插件远程调试（备用）",
+  chromeConnectRemote: "通过远程调试连接",
   chromeLost: "连接已中断",
   chromeLostHint: "浏览器工具已暂停。请重新连接 Chrome，或断开连接以恢复原有设置。",
+  chromeLostBanner:
+    "与当前 Chrome 会话的连接已中断。浏览器工具已暂停，Ollie 绝不会静默弹出空账号 Chrome；请重新连接，或点击「断开连接」恢复使用受管浏览器。",
   chromeUnavailable: "未找到已开启远程调试的 Chrome 会话。",
   chromeUnconfirmed: "Chrome 未接受连接。请重试，并在 Chrome 提示时允许调试。",
   chromeSetup: "在 Chrome 地址栏打开以下地址，开启远程调试后重新连接。",
@@ -1097,6 +1185,20 @@ const zhCN: Dictionary = {
     "后台无窗口静默运行，退出 Ollie 时自动清理受管进程。",
   browserAdvancedToggle: "高级设置",
   browserAdvancedCustomized: "已自定义",
+  browserExtensionSectionLabel: "Chrome 插件桥接",
+  browserExtensionEnabledLabel: "允许 Chrome 插件自动连接",
+  browserExtensionEnabledDesc:
+    "运行 Chrome 时自动接受 Ollie Chrome 插件的 Native Messaging 后台待命连接。",
+  browserExtensionGroupTabsLabel: "新建标签页自动归入「Ollie」标签组",
+  browserExtensionGroupTabsDesc:
+    "将智能体自动新建的标签页归入当前窗口的蓝色「Ollie」标签组，便于区分与管理。",
+  browserCustomExtensionIdsLabel: "附加允许的 Chrome 插件 ID（可选）",
+  browserCustomExtensionIdsPlaceholder:
+    "每行一个或用逗号分隔（32 位 a–p 字母 ID）",
+  browserCustomExtensionIdsHint:
+    "用于自行重新打包或自定义公钥的插件 ID。每个 ID 须为 32 位 a–p 小写字母，支持逗号或换行分隔。",
+  browserExtensionIdInvalid:
+    "无效的 Chrome 插件 ID「{id}」：每个 ID 须为 32 位 a–p 字母。",
   browserViewportLabel: "默认视口尺寸（px）",
   browserViewportWidthLabel: "宽度",
   browserViewportHeightLabel: "高度",

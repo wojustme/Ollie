@@ -1391,14 +1391,96 @@ test("Chrome preview cancels pending connections and keeps tab selection out of 
   const connected = await previewBackend.connectCurrentChrome();
   await pending;
   assert.equal(connected.state, "connected");
+  assert.equal(connected.source, "remote_debugging");
+  assert.equal(connected.extensionVersion, null);
   const second = connected.tabs.find((tab) => tab.targetId !== connected.selectedTargetId);
   await previewBackend.selectChromeTab(second.targetId);
   await assert.rejects(previewBackend.selectChromeTab("closed-tab"));
   assert.equal((await previewBackend.currentChromeStatus()).selectedTargetId, second.targetId);
   const disconnected = await previewBackend.disconnectCurrentChrome();
-  assert.deepEqual(disconnected, { state: "disconnected", tabs: [], selectedTargetId: null });
+  assert.equal(disconnected.state, "disconnected");
+  assert.deepEqual(disconnected.tabs, []);
+  assert.equal(disconnected.selectedTargetId, null);
+  assert.equal(disconnected.source, null);
+  assert.equal(disconnected.extensionVersion, null);
+  assert.equal(disconnected.nativeHostInstalled, true);
+  assert.ok(disconnected.extensionDir);
   assert.deepEqual((await previewBackend.bootstrapState()).settings, settings);
   assert.deepEqual(await previewBackend.probeBrowserDoctor(), managed);
+});
+
+test("Chrome Extension preview supports auto new tab mode, dir prep, reconnect, events, and custom ID validation", async () => {
+  const { parseCustomExtensionIds, formatCustomExtensionIds } = await import("./ipc/browser.ts");
+  const { DEFAULT_BROWSER_USE_SETTINGS, getState, storeActions } = await loadStoreModule();
+  await storeActions.init();
+
+  assert.equal(DEFAULT_BROWSER_USE_SETTINGS.extensionEnabled, true);
+  assert.equal(DEFAULT_BROWSER_USE_SETTINGS.extensionGroupTabs, true);
+  assert.deepEqual(DEFAULT_BROWSER_USE_SETTINGS.customExtensionIds, []);
+
+  const events = [];
+  const unsubscribe = previewBackend.subscribe((ev) => {
+    if (ev.type === "chrome_status_changed") events.push(ev.status);
+  });
+
+  try {
+    const extDir = await previewBackend.prepareChromeExtensionDir();
+    assert.equal(extDir, "~/.ollie/browser/chrome-extension");
+
+    const extConnected = await previewBackend.reconnectChromeExtension();
+    assert.equal(extConnected.state, "connected");
+    assert.equal(extConnected.source, "extension");
+    assert.ok(extConnected.extensionVersion);
+    assert.equal(extConnected.selectedTargetId, null);
+    assert.equal(extConnected.nativeHostInstalled, true);
+    assert.equal(extConnected.extensionDir, extDir);
+    assert.match(extConnected.builtinExtensionId, /^[a-p]{32}$/);
+    assert.equal(getState().chromeStatus?.source, "extension");
+
+    // Pin a specific tab, then switch back to auto new tab mode via null or ""
+    const firstTab = extConnected.tabs[0];
+    const pinned = await previewBackend.selectChromeTab(firstTab.targetId);
+    assert.equal(pinned.selectedTargetId, firstTab.targetId);
+    const autoViaNull = await previewBackend.selectChromeTab(null);
+    assert.equal(autoViaNull.selectedTargetId, null);
+    await previewBackend.selectChromeTab(firstTab.targetId);
+    const autoViaEmpty = await previewBackend.selectChromeTab("");
+    assert.equal(autoViaEmpty.selectedTargetId, null);
+
+    // Disabling extensionEnabled disconnects an active extension session and blocks reconnect
+    const origSettings = (await previewBackend.bootstrapState()).settings;
+    try {
+      await previewBackend.updateSettings({
+        ...origSettings,
+        browserUse: { ...origSettings.browserUse, extensionEnabled: false },
+      });
+      assert.equal((await previewBackend.currentChromeStatus()).state, "disconnected");
+      await assert.rejects(previewBackend.reconnectChromeExtension(), /disabled/i);
+    } finally {
+      await previewBackend.updateSettings(origSettings);
+    }
+
+    assert.ok(events.length >= 4);
+    assert.equal(events.at(-1).state, "disconnected");
+  } finally {
+    unsubscribe();
+    await previewBackend.disconnectCurrentChrome();
+  }
+
+  // Custom Extension ID parsing & validation (32-char a-p, comma/newline separated, deduplicated)
+  const validA = "abcdefghijklmnopabcdefghijklmnop";
+  const validB = "ponmlkjihgfedcbaponmlkjihgfedcba";
+  assert.deepEqual(parseCustomExtensionIds(""), { ids: [], invalidId: null });
+  assert.deepEqual(parseCustomExtensionIds(` ${validA.toUpperCase()} , ${validB}\n${validA} `), {
+    ids: [validA, validB],
+    invalidId: null,
+  });
+  assert.equal(formatCustomExtensionIds([validA, validB]), `${validA}\n${validB}`);
+  assert.deepEqual(parseCustomExtensionIds("shortid"), { ids: [], invalidId: "shortid" });
+  assert.deepEqual(parseCustomExtensionIds("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), {
+    ids: [],
+    invalidId: "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+  });
 });
 
 test("SSH challenges bind only explicit first-use trust and installation to their target", async () => {

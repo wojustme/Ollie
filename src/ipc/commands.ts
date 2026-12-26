@@ -358,9 +358,21 @@ export async function currentChromeStatus(): Promise<CurrentChromeStatus> {
   return invoke<CurrentChromeStatus>("current_chrome_status");
 }
 
-export async function selectChromeTab(targetId: string): Promise<CurrentChromeStatus> {
+export async function selectChromeTab(
+  targetId: string | null
+): Promise<CurrentChromeStatus> {
   if (!isTauriRuntime()) return previewBackend.selectChromeTab(targetId);
   return invoke<CurrentChromeStatus>("select_chrome_tab", { targetId });
+}
+
+export async function reconnectChromeExtension(): Promise<CurrentChromeStatus> {
+  if (!isTauriRuntime()) return previewBackend.reconnectChromeExtension();
+  return invoke<CurrentChromeStatus>("reconnect_chrome_extension");
+}
+
+export async function prepareChromeExtensionDir(): Promise<string> {
+  if (!isTauriRuntime()) return previewBackend.prepareChromeExtensionDir();
+  return invoke<string>("prepare_chrome_extension_dir");
 }
 
 export async function disconnectCurrentChrome(): Promise<CurrentChromeStatus> {

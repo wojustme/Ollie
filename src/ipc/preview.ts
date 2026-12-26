@@ -1240,6 +1240,9 @@ function createInitialDb(): PreviewDb {
         cdpEndpoint: null,
         viewportWidth: 1280,
         viewportHeight: 800,
+        extensionEnabled: true,
+        extensionGroupTabs: true,
+        customExtensionIds: [],
       },
       mcpServers: [],
     },
@@ -1283,9 +1286,31 @@ const demoFingerprint = "SHA256:W6NdBQ8X2EZYhG95Loq9szNp3aUVp4ifnVwpByRCe9c";
 function previewSsh(thread: ThreadRecord | undefined) {
   return db.projects.find((p) => p.projectId === thread?.projectId)?.ssh;
 }
-let previewChrome: CurrentChromeStatus = {
-  state: "disconnected", tabs: [], selectedTargetId: null,
-};
+const PREVIEW_EXTENSION_DIR = "~/.ollie/browser/chrome-extension";
+const PREVIEW_BUILTIN_EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
+const PREVIEW_CHROME_TABS: CurrentChromeStatus["tabs"] = [
+  { targetId: "docs", title: "Chrome DevTools", url: "https://developer.chrome.com/docs/devtools/" },
+  { targetId: "local", title: "Ollie", url: "http://localhost:1420/" },
+  { targetId: "github", title: "Pull requests · Ollie", url: "https://github.com/ollie/desktop/pulls" },
+];
+
+function makePreviewChromeStatus(
+  patch: Partial<CurrentChromeStatus> = {}
+): CurrentChromeStatus {
+  return {
+    state: "disconnected",
+    tabs: [],
+    selectedTargetId: null,
+    source: null,
+    extensionVersion: null,
+    nativeHostInstalled: true,
+    extensionDir: PREVIEW_EXTENSION_DIR,
+    builtinExtensionId: PREVIEW_BUILTIN_EXTENSION_ID,
+    ...patch,
+  };
+}
+
+let previewChrome: CurrentChromeStatus = makePreviewChromeStatus();
 
 function clone<T>(val: T): T {
   return structuredClone(val);
@@ -1324,7 +1349,11 @@ export const previewBackend = {
 
   async updateSettings(settings: AppSettings): Promise<AppSettings> {
     db.settings = clone(settings);
-    if (settings.browserUse?.enabled === false) {
+    if (
+      settings.browserUse?.enabled === false ||
+      (settings.browserUse?.extensionEnabled === false &&
+        previewChrome.source === "extension")
+    ) {
       await previewBackend.disconnectCurrentChrome();
     }
     emit({ type: "settings_updated", settings: clone(db.settings) });
@@ -2259,35 +2288,66 @@ export const previewBackend = {
 
   async connectCurrentChrome(): Promise<CurrentChromeStatus> {
     if (db.settings.browserUse?.enabled === false) throw new Error("Browser-Use is disabled");
-    const pending: CurrentChromeStatus = { state: "connecting", tabs: [], selectedTargetId: null };
+    const pending: CurrentChromeStatus = makePreviewChromeStatus({ state: "connecting" });
     previewChrome = pending;
+    emit({ type: "chrome_status_changed", status: clone(previewChrome) });
     await new Promise((resolve) => setTimeout(resolve, 800));
     if (previewChrome === pending) {
-      previewChrome = {
+      previewChrome = makePreviewChromeStatus({
         state: "connected",
-        tabs: [
-          { targetId: "docs", title: "Chrome DevTools", url: "https://developer.chrome.com/docs/devtools/" },
-          { targetId: "local", title: "Ollie", url: "http://localhost:1420/" },
-          { targetId: "github", title: "Pull requests · Ollie", url: "https://github.com/ollie/desktop/pulls" },
-        ],
+        source: "remote_debugging",
+        extensionVersion: null,
+        tabs: clone(PREVIEW_CHROME_TABS),
         selectedTargetId: "docs",
-      };
+      });
+      emit({ type: "chrome_status_changed", status: clone(previewChrome) });
     }
     return clone(previewChrome);
+  },
+
+  async reconnectChromeExtension(): Promise<CurrentChromeStatus> {
+    if (db.settings.browserUse?.enabled === false) throw new Error("Browser-Use is disabled");
+    if (db.settings.browserUse?.extensionEnabled === false) {
+      throw new Error("Chrome Extension bridge is disabled");
+    }
+    previewChrome = makePreviewChromeStatus({
+      state: "connected",
+      source: "extension",
+      extensionVersion: manifest.version,
+      tabs: clone(PREVIEW_CHROME_TABS),
+      selectedTargetId: null,
+    });
+    emit({ type: "chrome_status_changed", status: clone(previewChrome) });
+    return clone(previewChrome);
+  },
+
+  async prepareChromeExtensionDir(): Promise<string> {
+    return PREVIEW_EXTENSION_DIR;
   },
 
   async currentChromeStatus(): Promise<CurrentChromeStatus> {
     return clone(previewChrome);
   },
 
-  async selectChromeTab(targetId: string): Promise<CurrentChromeStatus> {
-    if (!previewChrome.tabs.some((t) => t.targetId === targetId)) throw new Error("Tab unavailable");
-    previewChrome.selectedTargetId = targetId;
+  async selectChromeTab(targetId: string | null): Promise<CurrentChromeStatus> {
+    if (previewChrome.state !== "connected") throw new Error("Chrome is not connected");
+    const normalized = targetId?.trim() ? targetId.trim() : null;
+    if (normalized === null) {
+      previewChrome.selectedTargetId = null;
+      emit({ type: "chrome_status_changed", status: clone(previewChrome) });
+      return clone(previewChrome);
+    }
+    if (!previewChrome.tabs.some((t) => t.targetId === normalized)) {
+      throw new Error("Tab unavailable");
+    }
+    previewChrome.selectedTargetId = normalized;
+    emit({ type: "chrome_status_changed", status: clone(previewChrome) });
     return clone(previewChrome);
   },
 
   async disconnectCurrentChrome(): Promise<CurrentChromeStatus> {
-    previewChrome = { state: "disconnected", tabs: [], selectedTargetId: null };
+    previewChrome = makePreviewChromeStatus();
+    emit({ type: "chrome_status_changed", status: clone(previewChrome) });
     return clone(previewChrome);
   },
 

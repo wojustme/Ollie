@@ -26,6 +26,7 @@ import type {
   CreateAccountInput,
   CreateProjectInput,
   CreateThreadInput,
+  CurrentChromeStatus,
   CustomAgentConfig,
   EngineEvent,
   IdeDescriptor,
@@ -112,6 +113,7 @@ export interface OllieState {
   doctorLoading: boolean;
   browserStatus: BrowserDoctorStatus | null;
   browserLoading: boolean;
+  chromeStatus: CurrentChromeStatus | null;
   discoveredModels: Record<string, AgentModelDescriptor[]>;
   modelsLoadingByAgent: Record<string, boolean>;
   modelsLiveByAgent: Record<string, boolean>;
@@ -139,6 +141,9 @@ export const DEFAULT_BROWSER_USE_SETTINGS: BrowserUseSettings = {
   cdpEndpoint: null,
   viewportWidth: 1280,
   viewportHeight: 800,
+  extensionEnabled: true,
+  extensionGroupTabs: true,
+  customExtensionIds: [],
 };
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -177,6 +182,7 @@ let state: OllieState = {
   doctorLoading: false,
   browserStatus: null,
   browserLoading: false,
+  chromeStatus: null,
   discoveredModels: {},
   modelsLoadingByAgent: {},
   modelsLiveByAgent: {},
@@ -852,6 +858,13 @@ export function handleEngineEvent(event: EngineEvent) {
       setState((prev) => ({
         ...prev,
         settings: event.settings,
+      }));
+      break;
+
+    case "chrome_status_changed":
+      setState((prev) => ({
+        ...prev,
+        chromeStatus: event.status,
       }));
       break;
 
