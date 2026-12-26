@@ -34,6 +34,17 @@ Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebVi
 
 ---
 
+## 连接当前 Chrome / Connect to current Chrome
+
+1. 在桌面端打开「智能体管理 → MCP 与 Browser-Use」，点击「连接当前 Chrome」。若尚未启用远程调试，在 Chrome 地址栏打开 `chrome://inspect/#remote-debugging`，开启后重新连接。
+2. 在 Chrome 弹窗中确认授权。Ollie 会列出可用网页，直接复用该浏览器的登录状态。选择「起始标签页」即可指定智能体从哪一页开始操作。默认选择列表中的首个普通网页，可能与当前前台标签页不同。
+3. 连接对 Ollie 中启用浏览器工具的智能体生效。智能体也可以访问其他标签页。切换起始页会中断旧的浏览器工具连接，建议在两轮对话之间切换。所选页面关闭后，请重新选页。
+4. 点击「断开连接」即可恢复原有浏览器配置。退出 Ollie 或停用 Browser-Use 也会断开，Chrome 和已打开的标签页会保留。若不再使用远程调试，可在 Chrome 中关闭该选项。
+
+连接后，Ollie 会在选定的起始页或智能体正在操作的普通网页顶部显示提示，标明 **Ollie**、桌面应用的进程 ID（PID）和当前连接或操作状态。断开后提示自动消失。
+
+Chrome 自带的调试提示使用固定文案，Ollie 无法替换。Ollie 在网页内绘制的提示可能被网页隐藏。它只反映 Ollie 自身的状态，其他应用也可能同时连接。
+
 ## Codex 与 Antigravity 协作
 
 - **交接**。在同一会话切换智能体，发送前会标明上下文来源。切换时清空上一智能体的模型、推理强度和速度选项。

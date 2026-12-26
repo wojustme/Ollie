@@ -44,6 +44,7 @@ pub fn browser_config_from_settings(
         headless: settings.headless,
         binary_path,
         cdp_endpoint,
+        preferred_target_id: None,
         viewport_width: settings.viewport_width.clamp(320, 7680),
         viewport_height: settings.viewport_height.clamp(240, 7680),
     }
@@ -175,7 +176,13 @@ impl OllieEngine {
         execution_mode: AgentExecutionMode,
     ) -> Vec<ResolvedMcpServer> {
         let settings = self.store.get_settings().unwrap_or_default();
-        resolve_mcp_servers(&self.paths, &settings, execution_mode)
+        let mut servers = resolve_mcp_servers(&self.paths, &settings, execution_mode);
+        if settings.browser_use.enabled {
+            self.chrome
+                .lock()
+                .apply_to_turn(&self.paths, execution_mode, &mut servers);
+        }
+        servers
     }
 
     /// Non-intrusively probe local Chromium browser installation and managed CDP session status.

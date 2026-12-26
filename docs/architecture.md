@@ -126,6 +126,16 @@ Ollie bundles a pure-Rust stdio MCP framework (`crates/ollie-mcp`) and a pure-Ru
 - **Browser-Use Engine (`ollie-browser`)**: Discovers local Chromium/Chrome/Edge/Brave binaries or attaches to a validated `http`/`ws` CDP endpoint, launches a managed browser backed by `<ollie_home>/browser/profile` and `endpoint.json`, captures combined AXTree + DOM interactive element snapshots with CAPTCHA/login-wall detection, and exposes 17 tools through `BrowserToolSuite`.
 - **Plan-Mode & Review Defense-in-Depth**: Independent peer reviews receive an empty MCP list. Inside `ollie-mcp`, `ToolRegistry` fails closed in `Plan` mode, permitting only tools annotated with `readOnlyHint = true` and refusing mutating browser actions before execution.
 
+### Connecting to an existing Chrome session
+
+The desktop locates the default Chrome profile's `DevToolsActivePort` or the loopback debugging port 9222. On macOS it checks the conventional port first to avoid an unnecessary profile access prompt. Chrome's approval mode can return HTTP 404 for `/json/version`. Ollie requires a matching Chrome listener or Chrome profile metadata before trying the browser WebSocket in that case. The desktop waits up to 60 seconds for approval and verifies the connection with `Target.getTargets`.
+
+An in-memory session temporarily overrides the saved browser settings for subsequent turns. Each execution mode has its own local MCP endpoint and session key. The desktop hosts the tool registry and shares the authorized CDP client. The `mcp-stdio --browser-bridge` child relays messages through a Unix socket inside a private directory or a local Windows named pipe. Each client maintains its own tab and element references. Agents start on the chosen tab and can explicitly switch to other tabs. Selecting another starting tab retires the old endpoints and changes the warm-process signature.
+
+Chrome owns the remote debugging banner. On ordinary pages, the desktop also shows its name, process ID and activity in a non-interactive badge. One coordinator per approved connection follows the selected or most recently used tab and any parallel work. It draws in an isolated world in the main frame with a closed shadow root. The badge is excluded from tool snapshots and hidden for the duration of concurrent screenshot requests. The page can hide this UI, so it is not an authentication mechanism.
+
+Disconnecting, disabling Browser-Use or exiting Ollie retires the local endpoints and releases CDP without sending `Browser.close` to the user's Chrome. The desktop revokes tool access immediately and attempts to remove the badge before closing the socket. If the connection drops, the page removes the badge after six seconds without a refresh or when a suspended page resumes. The existing managed-browser lifecycle is independent.
+
 ### Peer reviews and native attachments
 
 The composer can request a single review of the next successful turn by the opposite CLI. Manual reviews can also reference a completed historical writing turn. A fresh process runs in a temporary directory under Plan policy. Codex uses an ephemeral read-only thread with approvals disabled. ACP must accept the configured Plan mode. The engine denies additional permission requests and releases review processes on completion. These controls do not provide an OS sandbox for third-party executables.

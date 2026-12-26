@@ -27,9 +27,15 @@ struct McpSubprocess {
 
 impl McpSubprocess {
     fn spawn(args: &[&str]) -> Self {
+        Self::spawn_with_env(args, None)
+    }
+
+    fn spawn_with_env(args: &[&str], session: Option<(String, String)>) -> Self {
         let bin = env!("CARGO_BIN_EXE_ollie-mcp");
         let mut child = Command::new(bin)
             .args(args)
+            .envs(session)
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -352,4 +358,121 @@ async fn subprocess_live_headless_browser_roundtrip() {
         !tmp.path().join("browser").join("endpoint.json").exists(),
         "endpoint.json should be removed after browser_close"
     );
+}
+
+#[tokio::test]
+async fn relay_uses_existing_tab_enforces_mode_and_revokes_on_disconnect() {
+    use ollie_browser::{BrowserConfig, BrowserManager, CdpClient};
+    use ollie_core::AgentExecutionMode;
+    use ollie_mcp::BrowserBridge;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    if ollie_browser::discover_browser(None).is_none() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let mut config = BrowserConfig::from_browser_dir(tmp.path());
+    config.headless = true;
+    let browser = BrowserManager::new(config.clone());
+    let existing = browser.clone();
+    let test = tokio::spawn(async move {
+        // A local fixture issues a synthetic HttpOnly login cookie before Ollie attaches.
+        use tokio::io::AsyncReadExt;
+        let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", web.local_addr().unwrap());
+        let site = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = web.accept().await {
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 2048];
+                    while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&chunk[..n]);
+                    }
+                    let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                    let (headers, title) = if request.starts_with("get /sign-in ") {
+                        (
+                            "Set-Cookie: fixture=example; Path=/; HttpOnly\r\n",
+                            "Existing session",
+                        )
+                    } else if request.contains("cookie: fixture=example") {
+                        ("", "Welcome back")
+                    } else {
+                        ("", "Signed out")
+                    };
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{headers}Connection: close\r\n\r\n<h1>{title}</h1>");
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let target = existing
+            .tab_new(Some(&format!("{base}/sign-in")))
+            .await
+            .unwrap();
+        existing.tab_new(None).await.unwrap();
+        let endpoint = existing.status().await.runtime.active_endpoint.unwrap();
+        let client = CdpClient::connect(&endpoint).await.unwrap();
+        config.preferred_target_id = Some(target.target_id);
+        let plan =
+            BrowserBridge::start(config.clone(), client.clone(), AgentExecutionMode::Plan).unwrap();
+        let write =
+            BrowserBridge::start(config, client.clone(), AgentExecutionMode::Supervised).unwrap();
+        let args = ["--browser-bridge", plan.address()];
+
+        // The pipe address and a different mode's credential must not grant access.
+        let mut wrong = McpSubprocess::spawn_with_env(&args, Some(write.relay_env()));
+        assert!(timeout(Duration::from_secs(5), wrong.child.wait())
+            .await
+            .is_ok());
+
+        let mut agent = McpSubprocess::spawn_with_env(&args, Some(plan.relay_env()));
+        agent
+            .send_notification("notifications/initialized", None)
+            .await;
+        let snap = agent.call_tool("browser_snapshot", json!({})).await;
+        assert!(snap["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Existing session"));
+        let denied = agent.call_tool("browser_tab_new", json!({})).await;
+        assert_eq!(denied["isError"], true);
+        drop(plan);
+        assert!(timeout(Duration::from_secs(5), agent.child.wait())
+            .await
+            .is_ok());
+        assert!(client.is_alive());
+
+        let mut agent = McpSubprocess::spawn_with_env(
+            &["--browser-bridge", write.address()],
+            Some(write.relay_env()),
+        );
+        let account = format!("{base}/account");
+        let result = agent
+            .call_tool("browser_navigate", json!({"url": account}))
+            .await;
+        assert_eq!(result["isError"], false);
+        let snap = agent.call_tool("browser_snapshot", json!({})).await;
+        assert!(snap["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Welcome back"));
+        agent.finish().await;
+        assert!(existing
+            .list_tabs()
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.url == account));
+        site.abort();
+        client.close().await;
+    });
+    let outcome = timeout(Duration::from_secs(50), test).await;
+    browser.close_browser().await.unwrap();
+    outcome.unwrap().unwrap();
 }

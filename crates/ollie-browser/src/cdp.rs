@@ -1,5 +1,6 @@
 //! Multiplexed async Chrome DevTools Protocol (CDP) client over [`crate::ws::WsStream`].
 
+use crate::chrome_indicator::Indicator;
 use crate::error::{BrowserError, BrowserResult};
 use crate::ws::{WsIncoming, WsReader, WsStream, WsWriter};
 use chrono::Utc;
@@ -64,6 +65,7 @@ impl Drop for CdpClientInner {
 #[derive(Clone)]
 pub struct CdpClient {
     inner: Arc<CdpClientInner>,
+    pub(crate) indicator: Option<Arc<Indicator>>,
 }
 
 impl CdpClient {
@@ -95,7 +97,31 @@ impl CdpClient {
         });
         *inner.reader_abort.lock() = Some(join.abort_handle());
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            indicator: None,
+        })
+    }
+
+    /// Only for the desktop's explicitly approved "current Chrome" connection.
+    /// The display worker gets a private handle without a recursive indicator.
+    pub fn with_control_indicator(mut self, locale: &str) -> Self {
+        if self.indicator.is_none() {
+            self.indicator = Some(Arc::new(Indicator::start(self.clone(), locale)));
+        }
+        self
+    }
+
+    pub fn indicate_tab(&self, id: &str) {
+        if let Some(indicator) = &self.indicator {
+            indicator.select(id);
+        }
+    }
+
+    pub fn set_indicator_locale(&self, locale: &str) {
+        if let Some(indicator) = &self.indicator {
+            indicator.language(locale);
+        }
     }
 
     /// Return the WebSocket debugger URL this client is connected to.
@@ -106,6 +132,7 @@ impl CdpClient {
     /// Return whether the underlying CDP WebSocket reader is still alive.
     pub fn is_alive(&self) -> bool {
         self.inner.alive.load(Ordering::SeqCst)
+            && !self.indicator.as_ref().is_some_and(|i| i.stopped())
     }
 
     /// Send a CDP command using the default 30s timeout.
@@ -151,6 +178,12 @@ impl CdpClient {
 
         let write_result = {
             let mut writer = self.inner.writer.lock().await;
+            if !self.is_alive() {
+                self.inner.pending.lock().remove(&id);
+                return Err(BrowserError::WebSocket(
+                    "CDP WebSocket connection is closed".into(),
+                ));
+            }
             writer.send_text(&serialized).await
         };
 
@@ -207,6 +240,18 @@ impl CdpClient {
             let mut writer = self.inner.writer.lock().await;
             let _ = writer.send_close(Some(1000), "client closing").await;
         }
+        self.disconnect();
+    }
+
+    /// Immediately revoke all shared handles, including on synchronous settings changes.
+    pub fn disconnect(&self) {
+        // Reject new tool commands synchronously. The private display worker
+        // can still remove its own badge before closing the socket.
+        if let Some(indicator) = &self.indicator {
+            indicator.stop();
+            return;
+        }
+        self.inner.alive.store(false, Ordering::SeqCst);
         if let Some(handle) = self.inner.reader_abort.lock().take() {
             handle.abort();
         }
@@ -231,10 +276,7 @@ async fn cdp_reader_loop(mut reader: WsReader, inner: Arc<CdpClientInner>) {
             }
             Ok(Some(WsIncoming::Pong(_))) => {}
             Ok(Some(WsIncoming::Close(code, close_reason))) => {
-                debug!(
-                    ?code,
-                    close_reason, "CDP peer closed WebSocket connection"
-                );
+                debug!(?code, close_reason, "CDP peer closed WebSocket connection");
                 let mut writer = inner.writer.lock().await;
                 let _ = writer.send_close(code.or(Some(1000)), "").await;
                 break "CDP peer closed connection".to_string();
@@ -357,7 +399,9 @@ pub(crate) fn parse_console_event(method: &str, params: &Value) -> Option<Consol
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let line = top_frame.and_then(|f| f.get("lineNumber")).and_then(Value::as_i64);
+            let line = top_frame
+                .and_then(|f| f.get("lineNumber"))
+                .and_then(Value::as_i64);
             let column = top_frame
                 .and_then(|f| f.get("columnNumber"))
                 .and_then(Value::as_i64);
@@ -414,10 +458,7 @@ pub(crate) fn parse_console_event(method: &str, params: &Value) -> Option<Consol
         }
         "Log.entryAdded" => {
             let entry = params.get("entry")?;
-            let raw_level = entry
-                .get("level")
-                .and_then(Value::as_str)
-                .unwrap_or("info");
+            let raw_level = entry.get("level").and_then(Value::as_str).unwrap_or("info");
             let text = entry
                 .get("text")
                 .and_then(Value::as_str)

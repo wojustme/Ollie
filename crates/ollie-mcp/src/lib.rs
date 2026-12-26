@@ -4,12 +4,14 @@
 //! enforcement, a newline-delimited JSON-RPC 2.0 stdio server supporting MCP `2024-11-05`
 //! and `2025-03-26`, the built-in `BrowserToolSuite`, and the CLI stdio server entrypoint.
 
+mod bridge;
 pub mod cli;
 pub mod protocol;
 pub mod registry;
 pub mod server;
 pub mod suites;
 
+pub use bridge::BrowserBridge;
 pub use cli::{build_registry, parse_stdio_args, run_stdio_from_args, StdioCliOptions};
 pub use protocol::{
     negotiate_protocol_version, ContentBlock, JsonRpcError, JsonRpcResponse, ToolAnnotations,

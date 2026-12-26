@@ -6,6 +6,7 @@ use crate::actions::{
     ScreenshotResult, ScrollDirection, ScrollPosition, SelectedOption, TabInfo,
 };
 use crate::cdp::{CdpClient, ConsoleMessage};
+use crate::chrome_indicator::Activity;
 use crate::error::{BrowserError, BrowserResult};
 use crate::launcher::{
     self, close_managed_browser, ensure_browser_ws_url, probe_browser_status, BrowserConfig,
@@ -16,19 +17,100 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tracing::debug;
+
+// The CDP attachment is cached, but the activity indication lasts only for
+// this use of the session (including cancellation/error paths).
+struct ToolSession {
+    id: String,
+    _activity: Option<Activity>,
+}
+
+impl std::ops::Deref for ToolSession {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.id
+    }
+}
 
 #[derive(Default)]
 struct SessionState {
     client: Option<CdpClient>,
     active_target_id: Option<String>,
-    active_session_id: Option<String>,
     attached_sessions: HashMap<String, String>,
+    pending_attach: Option<tokio::task::JoinHandle<BrowserResult<(String, String)>>>,
     refs: HashMap<String, ElementRefInfo>,
+}
+
+impl SessionState {
+    // The MCP bridge can be retired while Chrome is still attaching. Keep the
+    // request alive so close_browser can reclaim the resulting session ID.
+    async fn finish_pending_attach(&mut self) -> BrowserResult<()> {
+        if let Some(task) = &mut self.pending_attach {
+            let result = task.await;
+            self.pending_attach = None;
+            let (target, session) = result.map_err(|e| {
+                BrowserError::WebSocket(format!("Chrome attach task failed: {e}"))
+            })??;
+            self.attached_sessions.insert(target, session);
+        }
+        Ok(())
+    }
+
+    async fn attach(&mut self, client: &CdpClient, target_id: &str) -> BrowserResult<ToolSession> {
+        let id = self.session_id(client, target_id).await?;
+        Ok(ToolSession {
+            id,
+            _activity: client.indicator.as_ref().map(|i| i.begin(target_id)),
+        })
+    }
+
+    async fn session_id(&mut self, client: &CdpClient, target_id: &str) -> BrowserResult<String> {
+        self.finish_pending_attach().await?;
+        if let Some(session) = self.attached_sessions.get(target_id) {
+            return Ok(session.clone());
+        }
+        let target = target_id.to_owned();
+        let connection = client.clone();
+        self.pending_attach = Some(tokio::spawn(async move {
+            let session = attach_to_target(&connection, &target).await?;
+            Ok((target, session))
+        }));
+        self.finish_pending_attach().await?;
+        let session = self.attached_sessions[target_id].clone();
+        for method in ["Page.enable", "Runtime.enable", "Log.enable"] {
+            let _ = client.send(method, json!({}), Some(&session)).await;
+        }
+        Ok(session)
+    }
+
+    /// The user's selected tab is an exact target, never an index or prefix. Keep a
+    /// missing selection until the caller explicitly chooses or opens another tab.
+    fn target_for_action(
+        &mut self,
+        tabs: &[TabInfo],
+        config: &BrowserConfig,
+    ) -> BrowserResult<Option<String>> {
+        if let Some(id) = self.active_target_id.as_deref() {
+            if tabs.iter().any(|tab| tab.target_id == id) {
+                return Ok(Some(id.to_owned()));
+            }
+            self.attached_sessions.remove(id);
+            self.refs.clear();
+            if config.external_target_id().is_some() {
+                return Err(BrowserError::TabNotFound(
+                    "The selected Chrome tab was closed. Use browser_tabs and browser_tab_select to choose another tab.".into(),
+                ));
+            }
+            self.active_target_id = None;
+        }
+        Ok(choose_default_tab(tabs).map(|tab| tab.target_id.clone()))
+    }
 }
 
 struct BrowserManagerInner {
     config: BrowserConfig,
+    shared_client: bool,
     state: Mutex<SessionState>,
 }
 
@@ -49,7 +131,26 @@ impl BrowserManager {
         Self {
             inner: Arc::new(BrowserManagerInner {
                 config,
+                shared_client: false,
                 state: Mutex::new(SessionState::default()),
+            }),
+        }
+    }
+
+    /// Use the application's authorized connection with per-manager tab selection
+    /// and element references. Only the application may reconnect or close it.
+    pub fn from_shared_client(mut config: BrowserConfig, client: CdpClient) -> Self {
+        config.cdp_endpoint = Some(client.ws_url().to_owned());
+        let state = SessionState {
+            client: Some(client),
+            active_target_id: config.external_target_id().map(str::to_owned),
+            ..SessionState::default()
+        };
+        Self {
+            inner: Arc::new(BrowserManagerInner {
+                config,
+                shared_client: true,
+                state: Mutex::new(state),
             }),
         }
     }
@@ -66,7 +167,13 @@ impl BrowserManager {
 
     /// 1. Non-intrusive browser runtime status plus currently active tab info (if connected).
     pub async fn status(&self) -> BrowserStatusInfo {
-        let runtime = probe_browser_status(&self.inner.config).await;
+        let mut runtime = probe_browser_status(&self.inner.config).await;
+        if self.inner.shared_client {
+            // The application owns this connection. Do not send the debugging URL
+            // to the agent or report a managed profile for the user's own Chrome.
+            runtime.active_endpoint = None;
+            runtime.profile_dir.clear();
+        }
         let active_tab = {
             let guard = self.inner.state.lock().await;
             match (&guard.client, &guard.active_target_id) {
@@ -97,7 +204,8 @@ impl BrowserManager {
     /// 3. Capture a compact AXTree + live DOM snapshot of the active page, updating element refs.
     pub async fn snapshot(&self, max_elements: Option<usize>) -> BrowserResult<PageSnapshot> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) = self.ensure_active_session_locked(&mut guard).await?;
+        let (client, _target_id, session_id) =
+            self.ensure_active_session_locked(&mut guard).await?;
         let (snap, ref_map) = collect_page_snapshot(&client, &session_id, max_elements).await?;
         guard.refs = ref_map;
         Ok(snap)
@@ -106,7 +214,11 @@ impl BrowserManager {
     /// 4. Capture a viewport or full-page PNG screenshot saved under `config.screenshots_dir`.
     pub async fn screenshot(&self, full_page: bool) -> BrowserResult<ScreenshotResult> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) = self.ensure_active_session_locked(&mut guard).await?;
+        let (client, target_id, session_id) = self.ensure_active_session_locked(&mut guard).await?;
+        let _hidden = match &client.indicator {
+            Some(indicator) => Some(indicator.hide(&target_id).await?),
+            None => None,
+        };
         actions::capture_screenshot(
             &client,
             &session_id,
@@ -117,9 +229,13 @@ impl BrowserManager {
     }
 
     /// 5. Return recent captured console logs and uncaught exceptions for the active tab.
-    pub async fn console_messages(&self, limit: Option<usize>) -> BrowserResult<Vec<ConsoleMessage>> {
+    pub async fn console_messages(
+        &self,
+        limit: Option<usize>,
+    ) -> BrowserResult<Vec<ConsoleMessage>> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) = self.ensure_active_session_locked(&mut guard).await?;
+        let (client, _target_id, session_id) =
+            self.ensure_active_session_locked(&mut guard).await?;
         Ok(client.console_messages(&session_id, limit))
     }
 
@@ -191,7 +307,7 @@ impl BrowserManager {
             })?
             .to_string();
 
-        let session_id = attach_and_enable_target(&client, &target_id).await?;
+        let session_id = guard.attach(&client, &target_id).await?;
         let _ = client
             .send(
                 "Target.activateTarget",
@@ -204,11 +320,7 @@ impl BrowserManager {
             actions::wait_for_document_ready(&client, &session_id, Duration::from_secs(15)).await?;
         }
 
-        guard
-            .attached_sessions
-            .insert(target_id.clone(), session_id.clone());
         guard.active_target_id = Some(target_id.clone());
-        guard.active_session_id = Some(session_id.clone());
         guard.refs.clear();
 
         let (live_url, title) = fetch_url_and_title(&client, &session_id).await;
@@ -234,15 +346,7 @@ impl BrowserManager {
         let tabs = fetch_page_tabs(&client, guard.active_target_id.as_deref()).await?;
 
         let chosen = resolve_tab_choice(&tabs, needle)?;
-        let session_id = if let Some(existing) = guard.attached_sessions.get(&chosen.target_id) {
-            existing.clone()
-        } else {
-            let sid = attach_and_enable_target(&client, &chosen.target_id).await?;
-            guard
-                .attached_sessions
-                .insert(chosen.target_id.clone(), sid.clone());
-            sid
-        };
+        let session_id = guard.attach(&client, &chosen.target_id).await?;
 
         let _ = client
             .send(
@@ -253,7 +357,6 @@ impl BrowserManager {
             .await;
 
         guard.active_target_id = Some(chosen.target_id.clone());
-        guard.active_session_id = Some(session_id.clone());
         guard.refs.clear();
 
         let (url, title) = fetch_url_and_title(&client, &session_id).await;
@@ -287,32 +390,26 @@ impl BrowserManager {
         };
 
         client
-            .send(
-                "Target.closeTarget",
-                json!({ "targetId": close_id }),
-                None,
-            )
+            .send("Target.closeTarget", json!({ "targetId": close_id }), None)
             .await?;
 
+        if let Some(indicator) = &client.indicator {
+            indicator.closed(&close_id);
+        }
         guard.attached_sessions.remove(&close_id);
         if guard.active_target_id.as_deref() == Some(close_id.as_str()) {
-            guard.active_target_id = None;
-            guard.active_session_id = None;
             guard.refs.clear();
+            if self.inner.config.external_target_id().is_some() {
+                // Keep the closed target ID so implicit actions cannot affect another tab.
+                return Ok(());
+            }
+            guard.active_target_id = None;
 
             // Best-effort switch to another remaining page tab if one exists.
             if let Ok(remaining) = fetch_page_tabs(&client, None).await {
                 if let Some(next) = choose_default_tab(&remaining) {
-                    if let Ok(sid) = if let Some(existing) = guard.attached_sessions.get(&next.target_id) {
-                        Ok(existing.clone())
-                    } else {
-                        attach_and_enable_target(&client, &next.target_id).await
-                    } {
-                        guard
-                            .attached_sessions
-                            .insert(next.target_id.clone(), sid.clone());
+                    if guard.attach(&client, &next.target_id).await.is_ok() {
                         guard.active_target_id = Some(next.target_id.clone());
-                        guard.active_session_id = Some(sid);
                     }
                 }
             }
@@ -325,24 +422,40 @@ impl BrowserManager {
     ///
     /// Returns `Ok(true)` if a managed browser was closed, or `Ok(false)` if none was running
     /// or if connected to an external `cdp_endpoint` (which is only disconnected, not killed).
+    /// A shared connection stays open and only this manager's target sessions detach.
     pub async fn close_browser(&self) -> BrowserResult<bool> {
         let mut guard = self.inner.state.lock().await;
+        if self.inner.shared_client {
+            guard.active_target_id = self.inner.config.external_target_id().map(str::to_owned);
+            guard.refs.clear();
+            let _ = guard.finish_pending_attach().await;
+            if let Some(client) = guard.client.clone() {
+                while let Some(target) = guard.attached_sessions.keys().next().cloned() {
+                    let session_id = &guard.attached_sessions[&target];
+                    // Chrome may have already detached a tab that was closed manually.
+                    let _ = client
+                        .send_with_timeout(
+                            "Target.detachFromTarget",
+                            json!({ "sessionId": session_id }),
+                            None,
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                    client.clear_console_messages(session_id);
+                    guard.attached_sessions.remove(&target);
+                }
+            }
+            return Ok(false);
+        }
         if let Some(client) = guard.client.take() {
             client.close().await;
         }
         guard.active_target_id = None;
-        guard.active_session_id = None;
+        guard.pending_attach = None;
         guard.attached_sessions.clear();
         guard.refs.clear();
 
-        if self
-            .inner
-            .config
-            .cdp_endpoint
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty())
-        {
+        if self.inner.config.external_endpoint().is_some() {
             return Ok(false);
         }
 
@@ -357,28 +470,33 @@ impl BrowserManager {
         double_click: bool,
     ) -> BrowserResult<()> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) = self.ensure_active_session_locked(&mut guard).await?;
-        actions::click_element(&client, &session_id, &guard.refs, &target, button, double_click)
-            .await
+        let (client, _target_id, session_id) =
+            self.ensure_active_session_locked(&mut guard).await?;
+        actions::click_element(
+            &client,
+            &session_id,
+            &guard.refs,
+            &target,
+            button,
+            double_click,
+        )
+        .await
     }
 
     /// 12. Focus a form input/textarea/contenteditable element, clear existing text,
     ///     insert new text (including Unicode/CJK), and optionally press Enter.
-    pub async fn fill(
-        &self,
-        target: ElementTarget,
-        text: &str,
-        submit: bool,
-    ) -> BrowserResult<()> {
+    pub async fn fill(&self, target: ElementTarget, text: &str, submit: bool) -> BrowserResult<()> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) = self.ensure_active_session_locked(&mut guard).await?;
+        let (client, _target_id, session_id) =
+            self.ensure_active_session_locked(&mut guard).await?;
         actions::fill_element(&client, &session_id, &guard.refs, &target, text, submit).await
     }
 
     /// 13. Send a keyboard key or modifier chord (e.g. `"Enter"`, `"Escape"`, `"Control+a"`).
     pub async fn press_key(&self, key: &str) -> BrowserResult<()> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) = self.ensure_active_session_locked(&mut guard).await?;
+        let (client, _target_id, session_id) =
+            self.ensure_active_session_locked(&mut guard).await?;
         actions::press_key(&client, &session_id, key).await
     }
 
@@ -389,7 +507,8 @@ impl BrowserManager {
         value_or_label: &str,
     ) -> BrowserResult<SelectedOption> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) = self.ensure_active_session_locked(&mut guard).await?;
+        let (client, _target_id, session_id) =
+            self.ensure_active_session_locked(&mut guard).await?;
         actions::select_option(&client, &session_id, &guard.refs, &target, value_or_label).await
     }
 
@@ -401,7 +520,8 @@ impl BrowserManager {
         target: Option<ElementTarget>,
     ) -> BrowserResult<ScrollPosition> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) = self.ensure_active_session_locked(&mut guard).await?;
+        let (client, _target_id, session_id) =
+            self.ensure_active_session_locked(&mut guard).await?;
         actions::scroll_page(
             &client,
             &session_id,
@@ -421,14 +541,16 @@ impl BrowserManager {
         timeout_ms: Option<u64>,
     ) -> BrowserResult<()> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) = self.ensure_active_session_locked(&mut guard).await?;
+        let (client, _target_id, session_id) =
+            self.ensure_active_session_locked(&mut guard).await?;
         actions::wait_for(&client, &session_id, text, selector, timeout_ms).await
     }
 
     /// 17. Evaluate a JavaScript expression in the active tab context and return the JSON result.
     pub async fn evaluate_js(&self, expression: &str) -> BrowserResult<Value> {
         let mut guard = self.inner.state.lock().await;
-        let (client, _target_id, session_id) = self.ensure_active_session_locked(&mut guard).await?;
+        let (client, _target_id, session_id) =
+            self.ensure_active_session_locked(&mut guard).await?;
         actions::evaluate_js(&client, &session_id, expression).await
     }
 
@@ -437,15 +559,19 @@ impl BrowserManager {
             if client.is_alive() {
                 return Ok(client.clone());
             }
-            debug!("Previous CDP client is no longer alive; reconnecting");
+        }
+        if self.inner.shared_client {
+            return Err(BrowserError::WebSocket(
+                "Chrome disconnected. Reconnect to Chrome in Ollie.".into(),
+            ));
         }
 
         let ws_url = ensure_browser_ws_url(&self.inner.config).await?;
         let client = CdpClient::connect(&ws_url).await?;
 
         guard.client = Some(client.clone());
-        guard.active_target_id = None;
-        guard.active_session_id = None;
+        guard.active_target_id = self.inner.config.external_target_id().map(str::to_owned);
+        guard.pending_attach = None;
         guard.attached_sessions.clear();
         guard.refs.clear();
 
@@ -455,28 +581,13 @@ impl BrowserManager {
     async fn ensure_active_session_locked(
         &self,
         guard: &mut SessionState,
-    ) -> BrowserResult<(CdpClient, String, String)> {
+    ) -> BrowserResult<(CdpClient, String, ToolSession)> {
         let client = self.ensure_connected_locked(guard).await?;
 
         let tabs = fetch_page_tabs(&client, guard.active_target_id.as_deref()).await?;
 
-        // Reuse existing attached session if the target is still open.
-        if let (Some(target_id), Some(session_id)) = (
-            guard.active_target_id.clone(),
-            guard.active_session_id.clone(),
-        ) {
-            if tabs.iter().any(|t| t.target_id == target_id) {
-                return Ok((client, target_id, session_id));
-            }
-            debug!(%target_id, "Previously active tab was closed externally; selecting another tab");
-            guard.attached_sessions.remove(&target_id);
-            guard.active_target_id = None;
-            guard.active_session_id = None;
-            guard.refs.clear();
-        }
-
-        let target_id = if let Some(chosen) = choose_default_tab(&tabs) {
-            chosen.target_id.clone()
+        let target_id = if let Some(id) = guard.target_for_action(&tabs, &self.inner.config)? {
+            id
         } else {
             let created = client
                 .send("Target.createTarget", json!({ "url": "about:blank" }), None)
@@ -491,24 +602,14 @@ impl BrowserManager {
                 .to_string()
         };
 
-        let session_id = if let Some(existing) = guard.attached_sessions.get(&target_id) {
-            existing.clone()
-        } else {
-            let sid = attach_and_enable_target(&client, &target_id).await?;
-            guard
-                .attached_sessions
-                .insert(target_id.clone(), sid.clone());
-            sid
-        };
-
+        let session_id = guard.attach(&client, &target_id).await?;
         guard.active_target_id = Some(target_id.clone());
-        guard.active_session_id = Some(session_id.clone());
 
         Ok((client, target_id, session_id))
     }
 }
 
-async fn attach_and_enable_target(client: &CdpClient, target_id: &str) -> BrowserResult<String> {
+pub(crate) async fn attach_to_target(client: &CdpClient, target_id: &str) -> BrowserResult<String> {
     let attached = client
         .send(
             "Target.attachToTarget",
@@ -529,16 +630,11 @@ async fn attach_and_enable_target(client: &CdpClient, target_id: &str) -> Browse
         })?
         .to_string();
 
-    let _ = client.send("Page.enable", json!({}), Some(&session_id)).await;
-    let _ = client
-        .send("Runtime.enable", json!({}), Some(&session_id))
-        .await;
-    let _ = client.send("Log.enable", json!({}), Some(&session_id)).await;
-
     Ok(session_id)
 }
 
-async fn fetch_page_tabs(
+/// List page targets without attaching to, activating, or changing any tab.
+pub async fn fetch_page_tabs(
     client: &CdpClient,
     active_target_id: Option<&str>,
 ) -> BrowserResult<Vec<TabInfo>> {
@@ -583,7 +679,8 @@ async fn fetch_page_tabs(
     Ok(tabs)
 }
 
-fn is_internal_browser_url(url: &str) -> bool {
+/// Identify browser UI pages and extension pages that are not regular content.
+pub fn is_internal_browser_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
     lower.starts_with("chrome://")
         || lower.starts_with("edge://")
@@ -605,10 +702,7 @@ pub(crate) fn choose_default_tab(tabs: &[TabInfo]) -> Option<&TabInfo> {
     }) {
         return Some(content_tab);
     }
-    if let Some(blank_tab) = tabs
-        .iter()
-        .find(|t| !is_internal_browser_url(&t.url))
-    {
+    if let Some(blank_tab) = tabs.iter().find(|t| !is_internal_browser_url(&t.url)) {
         return Some(blank_tab);
     }
     tabs.first()
@@ -711,6 +805,175 @@ pub async fn shutdown_managed_if_headless(browser_dir: &std::path::Path) -> Brow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_selected_target_never_falls_back_to_a_prefix_or_index() {
+        let tabs = vec![TabInfo {
+            target_id: "0abcdef".into(),
+            title: "Other tab".into(),
+            url: "https://example.com".into(),
+            active: false,
+        }];
+        let mut config = BrowserConfig::from_browser_dir("unused");
+        config.cdp_endpoint = Some("ws://127.0.0.1:9222/devtools/browser".into());
+        config.preferred_target_id = Some("0".into());
+        let mut state = SessionState {
+            active_target_id: config.external_target_id().map(str::to_owned),
+            ..SessionState::default()
+        };
+        for available in [tabs.as_slice(), &[], tabs.as_slice()] {
+            assert!(matches!(
+                state.target_for_action(available, &config),
+                Err(BrowserError::TabNotFound(_))
+            ));
+        }
+
+        config.preferred_target_id = None;
+        assert_eq!(
+            state.target_for_action(&tabs, &config).unwrap().as_deref(),
+            Some("0abcdef")
+        );
+    }
+
+    async fn check_shared_snapshot_refs(first: &BrowserManager, second: &BrowserManager) {
+        async fn click_ref(manager: &BrowserManager) -> BrowserResult<()> {
+            manager
+                .click(ElementTarget::Ref("e1".into()), MouseButton::Left, false)
+                .await
+        }
+        async fn expect_stale(manager: &BrowserManager) {
+            assert!(matches!(
+                click_ref(manager).await,
+                Err(BrowserError::ElementNotFound(_))
+            ));
+        }
+
+        // The managers are attached to the same document. Their short refs
+        // must never resolve through another manager's snapshot.
+        first
+            .evaluate_js("document.body.innerHTML = '<button id=action>First</button>'")
+            .await
+            .unwrap();
+        first.snapshot(None).await.unwrap();
+        expect_stale(second).await;
+        second.snapshot(None).await.unwrap();
+        expect_stale(first).await;
+        click_ref(second).await.unwrap();
+
+        // Simulate navigation outside the second manager. Both the short ID and
+        // the CSS selector exist on the new page but name a different action.
+        first
+            .navigate(NavigateTarget::Url(
+                "data:text/html,%3Cbutton%20id=action%3ESecond%3C/button%3E".into(),
+            ))
+            .await
+            .unwrap();
+        expect_stale(second).await;
+        first.snapshot(None).await.unwrap();
+        expect_stale(second).await;
+        click_ref(first).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_client_isolates_tab_selection_and_survives_manager_close() {
+        if crate::discover_browser(None).is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = BrowserConfig::from_browser_dir(dir.path());
+        config.headless = true;
+        let endpoint = ensure_browser_ws_url(&config).await.unwrap();
+        // Run assertions in a separate task so cleanup still happens after a panic.
+        let result = tokio::spawn(async move {
+            let client = CdpClient::connect(&endpoint).await.unwrap();
+            let new_tab = || async {
+                client
+                    .send("Target.createTarget", json!({ "url": "about:blank" }), None)
+                    .await
+                    .unwrap()["targetId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            let first_id = new_tab().await;
+            let second_id = new_tab().await;
+            config.preferred_target_id = Some(first_id.clone());
+            let first = BrowserManager::from_shared_client(config.clone(), client.clone());
+            config.preferred_target_id = Some(second_id.clone());
+            let second = BrowserManager::from_shared_client(config, client.clone());
+            assert!(first.status().await.runtime.active_endpoint.is_none());
+
+            // Retiring a bridge may cancel a tool at the first await in attach.
+            {
+                let mut guard = first.inner.state.lock().await;
+                tokio::select! {
+                    biased;
+                    _ = guard.attach(&client, &first_id) => panic!("unexpected synchronous attach"),
+                    _ = std::future::ready(()) => {}
+                }
+                assert!(guard.pending_attach.is_some());
+            }
+            first.close_browser().await.unwrap();
+            let info = client
+                .send(
+                    "Target.getTargetInfo",
+                    json!({ "targetId": first_id }),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(info["targetInfo"]["attached"], false);
+
+            for (manager, id, title) in [(&first, &first_id, "A"), (&second, &second_id, "B")] {
+                let active = manager
+                    .list_tabs()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|t| t.active)
+                    .unwrap();
+                assert_eq!(&active.target_id, id);
+                manager
+                    .evaluate_js(&format!("document.title = '{title}'"))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(first.evaluate_js("document.title").await.unwrap(), "A");
+            assert!(!first.close_browser().await.unwrap());
+            assert_eq!(second.evaluate_js("document.title").await.unwrap(), "B");
+            first.tab_select(&second_id).await.unwrap();
+            assert_eq!(first.evaluate_js("document.title").await.unwrap(), "B");
+            second.tab_close(None).await.unwrap();
+            // Chrome acknowledges closeTarget before the tab disappears from getTargets.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let tabs = first.list_tabs().await.unwrap();
+                    if !tabs.iter().any(|tab| tab.target_id == second_id) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            for manager in [&first, &second] {
+                assert!(matches!(
+                    manager.evaluate_js("document.title").await,
+                    Err(BrowserError::TabNotFound(_))
+                ));
+            }
+            second.tab_select(&first_id).await.unwrap();
+            assert_eq!(second.evaluate_js("document.title").await.unwrap(), "A");
+            first.tab_select(&first_id).await.unwrap();
+            check_shared_snapshot_refs(&first, &second).await;
+            client.close().await;
+            assert!(first.list_tabs().await.is_err());
+            assert!(second.list_tabs().await.is_err());
+        })
+        .await;
+        close_managed_browser(dir.path()).await.unwrap();
+        result.unwrap();
+    }
 
     #[test]
     fn choose_default_tab_prefers_user_content_over_internal_browser_pages() {

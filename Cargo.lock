@@ -2508,6 +2508,7 @@ dependencies = [
  "ollie-agents",
  "ollie-browser",
  "ollie-core",
+ "ollie-mcp",
  "ollie-storage",
  "ollie-workspace",
  "parking_lot",
@@ -2515,6 +2516,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "which",
  "windows-sys 0.59.0",
 ]

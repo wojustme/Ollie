@@ -215,6 +215,7 @@ pub fn build_registry(opts: &StdioCliOptions) -> Result<ToolRegistry, String> {
         headless: opts.headless,
         binary_path: opts.browser_binary.clone(),
         cdp_endpoint: opts.cdp_endpoint.clone(),
+        preferred_target_id: None,
         viewport_width: opts.viewport_width,
         viewport_height: opts.viewport_height,
     };
@@ -234,6 +235,12 @@ pub fn build_registry(opts: &StdioCliOptions) -> Result<ToolRegistry, String> {
 /// Writes diagnostics solely to `stderr` and returns a process exit code (`0` on clean EOF).
 pub fn run_stdio_from_args(args: &[String]) -> i32 {
     init_stderr_tracing();
+
+    if let [flag, address] = args {
+        if flag == "--browser-bridge" {
+            return crate::bridge::run_stdio_relay(address);
+        }
+    }
 
     let opts = match parse_stdio_args(args) {
         Ok(o) => o,

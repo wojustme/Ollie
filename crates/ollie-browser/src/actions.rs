@@ -1228,19 +1228,23 @@ fn build_element_lookup_js(
                     "Element ref must not be empty".into(),
                 ));
             }
-            let fallback_selector = refs.get(&norm).map(|info| info.selector.as_str());
+            let snapshot_id = refs
+                .get(&norm)
+                .map(|info| info.snapshot_id)
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| {
+                    BrowserError::ElementNotFound(format!(
+                        "Unknown ref '{norm}'. Call browser_snapshot again."
+                    ))
+                })?;
             let ref_json = serde_json::to_string(&norm)?;
-            let fallback_json = serde_json::to_string(&fallback_selector)?;
+            // A new document or another manager's snapshot can reuse e1, e2, ...
+            // and the same CSS selectors for unrelated elements. Never guess.
             Ok(format!(
                 r#"(() => {{
-  const refId = {ref_json};
-  const fallback = {fallback_json};
   const map = window.__ollieRefs;
-  if (map && map[refId] && map[refId].isConnected) return map[refId];
-  if (fallback) {{
-    try {{ return document.querySelector(fallback); }} catch (_) {{}}
-  }}
-  return null;
+  const el = map && map.snapshotId === '{snapshot_id}' && map[{ref_json}];
+  return el && el.isConnected && el.ownerDocument === document ? el : null;
 }})()"#
             ))
         }
@@ -1271,7 +1275,10 @@ pub(crate) fn normalize_ref_id(raw: &str) -> String {
 
 fn describe_target(target: &ElementTarget) -> String {
     match target {
-        ElementTarget::Ref(r) => format!("ref '{}'", normalize_ref_id(r)),
+        ElementTarget::Ref(r) => format!(
+            "ref '{}'. Call browser_snapshot again.",
+            normalize_ref_id(r)
+        ),
         ElementTarget::Selector(s) => format!("selector '{s}'"),
     }
 }

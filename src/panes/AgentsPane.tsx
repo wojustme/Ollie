@@ -60,6 +60,7 @@ import {
 } from "../utils/agents";
 import { AgentIcon } from "../components/AgentBadge";
 import { Select } from "../components/Select";
+import { CurrentChrome, useCurrentChrome } from "./CurrentChrome";
 
 type PaneMode = "cli" | "mcp";
 type DetailSubTab = "overview" | "models" | "accounts";
@@ -218,6 +219,7 @@ export const AgentsPane: React.FC = () => {
     }),
     [settings.browserUse]
   );
+  const chrome = useCurrentChrome(paneMode === "mcp" && browserUse.enabled);
   const [browserAdvancedOpen, setBrowserAdvancedOpen] = useState(false);
   const [viewportWidthDraft, setViewportWidthDraft] = useState(
     String(browserUse.viewportWidth)
@@ -990,8 +992,11 @@ export const AgentsPane: React.FC = () => {
                 </button>
               </div>
 
+              <CurrentChrome enabled={browserUse.enabled} session={chrome} />
+
               {/* Live Browser Doctor Status Banner */}
               <div
+                hidden={chrome.overridesSettings}
                 className={`browser-doctor-banner${
                   !browserStatus
                     ? " neutral"
@@ -1152,7 +1157,7 @@ export const AgentsPane: React.FC = () => {
               </div>
 
               {/* Window Mode Selector */}
-              <div className="field-group">
+              <div className="field-group" hidden={chrome.overridesSettings}>
                 <span className="field-label" style={{ fontSize: 12.5 }}>
                   {t("browserWindowModeLabel")}
                 </span>
@@ -1210,7 +1215,7 @@ export const AgentsPane: React.FC = () => {
               </div>
 
               {/* Collapsible Advanced Settings */}
-              <div className="browser-advanced-section">
+              <div className="browser-advanced-section" hidden={chrome.overridesSettings}>
                 <button
                   type="button"
                   className="browser-advanced-toggle"

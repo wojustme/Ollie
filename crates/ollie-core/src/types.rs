@@ -666,6 +666,32 @@ pub struct BrowserDoctorStatus {
     pub error: Option<String>,
 }
 
+/// Ephemeral picker data. Never include Chrome connection details in AppSettings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChromeTab {
+    pub target_id: String,
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChromeConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Lost,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentChromeStatus {
+    pub state: ChromeConnectionState,
+    pub tabs: Vec<ChromeTab>,
+    pub selected_target_id: Option<String>,
+}
+
 /// Per-agent user overrides stored inside `AppSettings.agent_overrides`.
 ///
 /// Supports enabling/hiding builtin agents in pickers, overriding the CLI executable path

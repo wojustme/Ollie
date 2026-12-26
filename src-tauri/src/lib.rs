@@ -194,6 +194,10 @@ pub fn run() {
             commands::agents::delete_custom_agent,
             commands::agents::probe_browser_doctor,
             commands::agents::close_managed_browser,
+            commands::agents::connect_current_chrome,
+            commands::agents::current_chrome_status,
+            commands::agents::select_chrome_tab,
+            commands::agents::disconnect_current_chrome,
             // BYOS Accounts & Keychain
             commands::accounts::create_account,
             commands::accounts::update_account,

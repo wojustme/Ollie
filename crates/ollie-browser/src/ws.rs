@@ -201,9 +201,7 @@ pub async fn http_get_bytes(
 
         let status = parsed.status_code;
         if !(200..300).contains(&status) {
-            return Err(BrowserError::Http(format!(
-                "HTTP GET {normalized_path} returned status {status}"
-            )));
+            return Err(BrowserError::HttpStatus { path: normalized_path, status });
         }
 
         let raw_body = &buf[body_offset..];

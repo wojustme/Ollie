@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 use tracing::debug;
+use uuid::Uuid;
 
 /// Default maximum number of interactive element references included in a single snapshot.
 pub const DEFAULT_MAX_SNAPSHOT_ELEMENTS: usize = 200;
@@ -17,6 +18,9 @@ pub const MAX_SNAPSHOT_TREE_BYTES: usize = 16 * 1024;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ElementRefInfo {
+    /// Local lookup guard. A different agent can snapshot the same document.
+    #[serde(skip)]
+    pub(crate) snapshot_id: Uuid,
     pub r#ref: String,
     pub role: String,
     pub name: String,
@@ -88,7 +92,8 @@ pub async fn collect_page_snapshot(
         .unwrap_or(DEFAULT_MAX_SNAPSHOT_ELEMENTS)
         .clamp(1, 1000);
 
-    let expression = build_dom_collector_js(limit);
+    let snapshot_id = Uuid::new_v4();
+    let expression = build_dom_collector_js(limit, snapshot_id);
     let eval_res = client
         .send(
             "Runtime.evaluate",
@@ -137,7 +142,11 @@ pub async fn collect_page_snapshot(
     let ref_map: HashMap<String, ElementRefInfo> = raw
         .elements
         .iter()
-        .map(|el| (el.r#ref.clone(), el.clone()))
+        .map(|el| {
+            let mut reference = el.clone();
+            reference.snapshot_id = snapshot_id;
+            (el.r#ref.clone(), reference)
+        })
         .collect();
 
     let snapshot = build_page_snapshot(raw);
@@ -383,11 +392,12 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn build_dom_collector_js(max_elements: usize) -> String {
+fn build_dom_collector_js(max_elements: usize, snapshot_id: Uuid) -> String {
     format!(
         r#"(() => {{
   const MAX_ELEMENTS = {max_elements};
   const refs = Object.create(null);
+  refs.snapshotId = '{snapshot_id}';
   try {{
     Object.defineProperty(window, '__ollieRefs', {{
       value: refs,
@@ -772,6 +782,7 @@ mod tests {
 
     fn sample_element(ref_id: &str, role: &str, name: &str) -> ElementRefInfo {
         ElementRefInfo {
+            snapshot_id: Uuid::nil(),
             r#ref: ref_id.to_string(),
             role: role.to_string(),
             name: name.to_string(),

@@ -7,6 +7,8 @@
 
 pub mod actions;
 pub mod cdp;
+mod chrome_indicator;
+mod current_chrome;
 pub mod discovery;
 pub mod error;
 pub mod launcher;
@@ -19,6 +21,7 @@ pub use actions::{
     ScreenshotResult, ScrollDirection, ScrollPosition, SelectedOption, TabInfo,
 };
 pub use cdp::{CdpClient, CdpEvent, ConsoleMessage};
+pub use current_chrome::discover_current_chrome;
 pub use discovery::{discover_browser, discover_custom_browser, DiscoveredBrowser};
 pub use error::{BrowserError, BrowserResult};
 pub use launcher::{

@@ -101,6 +101,14 @@ For standalone direct chats (`ThreadRecord.projectId === null`):
 - `delete_custom_agent(agentId: string) -> void`
 - `probe_browser_doctor() -> BrowserDoctorStatus`
 - `close_managed_browser() -> BrowserDoctorStatus`
+- `connect_current_chrome() -> CurrentChromeStatus`
+- `current_chrome_status() -> CurrentChromeStatus`
+- `select_chrome_tab(targetId: string) -> CurrentChromeStatus`
+- `disconnect_current_chrome() -> CurrentChromeStatus`
+
+`CurrentChromeStatus` contains `state` (`disconnected`, `connecting`, `connected`, or `lost`), `tabs` (an array of `{ targetId, title, url }`), and `selectedTargetId` (string or null). The picker omits browser UI pages and strips credentials, queries and fragments from URLs. It refreshes the target list on demand without launching or activating Chrome. A selected ID that disappears from the list means the user should choose another tab.
+
+Connecting waits for Chrome approval and a successful target query. Disconnecting also cancels a pending request. A lost connection suspends the built-in browser tools until the user reconnects or disconnects. Connection details and tab choices live only in the desktop process. These commands leave the existing `AppSettings.browserUse` values intact.
 
 `BrowserDoctorStatus` reports local Chromium discovery and managed CDP runtime status:
 - `installed: boolean`

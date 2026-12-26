@@ -366,6 +366,12 @@ export interface BrowserUseSettings {
   viewportHeight: number;
 }
 
+export interface CurrentChromeStatus {
+  state: "disconnected" | "connecting" | "connected" | "lost";
+  tabs: { targetId: string; title: string; url: string }[];
+  selectedTargetId: string | null;
+}
+
 export interface McpServerConfig {
   id: string;
   name: string;

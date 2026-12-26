@@ -30,6 +30,10 @@ pub struct BrowserConfig {
     pub headless: bool,
     pub binary_path: Option<PathBuf>,
     pub cdp_endpoint: Option<String>,
+    /// Exact initial Chrome target for an external connection. Never fall back to a
+    /// different tab when a selected target disappears.
+    #[serde(default)]
+    pub preferred_target_id: Option<String>,
     pub viewport_width: u32,
     pub viewport_height: u32,
 }
@@ -45,6 +49,7 @@ impl BrowserConfig {
             headless: false,
             binary_path: None,
             cdp_endpoint: None,
+            preferred_target_id: None,
             viewport_width: 1280,
             viewport_height: 800,
         }
@@ -53,6 +58,21 @@ impl BrowserConfig {
     /// Path to the persisted managed endpoint metadata (`<browser_dir>/endpoint.json`).
     pub fn endpoint_state_path(&self) -> PathBuf {
         endpoint_state_path(&self.browser_dir)
+    }
+
+    pub(crate) fn external_endpoint(&self) -> Option<&str> {
+        self.cdp_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn external_target_id(&self) -> Option<&str> {
+        self.external_endpoint()?;
+        self.preferred_target_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -256,12 +276,7 @@ pub async fn probe_browser_status(config: &BrowserConfig) -> BrowserRuntimeStatu
         error: discovery_error,
     };
 
-    if let Some(external_ep) = config
-        .cdp_endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(external_ep) = config.external_endpoint() {
         match resolve_cdp_ws_url(external_ep, Duration::from_secs(2)).await {
             Ok(ws_url) => {
                 status.active_endpoint = Some(ws_url);
@@ -342,12 +357,7 @@ pub async fn shutdown_if_headless(browser_dir: &Path) -> BrowserResult<bool> {
 /// Return a live CDP WebSocket URL for `config`, reusing an existing compatible managed browser
 /// or launching a new managed browser instance as needed.
 pub async fn ensure_browser_ws_url(config: &BrowserConfig) -> BrowserResult<String> {
-    if let Some(external_ep) = config
-        .cdp_endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(external_ep) = config.external_endpoint() {
         return resolve_cdp_ws_url(external_ep, Duration::from_secs(5)).await;
     }
 

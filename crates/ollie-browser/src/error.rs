@@ -20,6 +20,9 @@ pub enum BrowserError {
     #[error("HTTP request failed: {0}")]
     Http(String),
 
+    #[error("HTTP GET {path} returned status {status}")]
+    HttpStatus { path: String, status: u16 },
+
     #[error("WebSocket error: {0}")]
     WebSocket(String),
 

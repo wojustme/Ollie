@@ -1318,3 +1318,22 @@ test("lazy draft send preserves prompt and attachments on createThread or sendMe
     }
   }
 });
+
+test("Chrome preview cancels pending connections and keeps tab selection out of settings", async () => {
+  const { settings } = await previewBackend.bootstrapState();
+  const managed = await previewBackend.probeBrowserDoctor();
+  const pending = previewBackend.connectCurrentChrome();
+  assert.equal((await previewBackend.currentChromeStatus()).state, "connecting");
+  await previewBackend.disconnectCurrentChrome();
+  const connected = await previewBackend.connectCurrentChrome();
+  await pending;
+  assert.equal(connected.state, "connected");
+  const second = connected.tabs.find((tab) => tab.targetId !== connected.selectedTargetId);
+  await previewBackend.selectChromeTab(second.targetId);
+  await assert.rejects(previewBackend.selectChromeTab("closed-tab"));
+  assert.equal((await previewBackend.currentChromeStatus()).selectedTargetId, second.targetId);
+  const disconnected = await previewBackend.disconnectCurrentChrome();
+  assert.deepEqual(disconnected, { state: "disconnected", tabs: [], selectedTargetId: null });
+  assert.deepEqual((await previewBackend.bootstrapState()).settings, settings);
+  assert.deepEqual(await previewBackend.probeBrowserDoctor(), managed);
+});

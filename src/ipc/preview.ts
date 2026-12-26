@@ -12,6 +12,7 @@ import type {
   CreateAccountInput,
   CreateProjectInput,
   CreateThreadInput,
+  CurrentChromeStatus,
   CustomAgentConfig,
   EngineEvent,
   KeepAwakeMode,
@@ -1268,6 +1269,9 @@ function createInitialDb(): PreviewDb {
 }
 
 const db = createInitialDb();
+let previewChrome: CurrentChromeStatus = {
+  state: "disconnected", tabs: [], selectedTargetId: null,
+};
 
 function clone<T>(val: T): T {
   return structuredClone(val);
@@ -1306,6 +1310,9 @@ export const previewBackend = {
 
   async updateSettings(settings: AppSettings): Promise<AppSettings> {
     db.settings = clone(settings);
+    if (settings.browserUse?.enabled === false) {
+      await previewBackend.disconnectCurrentChrome();
+    }
     emit({ type: "settings_updated", settings: clone(db.settings) });
     return clone(db.settings);
   },
@@ -2105,6 +2112,40 @@ export const previewBackend = {
         ? (customCdp ?? db.browserStatus.activeEndpoint)
         : customCdp,
     });
+  },
+
+  async connectCurrentChrome(): Promise<CurrentChromeStatus> {
+    if (db.settings.browserUse?.enabled === false) throw new Error("Browser-Use is disabled");
+    const pending: CurrentChromeStatus = { state: "connecting", tabs: [], selectedTargetId: null };
+    previewChrome = pending;
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    if (previewChrome === pending) {
+      previewChrome = {
+        state: "connected",
+        tabs: [
+          { targetId: "docs", title: "Chrome DevTools", url: "https://developer.chrome.com/docs/devtools/" },
+          { targetId: "local", title: "Ollie", url: "http://localhost:1420/" },
+          { targetId: "github", title: "Pull requests · Ollie", url: "https://github.com/ollie/desktop/pulls" },
+        ],
+        selectedTargetId: "docs",
+      };
+    }
+    return clone(previewChrome);
+  },
+
+  async currentChromeStatus(): Promise<CurrentChromeStatus> {
+    return clone(previewChrome);
+  },
+
+  async selectChromeTab(targetId: string): Promise<CurrentChromeStatus> {
+    if (!previewChrome.tabs.some((t) => t.targetId === targetId)) throw new Error("Tab unavailable");
+    previewChrome.selectedTargetId = targetId;
+    return clone(previewChrome);
+  },
+
+  async disconnectCurrentChrome(): Promise<CurrentChromeStatus> {
+    previewChrome = { state: "disconnected", tabs: [], selectedTargetId: null };
+    return clone(previewChrome);
   },
 
   async closeManagedBrowser(): Promise<BrowserDoctorStatus> {

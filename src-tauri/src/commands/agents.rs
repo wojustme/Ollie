@@ -2,7 +2,9 @@
 
 use crate::commands::err_to_string;
 use crate::engine::OllieEngine;
-use ollie_core::{AgentDoctorItem, AgentModelDescriptor, BrowserDoctorStatus, CustomAgentConfig};
+use ollie_core::{
+    AgentDoctorItem, AgentModelDescriptor, BrowserDoctorStatus, CurrentChromeStatus, CustomAgentConfig,
+};
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::State;
@@ -73,4 +75,31 @@ pub async fn close_managed_browser(
     engine: State<'_, Arc<OllieEngine>>,
 ) -> Result<BrowserDoctorStatus, String> {
     engine.close_managed_browser().await.map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn connect_current_chrome(
+    engine: State<'_, Arc<OllieEngine>>,
+) -> Result<CurrentChromeStatus, String> {
+    engine.connect_current_chrome().await.map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn current_chrome_status(
+    engine: State<'_, Arc<OllieEngine>>,
+) -> Result<CurrentChromeStatus, String> {
+    engine.current_chrome_status().await.map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn select_chrome_tab(
+    engine: State<'_, Arc<OllieEngine>>,
+    target_id: String,
+) -> Result<CurrentChromeStatus, String> {
+    engine.select_chrome_tab(target_id).await.map_err(err_to_string)
+}
+
+#[tauri::command]
+pub fn disconnect_current_chrome(engine: State<'_, Arc<OllieEngine>>) -> CurrentChromeStatus {
+    engine.disconnect_current_chrome()
 }

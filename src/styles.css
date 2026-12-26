@@ -4395,6 +4395,90 @@ pre,
   line-height: 1.45;
 }
 
+.mcp-section-card > [hidden] {
+  display: none;
+}
+
+.current-chrome {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--accent-border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-elevated) 66%, var(--accent-soft));
+}
+
+.chrome-header,
+.chrome-actions,
+.chrome-address,
+.chrome-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.chrome-header {
+  gap: 12px;
+}
+
+.chrome-info {
+  display: grid;
+  flex: 1 1 300px;
+  min-width: 0;
+  gap: 4px;
+  color: var(--accent);
+}
+
+.chrome-actions {
+  margin-left: auto;
+}
+
+.chrome-picker .ui-select-trigger {
+  flex: 1 1 220px;
+}
+
+.chrome-tab-host {
+  max-width: 45%;
+  flex-shrink: 0;
+  margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+}
+
+.chrome-setup {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.chrome-address code {
+  background: var(--bg-muted);
+  padding: 4px 7px;
+  border-radius: 5px;
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+
+.chrome-warning {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--status-warn);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.chrome-warning svg {
+  flex-shrink: 0;
+  align-self: center;
+}
+
 .browser-doctor-banner {
   display: flex;
   align-items: flex-start;

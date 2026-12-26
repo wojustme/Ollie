@@ -15,6 +15,7 @@ import type {
   CreateAccountInput,
   CreateProjectInput,
   CreateThreadInput,
+  CurrentChromeStatus,
   CustomAgentConfig,
   EngineEvent,
   KeepAwakeMode,
@@ -315,6 +316,26 @@ export async function deleteCustomAgent(agentId: string): Promise<void> {
 export async function probeBrowserDoctor(): Promise<BrowserDoctorStatus> {
   if (!isTauriRuntime()) return previewBackend.probeBrowserDoctor();
   return invoke<BrowserDoctorStatus>("probe_browser_doctor");
+}
+
+export async function connectCurrentChrome(): Promise<CurrentChromeStatus> {
+  if (!isTauriRuntime()) return previewBackend.connectCurrentChrome();
+  return invoke<CurrentChromeStatus>("connect_current_chrome");
+}
+
+export async function currentChromeStatus(): Promise<CurrentChromeStatus> {
+  if (!isTauriRuntime()) return previewBackend.currentChromeStatus();
+  return invoke<CurrentChromeStatus>("current_chrome_status");
+}
+
+export async function selectChromeTab(targetId: string): Promise<CurrentChromeStatus> {
+  if (!isTauriRuntime()) return previewBackend.selectChromeTab(targetId);
+  return invoke<CurrentChromeStatus>("select_chrome_tab", { targetId });
+}
+
+export async function disconnectCurrentChrome(): Promise<CurrentChromeStatus> {
+  if (!isTauriRuntime()) return previewBackend.disconnectCurrentChrome();
+  return invoke<CurrentChromeStatus>("disconnect_current_chrome");
 }
 
 export async function closeManagedBrowser(): Promise<BrowserDoctorStatus> {

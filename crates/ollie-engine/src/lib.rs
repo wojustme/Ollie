@@ -3,6 +3,7 @@
 //! Fail-Closed `PermissionGate` / `QuestionGate`, Keep-Awake, OS notifications, and System Tray.
 
 mod attachments;
+mod chrome;
 mod collaboration;
 mod events;
 mod fork;
@@ -83,6 +84,7 @@ pub struct OllieEngine {
     paths: OlliePaths,
     store: Arc<OllieStore>,
     agents: Arc<AgentRuntime>,
+    chrome: Mutex<chrome::ChromeSession>,
     keep_awake: Arc<KeepAwakeController>,
     bridge: Arc<dyn HostBridge>,
     scheduler: Arc<scheduler::TurnScheduler>,
@@ -110,6 +112,7 @@ impl OllieEngine {
             paths,
             store,
             agents,
+            chrome: Mutex::default(),
             keep_awake,
             bridge,
             scheduler,
@@ -229,6 +232,11 @@ impl OllieEngine {
 
     pub fn update_settings(&self, settings: AppSettings) -> OllieResult<AppSettings> {
         let saved = self.store.save_settings(&settings)?;
+        if !saved.browser_use.enabled {
+            self.disconnect_current_chrome();
+        } else {
+            self.chrome.lock().set_indicator_locale(&saved.locale);
+        }
         self.scheduler.set_mode(saved.performance_mode);
         self.agents
             .set_agent_overrides(saved.agent_overrides.clone());
@@ -687,6 +695,7 @@ impl OllieEngine {
     pub async fn shutdown(&self) {
         info!("shutting down OllieEngine");
         self.mark_quitting();
+        self.disconnect_current_chrome();
         self.scheduler.shutdown();
 
         let thread_ids: Vec<String> = self.running_turns.lock().keys().cloned().collect();

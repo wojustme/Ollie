@@ -1321,3 +1321,99 @@ for line in sys.stdin:
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn current_chrome_can_cancel_pending_approval_and_respects_disabled_setting() {
+    use ollie_core::ChromeConnectionState as State;
+    let (_tmp, engine, _) = make_test_engine();
+    let pending = engine.connect_chrome_with(std::future::pending());
+    tokio::pin!(pending);
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("discovery should be pending"),
+        _ = tokio::task::yield_now() => (),
+    }
+    assert_eq!(
+        engine.current_chrome_status().await.unwrap().state,
+        State::Connecting
+    );
+    assert!(engine
+        .resolve_turn_mcp_servers(AgentExecutionMode::Plan)
+        .is_empty());
+    engine.disconnect_current_chrome();
+    assert!(matches!(pending.await, Err(OllieError::Cancelled(_))));
+    assert_eq!(
+        engine.current_chrome_status().await.unwrap().state,
+        State::Disconnected
+    );
+
+    let mut settings = engine.store.get_settings().unwrap();
+    settings.browser_use.enabled = false;
+    engine.update_settings(settings).unwrap();
+    let attempt = engine
+        .connect_chrome_with(async { panic!("must not discover Chrome") })
+        .await;
+    assert!(matches!(attempt, Err(OllieError::Config(_))));
+}
+
+#[tokio::test]
+async fn current_chrome_uses_live_targets_without_overwriting_manual_settings() {
+    use ollie_browser::{BrowserConfig, BrowserManager};
+    use ollie_core::ChromeConnectionState as State;
+    if ollie_browser::discover_browser(None).is_none() {
+        return;
+    }
+    let (tmp, engine, _) = make_test_engine();
+    let mut settings = engine.store.get_settings().unwrap();
+    settings.browser_use.cdp_endpoint = Some("http://127.0.0.1:9333".into());
+    engine.update_settings(settings.clone()).unwrap();
+    let mut config = BrowserConfig::from_browser_dir(tmp.path().join("test-chrome"));
+    config.headless = true;
+    let browser = BrowserManager::new(config);
+    let first = browser.tab_new(None).await.unwrap().target_id;
+    let second = browser.tab_new(None).await.unwrap().target_id;
+    let endpoint = browser.status().await.runtime.active_endpoint.unwrap();
+    let app = engine.clone();
+    let check = tokio::spawn(async move {
+        let connected = app
+            .connect_chrome_with(async { Ok(endpoint) })
+            .await
+            .unwrap();
+        assert_eq!(connected.state, State::Connected);
+        assert!(connected.tabs.iter().any(|t| t.target_id == first));
+        assert!(app.select_chrome_tab("bogus".into()).await.is_err());
+        app.select_chrome_tab(first).await.unwrap();
+        let resolve = |mode| app.resolve_turn_mcp_servers(mode).remove(0);
+        let plan = resolve(AgentExecutionMode::Plan);
+        assert_eq!(plan.args[1], "--browser-bridge");
+        assert_ne!(resolve(AgentExecutionMode::Supervised).args, plan.args);
+        assert_eq!(resolve(AgentExecutionMode::Plan).args, plan.args);
+        let selected = app.select_chrome_tab(second.clone()).await.unwrap();
+        assert_eq!(selected.selected_target_id, Some(second));
+        assert_ne!(resolve(AgentExecutionMode::Plan).args, plan.args);
+        assert_eq!(
+            app.store.get_settings().unwrap().browser_use,
+            settings.browser_use
+        );
+        app.disconnect_current_chrome();
+        assert!(resolve(AgentExecutionMode::Plan)
+            .args
+            .iter()
+            .any(|s| s == "http://127.0.0.1:9333"));
+    })
+    .await;
+    let still_running = browser.list_tabs().await.unwrap().len() >= 2;
+    let endpoint = browser.status().await.runtime.active_endpoint.unwrap();
+    let reconnected = engine.connect_chrome_with(async { Ok(endpoint) }).await;
+    browser.close_browser().await.unwrap();
+    check.unwrap();
+    assert!(still_running);
+    reconnected.unwrap();
+    assert_eq!(
+        engine.current_chrome_status().await.unwrap().state,
+        State::Lost
+    );
+    assert!(engine
+        .resolve_turn_mcp_servers(AgentExecutionMode::Auto)
+        .is_empty());
+}
