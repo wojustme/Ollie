@@ -406,7 +406,8 @@ async fn relay_uses_existing_tab_enforces_mode_and_revokes_on_disconnect() {
                     } else {
                         ("", "Signed out")
                     };
-                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{headers}Connection: close\r\n\r\n<h1>{title}</h1>");
+                    let body = format!("<h1>{title}</h1>");
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     let _ = stream.write_all(response.as_bytes()).await;
                 });
             }
@@ -415,6 +416,16 @@ async fn relay_uses_existing_tab_enforces_mode_and_revokes_on_disconnect() {
             .tab_new(Some(&format!("{base}/sign-in")))
             .await
             .unwrap();
+        // The initial about:blank can be ready before the sign-in response arrives.
+        if let Err(err) = existing
+            .wait_for(Some("Existing session"), Some("h1"), Some(10_000))
+            .await
+        {
+            panic!(
+                "fixture sign-in page not ready: {err}, tabs: {:?}",
+                existing.list_tabs().await
+            );
+        }
         existing.tab_new(None).await.unwrap();
         let endpoint = existing.status().await.runtime.active_endpoint.unwrap();
         let client = CdpClient::connect(&endpoint).await.unwrap();
@@ -436,10 +447,14 @@ async fn relay_uses_existing_tab_enforces_mode_and_revokes_on_disconnect() {
             .send_notification("notifications/initialized", None)
             .await;
         let snap = agent.call_tool("browser_snapshot", json!({})).await;
-        assert!(snap["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Existing session"));
+        assert_eq!(snap["isError"], false, "sign-in snapshot failed: {snap}");
+        assert!(
+            snap["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Existing session"),
+            "expected the existing sign-in tab: {snap}"
+        );
         let denied = agent.call_tool("browser_tab_new", json!({})).await;
         assert_eq!(denied["isError"], true);
         drop(plan);
@@ -456,12 +471,23 @@ async fn relay_uses_existing_tab_enforces_mode_and_revokes_on_disconnect() {
         let result = agent
             .call_tool("browser_navigate", json!({"url": account}))
             .await;
-        assert_eq!(result["isError"], false);
+        assert_eq!(result["isError"], false, "navigation failed: {result}");
+        let ready = agent
+            .call_tool(
+                "browser_wait_for",
+                json!({"text": "Welcome back", "selector": "h1", "timeout_ms": 10000}),
+            )
+            .await;
+        assert_eq!(ready["isError"], false, "account page not ready: {ready}");
         let snap = agent.call_tool("browser_snapshot", json!({})).await;
-        assert!(snap["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Welcome back"));
+        assert_eq!(snap["isError"], false, "account snapshot failed: {snap}");
+        assert!(
+            snap["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Welcome back"),
+            "expected the authenticated account: {snap}"
+        );
         agent.finish().await;
         assert!(existing
             .list_tabs()
