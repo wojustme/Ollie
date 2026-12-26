@@ -124,7 +124,7 @@ impl OllieStore {
     }
 
     pub fn list_snapshot_seqs(&self, thread_id: &str) -> OllieResult<Vec<i64>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt=conn.prepare_cached(
             "SELECT seq FROM turns WHERE thread_id=?1 AND pre_snapshot_ref IS NOT NULL AND post_snapshot_ref IS NOT NULL ORDER BY seq"
         ).map_err(storage_err)?;
@@ -147,7 +147,7 @@ impl OllieStore {
         before_seq: Option<i64>,
         limit: usize,
     ) -> OllieResult<Vec<TurnRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt=conn.prepare_cached(
             "SELECT turn_id, thread_id, seq, agent_id, model_id, reasoning_effort, execution_mode,
                     prompt, attachments_json, steering_notes_json, assistant_text, reasoning_text,
@@ -176,14 +176,21 @@ impl OllieStore {
         thread_id: &str,
         seq: i64,
     ) -> OllieResult<Option<(Option<String>, Option<String>)>> {
-        self.conn.lock().query_row("SELECT pre_snapshot_ref,post_snapshot_ref FROM turns WHERE thread_id=?1 AND seq=?2",
-            params![thread_id,seq],|r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(storage_err)
+        let conn = self.read_conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT pre_snapshot_ref,post_snapshot_ref FROM turns WHERE thread_id=?1 AND seq=?2",
+            )
+            .map_err(storage_err)?;
+        stmt.query_row(params![thread_id, seq], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(storage_err)
     }
 
     /// No tool payloads, reasoning or large assistant bodies are decoded for cold history.
     pub fn cold_history(&self, thread_id: &str, through: i64, after: i64) -> OllieResult<String> {
-        let conn = self.conn.lock();
-        let mut stmt=conn.prepare(
+        let conn = self.read_conn();
+        let mut stmt=conn.prepare_cached(
           "SELECT seq, substr(prompt,1,120), substr(assistant_text,1,180),
                   CASE WHEN json_valid(footprint_json) THEN substr(json_extract(footprint_json,'$.filesModified'),1,240) END
            FROM turns WHERE thread_id=?1 AND seq<=?2 AND seq>?3 ORDER BY seq DESC LIMIT 32"
@@ -209,8 +216,8 @@ impl OllieStore {
         thread_id: &str,
         through: i64,
     ) -> OllieResult<Vec<(i64, Vec<String>)>> {
-        let conn = self.conn.lock();
-        let mut stmt=conn.prepare("SELECT seq,steering_notes_json FROM turns WHERE thread_id=?1 AND seq<=?2 AND steering_notes_json!='[]' ORDER BY seq").map_err(storage_err)?;
+        let conn = self.read_conn();
+        let mut stmt=conn.prepare_cached("SELECT seq,steering_notes_json FROM turns WHERE thread_id=?1 AND seq<=?2 AND steering_notes_json!='[]' ORDER BY seq").map_err(storage_err)?;
         let mut notes = Vec::new();
         let mut rows = stmt
             .query(params![thread_id, through])

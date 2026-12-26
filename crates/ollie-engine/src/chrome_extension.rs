@@ -1772,6 +1772,11 @@ impl ExtensionBridgeServer {
                 .tempdir_in("/tmp")?;
             let path = directory.path().join("bridge.sock");
             let listener = tokio::net::UnixListener::bind(&path)?;
+            sweep_stale_extension_bridge_dirs(
+                Path::new("/tmp"),
+                directory.path(),
+                STALE_BRIDGE_MISSING_SOCK_GRACE,
+            );
             (directory, path.to_string_lossy().into_owned(), listener)
         };
 
@@ -1875,6 +1880,95 @@ impl Drop for ExtensionBridgeServer {
             .is_some_and(|d| d.auth_token == self.auth_token && d.address == self.address);
         if owned {
             let _ = fs::remove_file(&self.descriptor_path);
+        }
+    }
+}
+
+#[cfg(unix)]
+const STALE_BRIDGE_MISSING_SOCK_GRACE: Duration = Duration::from_secs(10);
+
+/// Best-effort cleanup of stale `ollie-ext-*` Unix socket directories left behind by
+/// crashed or SIGKILLed Ollie processes. Never follows symlinks and never removes
+/// directories owned by an active listener or the newly created `keep_dir`.
+#[cfg(unix)]
+fn sweep_stale_extension_bridge_dirs(
+    base_dir: &Path,
+    keep_dir: &Path,
+    missing_sock_grace: Duration,
+) {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream;
+    use std::time::SystemTime;
+
+    let keep_name = keep_dir.file_name();
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("ollie-ext-") {
+            continue;
+        }
+        if keep_name == Some(name.as_os_str()) {
+            continue;
+        }
+
+        let dir_path = entry.path();
+        if dir_path == keep_dir {
+            continue;
+        }
+
+        // Never follow symlinks: symlink_metadata returns is_dir() == false for symlinks.
+        let Ok(dir_meta) = fs::symlink_metadata(&dir_path) else {
+            continue;
+        };
+        if !dir_meta.file_type().is_dir() {
+            continue;
+        }
+
+        let sock_path = dir_path.join("bridge.sock");
+        match fs::symlink_metadata(&sock_path) {
+            Ok(sock_meta) => {
+                if sock_meta.file_type().is_symlink() || !sock_meta.file_type().is_socket() {
+                    continue;
+                }
+                match UnixStream::connect(&sock_path) {
+                    Ok(stream) => {
+                        // Active listener owned by a concurrently running Ollie instance.
+                        drop(stream);
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        let _ = fs::remove_file(&sock_path);
+                        let _ = fs::remove_dir(&dir_path);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // Avoid racing with another instance between tempdir creation and bind().
+                let old_enough = if missing_sock_grace.is_zero() {
+                    true
+                } else {
+                    dir_meta
+                        .modified()
+                        .ok()
+                        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+                        .is_some_and(|age| age >= missing_sock_grace)
+                };
+                if old_enough {
+                    let _ = fs::remove_dir(&dir_path);
+                }
+            }
+            Err(_) => {}
         }
     }
 }
@@ -3724,5 +3818,89 @@ mod tests {
         ext_task.abort();
         relay_task.abort();
         engine.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_stale_extension_bridge_dirs_preserves_live_instances_and_symlinks() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        let base = tempfile::Builder::new()
+            .prefix("ollie-sweep-test-")
+            .tempdir_in("/tmp")
+            .unwrap();
+
+        // 1. Newly created directory (`keep_dir`) must be preserved even if empty.
+        let keep_dir = base.path().join("ollie-ext-current");
+        fs::create_dir(&keep_dir).unwrap();
+
+        // 2. Active listener owned by another Ollie instance must be preserved.
+        let active_dir = base.path().join("ollie-ext-active");
+        fs::create_dir(&active_dir).unwrap();
+        let active_sock = active_dir.join("bridge.sock");
+        let _active_listener = UnixListener::bind(&active_sock).unwrap();
+
+        // 3. Stale directory with a dead socket (listener dropped, file left behind) must be swept.
+        let stale_dir = base.path().join("ollie-ext-stale");
+        fs::create_dir(&stale_dir).unwrap();
+        let stale_sock = stale_dir.join("bridge.sock");
+        {
+            let _dead_listener = UnixListener::bind(&stale_sock).unwrap();
+        }
+        assert!(stale_sock.exists());
+
+        // 4. Empty directory without bridge.sock: respected during grace period, swept once expired.
+        let empty_dir = base.path().join("ollie-ext-empty");
+        fs::create_dir(&empty_dir).unwrap();
+
+        // 5. Symlink named `ollie-ext-*` must never be touched or followed.
+        let symlink_target = base.path().join("real-target-dir");
+        fs::create_dir(&symlink_target).unwrap();
+        let symlink_entry = base.path().join("ollie-ext-symlink");
+        symlink(&symlink_target, &symlink_entry).unwrap();
+
+        // 6. Directory whose `bridge.sock` is a symlink must never be touched.
+        let sock_symlink_dir = base.path().join("ollie-ext-sock-symlink");
+        fs::create_dir(&sock_symlink_dir).unwrap();
+        let sentinel_file = base.path().join("sentinel.txt");
+        fs::write(&sentinel_file, b"keep").unwrap();
+        symlink(&sentinel_file, sock_symlink_dir.join("bridge.sock")).unwrap();
+
+        // 7. Unrelated directory must remain untouched.
+        let unrelated_dir = base.path().join("other-temp-dir");
+        fs::create_dir(&unrelated_dir).unwrap();
+
+        // First sweep with a 60s grace period for missing sockets: stale socket dir is removed,
+        // while fresh empty_dir (simulating concurrent startup race) is preserved.
+        sweep_stale_extension_bridge_dirs(base.path(), &keep_dir, Duration::from_secs(60));
+
+        assert!(!stale_dir.exists(), "stale socket dir should be removed");
+        assert!(keep_dir.is_dir(), "keep_dir must be preserved");
+        assert!(active_dir.is_dir(), "active listener dir must be preserved");
+        assert!(active_sock.exists(), "active socket must be preserved");
+        assert!(
+            empty_dir.is_dir(),
+            "fresh empty dir within grace window must be preserved"
+        );
+        assert!(symlink_entry.symlink_metadata().is_ok());
+        assert!(symlink_target.is_dir());
+        assert!(sock_symlink_dir.is_dir());
+        assert!(sentinel_file.is_file());
+        assert!(unrelated_dir.is_dir());
+
+        // Second sweep with zero grace period: empty dir without bridge.sock is now swept,
+        // while live listener, keep_dir, symlinks, and unrelated dir remain untouched.
+        sweep_stale_extension_bridge_dirs(base.path(), &keep_dir, Duration::ZERO);
+
+        assert!(!empty_dir.exists(), "aged empty dir should be removed");
+        assert!(keep_dir.is_dir());
+        assert!(active_dir.is_dir());
+        assert!(active_sock.exists());
+        assert!(symlink_entry.symlink_metadata().is_ok());
+        assert!(symlink_target.is_dir());
+        assert!(sock_symlink_dir.is_dir());
+        assert!(sentinel_file.is_file());
+        assert!(unrelated_dir.is_dir());
     }
 }

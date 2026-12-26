@@ -64,16 +64,38 @@ def migrate(db):
     # Use real migrations, including their version markers and FTS5 definition.
     source = SCHEMA.read_text(encoding="utf-8")
     ddl = dict(re.findall(r'const (SCHEMA_V\d+_SQL): &str = r#"(.*?)"#;', source, re.S))
-    migrations = re.findall(r'\((\d+), "([^"]+)", (SCHEMA_V\d+_SQL)\)', source)
+    migrations = re.findall(
+        r'\((\d+),\s*"([^"]+)",\s*(SCHEMA_V\d+_SQL),\s*(true|false)\)', source
+    )
     if not migrations or len(ddl) != len(migrations):
         raise RuntimeError("Check schema.rs migration definitions before generating data")
     db.execute("PRAGMA foreign_keys = ON")
     db.execute("PRAGMA journal_mode = WAL")
     db.execute("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, "
                "name TEXT NOT NULL, applied_at TEXT NOT NULL)")
-    for version, name, key in migrations:
-        db.executescript(ddl[key])
-        db.execute("INSERT INTO schema_migrations VALUES (?, ?, ?)", (version, name, timestamp(0)))
+    db.commit()
+    for version, name, key, disable_fk in migrations:
+        disable = disable_fk == "true"
+        if disable:
+            db.commit()
+            db.execute("PRAGMA foreign_keys = OFF")
+        try:
+            db.executescript(ddl[key])
+            if disable:
+                violations = db.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise RuntimeError(
+                        f"Migration v{version} ({name}) failed foreign_key_check: {violations}"
+                    )
+            db.execute(
+                "INSERT INTO schema_migrations VALUES (?, ?, ?)",
+                (int(version), name, timestamp(0)),
+            )
+            db.commit()
+        finally:
+            if disable:
+                db.commit()
+                db.execute("PRAGMA foreign_keys = ON")
 
 
 def conversation(db, project, repo, thread, title, pinned):

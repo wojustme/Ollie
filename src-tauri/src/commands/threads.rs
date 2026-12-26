@@ -58,7 +58,11 @@ pub async fn list_turns(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
 ) -> Result<Vec<TurnRecord>, String> {
-    engine.list_turns(&thread_id).map_err(err_to_string)
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.list_turns(&thread_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err_to_string)
 }
 
 #[tauri::command]
@@ -66,7 +70,11 @@ pub async fn list_snapshot_seqs(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
 ) -> Result<Vec<i64>, String> {
-    engine.list_snapshot_seqs(&thread_id).map_err(err_to_string)
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.list_snapshot_seqs(&thread_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err_to_string)
 }
 
 #[tauri::command]
@@ -187,5 +195,9 @@ pub async fn search_threads(
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<SearchHit>, String> {
-    engine.search_threads(&query, limit).map_err(err_to_string)
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.search_threads(&query, limit))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err_to_string)
 }

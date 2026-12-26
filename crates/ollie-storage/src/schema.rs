@@ -182,9 +182,25 @@ pub fn apply_pragmas(conn: &Connection) -> OllieResult<()> {
         PRAGMA busy_timeout = 5000;
         PRAGMA temp_store = MEMORY;
         PRAGMA cache_size = -16000;
+        PRAGMA journal_size_limit = 4194304;
+        PRAGMA mmap_size = 67108864;
         ",
     )
     .map_err(|e| OllieError::Storage(format!("failed to apply SQLite pragmas: {e}")))
+}
+
+/// Configure pragmas on a dedicated read-only WAL reader connection.
+pub fn apply_read_pragmas(conn: &Connection) -> OllieResult<()> {
+    conn.execute_batch(
+        "
+        PRAGMA busy_timeout = 5000;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -8000;
+        PRAGMA mmap_size = 67108864;
+        PRAGMA query_only = ON;
+        ",
+    )
+    .map_err(|e| OllieError::Storage(format!("failed to apply SQLite read pragmas: {e}")))
 }
 
 /// Detect a pre-v1.0 incompatible database file (e.g., an existing DB that already has

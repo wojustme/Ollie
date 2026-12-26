@@ -1,7 +1,9 @@
 //! Thread-safe embedded SQLite store (`OllieStore`) with WAL mode, transactional CRUD,
 //! FTS5 full-text search with safe query sanitization + LIKE fallback, and SHA-256 attachment staging.
 
-use crate::schema::{apply_pragmas, is_incompatible_legacy_db, run_migrations};
+use crate::schema::{
+    apply_pragmas, apply_read_pragmas, is_incompatible_legacy_db, run_migrations,
+};
 use ollie_core::{
     new_id, now_rfc3339, AgentExecutionMode, AgentProtocolKind, AppSettings,
     ApprovalDecision, ApprovalRequest, ApprovalStatus, AttachmentRef, ByosAccount,
@@ -11,8 +13,8 @@ use ollie_core::{
     ThreadStatus, TokenUsage, ToolCallRecord, TurnArtifactFootprint, TurnRecord, TurnStatus,
     UpdateProjectInput, UpdateThreadInput, WorktreePolicy,
 };
-use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use parking_lot::{Mutex, MutexGuard};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,8 +42,12 @@ pub struct ThreadRuntimeUpdate {
     pub title: Option<String>,
 }
 
-/// Thread-safe embedded SQLite storage engine backed by a single-writer `parking_lot::Mutex`.
+/// Thread-safe embedded SQLite storage engine backed by a single-writer `parking_lot::Mutex`
+/// and, for file-backed databases, a dedicated read-only WAL reader connection.
 pub struct OllieStore {
+    // Declared before `conn` so the read-only handle closes first on drop,
+    // allowing the writer connection to checkpoint and clean up WAL sidecars.
+    read_conn: Option<Mutex<Connection>>,
     conn: Mutex<Connection>,
 }
 
@@ -70,8 +76,20 @@ impl OllieStore {
         }
         apply_pragmas(&conn)?;
         run_migrations(&mut conn)?;
+        let read_conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| {
+            OllieError::Storage(format!(
+                "failed to open read-only database {:?}: {e}",
+                path
+            ))
+        })?;
+        apply_read_pragmas(&read_conn)?;
         debug!(?path, "opened OllieStore SQLite database");
         Ok(Self {
+            read_conn: Some(Mutex::new(read_conn)),
             conn: Mutex::new(conn),
         })
     }
@@ -83,8 +101,15 @@ impl OllieStore {
         apply_pragmas(&conn)?;
         run_migrations(&mut conn)?;
         Ok(Self {
+            read_conn: None,
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Acquire the dedicated read-only WAL connection when available (file-backed DBs),
+    /// falling back to the primary connection for in-memory databases.
+    pub(crate) fn read_conn(&self) -> MutexGuard<'_, Connection> {
+        self.read_conn.as_ref().unwrap_or(&self.conn).lock()
     }
 
     // -------------------------------------------------------------------------
@@ -201,9 +226,9 @@ impl OllieStore {
     }
 
     pub fn list_projects(&self) -> OllieResult<Vec<ProjectRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT project_id, name, repo_root_path, is_git_repo, default_branch,
                         default_agent_id, default_model_id, default_execution_mode, max_execution_mode,
                         worktree_policy, system_prompt, created_at, updated_at,
@@ -444,28 +469,51 @@ impl OllieStore {
         project_id: Option<&str>,
         include_archived: bool,
     ) -> OllieResult<Vec<ThreadRecord>> {
-        let conn = self.conn.lock();
-        let mut sql = String::from(
-            "SELECT thread_id, project_id, title, status, active_agent_id, active_model_id,
-                    reasoning_effort, execution_mode, native_session_id, native_session_agent_id,
-                    history_epoch, pinned, archived, worktree_path, worktree_branch,
-                    total_input_tokens, total_output_tokens, created_at, updated_at,
-                    inference_speed
-             FROM threads WHERE 1=1",
-        );
+        let conn = self.read_conn();
+        let sql = match (project_id.is_some(), include_archived) {
+            (true, true) => {
+                "SELECT thread_id, project_id, title, status, active_agent_id, active_model_id,
+                        reasoning_effort, execution_mode, native_session_id, native_session_agent_id,
+                        history_epoch, pinned, archived, worktree_path, worktree_branch,
+                        total_input_tokens, total_output_tokens, created_at, updated_at,
+                        inference_speed
+                 FROM threads
+                 WHERE project_id = ?1
+                 ORDER BY pinned DESC, updated_at DESC, created_at DESC"
+            }
+            (true, false) => {
+                "SELECT thread_id, project_id, title, status, active_agent_id, active_model_id,
+                        reasoning_effort, execution_mode, native_session_id, native_session_agent_id,
+                        history_epoch, pinned, archived, worktree_path, worktree_branch,
+                        total_input_tokens, total_output_tokens, created_at, updated_at,
+                        inference_speed
+                 FROM threads
+                 WHERE project_id = ?1 AND archived = 0
+                 ORDER BY pinned DESC, updated_at DESC, created_at DESC"
+            }
+            (false, true) => {
+                "SELECT thread_id, project_id, title, status, active_agent_id, active_model_id,
+                        reasoning_effort, execution_mode, native_session_id, native_session_agent_id,
+                        history_epoch, pinned, archived, worktree_path, worktree_branch,
+                        total_input_tokens, total_output_tokens, created_at, updated_at,
+                        inference_speed
+                 FROM threads
+                 ORDER BY pinned DESC, updated_at DESC, created_at DESC"
+            }
+            (false, false) => {
+                "SELECT thread_id, project_id, title, status, active_agent_id, active_model_id,
+                        reasoning_effort, execution_mode, native_session_id, native_session_agent_id,
+                        history_epoch, pinned, archived, worktree_path, worktree_branch,
+                        total_input_tokens, total_output_tokens, created_at, updated_at,
+                        inference_speed
+                 FROM threads
+                 WHERE archived = 0
+                 ORDER BY pinned DESC, updated_at DESC, created_at DESC"
+            }
+        };
 
-        let mut bind_params: Vec<String> = Vec::new();
-        if let Some(pid) = project_id {
-            sql.push_str(" AND project_id = ?1");
-            bind_params.push(pid.to_string());
-        }
-        if !include_archived {
-            sql.push_str(" AND archived = 0");
-        }
-        sql.push_str(" ORDER BY pinned DESC, updated_at DESC, created_at DESC");
-
-        let mut stmt = conn.prepare(&sql).map_err(storage_err)?;
-        let rows = if let Some(pid) = bind_params.first() {
+        let mut stmt = conn.prepare_cached(sql).map_err(storage_err)?;
+        let rows = if let Some(pid) = project_id {
             stmt.query_map(params![pid], map_thread_row)
                 .map_err(storage_err)?
                 .collect::<Result<Vec<_>, _>>()
@@ -816,7 +864,7 @@ impl OllieStore {
     }
 
     pub fn list_turns(&self, thread_id: &str) -> OllieResult<Vec<TurnRecord>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         list_turns_tx(&conn, thread_id)
     }
 
@@ -1543,7 +1591,7 @@ impl OllieStore {
             return Ok(Vec::new());
         }
         let max_hits = limit.clamp(1, 200);
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
 
         let mut results: Vec<SearchHit> = Vec::new();
         let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
@@ -1551,7 +1599,7 @@ impl OllieStore {
         // Primary path: FTS5 MATCH with sanitized tokens (never throws syntax errors on punctuation).
         if let Some(fts_query) = sanitize_fts_query(trimmed) {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT s.thread_id,
                             t.title,
                             s.project_id,
@@ -1609,60 +1657,66 @@ impl OllieStore {
             }
         }
 
-        // Secondary path: LIKE fallback for CJK substrings, symbols, or partial matches
-        // when FTS5 produced fewer than `max_hits` hits.
-        if results.len() < max_hits {
+        // Secondary path: LIKE fallback only when FTS5 produced no hits (e.g. mid-word
+        // substrings) OR the query contains CJK/non-ASCII/punctuation characters that
+        // FTS5 `unicode61` prefix matching cannot reliably match.
+        // Avoids full-table `turns` scans when FTS5 already matched standard ASCII queries.
+        if results.len() < max_hits
+            && (results.is_empty() || query_requires_like_fallback(trimmed))
+        {
             let remaining = (max_hits - results.len()) as i64;
             let like_pattern = format!("%{}%", escape_like_pattern(trimmed));
 
             // Match turns first (most specific context).
-            let mut turn_stmt = conn
-                .prepare(
-                    "SELECT tu.thread_id, t.title, t.project_id, tu.turn_id, tu.seq,
-                            tu.prompt, tu.assistant_text, t.updated_at
-                     FROM turns tu
-                     INNER JOIN threads t ON t.thread_id = tu.thread_id
-                     WHERE tu.prompt LIKE ?1 ESCAPE '\\'
-                        OR tu.assistant_text LIKE ?1 ESCAPE '\\'
-                        OR tu.steering_notes_json LIKE ?1 ESCAPE '\\'
-                     ORDER BY t.updated_at DESC, tu.seq DESC
-                     LIMIT ?2",
-                )
-                .map_err(storage_err)?;
+            {
+                let mut turn_stmt = conn
+                    .prepare_cached(
+                        "SELECT tu.thread_id, t.title, t.project_id, tu.turn_id, tu.seq,
+                                tu.prompt, tu.assistant_text, t.updated_at
+                         FROM turns tu
+                         INNER JOIN threads t ON t.thread_id = tu.thread_id
+                         WHERE tu.prompt LIKE ?1 ESCAPE '\\'
+                            OR tu.assistant_text LIKE ?1 ESCAPE '\\'
+                            OR tu.steering_notes_json LIKE ?1 ESCAPE '\\'
+                         ORDER BY t.updated_at DESC, tu.seq DESC
+                         LIMIT ?2",
+                    )
+                    .map_err(storage_err)?;
 
-            let turn_rows = turn_stmt
-                .query_map(params![like_pattern, remaining * 2], |row| {
-                    let thread_id: String = row.get(0)?;
-                    let thread_title: String = row.get(1)?;
-                    let project_id: Option<String> = row
-                        .get::<_, Option<String>>(2)?
-                        .filter(|s| !s.is_empty());
-                    let turn_id: String = row.get(3)?;
-                    let turn_seq: i64 = row.get(4)?;
-                    let prompt: String = row.get(5)?;
-                    let assistant_text: String = row.get(6)?;
-                    let updated_at: String = row.get(7)?;
-                    let snippet = extract_like_snippet(&prompt, &assistant_text, trimmed);
-                    Ok(SearchHit {
-                        thread_id,
-                        thread_title,
-                        project_id,
-                        turn_id: Some(turn_id),
-                        turn_seq: Some(turn_seq),
-                        snippet,
-                        updated_at,
+                let turn_rows = turn_stmt
+                    .query_map(params![like_pattern, remaining * 2], |row| {
+                        let thread_id: String = row.get(0)?;
+                        let thread_title: String = row.get(1)?;
+                        let project_id: Option<String> = row
+                            .get::<_, Option<String>>(2)?
+                            .filter(|s| !s.is_empty());
+                        let turn_id: String = row.get(3)?;
+                        let turn_seq: i64 = row.get(4)?;
+                        let prompt: String = row.get(5)?;
+                        let assistant_text: String = row.get(6)?;
+                        let updated_at: String = row.get(7)?;
+                        let snippet = extract_like_snippet(&prompt, &assistant_text, trimmed);
+                        Ok(SearchHit {
+                            thread_id,
+                            thread_title,
+                            project_id,
+                            turn_id: Some(turn_id),
+                            turn_seq: Some(turn_seq),
+                            snippet,
+                            updated_at,
+                        })
                     })
-                })
-                .map_err(storage_err)?;
+                    .map_err(storage_err)?;
 
-            for hit in turn_rows {
-                if results.len() >= max_hits {
-                    break;
-                }
-                let hit = hit.map_err(storage_err)?;
-                let key = (hit.thread_id.clone(), hit.turn_id.clone());
-                if seen.insert(key) {
-                    results.push(hit);
+                for hit in turn_rows {
+                    if results.len() >= max_hits {
+                        break;
+                    }
+                    let hit = hit.map_err(storage_err)?;
+                    let key = (hit.thread_id.clone(), hit.turn_id.clone());
+                    if seen.insert(key) {
+                        results.push(hit);
+                    }
                 }
             }
 
@@ -1670,7 +1724,7 @@ impl OllieStore {
             if results.len() < max_hits {
                 let remaining = (max_hits - results.len()) as i64;
                 let mut thread_stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT thread_id, title, project_id, updated_at
                          FROM threads
                          WHERE title LIKE ?1 ESCAPE '\\'
@@ -1934,7 +1988,7 @@ fn insert_turn_tx(tx: &Transaction<'_>, turn: &TurnRecord) -> OllieResult<()> {
 
 fn list_turns_tx(conn: &Connection, thread_id: &str) -> OllieResult<Vec<TurnRecord>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT turn_id, thread_id, seq, agent_id, model_id, reasoning_effort, execution_mode,
                     prompt, attachments_json, steering_notes_json, assistant_text, reasoning_text,
                     tool_calls_json, plan_items_json, status, error_message, pre_snapshot_ref,
@@ -2049,6 +2103,15 @@ pub fn sanitize_fts_query(raw: &str) -> Option<String> {
         .map(|t| format!("\"{}\"*", t.replace('"', "")))
         .collect();
     Some(quoted.join(" "))
+}
+
+/// Returns `true` when `trimmed` contains characters (such as CJK, non-ASCII letters,
+/// or punctuation/symbols) that FTS5 `unicode61` prefix matching cannot reliably match
+/// as substrings, meaning a `LIKE` fallback scan may still surface additional hits.
+fn query_requires_like_fallback(trimmed: &str) -> bool {
+    trimmed
+        .chars()
+        .any(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch.is_ascii_whitespace()))
 }
 
 fn escape_like_pattern(raw: &str) -> String {
@@ -3106,5 +3169,152 @@ mod tests {
         assert!(remaining.iter().all(|t| t.project_id.is_none()));
         assert!(!store.search_threads("entanglement_token_alpha", 10).unwrap().is_empty());
         assert!(!store.search_threads("Standalone Quantum Notes", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ascii_identifier_fts5_hit_skips_full_table_like_scan_while_preserving_cjk_and_substring_fallback()
+    {
+        let store = OllieStore::open_in_memory().unwrap();
+        let proj = sample_project(&store);
+
+        let indexed_thread = store
+            .create_thread(CreateThreadInput {
+                project_id: Some(proj.project_id.clone()),
+                title: Some("Indexed Thread".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let indexed_turn = sample_turn(
+            &indexed_thread.thread_id,
+            1,
+            "Check boundary cases for sample02500 and case_02500_001.",
+            "数据库连接池配置已就绪。",
+        );
+        store.create_turn(&indexed_turn).unwrap();
+
+        // Create a second thread whose `turns` row is updated directly without updating `search_index`.
+        // If `search_threads` unnecessarily runs the `turns LIKE` scan, this unindexed row would leak in.
+        let unindexed_thread = store
+            .create_thread(CreateThreadInput {
+                project_id: Some(proj.project_id.clone()),
+                title: Some("Unindexed Control Thread".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let unindexed_turn = sample_turn(
+            &unindexed_thread.thread_id,
+            1,
+            "placeholder text",
+            "修复数据库连接池泄漏问题",
+        );
+        store.create_turn(&unindexed_turn).unwrap();
+        store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE turns SET prompt = 'sample02500 unindexed_only case_02500_001' WHERE turn_id = ?1",
+                params![unindexed_turn.turn_id],
+            )
+            .unwrap();
+
+        // 1. Standard ASCII/identifier query with an FTS5 hit MUST skip the `turns LIKE` scan!
+        assert!(!query_requires_like_fallback("sample02500"));
+        assert!(!query_requires_like_fallback("case_02500_001"));
+        assert!(!query_requires_like_fallback("boundary cases"));
+
+        let hits = store.search_threads("sample02500", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].thread_id, indexed_thread.thread_id);
+        assert_eq!(hits[0].turn_id.as_deref(), Some(indexed_turn.turn_id.as_str()));
+
+        let ident_hits = store.search_threads("case_02500_001", 20).unwrap();
+        assert_eq!(ident_hits.len(), 1);
+        assert_eq!(ident_hits[0].thread_id, indexed_thread.thread_id);
+
+        // 2. Mid-word substring query where FTS5 yields 0 hits MUST still fall back to `LIKE`.
+        let sub_hits = store.search_threads("02500", 20).unwrap();
+        assert!(sub_hits.iter().any(|h| h.thread_id == indexed_thread.thread_id));
+
+        // 3. CJK query where one row matches FTS5 prefix and another is mid-phrase MUST still run `LIKE`.
+        assert!(query_requires_like_fallback("数据库连接池"));
+        let cjk_hits = store.search_threads("数据库连接池", 20).unwrap();
+        assert_eq!(cjk_hits.len(), 2);
+        assert!(cjk_hits.iter().any(|h| h.thread_id == indexed_thread.thread_id));
+        assert!(cjk_hits.iter().any(|h| h.thread_id == unindexed_thread.thread_id));
+    }
+
+    #[test]
+    fn file_backed_store_uses_wal_pragmas_and_concurrent_read_only_connection() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state").join("ollie.db");
+        let store = OllieStore::open(&db_path).unwrap();
+        assert!(store.read_conn.is_some());
+
+        // Verify WAL pragmas on writer connection and query_only on read connection.
+        {
+            let conn = store.conn.lock();
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+            let journal_size_limit: i64 = conn
+                .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal_size_limit, 4_194_304);
+        }
+        {
+            let rconn = store.read_conn();
+            let query_only: i64 = rconn
+                .query_row("PRAGMA query_only", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(query_only, 1);
+            assert!(rconn
+                .execute(
+                    "INSERT INTO settings (key, value_json, updated_at) VALUES ('k', '{}', 'now')",
+                    [],
+                )
+                .is_err());
+        }
+
+        let proj = sample_project(&store);
+        let thread = store
+            .create_thread(CreateThreadInput {
+                project_id: Some(proj.project_id.clone()),
+                title: Some("Concurrent Reader Thread".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut turn = sample_turn(
+            &thread.thread_id,
+            1,
+            "Prompt concurrency_probe_token",
+            "Assistant response",
+        );
+        turn.steering_notes = vec!["keep it fast".to_string()];
+        store.create_turn(&turn).unwrap();
+
+        // Hold the writer mutex and verify every read-heavy query completes via `read_conn`
+        // without contending on or deadlocking against `self.conn`.
+        let _writer_lock = store.conn.lock();
+        assert_eq!(store.list_projects().unwrap().len(), 1);
+        assert_eq!(store.list_threads(None, false).unwrap().len(), 1);
+        assert_eq!(
+            store.list_turns_page(&thread.thread_id, None, 10).unwrap().len(),
+            1
+        );
+        assert_eq!(store.list_snapshot_seqs(&thread.thread_id).unwrap(), vec![1]);
+        assert!(store.snapshot_refs(&thread.thread_id, 1).unwrap().is_some());
+        assert!(store
+            .cold_history(&thread.thread_id, 1, 0)
+            .unwrap()
+            .contains("concurrency_probe_token"));
+        assert_eq!(
+            store.earlier_steering(&thread.thread_id, 1).unwrap(),
+            vec![(1, vec!["keep it fast".to_string()])]
+        );
+        assert_eq!(
+            store.search_threads("concurrency_probe_token", 10).unwrap().len(),
+            1
+        );
     }
 }
