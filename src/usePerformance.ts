@@ -9,12 +9,17 @@ export function useForeground() {
 
 export function usePerformance() {
   const mode = useStoreSelector(effectiveMode);
+  const arch = useStoreSelector((s) => s.arch);
   const active = useForeground();
   // Use a primitive selector. A model response also updates doctorItems
   // and must not restart the warmup sequence.
   const warmup = useStoreSelector((s) =>
     modelWarmup(s.settings.performanceMode, active, s.doctorItems, s.settings.agentOverrides).join(",")
   );
+
+  useEffect(() => {
+    document.documentElement.dataset.arch = arch;
+  }, [arch]);
 
   useEffect(() => {
     document.documentElement.dataset.performance = mode;

@@ -203,6 +203,24 @@ const SplitPatchRow = React.memo(
     onQuote?: (line: number) => void;
     quoteTitle?: string;
   }) => {
+    const isPair = item.kind === "pair";
+    const left = isPair ? item.left : undefined;
+    const right = isPair ? item.right : undefined;
+    const leftSegs = left ? intraline.get(left.idx) : undefined;
+    const rightSegs = right ? intraline.get(right.idx) : undefined;
+    const leftHtml = useMemo(
+      () => (left ? renderDiffCodeHtml(left.row, lang, leftSegs) : ""),
+      [left, lang, leftSegs]
+    );
+    const rightHtml = useMemo(
+      () =>
+        right
+          ? left && right.row === left.row && rightSegs === leftSegs
+            ? leftHtml
+            : renderDiffCodeHtml(right.row, lang, rightSegs)
+          : "",
+      [right, lang, rightSegs, left, leftSegs, leftHtml]
+    );
     if (item.kind === "hunk" || item.kind === "meta") {
       return (
         <tr className={`diff-row-${item.kind}`} aria-rowindex={index + 1}>
@@ -212,14 +230,6 @@ const SplitPatchRow = React.memo(
         </tr>
       );
     }
-    const left = item.left;
-    const right = item.right;
-    const leftHtml = left
-      ? renderDiffCodeHtml(left.row, lang, intraline.get(left.idx))
-      : "";
-    const rightHtml = right
-      ? renderDiffCodeHtml(right.row, lang, intraline.get(right.idx))
-      : "";
     const leftCls = left ? `diff-row-${left.row.type}` : "diff-cell-empty";
     const rightCls = right ? `diff-row-${right.row.type}` : "diff-cell-empty";
     const rightLine = right?.row.newLine ?? right?.row.oldLine ?? null;
@@ -525,6 +535,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
       ? projects.find((p) => p.projectId === thread.projectId) ?? null
       : null;
   const online = useSshOnline(project?.ssh);
+  const isSsh = Boolean(project?.ssh);
   const hasProject = !!project && online;
   const remoteSnapshot = project?.ssh ? lastSnapshot : null;
 
@@ -581,13 +592,28 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     [snapshotSeqs, t]
   );
 
+  const summarySeqRef = useRef(0);
   const [summary, setSummary] = useState<{
+    id: number;
     seq: number | null;
     diff: WorktreeDiffResponse;
+    statsHydrated: boolean;
+  } | null>(null);
+  const [hydratedStats, setHydratedStats] = useState<{
+    summaryId: number;
+    totalAdditions: number;
+    totalDeletions: number;
+    byPath: ReadonlyMap<string, { additions: number; deletions: number }>;
   } | null>(null);
   const [patch, setPatch] = useState<{ file: DiffFileEntry; text: string } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const diff = summary?.seq === diffTurnSeq ? summary.diff : null;
+  const activeSummary = summary?.seq === diffTurnSeq ? summary : null;
+  const diff = activeSummary?.diff ?? null;
+  const activeStats =
+    activeSummary && hydratedStats?.summaryId === activeSummary.id ? hydratedStats : null;
+  const statsPending = Boolean(activeSummary && !activeSummary.statsHydrated && !activeStats);
+  const totalAdditions = activeStats ? activeStats.totalAdditions : diff?.totalAdditions ?? 0;
+  const totalDeletions = activeStats ? activeStats.totalDeletions : diff?.totalDeletions ?? 0;
   const loading = !diff && !loadError;
   const [selectedPath, setSelectedPath] = useState<string | null>(diffSelectedFile);
   const previewPath = useEffectEvent(() => selectedPath ?? diffSelectedFile ?? "");
@@ -617,21 +643,68 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
       setConfirmRevert(false);
       setLoadError(null);
       setSummary(null);
+      setHydratedStats(null);
       setPatch(null);
       return;
     }
+    const summaryId = ++summarySeqRef.current;
     let live = true;
     setConfirmRevert(false);
     setLoadError(null);
     setSummary(null);
+    setHydratedStats(null);
     setPatch(null);
+    // Two-stage local summary: skip --numstat in Stage 1 so the full file list
+    // and first 128 KiB preview patch render immediately, then hydrate counts
+    // against the pinned headRef without resetting diff/selectPatch references.
+    const stage1Options = isSsh ? undefined : { includeStats: false };
     void cmd
-      .getThreadDiffSummary(activeThreadId, diffTurnSeq, previewPath())
-      .then((response) => {
+      .getThreadDiffSummary(activeThreadId, diffTurnSeq, previewPath(), stage1Options)
+      .then((stage1) => {
         if (!live) return;
-        setSummary({ seq: diffTurnSeq, diff: response });
+        const hasStats =
+          isSsh ||
+          stage1.files.length === 0 ||
+          stage1.totalAdditions > 0 ||
+          stage1.totalDeletions > 0 ||
+          stage1.files.some((f) => f.additions > 0 || f.deletions > 0);
+        setSummary({
+          id: summaryId,
+          seq: diffTurnSeq,
+          diff: stage1,
+          statsHydrated: hasStats,
+        });
         if (diffTurnSeq == null) {
-          storeActions.setDiffCount(activeThreadId, response.files.length);
+          storeActions.setDiffCount(activeThreadId, stage1.files.length);
+        }
+        if (!hasStats) {
+          void cmd
+            .getThreadDiffSummary(activeThreadId, diffTurnSeq, undefined, {
+              includeStats: true,
+              headRef: diffTurnSeq == null && stage1.headRef ? stage1.headRef : null,
+            })
+            .then((stage2) => {
+              if (!live) return;
+              const byPath = new Map<string, { additions: number; deletions: number }>();
+              for (const f of stage2.files) {
+                byPath.set(f.path, { additions: f.additions, deletions: f.deletions });
+              }
+              setHydratedStats({
+                summaryId,
+                totalAdditions: stage2.totalAdditions,
+                totalDeletions: stage2.totalDeletions,
+                byPath,
+              });
+            })
+            .catch(() => {
+              if (!live) return;
+              setHydratedStats({
+                summaryId,
+                totalAdditions: stage1.totalAdditions,
+                totalDeletions: stage1.totalDeletions,
+                byPath: new Map(),
+              });
+            });
         }
       })
       .catch((err) => {
@@ -640,7 +713,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     return () => {
       live = false;
     };
-  }, [activeThreadId, hasProject, diffTurnSeq, refresh, remoteSnapshot]);
+  }, [activeThreadId, hasProject, isSsh, diffTurnSeq, refresh, remoteSnapshot]);
 
   const selectedFile = useMemo(
     () => diff?.files.find((f) => f.path === selectedPath) ?? diff?.files[0] ?? null,
@@ -1047,8 +1120,12 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
 
           {diff && (
             <>
-              <span className="badge badge-ok mono">+{diff.totalAdditions}</span>
-              <span className="badge badge-danger mono">-{diff.totalDeletions}</span>
+              <span className="badge badge-ok mono">
+                {statsPending ? "+…" : `+${totalAdditions}`}
+              </span>
+              <span className="badge badge-danger mono">
+                {statsPending ? "-…" : `-${totalDeletions}`}
+              </span>
               <span className="badge badge-neutral">
                 {t("filesChanged", { count: diff.files.length })}
               </span>
@@ -1355,6 +1432,9 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                         }
 
                         const file = item.node.file;
+                        const fileStats = activeStats?.byPath.get(file.path);
+                        const additions = fileStats ? fileStats.additions : file.additions;
+                        const deletions = fileStats ? fileStats.deletions : file.deletions;
                         const active = selectedFile?.path === file.path;
                         const reviewed = reviewedSet.has(file.path);
                         const reviewLabel = reviewed
@@ -1396,12 +1476,14 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                                   {statusLetter(file.status)}
                                 </span>
                                 <span className="diff-tree-file-name">{item.node.name}</span>
-                                <span className="diff-file-stats">
-                                  <span style={{ color: "var(--status-ok)" }}>+{file.additions}</span>
-                                  <span style={{ color: "var(--status-danger)" }}>
-                                    -{file.deletions}
+                                {!statsPending && (
+                                  <span className="diff-file-stats">
+                                    <span style={{ color: "var(--status-ok)" }}>+{additions}</span>
+                                    <span style={{ color: "var(--status-danger)" }}>
+                                      -{deletions}
+                                    </span>
                                   </span>
-                                </span>
+                                )}
                               </button>
                             </div>
                           </div>
@@ -1415,6 +1497,9 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                       data={filteredFiles}
                       fixedItemHeight={42}
                       itemContent={(_, file) => {
+                        const fileStats = activeStats?.byPath.get(file.path);
+                        const additions = fileStats ? fileStats.additions : file.additions;
+                        const deletions = fileStats ? fileStats.deletions : file.deletions;
                         const active = selectedFile?.path === file.path;
                         const reviewed = reviewedSet.has(file.path);
                         const { basename, dir } = splitPathParts(file.path);
@@ -1459,12 +1544,14 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                                   <span className="diff-file-basename">{basename}</span>
                                   {dir && <span className="diff-file-dir">{dir}</span>}
                                 </span>
-                                <span className="diff-file-stats">
-                                  <span style={{ color: "var(--status-ok)" }}>+{file.additions}</span>
-                                  <span style={{ color: "var(--status-danger)" }}>
-                                    -{file.deletions}
+                                {!statsPending && (
+                                  <span className="diff-file-stats">
+                                    <span style={{ color: "var(--status-ok)" }}>+{additions}</span>
+                                    <span style={{ color: "var(--status-danger)" }}>
+                                      -{deletions}
+                                    </span>
                                   </span>
-                                </span>
+                                )}
                               </button>
                             </div>
                           </div>
@@ -1494,7 +1581,9 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                     : selectedFile.path}
                 </span>
                 <span className="mono">
-                  +{selectedFile.additions} / -{selectedFile.deletions}
+                  {statsPending
+                    ? "…"
+                    : `+${activeStats?.byPath.get(selectedFile.path)?.additions ?? selectedFile.additions} / -${activeStats?.byPath.get(selectedFile.path)?.deletions ?? selectedFile.deletions}`}
                 </span>
                 <div className="diff-header-actions">
                   {allGapIds.length > 0 && (

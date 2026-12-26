@@ -265,15 +265,34 @@ export async function getThreadDiffCount(
 export async function getThreadDiffSummary(
   threadId: string,
   turnSeq: number | null,
-  previewPath?: string
+  previewPath?: string,
+  options?: { includeStats?: boolean; headRef?: string | null }
 ): Promise<WorktreeDiffResponse> {
   if (!isTauriRuntime()) {
     const diff = await previewBackend.getThreadDiff(threadId, turnSeq);
     const preview = previewPath === undefined ? null
       : diff.files.find(f => f.path === previewPath) ?? diff.files[0];
-    return { ...diff, rawDiff: "", files: diff.files.map((f) => f === preview ? f : { ...f, patch: "" }) };
+    const includeStats = options?.includeStats !== false;
+    return {
+      ...diff,
+      rawDiff: "",
+      totalAdditions: includeStats ? diff.totalAdditions : 0,
+      totalDeletions: includeStats ? diff.totalDeletions : 0,
+      files: diff.files.map((f) => ({
+        ...f,
+        additions: includeStats ? f.additions : 0,
+        deletions: includeStats ? f.deletions : 0,
+        patch: f === preview ? f.patch : "",
+      })),
+    };
   }
-  return invoke<WorktreeDiffResponse>("get_thread_diff_summary", { threadId, turnSeq, previewPath });
+  return invoke<WorktreeDiffResponse>("get_thread_diff_summary", {
+    threadId,
+    turnSeq,
+    previewPath,
+    includeStats: options?.includeStats ?? null,
+    headRef: options?.headRef ?? null,
+  });
 }
 
 export async function getThreadFileDiff(

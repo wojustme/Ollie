@@ -126,13 +126,17 @@ async function run() {
       for (let i = 0; i < 36; i++) {
         const idx = (i + 1) % 6;
         const t = now();
-        const path = document.querySelectorAll(".diff-file-btn [title]")[idx]?.getAttribute("title");
+        const path = document
+          .querySelectorAll(":is(.diff-tree-file-btn, .diff-file-select-btn)[title]")
+          [idx]?.getAttribute("title");
         if (!path || !window.ollieBenchSelect) throw new Error("missing patch");
         window.ollieBenchSelect(path);
         await waitFor(
           () =>
             !!query(".diff-viewer-wrap .diff-line-code") &&
-            query(".diff-file-btn.active [title]")?.getAttribute("title") === path,
+            query(
+              ":is(.diff-tree-file-row.active .diff-tree-file-btn, .diff-file-row.active .diff-file-select-btn)[title]",
+            )?.getAttribute("title") === path,
           "file",
         );
         await frame();

@@ -2344,6 +2344,7 @@ pre,
   display: flex;
   flex-direction: column;
   gap: 14px;
+  contain: layout style;
 }
 
 .user-bubble-wrap {
@@ -3006,6 +3007,7 @@ pre,
   border-radius: var(--radius-xs);
   background: transparent;
   overflow: hidden;
+  contain: layout style;
 }
 
 .tool-card.is-problem {
@@ -6034,9 +6036,66 @@ pre,
   animation: none;
 }
 
-:root[data-performance="eco"] :is(.ui-select-popover, .dropdown-menu, .composer-popover, .modal-backdrop) {
+:root[data-performance="eco"],
+:root[data-platform="macos"][data-arch="x86_64"]:not([data-performance="performance"]) {
+  --popover-bg: var(--bg-elevated);
+  --backdrop: rgba(18, 22, 29, 0.48);
+}
+
+:root[data-theme="dark"][data-performance="eco"],
+:root[data-theme="dark"][data-platform="macos"][data-arch="x86_64"]:not([data-performance="performance"]) {
+  --popover-bg: var(--bg-elevated);
+  --backdrop: rgba(6, 8, 12, 0.74);
+}
+
+:root[data-performance="eco"] :is(
+  .ui-select-popover,
+  .dropdown-menu,
+  .context-menu,
+  .thread-context-menu,
+  .composer-popover,
+  .composer-suggest-popover,
+  .modal-backdrop,
+  .lightbox-backdrop
+),
+:root[data-platform="macos"][data-arch="x86_64"]:not([data-performance="performance"]) :is(
+  .ui-select-popover,
+  .dropdown-menu,
+  .context-menu,
+  .thread-context-menu,
+  .composer-popover,
+  .composer-suggest-popover,
+  .modal-backdrop,
+  .lightbox-backdrop
+) {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
+}
+
+:root[data-performance="eco"] .lightbox-backdrop,
+:root[data-platform="macos"][data-arch="x86_64"]:not([data-performance="performance"]) .lightbox-backdrop {
+  background: rgba(10, 13, 19, 0.86);
+}
+
+/* Intel Iris Plus / Retina macOS: avoid 6+ concurrent 60fps pulse compositing
+   layers while keeping active streaming cursor and explicit spinners clear. */
+:root[data-platform="macos"][data-arch="x86_64"]:not([data-performance="performance"]) :is(
+  .status-dot.running,
+  .status-dot.awaiting,
+  .turn-tick-btn.is-running .turn-tick-bar,
+  .turn-status-pill.running .turn-status-dot,
+  .tool-ops-active-dot,
+  .working-dots > span
+) {
+  animation: none;
+}
+
+:root[data-platform="macos"][data-arch="x86_64"]:not([data-performance="performance"]) .working-dots > span:nth-child(2) {
+  opacity: 0.72;
+}
+
+:root[data-platform="macos"][data-arch="x86_64"]:not([data-performance="performance"]) .working-dots > span:nth-child(3) {
+  opacity: 0.45;
 }
 
 @media (prefers-reduced-motion: reduce) {
