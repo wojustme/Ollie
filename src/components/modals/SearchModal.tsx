@@ -25,19 +25,32 @@ export const SearchModal: React.FC = () => {
     if (!q) {
       setHits([]);
       setSelectedIdx(0);
+      setLoading(false);
       return;
     }
+    let live = true;
     setLoading(true);
     const timer = window.setTimeout(() => {
       void cmd
         .searchThreads(q, 24)
         .then((res) => {
+          if (!live) return;
           setHits(res);
           setSelectedIdx(0);
         })
-        .finally(() => setLoading(false));
+        .catch(() => {
+          if (!live) return;
+          setHits([]);
+          setSelectedIdx(0);
+        })
+        .finally(() => {
+          if (live) setLoading(false);
+        });
     }, 160);
-    return () => window.clearTimeout(timer);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
   }, [query]);
 
   const openHit = (hit: SearchHit) => {

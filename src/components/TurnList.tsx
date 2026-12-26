@@ -13,6 +13,11 @@ const VIRTUAL_RAIL_THRESHOLD = 80;
 const POPOVER_LEAVE_DELAY_MS = 90;
 const POPOVER_EDGE_PADDING_PX = 12;
 const VISIBLE_TURN_TOP_THRESHOLD_PX = 36;
+const EMPTY_SEQ_SET: ReadonlySet<number> = new Set();
+
+function preventTickMouseDown(event: React.MouseEvent<HTMLButtonElement>) {
+  event.preventDefault();
+}
 
 function isEditableElement(el: Element | null): boolean {
   if (!(el instanceof HTMLElement)) return false;
@@ -112,6 +117,17 @@ export function TurnList({
   const count = turns.at(-1)?.seq ?? 0;
   const bySeq = useMemo(() => new Map(turns.map((turn) => [turn.seq, turn])), [turns]);
   const useVirtualRail = count > VIRTUAL_RAIL_THRESHOLD;
+  let runningSeqKey = "";
+  for (let i = 0; i < turns.length; i++) {
+    const turn = turns[i]!;
+    if (turn.status === "running" || turn.status === "pending") {
+      runningSeqKey = runningSeqKey ? `${runningSeqKey},${turn.seq}` : String(turn.seq);
+    }
+  }
+  const runningSeqs = useMemo<ReadonlySet<number>>(
+    () => (runningSeqKey ? new Set(runningSeqKey.split(",").map(Number)) : EMPTY_SEQ_SET),
+    [runningSeqKey]
+  );
 
   const [atBottom, setAtBottom] = useState(true);
   const [visibleStartIndex, setVisibleStartIndex] = useState(() =>
@@ -476,10 +492,9 @@ export function TurnList({
 
   const renderTickButton = useCallback((index: number) => {
     const seq = index + 1;
-    const turn = bySeq.get(seq);
     const isActive = seq === activeSeq;
     const isPreviewed = seq === previewSeq;
-    const isRunning = turn?.status === "running" || turn?.status === "pending";
+    const isRunning = runningSeqs.has(seq);
     const cls = [
       "turn-tick-btn",
       isActive ? "is-active" : "",
@@ -495,7 +510,7 @@ export function TurnList({
         data-turn-tick={seq}
         aria-label={formatTurnNavCounter(seq, count, locale)}
         aria-current={isActive ? "true" : undefined}
-        onMouseDown={(event) => event.preventDefault()}
+        onMouseDown={preventTickMouseDown}
         onMouseEnter={() => handleTickEnter(seq)}
         onFocus={() => handleTickFocus(seq)}
         onClick={(event) => handleTickClick(seq, event)}
@@ -503,7 +518,12 @@ export function TurnList({
         <span className="turn-tick-bar" aria-hidden="true" />
       </button>
     );
-  }, [activeSeq, bySeq, count, handleTickClick, handleTickEnter, handleTickFocus, locale, previewSeq]);
+  }, [activeSeq, count, handleTickClick, handleTickEnter, handleTickFocus, locale, previewSeq, runningSeqs]);
+
+  const railButtons = useMemo(
+    () => (navigate && count >= 1 && !useVirtualRail ? Array.from({ length: count }, (_, idx) => renderTickButton(idx)) : null),
+    [count, navigate, renderTickButton, useVirtualRail]
+  );
 
   const item = useCallback((index: number) => {
     const seq = index + 1;
@@ -564,7 +584,7 @@ export function TurnList({
               className="turn-tick-rail-list"
               onScroll={updatePopoverPosition}
             >
-              {Array.from({ length: count }, (_, idx) => renderTickButton(idx))}
+              {railButtons}
             </div>
           )}
         </nav>

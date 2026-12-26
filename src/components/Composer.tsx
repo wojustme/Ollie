@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -133,14 +133,19 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const customAgents = useStoreSelector((s) => s.customAgents);
   const preparing = useStoreSelector((s) => s.preparingThreads[thread.threadId]);
   const forking = useStoreSelector((s) => !!s.forkingThreads[thread.threadId]);
-  const turns = useStoreSelector((s) => s.turnsByThread[thread.threadId]);
-  const lastTurn = turns?.at(-1);
-  const lastAgent = lastTurn?.agentId;
-  const reviewSeq = lastTurn?.reviewOfSeq;
+  const lastTurnSeq = useStoreSelector(
+    (s) => s.turnsByThread[thread.threadId]?.at(-1)?.seq ?? null
+  );
+  const lastTurnAgentId = useStoreSelector(
+    (s) => s.turnsByThread[thread.threadId]?.at(-1)?.agentId ?? null
+  );
+  const lastTurnReviewOfSeq = useStoreSelector(
+    (s) => s.turnsByThread[thread.threadId]?.at(-1)?.reviewOfSeq ?? null
+  );
   const composerFocusSeq = useStoreSelector((s) => s.composerFocusSeq);
   const isDraft = isDraftThreadId(thread.threadId);
   const busy = !!preparing || isTurnRunning || forking;
-  const reviewing = isTurnRunning && reviewSeq != null;
+  const reviewing = isTurnRunning && lastTurnReviewOfSeq != null;
 
   const draft = useMemo(() => composerDrafts.forThread(thread.threadId), [thread.threadId]);
   const snapshot = useSyncExternalStore(draft.subscribe, draft.read);
@@ -332,11 +337,11 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
         run: () => setAutoReview((v) => !v),
       });
     }
-    if (!isDraft && !ssh && lastTurn) {
+    if (!isDraft && !ssh && lastTurnSeq != null) {
       items.push({
         cmd: "/fork",
         desc: t("slashForkDesc"),
-        run: () => void storeActions.forkThread(thread.threadId, lastTurn.seq),
+        run: () => void storeActions.forkThread(thread.threadId, lastTurnSeq),
       });
     }
     items.push(
@@ -366,7 +371,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     activeSlashQuery,
     draft,
     isDraft,
-    lastTurn,
+    lastTurnSeq,
     mode,
     project?.maxExecutionMode,
     project?.projectId,
@@ -377,6 +382,11 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     thread.projectId,
     thread.threadId,
   ]);
+
+  const handleStartNewChat = useCallback(
+    () => storeActions.startDraftThread(project?.projectId ?? null),
+    [project?.projectId]
+  );
 
   const applyMention = (filePath: string) => {
     if (!activeMention) return;
@@ -744,9 +754,9 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
 
           <div className="composer-actions">
             <ContextUsageRing
-              turns={turns}
+              threadId={thread.threadId}
               contextWindow={choices.current?.contextWindow ?? choices.available[0]?.contextWindow ?? null}
-              onStartNewChat={() => storeActions.startDraftThread(project?.projectId ?? null)}
+              onStartNewChat={handleStartNewChat}
             />
 
             <Select
@@ -829,9 +839,12 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                       seq: preparing.turnSeq,
                     })}
                   </span>
-                ) : reviewing && lastAgent ? (
+                ) : reviewing && lastTurnAgentId ? (
                   <span role="status" className="badge badge-info">
-                    {t("reviewing", { agent: getAgentMeta(lastAgent).name, seq: reviewSeq })}
+                    {t("reviewing", {
+                      agent: getAgentMeta(lastTurnAgentId).name,
+                      seq: lastTurnReviewOfSeq!,
+                    })}
                   </span>
                 ) : preparing && !isTurnRunning ? (
                   <span role="status" className="badge badge-neutral">

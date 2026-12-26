@@ -51,7 +51,16 @@ import {
   resolveTurnHeaderMeta,
 } from "../utils/agents";
 import { extractFileRefFromSummary, joinWorkspacePath } from "../utils/filePaths";
-import type { ThreadRecord, ToolCallKind, ToolCallRecord, TurnRecord } from "../ipc/types";
+import type {
+  AgentDoctorItem,
+  AgentModelDescriptor,
+  AgentOverrideConfig,
+  CustomAgentConfig,
+  ThreadRecord,
+  ToolCallKind,
+  ToolCallRecord,
+  TurnRecord,
+} from "../ipc/types";
 import { AgentBadge, AgentIcon } from "../components/AgentBadge";
 import { AttachmentList } from "../components/AttachmentList";
 import { MarkdownView, type MarkdownFileClick } from "../components/MarkdownView";
@@ -180,6 +189,62 @@ const ToolCallItem: React.FC<{
   );
 });
 
+interface LiveTurnElapsedProps {
+  startedAt: string;
+  className?: string;
+  ariaLive?: "off" | "polite" | "assertive";
+}
+
+const LiveTurnElapsed: React.FC<LiveTurnElapsedProps> = React.memo(
+  ({ startedAt, className, ariaLive }) => {
+    const { locale, t } = useI18n();
+    const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+    useEffect(() => {
+      let intervalId: number | null = null;
+
+      const stop = () => {
+        if (intervalId !== null) {
+          window.clearInterval(intervalId);
+          intervalId = null;
+        }
+      };
+
+      const start = () => {
+        if (intervalId !== null || document.hidden) return;
+        setNowMs(Date.now());
+        intervalId = window.setInterval(() => {
+          setNowMs(Date.now());
+        }, 1000);
+      };
+
+      const onVisibilityChange = () => {
+        if (document.hidden) {
+          stop();
+        } else {
+          start();
+        }
+      };
+
+      start();
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      return () => {
+        stop();
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      };
+    }, [startedAt]);
+
+    const duration = formatTurnDuration(startedAt, null, locale, nowMs);
+    if (!duration) return null;
+
+    return (
+      <span className={className} aria-live={ariaLive}>
+        {t("turnElapsed", { duration })}
+      </span>
+    );
+  }
+);
+
 interface TurnViewProps {
   turn: TurnRecord;
   remote: boolean;
@@ -187,6 +252,11 @@ interface TurnViewProps {
   allowDiff: boolean;
   canFork: boolean;
   canRevert: boolean;
+  customAgents: CustomAgentConfig[];
+  doctorItems: AgentDoctorItem[];
+  discoveredModels: Record<string, AgentModelDescriptor[]>;
+  agentOverrides: Record<string, AgentOverrideConfig> | undefined;
+  threadFallbackModelId: string | null;
   onFork: (seq: number) => void;
   onRevert: (seq: number) => void;
   onViewDiff: (seq: number) => void;
@@ -202,6 +272,11 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     allowDiff,
     canFork,
     canRevert,
+    customAgents,
+    doctorItems,
+    discoveredModels,
+    agentOverrides,
+    threadFallbackModelId,
     onFork,
     onRevert,
     onViewDiff,
@@ -209,19 +284,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     onOpenFile,
   }) => {
     const { locale, t } = useI18n();
-    const customAgents = useStoreSelector((s) => s.customAgents);
-    const doctorItems = useStoreSelector((s) => s.doctorItems);
-    const discoveredModels = useStoreSelector((s) => s.discoveredModels);
-    const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
-    const needsModelFallback = !turn.modelId?.trim() && turn.reviewOfSeq == null;
-    const threadFallbackModelId = useStoreSelector((s) => {
-      if (!needsModelFallback) return null;
-      const th = s.threads.find((item) => item.threadId === turn.threadId);
-      if (!th || th.activeAgentId !== turn.agentId) return null;
-      return th.activeModelId?.trim() || null;
-    });
     const isRunning = turn.status === "running" || turn.status === "pending";
-    const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
     const hasThinking = Boolean(turn.reasoningText) || turn.planItems.length > 0;
     const showThinking = isRunning && hasThinking && !turn.assistantText;
     const [reasoningOpen, setReasoningOpen] = useState(showThinking);
@@ -236,21 +299,13 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     const reviewPanel = useRef<HTMLDivElement>(null);
     const reviewer = remote ? null : reviewerForTurn(turn);
     const reviewerName = reviewer ? getAgentMeta(reviewer, customAgents).name : "";
-    const reviewAvailable = useStoreSelector((s) => !!reviewer &&
-      isAgentInstalled(reviewer, s.doctorItems) && isAgentEnabled(reviewer, s.settings)
-    );
+    const reviewAvailable =
+      !!reviewer &&
+      isAgentInstalled(reviewer, doctorItems) &&
+      isAgentEnabled(reviewer, { agentOverrides });
     const reviewSeq = turn.reviewOfSeq;
     const from = turn.handoffFromAgentId;
     const agentMeta = getAgentMeta(turn.agentId, customAgents);
-
-    useEffect(() => {
-      if (!isRunning) return;
-      setLiveNowMs(Date.now());
-      const intervalId = window.setInterval(() => {
-        setLiveNowMs(Date.now());
-      }, 1000);
-      return () => window.clearInterval(intervalId);
-    }, [isRunning, turn.startedAt]);
 
     useEffect(() => {
       return () => {
@@ -368,12 +423,10 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     }, [busy, isRunning, t, turn.prompt, turn.threadId]);
 
     const timestampText = formatTurnTimestamp(turn.startedAt);
-    const durationText = formatTurnDuration(
-      turn.startedAt,
-      isRunning ? null : turn.completedAt,
-      locale,
-      isRunning ? liveNowMs : undefined
-    );
+    const hasValidStart = Boolean(turn.startedAt) && !Number.isNaN(Date.parse(turn.startedAt));
+    const durationText = isRunning
+      ? null
+      : formatTurnDuration(turn.startedAt, turn.completedAt, locale);
     const durationTooltip =
       !isRunning && turn.completedAt
         ? `${formatTurnTimestamp(turn.startedAt)} → ${formatTurnTimestamp(turn.completedAt)}`
@@ -721,11 +774,11 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                   </span>
                   <span>{t("workingOnTask")}</span>
                 </span>
-                {durationText && (
-                  <span className="turn-live-elapsed" aria-live="off">
-                    {t("turnElapsed", { duration: durationText })}
-                  </span>
-                )}
+                <LiveTurnElapsed
+                  startedAt={turn.startedAt}
+                  className="turn-live-elapsed"
+                  ariaLive="off"
+                />
               </div>
             ) : turn.assistantText ? (
               <MarkdownView
@@ -735,7 +788,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
               />
             ) : null}
 
-            {isRunning && turn.assistantText && (durationText || tokenStatsText) && (
+            {isRunning && turn.assistantText && (hasValidStart || tokenStatsText) && (
               <div className="turn-meta-bar is-live" role="status" aria-live="off">
                 <span className="turn-working-inline">
                   <span className="working-dots" aria-hidden="true">
@@ -746,10 +799,11 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                   <span>{t("runningLabel")}</span>
                 </span>
                 <div className="turn-meta-stats">
-                  {durationText && (
-                    <span className="turn-meta-stat turn-meta-duration">
-                      {t("turnElapsed", { duration: durationText })}
-                    </span>
+                  {hasValidStart && (
+                    <LiveTurnElapsed
+                      startedAt={turn.startedAt}
+                      className="turn-meta-stat turn-meta-duration"
+                    />
                   )}
                   {tokenStatsText && (
                     <span
@@ -991,6 +1045,10 @@ export const ConversationPane: React.FC = () => {
   const loaded = useStoreSelector((s) =>
     s.activeThreadId ? s.loadedTurnThreads[s.activeThreadId] : undefined
   );
+  const customAgents = useStoreSelector((s) => s.customAgents);
+  const doctorItems = useStoreSelector((s) => s.doctorItems);
+  const discoveredModels = useStoreSelector((s) => s.discoveredModels);
+  const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
 
   const isDirectChat = !!thread && thread.projectId === null;
   const project =
@@ -1177,8 +1235,24 @@ export const ConversationPane: React.FC = () => {
   // or re-run their scroll effects. No thread settings affect history here.
   const busy = preparing || isTurnRunning;
   const worktreePath = thread?.worktreePath ?? null;
+  const threadActiveAgentId = thread?.activeAgentId ?? null;
+  const threadActiveModelId = thread?.activeModelId?.trim() || null;
   const online = useSshOnline(project?.ssh);
   const allowDiff = !isDirectChat && online;
+  const historyFooter = useMemo(
+    () =>
+      threadApprovals.length > 0 || threadQuestions.length > 0 ? (
+        <>
+          {threadApprovals.map((appr, idx) => (
+            <ApprovalCard key={appr.approvalId} approval={appr} focused={idx === 0} />
+          ))}
+          {threadQuestions.map((ques) => (
+            <QuestionCard key={ques.questionId} question={ques} />
+          ))}
+        </>
+      ) : undefined,
+    [threadApprovals, threadQuestions]
+  );
   const history = useMemo(() => activeThreadId && turns.length ? (
     <TurnList
       key={activeThreadId}
@@ -1188,35 +1262,40 @@ export const ConversationPane: React.FC = () => {
       targetSeq={scrollToTurnSeq}
       onAtBottomChange={setAtBottom}
       scrollToBottomSignal={scrollBottomSignal}
-      renderTurn={(turn) => (
-        <TurnView
-          key={turn.turnId}
-          turn={turn}
-          remote={!!project?.ssh}
-          busy={busy}
-          allowDiff={allowDiff}
-          {...historyActions(turn, turns, project, worktreePath)}
-          onFork={handleFork}
-          onRevert={handleRevert}
-          onViewDiff={handleViewDiff}
-          onRetry={handleRetry}
-          onOpenFile={handleOpenFile}
-        />
-      )}
-      footer={
-        <>
-          {threadApprovals.map((appr, idx) => (
-            <ApprovalCard key={appr.approvalId} approval={appr} focused={idx === 0} />
-          ))}
-          {threadQuestions.map((ques) => (
-            <QuestionCard key={ques.questionId} question={ques} />
-          ))}
-        </>
-      }
+      renderTurn={(turn) => {
+        const threadFallbackModelId =
+          !turn.modelId?.trim() &&
+          turn.reviewOfSeq == null &&
+          threadActiveAgentId === turn.agentId
+            ? threadActiveModelId
+            : null;
+        return (
+          <TurnView
+            key={turn.turnId}
+            turn={turn}
+            remote={!!project?.ssh}
+            busy={busy}
+            allowDiff={allowDiff}
+            {...historyActions(turn, turns, project, worktreePath)}
+            customAgents={customAgents}
+            doctorItems={doctorItems}
+            discoveredModels={discoveredModels}
+            agentOverrides={agentOverrides}
+            threadFallbackModelId={threadFallbackModelId}
+            onFork={handleFork}
+            onRevert={handleRevert}
+            onViewDiff={handleViewDiff}
+            onRetry={handleRetry}
+            onOpenFile={handleOpenFile}
+          />
+        );
+      }}
+      footer={historyFooter}
     />
   ) : null, [
     activeThreadId, turns, scrollToTurnSeq, scrollBottomSignal, busy, allowDiff, project, worktreePath,
-    handleFork, handleRevert, handleViewDiff, handleRetry, handleOpenFile, threadApprovals, threadQuestions,
+    customAgents, doctorItems, discoveredModels, agentOverrides, threadActiveAgentId, threadActiveModelId,
+    handleFork, handleRevert, handleViewDiff, handleRetry, handleOpenFile, historyFooter,
   ]);
 
   if (!thread && draftThread && virtualDraftThread) {

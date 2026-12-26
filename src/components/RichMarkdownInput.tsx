@@ -76,6 +76,12 @@ interface HistorySnapshot {
   html: string;
   markdown: string;
   caret: CaretPath | null;
+  revision: number;
+}
+
+interface PendingTypingSnapshot {
+  markdown: string;
+  revision: number;
 }
 
 const MAX_HISTORY = 100;
@@ -308,8 +314,24 @@ function buildParsedElementPath(root: HTMLElement, node: Node): number[] | null 
   return path;
 }
 
-function captureCaretPath(root: HTMLElement): CaretPath | null {
-  const range = getSelectionRangeInRoot(root);
+function rangesEqual(a: Range | null, b: Range | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.startContainer === b.startContainer &&
+    a.startOffset === b.startOffset &&
+    a.endContainer === b.endContainer &&
+    a.endOffset === b.endOffset
+  );
+}
+
+function captureCaretPath(root: HTMLElement, rangeOverride?: Range | null): CaretPath | null {
+  const range =
+    rangeOverride &&
+    root.contains(rangeOverride.startContainer) &&
+    root.contains(rangeOverride.endContainer)
+      ? rangeOverride
+      : getSelectionRangeInRoot(root);
   if (!range) return null;
 
   const container = range.startContainer;
@@ -847,33 +869,112 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
     const lastResetKeyRef = useRef<string | undefined>(resetKey);
     const isComposingRef = useRef(false);
     const savedRangeRef = useRef<Range | null>(null);
+    const savedRangeRevisionRef = useRef<number>(-1);
     const activeFormatsRef = useRef<ActiveFormats>(EMPTY_ACTIVE_FORMATS);
 
+    const domRevisionRef = useRef<number>(0);
+    const flushMutationsRef = useRef<() => number>(() => domRevisionRef.current);
     const serializeRef = useRef<(root: HTMLElement) => string>(domToMarkdown);
     useLayoutEffect(() => {
       const root = editorRef.current;
       if (!root) return;
       const serializer = createEditorMarkdownSerializer(root);
-      const observer = new MutationObserver(serializer.invalidate);
+      const handleMutations = (records: readonly MutationRecord[]) => {
+        if (records.length === 0) return;
+        domRevisionRef.current += 1;
+        serializer.invalidate(records);
+      };
+      const observer = new MutationObserver(handleMutations);
       observer.observe(root, {
         subtree: true, childList: true, characterData: true, attributeFilter: ["data-lang"],
       });
+      flushMutationsRef.current = () => {
+        // Input, selectionchange, and submit can run before the observer's microtask.
+        handleMutations(observer.takeRecords());
+        return domRevisionRef.current;
+      };
       serializeRef.current = () => {
-        // Input and submit can run before the observer's microtask.
-        serializer.invalidate(observer.takeRecords());
+        handleMutations(observer.takeRecords());
         return serializer.read();
       };
       return () => {
         observer.disconnect();
+        flushMutationsRef.current = () => domRevisionRef.current;
         serializeRef.current = domToMarkdown;
       };
     }, []);
 
-    // Lightweight snapshot-based undo/redo history
+    // Lightweight snapshot-based undo/redo history with deferred coalesced typing snapshots
     const historyRef = useRef<HistorySnapshot[]>([]);
     const historyIndexRef = useRef<number>(-1);
-    const lastPushTimeRef = useRef<number>(0);
-    const lastPushCoalesceableRef = useRef<boolean>(false);
+    const pendingTypingRef = useRef<PendingTypingSnapshot | null>(null);
+    const coalesceTimerRef = useRef<number | null>(null);
+
+    const cancelCoalesceTimer = useCallback(() => {
+      if (coalesceTimerRef.current !== null) {
+        window.clearTimeout(coalesceTimerRef.current);
+        coalesceTimerRef.current = null;
+      }
+    }, []);
+
+    useEffect(() => cancelCoalesceTimer, [cancelCoalesceTimer]);
+
+    const commitHistorySnapshot = useCallback(
+      (el: HTMLElement, rev: number, markdown?: string, rangeOverride?: Range | null) => {
+        const stack = historyRef.current;
+        const idx = historyIndexRef.current;
+        const current = idx >= 0 ? stack[idx] : undefined;
+        const range = rangeOverride ?? getSelectionRangeInRoot(el) ?? savedRangeRef.current;
+        const caret = captureCaretPath(el, range);
+
+        if (
+          current &&
+          current.revision === rev &&
+          (markdown === undefined || current.markdown === markdown)
+        ) {
+          current.caret = caret;
+          return;
+        }
+
+        const html = el.innerHTML;
+        const md = markdown ?? (isEditorDomEmpty(el) ? "" : serializeRef.current(el));
+        if (current && current.html === html && current.markdown === md) {
+          current.caret = caret;
+          current.revision = rev;
+          return;
+        }
+
+        if (idx < stack.length - 1) {
+          stack.length = idx + 1;
+        }
+        stack.push({ html, markdown: md, caret, revision: rev });
+        if (stack.length > MAX_HISTORY) {
+          stack.shift();
+        }
+        historyIndexRef.current = stack.length - 1;
+      },
+      []
+    );
+
+    const flushPendingTypingSnapshot = useCallback(
+      (rangeOverride?: Range | null) => {
+        cancelCoalesceTimer();
+        const pending = pendingTypingRef.current;
+        if (!pending) return;
+        pendingTypingRef.current = null;
+        const el = editorRef.current;
+        if (!el) return;
+        const rev = flushMutationsRef.current();
+        const md =
+          rev === pending.revision
+            ? pending.markdown
+            : isEditorDomEmpty(el)
+              ? ""
+              : serializeRef.current(el);
+        commitHistorySnapshot(el, rev, md, rangeOverride);
+      },
+      [cancelCoalesceTimer, commitHistorySnapshot]
+    );
 
     const notifyActiveFormats = useCallback(
       (range: Range | null) => {
@@ -888,82 +989,104 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
       [onActiveFormatsChange]
     );
 
-    const syncCurrentHistoryCaret = useCallback((el: HTMLElement) => {
-      const idx = historyIndexRef.current;
-      const current = idx >= 0 ? historyRef.current[idx] : undefined;
-      if (!current) return;
-      const nextCaret = captureCaretPath(el);
-      if (nextCaret && !caretPathsEqual(current.caret, nextCaret) && current.html === el.innerHTML) {
-        current.caret = nextCaret;
-        // Caret moved to a new position without mutating DOM: start a new undo step on next edit
-        lastPushCoalesceableRef.current = false;
-        lastPushTimeRef.current = 0;
-      }
-    }, []);
+    const syncCurrentHistoryCaret = useCallback(
+      (el: HTMLElement, rev: number, range: Range) => {
+        const pending = pendingTypingRef.current;
+        if (pending) {
+          if (pending.revision === rev) {
+            // Caret moved without mutating DOM during a typing burst: commit burst with new caret
+            flushPendingTypingSnapshot(range);
+          }
+          return;
+        }
+        const idx = historyIndexRef.current;
+        const current = idx >= 0 ? historyRef.current[idx] : undefined;
+        if (!current || current.revision !== rev) return;
+        const nextCaret = captureCaretPath(el, range);
+        if (nextCaret && !caretPathsEqual(current.caret, nextCaret)) {
+          current.caret = nextCaret;
+        }
+      },
+      [flushPendingTypingSnapshot]
+    );
 
     const saveCurrentSelection = useCallback(() => {
+      if (isComposingRef.current) return;
       const el = editorRef.current;
       if (!el) return;
       const range = getSelectionRangeInRoot(el);
-      if (range) {
-        savedRangeRef.current = range.cloneRange();
-        syncCurrentHistoryCaret(el);
-        notifyActiveFormats(range);
-      }
-    }, [notifyActiveFormats, syncCurrentHistoryCaret]);
-
-    const pushHistory = useCallback((forceNewEntry = false, markdown?: string) => {
-      const el = editorRef.current;
-      if (!el) return;
-      const html = el.innerHTML;
-      const caret = captureCaretPath(el);
-      const now = Date.now();
-      const stack = historyRef.current;
-      const idx = historyIndexRef.current;
-      const current = idx >= 0 ? stack[idx] : undefined;
-
-      if (current && current.html === html && (markdown === undefined || current.markdown === markdown)) {
-        current.caret = caret;
-        if (forceNewEntry) lastPushCoalesceableRef.current = false;
+      if (!range) return;
+      const rev = flushMutationsRef.current();
+      if (
+        savedRangeRevisionRef.current === rev &&
+        rangesEqual(savedRangeRef.current, range)
+      ) {
         return;
       }
+      savedRangeRef.current = range.cloneRange();
+      savedRangeRevisionRef.current = rev;
+      syncCurrentHistoryCaret(el, rev, range);
+      notifyActiveFormats(range);
+    }, [notifyActiveFormats, syncCurrentHistoryCaret]);
 
-      const snapshot = { html, markdown: markdown ?? serializeRef.current(el), caret };
-      // Discard redo branch if editing after undo
-      if (idx < stack.length - 1) {
-        stack.length = idx + 1;
-      }
+    const pushHistory = useCallback(
+      (forceNewEntry = false, markdown?: string, rangeOverride?: Range | null) => {
+        const el = editorRef.current;
+        if (!el) return;
+        const rev = flushMutationsRef.current();
 
-      if (
-        !forceNewEntry &&
-        lastPushCoalesceableRef.current &&
-        stack.length > 1 &&
-        now - lastPushTimeRef.current < TYPING_COALESCE_MS
-      ) {
-        stack[stack.length - 1] = snapshot;
-      } else {
-        stack.push(snapshot);
-        if (stack.length > MAX_HISTORY) {
-          stack.shift();
+        if (forceNewEntry) {
+          flushPendingTypingSnapshot(rangeOverride);
+          commitHistorySnapshot(el, flushMutationsRef.current(), markdown, rangeOverride);
+          return;
         }
-      }
-      historyIndexRef.current = stack.length - 1;
-      lastPushTimeRef.current = now;
-      lastPushCoalesceableRef.current = !forceNewEntry;
-    }, []);
 
-    const resetHistory = useCallback((el: HTMLElement, markdown: string) => {
-      historyRef.current = [
-        {
-          html: el.innerHTML,
-          markdown,
-          caret: captureCaretPath(el),
-        },
-      ];
-      historyIndexRef.current = 0;
-      lastPushTimeRef.current = 0;
-      lastPushCoalesceableRef.current = false;
-    }, []);
+        const stack = historyRef.current;
+        const idx = historyIndexRef.current;
+        const current = idx >= 0 ? stack[idx] : undefined;
+        if (
+          !pendingTypingRef.current &&
+          current &&
+          current.revision === rev &&
+          (markdown === undefined || current.markdown === markdown)
+        ) {
+          return;
+        }
+
+        // Discard redo branch as soon as user starts typing after undo
+        if (idx < stack.length - 1) {
+          stack.length = idx + 1;
+        }
+
+        pendingTypingRef.current = {
+          markdown: markdown ?? (isEditorDomEmpty(el) ? "" : serializeRef.current(el)),
+          revision: rev,
+        };
+        cancelCoalesceTimer();
+        coalesceTimerRef.current = window.setTimeout(() => {
+          coalesceTimerRef.current = null;
+          flushPendingTypingSnapshot();
+        }, TYPING_COALESCE_MS);
+      },
+      [cancelCoalesceTimer, commitHistorySnapshot, flushPendingTypingSnapshot]
+    );
+
+    const resetHistory = useCallback(
+      (el: HTMLElement, markdown: string, rev: number) => {
+        cancelCoalesceTimer();
+        pendingTypingRef.current = null;
+        historyRef.current = [
+          {
+            html: el.innerHTML,
+            markdown,
+            caret: captureCaretPath(el),
+            revision: rev,
+          },
+        ];
+        historyIndexRef.current = 0;
+      },
+      [cancelCoalesceTimer]
+    );
 
     const emitChange = useCallback(
       (recordHistory: "coalesce" | "force" = "coalesce") => {
@@ -973,13 +1096,15 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
         const emptyFlag = String(empty);
         if (el.dataset.empty !== emptyFlag) el.dataset.empty = emptyFlag;
         const md = empty ? "" : serializeRef.current(el);
+        const rev = flushMutationsRef.current();
         lastEmittedMarkdownRef.current = md;
-        pushHistory(recordHistory === "force", md);
         const range = getSelectionRangeInRoot(el);
         if (range) {
           savedRangeRef.current = range.cloneRange();
+          savedRangeRevisionRef.current = rev;
           notifyActiveFormats(range);
         }
+        pushHistory(recordHistory === "force", md, range);
         onChange(md);
       },
       [onChange, pushHistory, notifyActiveFormats]
@@ -997,12 +1122,16 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
       lastEmittedMarkdownRef.current = value;
       const html = markdownToEditorHtml(value);
       el.innerHTML = html || "<p><br></p>";
+      const rev = flushMutationsRef.current();
       el.dataset.empty = isEditorDomEmpty(el) ? "true" : "false";
       savedRangeRef.current = null;
+      savedRangeRevisionRef.current = -1;
       if (document.activeElement === el) {
-        placeCaretAtEnd(el);
+        const range = placeCaretAtEnd(el);
+        savedRangeRef.current = range.cloneRange();
+        savedRangeRevisionRef.current = rev;
       }
-      resetHistory(el, value);
+      resetHistory(el, value, rev);
       if (onActiveFormatsChange && !formatsEqual(activeFormatsRef.current, EMPTY_ACTIVE_FORMATS)) {
         activeFormatsRef.current = EMPTY_ACTIVE_FORMATS;
         onActiveFormatsChange(EMPTY_ACTIVE_FORMATS);
@@ -1037,21 +1166,33 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
       (delta: -1 | 1) => {
         const el = editorRef.current;
         if (!el) return;
+        flushPendingTypingSnapshot();
         const nextIndex = historyIndexRef.current + delta;
         const snap = historyRef.current[nextIndex];
         if (!snap) return;
         historyIndexRef.current = nextIndex;
-        lastPushCoalesceableRef.current = false;
-        lastPushTimeRef.current = 0;
         el.innerHTML = snap.html;
+        const rev = flushMutationsRef.current();
+        snap.revision = rev;
         el.dataset.empty = isEditorDomEmpty(el) ? "true" : "false";
         restoreCaretPath(el, snap.caret);
         lastEmittedMarkdownRef.current = snap.markdown;
-        saveCurrentSelection();
+        const range = getSelectionRangeInRoot(el);
+        if (range) {
+          if (!snap.caret) {
+            snap.caret = captureCaretPath(el, range);
+          }
+          savedRangeRef.current = range.cloneRange();
+          savedRangeRevisionRef.current = rev;
+          notifyActiveFormats(range);
+        } else {
+          savedRangeRef.current = null;
+          savedRangeRevisionRef.current = -1;
+        }
         onChange(snap.markdown);
         scrollCaretIntoView(el);
       },
-      [onChange, saveCurrentSelection]
+      [flushPendingTypingSnapshot, notifyActiveFormats, onChange]
     );
 
     // Live block input rules (run ONLY when not IME composing)
@@ -2498,7 +2639,8 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
 
     const handleBlur = useCallback(() => {
       saveCurrentSelection();
-    }, [saveCurrentSelection]);
+      flushPendingTypingSnapshot();
+    }, [flushPendingTypingSnapshot, saveCurrentSelection]);
 
     const classes = ["composer-textarea", "composer-rich-editor", className]
       .filter(Boolean)

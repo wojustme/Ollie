@@ -1,9 +1,10 @@
 // Run with Node 22.6+ using pnpm test:frontend. No WebView or CLI is required.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { effectiveMode, modelWarmup, patchBudget } from "./ipc/performance.ts";
 import {
   createTranslator,
@@ -1102,30 +1103,50 @@ test("mergeTurnMetadata applies incremental turn_metadata_updated patches withou
 });
 
 let storeModulePromise = null;
+let hooksRegistered = false;
+function ensureTsHooks() {
+  if (hooksRegistered || typeof registerHooks !== "function") return;
+  hooksRegistered = true;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (err) {
+        if (
+          context.parentURL &&
+          (specifier.startsWith("./") || specifier.startsWith("../"))
+        ) {
+          for (const suffix of [".ts", ".tsx", "/index.ts", "/index.tsx"]) {
+            const candidate = new URL(specifier + suffix, context.parentURL);
+            if (existsSync(fileURLToPath(candidate))) {
+              return nextResolve(candidate.href, context);
+            }
+          }
+        }
+        throw err;
+      }
+    },
+    load(url, context, nextLoad) {
+      if (url.endsWith(".tsx")) {
+        const source = readFileSync(fileURLToPath(url), "utf8");
+        const { outputText } = ts.transpileModule(source, {
+          fileName: fileURLToPath(url),
+          compilerOptions: {
+            jsx: ts.JsxEmit.ReactJSX,
+            module: ts.ModuleKind.ESNext,
+            target: ts.ScriptTarget.ES2022,
+          },
+        });
+        return { format: "module", source: outputText, shortCircuit: true };
+      }
+      return nextLoad(url, context);
+    },
+  });
+}
+
 function loadStoreModule() {
   if (!storeModulePromise) {
-    if (typeof registerHooks === "function") {
-      registerHooks({
-        resolve(specifier, context, nextResolve) {
-          try {
-            return nextResolve(specifier, context);
-          } catch (err) {
-            if (
-              context.parentURL &&
-              (specifier.startsWith("./") || specifier.startsWith("../"))
-            ) {
-              for (const suffix of [".ts", "/index.ts"]) {
-                const candidate = new URL(specifier + suffix, context.parentURL);
-                if (existsSync(fileURLToPath(candidate))) {
-                  return nextResolve(candidate.href, context);
-                }
-              }
-            }
-            throw err;
-          }
-        },
-      });
-    }
+    ensureTsHooks();
     storeModulePromise = import("./ipc/store.ts");
   }
   return storeModulePromise;
@@ -1713,5 +1734,218 @@ test("remote Codex preview isolates SSH identity, approvals, snapshots and offli
     previewBackend.runAgentDoctor = doctor;
     await storeActions.runDoctor();
     await storeActions.deleteProject(project.projectId);
+  }
+});
+
+test("ContextUsageRing usage signature stays primitive-stable across streaming deltas and recomputes on usage updates", async () => {
+  ensureTsHooks();
+  const {
+    computeContextUsageStats,
+    getThreadUsageSignature,
+    parseThreadUsageSignature,
+    summarizeThreadUsage,
+  } = await import("./components/ContextUsageRing.tsx");
+
+  assert.equal(getThreadUsageSignature(undefined), "");
+  assert.equal(getThreadUsageSignature([]), "");
+  assert.equal(parseThreadUsageSignature(""), null);
+  assert.equal(computeContextUsageStats(null, 200_000), null);
+
+  const completedTurn = {
+    turnId: "turn_1",
+    threadId: "thr_stream_usage",
+    seq: 1,
+    agentId: "codex",
+    status: "completed",
+    assistantText: "Done",
+    reasoningText: "",
+    toolCalls: [],
+    usage: {
+      inputTokens: 100_000,
+      outputTokens: 20_000,
+      cacheReadTokens: 80_000,
+      cacheWriteTokens: 0,
+      totalCostUsd: 0.125,
+    },
+  };
+  const runningTurn = {
+    turnId: "turn_2",
+    threadId: "thr_stream_usage",
+    seq: 2,
+    agentId: "codex",
+    status: "running",
+    assistantText: "",
+    reasoningText: "",
+    toolCalls: [],
+    usage: null,
+  };
+
+  const beforeStart = [completedTurn];
+  const initialSig = getThreadUsageSignature(beforeStart);
+  assert.ok(initialSig.length > 0);
+  // Same array reference hits WeakMap cache
+  assert.equal(summarizeThreadUsage(beforeStart), summarizeThreadUsage(beforeStart));
+
+  // Starting a running turn and emitting 30 streaming delta frames must keep the exact same primitive signature
+  let turns = [completedTurn, runningTurn];
+  assert.equal(getThreadUsageSignature(turns), initialSig);
+  for (let i = 0; i < 30; i++) {
+    turns = [
+      completedTurn,
+      {
+        ...turns[1],
+        assistantText: turns[1].assistantText + `chunk-${i} `,
+        reasoningText: turns[1].reasoningText + `think-${i} `,
+      },
+    ];
+    assert.equal(getThreadUsageSignature(turns), initialSig);
+  }
+
+  // Stats computation & tone thresholds
+  const parsed = parseThreadUsageSignature(initialSig);
+  assert.deepEqual(parsed, {
+    latestInput: 100_000,
+    latestCacheRead: 80_000,
+    totalIn: 100_000,
+    totalOut: 20_000,
+    totalCost: 0.125,
+  });
+  const normalStats = computeContextUsageStats(parsed, 200_000);
+  assert.equal(normalStats.pct, 50);
+  assert.equal(normalStats.tone, "normal");
+  assert.equal(normalStats.cacheHitPct, 80);
+  assert.equal(normalStats.totalTokens, 120_000);
+  assert.equal(normalStats.totalCostText, "$0.1250");
+  assert.equal(computeContextUsageStats(parsed, 150_000).tone, "warn");
+  assert.equal(computeContextUsageStats(parsed, 110_000).tone, "danger");
+  assert.equal(computeContextUsageStats(parsed, null).tone, "neutral");
+
+  // Completing the turn with new usage updates the signature immediately (including zero cost)
+  const finishedTurns = [
+    completedTurn,
+    {
+      ...turns[1],
+      status: "completed",
+      usage: {
+        inputTokens: 170_000,
+        outputTokens: 30_000,
+        cacheReadTokens: 180_000,
+        cacheWriteTokens: 0,
+        totalCostUsd: 0,
+      },
+    },
+  ];
+  const finishedSig = getThreadUsageSignature(finishedTurns);
+  assert.notEqual(finishedSig, initialSig);
+  const finishedStats = computeContextUsageStats(parseThreadUsageSignature(finishedSig), 200_000);
+  assert.equal(finishedStats.effectivePromptTokens, 180_000);
+  assert.equal(finishedStats.pct, 90);
+  assert.equal(finishedStats.tone, "danger");
+  assert.equal(finishedStats.totalTokens, 320_000);
+  assert.equal(finishedStats.totalCostText, "$0.1250");
+});
+
+test("Composer and ContextUsageRing store selectors remain Object.is-stable during streaming turn_delta bursts", async () => {
+  const { getState, handleEngineEvent, subscribe } = await loadStoreModule();
+  const { getThreadUsageSignature } = await import("./components/ContextUsageRing.tsx");
+
+  const threadId = "thr_selector_stability_test";
+  const baseTurn = {
+    turnId: "turn_sel_1",
+    threadId,
+    seq: 1,
+    agentId: "codex",
+    modelId: "gpt-6.1-sol",
+    reasoningEffort: "medium",
+    inferenceSpeed: null,
+    executionMode: "supervised",
+    prompt: "stream test",
+    attachments: [],
+    steeringNotes: [],
+    assistantText: "",
+    reasoningText: "",
+    toolCalls: [],
+    planItems: [],
+    status: "running",
+    errorMessage: null,
+    preSnapshotRef: null,
+    postSnapshotRef: null,
+    footprint: null,
+    usage: null,
+    contextMode: "native_resume",
+    reviewOfSeq: null,
+    handoffFromAgentId: null,
+    startedAt: "2026-12-26T10:00:00.000Z",
+    completedAt: null,
+  };
+
+  handleEngineEvent({ type: "turn_started", turn: baseTurn });
+
+  const readSelectors = (s) => {
+    const turns = s.turnsByThread[threadId];
+    const last = turns?.at(-1);
+    return {
+      turnsRef: turns,
+      lastTurnSeq: last?.seq ?? null,
+      lastTurnAgentId: last?.agentId ?? null,
+      lastTurnReviewOfSeq: last?.reviewOfSeq ?? null,
+      previousAgent: handoffFrom(turns, "codex"),
+      usageSig: getThreadUsageSignature(turns),
+    };
+  };
+
+  let prev = readSelectors(getState());
+  let turnsRefChanges = 0;
+  let selectorChanges = 0;
+
+  const unsubscribe = subscribe(() => {
+    const next = readSelectors(getState());
+    if (!Object.is(next.turnsRef, prev.turnsRef)) turnsRefChanges++;
+    if (
+      !Object.is(next.lastTurnSeq, prev.lastTurnSeq) ||
+      !Object.is(next.lastTurnAgentId, prev.lastTurnAgentId) ||
+      !Object.is(next.lastTurnReviewOfSeq, prev.lastTurnReviewOfSeq) ||
+      !Object.is(next.previousAgent, prev.previousAgent) ||
+      !Object.is(next.usageSig, prev.usageSig)
+    ) {
+      selectorChanges++;
+    }
+    prev = next;
+  });
+
+  try {
+    for (let i = 0; i < 40; i++) {
+      handleEngineEvent({
+        type: "turn_delta",
+        threadId,
+        turnId: baseTurn.turnId,
+        textDelta: `token-${i} `,
+        reasoningDelta: i % 2 === 0 ? `r-${i} ` : null,
+      });
+    }
+    assert.equal(turnsRefChanges, 40);
+    assert.equal(selectorChanges, 0);
+
+    // Finalizing the turn with usage triggers the usage selector exactly once
+    handleEngineEvent({
+      type: "turn_finished",
+      turn: {
+        ...getState().turnsByThread[threadId][0],
+        status: "completed",
+        completedAt: "2026-12-26T10:00:05.000Z",
+        usage: {
+          inputTokens: 12_000,
+          outputTokens: 3_000,
+          cacheReadTokens: 4_000,
+          cacheWriteTokens: 0,
+          totalCostUsd: 0.04,
+        },
+      },
+    });
+    assert.equal(selectorChanges, 1);
+    assert.ok(prev.usageSig.length > 0);
+  } finally {
+    unsubscribe();
+    handleEngineEvent({ type: "thread_deleted", threadId });
   }
 });
