@@ -11,8 +11,8 @@ pub use crate::diff::{
 };
 use crate::git::{
     current_branch, current_head_sha, detect_default_branch, fallback_identity_envs, is_git_repo,
-    local_branch_exists, run_git, run_git_allow_failure, run_git_with_env, run_git_with_options,
-    GitRunOptions,
+    local_branch_exists, probe_worktree, run_git, run_git_allow_failure, run_git_with_env,
+    run_git_with_options, GitRunOptions,
 };
 use crate::index::SnapshotIndex;
 use crate::worktree::{safe_slug, validate_worktree};
@@ -64,11 +64,11 @@ pub async fn capture_snapshot(
     phase: SnapshotPhase,
 ) -> WorkspaceResult<Option<String>> {
     let workspace_dir = workspace_dir.as_ref();
-    if !is_git_repo(workspace_dir).await {
+    let Some(info) = probe_worktree(workspace_dir, false).await? else {
         return Ok(None);
-    }
+    };
 
-    let index = SnapshotIndex::acquire(workspace_dir).await?;
+    let index = SnapshotIndex::acquire_in_git_dir(workspace_dir, &info.git_dir).await?;
     let tree_sha = index.write_tree().await?;
     let ref_name = snapshot_ref_name(thread_id, turn_seq, phase);
     let message = format!(
@@ -76,7 +76,13 @@ pub async fn capture_snapshot(
         phase.as_str()
     );
 
-    let commit_sha = commit_tree(workspace_dir, &tree_sha, &message).await?;
+    let commit_sha = commit_tree_with_parent(
+        workspace_dir,
+        &tree_sha,
+        info.head_commit.as_deref(),
+        &message,
+    )
+    .await?;
     run_git(
         workspace_dir,
         &["update-ref", "--no-deref", &ref_name, &commit_sha],
@@ -85,12 +91,12 @@ pub async fn capture_snapshot(
     Ok(Some(ref_name))
 }
 
-async fn commit_tree(
+async fn commit_tree_with_parent(
     workspace_dir: &Path,
     tree_sha: &str,
+    parent_sha: Option<&str>,
     message: &str,
 ) -> WorkspaceResult<String> {
-    let parent_sha = current_head_sha(workspace_dir).await?;
     let commit_envs = vec![
         ("GIT_AUTHOR_NAME", OsString::from("Ollie Snapshot")),
         ("GIT_AUTHOR_EMAIL", OsString::from("snapshot@ollie.local")),
@@ -101,7 +107,7 @@ async fn commit_tree(
         ),
     ];
 
-    let commit_out = if let Some(ref parent) = parent_sha {
+    let commit_out = if let Some(parent) = parent_sha {
         run_git_with_env(
             workspace_dir,
             &[
@@ -147,8 +153,11 @@ pub async fn revert_to_snapshot(
     snapshot_ref: &str,
 ) -> WorkspaceResult<()> {
     let root = workspace_dir.as_ref();
-    let top = crate::repo_top_level(root)
+    let info = probe_worktree(root, true)
         .await?
+        .ok_or_else(|| WorkspaceError::NotAGitRepo(root.into()))?;
+    let top = info
+        .top_level
         .ok_or_else(|| WorkspaceError::NotAGitRepo(root.into()))?;
     if top.canonicalize()? != root.canonicalize()? {
         return Err(WorkspaceError::Other(
@@ -163,7 +172,7 @@ pub async fn revert_to_snapshot(
     {
         return Err(WorkspaceError::InvalidReference(snapshot_ref.into()));
     }
-    let index = SnapshotIndex::acquire(root).await?;
+    let index = SnapshotIndex::acquire_in_git_dir(root, &info.git_dir).await?;
     let rev = format!("{snapshot_ref}^{{tree}}");
     let out = run_git_allow_failure(root, &["rev-parse", "--verify", "--quiet", &rev]).await?;
     if !out.success {
@@ -237,9 +246,10 @@ pub async fn revert_to_snapshot(
             target,
         ])
         .await?;
-    let commit = commit_tree(
+    let commit = commit_tree_with_parent(
         root,
         &before,
+        info.head_commit.as_deref(),
         &format!("Ollie rescue before reverting to {snapshot_ref}"),
     )
     .await?;

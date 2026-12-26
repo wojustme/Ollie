@@ -1174,6 +1174,283 @@ async fn diff_views_pin_live_tree_and_preserve_statistics_without_patches() {
 }
 
 #[tokio::test]
+async fn fast_live_diff_count_avoids_private_index_and_handles_edge_cases() {
+    use ollie_workspace::{compute_diff_view, DiffView};
+
+    // Non-git directory returns empty cleanly.
+    let non_git = TempDir::new().unwrap();
+    let non_git_count = compute_diff_view(
+        non_git.path(),
+        "thread",
+        None,
+        None,
+        DiffView::Count {
+            after_turn_seq: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(non_git_count.files.is_empty());
+
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    let private_index = root.join(".git/ollie-snapshot.index");
+
+    // Unborn repo with untracked & staged files works read-only without creating private index.
+    std::fs::write(root.join("first.txt"), "one\n").unwrap();
+    let unborn_count = compute_diff_view(
+        root,
+        "thread",
+        None,
+        None,
+        DiffView::Count {
+            after_turn_seq: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(unborn_count.base_ref, "EMPTY");
+    assert_eq!(unborn_count.files.len(), 1);
+    assert!(!private_index.exists());
+    // Explicit Some("HEAD") on unborn repo still rejects as InvalidReference.
+    assert!(compute_diff_view(
+        root,
+        "thread",
+        Some("HEAD"),
+        None,
+        DiffView::Count {
+            after_turn_seq: None,
+        },
+    )
+    .await
+    .is_err());
+
+    // Remove the untracked unborn test file, then commit base files.
+    std::fs::remove_file(root.join("first.txt")).unwrap();
+    commit_file(root, ".gitignore", "ignored.log\n", "gitignore").await;
+    commit_file(root, "keep.txt", "v1\n", "keep").await;
+    commit_file(root, "recreate.txt", "orig\n", "recreate").await;
+    commit_file(root, "rename_src.txt", "line1\nline2\nline3\n", "rename").await;
+    commit_file(root, "head_only.txt", "committed\n", "head only").await;
+
+    // Clean repo -> 0 files, no private index created.
+    let clean = compute_diff_view(
+        root,
+        "thread",
+        None,
+        None,
+        DiffView::Count {
+            after_turn_seq: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean.base_ref, "HEAD");
+    assert!(clean.files.is_empty(), "files={:?}", clean.files);
+    assert!(!private_index.exists());
+
+    // Create dirty changes covering:
+    // 1. Modified tracked file
+    std::fs::write(root.join("keep.txt"), "v2\n").unwrap();
+    // 2. Untracked nested unicode file with spaces
+    std::fs::create_dir_all(root.join("nested dir")).unwrap();
+    std::fs::write(root.join("nested dir/中文.txt"), "hello\n").unwrap();
+    // 3. Ignored file (must NOT be counted)
+    std::fs::write(root.join("ignored.log"), "skip\n").unwrap();
+    // 4. Staged rename (`git mv`) -> counts as 1 file matching `diff -M`
+    run_git(root, &["mv", "rename_src.txt", "rename_dst.txt"])
+        .await
+        .unwrap();
+    // 5. Staged add then deleted in worktree (`AD`) -> net 0 change
+    std::fs::write(root.join("transient.txt"), "temp\n").unwrap();
+    run_git(root, &["add", "transient.txt"]).await.unwrap();
+    std::fs::remove_file(root.join("transient.txt")).unwrap();
+    // 6. Staged delete then recreated untracked (`D ` + `??`) -> deduplicated to 1 file
+    run_git(root, &["rm", "recreate.txt"]).await.unwrap();
+    std::fs::write(root.join("recreate.txt"), "replaced\n").unwrap();
+
+    // base_ref = None -> fast path, no private index created.
+    let live_none = compute_diff_view(
+        root,
+        "thread",
+        None,
+        None,
+        DiffView::Count {
+            after_turn_seq: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_none.files.len(), 4, "files={:?}", live_none.files);
+    assert!(!private_index.exists());
+    assert!(live_none.files.iter().all(|f| f.path != "ignored.log"));
+    assert!(live_none.files.iter().all(|f| f.path != "transient.txt"));
+
+    // base_ref = Some("main") when main == HEAD -> also takes fast read-only path!
+    let live_main = compute_diff_view(
+        root,
+        "thread",
+        Some("main"),
+        None,
+        DiffView::Count {
+            after_turn_seq: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_main.files.len(), 4, "files={:?}", live_main.files);
+    assert!(!private_index.exists());
+
+    // When base_ref != HEAD (HEAD~1 lacks head_only.txt), falls back to tree diff accurately (5 files).
+    let fallback = compute_diff_view(
+        root,
+        "thread",
+        Some("HEAD~1"),
+        None,
+        DiffView::Count {
+            after_turn_seq: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fallback.files.len(), 5, "files={:?}", fallback.files);
+    assert!(private_index.exists());
+}
+
+#[tokio::test]
+async fn two_stage_diff_summary_skips_numstat_in_stage1_and_reuses_pinned_tree_in_stage2() {
+    use ollie_workspace::{compute_diff_view, DiffView, MAX_FILE_PATCH_BYTES};
+
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    commit_file(root, "alpha.txt", "a1\na2\n", "base").await;
+    commit_file(root, "beta.txt", "b1\nb2\nb3\n", "beta").await;
+
+    std::fs::write(root.join("alpha.txt"), "a1\na2-edited\na3\n").unwrap();
+    std::fs::write(root.join("beta.txt"), "b1\n").unwrap();
+    std::fs::write(root.join("big.txt"), "extra long line\n".repeat(40_000)).unwrap();
+
+    // Stage 1: include_stats=false + preview first file (or preferred path).
+    let stage1 = compute_diff_view(
+        root,
+        "thread",
+        None,
+        None,
+        DiffView::SummaryWithOptions {
+            preview: Some(Some("big.txt")),
+            include_stats: false,
+            head_ref: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(stage1.files.len(), 3);
+    assert_eq!(stage1.total_additions, 0);
+    assert_eq!(stage1.total_deletions, 0);
+    assert!(stage1
+        .files
+        .iter()
+        .all(|f| f.additions == 0 && f.deletions == 0));
+    assert!(stage1.raw_diff.is_empty());
+    assert_eq!(stage1.head_ref.len(), 40);
+    let previewed: Vec<_> = stage1
+        .files
+        .iter()
+        .filter(|f| !f.patch.is_empty())
+        .collect();
+    assert_eq!(previewed.len(), 1);
+    assert_eq!(previewed[0].path, "big.txt");
+    assert!(previewed[0].patch.len() <= MAX_FILE_PATCH_BYTES);
+    assert!(previewed[0].patch.contains("diff truncated"));
+
+    // Mutate working tree AFTER Stage 1 so Stage 2 proves it reused the pinned tree OID
+    // rather than re-running `add -A + write-tree`.
+    std::fs::write(root.join("after_stage1.txt"), "brand new\n").unwrap();
+    std::fs::write(root.join("alpha.txt"), "completely overwritten\n").unwrap();
+
+    // Stage 2: include_stats=true with pinned head_ref from Stage 1 and no preview.
+    let stage2 = compute_diff_view(
+        root,
+        "thread",
+        None,
+        None,
+        DiffView::SummaryWithOptions {
+            preview: None,
+            include_stats: true,
+            head_ref: Some(&stage1.head_ref),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(stage2.head_ref, stage1.head_ref);
+    assert_eq!(stage2.files.len(), 3);
+    assert!(stage2.files.iter().all(|f| f.path != "after_stage1.txt"));
+    assert!(stage2.files.iter().all(|f| f.patch.is_empty()));
+    let alpha = stage2.files.iter().find(|f| f.path == "alpha.txt").unwrap();
+    assert_eq!(alpha.additions, 2);
+    assert_eq!(alpha.deletions, 1);
+    let beta = stage2.files.iter().find(|f| f.path == "beta.txt").unwrap();
+    assert_eq!(beta.additions, 0);
+    assert_eq!(beta.deletions, 2);
+    let big = stage2.files.iter().find(|f| f.path == "big.txt").unwrap();
+    assert_eq!(big.additions, 40_000);
+    assert_eq!(big.deletions, 0);
+    assert_eq!(stage2.total_additions, 40_002);
+    assert_eq!(stage2.total_deletions, 3);
+
+    // Invalid pinned head_ref must be rejected.
+    assert!(compute_diff_view(
+        root,
+        "thread",
+        None,
+        None,
+        DiffView::SummaryWithOptions {
+            preview: None,
+            include_stats: true,
+            head_ref: Some("--bad"),
+        },
+    )
+    .await
+    .is_err());
+}
+
+#[tokio::test]
+async fn collapsed_rev_parse_handles_detached_head_git_dir_and_symlink_guards() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    let sha = commit_file(root, "a.txt", "hello\n", "init").await;
+
+    // Inside `.git` is not inside work tree.
+    assert!(!is_git_repo(root.join(".git")).await);
+    assert_eq!(current_branch(root.join(".git")).await.unwrap(), None);
+    assert_eq!(current_head_sha(root.join(".git")).await.unwrap(), None);
+
+    // Detached HEAD: current_branch is None, current_head_sha still returns SHA.
+    run_git(root, &["checkout", "--detach", "HEAD"])
+        .await
+        .unwrap();
+    assert_eq!(current_branch(root).await.unwrap(), None);
+    assert_eq!(
+        current_head_sha(root).await.unwrap().as_deref(),
+        Some(sha.as_str())
+    );
+
+    // Symlink guard on private snapshot index still refuses symlinks.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("a.txt"), root.join(".git/ollie-snapshot.index"))
+            .unwrap();
+        let err = capture_snapshot(root, "symlink-thread", 1, SnapshotPhase::Pre)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "unexpected err: {err}");
+    }
+}
+
+#[tokio::test]
 async fn worktree_registration_must_match_both_path_and_thread_branch() {
     let repo = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();

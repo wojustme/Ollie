@@ -19,6 +19,10 @@ impl<'a> SnapshotIndex<'a> {
     pub(crate) async fn acquire(root: &'a Path) -> WorkspaceResult<Self> {
         let out = run_git_readonly(root, &["rev-parse", "--absolute-git-dir"]).await?;
         let dir = Path::new(out.stdout.trim_end_matches(['\r', '\n']));
+        Self::acquire_in_git_dir(root, dir).await
+    }
+
+    pub(crate) async fn acquire_in_git_dir(root: &'a Path, dir: &Path) -> WorkspaceResult<Self> {
         if !dir.is_absolute() || !dir.is_dir() {
             return Err(WorkspaceError::NotAGitRepo(root.to_path_buf()));
         }
@@ -57,6 +61,18 @@ impl<'a> SnapshotIndex<'a> {
     }
 
     pub(crate) async fn run(&self, args: &[&str]) -> WorkspaceResult<GitOutput> {
+        self.run_with_locks(args, false).await
+    }
+
+    async fn run_readonly(&self, args: &[&str]) -> WorkspaceResult<GitOutput> {
+        self.run_with_locks(args, true).await
+    }
+
+    async fn run_with_locks(
+        &self,
+        args: &[&str],
+        optional_locks_zero: bool,
+    ) -> WorkspaceResult<GitOutput> {
         let envs = [env_kv("GIT_INDEX_FILE", &self.path)];
         // External index helpers may assume they own the user's index.
         let mut argv = vec![
@@ -74,15 +90,16 @@ impl<'a> SnapshotIndex<'a> {
             "submodule.recurse=false",
         ];
         argv.extend_from_slice(args);
-        run_git_with_env(self.root, &argv, &envs, false, false).await
+        run_git_with_env(self.root, &argv, &envs, optional_locks_zero, false).await
     }
 
     async fn refresh(&self) -> WorkspaceResult<String> {
         // An untracked file may now be ignored. A cached index would still
-        // track it, e.g. when a repository adds a new .gitignore rule.
+        // track it, e.g. when a repository adds a new .gitignore rule anywhere
+        // in the tree or updates .git/info/exclude.
         if self.path.exists()
             && !self
-                .run(&["ls-files", "-ci", "--exclude-standard", "-z"])
+                .run_readonly(&["ls-files", "-ci", "--exclude-standard", "-z"])
                 .await?
                 .stdout_bytes
                 .is_empty()
@@ -118,4 +135,14 @@ pub(crate) fn is_object_id(value: &str) -> bool {
 
 pub(crate) async fn working_tree(root: &Path) -> WorkspaceResult<String> {
     SnapshotIndex::acquire(root).await?.write_tree().await
+}
+
+pub(crate) async fn working_tree_in_git_dir(
+    root: &Path,
+    git_dir: &Path,
+) -> WorkspaceResult<String> {
+    SnapshotIndex::acquire_in_git_dir(root, git_dir)
+        .await?
+        .write_tree()
+        .await
 }

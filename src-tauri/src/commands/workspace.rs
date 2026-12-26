@@ -38,12 +38,30 @@ pub async fn get_thread_diff_summary(
     thread_id: String,
     turn_seq: Option<i64>,
     preview_path: Option<String>,
+    include_stats: Option<bool>,
+    head_ref: Option<String>,
 ) -> Result<WorktreeDiffResponse, String> {
-    let view = match preview_path.as_deref() {
-        None => DiffView::Summary,
-        Some(path) => DiffView::Preview {
-            preferred_path: (!path.is_empty()).then_some(path),
-        },
+    let include_stats = include_stats.unwrap_or(true);
+    let pinned_head = if turn_seq.is_none() {
+        head_ref.as_deref()
+    } else {
+        None
+    };
+    let view = if include_stats && pinned_head.is_none() {
+        match preview_path.as_deref() {
+            None => DiffView::Summary,
+            Some(path) => DiffView::Preview {
+                preferred_path: (!path.is_empty()).then_some(path),
+            },
+        }
+    } else {
+        DiffView::SummaryWithOptions {
+            preview: preview_path
+                .as_deref()
+                .map(|path| (!path.is_empty()).then_some(path)),
+            include_stats,
+            head_ref: pinned_head,
+        }
     };
     engine
         .get_thread_diff_view(&thread_id, turn_seq, view)

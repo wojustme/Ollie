@@ -5,6 +5,7 @@
 //! `LC_ALL=C` for deterministic parsing, and apply `CREATE_NO_WINDOW` on
 //! Windows so subprocesses never flash a console window.
 
+use crate::index::is_object_id;
 use crate::{WorkspaceError, WorkspaceResult};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -260,16 +261,166 @@ pub async fn repo_top_level(path: impl AsRef<Path>) -> WorkspaceResult<Option<Pa
     }
 }
 
+/// Combined worktree metadata resolved from a single `git rev-parse` invocation.
+#[derive(Debug, Clone)]
+pub(crate) struct WorktreeGitInfo {
+    pub(crate) git_dir: PathBuf,
+    pub(crate) top_level: Option<PathBuf>,
+    pub(crate) head_commit: Option<String>,
+}
+
+/// Probe whether `path` is inside a Git working tree while resolving its absolute Git dir,
+/// optional top-level directory, and optional `HEAD` commit SHA in one `git rev-parse` call.
+///
+/// Returns `Ok(None)` if `path` does not exist or is not inside a Git working tree.
+pub(crate) async fn probe_worktree(
+    path: &Path,
+    include_top_level: bool,
+) -> WorkspaceResult<Option<WorktreeGitInfo>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    let args: &[&str] = if include_top_level {
+        &[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "HEAD^{commit}",
+        ]
+    } else {
+        &[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--absolute-git-dir",
+            "HEAD^{commit}",
+        ]
+    };
+
+    let out = run_git_allow_failure(path, args).await?;
+    let mut lines: Vec<&str> = out
+        .stdout
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    if lines.first().copied() != Some("true") {
+        return Ok(None);
+    }
+
+    if include_top_level {
+        if out.success && lines.len() == 4 && is_object_id(lines[3]) {
+            let top = PathBuf::from(lines[1]);
+            let git_dir = PathBuf::from(lines[2]);
+            if top.is_dir() && git_dir.is_absolute() && git_dir.is_dir() {
+                return Ok(Some(WorktreeGitInfo {
+                    git_dir,
+                    top_level: Some(top),
+                    head_commit: Some(lines[3].to_string()),
+                }));
+            }
+        } else if !out.success {
+            if lines.last().copied() == Some("HEAD^{commit}") {
+                lines.pop();
+            }
+            if lines.len() == 3 {
+                let top = PathBuf::from(lines[1]);
+                let git_dir = PathBuf::from(lines[2]);
+                if top.is_dir() && git_dir.is_absolute() && git_dir.is_dir() {
+                    return Ok(Some(WorktreeGitInfo {
+                        git_dir,
+                        top_level: Some(top),
+                        head_commit: None,
+                    }));
+                }
+            }
+        }
+    } else if out.success && lines.len() == 3 && is_object_id(lines[2]) {
+        let git_dir = PathBuf::from(lines[1]);
+        if git_dir.is_absolute() && git_dir.is_dir() {
+            return Ok(Some(WorktreeGitInfo {
+                git_dir,
+                top_level: None,
+                head_commit: Some(lines[2].to_string()),
+            }));
+        }
+    } else if !out.success {
+        if lines.last().copied() == Some("HEAD^{commit}") {
+            lines.pop();
+        }
+        if lines.len() == 2 {
+            let git_dir = PathBuf::from(lines[1]);
+            if git_dir.is_absolute() && git_dir.is_dir() {
+                return Ok(Some(WorktreeGitInfo {
+                    git_dir,
+                    top_level: None,
+                    head_commit: None,
+                }));
+            }
+        }
+    }
+
+    // Fallback for exotic paths (e.g., containing embedded newlines).
+    let git_dir_out = run_git_readonly(path, &["rev-parse", "--absolute-git-dir"]).await?;
+    let git_dir = PathBuf::from(git_dir_out.stdout.trim_end_matches(['\r', '\n']));
+    if !git_dir.is_absolute() || !git_dir.is_dir() {
+        return Err(WorkspaceError::NotAGitRepo(path.to_path_buf()));
+    }
+    let top_level = if include_top_level {
+        repo_top_level(path).await?
+    } else {
+        None
+    };
+    let head_out =
+        run_git_allow_failure(path, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
+    let head_commit = if head_out.success {
+        let sha = head_out.stdout.trim();
+        is_object_id(sha).then(|| sha.to_string())
+    } else {
+        None
+    };
+    Ok(Some(WorktreeGitInfo {
+        git_dir,
+        top_level,
+        head_commit,
+    }))
+}
+
 /// Return the currently checked-out branch name (if not detached and in a git repo).
 pub async fn current_branch(repo_root: impl AsRef<Path>) -> WorkspaceResult<Option<String>> {
     let repo_root = repo_root.as_ref();
-    if !is_git_repo(repo_root).await {
+    if !repo_root.exists() {
         return Ok(None);
     }
-    let out =
-        run_git_allow_failure(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+    let out = run_git_allow_failure(
+        repo_root,
+        &[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--symbolic-full-name",
+            "HEAD",
+        ],
+    )
+    .await?;
+    let mut lines = out.stdout.lines().map(|l| l.trim_end_matches('\r'));
+    if lines.next() != Some("true") {
+        return Ok(None);
+    }
     if out.success {
-        let name = out.stdout.trim();
+        if let Some(sym) = lines.next() {
+            if let Some(short) = sym.strip_prefix("refs/heads/") {
+                if !short.is_empty() {
+                    return Ok(Some(short.to_string()));
+                }
+            }
+        }
+        return Ok(None);
+    }
+    // Unborn HEAD: rev-parse fails on HEAD even though symbolic-ref succeeds.
+    let sym =
+        run_git_allow_failure(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+    if sym.success {
+        let name = sym.stdout.trim();
         if !name.is_empty() {
             return Ok(Some(name.to_string()));
         }
@@ -325,8 +476,13 @@ pub async fn detect_default_branch(repo_root: impl AsRef<Path>) -> WorkspaceResu
     }
 
     // 3. Current symbolic HEAD (handles unborn HEAD or custom default branch like `develop`)
-    if let Some(branch) = current_branch(repo_root).await? {
-        return Ok(Some(branch));
+    let sym =
+        run_git_allow_failure(repo_root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+    if sym.success {
+        let name = sym.stdout.trim();
+        if !name.is_empty() {
+            return Ok(Some(name.to_string()));
+        }
     }
 
     // 4. First local branch in refs/heads
@@ -353,16 +509,26 @@ pub async fn detect_default_branch(repo_root: impl AsRef<Path>) -> WorkspaceResu
 /// Return the commit SHA pointed to by `HEAD`, or `None` if not a Git repo or `HEAD` is unborn.
 pub async fn current_head_sha(repo_root: impl AsRef<Path>) -> WorkspaceResult<Option<String>> {
     let repo_root = repo_root.as_ref();
-    if !is_git_repo(repo_root).await {
+    if !repo_root.exists() {
         return Ok(None);
     }
-    let out =
-        run_git_allow_failure(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
-    if out.success {
-        let sha = out.stdout.trim();
-        if !sha.is_empty() {
-            return Ok(Some(sha.to_string()));
-        }
+    let out = run_git_allow_failure(
+        repo_root,
+        &["rev-parse", "--is-inside-work-tree", "HEAD^{commit}"],
+    )
+    .await?;
+    if !out.success {
+        return Ok(None);
+    }
+    let mut lines = out.stdout.lines().map(|l| l.trim_end_matches('\r'));
+    if lines.next() != Some("true") {
+        return Ok(None);
+    }
+    let Some(sha) = lines.next() else {
+        return Ok(None);
+    };
+    if lines.next().is_none() && is_object_id(sha) {
+        return Ok(Some(sha.to_string()));
     }
     Ok(None)
 }

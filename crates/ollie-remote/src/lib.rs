@@ -184,6 +184,12 @@ impl From<DiffView<'_>> for View {
             DiffView::Preview { preferred_path } => Self::Preview {
                 preferred_path: preferred_path.map(str::to_owned),
             },
+            DiffView::SummaryWithOptions { preview, .. } => match preview {
+                None => Self::Summary,
+                Some(preferred_path) => Self::Preview {
+                    preferred_path: preferred_path.map(str::to_owned),
+                },
+            },
             DiffView::File {
                 path,
                 old_path,

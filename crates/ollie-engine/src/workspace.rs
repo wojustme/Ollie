@@ -3,6 +3,34 @@ use ollie_core::WorktreePolicy;
 use ollie_workspace::{
     compute_diff_view, snapshot_ref_name, validate_worktree, DiffView, WorkspaceError,
 };
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const WORKSPACE_FILES_CACHE_TTL: Duration = Duration::from_secs(8);
+const WORKSPACE_FILES_CACHE_MAX_ENTRIES: usize = 8;
+
+struct WorkspaceFilesCacheEntry {
+    canonical_root: PathBuf,
+    files: Arc<Vec<(String, String)>>,
+    fetched_at: Instant,
+    last_used: Instant,
+}
+
+static WORKSPACE_FILES_CACHE: OnceLock<Mutex<Vec<WorkspaceFilesCacheEntry>>> = OnceLock::new();
+
+fn workspace_files_cache() -> &'static Mutex<Vec<WorkspaceFilesCacheEntry>> {
+    WORKSPACE_FILES_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn canonical_workspace_key(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+pub(crate) fn invalidate_workspace_files_cache(dir: &Path) {
+    let canonical = canonical_workspace_key(dir);
+    let mut cache = workspace_files_cache().lock();
+    cache.retain(|entry| entry.canonical_root != canonical && entry.canonical_root != dir);
+}
 
 fn git_error(error: WorkspaceError) -> OllieError {
     OllieError::Git(error.to_string())
@@ -182,6 +210,7 @@ impl OllieEngine {
                 revert_to_snapshot(&workspace_dir, &expected)
                     .await
                     .map_err(git_error)?;
+                invalidate_workspace_files_cache(&workspace_dir);
             }
         } else if turn_seq > 0 {
             self.store.turn_at(thread_id, turn_seq)?;
@@ -232,6 +261,8 @@ impl OllieEngine {
         )
         .await
         .map_err(|e| OllieError::Git(e.to_string()))?;
+        invalidate_workspace_files_cache(Path::new(&project.repo_root_path));
+        invalidate_workspace_files_cache(Path::new(wt_path));
 
         self.emit(EngineEvent::SystemNotice {
             level: "info".to_string(),
@@ -318,6 +349,7 @@ impl OllieEngine {
                 warn!(thread_id = %thread.thread_id, "Refusing cleanup after worktree branch mismatch");
                 return;
             }
+            invalidate_workspace_files_cache(Path::new(wt_path));
             if let Err(err) = WorktreeEngine::remove_thread_worktree(
                 repo_root,
                 wt_path,
@@ -337,44 +369,135 @@ impl OllieEngine {
     }
 }
 
-fn collect_workspace_files(root: &Path, query: &str, limit: usize) -> Vec<String> {
-    let mut files = git_ls_files(root).unwrap_or_else(|| walk_local_files(root, 4, 2500));
-    files.sort();
-    files.dedup();
-
-    if query.is_empty() {
-        files.truncate(limit);
-        return files;
+fn get_or_load_workspace_files(root: &Path, ttl: Duration) -> Arc<Vec<(String, String)>> {
+    let key = canonical_workspace_key(root);
+    let now = Instant::now();
+    {
+        let mut cache = workspace_files_cache().lock();
+        if let Some(entry) = cache.iter_mut().find(|entry| entry.canonical_root == key) {
+            if now.saturating_duration_since(entry.fetched_at) < ttl {
+                entry.last_used = now;
+                return Arc::clone(&entry.files);
+            }
+        }
     }
 
-    let mut scored: Vec<(i32, usize, String)> = Vec::new();
-    for path in files {
-        let lower = path.to_lowercase();
-        let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    let mut raw = git_ls_files(root).unwrap_or_else(|| walk_local_files(root, 4, 2500));
+    raw.sort();
+    raw.dedup();
+    let files = Arc::new(
+        raw.into_iter()
+            .map(|path| {
+                let lower = path.to_lowercase();
+                (path, lower)
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    let inserted_at = Instant::now();
+    let mut cache = workspace_files_cache().lock();
+    cache.retain(|entry| {
+        entry.canonical_root != key && inserted_at.saturating_duration_since(entry.fetched_at) < ttl
+    });
+    while cache.len() >= WORKSPACE_FILES_CACHE_MAX_ENTRIES {
+        if let Some((evict_idx, _)) = cache
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.last_used)
+        {
+            cache.swap_remove(evict_idx);
+        } else {
+            break;
+        }
+    }
+    cache.push(WorkspaceFilesCacheEntry {
+        canonical_root: key,
+        files: Arc::clone(&files),
+        fetched_at: inserted_at,
+        last_used: inserted_at,
+    });
+    files
+}
+
+fn collect_workspace_files(root: &Path, query: &str, limit: usize) -> Vec<String> {
+    collect_workspace_files_with_ttl(root, query, limit, WORKSPACE_FILES_CACHE_TTL)
+}
+
+fn collect_workspace_files_with_ttl(
+    root: &Path,
+    query: &str,
+    limit: usize,
+    ttl: Duration,
+) -> Vec<String> {
+    let files = get_or_load_workspace_files(root, ttl);
+
+    if query.is_empty() {
+        return files.iter().take(limit).map(|(p, _)| p.clone()).collect();
+    }
+
+    let mut scored: Vec<(i32, usize, &str)> = Vec::new();
+    for (path, lower) in files.iter() {
+        let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
         let score = if basename.starts_with(query) {
             0
         } else if basename.contains(query) {
             1
         } else if lower.contains(query) {
             2
-        } else if is_subsequence(query, &lower) {
+        } else if is_subsequence(query, lower) {
             3
         } else {
             continue;
         };
-        scored.push((score, path.len(), path));
+        scored.push((score, path.len(), path.as_str()));
     }
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-    scored.into_iter().take(limit).map(|(_, _, p)| p).collect()
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, p)| p.to_owned())
+        .collect()
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 fn git_ls_files(root: &Path) -> Option<Vec<String>> {
-    let out = std::process::Command::new("git")
+    let mut cmd = std::process::Command::new("git");
+    for var in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C")
         .arg("-C")
         .arg(root)
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
-        .output()
-        .ok()?;
+        .args([
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -442,4 +565,71 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod workspace_files_cache_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn workspace_files_cache_hits_invalidates_scores_and_bounds_entries() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("README.md"), "# Ollie\n").unwrap();
+        std::fs::write(root.join("src/App.tsx"), "export {};\n").unwrap();
+        std::fs::write(root.join("src/my_readme_helper.ts"), "export {};\n").unwrap();
+
+        invalidate_workspace_files_cache(root);
+
+        let initial = collect_workspace_files(root, "", 40);
+        assert_eq!(
+            initial,
+            vec!["README.md", "src/App.tsx", "src/my_readme_helper.ts"]
+        );
+
+        // Scoring uses pre-lowercased paths: basename prefix ("README.md") beats
+        // basename substring ("my_readme_helper.ts").
+        let scored = collect_workspace_files(root, "read", 40);
+        assert_eq!(scored, vec!["README.md", "src/my_readme_helper.ts"]);
+
+        // Creating a new file within the TTL serves the cached list without rescanning.
+        std::fs::write(root.join("src/AddedLater.ts"), "export {};\n").unwrap();
+        let cached = collect_workspace_files(root, "addedlater", 40);
+        assert!(
+            cached.is_empty(),
+            "expected cache hit before invalidation, got {cached:?}"
+        );
+
+        // Explicit invalidation forces a fresh scan on the next lookup.
+        invalidate_workspace_files_cache(root);
+        let refreshed = collect_workspace_files(root, "addedlater", 40);
+        assert_eq!(refreshed, vec!["src/AddedLater.ts"]);
+
+        // TTL expiry refreshes automatically.
+        std::fs::write(root.join("src/AfterExpiry.ts"), "export {};\n").unwrap();
+        let expired = collect_workspace_files_with_ttl(root, "afterexpiry", 40, Duration::ZERO);
+        assert_eq!(expired, vec!["src/AfterExpiry.ts"]);
+
+        // Bounded LRU eviction keeps at most WORKSPACE_FILES_CACHE_MAX_ENTRIES entries.
+        let extra_dirs: Vec<TempDir> = (0..(WORKSPACE_FILES_CACHE_MAX_ENTRIES + 4))
+            .map(|i| {
+                let d = TempDir::new().unwrap();
+                std::fs::write(d.path().join(format!("file_{i}.txt")), "x").unwrap();
+                let listed = collect_workspace_files(d.path(), "", 10);
+                assert_eq!(listed, vec![format!("file_{i}.txt")]);
+                d
+            })
+            .collect();
+        let cache_len = workspace_files_cache().lock().len();
+        assert!(
+            cache_len <= WORKSPACE_FILES_CACHE_MAX_ENTRIES,
+            "cache exceeded max entries: {cache_len}"
+        );
+        for d in &extra_dirs {
+            invalidate_workspace_files_cache(d.path());
+        }
+        invalidate_workspace_files_cache(root);
+    }
 }
