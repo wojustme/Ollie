@@ -3,6 +3,10 @@ import { useSyncExternalStore } from "react";
 import { createTranslator } from "../i18n";
 import * as cmd from "./commands";
 import { clearPreparing, reviewerForTurn, type PendingTurn } from "./collaboration";
+import {
+  createDefaultComputerUseSettings,
+  DEFAULT_THREAD_COMPUTER_SCOPE,
+} from "./computer";
 import { composerDrafts } from "./drafts";
 import { createThreadUpdates, shouldApplyThreadUpdate } from "./threadUpdates";
 import { MAX_CACHED_THREADS, mergeLatestPage, mergeTurnPage, PAGE_SIZE, seekPage } from "./history";
@@ -23,17 +27,24 @@ import type {
   BrowserDoctorStatus,
   BrowserUseSettings,
   ByosAccount,
+  ClearComputerScreenshotsResult,
+  ComputerControlStatus,
+  ComputerDoctorStatus,
+  ComputerPermissionKind,
+  ComputerUseSettings,
   CreateAccountInput,
   CreateProjectInput,
   CreateThreadInput,
   CurrentChromeStatus,
   CustomAgentConfig,
+  EmergencyStopComputerResult,
   EngineEvent,
   IdeDescriptor,
   KeepAwakeMode,
   ProjectRecord,
   QuestionRequest,
   SendMessageInput,
+  ThreadComputerScope,
   ThreadRecord,
   ToolCallRecord,
   TurnRecord,
@@ -122,6 +133,10 @@ export interface OllieState {
   browserStatus: BrowserDoctorStatus | null;
   browserLoading: boolean;
   chromeStatus: CurrentChromeStatus | null;
+  computerDoctor: ComputerDoctorStatus | null;
+  computerDoctorLoading: boolean;
+  computerControlStatus: ComputerControlStatus | null;
+  threadComputerScopes: Record<string, ThreadComputerScope>;
   discoveredModels: Record<string, AgentModelDescriptor[]>;
   modelsLoadingByAgent: Record<string, boolean>;
   modelsLiveByAgent: Record<string, boolean>;
@@ -159,6 +174,9 @@ export const DEFAULT_BROWSER_USE_SETTINGS: BrowserUseSettings = {
   customExtensionIds: [],
 };
 
+export const DEFAULT_COMPUTER_USE_SETTINGS: ComputerUseSettings =
+  createDefaultComputerUseSettings();
+
 const DEFAULT_SETTINGS: AppSettings = {
   performanceMode: "balanced",
   locale: "zh-CN",
@@ -170,6 +188,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   sidebarWidth: 276,
   minimizeToTray: true,
   browserUse: { ...DEFAULT_BROWSER_USE_SETTINGS },
+  computerUse: { ...DEFAULT_COMPUTER_USE_SETTINGS },
   mcpServers: [],
 };
 
@@ -219,6 +238,10 @@ let state: OllieState = {
   browserStatus: null,
   browserLoading: false,
   chromeStatus: null,
+  computerDoctor: null,
+  computerDoctorLoading: false,
+  computerControlStatus: null,
+  threadComputerScopes: {},
   discoveredModels: {},
   modelsLoadingByAgent: {},
   modelsLiveByAgent: {},
@@ -505,16 +528,23 @@ function forgetProjectDraft(projectId: string) {
   setState((prev) => {
     const clearDraft = prev.draftThread?.projectId === projectId;
     const hasPrep = key in prev.preparingThreads;
-    if (!clearDraft && !hasPrep) return prev;
+    const hasScope = key in prev.threadComputerScopes;
+    if (!clearDraft && !hasPrep && !hasScope) return prev;
     let preparingThreads = prev.preparingThreads;
     if (hasPrep) {
       preparingThreads = { ...prev.preparingThreads };
       delete preparingThreads[key];
     }
+    let threadComputerScopes = prev.threadComputerScopes;
+    if (hasScope) {
+      threadComputerScopes = { ...prev.threadComputerScopes };
+      delete threadComputerScopes[key];
+    }
     return {
       ...prev,
       draftThread: clearDraft ? null : prev.draftThread,
       preparingThreads,
+      threadComputerScopes,
     };
   });
 }
@@ -590,11 +620,13 @@ function forgetThreads(ids: Set<string>) {
     const preparingThreads = { ...prev.preparingThreads };
     const loadedTurnThreads = { ...prev.loadedTurnThreads };
     const diffCountByThread = { ...prev.diffCountByThread };
+    const threadComputerScopes = { ...prev.threadComputerScopes };
     for (const id of ids) {
       delete turnsByThread[id];
       delete preparingThreads[id];
       delete loadedTurnThreads[id];
       delete diffCountByThread[id];
+      delete threadComputerScopes[id];
     }
     const nextActiveId =
       prev.activeThreadId && ids.has(prev.activeThreadId)
@@ -609,6 +641,7 @@ function forgetThreads(ids: Set<string>) {
         : prev.activeTab;
     return {
       ...prev, threads, turnsByThread, preparingThreads, loadedTurnThreads, diffCountByThread,
+      threadComputerScopes,
       activeThreadId: nextActiveId,
       activeTab: nextTab,
     };
@@ -911,6 +944,23 @@ export function handleEngineEvent(event: EngineEvent) {
       }));
       break;
 
+    case "computer_control_changed":
+      setState((prev) => ({
+        ...prev,
+        computerControlStatus: event.status,
+      }));
+      break;
+
+    case "thread_computer_scope_changed":
+      setState((prev) => ({
+        ...prev,
+        threadComputerScopes: {
+          ...prev.threadComputerScopes,
+          [event.threadId]: event.scope,
+        },
+      }));
+      break;
+
     case "system_notice": {
       const level: ToastItem["level"] =
         event.level === "error"
@@ -932,6 +982,8 @@ let initTask: Promise<void> | null = null;
 let inFlightDoctor: Promise<void> | null = null;
 let inFlightBrowserDoctor: Promise<void> | null = null;
 let browserRequestSeq = 0;
+let inFlightComputerDoctor: Promise<ComputerDoctorStatus | null> | null = null;
+let computerDoctorRequestSeq = 0;
 const inFlightModelRefreshes = new Map<string, Promise<void>>();
 const lastModelFetchAt = new Map<string, number>();
 const MODEL_REFRESH_TTL_MS = 60_000;
@@ -1030,6 +1082,7 @@ async function bootstrap() {
     // The mounted chat/arena pane requests its own history. Doctor only
     // checks executable availability; model probing follows the UI policy.
     void storeActions.runDoctor();
+    void storeActions.refreshComputerControlStatus();
   } catch (err) {
     pushToast(`Bootstrap failed: ${errorMessage(err)}`, "error");
   }
@@ -1695,11 +1748,21 @@ export const storeActions = {
     }
 
     touchThread(created.threadId);
+    const pendingDraftScope = state.threadComputerScopes[draftKey];
     draftConfigsByKey.delete(draftKey);
     draftUserModifiedKeys.delete(draftKey);
     setState((prev) => {
       const stillOnDraft = prev.draftThread?.draftKey === draftKey;
       const preparingThreads = clearPreparing(prev.preparingThreads, draftKey, job);
+      let threadComputerScopes = prev.threadComputerScopes;
+      if (draftKey in prev.threadComputerScopes) {
+        threadComputerScopes = { ...prev.threadComputerScopes };
+        const carried = threadComputerScopes[draftKey];
+        delete threadComputerScopes[draftKey];
+        if (carried) {
+          threadComputerScopes[created.threadId] = carried;
+        }
+      }
       return {
         ...prev,
         threads: upsertById(prev.threads, created, (t) => t.threadId),
@@ -1709,6 +1772,7 @@ export const storeActions = {
         },
         loadedTurnThreads: { ...prev.loadedTurnThreads, [created.threadId]: true },
         preparingThreads,
+        threadComputerScopes,
         activeThreadId: stillOnDraft ? created.threadId : prev.activeThreadId,
         draftThread: stillOnDraft ? null : prev.draftThread,
         activeTab: stillOnDraft ? "chat" : prev.activeTab,
@@ -1716,6 +1780,14 @@ export const storeActions = {
         diffTurnSeq: stillOnDraft ? null : prev.diffTurnSeq,
       };
     });
+
+    if (pendingDraftScope && pendingDraftScope.mode !== "full_desktop") {
+      try {
+        await cmd.setThreadComputerScope(created.threadId, pendingDraftScope);
+      } catch {
+        // Non-fatal: continue sending the turn even if scope sync fails
+      }
+    }
 
     const sent = await submitTurn(
       created.threadId,
@@ -1945,6 +2017,180 @@ export const storeActions = {
       if (reqSeq !== browserRequestSeq) return;
       setState((prev) => ({ ...prev, browserLoading: false }));
       pushToast(t("browserCloseFailed", { reason: errorMessage(err) }), "error");
+    }
+  },
+
+  async probeComputerDoctor(): Promise<ComputerDoctorStatus | null> {
+    if (inFlightComputerDoctor) {
+      return inFlightComputerDoctor;
+    }
+    const reqSeq = ++computerDoctorRequestSeq;
+    const task = (async () => {
+      setState((prev) => ({ ...prev, computerDoctorLoading: true }));
+      try {
+        const status = await cmd.probeComputerDoctor();
+        if (reqSeq !== computerDoctorRequestSeq) return null;
+        setState((prev) => ({
+          ...prev,
+          computerDoctor: status,
+          computerDoctorLoading: false,
+        }));
+        return status;
+      } catch (err) {
+        if (reqSeq !== computerDoctorRequestSeq) return null;
+        setState((prev) => ({ ...prev, computerDoctorLoading: false }));
+        const t = createTranslator(state.settings.locale);
+        pushToast(
+          t("computerDoctorFailed", { reason: errorMessage(err) }),
+          "error"
+        );
+        return null;
+      } finally {
+        inFlightComputerDoctor = null;
+      }
+    })();
+    inFlightComputerDoctor = task;
+    return task;
+  },
+
+  async requestComputerPermission(
+    kind: ComputerPermissionKind
+  ): Promise<ComputerDoctorStatus | null> {
+    const reqSeq = ++computerDoctorRequestSeq;
+    setState((prev) => ({ ...prev, computerDoctorLoading: true }));
+    const t = createTranslator(state.settings.locale);
+    try {
+      const status = await cmd.requestComputerPermission(kind);
+      if (reqSeq !== computerDoctorRequestSeq) return null;
+      setState((prev) => ({
+        ...prev,
+        computerDoctor: status,
+        computerDoctorLoading: false,
+      }));
+      return status;
+    } catch (err) {
+      if (reqSeq !== computerDoctorRequestSeq) return null;
+      setState((prev) => ({ ...prev, computerDoctorLoading: false }));
+      pushToast(
+        t("computerPermissionRequestFailed", { reason: errorMessage(err) }),
+        "error"
+      );
+      return null;
+    }
+  },
+
+  async fetchThreadComputerScope(
+    threadId: string
+  ): Promise<ThreadComputerScope> {
+    if (!threadId || isDraftThreadId(threadId)) {
+      return (
+        state.threadComputerScopes[threadId] ?? DEFAULT_THREAD_COMPUTER_SCOPE
+      );
+    }
+    try {
+      const scope = await cmd.getThreadComputerScope(threadId);
+      setState((prev) => ({
+        ...prev,
+        threadComputerScopes: {
+          ...prev.threadComputerScopes,
+          [threadId]: scope,
+        },
+      }));
+      return scope;
+    } catch {
+      return (
+        state.threadComputerScopes[threadId] ?? DEFAULT_THREAD_COMPUTER_SCOPE
+      );
+    }
+  },
+
+  async setThreadComputerScope(
+    threadId: string,
+    scope: ThreadComputerScope
+  ): Promise<ThreadComputerScope | null> {
+    if (!threadId) return null;
+    if (isDraftThreadId(threadId)) {
+      setState((prev) => ({
+        ...prev,
+        threadComputerScopes: {
+          ...prev.threadComputerScopes,
+          [threadId]: scope,
+        },
+      }));
+      return scope;
+    }
+    try {
+      const saved = await cmd.setThreadComputerScope(threadId, scope);
+      setState((prev) => ({
+        ...prev,
+        threadComputerScopes: {
+          ...prev.threadComputerScopes,
+          [threadId]: saved,
+        },
+      }));
+      return saved;
+    } catch (err) {
+      const t = createTranslator(state.settings.locale);
+      pushToast(
+        t("computerScopeUpdateFailed", { reason: errorMessage(err) }),
+        "error"
+      );
+      return null;
+    }
+  },
+
+  async refreshComputerControlStatus(): Promise<ComputerControlStatus | null> {
+    try {
+      const status = await cmd.getComputerControlStatus();
+      setState((prev) => ({
+        ...prev,
+        computerControlStatus: status,
+      }));
+      return status;
+    } catch {
+      return null;
+    }
+  },
+
+  async emergencyStopComputer(): Promise<EmergencyStopComputerResult | null> {
+    const t = createTranslator(state.settings.locale);
+    try {
+      const res = await cmd.emergencyStopComputer();
+      await storeActions.refreshComputerControlStatus();
+      pushToast(
+        res.stoppedThreadIds.length > 0
+          ? t("computerEmergencyStoppedToast", {
+              count: res.stoppedThreadIds.length,
+            })
+          : t("computerEmergencyStopIdleToast"),
+        "warn"
+      );
+      return res;
+    } catch (err) {
+      pushToast(
+        t("computerEmergencyStopFailed", { reason: errorMessage(err) }),
+        "error"
+      );
+      return null;
+    }
+  },
+
+  async clearComputerScreenshots(): Promise<ClearComputerScreenshotsResult | null> {
+    const t = createTranslator(state.settings.locale);
+    try {
+      const res = await cmd.clearComputerScreenshots();
+      pushToast(
+        t("computerScreenshotsClearedToast", { count: res.deletedCount }),
+        "info"
+      );
+      void storeActions.probeComputerDoctor();
+      return res;
+    } catch (err) {
+      pushToast(
+        t("computerScreenshotsClearFailed", { reason: errorMessage(err) }),
+        "error"
+      );
+      return null;
     }
   },
 

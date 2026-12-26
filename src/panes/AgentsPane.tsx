@@ -34,6 +34,7 @@ import {
 import { useI18n } from "../i18n";
 import {
   DEFAULT_BROWSER_USE_SETTINGS,
+  DEFAULT_COMPUTER_USE_SETTINGS,
   pushToast,
   storeActions,
   useStoreSelector,
@@ -62,12 +63,13 @@ import { AgentIcon } from "../components/AgentBadge";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
 import { formatCustomExtensionIds, parseCustomExtensionIds } from "../ipc/browser";
+import { ComputerUseSection } from "./ComputerUseSection";
 import { CurrentChrome, useCurrentChrome } from "./CurrentChrome";
 
 type PaneMode = "cli" | "mcp";
 type DetailSubTab = "overview" | "models" | "accounts";
 
-const RESERVED_MCP_IDS = new Set(["ollie_browser"]);
+const RESERVED_MCP_IDS = new Set(["ollie_browser", "ollie_computer"]);
 const MCP_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 const CDP_URL_PATTERN = /^(http|ws):\/\//i;
 
@@ -854,9 +856,13 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
     : [];
 
   const installedCount = entries.filter((e) => e.installed).length;
+  const computerUseEnabled =
+    settings.computerUse?.enabled ?? DEFAULT_COMPUTER_USE_SETTINGS.enabled;
   const enabledExternalMcpCount = mcpServers.filter((s) => s.enabled).length;
   const activeMcpTotalCount =
-    (browserUse.enabled ? 1 : 0) + enabledExternalMcpCount;
+    (browserUse.enabled ? 1 : 0) +
+    (computerUseEnabled ? 1 : 0) +
+    enabledExternalMcpCount;
 
   const renderLeftItem = (entry: AgentListEntry) => {
     const isSelected = !editingCustomMode && selectedEntry?.id === entry.id;
@@ -1008,6 +1014,18 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
                 <span>
                   {browserUse.enabled
                     ? t("browserUseBuiltinBadge")
+                    : t("disabled")}
+                </span>
+              </span>
+              <span
+                className={`badge ${
+                  computerUseEnabled ? "badge-ok" : "badge-neutral"
+                }`}
+              >
+                <Monitor size={11} />
+                <span>
+                  {computerUseEnabled
+                    ? t("computerUseBuiltinBadge")
                     : t("disabled")}
                 </span>
               </span>
@@ -1467,6 +1485,9 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
                 )}
               </div>
             </div>
+
+            {/* Built-in Computer-Use (ollie_computer) Card */}
+            <ComputerUseSection />
 
             {/* External MCP Servers Card */}
             <div className="agents-detail-card mcp-section-card">

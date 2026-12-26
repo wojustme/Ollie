@@ -10,6 +10,10 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
+import {
+  defaultEmergencyStopShortcut,
+  parseShortcutDisplayKeys,
+} from "../../ipc/computer";
 import { useStoreSelector } from "../../ipc/store";
 import type { SettingsSection } from "./SettingsWorkbench";
 
@@ -44,6 +48,9 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
   const isZh = locale === "zh-CN";
   const platform = useStoreSelector((s) => s.platform);
   const sendShortcut = useStoreSelector((s) => s.settings.sendShortcut);
+  const computerEmergencyShortcut = useStoreSelector(
+    (s) => s.settings.computerUse?.emergencyStopShortcut ?? ""
+  );
   const [query, setQuery] = useState("");
 
   const isMac =
@@ -136,6 +143,22 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
             id: "close-modal",
             label: isZh ? "关闭弹窗或浮层" : "Close Dialog / Popover",
             combos: [plainKey("Esc")],
+          },
+          {
+            id: "computer-emergency-stop",
+            label: isZh
+              ? "桌面操控全局急停 (Computer-Use)"
+              : "Computer-Use Global Emergency Stop",
+            note: isZh
+              ? "全局生效，立即中止智能体桌面操控；可在「MCP、浏览器与桌面」中自定义"
+              : "System-wide hotkey to abort desktop control; customizable in MCP, Browser & Computer",
+            combos: [
+              parseShortcutDisplayKeys(
+                computerEmergencyShortcut.trim() ||
+                  defaultEmergencyStopShortcut(platform),
+                isMac
+              ),
+            ],
           },
         ],
       },
@@ -305,7 +328,7 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
         ],
       },
     ];
-  }, [isMac, isZh, sendShortcut]);
+  }, [isMac, isZh, sendShortcut, computerEmergencyShortcut, platform]);
 
   const filteredCategories = useMemo(() => {
     const q = query.trim().toLowerCase();

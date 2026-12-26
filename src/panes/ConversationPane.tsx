@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   ChevronDown,
   ChevronRight,
@@ -21,6 +23,8 @@ import {
   ScanSearch,
   Compass,
   Folder,
+  FolderOpen,
+  Image as ImageIcon,
   MessageSquare,
   Sparkles,
   Server,
@@ -31,6 +35,8 @@ import {
   HelpCircle,
   AlertCircle,
   ExternalLink,
+  X,
+  ZoomIn,
 } from "lucide-react";
 import {
   formatTokenMetric,
@@ -40,6 +46,7 @@ import {
   useI18n,
 } from "../i18n";
 import * as cmd from "../ipc/commands";
+import { extractScreenshotPath, getScreenshotFileName } from "../ipc/computer";
 import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import { approvalChoices } from "../ipc/approvals";
 import { composerDrafts } from "../ipc/drafts";
@@ -92,7 +99,153 @@ function toolKindIcon(kind: ToolCallKind) {
   }
 }
 
-const ToolCallDetails: React.FC<{ call: ToolCallRecord }> = ({ call }) => {
+function useToolScreenshotSrc(screenshotPath: string | null): {
+  src: string | null;
+  failed: boolean;
+  markFailed: () => void;
+} {
+  const [previewSrc, setPreviewSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+    if (!screenshotPath) {
+      setPreviewSrc(null);
+      return;
+    }
+    if (cmd.isTauriRuntime()) {
+      try {
+        setPreviewSrc(convertFileSrc(screenshotPath));
+      } catch {
+        setPreviewSrc(null);
+        setFailed(true);
+      }
+      return;
+    }
+    let live = true;
+    void cmd
+      .readAttachmentDataUrl(screenshotPath)
+      .then((url) => {
+        if (live) {
+          setPreviewSrc(url);
+          if (!url) setFailed(true);
+        }
+      })
+      .catch(() => {
+        if (live) {
+          setPreviewSrc(null);
+          setFailed(true);
+        }
+      });
+    return () => {
+      live = false;
+    };
+  }, [screenshotPath]);
+
+  const markFailed = useCallback(() => setFailed(true), []);
+  return { src: previewSrc, failed, markFailed };
+}
+
+const ToolScreenshotLightbox: React.FC<{
+  path: string;
+  src: string | null;
+  failed: boolean;
+  onImageError: () => void;
+  onClose: () => void;
+}> = ({ path, src, failed, onImageError, onClose }) => {
+  const { t } = useI18n();
+  const fileName = getScreenshotFileName(path);
+
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [onClose]);
+
+  return createPortal(
+    <div
+      className="lightbox-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={fileName}
+      onMouseDown={(ev) => {
+        if (ev.target === ev.currentTarget) onClose();
+      }}
+    >
+      <div className="lightbox-frame">
+        <div className="lightbox-header">
+          <div className="lightbox-title">
+            <span className="attachment-name">{fileName}</span>
+            <span className="mono lightbox-size" title={path}>
+              {path}
+            </span>
+          </div>
+          <div className="lightbox-actions">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                void cmd.revealInFileManager(path).catch((err) => {
+                  pushToast(String(err), "error");
+                });
+              }}
+            >
+              <FolderOpen size={13} />
+              <span>{t("lightboxReveal")}</span>
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={t("lightboxClose")}
+              onClick={onClose}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+        <div className="lightbox-stage">
+          {src && !failed ? (
+            <img
+              src={src}
+              alt={fileName}
+              className="lightbox-image"
+              onError={onImageError}
+            />
+          ) : (
+            <div className="tool-screenshot-fallback">
+              <ImageIcon size={24} />
+              <span>{t("toolScreenshotUnavailable")}</span>
+              <span className="mono">{path}</span>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+};
+
+const ToolCallDetails: React.FC<{
+  call: ToolCallRecord;
+  screenshotPath: string | null;
+  screenshotSrc: string | null;
+  screenshotFailed: boolean;
+  onScreenshotError: () => void;
+  onOpenScreenshot: () => void;
+}> = ({
+  call,
+  screenshotPath,
+  screenshotSrc,
+  screenshotFailed,
+  onScreenshotError,
+  onOpenScreenshot,
+}) => {
   const { t } = useI18n();
   const activity = call.name === "subAgentActivity";
   const hasInput = !!call.inputSummary.trim();
@@ -104,6 +257,63 @@ const ToolCallDetails: React.FC<{ call: ToolCallRecord }> = ({ call }) => {
 
   return (
     <div className="tool-card-details">
+      {screenshotPath && (
+        <div className="tool-screenshot-card">
+          {screenshotSrc && !screenshotFailed ? (
+            <button
+              type="button"
+              className="tool-screenshot-thumb-btn"
+              onClick={onOpenScreenshot}
+              aria-label={t("toolViewScreenshot")}
+              title={screenshotPath}
+            >
+              <img
+                src={screenshotSrc}
+                alt={getScreenshotFileName(screenshotPath)}
+                className="tool-screenshot-thumb-img"
+                onError={onScreenshotError}
+              />
+              <span className="tool-screenshot-zoom-badge" aria-hidden="true">
+                <ZoomIn size={13} />
+              </span>
+            </button>
+          ) : (
+            <div className="tool-screenshot-missing">
+              <ImageIcon size={15} />
+              <span>{t("toolScreenshotUnavailable")}</span>
+            </div>
+          )}
+          <div className="tool-screenshot-meta">
+            <span className="mono tool-screenshot-path" title={screenshotPath}>
+              {getScreenshotFileName(screenshotPath)}
+            </span>
+            <div className="tool-screenshot-actions">
+              {screenshotSrc && !screenshotFailed && (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={onOpenScreenshot}
+                >
+                  <ImageIcon size={11.5} />
+                  <span>{t("toolViewScreenshot")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => {
+                  void cmd.revealInFileManager(screenshotPath).catch((err) => {
+                    pushToast(String(err), "error");
+                  });
+                }}
+              >
+                <FolderOpen size={11.5} />
+                <span>{t("lightboxReveal")}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {hasInput && (
         <div>
           {!activity && <div className="turn-inset-sublabel">{t("toolInputSummary")}</div>}
@@ -129,6 +339,7 @@ const ToolCallItem: React.FC<{
   const { t } = useI18n();
   const isProblem = call.status === "failed" || call.status === "denied";
   const [open, setOpen] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
   const activity = call.name === "subAgentActivity";
   const collaboration = call.name === "collabAgentToolCall";
   const label = activity ? t("subAgentActivity") : collaboration ? t("subAgentCollaboration") : call.name;
@@ -136,6 +347,13 @@ const ToolCallItem: React.FC<{
   const fileRef = useMemo(
     () => (onOpenFile ? extractFileRefFromSummary(call.inputSummary) : null),
     [call.inputSummary, onOpenFile]
+  );
+  const screenshotPath = useMemo(
+    () => extractScreenshotPath(call.name, call.outputPreview),
+    [call.name, call.outputPreview]
+  );
+  const screenshot = useToolScreenshotSrc(
+    open || lightboxOpen ? screenshotPath : null
   );
   const showStatusBadge = call.status !== "completed";
   const [statusClass, statusText] = {
@@ -165,6 +383,20 @@ const ToolCallItem: React.FC<{
           {timestamp && <time className="turn-inset-count mono" dateTime={call.startedAt}>{timestamp}</time>}
           {showStatusBadge && <span className={`badge ${statusClass}`}>{statusText}</span>}
         </button>
+        {screenshotPath && (
+          <button
+            type="button"
+            className="tool-card-screenshot-chip"
+            title={screenshotPath}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              setLightboxOpen(true);
+            }}
+          >
+            <ImageIcon size={11.5} />
+            <span>{t("toolViewScreenshot")}</span>
+          </button>
+        )}
         {fileRef && onOpenFile && (
           <button
             type="button"
@@ -184,7 +416,25 @@ const ToolCallItem: React.FC<{
           </button>
         )}
       </div>
-      {open && <ToolCallDetails call={call} />}
+      {open && (
+        <ToolCallDetails
+          call={call}
+          screenshotPath={screenshotPath}
+          screenshotSrc={screenshot.src}
+          screenshotFailed={screenshot.failed}
+          onScreenshotError={screenshot.markFailed}
+          onOpenScreenshot={() => setLightboxOpen(true)}
+        />
+      )}
+      {lightboxOpen && screenshotPath && (
+        <ToolScreenshotLightbox
+          path={screenshotPath}
+          src={screenshot.src}
+          failed={screenshot.failed}
+          onImageError={screenshot.markFailed}
+          onClose={() => setLightboxOpen(false)}
+        />
+      )}
     </div>
   );
 });

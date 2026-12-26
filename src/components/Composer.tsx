@@ -32,6 +32,7 @@ import {
 import "./composer.css";
 import { Select } from "./Select";
 import { ComposerPopover } from "./ComposerPopover";
+import { ComputerScopePill } from "./ComputerScopePill";
 import { ContextUsageRing } from "./ContextUsageRing";
 import { ConversationConfig, useModelChoices } from "./ConversationConfig";
 import {
@@ -127,6 +128,9 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const ssh = project?.ssh;
   const online = useSshOnline(ssh);
   const sendShortcut = useStoreSelector((s) => s.settings.sendShortcut);
+  const computerUseEnabled = useStoreSelector((s) =>
+    Boolean(s.settings.computerUse?.enabled)
+  );
   const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
   const doctorItems = useStoreSelector((s) => s.doctorItems);
   const doctorLoading = useStoreSelector((s) => s.doctorLoading);
@@ -753,6 +757,10 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           </div>
 
           <div className="composer-actions">
+            {computerUseEnabled && !ssh && (
+              <ComputerScopePill threadId={thread.threadId} />
+            )}
+
             <ContextUsageRing
               threadId={thread.threadId}
               contextWindow={choices.current?.contextWindow ?? choices.available[0]?.contextWindow ?? null}
