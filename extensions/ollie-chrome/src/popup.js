@@ -354,16 +354,19 @@ elCopyIdBtn.addEventListener("click", () => {
     return;
   }
   const t = resolveStrings(currentState?.locale);
-  void navigator.clipboard.writeText(id).then(() => {
-    elCopyIdBtn.textContent = t.copied;
-    if (copyResetTimer !== null) {
-      clearTimeout(copyResetTimer);
-    }
-    copyResetTimer = setTimeout(() => {
-      copyResetTimer = null;
-      elCopyIdBtn.textContent = resolveStrings(currentState?.locale).copy;
-    }, 1500);
-  });
+  void navigator.clipboard
+    .writeText(id)
+    .then(() => {
+      elCopyIdBtn.textContent = t.copied;
+      if (copyResetTimer !== null) {
+        clearTimeout(copyResetTimer);
+      }
+      copyResetTimer = setTimeout(() => {
+        copyResetTimer = null;
+        elCopyIdBtn.textContent = resolveStrings(currentState?.locale).copy;
+      }, 1500);
+    })
+    .catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((message) => {
