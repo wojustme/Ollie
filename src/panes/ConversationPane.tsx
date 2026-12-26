@@ -99,50 +99,98 @@ function toolKindIcon(kind: ToolCallKind) {
   }
 }
 
+const MAX_TOOL_SCREENSHOT_CACHE = 32;
+const toolScreenshotCache = new Map<string, string>();
+
+function cacheToolScreenshot(path: string, url: string) {
+  toolScreenshotCache.delete(path);
+  toolScreenshotCache.set(path, url);
+  while (toolScreenshotCache.size > MAX_TOOL_SCREENSHOT_CACHE) {
+    const oldest = toolScreenshotCache.keys().next().value;
+    if (oldest !== undefined) toolScreenshotCache.delete(oldest);
+    else break;
+  }
+}
+
 function useToolScreenshotSrc(screenshotPath: string | null): {
   src: string | null;
   failed: boolean;
   markFailed: () => void;
 } {
-  const [previewSrc, setPreviewSrc] = useState<string | null>(null);
+  const [previewSrc, setPreviewSrc] = useState<string | null>(() =>
+    screenshotPath ? toolScreenshotCache.get(screenshotPath) ?? null : null
+  );
+  const [usedAssetFallback, setUsedAssetFallback] = useState(false);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     setFailed(false);
+    setUsedAssetFallback(false);
     if (!screenshotPath) {
       setPreviewSrc(null);
       return;
     }
-    if (cmd.isTauriRuntime()) {
-      try {
-        setPreviewSrc(convertFileSrc(screenshotPath));
-      } catch {
-        setPreviewSrc(null);
-        setFailed(true);
-      }
+    const cached = toolScreenshotCache.get(screenshotPath);
+    if (cached) {
+      setPreviewSrc(cached);
       return;
     }
+
     let live = true;
+    setPreviewSrc(null);
     void cmd
       .readAttachmentDataUrl(screenshotPath)
       .then((url) => {
-        if (live) {
+        if (!live) return;
+        if (url) {
+          cacheToolScreenshot(screenshotPath, url);
           setPreviewSrc(url);
-          if (!url) setFailed(true);
+          return;
         }
+        if (cmd.isTauriRuntime()) {
+          try {
+            setUsedAssetFallback(true);
+            setPreviewSrc(convertFileSrc(screenshotPath));
+            return;
+          } catch {
+            // fall through to unavailable state
+          }
+        }
+        setPreviewSrc(null);
+        setFailed(true);
       })
       .catch(() => {
-        if (live) {
-          setPreviewSrc(null);
-          setFailed(true);
+        if (!live) return;
+        if (cmd.isTauriRuntime()) {
+          try {
+            setUsedAssetFallback(true);
+            setPreviewSrc(convertFileSrc(screenshotPath));
+            return;
+          } catch {
+            // fall through to unavailable state
+          }
         }
+        setPreviewSrc(null);
+        setFailed(true);
       });
     return () => {
       live = false;
     };
   }, [screenshotPath]);
 
-  const markFailed = useCallback(() => setFailed(true), []);
+  const markFailed = useCallback(() => {
+    if (screenshotPath && !usedAssetFallback && cmd.isTauriRuntime()) {
+      try {
+        setUsedAssetFallback(true);
+        setPreviewSrc(convertFileSrc(screenshotPath));
+        return;
+      } catch {
+        // fall through to unavailable state
+      }
+    }
+    setFailed(true);
+  }, [screenshotPath, usedAssetFallback]);
+
   return { src: previewSrc, failed, markFailed };
 }
 

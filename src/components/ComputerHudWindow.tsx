@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Square } from "lucide-react";
 import { createTranslator, type Locale } from "../i18n";
 import * as cmd from "../ipc/commands";
@@ -41,6 +41,14 @@ export const ComputerHudWindow: React.FC = () => {
   const [locale, setLocale] = useState<Locale>(readInitialLocale);
   const [status, setStatus] = useState<ComputerControlStatus | null>(null);
   const [stopping, setStopping] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const isMac = isMacPlatform();
   const t = useMemo(() => createTranslator(locale), [locale]);
@@ -123,8 +131,16 @@ export const ComputerHudWindow: React.FC = () => {
     setStopping(true);
     try {
       await cmd.emergencyStopComputer();
+      try {
+        const refreshed = await cmd.getComputerControlStatus();
+        if (mountedRef.current) setStatus(refreshed);
+      } catch {
+        // ignore status refresh error
+      }
     } catch {
-      setStopping(false);
+      // ignore stop error
+    } finally {
+      if (mountedRef.current) setStopping(false);
     }
   };
 
