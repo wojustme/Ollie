@@ -1755,6 +1755,8 @@ pre,
    ========================================================================== */
 
 .conversation-shell {
+  --conversation-gutter: clamp(16px, 3%, 64px);
+  --conversation-start: max(48px, var(--conversation-gutter));
   flex: 1;
   min-height: 0;
   display: flex;
@@ -1778,19 +1780,14 @@ pre,
   scroll-behavior: auto;
 }
 
-/* Keep history and the editor on the same 860px column, while preserving
-   a left gutter on narrow windows so the left tick rail never overlaps cards. */
-.composer-box {
-  width: calc(100% - 48px);
-  max-width: 860px;
-  margin-inline: auto;
+/* The dock already matches the scrollbar-free history width. Keep the
+   same insets for every row and leave room for the turn rail on the left. */
+.conversation-column,
+.composer-dock > :is(.composer-box, .ssh-offline) {
+  margin-inline: var(--conversation-start) var(--conversation-gutter);
 }
 
 .conversation-column {
-  width: min(860px, calc(100% - 72px));
-  max-width: 860px;
-  margin-left: max(48px, calc((100% - 860px) / 2));
-  margin-right: auto;
   padding-block: 10px 12px;
   display: flex;
   flex-direction: column;
@@ -2004,7 +2001,7 @@ pre,
 .jump-bottom-btn {
   position: absolute;
   bottom: 16px;
-  left: calc(var(--history-width, 100%) / 2);
+  left: calc((var(--history-width, 100%) + var(--conversation-start) - var(--conversation-gutter)) / 2);
   transform: translateX(-50%);
   z-index: 15;
   padding: 6px 14px;
@@ -2045,7 +2042,7 @@ pre,
 }
 
 .user-bubble {
-  max-width: 82%;
+  max-width: min(82%, 72em);
   min-width: min(260px, 100%);
   padding: 11px 16px;
   border-radius: 14px;
@@ -2365,6 +2362,11 @@ pre,
 .assistant-card-body > .markdown-body {
   font-size: 14px;
   line-height: 1.68;
+}
+
+/* Bound prose line length without constraining code blocks or tables. */
+.conversation-column .markdown-body > div > :is(p, ul, ol, blockquote) {
+  max-width: 72em;
 }
 
 .assistant-card-body > .turn-inset-panel + .markdown-body {
