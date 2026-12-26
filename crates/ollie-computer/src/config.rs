@@ -36,6 +36,7 @@ pub fn default_self_app_names() -> Vec<String> {
         "Ollie".to_string(),
         "Ollie Desktop".to_string(),
         "ollie-desktop".to_string(),
+        "dev.ollie.desktop".to_string(),
         "com.ollie.desktop".to_string(),
     ]
 }

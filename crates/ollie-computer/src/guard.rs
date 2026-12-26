@@ -550,13 +550,18 @@ mod tests {
         assert_eq!(guard.classify_window(&by_pid), Some(BlockReason::OllieSelf));
         assert!(guard.classify_window(&by_pid).unwrap().is_hard_locked());
 
-        // Different PID but Ollie process/bundle name
-        let by_name = make_window(2, 1234, "Ollie Desktop", "com.ollie.desktop", "Main");
+        // Different PID but Ollie process/bundle name (including real Tauri bundle ID dev.ollie.desktop)
+        let by_bundle = make_window(2, 1234, "SomeTitle", "dev.ollie.desktop", "Main");
+        assert_eq!(
+            guard.classify_window(&by_bundle),
+            Some(BlockReason::OllieSelf)
+        );
+        let by_name = make_window(3, 1234, "Ollie Desktop", "com.ollie.desktop", "Main");
         assert_eq!(
             guard.classify_window(&by_name),
             Some(BlockReason::OllieSelf)
         );
-        let by_exe = make_window(3, 1234, "Ollie", "ollie-desktop.exe", "HUD");
+        let by_exe = make_window(4, 1234, "Ollie", "ollie-desktop.exe", "HUD");
         assert_eq!(guard.classify_window(&by_exe), Some(BlockReason::OllieSelf));
     }
 

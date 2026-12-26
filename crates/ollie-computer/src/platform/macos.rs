@@ -4,12 +4,16 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
-use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
+use core_foundation::array::{
+    CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef,
+};
+use core_foundation::base::{CFGetTypeID, CFRelease, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
-use core_foundation::dictionary::{CFDictionary, CFDictionaryGetValue, CFDictionaryRef};
-use core_foundation::number::CFNumber;
-use core_foundation::string::{CFString, CFStringRef};
+use core_foundation::dictionary::{
+    CFDictionary, CFDictionaryGetTypeID, CFDictionaryGetValue, CFDictionaryRef,
+};
+use core_foundation::number::{CFNumber, CFNumberGetTypeID};
+use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
 use core_graphics::event::CGEvent;
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGRect;
@@ -74,6 +78,7 @@ const HIGH_LAYER_SECURITY_OWNERS: &[&str] = &[
     "SecurityAgent",
     "UniversalAccessAuthWarn",
     "CoreServicesUIAgent",
+    "AuthorizationHostHelper",
     "UserNotificationCenter",
     "LocalAuthenticationRemoteUI",
 ];
@@ -160,12 +165,13 @@ impl MacosBackend {
                 return results;
             }
             let count = CFArrayGetCount(array_ref);
+            let dict_type_id = CFDictionaryGetTypeID();
             for i in 0..count {
-                let dict_ptr = CFArrayGetValueAtIndex(array_ref, i) as CFDictionaryRef;
-                if dict_ptr.is_null() {
+                let raw_ptr = CFArrayGetValueAtIndex(array_ref, i);
+                if raw_ptr.is_null() || CFGetTypeID(raw_ptr) != dict_type_id {
                     continue;
                 }
-                if let Some(win) = parse_cg_window_dict(dict_ptr) {
+                if let Some(win) = parse_cg_window_dict(raw_ptr as CFDictionaryRef) {
                     results.push(win);
                 }
             }
@@ -195,11 +201,11 @@ impl MacosBackend {
                 continue;
             }
 
-            let is_high_layer_guarded = raw.layer > 0
-                && (raw.pid == self_pid
-                    || HIGH_LAYER_SECURITY_OWNERS
-                        .iter()
-                        .any(|owner| raw.owner_name.eq_ignore_ascii_case(owner)));
+            let is_high_layer_security = raw.layer > 0
+                && HIGH_LAYER_SECURITY_OWNERS
+                    .iter()
+                    .any(|owner| raw.owner_name.eq_ignore_ascii_case(owner));
+            let is_high_layer_guarded = is_high_layer_security || (raw.layer > 0 && raw.pid == self_pid);
 
             if for_hit_test {
                 if raw.layer < 0 || raw.width <= 1 || raw.height <= 1 {
@@ -243,9 +249,12 @@ impl MacosBackend {
                 .find(|d| d.contains_point(cx, cy))
                 .map(|d| d.display_id);
 
+            // High-layer OS security modals (SecurityAgent, TCC, LocalAuthentication) hold
+            // effective focus even when NSWorkspace still reports the underlying layer-0 app;
+            // mark the topmost security overlay focused so `frontmost_window()` fails closed.
             let is_focused = if !assigned_focus
-                && raw.layer == 0
-                && frontmost_pid.is_some_and(|fp| fp == raw.pid)
+                && (is_high_layer_security
+                    || (raw.layer == 0 && frontmost_pid.is_some_and(|fp| fp == raw.pid)))
             {
                 assigned_focus = true;
                 true
@@ -646,37 +655,48 @@ fn try_ax_raise_window(pid: i32, expected_title: &str) {
         let status =
             AXUIElementCopyAttributeValue(app_el, windows_attr.as_concrete_TypeRef(), &mut windows_val);
         if status == 0 && !windows_val.is_null() {
-            let arr = windows_val as CFArrayRef;
-            let count = CFArrayGetCount(arr);
-            for i in 0..count {
-                let win_el = CFArrayGetValueAtIndex(arr, i) as CFTypeRef;
-                if win_el.is_null() {
-                    continue;
-                }
-                let matches_title = if expected_title.is_empty() {
-                    i == 0
-                } else {
-                    let mut title_val: CFTypeRef = std::ptr::null();
-                    let t_status = AXUIElementCopyAttributeValue(
-                        win_el,
-                        title_attr.as_concrete_TypeRef(),
-                        &mut title_val,
-                    );
-                    if t_status == 0 && !title_val.is_null() {
-                        let cf_title = CFString::wrap_under_create_rule(title_val as CFStringRef);
-                        cf_title == expected_title
-                    } else {
-                        false
+            if CFGetTypeID(windows_val) == CFArrayGetTypeID() {
+                let arr = windows_val as CFArrayRef;
+                let count = CFArrayGetCount(arr);
+                let string_type_id = CFStringGetTypeID();
+                for i in 0..count {
+                    let win_el = CFArrayGetValueAtIndex(arr, i) as CFTypeRef;
+                    if win_el.is_null() {
+                        continue;
                     }
-                };
-                if matches_title {
-                    let _ = AXUIElementSetAttributeValue(
-                        win_el,
-                        main_attr.as_concrete_TypeRef(),
-                        CFBoolean::true_value().as_concrete_TypeRef() as CFTypeRef,
-                    );
-                    let _ = AXUIElementPerformAction(win_el, raise_action.as_concrete_TypeRef());
-                    break;
+                    let matches_title = if expected_title.is_empty() {
+                        i == 0
+                    } else {
+                        let mut title_val: CFTypeRef = std::ptr::null();
+                        let t_status = AXUIElementCopyAttributeValue(
+                            win_el,
+                            title_attr.as_concrete_TypeRef(),
+                            &mut title_val,
+                        );
+                        if t_status == 0 && !title_val.is_null() {
+                            if CFGetTypeID(title_val) == string_type_id {
+                                // Owns +1 retain from Copy rule and releases on drop.
+                                let cf_title =
+                                    CFString::wrap_under_create_rule(title_val as CFStringRef);
+                                cf_title == expected_title
+                            } else {
+                                CFRelease(title_val);
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if matches_title {
+                        let _ = AXUIElementSetAttributeValue(
+                            win_el,
+                            main_attr.as_concrete_TypeRef(),
+                            CFBoolean::true_value().as_concrete_TypeRef() as CFTypeRef,
+                        );
+                        let _ =
+                            AXUIElementPerformAction(win_el, raise_action.as_concrete_TypeRef());
+                        break;
+                    }
                 }
             }
             CFRelease(windows_val);
@@ -697,18 +717,27 @@ unsafe fn dict_get_value(dict: CFDictionaryRef, key: &str) -> Option<*const c_vo
 
 unsafe fn dict_get_i32(dict: CFDictionaryRef, key: &str) -> Option<i32> {
     let val = dict_get_value(dict, key)?;
+    if CFGetTypeID(val) != CFNumberGetTypeID() {
+        return None;
+    }
     let num = CFNumber::wrap_under_get_rule(val.cast());
     num.to_i32()
 }
 
 unsafe fn dict_get_f64(dict: CFDictionaryRef, key: &str) -> Option<f64> {
     let val = dict_get_value(dict, key)?;
+    if CFGetTypeID(val) != CFNumberGetTypeID() {
+        return None;
+    }
     let num = CFNumber::wrap_under_get_rule(val.cast());
     num.to_f64()
 }
 
 unsafe fn dict_get_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
     let val = dict_get_value(dict, key)?;
+    if CFGetTypeID(val) != CFStringGetTypeID() {
+        return None;
+    }
     let s = CFString::wrap_under_get_rule(val.cast());
     Some(s.to_string())
 }
@@ -721,7 +750,11 @@ unsafe fn parse_cg_window_dict(dict: CFDictionaryRef) -> Option<RawCgWindow> {
     let layer = dict_get_i32(dict, "kCGWindowLayer").unwrap_or(0);
     let alpha = dict_get_f64(dict, "kCGWindowAlpha").unwrap_or(1.0);
 
-    let bounds_dict = dict_get_value(dict, "kCGWindowBounds")? as CFDictionaryRef;
+    let bounds_val = dict_get_value(dict, "kCGWindowBounds")?;
+    if CFGetTypeID(bounds_val) != CFDictionaryGetTypeID() {
+        return None;
+    }
+    let bounds_dict = bounds_val as CFDictionaryRef;
     let mut rect = CGRect::default();
     if !CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect) {
         return None;
