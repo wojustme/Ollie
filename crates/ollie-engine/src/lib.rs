@@ -80,6 +80,8 @@ pub trait HostBridge: Send + Sync {
 struct PendingApprovalEntry {
     options: Vec<ollie_agents::ApprovalOptionHint>,
     thread_id: String,
+    turn_id: String,
+    allow_turn: Option<Arc<AtomicBool>>,
     tx: oneshot::Sender<ApprovalDecision>,
 }
 
@@ -482,24 +484,39 @@ impl OllieEngine {
         decision: ApprovalDecision,
         reason: Option<&str>,
     ) -> OllieResult<ApprovalRequest> {
-        let approval = {
+        let (approval, auto_resolved) = {
             use ollie_agents::ApprovalOptionKind;
             let mut pending = self.pending_approvals.lock();
             let entry = pending
                 .get(approval_id)
                 .ok_or_else(|| OllieError::InvalidInput("approval is no longer active".into()))?;
             if let Some(ssh) = self.ssh_for_thread(&entry.thread_id)? {
-                if decision == ApprovalDecision::AllowAlways || !self.ssh_status(&ssh) {
+                if matches!(
+                    decision,
+                    ApprovalDecision::AllowAlways | ApprovalDecision::AllowTurn
+                ) || !self.ssh_status(&ssh)
+                {
                     return Err(OllieError::PermissionDenied(
                         "SSH approvals apply only to the current connected request".into(),
                     ));
                 }
             }
+            if decision == ApprovalDecision::AllowTurn && entry.allow_turn.is_none() {
+                return Err(OllieError::PermissionDenied(
+                    "the CLI did not offer that permission scope".into(),
+                ));
+            }
             // Only a native option may carry a persistent grant. An Ollie
             // rule keyed by tool name would also match other commands or paths.
             let required = match decision {
-                ApprovalDecision::Allow if entry.options.is_empty() => None,
-                ApprovalDecision::Allow => Some(ApprovalOptionKind::AllowOnce),
+                ApprovalDecision::Allow | ApprovalDecision::AllowTurn
+                    if entry.options.is_empty() =>
+                {
+                    None
+                }
+                ApprovalDecision::Allow | ApprovalDecision::AllowTurn => {
+                    Some(ApprovalOptionKind::AllowOnce)
+                }
                 ApprovalDecision::AllowAlways => Some(ApprovalOptionKind::AllowAlways),
                 ApprovalDecision::Deny => None,
             };
@@ -509,15 +526,56 @@ impl OllieEngine {
                 ));
             }
             let approval = self.store.resolve_approval(approval_id, decision, reason)?;
+            let mut auto_resolved = Vec::new();
             if let Some(entry) = pending.remove(approval_id) {
-                let _ = entry.tx.send(decision);
+                let sent_decision = if decision == ApprovalDecision::AllowTurn {
+                    if let Some(flag) = &entry.allow_turn {
+                        flag.store(true, Ordering::Release);
+                    }
+                    ApprovalDecision::Allow
+                } else {
+                    decision
+                };
+                let _ = entry.tx.send(sent_decision);
+
+                if decision == ApprovalDecision::AllowTurn {
+                    let sibling_ids: Vec<String> = pending
+                        .iter()
+                        .filter(|(_, other)| {
+                            other.turn_id == entry.turn_id
+                                && permissions::can_allow_once(&other.options)
+                                && other.allow_turn.as_ref().is_some_and(|other_flag| {
+                                    entry
+                                        .allow_turn
+                                        .as_ref()
+                                        .is_some_and(|flag| Arc::ptr_eq(other_flag, flag))
+                                })
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for sibling_id in sibling_ids {
+                        if let Ok(sibling_approval) = self.store.resolve_approval(
+                            &sibling_id,
+                            ApprovalDecision::AllowTurn,
+                            reason,
+                        ) {
+                            if let Some(sibling_entry) = pending.remove(&sibling_id) {
+                                let _ = sibling_entry.tx.send(ApprovalDecision::Allow);
+                            }
+                            auto_resolved.push(sibling_approval);
+                        }
+                    }
+                }
             }
-            approval
+            (approval, auto_resolved)
         };
 
         self.emit(EngineEvent::ApprovalResolved {
             approval: approval.clone(),
         });
+        for sibling in auto_resolved {
+            self.emit(EngineEvent::ApprovalResolved { approval: sibling });
+        }
         self.refresh_tray();
         Ok(approval)
     }

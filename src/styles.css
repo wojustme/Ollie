@@ -431,6 +431,21 @@ pre,
     0 2px 8px color-mix(in srgb, var(--status-danger-solid) 34%, transparent);
 }
 
+.btn-ok-soft {
+  background: var(--status-ok-bg);
+  border-color: var(--status-ok-border);
+  color: var(--status-ok);
+  box-shadow: none;
+}
+
+.btn-ok-soft:hover:not(:disabled) {
+  background: var(--status-ok-solid);
+  border-color: transparent;
+  color: var(--ink-inverse);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 2px 8px color-mix(in srgb, var(--status-ok-solid) 34%, transparent);
+}
+
 .btn-ok {
   background: var(--status-ok-solid);
   border-color: transparent;

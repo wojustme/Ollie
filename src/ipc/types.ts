@@ -250,7 +250,7 @@ export interface SendMessageInput {
 
 export type RiskLevel = "low" | "medium" | "high";
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired";
-export type ApprovalDecision = "allow" | "allow_always" | "deny";
+export type ApprovalDecision = "allow" | "allow_turn" | "allow_always" | "deny";
 
 export interface ApprovalRequest {
   approvalId: string;

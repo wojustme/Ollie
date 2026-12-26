@@ -1043,7 +1043,9 @@ impl OllieStore {
         }
 
         approval.status = match decision {
-            ApprovalDecision::Allow | ApprovalDecision::AllowAlways => ApprovalStatus::Allowed,
+            ApprovalDecision::Allow
+            | ApprovalDecision::AllowTurn
+            | ApprovalDecision::AllowAlways => ApprovalStatus::Allowed,
             ApprovalDecision::Deny => ApprovalStatus::Denied,
         };
         let now = now_rfc3339();
@@ -1051,6 +1053,7 @@ impl OllieStore {
 
         let decision_str = match decision {
             ApprovalDecision::Allow => "allow",
+            ApprovalDecision::AllowTurn => "allow_turn",
             ApprovalDecision::AllowAlways => "allow_always",
             ApprovalDecision::Deny => "deny",
         };

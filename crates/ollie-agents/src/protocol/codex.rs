@@ -1707,7 +1707,9 @@ async fn handle_codex_line(
                     ApprovalDecision::Deny
                 };
                 let decision_str = match decision {
-                    ApprovalDecision::Allow | ApprovalDecision::AllowAlways => "accept",
+                    ApprovalDecision::Allow
+                    | ApprovalDecision::AllowTurn
+                    | ApprovalDecision::AllowAlways => "accept",
                     ApprovalDecision::Deny => "decline",
                 };
                 if let Some(id) = rpc_id {

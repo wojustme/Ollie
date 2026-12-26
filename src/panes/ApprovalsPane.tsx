@@ -24,7 +24,7 @@ export const ApprovalsPane: React.FC = () => {
     return map;
   }, [threads]);
 
-  // Keyboard shortcuts for focused Fail-Closed approval: A (allow), Shift+A (allow_always), D (deny)
+  // Keyboard shortcuts for focused Fail-Closed approval: A (allow), T (allow_turn), Shift+A (allow_always), D (deny)
   useEffect(() => {
     if (modalOpen || pendingApprovals.length === 0) return;
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -43,7 +43,7 @@ export const ApprovalsPane: React.FC = () => {
       const clampedIdx = Math.min(focusIdx, pendingApprovals.length - 1);
       const current = pendingApprovals[clampedIdx];
       if (!current) return;
-      const { profile, canAllow, canRemember } = approvalChoices(current);
+      const { profile, canAllow, canAllowTurn, canRemember } = approvalChoices(current);
 
       if (ev.key === "j" || ev.key === "ArrowDown") {
         setFocusIdx((i) => Math.min(pendingApprovals.length - 1, i + 1));
@@ -59,6 +59,9 @@ export const ApprovalsPane: React.FC = () => {
       } else if (ev.key === "A" && ev.shiftKey && canRemember) {
         ev.preventDefault();
         void storeActions.resolveApproval(current.approvalId, "allow_always");
+      } else if (ev.key === "t" && !ev.shiftKey && canAllowTurn) {
+        ev.preventDefault();
+        void storeActions.resolveApproval(current.approvalId, "allow_turn");
       } else if (ev.key === "a" && !ev.shiftKey && canAllow) {
         ev.preventDefault();
         void storeActions.resolveApproval(current.approvalId, "allow");

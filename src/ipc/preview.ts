@@ -2001,17 +2001,38 @@ export const previewBackend = {
     const target = db.pendingApprovals[idx]!;
     const thread = db.threads.find((t) => t.threadId === target.threadId);
     const ssh = previewSsh(thread);
-    if (ssh && (decision === "allow_always" || !sshConnections.has(ssh.identity))) {
+    if (
+      ssh &&
+      (decision === "allow_always" ||
+        decision === "allow_turn" ||
+        !sshConnections.has(ssh.identity))
+    ) {
       throw new Error("Only a connected SSH session can grant a one-time approval");
     }
-    const { canAllow, canRemember } = approvalChoices(target);
-    if ((decision === "allow_always" && !canRemember) || (decision === "allow" && !canAllow)) {
+    const { canAllow, canAllowTurn, canRemember } = approvalChoices(target);
+    if (
+      (decision === "allow_always" && !canRemember) ||
+      (decision === "allow_turn" && !canAllowTurn) ||
+      (decision === "allow" && !canAllow)
+    ) {
       throw new Error("The CLI did not offer that permission scope");
     }
     target.status = decision === "deny" ? "denied" : "allowed";
     target.decidedAt = nowIso();
     db.pendingApprovals.splice(idx, 1);
     emit({ type: "approval_resolved", approval: clone(target) });
+
+    if (decision === "allow_turn") {
+      for (let i = db.pendingApprovals.length - 1; i >= 0; i--) {
+        const sibling = db.pendingApprovals[i]!;
+        if (sibling.turnId === target.turnId && approvalChoices(sibling).canAllowTurn) {
+          sibling.status = "allowed";
+          sibling.decidedAt = nowIso();
+          db.pendingApprovals.splice(i, 1);
+          emit({ type: "approval_resolved", approval: clone(sibling) });
+        }
+      }
+    }
 
     // Complete running turn in preview when resolved
     const turns = db.turnsByThread[target.threadId] ?? [];

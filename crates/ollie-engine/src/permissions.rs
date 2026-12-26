@@ -1,8 +1,26 @@
 use super::*;
 
 pub(super) struct EnginePermissionGate {
-    pub(super) engine: Arc<OllieEngine>,
-    pub(super) execution_mode: AgentExecutionMode,
+    engine: Arc<OllieEngine>,
+    execution_mode: AgentExecutionMode,
+    allow_turn: Arc<AtomicBool>,
+}
+
+impl EnginePermissionGate {
+    pub(super) fn new(engine: Arc<OllieEngine>, execution_mode: AgentExecutionMode) -> Self {
+        Self {
+            engine,
+            execution_mode,
+            allow_turn: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+pub(super) fn can_allow_once(options: &[ollie_agents::ApprovalOptionHint]) -> bool {
+    options.is_empty()
+        || options
+            .iter()
+            .any(|item| item.kind == ollie_agents::ApprovalOptionKind::AllowOnce)
 }
 
 #[async_trait]
@@ -14,7 +32,12 @@ impl PermissionGate for EnginePermissionGate {
         if self.execution_mode == AgentExecutionMode::Plan {
             return ApprovalDecision::Deny;
         }
-        self.ask_user(prompt).await
+        let can_once = can_allow_once(&prompt.options);
+        if can_once && self.allow_turn.load(Ordering::Acquire) {
+            return ApprovalDecision::Allow;
+        }
+        self.ask_user(prompt, Some(Arc::clone(&self.allow_turn)))
+            .await
     }
 
     async fn request_turn_permissions(&self, mut prompt: ApprovalPrompt) -> ApprovalDecision {
@@ -28,12 +51,16 @@ impl PermissionGate for EnginePermissionGate {
             label: "Allow for this turn".into(),
             kind: ollie_agents::ApprovalOptionKind::AllowOnce,
         }];
-        self.ask_user(prompt).await
+        self.ask_user(prompt, None).await
     }
 }
 
 impl EnginePermissionGate {
-    async fn ask_user(&self, prompt: ApprovalPrompt) -> ApprovalDecision {
+    async fn ask_user(
+        &self,
+        prompt: ApprovalPrompt,
+        allow_turn: Option<Arc<AtomicBool>>,
+    ) -> ApprovalDecision {
         // Fail-Closed interactive approval flow.
         let approval_id = new_id("appr");
         let short_code = build_short_code(&approval_id);
@@ -58,14 +85,36 @@ impl EnginePermissionGate {
         }
 
         let (tx, rx) = oneshot::channel::<ApprovalDecision>();
-        self.engine.pending_approvals.lock().insert(
-            approval_id.clone(),
-            PendingApprovalEntry {
-                options: prompt.options,
-                thread_id: prompt.thread_id.clone(),
-                tx,
-            },
-        );
+        let already_allowed = {
+            let mut pending = self.engine.pending_approvals.lock();
+            if can_allow_once(&prompt.options)
+                && allow_turn
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                true
+            } else {
+                pending.insert(
+                    approval_id.clone(),
+                    PendingApprovalEntry {
+                        options: prompt.options,
+                        thread_id: prompt.thread_id.clone(),
+                        turn_id: prompt.turn_id.clone(),
+                        allow_turn,
+                        tx,
+                    },
+                );
+                false
+            }
+        };
+        if already_allowed {
+            let _ = self.engine.store.resolve_approval(
+                &approval_id,
+                ApprovalDecision::AllowTurn,
+                None,
+            );
+            return ApprovalDecision::Allow;
+        }
 
         if let Ok(updated_thread) = self.engine.store.update_thread_runtime_state(
             &prompt.thread_id,
@@ -93,12 +142,20 @@ impl EnginePermissionGate {
 
         let decision = rx.await.unwrap_or(ApprovalDecision::Deny);
 
-        // Restore thread status back to Running if the turn is still active.
-        if self
+        // Restore thread status back to Running if the turn is still active
+        // and no other approvals remain pending for this thread.
+        let has_remaining_approvals = self
             .engine
-            .running_turns
+            .pending_approvals
             .lock()
-            .contains_key(&prompt.thread_id)
+            .values()
+            .any(|entry| entry.thread_id == prompt.thread_id);
+        if !has_remaining_approvals
+            && self
+                .engine
+                .running_turns
+                .lock()
+                .contains_key(&prompt.thread_id)
         {
             if let Ok(updated_thread) = self.engine.store.update_thread_runtime_state(
                 &prompt.thread_id,

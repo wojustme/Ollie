@@ -57,13 +57,24 @@ test("permission choices use the same project ceiling for every agent and restri
 test("approval cards and shortcuts only offer scopes explicitly supported by the agent", async () => {
   const one = approvalChoices({ toolName: "Bash", detail: {} });
   assert.equal(one.canAllow, true);
+  assert.equal(one.canAllowTurn, true);
   assert.equal(one.canRemember, false);
+  const onceOnly = approvalChoices({
+    toolName: "execute",
+    detail: { options: [{ kind: "allow_once", name: "Allow" }, { kind: "reject_once", name: "Reject" }] },
+  });
+  assert.equal(onceOnly.canAllow, true);
+  assert.equal(onceOnly.canAllowTurn, true);
+  assert.equal(onceOnly.canRemember, false);
+  assert.equal(onceOnly.allowLabel, "Allow");
   const detail = { options: [{ kind: "allow_always", name: "Remember this command" }] };
   const native = approvalChoices({ toolName: "execute", detail });
   assert.equal(native.canAllow, false);
+  assert.equal(native.canAllowTurn, false);
   assert.equal(native.canRemember, true);
   assert.equal(native.rememberLabel, "Remember this command");
   const profile = approvalChoices({ toolName: TURN_PERMISSIONS, detail });
+  assert.equal(profile.canAllowTurn, false);
   assert.equal(profile.canRemember, false);
   assert.equal(profile.profile, true);
   await assert.rejects(previewBackend.resolveApproval("appr_1", "allow_always"), /permission scope/);
@@ -1685,6 +1696,7 @@ test("remote Codex preview isolates SSH identity, approvals, snapshots and offli
     assert.equal(req.detail.cwd, thread.worktreePath);
     await assert.rejects(previewBackend.disconnectSsh(ssh));
     await assert.rejects(previewBackend.resolveApproval(req.approvalId, "allow_always"));
+    await assert.rejects(previewBackend.resolveApproval(req.approvalId, "allow_turn"));
     assert.equal((await previewBackend.getThreadDiff(thread.threadId)).files.length, 0);
     await storeActions.resolveApproval(req.approvalId, "allow");
     assert.deepEqual(await previewBackend.listSnapshotSeqs(thread.threadId), [1]);

@@ -374,10 +374,10 @@ impl OllieEngine {
                 )
             } else {
                 (
-                    Arc::new(EnginePermissionGate {
-                        engine: Arc::clone(self),
-                        execution_mode: request.execution_mode,
-                    }),
+                    Arc::new(EnginePermissionGate::new(
+                        Arc::clone(self),
+                        request.execution_mode,
+                    )),
                     Arc::new(EngineQuestionGate {
                         engine: Arc::clone(self),
                     }),

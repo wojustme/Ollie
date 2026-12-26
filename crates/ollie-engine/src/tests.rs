@@ -108,10 +108,7 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
             completed_at: None,
         })
         .unwrap();
-    let gate = |execution_mode| EnginePermissionGate {
-        engine: Arc::clone(&engine),
-        execution_mode,
-    };
+    let gate = |execution_mode| EnginePermissionGate::new(Arc::clone(&engine), execution_mode);
     let plan_gate = gate(AgentExecutionMode::Plan);
     let request = |agent: &str, tool: &str| ApprovalPrompt {
         thread_id: thread.thread_id.clone(),
@@ -198,6 +195,9 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
             assert!(engine
                 .resolve_approval(&id, ApprovalDecision::Allow, None)
                 .is_err());
+            assert!(engine
+                .resolve_approval(&id, ApprovalDecision::AllowTurn, None)
+                .is_err());
             ApprovalDecision::AllowAlways
         } else {
             ApprovalDecision::Deny
@@ -207,7 +207,7 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
     }
 
     // A sandbox expansion is interactive even under Auto. A direct IPC
-    // attempt to escalate it to the whole session leaves the prompt pending.
+    // attempt to escalate it to the whole session or turn leaves the prompt pending.
     let prompt = ApprovalPrompt {
         thread_id: thread.thread_id.clone(),
         turn_id: turn.turn_id.clone(),
@@ -238,10 +238,230 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
     assert!(engine
         .resolve_approval(&id, ApprovalDecision::AllowAlways, None)
         .is_err());
+    assert!(engine
+        .resolve_approval(&id, ApprovalDecision::AllowTurn, None)
+        .is_err());
     engine
         .resolve_approval(&id, ApprovalDecision::Allow, None)
         .unwrap();
     assert_eq!(pending.await, ApprovalDecision::Allow);
+}
+
+#[tokio::test]
+async fn allow_turn_approves_remaining_tools_in_same_turn_only() {
+    let (tmp, engine, _bridge) = make_test_engine();
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let project = engine
+        .create_project(CreateProjectInput {
+            name: "TurnAllowDemo".to_string(),
+            repo_root_path: repo_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let thread = engine
+        .create_thread(CreateThreadInput {
+            project_id: Some(project.project_id.clone()),
+            title: Some("Allow all in turn".to_string()),
+            agent_id: Some("antigravity".to_string()),
+            execution_mode: Some(AgentExecutionMode::Supervised),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let turn = engine
+        .store
+        .create_turn(&TurnRecord {
+            review_of_seq: None,
+            handoff_from_agent_id: None,
+            turn_id: "turn_allow_1".to_string(),
+            thread_id: thread.thread_id.clone(),
+            seq: 1,
+            agent_id: "antigravity".to_string(),
+            model_id: None,
+            reasoning_effort: None,
+            inference_speed: None,
+            execution_mode: AgentExecutionMode::Supervised,
+            prompt: "Browse and verify".to_string(),
+            attachments: vec![],
+            steering_notes: vec![],
+            assistant_text: String::new(),
+            reasoning_text: String::new(),
+            tool_calls: vec![],
+            plan_items: vec![],
+            status: TurnStatus::Running,
+            error_message: None,
+            pre_snapshot_ref: None,
+            post_snapshot_ref: None,
+            footprint: None,
+            usage: None,
+            context_mode: ollie_core::ContextExecutionMode::ReplayFolded,
+            started_at: now_rfc3339(),
+            completed_at: None,
+        })
+        .unwrap();
+
+    let acp_once_options = || {
+        vec![
+            ollie_agents::ApprovalOptionHint {
+                option_id: "allow_once_1".into(),
+                label: "Allow".into(),
+                kind: ollie_agents::ApprovalOptionKind::AllowOnce,
+            },
+            ollie_agents::ApprovalOptionHint {
+                option_id: "reject_1".into(),
+                label: "Reject".into(),
+                kind: ollie_agents::ApprovalOptionKind::Deny,
+            },
+        ]
+    };
+
+    let make_prompt = |summary: &str, options: Vec<ollie_agents::ApprovalOptionHint>| ApprovalPrompt {
+        thread_id: thread.thread_id.clone(),
+        turn_id: turn.turn_id.clone(),
+        agent_id: "antigravity".into(),
+        tool_name: "execute".into(),
+        risk_level: RiskLevel::High,
+        target_summary: summary.into(),
+        detail: serde_json::json!({}),
+        options,
+    };
+
+    // Two concurrent tool approvals on the same turn gate are both resolved when
+    // the user picks AllowTurn on the first one.
+    let gate = EnginePermissionGate::new(Arc::clone(&engine), AgentExecutionMode::Supervised);
+    let first = gate.request_approval(make_prompt("MCP Tool browser_navigate", acp_once_options()));
+    let second = gate.request_approval(make_prompt("MCP Tool browser_snapshot", acp_once_options()));
+    tokio::pin!(first);
+    tokio::pin!(second);
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("first tool must wait for approval"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::select! {
+        biased;
+        _ = &mut second => panic!("second tool must wait for approval"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let pending_list = engine
+        .store
+        .list_pending_approvals(Some(&thread.thread_id))
+        .unwrap();
+    assert_eq!(pending_list.len(), 2);
+
+    let resolved = engine
+        .resolve_approval(&pending_list[0].approval_id, ApprovalDecision::AllowTurn, None)
+        .unwrap();
+    assert_eq!(resolved.status, ApprovalStatus::Allowed);
+    assert_eq!(first.await, ApprovalDecision::Allow);
+    assert_eq!(second.await, ApprovalDecision::Allow);
+    assert!(engine
+        .store
+        .list_pending_approvals(Some(&thread.thread_id))
+        .unwrap()
+        .is_empty());
+
+    // Subsequent tool calls in the same turn are automatically allowed without prompting.
+    assert_eq!(
+        gate.request_approval(make_prompt("MCP Tool browser_click", acp_once_options()))
+            .await,
+        ApprovalDecision::Allow
+    );
+    assert_eq!(
+        gate.request_approval(make_prompt("cargo test", vec![]))
+            .await,
+        ApprovalDecision::Allow
+    );
+    assert!(engine
+        .store
+        .list_pending_approvals(Some(&thread.thread_id))
+        .unwrap()
+        .is_empty());
+
+    // A prompt offering only AllowAlways (no AllowOnce) must NOT be silently escalated.
+    let always_only = gate.request_approval(make_prompt(
+        "Remembered-only action",
+        vec![ollie_agents::ApprovalOptionHint {
+            option_id: "always_1".into(),
+            label: "Always".into(),
+            kind: ollie_agents::ApprovalOptionKind::AllowAlways,
+        }],
+    ));
+    tokio::pin!(always_only);
+    tokio::select! {
+        biased;
+        _ = &mut always_only => panic!("AllowTurn must never silently grant AllowAlways"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let always_id = engine
+        .store
+        .list_pending_approvals(Some(&thread.thread_id))
+        .unwrap()
+        .remove(0)
+        .approval_id;
+    engine
+        .resolve_approval(&always_id, ApprovalDecision::Deny, None)
+        .unwrap();
+    assert_eq!(always_only.await, ApprovalDecision::Deny);
+
+    // Sandbox expansion (request_turn_permissions) must STILL require explicit consent.
+    let sandbox_prompt = ApprovalPrompt {
+        thread_id: thread.thread_id.clone(),
+        turn_id: turn.turn_id.clone(),
+        agent_id: "codex".into(),
+        tool_name: "item/permissions/requestApproval".into(),
+        risk_level: RiskLevel::High,
+        target_summary: "Network access".into(),
+        detail: serde_json::json!({"network":true}),
+        options: vec![],
+    };
+    let sandbox = gate.request_turn_permissions(sandbox_prompt);
+    tokio::pin!(sandbox);
+    tokio::select! {
+        biased;
+        _ = &mut sandbox => panic!("AllowTurn must not auto-approve sandbox expansion"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let sandbox_id = engine
+        .store
+        .list_pending_approvals(Some(&thread.thread_id))
+        .unwrap()
+        .remove(0)
+        .approval_id;
+    assert!(engine
+        .resolve_approval(&sandbox_id, ApprovalDecision::AllowTurn, None)
+        .is_err());
+    engine
+        .resolve_approval(&sandbox_id, ApprovalDecision::Deny, None)
+        .unwrap();
+    assert_eq!(sandbox.await, ApprovalDecision::Deny);
+
+    // A new turn creates a fresh gate and prompts normally again.
+    let next_turn_gate = EnginePermissionGate::new(Arc::clone(&engine), AgentExecutionMode::Supervised);
+    let next_call = next_turn_gate.request_approval(make_prompt(
+        "Next turn browser_navigate",
+        acp_once_options(),
+    ));
+    tokio::pin!(next_call);
+    tokio::select! {
+        biased;
+        _ = &mut next_call => panic!("AllowTurn must not leak to the next turn"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let next_id = engine
+        .store
+        .list_pending_approvals(Some(&thread.thread_id))
+        .unwrap()
+        .remove(0)
+        .approval_id;
+    engine
+        .resolve_approval(&next_id, ApprovalDecision::Deny, None)
+        .unwrap();
+    assert_eq!(next_call.await, ApprovalDecision::Deny);
 }
 
 #[tokio::test]
@@ -1636,6 +1856,9 @@ async fn remote_codex_over_ssh() {
                     assert!(engine.disconnect_ssh(&ssh).is_err());
                     assert!(engine
                         .resolve_approval(&item.approval_id, ApprovalDecision::AllowAlways, None)
+                        .is_err());
+                    assert!(engine
+                        .resolve_approval(&item.approval_id, ApprovalDecision::AllowTurn, None)
                         .is_err());
                     if seq == 3 {
                         engine.cancel_turn(&tid).unwrap();

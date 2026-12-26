@@ -64,6 +64,10 @@ fn acp_never_upgrades_single_permission_or_treats_rejection_as_an_allow() {
             format_acp_permission_response(options, ApprovalDecision::Allow),
             cancelled
         );
+        assert_eq!(
+            format_acp_permission_response(options, ApprovalDecision::AllowTurn),
+            cancelled
+        );
         if kind != "allow_always" {
             assert_eq!(
                 format_acp_permission_response(options, ApprovalDecision::AllowAlways),
@@ -71,6 +75,22 @@ fn acp_never_upgrades_single_permission_or_treats_rejection_as_an_allow() {
             );
         }
     }
+
+    let both = serde_json::json!({
+        "method":"session/request_permission","id":52,
+        "params":{"options":[
+            {"optionId":"always","kind":"allow_always"},
+            {"optionId":"once","kind":"allow_once"}
+        ]}
+    });
+    let events = parse_protocol_line(&both.to_string());
+    let ParsedProtocolEvent::PermissionRequest { options, .. } = &events[0] else {
+        panic!("missing permission request");
+    };
+    assert_eq!(
+        format_acp_permission_response(options, ApprovalDecision::AllowTurn),
+        serde_json::json!({"outcome":{"outcome":"selected","optionId":"once"}})
+    );
 }
 
 fn fixture(path: &Path, protocol: AgentProtocolKind, stub: &str) -> Option<Arc<AgentRuntime>> {

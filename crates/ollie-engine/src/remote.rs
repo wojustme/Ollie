@@ -671,10 +671,7 @@ impl OllieEngine {
                         return Err(protocol_error());
                     }
                     last_gate = id;
-                    let gate = EnginePermissionGate {
-                        engine: self.clone(),
-                        execution_mode: request.execution_mode,
-                    };
+                    let gate = EnginePermissionGate::new(self.clone(), request.execution_mode);
                     prompt
                         .options
                         .retain(|item| item.kind != ollie_agents::ApprovalOptionKind::AllowAlways);

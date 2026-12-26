@@ -676,7 +676,7 @@ pub fn format_acp_permission_response(
                     .iter()
                     .find(|o| o.kind == ApprovalOptionKind::AllowOnce)
             }),
-        ApprovalDecision::Allow => options
+        ApprovalDecision::Allow | ApprovalDecision::AllowTurn => options
             .iter()
             .find(|o| o.kind == ApprovalOptionKind::AllowOnce),
         ApprovalDecision::Deny => options.iter().find(|o| o.kind == ApprovalOptionKind::Deny),

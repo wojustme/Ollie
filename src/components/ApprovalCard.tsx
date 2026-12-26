@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ShieldAlert, ChevronDown, ChevronRight, Check, CheckCheck, X, ArrowUpRight } from "lucide-react";
+import { ShieldAlert, ShieldCheck, ChevronDown, ChevronRight, Check, CheckCheck, X, ArrowUpRight } from "lucide-react";
 import { useI18n } from "../i18n";
 import { approvalChoices } from "../ipc/approvals";
 import { storeActions } from "../ipc/store";
@@ -25,7 +25,8 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
     const [showDetail, setShowDetail] = useState(false);
     const [busy, setBusy] = useState(false);
 
-    const { profile, canAllow, canRemember, allowLabel, rememberLabel } = approvalChoices(approval);
+    const { profile, canAllow, canAllowTurn, canRemember, allowLabel, rememberLabel } =
+      approvalChoices(approval);
     const { read, write, network, cwd, environmentId, reason, scope } = approval.detail ?? {};
     const canShowProfile =
       scope === "turn" &&
@@ -145,7 +146,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
             <span>{showDetail ? t("hideDetails") : t("showDetails")}</span>
           </button>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
             <button
               type="button"
               className="btn btn-danger btn-sm"
@@ -162,8 +163,20 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
                 disabled={busy}
                 onClick={() => void decide("allow_always")}
               >
-                <CheckCheck size={13} />
+                <ShieldCheck size={13} />
                 <span>{rememberLabel ?? t("allowAlways")}</span>
+              </button>
+            )}
+            {canAllowTurn && !ssh && ready && (
+              <button
+                type="button"
+                className="btn btn-ok-soft btn-sm"
+                disabled={busy}
+                title={t("allowAllTurnHint")}
+                onClick={() => void decide("allow_turn")}
+              >
+                <CheckCheck size={13} />
+                <span>{t("allowAllTurn")}</span>
               </button>
             )}
             <button
