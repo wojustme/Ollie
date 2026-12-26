@@ -15,6 +15,26 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  ssh-linux:
+    name: SSH, remote Codex and Git (Linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ssh-linux-x64
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Test SSH identity, helper install, approvals and Git Diff
+        run: |
+          python -m pip install uv
+          cargo test --locked -p ollie-engine ssh_transport::tests
+          cargo test --locked -p ollie-remote
+          uv run scripts/check-ssh.py
+
   cli-contract:
     name: Codex wire contract (Apple Silicon)
     runs-on: macos-15

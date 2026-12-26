@@ -34,7 +34,13 @@ impl SessionPlan {
         workspace: &Path,
         turn_id: &str,
     ) -> OllieResult<Self> {
-        let root = workspace.canonicalize()?.to_string_lossy().into_owned();
+        let ssh = project.and_then(|p| p.ssh.as_ref());
+        let root = if let Some(ssh) = ssh {
+            // A Linux path is opaque on this desktop, particularly on Windows.
+            serde_json::to_string(&("ssh", &ssh.identity, workspace))?
+        } else {
+            workspace.canonicalize()?.to_string_lossy().into_owned()
+        };
         let instructions = project.and_then(|p| p.system_prompt.clone());
         let gap_limit = if matches!(agent, "codex" | "antigravity") {
             MAX_HANDOFF_GAP
@@ -44,7 +50,11 @@ impl SessionPlan {
         let previous = store
             .session_cursor(&thread.thread_id, Some(agent), gap_limit)?
             .filter(|(b, _)| b.workspace_root == root && b.instructions == instructions);
-        let account = choose_account(store, agent, previous.as_ref().map(|(b, _)| b))?;
+        let account = if ssh.is_some() {
+            None
+        } else {
+            choose_account(store, agent, previous.as_ref().map(|(b, _)| b))?
+        };
         let account_id = account.as_ref().map(|a| a.account_id.clone());
         let previous = previous.filter(|(b, _)| b.account_id == account_id);
         let handoff = store.handoff_from_agent(&thread.thread_id, agent)?;

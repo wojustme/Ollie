@@ -39,7 +39,9 @@ fn build_git_command(cwd: Option<&Path>, args: &[&str], opts: &GitRunOptions<'_>
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    cmd.args(args);
+    // An SSH helper can abandon a Git operation on timeout. Never leave that
+    // child running after its caller releases the workspace lock.
+    cmd.args(args).kill_on_drop(true);
     // A desktop client launched from a shell may inherit another repository's
     // environment. Always resolve Git state from the requested working tree.
     for var in [
@@ -90,9 +92,7 @@ pub(crate) async fn read_patch(
         optional_locks_zero: true,
         ..GitRunOptions::default()
     };
-    let mut child = build_git_command(Some(cwd), args, &opts)
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut child = build_git_command(Some(cwd), args, &opts).spawn()?;
     let stdout = child.stdout.take().expect("Git stdout is piped");
     let mut stderr = child.stderr.take().expect("Git stderr is piped");
     let mut bytes = Vec::new();

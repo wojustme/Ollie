@@ -131,6 +131,7 @@ impl OllieEngine {
     ) -> OllieResult<TurnRecord> {
         let thread_id = lease.thread().to_string();
         lease.check()?;
+        self.require_local_thread(&thread_id)?;
         let source = self.store.turn_at(&thread_id, turn_seq)?;
         if source.status != TurnStatus::Completed || source.review_of_seq.is_some() {
             return Err(OllieError::InvalidInput(

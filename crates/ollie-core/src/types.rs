@@ -96,10 +96,51 @@ pub enum WorktreePolicy {
     SharedInPlace,
 }
 
-/// Project record representing a local repository or folder.
+/// User-entered endpoint or an alias from the local OpenSSH configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct SshTarget {
+    pub host: String,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct SshProxy {
+    /// A missing upstream uses the desktop's own network. The upstream is
+    /// always a loopback HTTP CONNECT proxy, never an arbitrary destination.
+    pub port: Option<std::num::NonZeroU16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct SshBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<SshProxy>,
+    pub target: SshTarget,
+    pub identity: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshProbe {
+    pub target: SshTarget,
+    pub identity: String,
+    pub address: String,
+    pub state: String,
+    pub message: String,
+    pub fingerprint: Option<String>,
+    pub home: Option<String>,
+}
+
+/// Project paths are meaningful only within their bound execution target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRecord {
+    #[serde(default)]
+    pub ssh: Option<SshBinding>,
     pub project_id: String,
     pub name: String,
     pub repo_root_path: String,
@@ -122,6 +163,8 @@ pub struct ProjectRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateProjectInput {
+    #[serde(default)]
+    pub ssh: Option<SshBinding>,
     pub name: String,
     pub repo_root_path: String,
     pub default_agent_id: Option<String>,
@@ -140,6 +183,8 @@ pub struct CreateProjectInput {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProjectInput {
     pub project_id: String,
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    pub ssh_proxy: Option<Option<SshProxy>>,
     pub name: Option<String>,
     pub default_agent_id: Option<String>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
@@ -801,6 +846,7 @@ pub struct ContextCheckpoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineEvent {
+    SshStatusChanged { identity: String, connected: bool },
     #[serde(rename_all = "camelCase")]
     ProjectUpdated { project: ProjectRecord },
     #[serde(rename_all = "camelCase")]

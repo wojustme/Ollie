@@ -1,0 +1,17 @@
+[package]
+name = "ollie-remote"
+version.workspace = true
+edition.workspace = true
+description = "Ollie SSH protocol and on-demand remote Codex workspace helper"
+
+[dependencies]
+base64 = "0.23"
+ollie-core.workspace = true
+ollie-workspace.workspace = true
+ollie-agents.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+dirs.workspace = true
+tempfile.workspace = true

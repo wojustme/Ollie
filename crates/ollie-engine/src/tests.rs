@@ -854,6 +854,9 @@ mod collaboration_tests;
 #[path = "live_tests.rs"]
 mod live_tests;
 
+#[path = "ssh_live.rs"]
+mod ssh_live;
+
 #[cfg(unix)]
 #[test]
 fn staging_preserves_trailing_spaces_in_selected_filename() {
@@ -1416,4 +1419,388 @@ async fn current_chrome_uses_live_targets_without_overwriting_manual_settings() 
     assert!(engine
         .resolve_turn_mcp_servers(AgentExecutionMode::Auto)
         .is_empty());
+}
+
+fn ssh_create_input(ssh: ollie_core::SshBinding, path: String) -> CreateProjectInput {
+    CreateProjectInput {
+        name: "Remote".into(),
+        ssh: Some(ssh),
+        repo_root_path: path,
+        default_agent_id: Some("codex".to_string()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn ssh_proxy_updates_are_isolated_per_project() {
+    use ollie_core::{SshBinding, SshProxy};
+    use serde_json::{from_value, json};
+
+    let (_tmp, engine, _) = make_test_engine();
+    // A binding saved by an earlier build has no proxy field.
+    let ssh: SshBinding = from_value(json!({
+        "identity": "test@invalid:22#test", "address": "test@invalid:22",
+        "target": { "host": "invalid" }
+    }))
+    .unwrap();
+    let create = |path: &str, remote: bool| {
+        let mut input = ssh_create_input(ssh.clone(), path.into());
+        if !remote {
+            input.ssh = None;
+        }
+        engine
+            .store
+            .create_project(input, true, None)
+            .unwrap()
+            .project_id
+    };
+    let a = create("/a", true);
+    let b = create("/b", true);
+    let local = create("/local", false);
+    let read = |id| engine.store.get_project(id).unwrap().ssh.unwrap();
+    assert_eq!(read(&a).proxy, None);
+    for invalid in [0, -1, 65536] {
+        assert!(from_value::<UpdateProjectInput>(
+            json!({"projectId": a, "sshProxy": {"port": invalid}})
+        )
+        .is_err());
+    }
+    let update = |value| engine.update_project(from_value(value).unwrap());
+    assert!(update(json!({"projectId":local, "sshProxy":{}})).is_err());
+    update(json!({"projectId":a, "sshProxy":{"port":null}})).unwrap();
+    assert_eq!(read(&a).proxy, Some(SshProxy { port: None }));
+    update(json!({"projectId":a, "sshProxy":{"port":7890}})).unwrap();
+    update(json!({"projectId":a, "name":"Renamed"})).unwrap();
+    assert_eq!(read(&a).proxy.unwrap().port.unwrap().get(), 7890);
+    assert_eq!(read(&b), ssh);
+    update(json!({"projectId":a, "sshProxy":null})).unwrap();
+    assert_eq!(read(&a), ssh);
+}
+
+#[tokio::test]
+async fn offline_ssh_never_uses_local_paths_or_agent() {
+    use ollie_core::{SshBinding, SshTarget};
+    let (tmp, engine, _) = make_test_engine();
+    let ssh = SshBinding {
+        proxy: None,
+        identity: "test@invalid:22#test".into(),
+        address: "test@invalid:22".into(),
+        target: SshTarget {
+            host: "invalid".into(),
+            user: None,
+            port: None,
+        },
+    };
+    let local = tmp.path().join("same-name");
+    fs::create_dir_all(&local).unwrap();
+    let input = ssh_create_input(ssh.clone(), local.to_string_lossy().into_owned());
+    assert!(engine.create_project(input.clone()).await.is_err());
+    let project = engine
+        .store
+        .create_project(input, true, Some("main".into()))
+        .unwrap();
+    assert_eq!(
+        engine.bootstrap_state().unwrap().projects[0].ssh,
+        Some(ssh.clone())
+    );
+    let thread = engine
+        .create_thread(CreateThreadInput {
+            project_id: Some(project.project_id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = &thread.thread_id;
+    assert!(engine
+        .send_message(SendMessageInput {
+            thread_id: id.clone(),
+            prompt: "Offline".into(),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    assert!(engine.store.list_turns(id).unwrap().is_empty());
+    assert!(engine.get_thread_diff(id, None).await.is_err());
+    assert!(engine.revert_thread_to_turn(id, 0).await.is_err());
+    assert!(engine.land_worktree(id, None, None).await.is_err());
+    assert!(engine.review_turn(id, 1).await.is_err());
+    assert!(engine.fork_thread(id, None).await.is_err());
+    assert!(engine
+        .update_thread(UpdateThreadInput {
+            thread_id: id.clone(),
+            active_agent_id: Some("claude".into()),
+            ..Default::default()
+        })
+        .is_err());
+    engine.delete_project(&project.project_id).await.unwrap();
+    assert!(local.exists());
+}
+
+// The harness starts an isolated SSH server, known_hosts and an offline Codex
+// protocol fixture. No external machines, model requests or account keys.
+#[tokio::test]
+#[ignore = "Run via uv run scripts/check-ssh.py"]
+async fn remote_codex_over_ssh() {
+    use ollie_core::{ContextExecutionMode, SshBinding, SshTarget};
+    use ollie_workspace::DiffView;
+    use tokio::time::{sleep, timeout, Duration};
+    assert_eq!(std::env::var("OLLIE_SSH_E2E").as_deref(), Ok("1"));
+    let (_tmp, engine, bridge) = make_test_engine();
+    let repo = std::env::var("OLLIE_SSH_TEST_REPO").unwrap();
+    let target = SshTarget {
+        host: std::env::var("OLLIE_SSH_TEST_ALIAS").unwrap(),
+        user: None,
+        port: None,
+    };
+    let first = engine
+        .connect_ssh(target.clone(), None, false, None)
+        .await
+        .unwrap();
+    assert_eq!(first.state, "untrusted");
+    assert_eq!(
+        first.fingerprint.as_deref(),
+        std::env::var("OLLIE_SSH_TEST_FP").ok().as_deref()
+    );
+    assert!(engine
+        .connect_ssh(
+            target.clone(),
+            Some("SHA256:invalid"),
+            false,
+            Some(&first.identity)
+        )
+        .await
+        .is_err());
+    let mut ready = engine
+        .connect_ssh(
+            target.clone(),
+            first.fingerprint.as_deref(),
+            false,
+            Some(&first.identity),
+        )
+        .await
+        .unwrap();
+    if ready.state == "install_required" {
+        ready = engine
+            .connect_ssh(target.clone(), None, true, Some(&first.identity))
+            .await
+            .unwrap();
+    }
+    assert_eq!(ready.state, "ready");
+    let ssh = SshBinding {
+        proxy: std::env::var("OLLIE_SSH_TEST_PROXY_PORT")
+            .ok()
+            .map(|port| ollie_core::SshProxy {
+                port: Some(port.parse().expect("invalid loopback proxy port")),
+            }),
+        target,
+        identity: ready.identity,
+        address: ready.address,
+    };
+    assert!(engine.ssh_status(&ssh));
+    let dir = engine.list_remote_dirs(&ssh, repo.clone()).await.unwrap();
+    assert!(dir.path.starts_with('/'));
+    let project = engine
+        .create_project(ssh_create_input(ssh.clone(), repo))
+        .await
+        .unwrap();
+    let tid = engine
+        .create_thread(CreateThreadInput {
+            project_id: Some(project.project_id.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .thread_id;
+    let input = SendMessageInput {
+        thread_id: tid.clone(),
+        prompt: "SSH approval test".into(),
+        ..Default::default()
+    };
+    for seq in 1..=3 {
+        let turn = engine.send_message(input.clone()).await.unwrap();
+        if seq == 2 {
+            assert_eq!(turn.context_mode, ContextExecutionMode::NativeResume);
+        }
+        let mut approved = false;
+        timeout(Duration::from_secs(45), async {
+            loop {
+                if let Some(item) = engine
+                    .store
+                    .list_pending_approvals(Some(&tid))
+                    .unwrap()
+                    .first()
+                {
+                    assert_eq!(item.turn_id, turn.turn_id);
+                    assert!(engine.disconnect_ssh(&ssh).is_err());
+                    assert!(engine
+                        .resolve_approval(&item.approval_id, ApprovalDecision::AllowAlways, None)
+                        .is_err());
+                    if seq == 3 {
+                        engine.cancel_turn(&tid).unwrap();
+                    } else {
+                        let decision = if seq == 1 {
+                            ApprovalDecision::Allow
+                        } else {
+                            ApprovalDecision::Deny
+                        };
+                        engine
+                            .resolve_approval(&item.approval_id, decision, None)
+                            .unwrap();
+                    }
+                    approved = true;
+                }
+                if let Some(q) = engine
+                    .store
+                    .list_pending_questions(Some(&tid))
+                    .unwrap()
+                    .first()
+                {
+                    engine
+                        .answer_question(&q.question_id, "yes".into())
+                        .unwrap();
+                }
+                if !engine.running_turns.lock().contains_key(&tid) {
+                    break;
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let result = engine.store.get_turn(&turn.turn_id).unwrap();
+        assert!(approved, "{result:?}");
+        assert!(engine.store.pending_ssh_turns().unwrap().is_empty());
+        if seq == 3 {
+            assert_eq!(result.status, TurnStatus::Cancelled, "{result:?}");
+            break;
+        }
+        assert_eq!(result.status, TurnStatus::Completed, "{result:?}");
+        assert_eq!(result.assistant_text.contains("decision=accept"), seq == 1);
+        assert!(result.assistant_text.contains("answer=yes"));
+        assert!(bridge
+            .events
+            .lock()
+            .iter()
+            .any(|ev| matches!(ev,EngineEvent::TurnDelta{turn_id,..} if turn_id==&result.turn_id)));
+        let diff = engine.get_thread_diff(&tid, Some(seq)).await.unwrap();
+        assert_eq!(diff.files.len(), usize::from(seq == 1));
+    }
+    let summary = engine
+        .get_thread_diff_view(&tid, None, DiffView::Summary)
+        .await
+        .unwrap();
+    assert_eq!(summary.files.len(), 1);
+    assert_eq!(summary.files[0].path, "result.txt");
+    let diff = engine
+        .get_thread_diff_view(
+            &tid,
+            None,
+            DiffView::File {
+                path: "result.txt",
+                old_path: None,
+                head_ref: Some(&summary.head_ref),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(diff.files[0].patch.contains("+approved"));
+    engine.disconnect_ssh(&ssh).unwrap();
+    assert!(!engine.ssh_status(&ssh));
+
+    // Simulate a desktop crash after the remote completed but before its
+    // cancellation receipt arrived. Recovery must look up this exact ID.
+    let mut interrupted = engine.list_turns(&tid).unwrap().pop().unwrap();
+    assert_eq!(interrupted.seq, 3);
+    interrupted.status = TurnStatus::Running;
+    interrupted.error_message = None;
+    engine.store.update_turn(&interrupted).unwrap();
+    engine
+        .store
+        .begin_ssh_dispatch(&interrupted.turn_id)
+        .unwrap();
+    engine
+        .store
+        .update_thread_runtime_state(
+            &tid,
+            ThreadRuntimeUpdate {
+                status: Some(ThreadStatus::Running),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine.recover_interrupted_state();
+    assert_eq!(
+        engine.store.get_thread(&tid).unwrap().status,
+        ThreadStatus::Error
+    );
+    assert_eq!(engine.store.pending_ssh_turns().unwrap().len(), 1);
+    assert!(engine.send_message(input.clone()).await.is_err());
+    assert_eq!(engine.list_turns(&tid).unwrap().len(), 3);
+    engine
+        .connect_ssh(ssh.target.clone(), None, false, Some(&ssh.identity))
+        .await
+        .unwrap();
+    assert!(engine.store.pending_ssh_turns().unwrap().is_empty());
+    assert_eq!(engine.list_turns(&tid).unwrap().len(), 3);
+    assert_eq!(
+        engine.store.get_turn(&interrupted.turn_id).unwrap().status,
+        TurnStatus::Cancelled
+    );
+    assert_eq!(
+        engine
+            .get_thread_diff(&tid, None)
+            .await
+            .unwrap()
+            .files
+            .len(),
+        1
+    );
+
+    if let Some(drop_trigger) = std::env::var_os("OLLIE_SSH_TEST_DROP") {
+        let turn = engine.send_message(input).await.unwrap();
+        timeout(Duration::from_secs(45), async {
+            let stale = loop {
+                if let Some(item) = engine
+                    .store
+                    .list_pending_approvals(Some(&tid))
+                    .unwrap()
+                    .pop()
+                {
+                    break item;
+                }
+                sleep(Duration::from_millis(30)).await;
+            };
+            fs::write(drop_trigger, "drop").unwrap();
+            while engine.running_turns.lock().contains_key(&tid) {
+                sleep(Duration::from_millis(30)).await;
+            }
+            assert!(!engine.ssh_status(&ssh));
+            assert!(engine
+                .resolve_approval(&stale.approval_id, ApprovalDecision::Allow, None)
+                .is_err());
+            assert_eq!(engine.store.pending_ssh_turns().unwrap().len(), 1);
+            loop {
+                engine
+                    .connect_ssh(ssh.target.clone(), None, false, Some(&ssh.identity))
+                    .await
+                    .unwrap();
+                if engine.store.pending_ssh_turns().unwrap().is_empty() {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(
+                engine.store.get_turn(&turn.turn_id).unwrap().status,
+                TurnStatus::Cancelled
+            );
+            assert_eq!(engine.list_turns(&tid).unwrap().len(), 4);
+            assert!(engine
+                .get_thread_diff(&tid, Some(4))
+                .await
+                .unwrap()
+                .files
+                .is_empty());
+        })
+        .await
+        .unwrap();
+    }
+    engine.delete_project(&project.project_id).await.unwrap();
 }

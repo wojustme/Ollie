@@ -29,7 +29,6 @@ pub async fn validate_worktree(
         dir,
         &[
             "rev-parse",
-            "--path-format=absolute",
             "--git-common-dir",
             "--show-toplevel",
             "--abbrev-ref",
@@ -38,15 +37,13 @@ pub async fn validate_worktree(
     )
     .await?;
     let mut info = git_info.stdout.lines();
-    let common = info.next().map(Path::new).map(normalize_path);
+    // Older Git (including 2.20) lacks --path-format. Each --git-common-dir
+    // result may be absolute or relative to its own command's working directory.
+    let common = info.next().map(|path| normalize_path(&dir.join(path)));
     let top = info.next().map(Path::new).map(normalize_path);
     let checked_out = info.next();
-    let repo_info = run_git(
-        root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .await?;
-    let expected = normalize_path(Path::new(repo_info.stdout.trim_end_matches(['\n', '\r'])));
+    let repo_info = run_git(root, &["rev-parse", "--git-common-dir"]).await?;
+    let expected = normalize_path(&root.join(repo_info.stdout.trim_end_matches(['\n', '\r'])));
     if common.as_ref() != Some(&expected)
         || top.as_ref() != Some(&target)
         || checked_out != Some(branch)
@@ -367,8 +364,29 @@ impl WorktreeEngine {
         if !is_git_repo(repo_root).await {
             return Ok(Vec::new());
         }
-        let out = run_git(repo_root, &["worktree", "list", "--porcelain", "-z"]).await?;
-        Ok(parse_worktree_porcelain(&out.stdout))
+        match run_git(repo_root, &["worktree", "list", "--porcelain", "-z"]).await {
+            Ok(out) => Ok(parse_worktree_porcelain(&out.stdout, '\0')),
+            // Git 2.20 reports a usage error for -z. Preserve NUL-delimited
+            // paths on newer Git and never mask other failures (e.g. access).
+            Err(WorkspaceError::GitCommandFailed {
+                exit_code: Some(129),
+                ..
+            }) => {
+                let out = run_git(
+                    repo_root,
+                    &[
+                        "-c",
+                        "core.quotepath=false",
+                        "worktree",
+                        "list",
+                        "--porcelain",
+                    ],
+                )
+                .await?;
+                Ok(parse_worktree_porcelain(&out.stdout, '\n'))
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -456,11 +474,11 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
-fn parse_worktree_porcelain(output: &str) -> Vec<WorktreeInfo> {
+fn parse_worktree_porcelain(output: &str, separator: char) -> Vec<WorktreeInfo> {
     let mut entries = Vec::new();
     let mut current: Option<WorktreeInfo> = None;
 
-    for line in output.split('\0') {
+    for line in output.split(separator) {
         if line.is_empty() {
             if let Some(entry) = current.take() {
                 entries.push(entry);
@@ -504,4 +522,29 @@ fn parse_worktree_porcelain(output: &str) -> Vec<WorktreeInfo> {
     }
 
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_worktree_list_keeps_paths_and_branch_bindings() {
+        let listing = "worktree /home/dev/项目 repo\nHEAD abc\nbranch refs/heads/main\n\n\
+                       worktree /home/dev/linked repo\nHEAD def\nbranch refs/heads/ollie/thread\n\n";
+        let legacy = parse_worktree_porcelain(listing, '\n');
+        let modern = parse_worktree_porcelain(&listing.replace('\n', "\0"), '\0');
+        assert_eq!(legacy, modern);
+        assert_eq!(legacy.len(), 2);
+        assert_eq!(legacy[0].path, Path::new("/home/dev/项目 repo"));
+        assert_eq!(legacy[1].branch.as_deref(), Some("ollie/thread"));
+    }
+
+    #[test]
+    fn nul_worktree_list_keeps_embedded_line_breaks() {
+        let listing = "worktree /tmp/a\nworktree b\0HEAD abc\0branch refs/heads/main\0\0";
+        let trees = parse_worktree_porcelain(listing, '\0');
+        assert_eq!(trees.len(), 1);
+        assert_eq!(trees[0].path, Path::new("/tmp/a\nworktree b"));
+    }
 }

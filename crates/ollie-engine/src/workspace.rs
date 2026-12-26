@@ -60,6 +60,11 @@ impl OllieEngine {
             });
         };
         let project = self.store.get_project(project_id)?;
+        if let Some(ssh) = &project.ssh {
+            return self
+                .remote_diff(ssh, &project, &thread, turn_seq, view)
+                .await;
+        }
         let Some(workspace_dir) = bound_workspace(&project, &thread)? else {
             // An isolated thread acquires its first worktree on first send.
             return Ok(WorktreeDiffResponse {
@@ -134,6 +139,7 @@ impl OllieEngine {
         turn_seq: i64,
     ) -> OllieResult<ThreadRecord> {
         let mut lease = self.scheduler.exclusive(thread_id)?;
+        self.require_local_thread(thread_id)?;
         if turn_seq < 0 {
             return Err(OllieError::InvalidInput("Invalid turn number".into()));
         }
@@ -202,6 +208,7 @@ impl OllieEngine {
         commit_message: Option<&str>,
     ) -> OllieResult<LandWorktreeResult> {
         let mut lease = self.scheduler.exclusive(thread_id)?;
+        self.require_local_thread(thread_id)?;
         let thread = self.store.get_thread(thread_id)?;
         let Some(ref project_id) = thread.project_id else {
             return Err(OllieError::InvalidInput(
@@ -245,6 +252,11 @@ impl OllieEngine {
         project: &ProjectRecord,
         thread: &ThreadRecord,
     ) {
+        // Deleting local history must never delete an unmerged remote checkout
+        // or touch a same-named local path.
+        if project.ssh.is_some() {
+            return;
+        }
         let repo_root = Path::new(&project.repo_root_path);
         if let Some(ref wt_path) = thread.worktree_path {
             let expected = WorktreeEngine::thread_branch(&thread.thread_id);

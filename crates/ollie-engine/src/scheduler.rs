@@ -40,7 +40,7 @@ struct State {
     interactive_streak: u8,
     reserved: HashMap<String, CancellationToken>,
     active: HashSet<String>,
-    workspaces: HashSet<PathBuf>,
+    workspaces: HashSet<WorkspaceKey>,
     closed: bool,
 }
 impl State {
@@ -67,10 +67,15 @@ pub struct TurnScheduler {
     changed: Notify,
     pub(super) foregrounded: Notify,
 }
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum WorkspaceKey {
+    Local(PathBuf),
+    Ssh(String, String),
+}
 pub struct Lease {
     owner: Arc<TurnScheduler>,
     thread: String,
-    workspace: Vec<PathBuf>,
+    workspace: Vec<WorkspaceKey>,
     pub cancel: CancellationToken,
 }
 impl Drop for Lease {
@@ -95,7 +100,12 @@ impl Lease {
         &self.thread
     }
     pub fn lock_workspace(&mut self, path: &Path) -> OllieResult<()> {
-        let key = path.canonicalize()?;
+        self.lock_key(WorkspaceKey::Local(path.canonicalize()?))
+    }
+    pub fn lock_remote(&mut self, identity: &str, path: &str) -> OllieResult<()> {
+        self.lock_key(WorkspaceKey::Ssh(identity.to_owned(), path.to_owned()))
+    }
+    fn lock_key(&mut self, key: WorkspaceKey) -> OllieResult<()> {
         if !self.owner.state.lock().workspaces.insert(key.clone()) {
             return Err(OllieError::InvalidInput(
                 "workspace already in use by another operation".into(),

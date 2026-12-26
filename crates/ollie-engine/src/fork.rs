@@ -17,6 +17,7 @@ impl OllieEngine {
         self.refresh_power();
         let mut lease = self.scheduler.acquire(thread_id).await?;
         let parent = self.store.get_thread(thread_id)?;
+        self.require_local_thread(thread_id)?;
         let project = match parent.project_id.as_deref() {
             Some(pid) => Some(self.store.get_project(pid)?),
             None => None,

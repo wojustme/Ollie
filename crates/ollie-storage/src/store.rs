@@ -141,6 +141,7 @@ impl OllieStore {
             .clamp_to_ceiling(max_mode);
 
         let record = ProjectRecord {
+            ssh: input.ssh,
             project_id: new_id("proj"),
             name,
             repo_root_path,
@@ -168,8 +169,8 @@ impl OllieStore {
                 project_id, name, repo_root_path, is_git_repo, default_branch,
                 default_agent_id, default_model_id, default_reasoning_effort, default_inference_speed,
                 default_execution_mode, max_execution_mode,
-                worktree_policy, system_prompt, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                worktree_policy, system_prompt, created_at, updated_at, ssh_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 record.project_id,
                 record.name,
@@ -186,6 +187,7 @@ impl OllieStore {
                 record.system_prompt,
                 record.created_at,
                 record.updated_at,
+                record.ssh.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )
         .map_err(storage_err)?;
@@ -205,7 +207,7 @@ impl OllieStore {
                 "SELECT project_id, name, repo_root_path, is_git_repo, default_branch,
                         default_agent_id, default_model_id, default_execution_mode, max_execution_mode,
                         worktree_policy, system_prompt, created_at, updated_at,
-                        default_reasoning_effort, default_inference_speed
+                        default_reasoning_effort, default_inference_speed, ssh_json
                  FROM projects
                  ORDER BY updated_at DESC, created_at DESC",
             )
@@ -222,6 +224,12 @@ impl OllieStore {
         let conn = self.conn.lock();
         let mut project = get_project_tx(&conn, &input.project_id)?;
 
+        if let Some(proxy) = input.ssh_proxy {
+            let ssh = project.ssh.as_mut().ok_or_else(|| {
+                OllieError::InvalidInput("Proxy settings require an SSH project".into())
+            })?;
+            ssh.proxy = proxy;
+        }
         if let Some(name) = input.name {
             let trimmed = name.trim();
             if trimmed.is_empty() {
@@ -274,7 +282,8 @@ impl OllieStore {
                 max_execution_mode = ?8,
                 worktree_policy = ?9,
                 system_prompt = ?10,
-                updated_at = ?11
+                updated_at = ?11,
+                ssh_json = ?12
              WHERE project_id = ?1",
             params![
                 project.project_id,
@@ -288,6 +297,7 @@ impl OllieStore {
                 worktree_policy_to_str(project.worktree_policy),
                 project.system_prompt,
                 project.updated_at,
+                project.ssh.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )
         .map_err(storage_err)?;
@@ -810,7 +820,41 @@ impl OllieStore {
         list_turns_tx(&conn, thread_id)
     }
 
+    /// Persist the uncertainty boundary before writing any Run bytes to SSH.
+    pub fn begin_ssh_dispatch(&self, turn_id: &str) -> OllieResult<()> {
+        let changed = self.conn.lock().execute(
+            "UPDATE turns SET ssh_pending=1 WHERE turn_id=?1 AND status='running' AND ssh_pending=0",
+            [turn_id],
+        ).map_err(storage_err)?;
+        if changed != 1 {
+            return Err(OllieError::InvalidInput(
+                "SSH turn already dispatched or missing".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn pending_ssh_turns(&self) -> OllieResult<Vec<(String, String)>> {
+        let db = self.conn.lock();
+        let mut stmt = db
+            .prepare("SELECT thread_id, turn_id FROM turns WHERE ssh_pending=1")
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(storage_err)?;
+        rows.collect::<Result<_, _>>().map_err(storage_err)
+    }
+
     pub fn update_turn(&self, turn: &TurnRecord) -> OllieResult<TurnRecord> {
+        self.persist_turn(turn, false)
+    }
+
+    /// Only a definitive response from the original host can clear this flag.
+    pub fn finish_ssh_turn(&self, turn: &TurnRecord) -> OllieResult<TurnRecord> {
+        self.persist_turn(turn, true)
+    }
+
+    fn persist_turn(&self, turn: &TurnRecord, confirmed: bool) -> OllieResult<TurnRecord> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
         let thread = get_thread_tx(&tx, &turn.thread_id)?;
@@ -838,7 +882,8 @@ impl OllieStore {
                     context_mode = ?19,
                     started_at = ?20,
                     completed_at = ?21,
-                    inference_speed = ?22
+                    inference_speed = ?22,
+                    ssh_pending = CASE WHEN ?23 THEN 0 ELSE ssh_pending END
                  WHERE turn_id = ?1",
                 params![
                     turn.turn_id,
@@ -866,6 +911,7 @@ impl OllieStore {
                     turn.started_at,
                     turn.completed_at,
                     turn.inference_speed,
+                    confirmed,
                 ],
             )
             .map_err(storage_err)?;
@@ -1692,7 +1738,7 @@ fn get_project_tx(conn: &Connection, project_id: &str) -> OllieResult<ProjectRec
         "SELECT project_id, name, repo_root_path, is_git_repo, default_branch,
                 default_agent_id, default_model_id, default_execution_mode, max_execution_mode,
                 worktree_policy, system_prompt, created_at, updated_at,
-                default_reasoning_effort, default_inference_speed
+                default_reasoning_effort, default_inference_speed, ssh_json
          FROM projects WHERE project_id = ?1",
         params![project_id],
         map_project_row,
@@ -2046,6 +2092,18 @@ fn map_project_row(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
     let max_mode_str: Option<String> = row.get(8)?;
     let policy_str: String = row.get(9)?;
     Ok(ProjectRecord {
+        ssh: row
+            .get::<_, Option<String>>(15)?
+            .map(|json| {
+                serde_json::from_str(&json).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        15,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })
+            })
+            .transpose()?,
         project_id: row.get(0)?,
         name: row.get(1)?,
         repo_root_path: row.get(2)?,
@@ -2402,6 +2460,7 @@ mod tests {
         store
             .create_project(
                 CreateProjectInput {
+                    ssh: None,
                     name: "Ollie".to_string(),
                     repo_root_path: "/tmp/ollie".to_string(),
                     default_agent_id: Some("codex".to_string()),
@@ -2457,6 +2516,55 @@ mod tests {
     }
 
     #[test]
+    fn ssh_migration_preserves_local_projects_and_pending_turns_survive_reopen() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("ollie.db");
+        let store = OllieStore::open(&db).unwrap();
+        let local = sample_project(&store);
+        let thread = store
+            .create_thread(CreateThreadInput {
+                project_id: Some(local.project_id.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut turn = sample_turn(&thread.thread_id, 1, "hello", "");
+        turn.status = TurnStatus::Running;
+        store.create_turn(&turn).unwrap();
+        // Recreate a populated pre-SSH database and let normal startup upgrade it.
+        store
+            .conn
+            .lock()
+            .execute_batch(
+                "DROP INDEX one_unconfirmed_ssh_turn;
+             ALTER TABLE projects DROP COLUMN ssh_json;
+             ALTER TABLE turns DROP COLUMN ssh_pending;
+             DELETE FROM schema_migrations WHERE version = 7;",
+            )
+            .unwrap();
+        drop(store);
+        let store = OllieStore::open(&db).unwrap();
+        assert!(store.get_project(&local.project_id).unwrap().ssh.is_none());
+        assert!(store.pending_ssh_turns().unwrap().is_empty());
+        store.begin_ssh_dispatch(&turn.turn_id).unwrap();
+        assert!(store.begin_ssh_dispatch(&turn.turn_id).is_err());
+        turn.status = TurnStatus::Failed;
+        store.update_turn(&turn).unwrap();
+        drop(store);
+        let store = OllieStore::open(&db).unwrap();
+        assert_eq!(
+            store.pending_ssh_turns().unwrap(),
+            vec![(thread.thread_id, turn.turn_id.clone())]
+        );
+        turn.status = TurnStatus::Completed;
+        store.finish_ssh_turn(&turn).unwrap();
+        assert!(store.pending_ssh_turns().unwrap().is_empty());
+        assert_eq!(
+            store.get_turn(&turn.turn_id).unwrap().status,
+            TurnStatus::Completed
+        );
+    }
+
+    #[test]
     fn settings_and_project_crud_with_mode_clamping() {
         let store = OllieStore::open_in_memory().unwrap();
 
@@ -2480,14 +2588,8 @@ mod tests {
             .update_project(UpdateProjectInput {
                 project_id: proj.project_id.clone(),
                 name: Some("Ollie Desktop".to_string()),
-                default_agent_id: None,
-                default_model_id: None,
-                default_reasoning_effort: None,
-                default_inference_speed: None,
-                default_execution_mode: None,
                 max_execution_mode: Some(Some(AgentExecutionMode::Supervised)),
-                worktree_policy: None,
-                system_prompt: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(proj_upd.name, "Ollie Desktop");

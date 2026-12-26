@@ -4,14 +4,19 @@
 
 mod attachments;
 mod chrome;
+mod codex_proxy;
 mod collaboration;
 mod events;
 mod fork;
 mod mcp;
 mod permissions;
 pub mod platform;
+mod remote;
 mod scheduler;
 mod session_manager;
+mod ssh_transport;
+pub use ollie_remote::Directories as RemoteDirectories;
+pub use ssh_transport::ssh_auth_main;
 #[cfg(test)]
 mod tests;
 mod turns;
@@ -85,6 +90,7 @@ pub struct OllieEngine {
     store: Arc<OllieStore>,
     agents: Arc<AgentRuntime>,
     chrome: Mutex<chrome::ChromeSession>,
+    ssh: Mutex<HashMap<String, Arc<remote::Session>>>,
     keep_awake: Arc<KeepAwakeController>,
     bridge: Arc<dyn HostBridge>,
     scheduler: Arc<scheduler::TurnScheduler>,
@@ -113,6 +119,7 @@ impl OllieEngine {
             store,
             agents,
             chrome: Mutex::default(),
+            ssh: Mutex::default(),
             keep_awake,
             bridge,
             scheduler,
@@ -126,6 +133,12 @@ impl OllieEngine {
 
     /// Cleanly reset any threads/approvals/questions left mid-flight from a prior crash.
     pub fn recover_interrupted_state(&self) {
+        let pending = self
+            .store
+            .pending_ssh_turns()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<HashMap<_, _>>();
         if let Ok(threads) = self.store.list_threads(None, true) {
             for thread in threads {
                 if matches!(
@@ -134,13 +147,23 @@ impl OllieEngine {
                         | ThreadStatus::AwaitingApproval
                         | ThreadStatus::AwaitingQuestion
                 ) {
-                    let _ = self.store.mark_interrupted(&thread.thread_id);
+                    let status = if let Some(id) = pending.get(&thread.thread_id) {
+                        if let Ok(mut turn) = self.store.get_turn(id) {
+                            turn.status = TurnStatus::Failed;
+                            turn.error_message = Some(remote::UNCONFIRMED.into());
+                            let _ = self.store.update_turn(&turn);
+                        }
+                        ThreadStatus::Error
+                    } else {
+                        let _ = self.store.mark_interrupted(&thread.thread_id);
+                        ThreadStatus::Idle
+                    };
                     let _ = self.store.expire_pending_for_thread(&thread.thread_id);
                     let _ = self.store.cancel_pending_for_thread(&thread.thread_id);
                     let _ = self.store.update_thread_runtime_state(
                         &thread.thread_id,
                         ThreadRuntimeUpdate {
-                            status: Some(ThreadStatus::Idle),
+                            status: Some(status),
                             ..Default::default()
                         },
                     );
@@ -269,7 +292,30 @@ impl OllieEngine {
     // Projects
     // =========================================================================
 
-    pub async fn create_project(&self, input: CreateProjectInput) -> OllieResult<ProjectRecord> {
+    pub async fn create_project(
+        &self,
+        mut input: CreateProjectInput,
+    ) -> OllieResult<ProjectRecord> {
+        if let Some(ssh) = &input.ssh {
+            let (binding, repo) = self.inspect_remote(ssh, &input.repo_root_path).await?;
+            input.ssh = Some(binding);
+            input.repo_root_path = repo.path;
+            input.default_agent_id = Some("codex".into());
+            input.worktree_policy = Some(ollie_core::WorktreePolicy::IsolatedWorktree);
+            input.max_execution_mode = Some(
+                input
+                    .max_execution_mode
+                    .unwrap_or_default()
+                    .min(AgentExecutionMode::Supervised),
+            );
+            let project = self
+                .store
+                .create_project(input, true, repo.default_branch)?;
+            self.emit(EngineEvent::ProjectUpdated {
+                project: project.clone(),
+            });
+            return Ok(project);
+        }
         let root_path = PathBuf::from(input.repo_root_path.trim());
         if !root_path.exists() {
             return Err(OllieError::InvalidInput(format!(
@@ -292,7 +338,14 @@ impl OllieEngine {
         Ok(project)
     }
 
-    pub fn update_project(&self, input: UpdateProjectInput) -> OllieResult<ProjectRecord> {
+    pub fn update_project(&self, mut input: UpdateProjectInput) -> OllieResult<ProjectRecord> {
+        if self.store.get_project(&input.project_id)?.ssh.is_some() {
+            input.default_agent_id = Some("codex".into());
+            input.worktree_policy = Some(ollie_core::WorktreePolicy::IsolatedWorktree);
+            if let Some(mode) = input.max_execution_mode.as_mut() {
+                *mode = Some(mode.unwrap_or_default().min(AgentExecutionMode::Supervised));
+            }
+        }
         let project = self.store.update_project(input)?;
         self.emit(EngineEvent::ProjectUpdated {
             project: project.clone(),
@@ -324,6 +377,16 @@ impl OllieEngine {
     // =========================================================================
 
     pub fn create_thread(&self, input: CreateThreadInput) -> OllieResult<ThreadRecord> {
+        if let Some(id) = input
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if self.store.get_project(id)?.ssh.is_some() {
+                remote::check_agent(input.agent_id.as_deref())?;
+            }
+        }
         let thread = self.store.create_thread(input)?;
         self.emit(EngineEvent::ThreadUpdated {
             thread: thread.clone(),
@@ -332,6 +395,9 @@ impl OllieEngine {
     }
 
     pub fn update_thread(&self, input: UpdateThreadInput) -> OllieResult<ThreadRecord> {
+        if input.active_agent_id.is_some() && self.ssh_for_thread(&input.thread_id)?.is_some() {
+            remote::check_agent(input.active_agent_id.as_deref())?;
+        }
         let thread = self.store.update_thread(input)?;
         self.emit(EngineEvent::ThreadUpdated {
             thread: thread.clone(),
@@ -420,6 +486,13 @@ impl OllieEngine {
                 .get(approval_id)
                 .ok_or_else(|| OllieError::InvalidInput("approval is no longer active".into()))?;
             let native = !entry.options.is_empty();
+            if let Some(ssh) = self.ssh_for_thread(&entry.thread_id)? {
+                if decision == ApprovalDecision::AllowAlways || !self.ssh_status(&ssh) {
+                    return Err(OllieError::PermissionDenied(
+                        "SSH approvals apply only to the current connected request".into(),
+                    ));
+                }
+            }
             let required = match decision {
                 ApprovalDecision::Allow => Some(ApprovalOptionKind::AllowOnce),
                 ApprovalDecision::AllowAlways => Some(ApprovalOptionKind::AllowAlways),
@@ -459,11 +532,22 @@ impl OllieEngine {
         question_id: &str,
         answer: String,
     ) -> OllieResult<QuestionRequest> {
-        let question = self.store.answer_question(question_id, &answer)?;
-
-        if let Some(entry) = self.pending_questions.lock().remove(question_id) {
-            let _ = entry.tx.send(Some(answer));
-        }
+        let question = {
+            let mut pending = self.pending_questions.lock();
+            let entry = pending
+                .get(question_id)
+                .ok_or_else(|| OllieError::InvalidInput("question is no longer active".into()))?;
+            if let Some(ssh) = self.ssh_for_thread(&entry.thread_id)? {
+                if !self.ssh_status(&ssh) {
+                    return Err(OllieError::PermissionDenied("SSH disconnected".into()));
+                }
+            }
+            let question = self.store.answer_question(question_id, &answer)?;
+            if let Some(entry) = pending.remove(question_id) {
+                let _ = entry.tx.send(Some(answer));
+            }
+            question
+        };
 
         self.emit(EngineEvent::QuestionResolved {
             question: question.clone(),

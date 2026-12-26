@@ -18,6 +18,7 @@ impl PermissionGate for EnginePermissionGate {
             && self
                 .engine
                 .is_tool_allowed_always(&prompt.thread_id, &prompt.tool_name)
+            && self.engine.require_local_thread(&prompt.thread_id).is_ok()
         {
             return ApprovalDecision::Allow;
         }

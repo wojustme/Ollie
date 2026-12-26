@@ -5,6 +5,12 @@ edition.workspace = true
 description = "Headless session, workspace and agent orchestration for Ollie"
 
 [dependencies]
+ollie-remote.workspace = true
+serde.workspace = true
+base64 = "0.23"
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
 ollie-core.workspace = true
 ollie-storage.workspace = true
 ollie-workspace.workspace = true

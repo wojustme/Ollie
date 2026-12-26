@@ -159,6 +159,11 @@ pub fn run() {
             commands::bootstrap::update_settings,
             commands::bootstrap::set_keep_awake_mode,
             // Projects
+            commands::projects::list_ssh_hosts,
+            commands::projects::connect_ssh,
+            commands::projects::list_remote_dirs,
+            commands::projects::ssh_status,
+            commands::projects::disconnect_ssh,
             commands::projects::create_project,
             commands::projects::update_project,
             commands::projects::delete_project,

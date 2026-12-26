@@ -10,6 +10,7 @@ use ollie_storage::SessionBinding;
 pub(super) enum TurnRole {
     Writer {
         binding: SessionBinding,
+        remote: Option<Box<remote::RemoteTurn>>,
         reviewer: Option<&'static str>,
         capture_snapshots: bool,
     },
@@ -58,7 +59,21 @@ impl OllieEngine {
             .map(ToString::to_string)
             .unwrap_or_else(|| thread.active_agent_id.clone());
 
-        if self.agents.resolve_manifest(&agent_id).is_none() {
+        let ssh = project.as_ref().and_then(|p| p.ssh.as_ref());
+        if let Some(ssh) = ssh {
+            remote::check_agent(Some(&agent_id))?;
+            if input.auto_review
+                || !input.attachments.is_empty()
+                || input
+                    .execution_mode
+                    .is_some_and(|m| m > AgentExecutionMode::Supervised)
+            {
+                return Err(OllieError::PermissionDenied(
+                    "SSH supports text-only Codex in Plan or Supervised mode".into(),
+                ));
+            }
+            self.ensure_ssh_writable(ssh, &thread.thread_id).await?;
+        } else if self.agents.resolve_manifest(&agent_id).is_none() {
             return Err(OllieError::InvalidInput(format!(
                 "unknown or disabled agent '{agent_id}'"
             )));
@@ -105,46 +120,60 @@ impl OllieEngine {
         }
 
         lease.check()?;
-        let (workspace_dir, wt_path_update, wt_branch_update) = if let Some(ref proj) = project {
-            if let Some(path) = thread.worktree_path.as_ref() {
-                let branch = thread
-                    .worktree_branch
-                    .as_deref()
-                    .ok_or_else(|| OllieError::Git("missing linked worktree branch".into()))?;
-                if branch != WorktreeEngine::thread_branch(&thread.thread_id) {
-                    return Err(OllieError::Git("incorrect worktree for this thread".into()));
-                }
-                ollie_workspace::validate_worktree(&proj.repo_root_path, path, branch)
+        let seq = self.store.next_turn_seq(&thread.thread_id)?;
+        let mut remote = None;
+        let (workspace_dir, wt_path_update, wt_branch_update) =
+            if let (Some(ssh), Some(proj)) = (ssh, project.as_ref()) {
+                let run = self
+                    .prepare_remote(ssh, proj, &thread, seq, &lease.cancel)
+                    .await?;
+                lease.lock_remote(&ssh.identity, &run.prepared.worktree_path)?;
+                let path = run.prepared.worktree_path.clone();
+                let branch = run.prepared.worktree_branch.clone();
+                remote = Some(Box::new(run));
+                (PathBuf::from(&path), Some(Some(path)), Some(Some(branch)))
+            } else if let Some(ref proj) = project {
+                if let Some(path) = thread.worktree_path.as_ref() {
+                    let branch = thread
+                        .worktree_branch
+                        .as_deref()
+                        .ok_or_else(|| OllieError::Git("missing linked worktree branch".into()))?;
+                    if branch != WorktreeEngine::thread_branch(&thread.thread_id) {
+                        return Err(OllieError::Git("incorrect worktree for this thread".into()));
+                    }
+                    ollie_workspace::validate_worktree(&proj.repo_root_path, path, branch)
+                        .await
+                        .map_err(|e| OllieError::Git(e.to_string()))?;
+                    (PathBuf::from(path), None, None)
+                } else {
+                    let prepared = WorktreeEngine::ensure_thread_worktree(
+                        &proj.repo_root_path,
+                        self.paths.worktrees_dir(),
+                        &proj.project_id,
+                        &thread.thread_id,
+                        proj.worktree_policy,
+                        proj.default_branch.as_deref(),
+                    )
                     .await
                     .map_err(|e| OllieError::Git(e.to_string()))?;
-                (PathBuf::from(path), None, None)
+                    let path = prepared.workspace_path;
+                    let binding = prepared
+                        .is_isolated
+                        .then(|| Some(path.to_string_lossy().into_owned()));
+                    (
+                        path,
+                        binding,
+                        prepared.is_isolated.then_some(prepared.branch),
+                    )
+                }
             } else {
-                let prepared = WorktreeEngine::ensure_thread_worktree(
-                    &proj.repo_root_path,
-                    self.paths.worktrees_dir(),
-                    &proj.project_id,
-                    &thread.thread_id,
-                    proj.worktree_policy,
-                    proj.default_branch.as_deref(),
-                )
-                .await
-                .map_err(|e| OllieError::Git(e.to_string()))?;
-                let path = prepared.workspace_path;
-                let binding = prepared
-                    .is_isolated
-                    .then(|| Some(path.to_string_lossy().into_owned()));
-                (
-                    path,
-                    binding,
-                    prepared.is_isolated.then_some(prepared.branch),
-                )
-            }
-        } else {
-            let dir = self.paths.chat_workspace_dir(&thread.thread_id);
-            fs::create_dir_all(&dir)?;
-            (dir, None, None)
-        };
-        lease.lock_workspace(&workspace_dir)?;
+                let dir = self.paths.chat_workspace_dir(&thread.thread_id);
+                fs::create_dir_all(&dir)?;
+                (dir, None, None)
+            };
+        if remote.is_none() {
+            lease.lock_workspace(&workspace_dir)?;
+        }
         let turn_id = new_id("turn");
         let plan = SessionPlan::prepare(
             &self.store,
@@ -178,9 +207,10 @@ impl OllieEngine {
 
         // A known Git workspace must remain recoverable before we let a CLI edit it.
         // Standalone (project-less) direct chats do not track Git snapshots.
-        let seq = self.store.next_turn_seq(&thread.thread_id)?;
         let capture_snapshots = project.is_some();
-        let pre_snapshot_ref = if let Some(ref proj) = project {
+        let pre_snapshot_ref = if let Some(run) = &remote {
+            Some(run.prepared.pre_snapshot_ref.clone())
+        } else if let Some(ref proj) = project {
             let snapshot =
                 capture_snapshot(&workspace_dir, &thread.thread_id, seq, SnapshotPhase::Pre)
                     .await
@@ -250,7 +280,11 @@ impl OllieEngine {
 
         // Spawn asynchronous turn runner task.
         let engine = Arc::clone(self);
-        let mcp_servers = self.resolve_turn_mcp_servers(execution_mode);
+        let mcp_servers = if remote.is_some() {
+            Vec::new()
+        } else {
+            self.resolve_turn_mcp_servers(execution_mode)
+        };
         let request = AgentTurnRequest {
             thread_id: thread.thread_id.clone(),
             turn_id: persisted_turn.turn_id.clone(),
@@ -279,6 +313,7 @@ impl OllieEngine {
                     request,
                     TurnRole::Writer {
                         binding,
+                        remote,
                         reviewer,
                         capture_snapshots,
                     },
@@ -319,13 +354,19 @@ impl OllieEngine {
         let turn_id = turn.turn_id.clone();
         let agent_id = turn.agent_id.clone();
 
-        let (binding, reviewer, capture_snapshots) = match &mut role {
+        let (binding, reviewer, capture_snapshots, remote) = match &mut role {
             TurnRole::Writer {
                 binding,
+                remote,
                 reviewer,
                 capture_snapshots,
-            } => (Some(binding), *reviewer, *capture_snapshots),
-            TurnRole::Reviewer { .. } => (None, None, false),
+            } => (
+                Some(binding),
+                *reviewer,
+                *capture_snapshots,
+                remote.as_deref(),
+            ),
+            TurnRole::Reviewer { .. } => (None, None, false, None),
         };
         let is_review = binding.is_none();
         let (permission_gate, question_gate): (Arc<dyn PermissionGate>, Arc<dyn QuestionGate>) =
@@ -346,7 +387,23 @@ impl OllieEngine {
                 )
             };
         let (event_tx, event_rx) = mpsc::channel(128);
+        let mut remote_confirmed = false;
+        let mut remote_post = None;
         let drive = async {
+            if let Some(run) = remote {
+                let result = self
+                    .drive_remote(run, &request, event_tx.clone(), lease.cancel.clone())
+                    .await;
+                drop(event_tx);
+                return match result {
+                    Ok(done) => {
+                        remote_confirmed = true;
+                        remote_post = done.post_snapshot_ref.clone();
+                        remote::outcome(done)
+                    }
+                    Err(e) => Err(AgentError::Protocol(e.to_string())),
+                };
+            }
             let result = self
                 .agents
                 .run_controlled(
@@ -412,7 +469,9 @@ impl OllieEngine {
         }
 
         // Capture post-turn Git snapshot (skipped for reviews and standalone direct chats).
-        let post_snapshot_ref = if is_review || !capture_snapshots {
+        let post_snapshot_ref = if remote.is_some() {
+            remote_post
+        } else if is_review || !capture_snapshots {
             None
         } else {
             match capture_snapshot(&workspace_dir, &thread_id, turn.seq, SnapshotPhase::Post).await
@@ -560,7 +619,11 @@ impl OllieEngine {
             }
         }
 
-        let persisted = self.store.update_turn(&turn);
+        let persisted = if remote_confirmed {
+            self.store.finish_ssh_turn(&turn)
+        } else {
+            self.store.update_turn(&turn)
+        };
         if let Err(ref err) = persisted {
             warn!(turn_id = %turn.turn_id, error = %err, "failed to persist finalized turn");
         }
@@ -605,6 +668,7 @@ impl OllieEngine {
     }
 
     pub async fn steer_turn(&self, thread_id: &str, note: String) -> OllieResult<()> {
+        self.require_local_thread(thread_id)?;
         let trimmed = note.trim();
         if trimmed.is_empty() {
             return Err(OllieError::InvalidInput(

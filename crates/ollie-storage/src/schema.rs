@@ -330,6 +330,14 @@ SET has_model_override = COALESCE(
     );
 "#;
 
+// An immutable binding lives alongside its project. NULL preserves the local
+// semantics of all existing projects. Never infer the host from a path.
+const SCHEMA_V7_SQL: &str = r#"
+ALTER TABLE projects ADD COLUMN ssh_json TEXT;
+ALTER TABLE turns ADD COLUMN ssh_pending INTEGER NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX one_unconfirmed_ssh_turn ON turns(thread_id) WHERE ssh_pending = 1;
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -350,6 +358,7 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         (4, "peer_review_and_agent_sessions", SCHEMA_V4_SQL, false),
         (5, "nullable_thread_project_id", SCHEMA_V5_SQL, true),
         (6, "session_binding_override_flags", SCHEMA_V6_SQL, false),
+        (7, "ssh_project_and_pending_turn", SCHEMA_V7_SQL, false),
     ];
 
     for &(version, name, sql, disable_foreign_keys) in migrations {

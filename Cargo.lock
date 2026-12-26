@@ -2501,22 +2501,28 @@ name = "ollie-engine"
 version = "1.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "core-foundation 0.10.1",
  "dirs 6.0.0",
+ "hex",
  "keyring",
  "ollie-agents",
  "ollie-browser",
  "ollie-core",
  "ollie-mcp",
+ "ollie-remote",
  "ollie-storage",
  "ollie-workspace",
  "parking_lot",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
  "url",
+ "uuid",
  "which",
  "windows-sys 0.59.0",
 ]
@@ -2536,6 +2542,22 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "ollie-remote"
+version = "1.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "dirs 6.0.0",
+ "ollie-agents",
+ "ollie-core",
+ "ollie-workspace",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
