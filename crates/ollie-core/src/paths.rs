@@ -127,6 +127,16 @@ impl OlliePaths {
         self.browser_dir().join("native-messaging")
     }
 
+    /// Built-in computer-use root directory (`computer`).
+    pub fn computer_dir(&self) -> PathBuf {
+        self.root.join("computer")
+    }
+
+    /// Captured computer-use screenshots directory (`computer/screenshots`).
+    pub fn computer_screenshots_dir(&self) -> PathBuf {
+        self.computer_dir().join("screenshots")
+    }
+
     /// Create all required Ollie directories safely if they do not yet exist.
     pub fn ensure_dirs(&self) -> OllieResult<()> {
         for dir in [
@@ -138,6 +148,7 @@ impl OlliePaths {
             self.accounts_dir().as_path(),
             self.logs_dir().as_path(),
             self.browser_dir().as_path(),
+            self.computer_dir().as_path(),
         ] {
             fs::create_dir_all(dir)?;
         }
@@ -329,6 +340,11 @@ mod tests {
             paths.browser_native_messaging_dir(),
             tmp.join("browser").join("native-messaging")
         );
+        assert_eq!(paths.computer_dir(), tmp.join("computer"));
+        assert_eq!(
+            paths.computer_screenshots_dir(),
+            tmp.join("computer").join("screenshots")
+        );
 
         paths.ensure_dirs().unwrap();
         assert!(paths.state_dir().is_dir());
@@ -338,6 +354,7 @@ mod tests {
         assert!(paths.accounts_dir().is_dir());
         assert!(paths.logs_dir().is_dir());
         assert!(paths.browser_dir().is_dir());
+        assert!(paths.computer_dir().is_dir());
 
         let _ = fs::remove_dir_all(&tmp);
     }

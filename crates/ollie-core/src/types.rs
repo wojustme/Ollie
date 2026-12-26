@@ -651,6 +651,131 @@ fn default_viewport_height() -> u32 {
     800
 }
 
+fn default_max_screenshot_dimension() -> u32 {
+    1280
+}
+
+/// Default global emergency-stop shortcut for built-in Computer-Use.
+pub fn default_computer_emergency_shortcut() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "CommandOrControl+Shift+Escape".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Alt+Shift+Escape".to_string()
+    }
+}
+
+/// Built-in Computer-Use MCP settings stored inside [`AppSettings`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_max_screenshot_dimension")]
+    pub max_screenshot_dimension: u32,
+    #[serde(default)]
+    pub allow_terminal_apps: bool,
+    #[serde(default)]
+    pub custom_blocked_apps: Vec<String>,
+    #[serde(default = "default_computer_emergency_shortcut")]
+    pub emergency_stop_shortcut: String,
+}
+
+impl Default for ComputerUseSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_screenshot_dimension: default_max_screenshot_dimension(),
+            allow_terminal_apps: false,
+            custom_blocked_apps: Vec::new(),
+            emergency_stop_shortcut: default_computer_emergency_shortcut(),
+        }
+    }
+}
+
+/// Physical/logical display descriptor returned by Computer-Use diagnostics and tools.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopDisplayInfo {
+    pub display_id: u32,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f64,
+    pub is_primary: bool,
+}
+
+/// Visible desktop window descriptor returned by Computer-Use window enumeration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopWindowInfo {
+    pub window_id: u32,
+    pub app_name: String,
+    pub process_name: String,
+    pub pid: u32,
+    pub title: String,
+    pub display_id: Option<u32>,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_focused: bool,
+    pub blocked_reason: Option<String>,
+}
+
+/// Diagnostic status for OS desktop control permissions, displays, and screenshot storage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerDoctorStatus {
+    pub supported: bool,
+    pub platform: String,
+    pub screen_recording_granted: bool,
+    pub accessibility_granted: bool,
+    pub needs_restart_after_grant: bool,
+    pub displays: Vec<DesktopDisplayInfo>,
+    pub screenshot_count: u32,
+    pub screenshot_bytes: u64,
+    pub screenshots_dir: String,
+    pub emergency_stop_shortcut: String,
+    pub shortcut_registered: bool,
+    pub error: Option<String>,
+}
+
+/// Per-thread dynamic Computer-Use target scope kept in host memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ThreadComputerScope {
+    #[default]
+    FullDesktop,
+    #[serde(rename_all = "camelCase")]
+    LockedWindow {
+        window_id: u32,
+        app_name: String,
+        title: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    LockedApp {
+        app_name: String,
+    },
+    Paused,
+}
+
+/// Live lease/control status for built-in Computer-Use (HUD pill and UI indicator).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerControlStatus {
+    pub active: bool,
+    pub thread_id: Option<String>,
+    pub target_app: Option<String>,
+    pub target_window_title: Option<String>,
+    pub queued_count: usize,
+    pub emergency_stop_shortcut: String,
+}
+
 /// Built-in Browser-Use MCP settings stored inside [`AppSettings`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -857,6 +982,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub browser_use: BrowserUseSettings,
     #[serde(default)]
+    pub computer_use: ComputerUseSettings,
+    #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
 }
 
@@ -874,6 +1001,7 @@ impl Default for AppSettings {
             minimize_to_tray: true,
             agent_overrides: BTreeMap::new(),
             browser_use: BrowserUseSettings::default(),
+            computer_use: ComputerUseSettings::default(),
             mcp_servers: Vec::new(),
         }
     }
@@ -999,6 +1127,13 @@ pub enum EngineEvent {
     #[serde(rename_all = "camelCase")]
     ChromeStatusChanged { status: CurrentChromeStatus },
     #[serde(rename_all = "camelCase")]
+    ComputerControlChanged { status: ComputerControlStatus },
+    #[serde(rename_all = "camelCase")]
+    ThreadComputerScopeChanged {
+        thread_id: String,
+        scope: ThreadComputerScope,
+    },
+    #[serde(rename_all = "camelCase")]
     PowerChanged { on_battery: bool },
     #[serde(rename_all = "camelCase")]
     SystemNotice {
@@ -1044,6 +1179,15 @@ fn app_settings_backwards_compatible_without_browser_use_or_mcp_servers() {
     assert!(parsed.browser_use.extension_enabled);
     assert!(parsed.browser_use.extension_group_tabs);
     assert!(parsed.browser_use.custom_extension_ids.is_empty());
+    assert_eq!(parsed.computer_use, ComputerUseSettings::default());
+    assert!(!parsed.computer_use.enabled);
+    assert_eq!(parsed.computer_use.max_screenshot_dimension, 1280);
+    assert!(!parsed.computer_use.allow_terminal_apps);
+    assert!(parsed.computer_use.custom_blocked_apps.is_empty());
+    assert_eq!(
+        parsed.computer_use.emergency_stop_shortcut,
+        default_computer_emergency_shortcut()
+    );
     assert!(parsed.mcp_servers.is_empty());
 }
 
@@ -1304,4 +1448,341 @@ fn chrome_extension_check_report_ipc_contract() {
 
     let roundtrip: ChromeExtensionCheckReport = serde_json::from_value(json).unwrap();
     assert_eq!(roundtrip, report);
+}
+
+#[test]
+fn computer_use_settings_defaults_and_camel_case_roundtrip() {
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        default_computer_emergency_shortcut(),
+        "CommandOrControl+Shift+Escape"
+    );
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(default_computer_emergency_shortcut(), "Alt+Shift+Escape");
+
+    let from_empty: ComputerUseSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(from_empty, ComputerUseSettings::default());
+    assert!(!from_empty.enabled);
+    assert_eq!(from_empty.max_screenshot_dimension, 1280);
+    assert!(!from_empty.allow_terminal_apps);
+    assert!(from_empty.custom_blocked_apps.is_empty());
+    assert_eq!(
+        from_empty.emergency_stop_shortcut,
+        default_computer_emergency_shortcut()
+    );
+
+    let partial: ComputerUseSettings =
+        serde_json::from_str(r#"{"enabled":true,"allowTerminalApps":true}"#).unwrap();
+    assert!(partial.enabled);
+    assert_eq!(partial.max_screenshot_dimension, 1280);
+    assert!(partial.allow_terminal_apps);
+    assert!(partial.custom_blocked_apps.is_empty());
+    assert_eq!(
+        partial.emergency_stop_shortcut,
+        default_computer_emergency_shortcut()
+    );
+
+    let custom = ComputerUseSettings {
+        enabled: true,
+        max_screenshot_dimension: 1568,
+        allow_terminal_apps: true,
+        custom_blocked_apps: vec!["1Password".into(), "com.apple.keychainaccess".into()],
+        emergency_stop_shortcut: "CommandOrControl+Alt+Escape".into(),
+    };
+    let json = serde_json::to_value(&custom).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "enabled": true,
+            "maxScreenshotDimension": 1568,
+            "allowTerminalApps": true,
+            "customBlockedApps": ["1Password", "com.apple.keychainaccess"],
+            "emergencyStopShortcut": "CommandOrControl+Alt+Escape",
+        })
+    );
+    let roundtrip: ComputerUseSettings = serde_json::from_value(json).unwrap();
+    assert_eq!(roundtrip, custom);
+
+    let settings_json = serde_json::to_value(AppSettings::default()).unwrap();
+    assert_eq!(settings_json["computerUse"]["enabled"], false);
+    assert_eq!(settings_json["computerUse"]["maxScreenshotDimension"], 1280);
+    assert_eq!(settings_json["computerUse"]["allowTerminalApps"], false);
+    assert_eq!(settings_json["computerUse"]["customBlockedApps"], serde_json::json!([]));
+    assert_eq!(
+        settings_json["computerUse"]["emergencyStopShortcut"],
+        default_computer_emergency_shortcut()
+    );
+}
+
+#[test]
+fn computer_display_window_and_doctor_ipc_contract() {
+    let primary_display = DesktopDisplayInfo {
+        display_id: 1,
+        name: "Built-in Retina Display".into(),
+        x: 0,
+        y: 0,
+        width: 1728,
+        height: 1117,
+        scale_factor: 2.0,
+        is_primary: true,
+    };
+    let secondary_display = DesktopDisplayInfo {
+        display_id: 2,
+        name: "Studio Display".into(),
+        x: -2560,
+        y: -120,
+        width: 2560,
+        height: 1440,
+        scale_factor: 1.5,
+        is_primary: false,
+    };
+    let disp_json = serde_json::to_value(&secondary_display).unwrap();
+    assert_eq!(
+        disp_json,
+        serde_json::json!({
+            "displayId": 2,
+            "name": "Studio Display",
+            "x": -2560,
+            "y": -120,
+            "width": 2560,
+            "height": 1440,
+            "scaleFactor": 1.5,
+            "isPrimary": false,
+        })
+    );
+    let disp_roundtrip: DesktopDisplayInfo = serde_json::from_value(disp_json).unwrap();
+    assert_eq!(disp_roundtrip, secondary_display);
+
+    let window = DesktopWindowInfo {
+        window_id: 1024,
+        app_name: "Safari".into(),
+        process_name: "com.apple.Safari".into(),
+        pid: 4321,
+        title: "Ollie Spec".into(),
+        display_id: Some(1),
+        x: 120,
+        y: 80,
+        width: 1280,
+        height: 840,
+        is_focused: true,
+        blocked_reason: None,
+    };
+    let win_json = serde_json::to_value(&window).unwrap();
+    assert_eq!(
+        win_json,
+        serde_json::json!({
+            "windowId": 1024,
+            "appName": "Safari",
+            "processName": "com.apple.Safari",
+            "pid": 4321,
+            "title": "Ollie Spec",
+            "displayId": 1,
+            "x": 120,
+            "y": 80,
+            "width": 1280,
+            "height": 840,
+            "isFocused": true,
+            "blockedReason": null,
+        })
+    );
+    let win_roundtrip: DesktopWindowInfo = serde_json::from_value(win_json).unwrap();
+    assert_eq!(win_roundtrip, window);
+
+    let blocked_window = DesktopWindowInfo {
+        window_id: 2048,
+        app_name: "Ollie".into(),
+        process_name: "ollie-desktop".into(),
+        pid: 9999,
+        title: "Ollie Desktop".into(),
+        display_id: None,
+        x: 0,
+        y: 0,
+        width: 1200,
+        height: 800,
+        is_focused: false,
+        blocked_reason: Some("ollie_self".into()),
+    };
+    let blocked_json = serde_json::to_value(&blocked_window).unwrap();
+    assert!(blocked_json["displayId"].is_null());
+    assert_eq!(blocked_json["blockedReason"], "ollie_self");
+    let blocked_roundtrip: DesktopWindowInfo = serde_json::from_value(blocked_json).unwrap();
+    assert_eq!(blocked_roundtrip, blocked_window);
+
+    let doctor = ComputerDoctorStatus {
+        supported: true,
+        platform: "macos".into(),
+        screen_recording_granted: true,
+        accessibility_granted: false,
+        needs_restart_after_grant: true,
+        displays: vec![primary_display, secondary_display],
+        screenshot_count: 14,
+        screenshot_bytes: 2_457_600,
+        screenshots_dir: "/Users/test/.ollie/computer/screenshots".into(),
+        emergency_stop_shortcut: "CommandOrControl+Shift+Escape".into(),
+        shortcut_registered: true,
+        error: None,
+    };
+    let doctor_json = serde_json::to_value(&doctor).unwrap();
+    assert_eq!(doctor_json["supported"], true);
+    assert_eq!(doctor_json["platform"], "macos");
+    assert_eq!(doctor_json["screenRecordingGranted"], true);
+    assert_eq!(doctor_json["accessibilityGranted"], false);
+    assert_eq!(doctor_json["needsRestartAfterGrant"], true);
+    assert_eq!(doctor_json["displays"].as_array().unwrap().len(), 2);
+    assert_eq!(doctor_json["screenshotCount"], 14);
+    assert_eq!(doctor_json["screenshotBytes"], 2_457_600);
+    assert_eq!(
+        doctor_json["screenshotsDir"],
+        "/Users/test/.ollie/computer/screenshots"
+    );
+    assert_eq!(
+        doctor_json["emergencyStopShortcut"],
+        "CommandOrControl+Shift+Escape"
+    );
+    assert_eq!(doctor_json["shortcutRegistered"], true);
+    assert!(doctor_json["error"].is_null());
+    let doctor_roundtrip: ComputerDoctorStatus = serde_json::from_value(doctor_json).unwrap();
+    assert_eq!(doctor_roundtrip, doctor);
+}
+
+#[test]
+fn thread_computer_scope_control_status_and_events_ipc_contract() {
+    assert_eq!(
+        ThreadComputerScope::default(),
+        ThreadComputerScope::FullDesktop
+    );
+
+    let full = ThreadComputerScope::FullDesktop;
+    let full_json = serde_json::to_value(&full).unwrap();
+    assert_eq!(full_json, serde_json::json!({ "mode": "full_desktop" }));
+    assert_eq!(
+        serde_json::from_value::<ThreadComputerScope>(full_json).unwrap(),
+        full
+    );
+
+    let locked_window = ThreadComputerScope::LockedWindow {
+        window_id: 77,
+        app_name: "Figma".into(),
+        title: "Design System".into(),
+    };
+    let locked_window_json = serde_json::to_value(&locked_window).unwrap();
+    assert_eq!(
+        locked_window_json,
+        serde_json::json!({
+            "mode": "locked_window",
+            "windowId": 77,
+            "appName": "Figma",
+            "title": "Design System",
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ThreadComputerScope>(locked_window_json).unwrap(),
+        locked_window
+    );
+
+    let locked_app = ThreadComputerScope::LockedApp {
+        app_name: "Xcode".into(),
+    };
+    let locked_app_json = serde_json::to_value(&locked_app).unwrap();
+    assert_eq!(
+        locked_app_json,
+        serde_json::json!({
+            "mode": "locked_app",
+            "appName": "Xcode",
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ThreadComputerScope>(locked_app_json).unwrap(),
+        locked_app
+    );
+
+    let paused = ThreadComputerScope::Paused;
+    let paused_json = serde_json::to_value(&paused).unwrap();
+    assert_eq!(paused_json, serde_json::json!({ "mode": "paused" }));
+    assert_eq!(
+        serde_json::from_value::<ThreadComputerScope>(paused_json).unwrap(),
+        paused
+    );
+
+    let default_status = ComputerControlStatus::default();
+    assert!(!default_status.active);
+    assert_eq!(default_status.thread_id, None);
+    assert_eq!(default_status.target_app, None);
+    assert_eq!(default_status.target_window_title, None);
+    assert_eq!(default_status.queued_count, 0);
+    assert!(default_status.emergency_stop_shortcut.is_empty());
+
+    let active_status = ComputerControlStatus {
+        active: true,
+        thread_id: Some("thr_42".into()),
+        target_app: Some("Figma".into()),
+        target_window_title: Some("Design System".into()),
+        queued_count: 2,
+        emergency_stop_shortcut: "CommandOrControl+Shift+Escape".into(),
+    };
+    let status_json = serde_json::to_value(&active_status).unwrap();
+    assert_eq!(
+        status_json,
+        serde_json::json!({
+            "active": true,
+            "threadId": "thr_42",
+            "targetApp": "Figma",
+            "targetWindowTitle": "Design System",
+            "queuedCount": 2,
+            "emergencyStopShortcut": "CommandOrControl+Shift+Escape",
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ComputerControlStatus>(status_json).unwrap(),
+        active_status
+    );
+
+    let control_event = EngineEvent::ComputerControlChanged {
+        status: active_status.clone(),
+    };
+    let control_event_json = serde_json::to_value(&control_event).unwrap();
+    assert_eq!(
+        control_event_json,
+        serde_json::json!({
+            "type": "computer_control_changed",
+            "status": {
+                "active": true,
+                "threadId": "thr_42",
+                "targetApp": "Figma",
+                "targetWindowTitle": "Design System",
+                "queuedCount": 2,
+                "emergencyStopShortcut": "CommandOrControl+Shift+Escape",
+            },
+        })
+    );
+    let control_roundtrip: EngineEvent = serde_json::from_value(control_event_json).unwrap();
+    assert!(matches!(
+        control_roundtrip,
+        EngineEvent::ComputerControlChanged { status } if status == active_status
+    ));
+
+    let scope_event = EngineEvent::ThreadComputerScopeChanged {
+        thread_id: "thr_42".into(),
+        scope: locked_window.clone(),
+    };
+    let scope_event_json = serde_json::to_value(&scope_event).unwrap();
+    assert_eq!(
+        scope_event_json,
+        serde_json::json!({
+            "type": "thread_computer_scope_changed",
+            "threadId": "thr_42",
+            "scope": {
+                "mode": "locked_window",
+                "windowId": 77,
+                "appName": "Figma",
+                "title": "Design System",
+            },
+        })
+    );
+    let scope_roundtrip: EngineEvent = serde_json::from_value(scope_event_json).unwrap();
+    assert!(matches!(
+        scope_roundtrip,
+        EngineEvent::ThreadComputerScopeChanged { thread_id, scope }
+            if thread_id == "thr_42" && scope == locked_window
+    ));
 }
