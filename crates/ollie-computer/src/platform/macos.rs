@@ -1,0 +1,779 @@
+//! macOS 13.5+ desktop automation backend using CoreGraphics, ApplicationServices (TCC/AX),
+//! AppKit (`NSRunningApplication` / `NSWorkspace`), `xcap`, and `enigo`.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+
+use core_foundation::array::{
+    CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef,
+};
+use core_foundation::base::{CFGetTypeID, CFRelease, CFTypeRef, TCFType};
+use core_foundation::boolean::CFBoolean;
+use core_foundation::dictionary::{
+    CFDictionary, CFDictionaryGetTypeID, CFDictionaryGetValue, CFDictionaryRef,
+};
+use core_foundation::number::{CFNumber, CFNumberGetTypeID};
+use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
+use core_graphics::event::CGEvent;
+use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use core_graphics::geometry::CGRect;
+use enigo::{Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
+use parking_lot::Mutex;
+
+use crate::config::{
+    CaptureRegion, DisplayInfo, MouseButton, PermissionKind, ScrollDirection, WindowInfo,
+};
+use crate::error::{ComputerError, ComputerResult};
+use crate::input::KeySpec;
+use crate::platform::enigo_common::{
+    map_button, map_key, release_common_inputs, scroll_with_enigo,
+};
+use crate::platform::{PermissionStatus, PlatformBackend, RawCapture};
+
+const CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+const CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+const CG_NULL_WINDOW_ID: u32 = 0;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+    fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect) -> bool;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
+
+    fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementCopyAttributeValue(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementPerformAction(element: CFTypeRef, action: CFStringRef) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> i32;
+}
+
+/// Non-interactive Window Server system chrome that should not intercept window hit-testing.
+const IGNORED_WINDOW_SERVER_NAMES: &[&str] = &[
+    "StatusIndicator",
+    "Menubar",
+    "Wallpaper",
+    "Desktop",
+    "Cursor",
+    "BackstopMenubar",
+];
+
+/// Security/overlay owners whose windows above layer 0 must still be visible to `SafetyGuard`.
+const HIGH_LAYER_SECURITY_OWNERS: &[&str] = &[
+    "SecurityAgent",
+    "UniversalAccessAuthWarn",
+    "CoreServicesUIAgent",
+    "AuthorizationHostHelper",
+    "UserNotificationCenter",
+    "LocalAuthenticationRemoteUI",
+];
+
+#[derive(Debug, Clone)]
+struct RawCgWindow {
+    window_id: u32,
+    pid: u32,
+    owner_name: String,
+    title: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    layer: i32,
+    alpha: f64,
+}
+
+pub struct MacosBackend {
+    enigo: Mutex<Option<Enigo>>,
+}
+
+impl MacosBackend {
+    pub fn new() -> Self {
+        Self {
+            enigo: Mutex::new(None),
+        }
+    }
+
+    fn with_enigo<T, F>(&self, f: F) -> ComputerResult<T>
+    where
+        F: FnOnce(&mut Enigo) -> ComputerResult<T>,
+    {
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err(ComputerError::PermissionDenied {
+                permission: PermissionKind::Accessibility,
+                detail: "macOS Accessibility permission is required to synthesize mouse and keyboard input. Grant access in System Settings -> Privacy & Security -> Accessibility.".to_string(),
+            });
+        }
+
+        let mut guard = self.enigo.lock();
+        if guard.is_none() {
+            let settings = Settings {
+                release_keys_when_dropped: true,
+                open_prompt_to_get_permissions: false,
+                independent_of_keyboard_state: true,
+                ..Settings::default()
+            };
+            let instance = Enigo::new(&settings).map_err(|err| match err {
+                enigo::NewConError::NoPermission => ComputerError::PermissionDenied {
+                    permission: PermissionKind::Accessibility,
+                    detail: "macOS Accessibility permission denied while initializing input driver."
+                        .to_string(),
+                },
+                other => {
+                    ComputerError::InputFailed(format!("Failed to initialize enigo on macOS: {other}"))
+                }
+            })?;
+            *guard = Some(instance);
+        }
+
+        let enigo = guard.as_mut().expect("enigo initialized above");
+        f(enigo)
+    }
+
+    fn ensure_screen_recording(&self) -> ComputerResult<()> {
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            return Err(ComputerError::PermissionDenied {
+                permission: PermissionKind::ScreenRecording,
+                detail: "macOS Screen Recording permission is required to capture screenshots. Grant access in System Settings -> Privacy & Security -> Screen Recording (and restart Ollie if newly granted).".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn enumerate_cg_windows(&self) -> Vec<RawCgWindow> {
+        let mut results = Vec::new();
+        unsafe {
+            let array_ref = CGWindowListCopyWindowInfo(
+                CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                CG_NULL_WINDOW_ID,
+            );
+            if array_ref.is_null() {
+                return results;
+            }
+            let count = CFArrayGetCount(array_ref);
+            let dict_type_id = CFDictionaryGetTypeID();
+            for i in 0..count {
+                let raw_ptr = CFArrayGetValueAtIndex(array_ref, i);
+                if raw_ptr.is_null() || CFGetTypeID(raw_ptr) != dict_type_id {
+                    continue;
+                }
+                if let Some(win) = parse_cg_window_dict(raw_ptr as CFDictionaryRef) {
+                    results.push(win);
+                }
+            }
+            CFRelease(array_ref as CFTypeRef);
+        }
+        results
+    }
+
+    fn build_window_infos(&self, for_hit_test: bool) -> Vec<WindowInfo> {
+        let raw_windows = self.enumerate_cg_windows();
+        let displays = self.list_displays().unwrap_or_default();
+        let frontmost_pid = frontmost_app_pid();
+        let self_pid = std::process::id();
+
+        let mut proc_cache: HashMap<u32, String> = HashMap::new();
+        let mut assigned_focus = false;
+        let mut out = Vec::with_capacity(raw_windows.len());
+
+        for raw in raw_windows {
+            if raw.alpha <= 0.01 {
+                continue;
+            }
+            if raw.owner_name == "Window Server"
+                && (IGNORED_WINDOW_SERVER_NAMES.contains(&raw.title.as_str())
+                    || raw.title.is_empty())
+            {
+                continue;
+            }
+
+            let is_high_layer_security = raw.layer > 0
+                && HIGH_LAYER_SECURITY_OWNERS
+                    .iter()
+                    .any(|owner| raw.owner_name.eq_ignore_ascii_case(owner));
+            let is_high_layer_guarded = is_high_layer_security || (raw.layer > 0 && raw.pid == self_pid);
+
+            if for_hit_test {
+                if raw.layer < 0 || raw.width <= 1 || raw.height <= 1 {
+                    continue;
+                }
+                // Skip invisible desktop/Dock background sheets on layer > 0 unless interactive/security/self
+                if raw.layer > 0
+                    && !is_high_layer_guarded
+                    && matches!(
+                        raw.owner_name.as_str(),
+                        "Dock" | "Control Center" | "SystemUIServer" | "WindowManager"
+                    )
+                {
+                    continue;
+                }
+            } else {
+                if raw.width < 20 || raw.height < 20 {
+                    continue;
+                }
+                if raw.layer != 0 && !is_high_layer_guarded {
+                    continue;
+                }
+                if matches!(
+                    raw.owner_name.as_str(),
+                    "Dock" | "Control Center" | "SystemUIServer" | "Window Server" | "WindowManager"
+                ) && !is_high_layer_guarded
+                {
+                    continue;
+                }
+            }
+
+            let process_name = proc_cache
+                .entry(raw.pid)
+                .or_insert_with(|| lookup_process_identifier(raw.pid, &raw.owner_name))
+                .clone();
+
+            let cx = raw.x.saturating_add((raw.width / 2) as i32);
+            let cy = raw.y.saturating_add((raw.height / 2) as i32);
+            let display_id = displays
+                .iter()
+                .find(|d| d.contains_point(cx, cy))
+                .map(|d| d.display_id);
+
+            // High-layer OS security modals (SecurityAgent, TCC, LocalAuthentication) hold
+            // effective focus even when NSWorkspace still reports the underlying layer-0 app;
+            // mark the topmost security overlay focused so `frontmost_window()` fails closed.
+            let is_focused = if !assigned_focus
+                && (is_high_layer_security
+                    || (raw.layer == 0 && frontmost_pid.is_some_and(|fp| fp == raw.pid)))
+            {
+                assigned_focus = true;
+                true
+            } else {
+                false
+            };
+
+            out.push(WindowInfo {
+                window_id: raw.window_id,
+                app_name: raw.owner_name,
+                process_name,
+                pid: raw.pid,
+                title: raw.title,
+                display_id,
+                x: raw.x,
+                y: raw.y,
+                width: raw.width,
+                height: raw.height,
+                is_focused,
+                is_minimized: false,
+                blocked_reason: None,
+            });
+        }
+
+        out
+    }
+}
+
+impl PlatformBackend for MacosBackend {
+    fn platform_name(&self) -> &'static str {
+        "macos"
+    }
+
+    fn is_supported(&self) -> bool {
+        true
+    }
+
+    fn check_permissions(&self) -> PermissionStatus {
+        let screen_recording_granted = unsafe { CGPreflightScreenCaptureAccess() };
+        let accessibility_granted = unsafe { AXIsProcessTrusted() };
+        PermissionStatus {
+            supported: true,
+            platform: "macos",
+            screen_recording_granted,
+            accessibility_granted,
+            needs_restart_after_grant: !screen_recording_granted,
+        }
+    }
+
+    fn request_permission(&self, kind: PermissionKind) -> ComputerResult<PermissionStatus> {
+        match kind {
+            PermissionKind::ScreenRecording => {
+                let _ = unsafe { CGRequestScreenCaptureAccess() };
+            }
+            PermissionKind::Accessibility => {
+                unsafe {
+                    let key = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
+                    let value = CFBoolean::true_value();
+                    let options = CFDictionary::from_CFType_pairs(&[(key, value)]);
+                    let _ = AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef());
+                }
+            }
+        }
+        Ok(self.check_permissions())
+    }
+
+    fn list_displays(&self) -> ComputerResult<Vec<DisplayInfo>> {
+        let monitors = xcap::Monitor::all()
+            .map_err(|err| ComputerError::CaptureFailed(format!("Failed to list displays: {err}")))?;
+        let mut displays = Vec::with_capacity(monitors.len());
+        for m in monitors {
+            let display_id = m.id().unwrap_or(0);
+            let name = m
+                .name()
+                .unwrap_or_else(|_| format!("Display {display_id}"));
+            let x = m.x().unwrap_or(0);
+            let y = m.y().unwrap_or(0);
+            let width = m.width().unwrap_or(0);
+            let height = m.height().unwrap_or(0);
+            let scale_factor = f64::from(m.scale_factor().unwrap_or(1.0)).max(1.0);
+            let is_primary = m.is_primary().unwrap_or(false);
+            if width > 0 && height > 0 {
+                displays.push(DisplayInfo {
+                    display_id,
+                    name,
+                    x,
+                    y,
+                    width,
+                    height,
+                    scale_factor,
+                    is_primary,
+                });
+            }
+        }
+        Ok(displays)
+    }
+
+    fn list_windows(&self) -> ComputerResult<Vec<WindowInfo>> {
+        Ok(self.build_window_infos(false))
+    }
+
+    fn frontmost_window(&self) -> ComputerResult<Option<WindowInfo>> {
+        let windows = self.build_window_infos(false);
+        Ok(windows
+            .iter()
+            .find(|w| w.is_focused)
+            .or_else(|| windows.first())
+            .cloned())
+    }
+
+    fn window_at_point(&self, x: i32, y: i32) -> ComputerResult<Option<WindowInfo>> {
+        let windows = self.build_window_infos(true);
+        Ok(windows.into_iter().find(|w| w.contains_point(x, y)))
+    }
+
+    fn focus_window(&self, window: &WindowInfo) -> ComputerResult<()> {
+        let pid = window.pid as i32;
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid).ok_or_else(
+            || {
+                ComputerError::WindowNotFound(format!(
+                    "No running macOS application for pid {} ('{}')",
+                    window.pid, window.app_name
+                ))
+            },
+        )?;
+
+        #[allow(deprecated)]
+        let activated =
+            app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        if !activated {
+            tracing::debug!(
+                pid = window.pid,
+                app = %window.app_name,
+                "NSRunningApplication::activateWithOptions returned false; attempting AX raise"
+            );
+        }
+
+        // Best-effort AX window raise for multi-window apps when Accessibility is granted
+        if unsafe { AXIsProcessTrusted() } {
+            try_ax_raise_window(pid, &window.title);
+        }
+
+        Ok(())
+    }
+
+    fn capture_display(
+        &self,
+        display_id: Option<u32>,
+        region: Option<CaptureRegion>,
+    ) -> ComputerResult<RawCapture> {
+        self.ensure_screen_recording()?;
+
+        let monitors = xcap::Monitor::all()
+            .map_err(|err| ComputerError::CaptureFailed(format!("Failed to list displays: {err}")))?;
+        let monitor = match display_id {
+            Some(id) => monitors
+                .into_iter()
+                .find(|m| m.id().ok() == Some(id))
+                .ok_or_else(|| {
+                    ComputerError::CaptureFailed(format!("Display {id} not found"))
+                })?,
+            None => monitors
+                .into_iter()
+                .find(|m| m.is_primary().unwrap_or(false))
+                .or_else(|| xcap::Monitor::all().ok()?.into_iter().next())
+                .ok_or_else(|| ComputerError::CaptureFailed("No active display found".into()))?,
+        };
+
+        let mon_id = monitor.id().unwrap_or(0);
+        let mon_name = monitor
+            .name()
+            .unwrap_or_else(|_| format!("Display {mon_id}"));
+        let mon_x = monitor.x().unwrap_or(0);
+        let mon_y = monitor.y().unwrap_or(0);
+        let mon_w = monitor.width().unwrap_or(0);
+        let mon_h = monitor.height().unwrap_or(0);
+
+        if let Some(reg) = region {
+            reg.validate()?;
+            if reg.x < 0
+                || reg.y < 0
+                || (reg.x as u32).saturating_add(reg.width) > mon_w
+                || (reg.y as u32).saturating_add(reg.height) > mon_h
+            {
+                return Err(ComputerError::OutOfBounds {
+                    x: f64::from(reg.x),
+                    y: f64::from(reg.y),
+                    width: mon_w,
+                    height: mon_h,
+                });
+            }
+            let image = monitor
+                .capture_region(reg.x as u32, reg.y as u32, reg.width, reg.height)
+                .map_err(|err| {
+                    ComputerError::CaptureFailed(format!(
+                        "Failed to capture display {mon_id} region: {err}"
+                    ))
+                })?;
+            Ok(RawCapture {
+                image,
+                logical_x: mon_x.saturating_add(reg.x),
+                logical_y: mon_y.saturating_add(reg.y),
+                logical_width: reg.width,
+                logical_height: reg.height,
+                display_id: Some(mon_id),
+                window_id: None,
+                target_label: format!("display {mon_id} ({mon_name}) region"),
+            })
+        } else {
+            let image = monitor.capture_image().map_err(|err| {
+                ComputerError::CaptureFailed(format!("Failed to capture display {mon_id}: {err}"))
+            })?;
+            Ok(RawCapture {
+                image,
+                logical_x: mon_x,
+                logical_y: mon_y,
+                logical_width: mon_w,
+                logical_height: mon_h,
+                display_id: Some(mon_id),
+                window_id: None,
+                target_label: format!("display {mon_id} ({mon_name})"),
+            })
+        }
+    }
+
+    fn capture_window(&self, window_id: u32) -> ComputerResult<RawCapture> {
+        self.ensure_screen_recording()?;
+
+        let windows = xcap::Window::all()
+            .map_err(|err| ComputerError::CaptureFailed(format!("Failed to list windows: {err}")))?;
+        let win = windows
+            .into_iter()
+            .find(|w| w.id().ok() == Some(window_id))
+            .ok_or_else(|| ComputerError::WindowNotFound(format!("window #{window_id}")))?;
+
+        let logical_x = win.x().unwrap_or(0);
+        let logical_y = win.y().unwrap_or(0);
+        let logical_width = win.width().unwrap_or(0);
+        let logical_height = win.height().unwrap_or(0);
+        let app_name = win.app_name().unwrap_or_default();
+        let title = win.title().unwrap_or_default();
+        let display_id = win.current_monitor().ok().and_then(|m| m.id().ok());
+
+        let image = win.capture_image().map_err(|err| {
+            ComputerError::CaptureFailed(format!("Failed to capture window #{window_id}: {err}"))
+        })?;
+
+        Ok(RawCapture {
+            image,
+            logical_x,
+            logical_y,
+            logical_width,
+            logical_height,
+            display_id,
+            window_id: Some(window_id),
+            target_label: format!("window {window_id} ({app_name} - {title})"),
+        })
+    }
+
+    fn cursor_position(&self) -> ComputerResult<(i32, i32)> {
+        let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+            .map_err(|()| ComputerError::InputFailed("Failed to create CGEventSource".into()))?;
+        let event = CGEvent::new(source)
+            .map_err(|()| ComputerError::InputFailed("Failed to query cursor CGEvent".into()))?;
+        let loc = event.location();
+        Ok((loc.x.round() as i32, loc.y.round() as i32))
+    }
+
+    fn mouse_move(&self, x: i32, y: i32) -> ComputerResult<()> {
+        self.with_enigo(|enigo| {
+            enigo
+                .move_mouse(x, y, Coordinate::Abs)
+                .map_err(|err| ComputerError::InputFailed(format!("mouse_move failed: {err}")))
+        })
+    }
+
+    fn mouse_down(&self, button: MouseButton) -> ComputerResult<()> {
+        self.with_enigo(|enigo| {
+            enigo
+                .button(map_button(button), Direction::Press)
+                .map_err(|err| ComputerError::InputFailed(format!("mouse_down failed: {err}")))
+        })
+    }
+
+    fn mouse_up(&self, button: MouseButton) -> ComputerResult<()> {
+        self.with_enigo(|enigo| {
+            enigo
+                .button(map_button(button), Direction::Release)
+                .map_err(|err| ComputerError::InputFailed(format!("mouse_up failed: {err}")))
+        })
+    }
+
+    fn mouse_click(&self, x: i32, y: i32, button: MouseButton, clicks: u8) -> ComputerResult<()> {
+        self.with_enigo(|enigo| {
+            enigo
+                .move_mouse(x, y, Coordinate::Abs)
+                .map_err(|err| ComputerError::InputFailed(format!("mouse_move failed: {err}")))?;
+            let mapped = map_button(button);
+            for _ in 0..clicks.clamp(1, 3) {
+                enigo
+                    .button(mapped, Direction::Click)
+                    .map_err(|err| ComputerError::InputFailed(format!("mouse_click failed: {err}")))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn mouse_scroll(&self, direction: ScrollDirection, amount: i32) -> ComputerResult<()> {
+        self.with_enigo(|enigo| scroll_with_enigo(enigo, direction, amount))
+    }
+
+    fn key_down(&self, key: KeySpec) -> ComputerResult<()> {
+        let mapped = map_key(key)?;
+        self.with_enigo(|enigo| {
+            enigo
+                .key(mapped, Direction::Press)
+                .map_err(|err| ComputerError::InputFailed(format!("key_down failed: {err}")))
+        })
+    }
+
+    fn key_up(&self, key: KeySpec) -> ComputerResult<()> {
+        let mapped = map_key(key)?;
+        self.with_enigo(|enigo| {
+            enigo
+                .key(mapped, Direction::Release)
+                .map_err(|err| ComputerError::InputFailed(format!("key_up failed: {err}")))
+        })
+    }
+
+    fn key_tap(&self, key: KeySpec) -> ComputerResult<()> {
+        let mapped = map_key(key)?;
+        self.with_enigo(|enigo| {
+            enigo
+                .key(mapped, Direction::Click)
+                .map_err(|err| ComputerError::InputFailed(format!("key_tap failed: {err}")))
+        })
+    }
+
+    fn type_text(&self, text: &str) -> ComputerResult<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.with_enigo(|enigo| {
+            enigo
+                .text(text)
+                .map_err(|err| ComputerError::InputFailed(format!("type_text failed: {err}")))
+        })
+    }
+
+    fn release_all_inputs(&self) -> ComputerResult<()> {
+        let mut guard = self.enigo.lock();
+        if let Some(enigo) = guard.as_mut() {
+            release_common_inputs(enigo);
+        }
+        Ok(())
+    }
+}
+
+fn frontmost_app_pid() -> Option<u32> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let app = workspace.frontmostApplication()?;
+    let pid = app.processIdentifier();
+    u32::try_from(pid).ok()
+}
+
+fn lookup_process_identifier(pid: u32, fallback_owner: &str) -> String {
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32) {
+        if let Some(bundle_id) = app.bundleIdentifier() {
+            let s = bundle_id.to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        if let Some(exec_url) = app.executableURL() {
+            if let Some(name) = exec_url.lastPathComponent() {
+                let s = name.to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    fallback_owner.to_string()
+}
+
+fn try_ax_raise_window(pid: i32, expected_title: &str) {
+    unsafe {
+        let app_el = AXUIElementCreateApplication(pid);
+        if app_el.is_null() {
+            return;
+        }
+        let windows_attr = CFString::new("AXWindows");
+        let title_attr = CFString::new("AXTitle");
+        let raise_action = CFString::new("AXRaise");
+        let main_attr = CFString::new("AXMain");
+
+        let mut windows_val: CFTypeRef = std::ptr::null();
+        let status =
+            AXUIElementCopyAttributeValue(app_el, windows_attr.as_concrete_TypeRef(), &mut windows_val);
+        if status == 0 && !windows_val.is_null() {
+            if CFGetTypeID(windows_val) == CFArrayGetTypeID() {
+                let arr = windows_val as CFArrayRef;
+                let count = CFArrayGetCount(arr);
+                let string_type_id = CFStringGetTypeID();
+                for i in 0..count {
+                    let win_el = CFArrayGetValueAtIndex(arr, i) as CFTypeRef;
+                    if win_el.is_null() {
+                        continue;
+                    }
+                    let matches_title = if expected_title.is_empty() {
+                        i == 0
+                    } else {
+                        let mut title_val: CFTypeRef = std::ptr::null();
+                        let t_status = AXUIElementCopyAttributeValue(
+                            win_el,
+                            title_attr.as_concrete_TypeRef(),
+                            &mut title_val,
+                        );
+                        if t_status == 0 && !title_val.is_null() {
+                            if CFGetTypeID(title_val) == string_type_id {
+                                // Owns +1 retain from Copy rule and releases on drop.
+                                let cf_title =
+                                    CFString::wrap_under_create_rule(title_val as CFStringRef);
+                                cf_title == expected_title
+                            } else {
+                                CFRelease(title_val);
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if matches_title {
+                        let _ = AXUIElementSetAttributeValue(
+                            win_el,
+                            main_attr.as_concrete_TypeRef(),
+                            CFBoolean::true_value().as_concrete_TypeRef() as CFTypeRef,
+                        );
+                        let _ =
+                            AXUIElementPerformAction(win_el, raise_action.as_concrete_TypeRef());
+                        break;
+                    }
+                }
+            }
+            CFRelease(windows_val);
+        }
+        CFRelease(app_el);
+    }
+}
+
+unsafe fn dict_get_value(dict: CFDictionaryRef, key: &str) -> Option<*const c_void> {
+    let cf_key = CFString::new(key);
+    let val = CFDictionaryGetValue(dict, cf_key.as_concrete_TypeRef().cast());
+    if val.is_null() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+unsafe fn dict_get_i32(dict: CFDictionaryRef, key: &str) -> Option<i32> {
+    let val = dict_get_value(dict, key)?;
+    if CFGetTypeID(val) != CFNumberGetTypeID() {
+        return None;
+    }
+    let num = CFNumber::wrap_under_get_rule(val.cast());
+    num.to_i32()
+}
+
+unsafe fn dict_get_f64(dict: CFDictionaryRef, key: &str) -> Option<f64> {
+    let val = dict_get_value(dict, key)?;
+    if CFGetTypeID(val) != CFNumberGetTypeID() {
+        return None;
+    }
+    let num = CFNumber::wrap_under_get_rule(val.cast());
+    num.to_f64()
+}
+
+unsafe fn dict_get_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
+    let val = dict_get_value(dict, key)?;
+    if CFGetTypeID(val) != CFStringGetTypeID() {
+        return None;
+    }
+    let s = CFString::wrap_under_get_rule(val.cast());
+    Some(s.to_string())
+}
+
+unsafe fn parse_cg_window_dict(dict: CFDictionaryRef) -> Option<RawCgWindow> {
+    let window_id = dict_get_i32(dict, "kCGWindowNumber")? as u32;
+    let pid = dict_get_i32(dict, "kCGWindowOwnerPID").unwrap_or(0) as u32;
+    let owner_name = dict_get_string(dict, "kCGWindowOwnerName").unwrap_or_default();
+    let title = dict_get_string(dict, "kCGWindowName").unwrap_or_default();
+    let layer = dict_get_i32(dict, "kCGWindowLayer").unwrap_or(0);
+    let alpha = dict_get_f64(dict, "kCGWindowAlpha").unwrap_or(1.0);
+
+    let bounds_val = dict_get_value(dict, "kCGWindowBounds")?;
+    if CFGetTypeID(bounds_val) != CFDictionaryGetTypeID() {
+        return None;
+    }
+    let bounds_dict = bounds_val as CFDictionaryRef;
+    let mut rect = CGRect::default();
+    if !CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut rect) {
+        return None;
+    }
+
+    if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+        return None;
+    }
+
+    Some(RawCgWindow {
+        window_id,
+        pid,
+        owner_name,
+        title,
+        x: rect.origin.x.round() as i32,
+        y: rect.origin.y.round() as i32,
+        width: rect.size.width.round() as u32,
+        height: rect.size.height.round() as u32,
+        layer,
+        alpha,
+    })
+}
