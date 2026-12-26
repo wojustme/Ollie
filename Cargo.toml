@@ -7,6 +7,7 @@ members = [
   "crates/ollie-mcp",
   "crates/ollie-agents",
   "crates/ollie-browser",
+  "crates/ollie-computer",
   "crates/ollie-engine",
   "crates/ollie-remote",
   "src-tauri",
@@ -25,6 +26,7 @@ ollie-workspace = { path = "crates/ollie-workspace" }
 ollie-mcp = { path = "crates/ollie-mcp" }
 ollie-agents = { path = "crates/ollie-agents" }
 ollie-browser = { path = "crates/ollie-browser" }
+ollie-computer = { path = "crates/ollie-computer" }
 
 tokio = { version = "1.45", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }

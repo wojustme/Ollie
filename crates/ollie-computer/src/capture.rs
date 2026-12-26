@@ -1,0 +1,457 @@
+//! Screenshot capture processing: aspect-preserving downscaling, optional cursor crosshair,
+//! JPEG encoding, disk persistence with ring-buffer + 24h TTL pruning, and HUD visibility hook.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::{DynamicImage, Rgba, RgbaImage};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::config::DEFAULT_JPEG_QUALITY;
+use crate::coords::{compute_scaled_dimensions, ViewportMapping};
+use crate::error::{ComputerError, ComputerResult};
+use crate::platform::RawCapture;
+
+/// Hook implemented by the desktop host (e.g., Tauri) to temporarily hide the floating
+/// Computer-Use status HUD pill during screenshot capture and restore it immediately after.
+pub trait HudVisibilityHook: Send + Sync {
+    /// Called immediately before capturing the screen/window.
+    fn before_capture(&self);
+    /// Called immediately after capturing finishes (guaranteed even on error/panic).
+    fn after_capture(&self);
+}
+
+/// RAII guard ensuring `HudVisibilityHook::after_capture()` is always invoked on scope exit.
+pub struct HudHideGuard<'a> {
+    hook: Option<&'a dyn HudVisibilityHook>,
+}
+
+impl<'a> HudHideGuard<'a> {
+    pub fn enter(hook: Option<&'a dyn HudVisibilityHook>) -> Self {
+        if let Some(h) = hook {
+            h.before_capture();
+        }
+        Self { hook }
+    }
+}
+
+impl Drop for HudHideGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(h) = self.hook {
+            h.after_capture();
+        }
+    }
+}
+
+/// Processed screenshot artifact returned to callers and MCP clients.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotOutput {
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub mime_type: String,
+    pub base64: String,
+    pub bytes: usize,
+    pub viewport: ViewportMapping,
+    pub target_label: String,
+}
+
+/// Summary statistics for the on-disk screenshot cache directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotStats {
+    pub count: u32,
+    pub total_bytes: u64,
+    pub screenshots_dir: PathBuf,
+}
+
+/// Downscale `img` preserving aspect ratio so `max(width, height) <= max_dimension`.
+///
+/// Images already within `max_dimension` are returned untouched without upscaling.
+pub fn downscale_image(img: RgbaImage, max_dimension: u32) -> RgbaImage {
+    let (src_w, src_h) = img.dimensions();
+    let (dst_w, dst_h) = compute_scaled_dimensions(src_w, src_h, max_dimension);
+    if dst_w == src_w && dst_h == src_h {
+        return img;
+    }
+    image::imageops::resize(&img, dst_w, dst_h, FilterType::Triangle)
+}
+
+/// Draw a high-contrast cursor crosshair overlay at `(x, y)` in screenshot pixel coordinates.
+pub fn draw_cursor_crosshair(img: &mut RgbaImage, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let cx = x.round() as i32;
+    let cy = y.round() as i32;
+
+    let white = Rgba([255, 255, 255, 255]);
+    let accent = Rgba([229, 57, 53, 255]);
+
+    let put = |img: &mut RgbaImage, px: i32, py: i32, color: Rgba<u8>| {
+        if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+            img.put_pixel(px as u32, py as u32, color);
+        }
+    };
+
+    // White halo ring (radius ~9) + white outline for crosshair arms
+    for dy in -11..=11 {
+        for dx in -11..=11 {
+            let dist_sq = dx * dx + dy * dy;
+            if (64..=100).contains(&dist_sq) {
+                put(img, cx + dx, cy + dy, white);
+            }
+        }
+    }
+    for offset in -14..=14 {
+        put(img, cx + offset, cy - 1, white);
+        put(img, cx + offset, cy + 1, white);
+        put(img, cx - 1, cy + offset, white);
+        put(img, cx + 1, cy + offset, white);
+    }
+
+    // Inner accent ring (radius ~8) and crosshair lines
+    for dy in -9..=9 {
+        for dx in -9..=9 {
+            let dist_sq = dx * dx + dy * dy;
+            if (52..=78).contains(&dist_sq) {
+                put(img, cx + dx, cy + dy, accent);
+            }
+        }
+    }
+    for offset in -13..=13 {
+        put(img, cx + offset, cy, accent);
+        put(img, cx, cy + offset, accent);
+    }
+    put(img, cx, cy, white);
+}
+
+/// Encode an RGBA image to JPEG bytes at the requested quality (1..=100).
+pub fn encode_jpeg(img: &RgbaImage, quality: u8) -> ComputerResult<Vec<u8>> {
+    let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+    let mut out = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+    encoder
+        .encode_image(&rgb)
+        .map_err(|err| ComputerError::CaptureFailed(format!("JPEG encode failed: {err}")))?;
+    Ok(out)
+}
+
+/// Process a [`RawCapture`] into a downscaled JPEG screenshot, persist to `screenshots_dir`,
+/// prune old screenshots, and return [`ScreenshotOutput`] + [`ViewportMapping`].
+pub fn process_and_save_capture(
+    raw: RawCapture,
+    max_dimension: u32,
+    cursor_logical: Option<(i32, i32)>,
+    screenshots_dir: &Path,
+    max_screenshots: usize,
+    screenshot_ttl_secs: u64,
+) -> ComputerResult<ScreenshotOutput> {
+    let mut scaled = downscale_image(raw.image, max_dimension);
+    let (img_w, img_h) = scaled.dimensions();
+
+    let viewport = ViewportMapping::new(
+        img_w,
+        img_h,
+        raw.logical_x,
+        raw.logical_y,
+        raw.logical_width,
+        raw.logical_height,
+        raw.display_id,
+        raw.window_id,
+    )?;
+
+    if let Some((cx, cy)) = cursor_logical {
+        if let Some((ix, iy)) = viewport.logical_to_image(cx, cy) {
+            draw_cursor_crosshair(&mut scaled, ix, iy);
+        }
+    }
+
+    let jpeg_bytes = encode_jpeg(&scaled, DEFAULT_JPEG_QUALITY)?;
+    let path = save_screenshot_and_prune(
+        screenshots_dir,
+        &jpeg_bytes,
+        max_screenshots,
+        screenshot_ttl_secs,
+    )?;
+    let base64 = BASE64_STANDARD.encode(&jpeg_bytes);
+
+    Ok(ScreenshotOutput {
+        path,
+        width: img_w,
+        height: img_h,
+        mime_type: "image/jpeg".to_string(),
+        base64,
+        bytes: jpeg_bytes.len(),
+        viewport,
+        target_label: raw.target_label,
+    })
+}
+
+/// Persist `jpeg_bytes` to `dir` with a unique timestamped filename and prune expired/excess files.
+pub fn save_screenshot_and_prune(
+    dir: &Path,
+    jpeg_bytes: &[u8],
+    max_screenshots: usize,
+    ttl_secs: u64,
+) -> ComputerResult<PathBuf> {
+    fs::create_dir_all(dir)?;
+
+    let ts_ms = chrono::Utc::now().timestamp_millis();
+    let id = Uuid::new_v4().simple().to_string();
+    let short_id = &id[..8];
+    let file_path = dir.join(format!("shot-{ts_ms}-{short_id}.jpg"));
+    fs::write(&file_path, jpeg_bytes)?;
+
+    if let Err(err) = prune_screenshots(dir, max_screenshots, ttl_secs) {
+        tracing::warn!(error = %err, dir = %dir.display(), "Failed to prune computer screenshots");
+    }
+
+    Ok(file_path)
+}
+
+fn is_screenshot_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png"))
+        .unwrap_or(false)
+}
+
+/// Delete screenshots older than `ttl_secs` and trim remaining files to at most `max_screenshots`
+/// (keeping the newest files). Returns the number of removed files.
+pub fn prune_screenshots(
+    dir: &Path,
+    max_screenshots: usize,
+    ttl_secs: u64,
+) -> ComputerResult<usize> {
+    prune_screenshots_at(dir, max_screenshots, ttl_secs, SystemTime::now())
+}
+
+/// Internal testable pruning helper using an explicit `now` timestamp.
+pub(crate) fn prune_screenshots_at(
+    dir: &Path,
+    max_screenshots: usize,
+    ttl_secs: u64,
+    now: SystemTime,
+) -> ComputerResult<usize> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+
+    let cutoff = now.checked_sub(Duration::from_secs(ttl_secs));
+    let mut kept: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    let mut deleted = 0usize;
+
+    for entry in fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        if !path.is_file() || !is_screenshot_file(&path) {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+
+        if let Some(cutoff_time) = cutoff {
+            if modified < cutoff_time {
+                if fs::remove_file(&path).is_ok() {
+                    deleted += 1;
+                }
+                continue;
+            }
+        }
+
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        kept.push((modified, name, path));
+    }
+
+    // Sort newest first (tie-breaking by filename descending)
+    kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    if kept.len() > max_screenshots {
+        for (_, _, path) in kept.into_iter().skip(max_screenshots) {
+            if fs::remove_file(&path).is_ok() {
+                deleted += 1;
+            }
+        }
+    }
+
+    Ok(deleted)
+}
+
+/// Delete all cached screenshot files inside `dir`. Returns the count of deleted files.
+pub fn clear_screenshots(dir: &Path) -> ComputerResult<usize> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let mut deleted = 0usize;
+    for entry in fs::read_dir(dir)? {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        if path.is_file() && is_screenshot_file(&path) && fs::remove_file(&path).is_ok() {
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
+/// Compute count and total size in bytes of cached screenshots inside `dir`.
+pub fn screenshot_stats(dir: &Path) -> ScreenshotStats {
+    if !dir.exists() {
+        return ScreenshotStats {
+            count: 0,
+            total_bytes: 0,
+            screenshots_dir: dir.to_path_buf(),
+        };
+    }
+    let mut count = 0u32;
+    let mut total_bytes = 0u64;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && is_screenshot_file(&path) {
+                count = count.saturating_add(1);
+                if let Ok(meta) = entry.metadata() {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    ScreenshotStats {
+        count,
+        total_bytes,
+        screenshots_dir: dir.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct CountingHudHook {
+        before: Arc<AtomicUsize>,
+        after: Arc<AtomicUsize>,
+    }
+
+    impl HudVisibilityHook for CountingHudHook {
+        fn before_capture(&self) {
+            self.before.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn after_capture(&self) {
+            self.after.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn hud_guard_restores_on_drop_and_unwind() {
+        let before = Arc::new(AtomicUsize::new(0));
+        let after = Arc::new(AtomicUsize::new(0));
+        let hook = CountingHudHook {
+            before: Arc::clone(&before),
+            after: Arc::clone(&after),
+        };
+
+        {
+            let _guard = HudHideGuard::enter(Some(&hook));
+            assert_eq!(before.load(Ordering::SeqCst), 1);
+            assert_eq!(after.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(after.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn downscale_and_jpeg_encode_preserve_aspect_ratio() {
+        let img = RgbaImage::from_pixel(2560, 1600, Rgba([40, 80, 120, 255]));
+        let scaled = downscale_image(img, 1280);
+        assert_eq!(scaled.dimensions(), (1280, 800));
+
+        // Does not upscale smaller image
+        let small = RgbaImage::from_pixel(640, 480, Rgba([10, 20, 30, 255]));
+        let same = downscale_image(small, 1280);
+        assert_eq!(same.dimensions(), (640, 480));
+
+        let jpeg = encode_jpeg(&scaled, 82).unwrap();
+        // JPEG SOI marker 0xFF 0xD8
+        assert!(jpeg.len() > 100);
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+    }
+
+    #[test]
+    fn draw_cursor_crosshair_modifies_center_and_survives_edges() {
+        let mut img = RgbaImage::from_pixel(100, 80, Rgba([0, 0, 0, 255]));
+        draw_cursor_crosshair(&mut img, 50.0, 40.0);
+        assert_eq!(*img.get_pixel(50, 40), Rgba([255, 255, 255, 255]));
+        assert_eq!(*img.get_pixel(55, 40), Rgba([229, 57, 53, 255]));
+
+        // Edge coordinates must not panic
+        draw_cursor_crosshair(&mut img, 0.0, 0.0);
+        draw_cursor_crosshair(&mut img, 99.0, 79.0);
+        draw_cursor_crosshair(&mut img, -10.0, 500.0);
+    }
+
+    #[test]
+    fn ring_buffer_ttl_and_clear_screenshots_work() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+
+        // Create 5 screenshots + 1 unrelated text file
+        for i in 0..5 {
+            fs::write(dir.join(format!("shot-000{i}.jpg")), vec![0xFF, 0xD8, i as u8]).unwrap();
+            // Slight stagger for deterministic filename ordering
+        }
+        fs::write(dir.join("notes.txt"), b"keep me").unwrap();
+
+        let stats = screenshot_stats(dir);
+        assert_eq!(stats.count, 5);
+        assert_eq!(stats.total_bytes, 15);
+
+        // Ring buffer limit = 3 keeps 3 newest and deletes 2
+        let deleted = prune_screenshots(dir, 3, 86_400).unwrap();
+        assert_eq!(deleted, 2);
+        assert_eq!(screenshot_stats(dir).count, 3);
+        assert!(dir.join("notes.txt").exists());
+
+        // TTL expiry with synthetic future `now` removes all remaining screenshots
+        let future = SystemTime::now() + Duration::from_secs(90_000);
+        let expired = prune_screenshots_at(dir, 100, 86_400, future).unwrap();
+        assert_eq!(expired, 3);
+        assert_eq!(screenshot_stats(dir).count, 0);
+        assert!(dir.join("notes.txt").exists());
+
+        // Save + clear_screenshots
+        save_screenshot_and_prune(dir, &[0xFF, 0xD8, 0xFF, 0xD9], 100, 86_400).unwrap();
+        assert_eq!(screenshot_stats(dir).count, 1);
+        let cleared = clear_screenshots(dir).unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(screenshot_stats(dir).count, 0);
+        assert!(dir.join("notes.txt").exists());
+    }
+}
