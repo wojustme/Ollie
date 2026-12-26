@@ -119,7 +119,7 @@ const ToolCallItem: React.FC<{
 }> = React.memo(({ call, onOpenFile }) => {
   const { t } = useI18n();
   const isProblem = call.status === "failed" || call.status === "denied";
-  const [open, setOpen] = useState(isProblem);
+  const [open, setOpen] = useState(false);
   const activity = call.name === "subAgentActivity";
   const collaboration = call.name === "collabAgentToolCall";
   const label = activity ? t("subAgentActivity") : collaboration ? t("subAgentCollaboration") : call.name;

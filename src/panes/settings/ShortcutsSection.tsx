@@ -223,6 +223,12 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
             note: isZh ? "全屏 Diff 视图" : "Full Diff view",
             combos: [plainKey("P")],
           },
+          {
+            id: "diff-toggle-reviewed",
+            label: isZh ? "切换当前文件已审阅状态" : "Toggle Current File Reviewed",
+            note: isZh ? "全屏 Diff 视图" : "Full Diff view",
+            combos: [plainKey("R")],
+          },
         ],
       },
       {
