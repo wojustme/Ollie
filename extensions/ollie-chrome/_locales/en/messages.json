@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "Ollie Browser Bridge",
+    "description": "Extension display name"
+  },
+  "extDescription": {
+    "message": "Connects your daily browser to Ollie Desktop over Native Messaging with zero open local ports.",
+    "description": "Extension description"
+  },
+  "actionTitle": {
+    "message": "Ollie Browser Bridge",
+    "description": "Toolbar button tooltip"
+  }
+}

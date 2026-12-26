@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "__MSG_extName__",
+  "short_name": "Ollie",
+  "description": "__MSG_extDescription__",
+  "version": "1.2.1",
+  "minimum_chrome_version": "116",
+  "default_locale": "en",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwFEcSAMX8NaGOJNXjDBRbfbYkjOd40JEi8e03XYoInXUVbWbM/xizJIwtXtzi3vFVjxV8DFisC/rjAZDcREBsoUyUp0IGlaVkfJJHjusobLxYwcWG1GfWrul+Lbk6OT7I+7WAiyo+3Y7MYVh8nDMeY6066uRFm7xnJb6M9Qu6yB9wqQi1NjSx/4Q4dT+4EZZiMFfga/iz4OrcjaVfxTvJ+ikX6YGo9sKwamhmXbPp9YKyLYeDf334YUOsEfeENXtw5ngOHiY+z8w1BIujIvWvAh9VzNB6PPwq+MJ1Rpz0FJ8xzrW9vl/71LTfFRMwKdJV2suoo5r/i4Gvm7zBJsMnwIDAQAB",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "__MSG_actionTitle__",
+    "default_popup": "src/popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "nativeMessaging",
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "storage",
+    "alarms"
+  ]
+}

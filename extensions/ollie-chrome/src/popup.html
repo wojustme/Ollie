@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Ollie Browser Bridge</title>
+    <link rel="stylesheet" href="./popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="header">
+        <div class="brand">
+          <img
+            class="brand-icon"
+            src="../icons/icon-32.png"
+            width="24"
+            height="24"
+            alt="Ollie"
+          />
+          <div class="brand-text">
+            <h1 id="title" class="brand-title">Ollie Browser Bridge</h1>
+            <span id="ext-version" class="brand-version">v1.2.1</span>
+          </div>
+        </div>
+        <span id="status-pill" class="status-pill status-idle">Disconnected</span>
+      </header>
+
+      <section class="card status-card" aria-live="polite">
+        <div class="status-row">
+          <span id="status-dot" class="status-dot dot-idle"></span>
+          <div class="status-copy">
+            <div id="status-headline" class="status-headline">
+              Waiting for Ollie Desktop
+            </div>
+            <div id="status-detail" class="status-detail">
+              Open Ollie Desktop to connect automatically.
+            </div>
+          </div>
+          <button
+            id="reconnect-btn"
+            class="btn btn-ghost"
+            type="button"
+            hidden
+          >
+            Reconnect
+          </button>
+        </div>
+      </section>
+
+      <section class="card settings-card">
+        <label class="toggle-row" for="toggle-enabled">
+          <span class="toggle-copy">
+            <span id="label-enabled" class="toggle-title">Enable Bridge</span>
+            <span id="desc-enabled" class="toggle-desc">
+              Auto-connect to Ollie Desktop via Native Messaging
+            </span>
+          </span>
+          <span class="switch">
+            <input id="toggle-enabled" type="checkbox" checked />
+            <span class="switch-track"></span>
+          </span>
+        </label>
+
+        <div class="divider"></div>
+
+        <label class="toggle-row" for="toggle-group-tabs">
+          <span class="toggle-copy">
+            <span id="label-group-tabs" class="toggle-title">
+              Group new tabs in "Ollie"
+            </span>
+            <span id="desc-group-tabs" class="toggle-desc">
+              Place agent-opened tabs in a blue tab group
+            </span>
+          </span>
+          <span class="switch">
+            <input id="toggle-group-tabs" type="checkbox" checked />
+            <span class="switch-track"></span>
+          </span>
+        </label>
+      </section>
+
+      <section class="card tabs-card">
+        <div class="section-header">
+          <span id="label-debug-tabs" class="section-title">
+            Active Debugging Tabs
+          </span>
+          <span id="debug-tab-count" class="count-chip">0</span>
+        </div>
+
+        <ul id="debug-tab-list" class="tab-list"></ul>
+        <p id="debug-tab-empty" class="empty-hint">
+          Standby — no tabs being debugged.
+        </p>
+
+        <button
+          id="stop-all-btn"
+          class="btn btn-danger"
+          type="button"
+          disabled
+        >
+          Stop all debugging
+        </button>
+      </section>
+
+      <footer class="footer">
+        <div class="ext-id-row">
+          <span id="label-ext-id" class="ext-id-label">Extension ID</span>
+          <code id="ext-id-value" class="ext-id-code">---</code>
+          <button id="copy-id-btn" class="btn btn-copy" type="button">
+            Copy
+          </button>
+        </div>
+      </footer>
+    </main>
+
+    <script type="module" src="./popup.js"></script>
+  </body>
+</html>
