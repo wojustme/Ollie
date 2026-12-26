@@ -1407,10 +1407,19 @@ async fn current_chrome_uses_live_targets_without_overwriting_manual_settings() 
     check.unwrap();
     assert!(still_running);
     reconnected.unwrap();
-    assert_eq!(
-        engine.current_chrome_status().await.unwrap().state,
-        State::Lost
-    );
+    // Chrome can close its listening port before the existing CDP socket.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let state = engine.current_chrome_status().await.unwrap().state;
+            if state == State::Lost {
+                break;
+            }
+            assert_eq!(state, State::Connected);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Chrome connection should be lost after managed browser shutdown");
     assert!(engine
         .resolve_turn_mcp_servers(AgentExecutionMode::Auto)
         .is_empty());

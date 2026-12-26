@@ -35,6 +35,34 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Default warm child process pool idle TTL: 10 minutes.
 pub const DEFAULT_WARM_POOL_TTL: Duration = Duration::from_secs(10 * 60);
 
+// Reserve idle workers under the same lock as acquire(). Stop them only after
+// dropping the pool lock so other threads can still acquire workers.
+pub(super) fn take_unleased<K: Eq + std::hash::Hash, P>(
+    pool: &Mutex<HashMap<K, Arc<P>>>,
+    matches: impl Fn(&P) -> bool,
+) -> Vec<Arc<P>> {
+    pool.lock()
+        .extract_if(|_, worker| Arc::strong_count(worker) == 1 && matches(worker))
+        .map(|(_, worker)| worker)
+        .collect()
+}
+
+#[test]
+fn workspace_cleanup_preserves_leased_and_unrelated_workers() {
+    let leased = Arc::new("chat-a");
+    let pool = Mutex::new(HashMap::from([
+        (1, Arc::new("chat-a")),
+        (2, leased.clone()),
+        (3, Arc::new("chat-b")),
+    ]));
+    let removed = take_unleased(&pool, |cwd| *cwd == "chat-a");
+    assert_eq!(removed.len(), 1);
+    let pool = pool.lock();
+    assert_eq!(pool.len(), 2);
+    assert!(Arc::ptr_eq(&pool[&2], &leased));
+    assert_eq!(*pool[&3], "chat-b");
+}
+
 /// Ollie client version reported in JSON-RPC / ACP `clientInfo` handshakes.
 pub const OLLIE_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 

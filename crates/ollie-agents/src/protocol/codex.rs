@@ -288,6 +288,7 @@ struct CodexServerState {
 
 /// One warm `codex app-server` instance with a single active lease.
 struct WarmCodexServer {
+    spawn_cwd: PathBuf,
     rpc: Arc<Rpc>,
     stderr_buf: Arc<Mutex<String>>,
     state: Arc<Mutex<CodexServerState>>,
@@ -513,6 +514,7 @@ impl WarmCodexServer {
         });
 
         Ok(Arc::new(Self {
+            spawn_cwd: cwd.to_path_buf(),
             rpc,
             stderr_buf,
             state,
@@ -800,6 +802,17 @@ impl CodexWarmPool {
             stale.into_iter().filter_map(|k| guard.remove(&k)).collect()
         };
         for srv in expired {
+            srv.dispose().await;
+        }
+    }
+
+    /// A shared server keeps its original process cwd across turns in other
+    /// workspaces. Never interrupt a turn or a model probe using that server.
+    pub(crate) async fn release_workspace(&self, path: &Path) {
+        let idle = super::take_unleased(&self.servers, |srv| {
+            srv.spawn_cwd == path && srv.state.lock().routes.is_empty()
+        });
+        for srv in idle {
             srv.dispose().await;
         }
     }

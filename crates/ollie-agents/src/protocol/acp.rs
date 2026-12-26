@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use permissions::LaunchPolicy;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -766,6 +766,7 @@ struct WarmAcpState {
 }
 
 struct WarmAcpProcess {
+    spawn_cwd: PathBuf,
     rpc: Arc<Rpc>,
     stderr_buf: Arc<Mutex<String>>,
     state: Arc<Mutex<WarmAcpState>>,
@@ -910,6 +911,7 @@ impl WarmAcpProcess {
         });
 
         Ok(Arc::new(Self {
+            spawn_cwd: cwd.to_owned(),
             rpc,
             stderr_buf,
             state,
@@ -1134,6 +1136,15 @@ impl AcpWarmPool {
                 .collect()
         };
         for proc in expired {
+            proc.dispose().await;
+        }
+    }
+
+    pub(crate) async fn release_workspace(&self, path: &Path) {
+        let idle = super::take_unleased(&self.procs, |proc| {
+            proc.spawn_cwd == path && !proc.state.lock().busy
+        });
+        for proc in idle {
             proc.dispose().await;
         }
     }

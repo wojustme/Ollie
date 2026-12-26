@@ -2418,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-agents"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-browser"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "base64 0.21.7",
  "bytes",
@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -2475,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-desktop"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "ollie-agents",
  "ollie-core",
@@ -2498,7 +2498,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-engine"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-mcp"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -2546,7 +2546,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-remote"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-storage"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "ollie-core",
  "parking_lot",
@@ -2574,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-workspace"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "hex",
  "ollie-core",

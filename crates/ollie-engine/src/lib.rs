@@ -416,6 +416,7 @@ impl OllieEngine {
         } else if thread.project_id.is_none() {
             let chat_dir = self.paths.chat_workspace_dir(&thread.thread_id);
             if chat_dir.starts_with(self.paths.chats_dir()) && chat_dir.exists() {
+                self.agents.release_workspace(&chat_dir).await;
                 if let Err(err) = fs::remove_dir_all(&chat_dir) {
                     warn!(
                         thread_id = %thread.thread_id,

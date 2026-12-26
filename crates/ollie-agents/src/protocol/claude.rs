@@ -8,7 +8,7 @@ use ollie_core::{AgentExecutionMode, AgentModelDescriptor, ApprovalDecision};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -344,6 +344,7 @@ struct WarmClaudeState {
 }
 
 struct WarmClaudeProcess {
+    spawn_cwd: PathBuf,
     stdin_tx: mpsc::Sender<String>,
     stderr_buf: Arc<Mutex<String>>,
     state: Arc<Mutex<WarmClaudeState>>,
@@ -412,6 +413,7 @@ impl WarmClaudeProcess {
         });
 
         Ok(Arc::new(Self {
+            spawn_cwd: cwd.to_owned(),
             stdin_tx,
             stderr_buf,
             state,
@@ -529,6 +531,15 @@ impl ClaudeWarmPool {
             stale.into_iter().filter_map(|k| guard.remove(&k)).collect()
         };
         for proc in expired {
+            proc.dispose().await;
+        }
+    }
+
+    pub(crate) async fn release_workspace(&self, path: &Path) {
+        let idle = super::take_unleased(&self.procs, |proc| {
+            proc.spawn_cwd == path && !proc.state.lock().busy
+        });
+        for proc in idle {
             proc.dispose().await;
         }
     }

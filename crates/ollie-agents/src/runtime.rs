@@ -8,7 +8,7 @@ use ollie_core::{
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -409,6 +409,15 @@ impl AgentRuntime {
             self.codex_pool.sweep_idle_for(age),
             self.acp_pool.sweep_idle_for(age),
             self.claude_pool.sweep_idle_for(age)
+        );
+    }
+
+    /// Release idle CLI processes holding a scratch directory open on Windows.
+    pub async fn release_workspace(&self, path: &Path) {
+        tokio::join!(
+            self.codex_pool.release_workspace(path),
+            self.acp_pool.release_workspace(path),
+            self.claude_pool.release_workspace(path),
         );
     }
 
