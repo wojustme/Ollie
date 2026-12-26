@@ -26,6 +26,7 @@ import {
   Plus,
   FolderPlus,
   User,
+  Users,
 } from "lucide-react";
 import {
   formatTokenMetric,
@@ -74,31 +75,70 @@ function toolKindIcon(kind: ToolCallKind) {
   }
 }
 
+const ToolCallDetails: React.FC<{ call: ToolCallRecord }> = ({ call }) => {
+  const { t } = useI18n();
+  const activity = call.name === "subAgentActivity";
+  const hasInput = !!call.inputSummary.trim();
+  const hasOutput = !!call.outputPreview.trim();
+  const hint = call.status === "running" ? t("toolWaiting")
+    : !hasInput ? t("toolNoDetails")
+    : activity ? t("subAgentActivityHint")
+    : t("toolNoOutput");
+
+  return (
+    <div className="tool-card-details">
+      {hasInput && (
+        <div>
+          {!activity && <div className="turn-inset-sublabel">{t("toolInputSummary")}</div>}
+          <pre className="tool-card-output">{call.inputSummary}</pre>
+        </div>
+      )}
+      {hasOutput ? (
+        <div>
+          <div className="turn-inset-sublabel">{t("toolOutputPreview")}</div>
+          <pre className="tool-card-output">{call.outputPreview}</pre>
+        </div>
+      ) : (
+        <span className="tool-card-hint">{hint}</span>
+      )}
+    </div>
+  );
+};
+
 const ToolCallItem: React.FC<{ call: ToolCallRecord }> = React.memo(({ call }) => {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const statusClass =
-    call.status === "completed"
-      ? "badge-ok"
-      : call.status === "failed" || call.status === "denied"
-        ? "badge-danger"
-        : "badge-warn";
+  const activity = call.name === "subAgentActivity";
+  const collaboration = call.name === "collabAgentToolCall";
+  const label = activity ? t("subAgentActivity") : collaboration ? t("subAgentCollaboration") : call.name;
+  const timestamp = open && formatTurnTimestamp(call.startedAt);
+  const [statusClass, statusText] = {
+    completed: activity ? ["badge-neutral", t("toolRecorded")] : ["badge-ok", t("turnStatusCompleted")],
+    running: ["badge-warn", t("turnStatusRunning")],
+    failed: ["badge-danger", t("turnStatusFailed")],
+    denied: ["badge-danger", t("toolDenied")],
+  }[call.status];
 
   return (
     <div className="tool-card">
       <button
         type="button"
         className="tool-card-header"
+        aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
         {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        <span className="tool-card-kind-icon">{toolKindIcon(call.kind)}</span>
-        <span className="tool-card-name">{call.name}</span>
-        <span className="tool-card-summary">{call.inputSummary}</span>
-        <span className={`badge ${statusClass}`}>{call.status}</span>
+        <span className="tool-card-kind-icon">
+          {activity || collaboration ? <Users size={13} /> : toolKindIcon(call.kind)}
+        </span>
+        <span className="tool-card-name" title={call.name}>{label}</span>
+        <span className="tool-card-summary">
+          {open ? (label !== call.name && call.name) : call.inputSummary}
+        </span>
+        {timestamp && <time className="turn-inset-count mono" dateTime={call.startedAt}>{timestamp}</time>}
+        <span className={`badge ${statusClass}`}>{statusText}</span>
       </button>
-      {open && call.outputPreview && (
-        <pre className="tool-card-output">{call.outputPreview}</pre>
-      )}
+      {open && <ToolCallDetails call={call} />}
     </div>
   );
 });
@@ -132,9 +172,8 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     const isRunning = turn.status === "running" || turn.status === "pending";
     const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
     const hasThinking = Boolean(turn.reasoningText) || turn.planItems.length > 0;
-    const [reasoningOpen, setReasoningOpen] = useState(
-      isRunning && hasThinking && !turn.assistantText
-    );
+    const showThinking = isRunning && hasThinking && !turn.assistantText;
+    const [reasoningOpen, setReasoningOpen] = useState(showThinking);
     const userToggledReasoning = useRef(false);
     const [toolsOpen, setToolsOpen] = useState(false);
     const [copiedPrompt, setCopiedPrompt] = useState(false);
@@ -186,8 +225,8 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
 
     useEffect(() => {
       if (userToggledReasoning.current) return;
-      setReasoningOpen(isRunning && hasThinking && !turn.assistantText);
-    }, [isRunning, hasThinking, turn.assistantText]);
+      setReasoningOpen(showThinking);
+    }, [showThinking]);
 
     const handleCopyPrompt = useCallback(() => {
       if (!turn.prompt) return;
@@ -401,7 +440,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                     </button>
                   </div>
                 </div>
-                <div className="user-bubble-body">{turn.prompt}</div>
+                <MarkdownView content={turn.prompt} />
               </div>
             )
           )}
@@ -409,12 +448,13 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
           {turn.steeringNotes.length > 0 && (
             <div className="steering-pills">
               {turn.steeringNotes.map((note, idx) => (
-                <span key={idx} className="steering-pill">
-                  <Compass size={11} />
-                  <span>
-                    {t("steeringNote")}: {note}
+                <div key={idx} className="steering-pill">
+                  <span className="steering-label">
+                    <Compass size={11} />
+                    {t("steeringNote")}:
                   </span>
-                </span>
+                  <MarkdownView content={note} />
+                </div>
               ))}
             </div>
           )}

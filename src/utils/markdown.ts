@@ -89,9 +89,10 @@ export function renderMarkdownCached(
     markedByLabel.set(labels, parse);
   }
   const result = parse(source);
+  if (!cacheable) return result;
   const bytes = 2 * (key.length + result.html.length +
     result.folded.reduce((sum, code) => sum + code.length, 0));
-  if (cacheable && bytes <= MAX_CACHE_BYTES) {
+  if (bytes <= MAX_CACHE_BYTES) {
     while (cacheBytes + bytes > MAX_CACHE_BYTES || renderedCache.size >= 256) {
       const oldest = renderedCache.entries().next().value;
       if (!oldest) break;
@@ -108,7 +109,7 @@ export interface MarkdownStream {
   source: string;
   lineStart: number;
   fence: string;
-  blocks: string[];
+  readonly blocks: readonly string[];
   tail: string;
 }
 
@@ -117,7 +118,9 @@ export interface MarkdownStream {
 // complete document to resolve cross-block lists and link references.
 export function updateMarkdownStream(previous: MarkdownStream | null, source: string): MarkdownStream {
   const prior = previous && source.startsWith(previous.source) ? previous : null;
-  const blocks = prior ? prior.blocks.slice() : [];
+  // Keep the completed prefix stable across tail updates. Each snapshot may
+  // still be in use by React, so copy only on the first new block.
+  let blocks: string[] | undefined;
   let lineStart = prior?.lineStart ?? 0;
   let fence = prior?.fence ?? "";
   let from = prior ? prior.source.length - prior.tail.length : 0;
@@ -125,28 +128,26 @@ export function updateMarkdownStream(previous: MarkdownStream | null, source: st
   while (end !== -1) {
     const line = source.slice(lineStart, end).replace(/\r$/, "");
     const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    let complete = false;
+    let blockEnd = from;
     if (fence) {
       if (marker?.[1]?.startsWith(fence) && !marker[2]?.trim()) {
         fence = "";
-        complete = true;
+        blockEnd = end + 1;
       }
     } else if (marker?.[1]) {
       fence = marker[1];
-      if (lineStart > from) {
-        blocks.push(source.slice(from, lineStart));
-        from = lineStart;
-      }
-    } else if (!line.trim()) {
+      blockEnd = lineStart;
+    } else if (end - from >= 256 && !line.trim()) {
       // Group short paragraphs to limit the number of React components.
-      complete = end - from >= 256;
+      blockEnd = end + 1;
     }
     lineStart = end + 1;
-    if (complete) {
-      blocks.push(source.slice(from, lineStart));
-      from = lineStart;
+    if (blockEnd > from) {
+      blocks ??= prior?.blocks.slice() ?? [];
+      blocks.push(source.slice(from, blockEnd));
+      from = blockEnd;
     }
     end = source.indexOf("\n", lineStart);
   }
-  return { source, lineStart, fence, blocks, tail: source.slice(from) };
+  return { source, lineStart, fence, blocks: blocks ?? prior?.blocks ?? [], tail: source.slice(from) };
 }

@@ -760,6 +760,51 @@ async fn acp_rejects_unhandled_requests_and_preserves_incomplete_output() {
 }
 
 #[tokio::test]
+async fn codex_preserves_agent_activity_and_search_details_without_fabricating_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(runtime) = fixture(
+        dir.path(),
+        AgentProtocolKind::CodexAppServer,
+        r#"
+    elif method == "thread/start":
+        send(id=mid,result={"thread":{"id":"abc"}})
+    elif method == "turn/start":
+        send(id=mid,result={"turn":{"id":"turn"}})
+        def item(phase, **record):
+            send(method="item/"+phase,params={"threadId":"abc","turnId":"turn","item":record})
+        item("completed", id="a", type="subAgentActivity", kind="started", agentPath="/root/weather",
+             agentThreadId="child", model="model-1", reasoningEffort="high", internal="private")
+        item("started", id="b", type="collabAgentToolCall", tool="spawnAgent")
+        item("completed", id="b", type="collabAgentToolCall", tool="spawnAgent", prompt="Check forecasts",
+             agentsStates={"child":{"status":"completed","message":"Forecast ready","internal":"private"}})
+        item("started", id="c", type="webSearch", query="preliminary search")
+        item("completed", id="c", type="webSearch", query="", action={"type":"search","queries":["HK","SG"]},
+             results=[{"title":"Forecast","url":"https://example.org"}])
+        item("completed", id="d", type="subAgentActivity", kind="completed", agentThreadId="child")
+        send(method="turn/completed",params={"threadId":"abc","turn":{"id":"turn","status":"completed"}})
+"#,
+    ) else {
+        return;
+    };
+    let outcome = run(&runtime, req(dir.path())).await.unwrap();
+    runtime.shutdown().await;
+    let [activity, collab, search, done] = outcome.tool_calls.as_slice() else {
+        panic!("unexpected tool calls: {:?}", outcome.tool_calls);
+    };
+    assert_eq!(
+        activity.input_summary,
+        "started · /root/weather · model-1 · high"
+    );
+    assert!(activity.output_preview.is_empty());
+    assert_eq!(collab.input_summary, "spawnAgent\nCheck forecasts");
+    assert_eq!(collab.output_preview, "child · completed\nForecast ready");
+    assert_eq!(search.input_summary, "HK\nSG");
+    assert_eq!(search.output_preview, "Forecast\nhttps://example.org");
+    assert_eq!(done.input_summary, "completed · child");
+    assert!(done.output_preview.is_empty());
+}
+
+#[tokio::test]
 async fn codex_keeps_declared_answers_separate_from_streaming_progress() {
     let dir = tempfile::tempdir().unwrap();
     let Some(runtime) = fixture(

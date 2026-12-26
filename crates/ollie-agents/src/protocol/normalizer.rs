@@ -1,6 +1,8 @@
 //! Unified line-level protocol event normalizer for Codex App-Server, ACP v1,
 //! Claude Code `stream-json`, DSH Headless `--json`, and plain-text fallback output.
 
+mod codex_tools;
+
 use ollie_core::{PlanItem, PlanItemStatus, QuestionOption, TokenUsage, ToolCallStatus};
 use serde_json::Value;
 use uuid::Uuid;
@@ -1191,6 +1193,9 @@ fn extract_codex_tool_summary(
         return truncate_text(&s, 160);
     }
     if let Some(it) = item {
+        if let Some(summary) = codex_tools::summary(it) {
+            return summary;
+        }
         if let Some(cmd) = it.get("command") {
             if let Some(s) = cmd.as_str() {
                 return truncate_text(s, 160);
@@ -1235,16 +1240,20 @@ fn extract_codex_tool_output(
     params: &serde_json::Map<String, Value>,
     item: Option<&serde_json::Map<String, Value>>,
 ) -> String {
-    for key in ["outputPreview", "output", "result", "error"] {
-        if let Some(val) = params.get(key).filter(|v| !v.is_null()) {
-            return extract_text_content(val);
-        }
+    let first_text = |obj: &serde_json::Map<String, Value>, keys: &[&str]| {
+        keys.iter()
+            .filter_map(|key| obj.get(*key))
+            .map(extract_text_content)
+            .find(|text| !text.trim().is_empty())
+    };
+    if let Some(text) = first_text(params, &["outputPreview", "output", "result", "error"]) {
+        return text;
     }
     if let Some(it) = item {
-        for key in ["error", "aggregatedOutput", "output", "result"] {
-            if let Some(val) = it.get(key).filter(|v| !v.is_null()) {
-                return extract_text_content(val);
-            }
+        if let Some(text) = first_text(it, &["error", "aggregatedOutput", "output", "result"])
+            .or_else(|| codex_tools::output(it))
+        {
+            return text;
         }
         if it.contains_key("stdout") || it.contains_key("stderr") {
             return extract_text_content(&Value::Object(it.clone()));

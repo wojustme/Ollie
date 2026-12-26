@@ -139,9 +139,12 @@ export function TurnList({ threadId, turns, renderTurn, footer, navigate, target
     if (fallbackIndex !== undefined) {
       rangeStartRef.current = fallbackIndex;
     }
-    if (visibleSyncRafRef.current !== null) return;
+    // While following a streamed answer the last tick is already active.
+    // Avoid measuring every mounted row on each automatic scroll.
+    if (followLatest.current || visibleSyncRafRef.current !== null) return;
     visibleSyncRafRef.current = window.requestAnimationFrame(() => {
       visibleSyncRafRef.current = null;
+      if (followLatest.current) return;
       const scroller = viewport instanceof HTMLElement ? viewport : null;
       const next = computeVisibleStartIndex(scroller, rangeStartRef.current);
       setVisibleStartIndex((prev) => (prev === next ? prev : next));
@@ -216,6 +219,11 @@ export function TurnList({ threadId, turns, renderTurn, footer, navigate, target
     followLatest.current = atBottom && targetSeq == null;
     if (followLatest.current) list.current?.autoscrollToBottom();
   }, [turns, footer, atBottom, targetSeq]);
+
+  // The scroll that left the bottom may have fired while we were following.
+  useLayoutEffect(() => {
+    if (navigate && !atBottom) scheduleVisibleSync();
+  }, [navigate, atBottom, scheduleVisibleSync]);
 
   // Keep active tick scrolled into view while browsing conversation normally
   useEffect(() => {

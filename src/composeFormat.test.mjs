@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { formatSelection } from "./utils/composeFormat.ts";
 import {
+  createEditorMarkdownSerializer,
   domToMarkdown,
   editorHtmlToMarkdown,
   markdownToEditorHtml,
@@ -93,6 +94,48 @@ test("unordered and ordered lists including nested indentation round-trip cleanl
 
   const mixedNested = "1. first\n  - sub a\n  - sub b\n2. second";
   assertRoundTrip(mixedNested);
+});
+
+test("editing a nested list invalidates enclosing quotes and reuses unaffected items", () => {
+  const root = parseEditorHtml(
+    "<p>标题</p><blockquote><ol><li>甲<ul><li><strong>旧</strong></li><li>乙</li></ul></li></ol></blockquote>"
+  );
+  function connect(node) {
+    for (const child of node.childNodes) {
+      child.parentNode = node;
+      connect(child);
+    }
+  }
+  connect(root);
+  const [title, quote] = root.childNodes;
+  const [item, sibling] = quote.childNodes[0].childNodes[0].childNodes[1].childNodes;
+  const text = item.childNodes[0].childNodes[0];
+  const editor = createEditorMarkdownSerializer(root);
+  assert.equal(editor.read(), "标题\n> 1. 甲\n>   - **旧**\n>   - 乙");
+  text.textContent = "新";
+  const expected = domToMarkdown(root);
+  for (const node of [title, sibling]) {
+    Object.defineProperty(node, "childNodes", { get() { assert.fail("revisited an unchanged block"); } });
+  }
+  editor.invalidate([{ type: "characterData", target: text }]);
+  assert.equal(editor.read(), expected);
+});
+
+test("language changes and structural edits refresh code, blanks and list numbering", () => {
+  const root = parseEditorHtml('<pre data-lang="ts"><code>x</code></pre><p><br></p><ol><li>A</li><li>B</li></ol>');
+  const [pre, , list] = root.childNodes;
+  const editor = createEditorMarkdownSerializer(root);
+  assert.equal(editor.read(), domToMarkdown(root));
+  pre.attrs["data-lang"] = "js";
+  editor.invalidate([{ type: "attributes", target: pre }]);
+  assert.equal(editor.read(), domToMarkdown(root));
+  list.childNodes.reverse();
+  list.childNodes[1].childNodes[0].textContent = "changed while detached";
+  editor.invalidate([{ type: "childList", target: list }]);
+  assert.equal(editor.read(), domToMarkdown(root));
+  root.childNodes.length = 0;
+  editor.invalidate([{ type: "childList", target: root }]);
+  assert.equal(editor.read(), "");
 });
 
 test("headings, blockquotes, paragraphs, and blank lines round-trip cleanly", () => {

@@ -7,6 +7,7 @@ import React, {
   useRef,
 } from "react";
 import {
+  createEditorMarkdownSerializer,
   domToMarkdown,
   markdownToEditorHtml,
   renderInlineMarkdown,
@@ -48,6 +49,7 @@ export interface RichMarkdownInputHandle {
   toggleFormat: (format: RichFormatAction) => void;
   insertInlineCode: (text: string, trailingSpace?: boolean) => void;
   getElement: () => HTMLDivElement | null;
+  getMarkdown: () => string | null;
 }
 
 export interface RichMarkdownInputProps {
@@ -117,13 +119,10 @@ function findTopLevelBlock(node: Node | null, root: HTMLElement): HTMLElement | 
 }
 
 function isEditorDomEmpty(root: HTMLElement): boolean {
+  // The normalized root contains one element per paragraph or rich block.
+  if (root.childElementCount > 1) return false;
   if (root.querySelector("ul, ol, h1, h2, h3, blockquote, pre")) return false;
-  if (stripZeroWidth(root.textContent ?? "") !== "") return false;
-  const blocks = Array.from(root.children).filter(
-    (el) => el.tagName === "P" || el.tagName === "DIV"
-  );
-  if (blocks.length > 1) return false;
-  return true;
+  return stripZeroWidth(root.textContent ?? "") === "";
 }
 
 function isElementVisuallyEmpty(el: HTMLElement, ignoreNestedLists = false): boolean {
@@ -272,7 +271,7 @@ function getParsedChildIndex(parent: Node, target: Node): number {
   let inTextRun = false;
   let textRunLen = 0;
 
-  for (const child of Array.from(parent.childNodes)) {
+  for (let child = parent.firstChild; child; child = child.nextSibling) {
     if (child === target) {
       if (inTextRun && textRunLen > 0) parsedIdx++;
       return parsedIdx;
@@ -598,6 +597,7 @@ function normalizeEditorRoot(root: HTMLElement): boolean {
 }
 
 function cleanupZeroWidthNodes(root: HTMLElement): void {
+  if (!root.textContent?.includes(ZERO_WIDTH_SPACE)) return;
   const range = getSelectionRangeInRoot(root);
   const caretNode = range?.collapsed ? range.startContainer : null;
   const caretOffset = range?.collapsed ? range.startOffset : 0;
@@ -847,6 +847,26 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
     const savedRangeRef = useRef<Range | null>(null);
     const activeFormatsRef = useRef<ActiveFormats>(EMPTY_ACTIVE_FORMATS);
 
+    const serializeRef = useRef<(root: HTMLElement) => string>(domToMarkdown);
+    useLayoutEffect(() => {
+      const root = editorRef.current;
+      if (!root) return;
+      const serializer = createEditorMarkdownSerializer(root);
+      const observer = new MutationObserver(serializer.invalidate);
+      observer.observe(root, {
+        subtree: true, childList: true, characterData: true, attributeFilter: ["data-lang"],
+      });
+      serializeRef.current = () => {
+        // Input and submit can run before the observer's microtask.
+        serializer.invalidate(observer.takeRecords());
+        return serializer.read();
+      };
+      return () => {
+        observer.disconnect();
+        serializeRef.current = domToMarkdown;
+      };
+    }, []);
+
     // Lightweight snapshot-based undo/redo history
     const historyRef = useRef<HistorySnapshot[]>([]);
     const historyIndexRef = useRef<number>(-1);
@@ -869,9 +889,9 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
     const syncCurrentHistoryCaret = useCallback((el: HTMLElement) => {
       const idx = historyIndexRef.current;
       const current = idx >= 0 ? historyRef.current[idx] : undefined;
-      if (!current || current.html !== el.innerHTML) return;
+      if (!current) return;
       const nextCaret = captureCaretPath(el);
-      if (nextCaret && !caretPathsEqual(current.caret, nextCaret)) {
+      if (nextCaret && !caretPathsEqual(current.caret, nextCaret) && current.html === el.innerHTML) {
         current.caret = nextCaret;
         // Caret moved to a new position without mutating DOM: start a new undo step on next edit
         lastPushCoalesceableRef.current = false;
@@ -890,23 +910,23 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
       }
     }, [notifyActiveFormats, syncCurrentHistoryCaret]);
 
-    const pushHistory = useCallback((forceNewEntry = false) => {
+    const pushHistory = useCallback((forceNewEntry = false, markdown?: string) => {
       const el = editorRef.current;
       if (!el) return;
       const html = el.innerHTML;
-      const markdown = domToMarkdown(el);
       const caret = captureCaretPath(el);
       const now = Date.now();
       const stack = historyRef.current;
       const idx = historyIndexRef.current;
       const current = idx >= 0 ? stack[idx] : undefined;
 
-      if (current && current.html === html && current.markdown === markdown) {
+      if (current && current.html === html && (markdown === undefined || current.markdown === markdown)) {
         current.caret = caret;
         if (forceNewEntry) lastPushCoalesceableRef.current = false;
         return;
       }
 
+      const snapshot = { html, markdown: markdown ?? serializeRef.current(el), caret };
       // Discard redo branch if editing after undo
       if (idx < stack.length - 1) {
         stack.length = idx + 1;
@@ -918,9 +938,9 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
         stack.length > 1 &&
         now - lastPushTimeRef.current < TYPING_COALESCE_MS
       ) {
-        stack[stack.length - 1] = { html, markdown, caret };
+        stack[stack.length - 1] = snapshot;
       } else {
-        stack.push({ html, markdown, caret });
+        stack.push(snapshot);
         if (stack.length > MAX_HISTORY) {
           stack.shift();
         }
@@ -944,22 +964,23 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
     }, []);
 
     const emitChange = useCallback(
-      (recordHistory: "coalesce" | "force" | "none" = "coalesce") => {
+      (recordHistory: "coalesce" | "force" = "coalesce") => {
         const el = editorRef.current;
         if (!el) return;
         const empty = isEditorDomEmpty(el);
-        el.dataset.empty = empty ? "true" : "false";
-        const md = empty ? "" : domToMarkdown(el);
+        const emptyFlag = String(empty);
+        if (el.dataset.empty !== emptyFlag) el.dataset.empty = emptyFlag;
+        const md = empty ? "" : serializeRef.current(el);
         lastEmittedMarkdownRef.current = md;
-        if (recordHistory === "force") {
-          pushHistory(true);
-        } else if (recordHistory === "coalesce") {
-          pushHistory(false);
+        pushHistory(recordHistory === "force", md);
+        const range = getSelectionRangeInRoot(el);
+        if (range) {
+          savedRangeRef.current = range.cloneRange();
+          notifyActiveFormats(range);
         }
-        saveCurrentSelection();
         onChange(md);
       },
-      [onChange, pushHistory, saveCurrentSelection]
+      [onChange, pushHistory, notifyActiveFormats]
     );
 
     // Sync external value changes (thread switch, clear after send, Re-edit) without caret jumps
@@ -969,10 +990,7 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
       const keyChanged = lastResetKeyRef.current !== resetKey;
       lastResetKeyRef.current = resetKey;
 
-      if (!keyChanged && lastEmittedMarkdownRef.current === value) {
-        el.dataset.empty = value === "" && isEditorDomEmpty(el) ? "true" : "false";
-        return;
-      }
+      if (!keyChanged && lastEmittedMarkdownRef.current === value) return;
 
       lastEmittedMarkdownRef.current = value;
       const html = markdownToEditorHtml(value);
@@ -992,18 +1010,11 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
     // Track selection changes inside the editor so toolbar Aa popover knows active formats
     useEffect(() => {
       const onSelectionChange = () => {
-        const el = editorRef.current;
-        if (!el || isComposingRef.current) return;
-        const range = getSelectionRangeInRoot(el);
-        if (range) {
-          savedRangeRef.current = range.cloneRange();
-          syncCurrentHistoryCaret(el);
-          notifyActiveFormats(range);
-        }
+        if (!isComposingRef.current) saveCurrentSelection();
       };
       document.addEventListener("selectionchange", onSelectionChange);
       return () => document.removeEventListener("selectionchange", onSelectionChange);
-    }, [notifyActiveFormats, syncCurrentHistoryCaret]);
+    }, [saveCurrentSelection]);
 
     const restoreSavedOrFocusEnd = useCallback((): Range | null => {
       const el = editorRef.current;
@@ -1046,6 +1057,10 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
       (el: HTMLElement): boolean => {
         const range = getSelectionRangeInRoot(el);
         if (!range || !range.collapsed) return false;
+        if (range.startContainer instanceof Text && range.startOffset > 0) {
+          const last = range.startContainer.data[range.startOffset - 1];
+          if (last !== " " && last !== "\u00A0") return false;
+        }
         if (findClosestTag(range.startContainer, el, ["PRE", "LI", "H1", "H2", "H3", "BLOCKQUOTE"])) {
           return false;
         }
@@ -1170,8 +1185,9 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
 
         const textNode = range.startContainer as Text;
         const offset = range.startOffset;
+        const last = textNode.data[offset - 1];
+        if (last !== "`" && last !== "*" && last !== "~") return false;
         const before = textNode.data.slice(0, offset);
-        const after = textNode.data.slice(offset);
 
         const applyInlineMatch = (
           tag: "code" | "strong" | "del" | "em",
@@ -1191,7 +1207,7 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
           parent.insertBefore(inlineEl, textNode);
 
           // Reuse textNode with leading zero-width anchor so caret is cleanly OUTSIDE the tag
-          textNode.data = ZERO_WIDTH_SPACE + after;
+          textNode.data = ZERO_WIDTH_SPACE + textNode.data.slice(offset);
           setCaret(textNode, 1);
           return true;
         };
@@ -1717,6 +1733,7 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
         toggleFormat,
         insertInlineCode,
         getElement: () => editorRef.current,
+        getMarkdown: () => isComposingRef.current ? null : lastEmittedMarkdownRef.current,
       }),
       [insertInlineCode, restoreSavedOrFocusEnd, saveCurrentSelection, toggleFormat]
     );

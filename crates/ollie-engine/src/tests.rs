@@ -939,7 +939,7 @@ for line in sys.stdin:
     elif method == "session/prompt":
         text = m["params"]["prompt"][0]["text"]
         cwd = os.getcwd()
-        pathlib.Path(cwd, "turn_cwd.txt").write_text(cwd)
+        pathlib.Path(cwd, "turn_cwd.txt").write_text(cwd, encoding="utf-8")
         send(method="session/update", params={"sessionId": "direct-sess-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"text": f"reply:{text}"}}})
         send(id=mid, result={"stopReason": "end_turn"})
 "#,
@@ -992,11 +992,11 @@ for line in sys.stdin:
 
         // Isolated per-thread scratch dir exists and was used as cwd!
         assert!(chat_dir.is_dir());
+        // Windows can report an 8.3 path for the agent's working directory.
+        let cwd = fs::read_to_string(chat_dir.join("turn_cwd.txt")).unwrap();
         assert_eq!(
-            fs::read_to_string(chat_dir.join("turn_cwd.txt"))
-                .unwrap()
-                .trim(),
-            chat_dir.canonicalize().unwrap().to_string_lossy()
+            fs::canonicalize(cwd).unwrap(),
+            chat_dir.canonicalize().unwrap()
         );
         // Auto-title updated away from default "New Chat".
         let after_send = engine.store.get_thread(&chat.thread_id).unwrap();

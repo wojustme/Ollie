@@ -672,7 +672,15 @@ impl TurnAccumulator {
 
         if let Some(existing) = self.tools.get_mut(&call_id) {
             if let Some(s) = summary.filter(|s| !s.is_empty()) {
-                if existing.input_summary.is_empty() {
+                // Codex may only supply the resolved search action or agent
+                // assignment in the completion snapshot.
+                let codex_snapshot = matches!(
+                    existing.name.as_str(),
+                    "webSearch" | "subAgentActivity" | "collabAgentToolCall"
+                );
+                if existing.input_summary.is_empty()
+                    || (codex_snapshot && !existing.input_summary.starts_with(&s))
+                {
                     existing.input_summary = s;
                 }
             }

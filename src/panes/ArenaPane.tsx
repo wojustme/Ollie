@@ -68,21 +68,13 @@ const ArenaTurnView: React.FC<{ turn: TurnRecord }> = React.memo(({ turn }) => {
   return (
     <div className="turn-block">
       <AttachmentList files={turn.attachments} agentId={turn.agentId} />
-      <div
-        style={{
-          padding: "8px 11px",
-          borderRadius: "var(--radius-sm)",
-          background: "var(--bg-muted)",
-          fontSize: 12.5,
-          color: "var(--ink-primary)",
-        }}
-      >
-        <span className="mono" style={{ color: "var(--ink-muted)", marginRight: 6 }}>
-          #{turn.seq}
-        </span>
-        {turn.reviewOfSeq != null
-          ? t("reviewOf", { seq: turn.reviewOfSeq })
-          : turn.prompt}
+      <div className="arena-prompt">
+        <span className="mono">#{turn.seq}</span>
+        {turn.reviewOfSeq != null ? (
+          t("reviewOf", { seq: turn.reviewOfSeq })
+        ) : (
+          <MarkdownView content={turn.prompt} />
+        )}
       </div>
       <div className="assistant-card">
         {isRunning && !turn.assistantText ? (

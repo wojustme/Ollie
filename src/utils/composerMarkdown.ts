@@ -501,7 +501,30 @@ function serializePreBlock(pre: EditorNodeLike): string {
   return `${fence}${lang}\n${raw}\n${fence}`;
 }
 
-function serializeList(listEl: EditorNodeLike, depth: number): string[] {
+type EditorBlockCache = WeakMap<EditorNodeLike, string>;
+
+/** One cache per mounted editor. No references to removed blocks are retained. */
+export function createEditorMarkdownSerializer(root: EditorNodeLike) {
+  let cache: EditorBlockCache = new WeakMap();
+  return {
+    read: () => domToMarkdown(root, cache),
+    invalidate(mutations: readonly Pick<MutationRecord, "target" | "type">[]) {
+      for (const { target, type } of mutations) {
+        // A pasted or moved subtree may have been edited outside the editor.
+        if (type === "childList") {
+          cache = new WeakMap();
+          return;
+        }
+        // Text and language edits affect the item, enclosing lists and quotes.
+        for (let node: Node | null = target; node && node !== root; node = node.parentNode) {
+          cache.delete(node);
+        }
+      }
+    },
+  };
+}
+
+function serializeList(listEl: EditorNodeLike, depth: number, cache?: EditorBlockCache): string[] {
   const isOrdered = listEl.nodeName.toUpperCase() === "OL";
   const indent = "  ".repeat(depth);
   const lines: string[] = [];
@@ -513,13 +536,20 @@ function serializeList(listEl: EditorNodeLike, depth: number): string[] {
 
     if (tag === "UL" || tag === "OL") {
       // Handle malformed browser-nested lists placed directly inside <ul>/<ol>
-      lines.push(...serializeList(child, depth + 1));
+      lines.push(...serializeList(child, depth + 1, cache));
       continue;
     }
     if (tag !== "LI") continue;
 
     const prefix = isOrdered ? `${indent}${orderIndex}. ` : `${indent}- `;
     orderIndex++;
+
+    // Only the item body is reusable. Its marker depends on position and depth.
+    const cached = cache?.get(child);
+    if (cached !== undefined) {
+      lines.push(prefix + cached);
+      continue;
+    }
 
     const inlineParts: EditorNodeLike[] = [];
     const nestedLists: EditorNodeLike[] = [];
@@ -548,24 +578,25 @@ function serializeList(listEl: EditorNodeLike, depth: number): string[] {
       itemText = serializeInlineChildren(inlineParts);
     }
 
+    if (nestedLists.length === 0) cache?.set(child, itemText);
     lines.push(`${prefix}${itemText}`);
     for (const nested of nestedLists) {
-      lines.push(...serializeList(nested, depth + 1));
+      lines.push(...serializeList(nested, depth + 1, cache));
     }
   }
 
   return lines;
 }
 
-function serializeBlockquote(blockquote: EditorNodeLike): string {
+function serializeBlockquote(blockquote: EditorNodeLike, cache?: EditorBlockCache): string {
   const children = Array.from(blockquote.childNodes);
-  const innerBlocks = serializeBlockList(children);
+  const innerBlocks = serializeBlockList(children, cache);
   if (innerBlocks.length === 0) return "> ";
   const innerLines = innerBlocks.join("\n").split("\n");
   return innerLines.map((line) => `> ${line}`).join("\n");
 }
 
-function serializeBlockList(nodes: EditorNodeLike[]): string[] {
+function serializeBlockList(nodes: EditorNodeLike[], cache?: EditorBlockCache): string[] {
   const blocks: string[] = [];
   let pendingInline: EditorNodeLike[] = [];
 
@@ -594,15 +625,22 @@ function serializeBlockList(nodes: EditorNodeLike[]): string[] {
 
     flushInline();
 
+    const cached = cache?.get(node);
+    if (cached !== undefined) {
+      blocks.push(cached);
+      continue;
+    }
+
+    const start = blocks.length;
     if (tag === "UL" || tag === "OL") {
-      const listLines = serializeList(node, 0);
+      const listLines = serializeList(node, 0, cache);
       if (listLines.length > 0) blocks.push(listLines.join("\n"));
     } else if (tag === "H1" || tag === "H2" || tag === "H3") {
       const level = Number(tag[1]);
       const content = serializeInlineChildren(Array.from(node.childNodes));
       blocks.push(`${"#".repeat(level)} ${content}`);
     } else if (tag === "BLOCKQUOTE") {
-      blocks.push(serializeBlockquote(node));
+      blocks.push(serializeBlockquote(node, cache));
     } else if (tag === "PRE") {
       blocks.push(serializePreBlock(node));
     } else {
@@ -613,11 +651,12 @@ function serializeBlockList(nodes: EditorNodeLike[]): string[] {
         (c) => c.nodeType === ELEMENT_NODE && BLOCK_TAGS.has(c.nodeName.toUpperCase())
       );
       if (hasChildBlock) {
-        blocks.push(...serializeBlockList(children));
+        blocks.push(...serializeBlockList(children, cache));
       } else {
         blocks.push(serializeInlineChildren(children));
       }
     }
+    if (cache && blocks.length === start + 1) cache.set(node, blocks[start]!);
   }
 
   flushInline();
@@ -626,13 +665,13 @@ function serializeBlockList(nodes: EditorNodeLike[]): string[] {
 
 /**
  * Serialize a contentEditable root element (or mock EditorNodeLike) back to canonical Markdown.
- * Strips all internal \u200B zero-width helpers and normalizes empty DOM strictly to "".
+ * A live editor can reuse blocks by invalidating changed nodes and their ancestors before each read.
  */
-export function domToMarkdown(root: EditorNodeLike): string {
+export function domToMarkdown(root: EditorNodeLike, cache?: EditorBlockCache): string {
   const children = Array.from(root.childNodes);
   if (children.length === 0) return "";
 
-  const blocks = serializeBlockList(children);
+  const blocks = serializeBlockList(children, cache);
   if (blocks.length === 0) return "";
   if (blocks.length === 1 && blocks[0] === "") return "";
 

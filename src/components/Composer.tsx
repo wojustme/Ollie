@@ -217,15 +217,15 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const reviewerName = reviewer ? getAgentMeta(reviewer).name : "";
   const previousAgent = useStoreSelector((s) => handoffFrom(s.turnsByThread[thread.threadId], agentId));
   const handoff = previousAgent && !busy;
-  const canSubmit =
+  const readyToSend =
     online &&
     (!ssh || !attachments.length) &&
     !pickingFolder &&
     !unavailable &&
     !submitting &&
     !staging &&
-    (!autoReview || reviewAvailable) &&
-    (!!prompt.trim() || attachments.length > 0);
+    (!autoReview || reviewAvailable);
+  const canSubmit = readyToSend && (!!prompt.trim() || attachments.length > 0);
 
   // Consent to a second call is specific to this author and this send.
   useEffect(() => setAutoReview(false), [agentId]);
@@ -241,16 +241,20 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
 
   const handleSubmit = async () => {
     if (!online || (ssh && isTurnRunning)) return;
-    const text = prompt.trim();
+    // Input may have updated the draft before React commits the new props.
+    // Only submit the text visible in this editor with the same attachments.
+    const current = draft.read();
+    if (current.attachments !== attachments || current.prompt !== editorRef.current?.getMarkdown()) return;
+    const text = current.prompt.trim();
     if (!text && attachments.length === 0) return;
     if (unavailable && !isTurnRunning) {
       pushToast(t("savedAgentMissingHint"), "warn");
       return;
     }
     if (submitting || preparing || forking || reviewing || staging || pickingFolder) return;
-    if (!isTurnRunning && !canSubmit) return;
+    if (!isTurnRunning && !readyToSend) return;
     if (isTurnRunning && !text) return;
-    const finish = draft.begin(snapshot, isTurnRunning ? "steer" : "send");
+    const finish = draft.begin(current, isTurnRunning ? "steer" : "send");
     if (!finish) return;
     let accepted = false;
     try {
@@ -259,7 +263,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
       } else {
         accepted = await storeActions.sendMessage({
           threadId: thread.threadId,
-          prompt: text ? prompt : "",
+          prompt: text ? current.prompt : "",
           agentId,
           modelId: modelId || null,
           ...(ssh ? { reasoningEffort: null, inferenceSpeed: null } : resolveModelTiers(choices, effort, speed)),

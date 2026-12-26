@@ -46,6 +46,10 @@ const MarkdownBlock = React.memo(({ source, cache = false }: { source: string; c
   );
 });
 
+const CompletedBlocks = React.memo(({ blocks }: Pick<MarkdownStream, "blocks">) =>
+  blocks.map((source, index) => <MarkdownBlock key={index} source={source} />)
+);
+
 export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(
   ({ content, streaming = false }) => {
     const previous = useRef<MarkdownStream | null>(null);
@@ -61,9 +65,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(
       <div className="markdown-body">
         {stream ? (
           <>
-            {stream.blocks.map((source, index) => (
-              <MarkdownBlock key={index} source={source} />
-            ))}
+            <CompletedBlocks blocks={stream.blocks} />
             {stream.tail.length > 8192 ? (
               <pre className="md-stream-tail">…{stream.tail.slice(-4096)}</pre>
             ) : (

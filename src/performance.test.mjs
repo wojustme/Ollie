@@ -143,6 +143,32 @@ test("incremental Markdown handles split fences, interior blank lines and conten
   }
 });
 
+test("streamed Markdown shares completed blocks until another paragraph or fence closes", () => {
+  const empty = updateMarkdownStream(null, "");
+  const paragraph = "段落".repeat(150) + "\n";
+  const draft = updateMarkdownStream(empty, paragraph);
+  assert.equal(draft.blocks, empty.blocks);
+  const first = updateMarkdownStream(draft, paragraph + "\n");
+  assert.notEqual(first.blocks, draft.blocks);
+  assert.deepEqual(draft.blocks, []);
+  assert.deepEqual(first.blocks, [first.source]);
+  assert.equal(first.tail, "");
+
+  const code = "~~~js\r\nconst x = 1;\n\n~~~\r\n";
+  const partial = updateMarkdownStream(first, first.source + code.slice(0, -1));
+  assert.equal(partial.blocks, first.blocks);
+  assert.equal(partial.fence, "~~~");
+  const final = updateMarkdownStream(partial, partial.source + "\n" + code + "尾");
+  assert.notEqual(final.blocks, partial.blocks);
+  assert.deepEqual(final.blocks, [first.source, code, code]);
+  assert.deepEqual(partial.blocks, [first.source]);
+  assert.equal(updateMarkdownStream(final, final.source + "部").blocks, final.blocks);
+
+  const replacement = updateMarkdownStream(final, final.source.replace("段落", "改写"));
+  assert.deepEqual(replacement, updateMarkdownStream(null, replacement.source));
+  assert.deepEqual(updateMarkdownStream(partial, ""), empty);
+});
+
 test("large code folds without duplicating payload or allowing raw Markdown HTML", () => {
   const source = "~~~js\n" + "const str = '<script>';\n".repeat(90) + "~~~";
   const result = renderMarkdownCached(source, "Copy", "Expand", true);

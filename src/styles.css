@@ -2126,13 +2126,10 @@ pre,
   cursor: not-allowed;
 }
 
-.user-bubble-body {
+.user-bubble > .markdown-body {
   margin-top: 8px;
   font-size: 14px;
   line-height: 1.6;
-  color: var(--ink-primary);
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 
 .attachment-row {
@@ -2190,22 +2187,37 @@ pre,
 
 .steering-pills {
   display: flex;
+  max-width: 100%;
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 5px;
 }
 
 .steering-pill {
-  display: inline-flex;
-  align-items: center;
+  display: flex;
+  align-items: baseline;
+  max-width: 100%;
   gap: 5px;
   padding: 3px 9px;
-  border-radius: var(--radius-full);
+  border-radius: 12px;
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   color: var(--accent);
   font-size: 11.5px;
   font-weight: 500;
+}
+
+.steering-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.steering-pill > .markdown-body,
+.arena-prompt > .markdown-body {
+  font-size: inherit;
+  color: inherit;
 }
 
 .assistant-card {
@@ -2535,6 +2547,10 @@ pre,
 }
 
 .tool-card-name {
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-weight: 600;
   color: var(--ink-primary);
@@ -2552,10 +2568,24 @@ pre,
   white-space: nowrap;
 }
 
+.tool-card-details {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.tool-card-hint {
+  font-size: 12px;
+  color: var(--turn-inset-muted);
+  overflow-wrap: anywhere;
+}
+
 .tool-card-output {
   margin: 0;
   padding: 8px 10px;
-  border-top: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
   background: var(--bg-code);
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -3382,6 +3412,20 @@ pre,
 
 .arena-turn {
   padding: 7px 16px;
+}
+
+.arena-prompt {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-muted);
+  font-size: 12.5px;
+}
+
+.arena-prompt > .mono {
+  color: var(--ink-muted);
 }
 
 .turn-placeholder {
