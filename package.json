@@ -8,11 +8,14 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "typecheck:extension": "tsc -p extensions/ollie-chrome/tsconfig.json",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "test:frontend": "node --experimental-strip-types --test src/performance.test.mjs src/patches.test.mjs src/composeFormat.test.mjs",
-    "check": "pnpm run typecheck && pnpm run test:frontend && pnpm run build && cargo test --workspace"
+    "test:extension": "node --experimental-strip-types --test extensions/ollie-chrome/tests/*.test.mjs",
+    "build:extension": "node scripts/build-chrome-extension.mjs",
+    "check": "pnpm run typecheck && pnpm run typecheck:extension && pnpm run test:frontend && pnpm run test:extension && pnpm run build && pnpm run build:extension && cargo test --workspace"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",

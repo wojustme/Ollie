@@ -115,12 +115,13 @@ jobs:
             const fs = require("fs");
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
             const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const ext = JSON.parse(fs.readFileSync("extensions/ollie-chrome/manifest.json", "utf8")).version;
             const cargoToml = fs.readFileSync("Cargo.toml", "utf8");
             const m = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
             if (!m) throw new Error("Failed to read [workspace.package].version from Cargo.toml");
             const cargo = m[1];
-            if (pkg !== cargo || pkg !== tauri) {
-              throw new Error(`Version mismatch: package.json=${pkg}, Cargo.toml=${cargo}, tauri.conf.json=${tauri}`);
+            if (pkg !== cargo || pkg !== tauri || pkg !== ext) {
+              throw new Error(`Version mismatch: package.json=${pkg}, Cargo.toml=${cargo}, tauri.conf.json=${tauri}, extensions/ollie-chrome/manifest.json=${ext}`);
             }
             console.log(`Manifest versions match: ${pkg}`);
           '
@@ -131,11 +132,20 @@ jobs:
       - name: Typecheck frontend
         run: pnpm run typecheck
 
+      - name: Typecheck Chrome extension
+        run: pnpm run typecheck:extension
+
       - name: Test frontend
         run: pnpm run test:frontend
 
+      - name: Test Chrome extension
+        run: pnpm run test:extension
+
       - name: Build frontend bundle
         run: pnpm run build
+
+      - name: Build Chrome extension packages
+        run: pnpm run build:extension
 
       - name: Run Rust Clippy
         env:

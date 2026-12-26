@@ -69,7 +69,7 @@ jobs:
         with:
           ref: ${{ steps.resolve.outputs.ref }}
 
-      - name: Verify package.json, Cargo.toml, and tauri.conf.json versions
+      - name: Verify package.json, Cargo.toml, tauri.conf.json, and Chrome extension manifest versions
         id: verify
         shell: bash
         env:
@@ -80,6 +80,7 @@ jobs:
             const fs = require("fs");
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
             const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const ext = JSON.parse(fs.readFileSync("extensions/ollie-chrome/manifest.json", "utf8")).version;
             const cargoToml = fs.readFileSync("Cargo.toml", "utf8");
             const m = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
             if (!m) {
@@ -87,8 +88,8 @@ jobs:
               process.exit(1);
             }
             const cargo = m[1];
-            if (pkg !== cargo || pkg !== tauri) {
-              console.error(`Version mismatch: package.json=${pkg}, Cargo.toml=${cargo}, src-tauri/tauri.conf.json=${tauri}`);
+            if (pkg !== cargo || pkg !== tauri || pkg !== ext) {
+              console.error(`Version mismatch: package.json=${pkg}, Cargo.toml=${cargo}, src-tauri/tauri.conf.json=${tauri}, extensions/ollie-chrome/manifest.json=${ext}`);
               process.exit(1);
             }
             const tag = process.env.TAG || "";
@@ -385,9 +386,110 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-chrome-extension:
+    name: Build Chrome Extension (.zip + .crx)
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v6
+        with:
+          version: '10'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck and test Chrome extension
+        run: pnpm run typecheck:extension && pnpm run test:extension
+
+      - name: Build and verify Chrome extension packages (.zip + .crx)
+        shell: bash
+        env:
+          CHROME_EXTENSION_PEM: ${{ secrets.CHROME_EXTENSION_PEM }}
+        run: |
+          set -euo pipefail
+
+          # Unset blank secret env var so builds without CHROME_EXTENSION_PEM fall back cleanly to an ephemeral key.
+          if [[ -z "${CHROME_EXTENSION_PEM:-}" ]]; then
+            unset CHROME_EXTENSION_PEM
+            echo "No CHROME_EXTENSION_PEM secret configured; packaging CRX3 with an ephemeral RSA-2048 key."
+          else
+            echo "CHROME_EXTENSION_PEM secret detected; packaging signed CRX3."
+          fi
+
+          node scripts/build-chrome-extension.mjs --out-dir release-artifacts --version "$VERSION"
+
+          zip_file="release-artifacts/Ollie_${VERSION}_chrome_extension.zip"
+          crx_file="release-artifacts/Ollie_${VERSION}_chrome_extension.crx"
+
+          if [[ ! -s "$zip_file" ]]; then
+            echo "::error::Missing or empty ZIP archive: $zip_file"
+            exit 1
+          fi
+          if [[ ! -s "$crx_file" ]]; then
+            echo "::error::Missing or empty CRX package: $crx_file"
+            exit 1
+          fi
+
+          unzip -t "$zip_file"
+          zip_entries=$(unzip -Z1 "$zip_file")
+          for entry in "manifest.json" "src/background.js" "src/popup.html"; do
+            if ! grep -Fxq "$entry" <<< "$zip_entries"; then
+              echo "::error::ZIP archive $zip_file is missing expected root entry: $entry"
+              exit 1
+            fi
+          done
+
+          node -e '
+            const fs = require("fs");
+            const buf = fs.readFileSync(process.argv[1]);
+            if (buf.length < 12) {
+              throw new Error(`CRX file too small: ${buf.length} bytes`);
+            }
+            const magic = buf.subarray(0, 4).toString("ascii");
+            const crxVersion = buf.readUInt32LE(4);
+            const headerLen = buf.readUInt32LE(8);
+            if (magic !== "Cr24" || crxVersion !== 3) {
+              throw new Error(`Invalid CRX3 header: magic=${JSON.stringify(magic)}, version=${crxVersion}`);
+            }
+            if (headerLen === 0 || 12 + headerLen + 4 > buf.length) {
+              throw new Error(`Invalid CRX3 header length: ${headerLen} (total size=${buf.length})`);
+            }
+            const zipMagic = buf.readUInt32LE(12 + headerLen);
+            if (zipMagic !== 0x04034b50) {
+              throw new Error(`CRX3 payload does not start with ZIP local file header: 0x${zipMagic.toString(16)}`);
+            }
+            console.log(`Verified CRX3 package: ${process.argv[1]} (magic=${magic}, version=${crxVersion}, headerLen=${headerLen}, size=${buf.length})`);
+          ' "$crx_file"
+
+          ls -lh "$zip_file" "$crx_file"
+
+      - name: Upload Chrome extension artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ollie-desktop-chrome-extension
+          path: release-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
   publish-release:
-    name: Publish GitHub Release (DMG + EXE)
-    needs: [prepare, build-macos, build-windows]
+    name: Publish GitHub Release (DMG + EXE + Chrome Extension)
+    needs: [prepare, build-macos, build-windows, build-chrome-extension]
     if: needs.prepare.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -413,6 +515,8 @@ jobs:
             "Ollie_${VERSION}_macos_aarch64.dmg"
             "Ollie_${VERSION}_macos_x64.dmg"
             "Ollie_${VERSION}_windows_x64-setup.exe"
+            "Ollie_${VERSION}_chrome_extension.zip"
+            "Ollie_${VERSION}_chrome_extension.crx"
           )
 
           for file in "${expected[@]}"; do
@@ -447,11 +551,15 @@ jobs:
           dmg_arm64="Ollie_${VERSION}_macos_aarch64.dmg"
           dmg_x64="Ollie_${VERSION}_macos_x64.dmg"
           exe_win="Ollie_${VERSION}_windows_x64-setup.exe"
+          ext_zip="Ollie_${VERSION}_chrome_extension.zip"
+          ext_crx="Ollie_${VERSION}_chrome_extension.crx"
 
           assets=(
             "$dmg_arm64"
             "$dmg_x64"
             "$exe_win"
+            "$ext_zip"
+            "$ext_crx"
             "SHA256SUMS.txt"
           )
 
@@ -469,7 +577,15 @@ jobs:
           - **macOS 13.5+ (Apple Silicon M 系列)**: [\`${dmg_arm64}\`](${url}/${dmg_arm64})
           - **macOS 13.5+ (Intel x64)**: [\`${dmg_x64}\`](${url}/${dmg_x64})
           - **Windows 11 (x64)**: [\`${exe_win}\`](${url}/${exe_win})
+          - **Chrome Extension (ZIP, recommended / 推荐解压加载)**: [\`${ext_zip}\`](${url}/${ext_zip})
+          - **Chrome Extension (CRX3 / 离线与策略包)**: [\`${ext_crx}\`](${url}/${ext_crx})
           - **Checksums**: [\`SHA256SUMS.txt\`](${url}/SHA256SUMS.txt)
+
+          ### Chrome Extension Installation / Chrome 插件安装
+          1. 下载并解压 [\`${ext_zip}\`](${url}/${ext_zip})（或直接在 Ollie 桌面端「智能体管理 → MCP 与 Browser-Use」点击打开内置目录 \`~/.ollie/browser/chrome-extension\`）。
+          2. 在 Chrome 地址栏访问 \`chrome://extensions\` 并开启右上角 **开发者模式 (Developer mode)**。
+          3. 点击 **加载已解压的扩展程序 (Load unpacked)** 选择插件目录；安装后 Ollie 桌面端运行时会自动建立待命连接。
+          > 提示：\`${ext_crx}\` 为标准 CRX3 安装包，适用于企业组策略分发或离线归档；常规桌面 Chrome 推荐使用 \`.zip\` 解压加载。
           EOF
             sed -i 's/^          //' "$RUNNER_TEMP/release-notes.md"
 

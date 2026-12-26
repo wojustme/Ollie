@@ -1,0 +1,142 @@
+name: Chrome Extension
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'extensions/ollie-chrome/**'
+      - 'scripts/build-chrome-extension.mjs'
+      - 'package.json'
+      - '.github/workflows/chrome-extension.yml'
+  pull_request:
+    paths:
+      - 'extensions/ollie-chrome/**'
+      - 'scripts/build-chrome-extension.mjs'
+      - 'package.json'
+      - '.github/workflows/chrome-extension.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Verify & Package Chrome Extension
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v6
+        with:
+          version: '10'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify manifest version consistency
+        id: verify-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const ext = JSON.parse(fs.readFileSync("extensions/ollie-chrome/manifest.json", "utf8")).version;
+            const cargoToml = fs.readFileSync("Cargo.toml", "utf8");
+            const m = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+            if (!m) {
+              console.error("Failed to read [workspace.package].version from Cargo.toml");
+              process.exit(1);
+            }
+            const cargo = m[1];
+            if (pkg !== cargo || pkg !== tauri || pkg !== ext) {
+              console.error(`Version mismatch: package.json=${pkg}, Cargo.toml=${cargo}, src-tauri/tauri.conf.json=${tauri}, extensions/ollie-chrome/manifest.json=${ext}`);
+              process.exit(1);
+            }
+            process.stdout.write(pkg);
+          ')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Manifest versions match: $version"
+
+      - name: Typecheck Chrome extension
+        run: pnpm run typecheck:extension
+
+      - name: Test Chrome extension
+        run: pnpm run test:extension
+
+      - name: Package Chrome extension (.zip + .crx)
+        run: node scripts/build-chrome-extension.mjs --out-dir release-artifacts
+
+      - name: Verify Chrome extension packages
+        shell: bash
+        env:
+          VERSION: ${{ steps.verify-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          zip_file="release-artifacts/Ollie_${VERSION}_chrome_extension.zip"
+          crx_file="release-artifacts/Ollie_${VERSION}_chrome_extension.crx"
+
+          if [[ ! -s "$zip_file" ]]; then
+            echo "::error::Missing or empty ZIP archive: $zip_file"
+            exit 1
+          fi
+          if [[ ! -s "$crx_file" ]]; then
+            echo "::error::Missing or empty CRX package: $crx_file"
+            exit 1
+          fi
+
+          unzip -t "$zip_file"
+          zip_entries=$(unzip -Z1 "$zip_file")
+          for entry in "manifest.json" "src/background.js" "src/popup.html"; do
+            if ! grep -Fxq "$entry" <<< "$zip_entries"; then
+              echo "::error::ZIP archive $zip_file is missing expected root entry: $entry"
+              exit 1
+            fi
+          done
+
+          node -e '
+            const fs = require("fs");
+            const buf = fs.readFileSync(process.argv[1]);
+            if (buf.length < 12) {
+              throw new Error(`CRX file too small: ${buf.length} bytes`);
+            }
+            const magic = buf.subarray(0, 4).toString("ascii");
+            const crxVersion = buf.readUInt32LE(4);
+            const headerLen = buf.readUInt32LE(8);
+            if (magic !== "Cr24" || crxVersion !== 3) {
+              throw new Error(`Invalid CRX3 header: magic=${JSON.stringify(magic)}, version=${crxVersion}`);
+            }
+            if (headerLen === 0 || 12 + headerLen + 4 > buf.length) {
+              throw new Error(`Invalid CRX3 header length: ${headerLen} (total size=${buf.length})`);
+            }
+            const zipMagic = buf.readUInt32LE(12 + headerLen);
+            if (zipMagic !== 0x04034b50) {
+              throw new Error(`CRX3 payload does not start with ZIP local file header: 0x${zipMagic.toString(16)}`);
+            }
+            console.log(`Verified CRX3 package: ${process.argv[1]} (magic=${magic}, version=${crxVersion}, headerLen=${headerLen}, size=${buf.length})`);
+          ' "$crx_file"
+
+          ls -lh "$zip_file" "$crx_file"
+
+      - name: Upload Chrome extension artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ollie-chrome-extension
+          path: release-artifacts/*
+          if-no-files-found: error
+          retention-days: 14

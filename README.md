@@ -44,14 +44,24 @@ Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebVi
 
 ## 连接当前 Chrome / Connect to current Chrome
 
-1. 在桌面端打开「智能体管理 → MCP 与 Browser-Use」，点击「连接当前 Chrome」。若尚未启用远程调试，在 Chrome 地址栏打开 `chrome://inspect/#remote-debugging`，开启后重新连接。
-2. 在 Chrome 弹窗中确认授权。Ollie 会列出可用网页，直接复用该浏览器的登录状态。选择「起始标签页」即可指定智能体从哪一页开始操作。默认选择列表中的首个普通网页，可能与当前前台标签页不同。
-3. 连接对 Ollie 中启用浏览器工具的智能体生效。智能体也可以访问其他标签页。切换起始页会中断旧的浏览器工具连接，建议在两轮对话之间切换。所选页面关闭后，请重新选页。
-4. 点击「断开连接」即可恢复原有浏览器配置。退出 Ollie 或停用 Browser-Use 也会断开，Chrome 和已打开的标签页会保留。若不再使用远程调试，可在 Chrome 中关闭该选项。
+### 方式一：Ollie Chrome 插件（推荐，自动连接 / Recommended Auto-Connect）
 
-连接后，Ollie 会在选定的起始页或智能体正在操作的普通网页顶部显示提示，标明 **Ollie**、桌面应用的进程 ID（PID）和当前连接或操作状态。断开后提示自动消失。
+Ollie 内置 Manifest V3 **Ollie Browser Bridge** 插件，通过本地 Native Messaging（`com.ollie.browser_bridge`，零本地监听端口）与桌面端建立待命连接，直接复用日常已登录的 Chrome / Edge / Brave / Arc / Chromium 会话：
 
-Chrome 自带的调试提示使用固定文案，Ollie 无法替换。Ollie 在网页内绘制的提示可能被网页隐藏。它只反映 Ollie 自身的状态，其他应用也可能同时连接。
+1. **安装插件**：在 Ollie 桌面端打开「智能体管理 → MCP 与 Browser-Use」，点击 **「打开本地插件目录」** 一键释放并定位至 `~/.ollie/browser/chrome-extension`（Windows 为 `%LOCALAPPDATA%\Ollie\browser\chrome-extension`，桌面端升级时自动同步更新）；也可从 GitHub Release 下载 `Ollie_<version>_chrome_extension.zip` 解压加载（或使用 `Ollie_<version>_chrome_extension.crx` 进行企业策略/离线分发）。
+2. **加载至浏览器**：在 Chrome 地址栏打开 `chrome://extensions`，开启右上角 **开发者模式（Developer mode）**，点击 **加载已解压的扩展程序（Load unpacked）** 并选择上述目录。Ollie 启动时会自动为本机已安装的 Chromium 浏览器注册 Native Messaging 清单，插件加载后无需重启 Ollie 即可自动变为「已连接」。
+3. **`Ollie` 标签组与按需调试**：
+   - 默认在浏览器中自动创建归入蓝色 **`Ollie` 标签组** 的新标签页（不覆盖当前正在阅读的页面），智能体仍可按需列出或切换其他普通标签页；也可在设置下拉框中固定指定起始标签页。
+   - 待命和读取标签列表仅使用 `chrome.tabs`，平时不显示 Chrome 黄色调试横幅；仅在智能体实际操作网页时按需挂载 `chrome.debugger`，并在回合释放或空闲 15 秒后自动卸载隐藏横幅。
+4. **暂停与防误退**：点击「暂停连接」可暂时切回 Ollie 受管独立浏览器（`~/.ollie/browser/profile`）；若已连接的当前浏览器意外断开，Ollie 会明确提示重连，不会静默弹出未登录的独立 Chrome。
+
+### 方式二：`chrome://inspect` 免插件备用连接 / Zero-Extension Remote Debugging Fallback
+
+若不便安装扩展，可在「智能体管理 → MCP 与 Browser-Use」底部展开免插件远程调试入口：
+
+1. 在 Chrome 地址栏打开 `chrome://inspect/#remote-debugging` 开启远程调试，然后点击「连接当前 Chrome」并在 Chrome 弹窗中确认授权。
+2. 选择「起始标签页」指定智能体从哪一页开始操作（默认选择列表中的首个普通网页，切换起始页建议在两轮对话之间进行；所选页面关闭后请重新选页）。
+3. 点击「断开连接」、退出 Ollie 或停用 Browser-Use 均可断开并保留 Chrome 及已打开的标签页；连接期间 Ollie 会在网页顶部绘制包含 **Ollie**、桌面端 PID 与当前状态的提示条（Chrome 自带的调试提示文案无法替换）。
 
 ## Codex 与 Antigravity 协作
 
@@ -68,6 +78,7 @@ Chrome 自带的调试提示使用固定文案，Ollie 无法替换。Ollie 在�
 | **macOS 13.5+ (Apple Silicon)** | `aarch64-apple-darwin` | `Ollie_<version>_macos_aarch64.dmg` |
 | **macOS 13.5+ (Intel)** | `x86_64-apple-darwin` | `Ollie_<version>_macos_x64.dmg` |
 | **Windows 11 (x64)** | `x86_64-pc-windows-msvc` | `Ollie_<version>_windows_x64-setup.exe` |
+| **Chrome Extension (Chromium 116+)** | Manifest V3 | `Ollie_<version>_chrome_extension.zip` / `Ollie_<version>_chrome_extension.crx` |
 
 运行时本地数据目录（可通过 `OLLIE_HOME` 环境变量覆盖）：
 - **macOS**: `~/.ollie`
@@ -104,8 +115,11 @@ pnpm tauri:build
 rustup target add x86_64-apple-darwin
 MACOSX_DEPLOYMENT_TARGET=13.5 pnpm run tauri:build --bundles app --target x86_64-apple-darwin
 
-# 运行全量检查（TypeScript 类型检查 + 前端测试 + Vite 构建 + Rust 全工作区测试）/ Full local check
+# 运行全量检查（前端与插件 TypeScript 类型检查 + 前端与插件测试 + Vite 构建 + Chrome 插件打包 + Rust 全工作区测试）/ Full local check
 pnpm run check
+
+# 单独校验并打包 Chrome 插件（产物输出至 dist/）/ Typecheck, test, and package Chrome extension
+pnpm run typecheck:extension && pnpm run test:extension && pnpm run build:extension
 ```
 
 Rust 侧完整静态检查与测试：
@@ -133,23 +147,27 @@ OLLIE_LIVE_TEST=1 cargo test --locked -p ollie-engine live_tests -- --ignored --
 
 ## 发布流程 / Release Process
 
-Ollie 使用 GitHub Actions（[.github/workflows/release-desktop.yml](.github/workflows/release-desktop.yml)）自动构建并发布三平台原生安装包与 `SHA256SUMS.txt`：
+Ollie 使用 GitHub Actions（[.github/workflows/release-desktop.yml](.github/workflows/release-desktop.yml)）自动构建并发布桌面端原生安装包、Chrome 插件双格式安装包与 `SHA256SUMS.txt`；日常插件改动还会由独立工作流 [.github/workflows/chrome-extension.yml](.github/workflows/chrome-extension.yml) 快速验证并产出预览构建产物：
 
-1. 确保以下三个文件的版本号保持一致 / Ensure version numbers match across all three manifests:
+1. 确保以下四个清单文件的版本号保持一致 / Ensure version numbers match across all four manifests:
    - [package.json](package.json) (`version`)
    - [Cargo.toml](Cargo.toml) (`[workspace.package].version`)
    - [src-tauri/tauri.conf.json](src-tauri/tauri.conf.json) (`version`)
-2. 创建并推送对应标签 / Tag and push the release:
+   - [extensions/ollie-chrome/manifest.json](extensions/ollie-chrome/manifest.json) (`version`)
+2. （可选）配置仓库 Secret `CHROME_EXTENSION_PEM`（原始 PEM 或 Base64 编码的 RSA-2048 私钥）用于生成确定性签名的 `.crx` 安装包；未配置时流水线会自动使用临时 RSA-2048 密钥完成合法 CRX3 封装。
+3. 创建并推送对应标签 / Tag and push the release:
    ```bash
    tag="v$(node -p 'require("./package.json").version')"
    git tag "$tag"
    git push origin "$tag"
    ```
-3. `Release Desktop` 工作流会自动校验版本号一致性，并在原生 Runner 上并行产出：
+4. `Release Desktop` 工作流会自动校验全部四个清单及标签版本号一致性，并在原生 Runner 上并行产出：
    - `Ollie_<version>_macos_aarch64.dmg`（`macos-15-intel`，交叉编译，支持 Apple 签名/公证 Secrets，未配置时自动使用 ad-hoc `-` 签名）
    - `Ollie_<version>_macos_x64.dmg`（`macos-15-intel`，原生编译）
    - `Ollie_<version>_windows_x64-setup.exe`（`windows-latest`，NSIS 安装包）
-   - `SHA256SUMS.txt` 并自动发布至对应 GitHub Release。
+   - `Ollie_<version>_chrome_extension.zip`（`ubuntu-latest`，Manifest V3 解压加载包，推荐）
+   - `Ollie_<version>_chrome_extension.crx`（`ubuntu-latest`，CRX3 签名包，支持可选 `CHROME_EXTENSION_PEM` Secret）
+   - `SHA256SUMS.txt` 并自动发布至对应 GitHub Release（附带 Chrome 插件安装步骤）。
 
 ---
 
