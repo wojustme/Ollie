@@ -85,9 +85,20 @@ interface TurnListProps {
   footer?: React.ReactNode;
   navigate?: boolean;
   targetSeq?: number | null;
+  onAtBottomChange?: (atBottom: boolean) => void;
+  scrollToBottomSignal?: number;
 }
 
-export function TurnList({ threadId, turns, renderTurn, footer, navigate, targetSeq }: TurnListProps) {
+export function TurnList({
+  threadId,
+  turns,
+  renderTurn,
+  footer,
+  navigate,
+  targetSeq,
+  onAtBottomChange,
+  scrollToBottomSignal,
+}: TurnListProps) {
   const { locale, t } = useI18n();
   const list = useRef<VirtuosoHandle>(null);
   const railVirtuoso = useRef<VirtuosoHandle>(null);
@@ -224,6 +235,16 @@ export function TurnList({ threadId, turns, renderTurn, footer, navigate, target
   useLayoutEffect(() => {
     if (navigate && !atBottom) scheduleVisibleSync();
   }, [navigate, atBottom, scheduleVisibleSync]);
+
+  useEffect(() => {
+    onAtBottomChange?.(atBottom);
+  }, [atBottom, onAtBottomChange]);
+
+  useEffect(() => {
+    if (!scrollToBottomSignal || count === 0) return;
+    list.current?.scrollToIndex({ index: "LAST", align: "end" });
+    scrollTickIntoView(count);
+  }, [scrollToBottomSignal, count, scrollTickIntoView]);
 
   // Keep active tick scrolled into view while browsing conversation normally
   useEffect(() => {

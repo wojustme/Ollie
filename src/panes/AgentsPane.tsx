@@ -167,7 +167,11 @@ interface AgentListEntry {
   customConfig?: CustomAgentConfig;
 }
 
-export const AgentsPane: React.FC = () => {
+export interface AgentsPaneProps {
+  embeddedMode?: "cli" | "mcp";
+}
+
+export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
   const { t } = useI18n();
   const doctorItems = useStoreSelector((s) => s.doctorItems);
   const doctorLoading = useStoreSelector((s) => s.doctorLoading);
@@ -180,7 +184,11 @@ export const AgentsPane: React.FC = () => {
   const accounts = useStoreSelector((s) => s.accounts);
   const settings = useStoreSelector((s) => s.settings);
 
-  const [paneMode, setPaneMode] = useState<PaneMode>("cli");
+  const [internalPaneMode, setInternalPaneMode] = useState<PaneMode>(
+    embeddedMode ?? "cli"
+  );
+  const paneMode: PaneMode = embeddedMode ?? internalPaneMode;
+  const isEmbedded = embeddedMode !== undefined;
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string>(
     settings.defaultAgentId || "codex"
@@ -909,45 +917,57 @@ export const AgentsPane: React.FC = () => {
   };
 
   return (
-    <div className="agents-pane">
+    <div className={`agents-pane${isEmbedded ? " agents-pane-embedded" : ""}`}>
       {/* Top Toolbar */}
       <div className="agents-pane-toolbar">
         <div className="agents-toolbar-left">
           <div className="agents-title-wrap">
-            <Bot size={17} style={{ color: "var(--accent)" }} />
-            <h2 className="agents-pane-title">{t("agentsManageTitle")}</h2>
+            {isEmbedded && paneMode === "mcp" ? (
+              <Plug size={16} style={{ color: "var(--accent)" }} />
+            ) : (
+              <Bot size={17} style={{ color: "var(--accent)" }} />
+            )}
+            <h2 className="agents-pane-title">
+              {isEmbedded
+                ? paneMode === "mcp"
+                  ? t("agentsModeMcp")
+                  : t("agentsModeCli")
+                : t("agentsManageTitle")}
+            </h2>
           </div>
 
-          <div
-            className="agents-mode-tabs"
-            role="tablist"
-            aria-label={t("agentsManageTitle")}
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={paneMode === "cli"}
-              className={`agents-mode-tab${paneMode === "cli" ? " active" : ""}`}
-              onClick={() => setPaneMode("cli")}
+          {!isEmbedded && (
+            <div
+              className="agents-mode-tabs"
+              role="tablist"
+              aria-label={t("agentsManageTitle")}
             >
-              <Bot size={13} />
-              <span>{t("agentsModeCli")}</span>
-              <span className="tab-count">
-                {isDetecting ? "…" : `${installedCount}/${entries.length}`}
-              </span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={paneMode === "mcp"}
-              className={`agents-mode-tab${paneMode === "mcp" ? " active" : ""}`}
-              onClick={() => setPaneMode("mcp")}
-            >
-              <Plug size={13} />
-              <span>{t("agentsModeMcp")}</span>
-              <span className="tab-count">{activeMcpTotalCount}</span>
-            </button>
-          </div>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={paneMode === "cli"}
+                className={`agents-mode-tab${paneMode === "cli" ? " active" : ""}`}
+                onClick={() => setInternalPaneMode("cli")}
+              >
+                <Bot size={13} />
+                <span>{t("agentsModeCli")}</span>
+                <span className="tab-count">
+                  {isDetecting ? "…" : `${installedCount}/${entries.length}`}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={paneMode === "mcp"}
+                className={`agents-mode-tab${paneMode === "mcp" ? " active" : ""}`}
+                onClick={() => setInternalPaneMode("mcp")}
+              >
+                <Plug size={13} />
+                <span>{t("agentsModeMcp")}</span>
+                <span className="tab-count">{activeMcpTotalCount}</span>
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="agents-toolbar-right">

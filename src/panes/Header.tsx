@@ -5,6 +5,7 @@ import {
   FileDiff,
   ShieldCheck,
   Swords,
+  SlidersHorizontal,
   Code2,
   Folder,
   FolderOpen,
@@ -13,6 +14,8 @@ import {
   Moon,
   ChevronDown,
   Check,
+  PanelLeftOpen,
+  ArrowLeft,
 } from "lucide-react";
 import { useI18n } from "../i18n";
 import { SshStatusMenu, useSshOnline } from "../components/SshStatus";
@@ -21,9 +24,10 @@ import {
   pushToast,
   storeActions,
   useStoreSelector,
-  type ActiveTab,
 } from "../ipc/store";
 import type { KeepAwakeMode } from "../ipc/types";
+
+const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
 
 export const Header: React.FC = () => {
   const { t, locale } = useI18n();
@@ -32,9 +36,9 @@ export const Header: React.FC = () => {
   const threads = useStoreSelector((s) => s.threads);
   const projects = useStoreSelector((s) => s.projects);
   const activeTab = useStoreSelector((s) => s.activeTab);
-  const pendingApprovalCount = useStoreSelector(
-    (s) => s.pendingApprovals.length + s.pendingQuestions.length
-  );
+  const settingsSection = useStoreSelector((s) => s.settingsSection);
+  const sidebarCollapsed = useStoreSelector((s) => s.sidebarCollapsed);
+  const diffDrawerOpen = useStoreSelector((s) => s.diffDrawerOpen);
   const diffCount = useStoreSelector((s) =>
     s.activeThreadId ? s.diffCountByThread[s.activeThreadId] ?? 0 : 0
   );
@@ -44,10 +48,11 @@ export const Header: React.FC = () => {
 
   const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
   const activeDraft = thread ? null : draftThread;
+  const isThreadView = activeTab === "chat" || activeTab === "diff";
   const isDirectChat =
     (!!thread && thread.projectId === null) ||
     (!!activeDraft && activeDraft.projectId === null);
-  const hideDiffTab = isDirectChat || !!activeDraft;
+  const hideDiff = isDirectChat || !!activeDraft || !thread;
   const projectId = thread?.projectId ?? activeDraft?.projectId ?? null;
   const project = projectId
     ? projects.find((p) => p.projectId === projectId) ?? null
@@ -60,7 +65,7 @@ export const Header: React.FC = () => {
 
   useEffect(() => {
     setEditingTitle(false);
-  }, [activeThreadId]);
+  }, [activeThreadId, activeTab]);
 
   useEffect(() => {
     if (!ideMenuOpen) return;
@@ -74,7 +79,10 @@ export const Header: React.FC = () => {
   }, [ideMenuOpen]);
 
   const online = useSshOnline(project?.ssh);
-  const workspacePath = project?.ssh ? null : thread?.worktreePath ?? project?.repoRootPath ?? null;
+  const workspacePath =
+    !isThreadView || project?.ssh
+      ? null
+      : thread?.worktreePath ?? project?.repoRootPath ?? null;
 
   const commitTitle = () => {
     setEditingTitle(false);
@@ -136,211 +144,265 @@ export const Header: React.FC = () => {
         ? t("keepAwakeOff")
         : t("keepAwakeAuto");
 
-  const tabs: {
-    id: ActiveTab;
-    label: string;
-    icon: React.ReactNode;
-    count?: number;
-    warn?: boolean;
-  }[] = [
-    { id: "chat", label: t("tabChat"), icon: <MessageSquare size={13} /> },
-    ...(!hideDiffTab
-      ? [
-          {
-            id: "diff" as const,
-            label: t("tabDiff"),
-            icon: <FileDiff size={13} />,
-            count: online && diffCount > 0 ? diffCount : undefined,
-          },
-        ]
-      : []),
-    {
-      id: "approvals",
-      label: t("tabApprovals"),
-      icon: <ShieldCheck size={13} />,
-      count: pendingApprovalCount > 0 ? pendingApprovalCount : undefined,
-      warn: pendingApprovalCount > 0,
-    },
-    { id: "arena", label: t("tabArena"), icon: <Swords size={13} /> },
-  ];
+  const settingsSectionLabel =
+    settingsSection === "agents"
+      ? t("agentsModeCli")
+      : settingsSection === "mcp"
+        ? t("agentsModeMcp")
+        : settingsSection === "shortcuts"
+          ? locale === "zh-CN"
+            ? "快捷键"
+            : "Shortcuts"
+          : null;
+
+  const globalViewMeta =
+    activeTab === "approvals"
+      ? { icon: <ShieldCheck size={15} style={{ color: "var(--accent)" }} />, title: t("tabApprovals") }
+      : activeTab === "arena"
+        ? { icon: <Swords size={15} style={{ color: "var(--accent)" }} />, title: t("arenaTitle") }
+        : activeTab === "settings" || activeTab === "agents"
+          ? {
+              icon: <SlidersHorizontal size={15} style={{ color: "var(--accent)" }} />,
+              title:
+                activeTab === "agents"
+                  ? `${t("settingsTitle")} · ${t("agentsModeCli")}`
+                  : settingsSectionLabel
+                    ? `${t("settingsTitle")} · ${settingsSectionLabel}`
+                    : t("settingsTitle"),
+            }
+          : null;
+
+  const isDiffActive = activeTab === "diff" || diffDrawerOpen;
 
   return (
-    <header className="top-header">
-      <div className="header-left">
-        {project?.ssh && (
-          <SshStatusMenu key={thread?.threadId ?? project.projectId} project={project} path={thread?.worktreePath} />
+    <header
+      className={`top-header${sidebarCollapsed ? " has-collapsed-sidebar" : ""}`}
+      data-tauri-drag-region
+    >
+      <div className="header-left" data-tauri-drag-region>
+        {sidebarCollapsed && (
+          <button
+            type="button"
+            className="icon-btn header-sidebar-expand"
+            title={`${t("expandSidebar")} (${isMac ? "⌘B" : "Ctrl+B"})`}
+            aria-label={t("expandSidebar")}
+            onClick={() => storeActions.toggleSidebar(false)}
+          >
+            <PanelLeftOpen size={15} />
+          </button>
         )}
-        {thread ? (
-          <>
-            {editingTitle ? (
-              <input
-                type="text"
-                className="input header-title-input"
-                value={titleDraft}
-                autoFocus
-                onChange={(e) => setTitleDraft(e.target.value)}
-                onBlur={commitTitle}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") commitTitle();
-                  if (e.key === "Escape") setEditingTitle(false);
-                }}
-              />
-            ) : (
+
+        {globalViewMeta ? (
+          <div className="header-global-title" data-tauri-drag-region>
+            {(thread || activeDraft) && (
               <button
                 type="button"
-                className="header-title-btn"
-                title={t("renameThreadHint")}
-                onClick={() => {
-                  setTitleDraft(thread.title);
-                  setEditingTitle(true);
-                }}
+                className="btn btn-ghost btn-sm header-back-btn"
+                onClick={() => storeActions.setActiveTab("chat")}
+                title={t("backToChat")}
               >
-                {thread.title}
+                <ArrowLeft size={13} />
+                <span>{t("chatViewLabel")}</span>
               </button>
             )}
-
-            {isDirectChat ? (
-              <span className="branch-pill direct-chat-pill" title={t("directChatHint")}>
-                <MessageSquare size={11} />
-                <span>{t("directChat")}</span>
-              </span>
-            ) : (
-              thread.worktreeBranch && (
-                <span className="branch-pill" title={thread.worktreePath ?? ""}>
-                  <GitBranch size={11} />
-                  <span>{thread.worktreeBranch}</span>
-                </span>
-              )
-            )}
-          </>
-        ) : activeDraft ? (
-          <>
-            <span className="header-title-static">
-              {activeDraft.projectId === null
-                ? t("draftDirectTitle")
-                : t("draftProjectTitle")}
+            <span className="header-global-heading">
+              {globalViewMeta.icon}
+              <span>{globalViewMeta.title}</span>
             </span>
-
-            {activeDraft.projectId === null ? (
-              <span className="branch-pill direct-chat-pill" title={t("directChatHint")}>
-                <MessageSquare size={11} />
-                <span>{t("directChat")}</span>
-              </span>
-            ) : (
-              project && (
-                <span className="branch-pill draft-project-pill" title={project.repoRootPath}>
-                  <Folder size={11} />
-                  <span>{project.name}</span>
-                </span>
-              )
-            )}
-          </>
+          </div>
         ) : (
-          <span style={{ fontWeight: 650, color: "var(--ink-secondary)" }}>
-            {t("appTitle")}
-          </span>
+          <>
+            {project?.ssh && (
+              <SshStatusMenu
+                key={thread?.threadId ?? project.projectId}
+                project={project}
+                path={thread?.worktreePath}
+              />
+            )}
+            {thread ? (
+              <>
+                {editingTitle ? (
+                  <input
+                    type="text"
+                    className="input header-title-input"
+                    value={titleDraft}
+                    autoFocus
+                    onChange={(e) => setTitleDraft(e.target.value)}
+                    onBlur={commitTitle}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") commitTitle();
+                      if (e.key === "Escape") setEditingTitle(false);
+                    }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="header-title-btn"
+                    title={t("renameThreadHint")}
+                    onClick={() => {
+                      setTitleDraft(thread.title);
+                      setEditingTitle(true);
+                    }}
+                  >
+                    {thread.title}
+                  </button>
+                )}
+
+                {isDirectChat ? (
+                  <span
+                    className="branch-pill direct-chat-pill"
+                    title={t("directChatHint")}
+                  >
+                    <MessageSquare size={11} />
+                    <span>{t("directChat")}</span>
+                  </span>
+                ) : (
+                  thread.worktreeBranch && (
+                    <span className="branch-pill" title={thread.worktreePath ?? ""}>
+                      <GitBranch size={11} />
+                      <span>{thread.worktreeBranch}</span>
+                    </span>
+                  )
+                )}
+              </>
+            ) : activeDraft ? (
+              <>
+                <span className="header-title-static">
+                  {activeDraft.projectId === null
+                    ? t("draftDirectTitle")
+                    : t("draftProjectTitle")}
+                </span>
+
+                {activeDraft.projectId === null ? (
+                  <span
+                    className="branch-pill direct-chat-pill"
+                    title={t("directChatHint")}
+                  >
+                    <MessageSquare size={11} />
+                    <span>{t("directChat")}</span>
+                  </span>
+                ) : (
+                  project && (
+                    <span
+                      className="branch-pill draft-project-pill"
+                      title={project.repoRootPath}
+                    >
+                      <Folder size={11} />
+                      <span>{project.name}</span>
+                    </span>
+                  )
+                )}
+              </>
+            ) : null}
+          </>
         )}
       </div>
 
-      <nav className="header-tabs" aria-label="Workspace Views">
-        {tabs.filter((tab) => !project?.ssh || tab.id !== "arena").map((tab) => (
+      <div className="header-right">
+        {isThreadView && !hideDiff && (
           <button
-            key={tab.id}
             type="button"
-            title={tab.label}
-            className={`header-tab${activeTab === tab.id ? " active" : ""}`}
-            onClick={() => storeActions.setActiveTab(tab.id)}
+            className={`btn btn-sm header-diff-btn${isDiffActive ? " is-active" : ""}`}
+            title={`${t("splitDiffToggle")} (${isMac ? "⌘D" : "Ctrl+D"})`}
+            onClick={() => {
+              if (activeTab === "diff") {
+                storeActions.setActiveTab("chat");
+              } else {
+                storeActions.toggleDiffDrawer();
+              }
+            }}
           >
-            {tab.icon}
-            <span className="header-tab-label">{tab.label}</span>
-            {tab.count !== undefined && (
-              <span className={`tab-count${tab.warn ? " warn" : ""}`}>
-                {tab.count}
-              </span>
+            <FileDiff size={13} />
+            <span className="header-diff-label">{t("tabDiff")}</span>
+            {online && diffCount > 0 && (
+              <span className="tab-count">{diffCount}</span>
             )}
           </button>
-        ))}
-      </nav>
+        )}
 
-      <div className="header-right">
-        {!project?.ssh && <>
-        {/* External IDE Split Dropdown */}
-        <div className="dropdown-wrap" ref={ideWrapRef}>
-          <div className="btn-split-group">
-            <button
-              type="button"
-              className="btn btn-sm btn-split-main"
-              disabled={!workspacePath}
-              title={t("openInIde")}
-              onClick={() => void handleOpenIde()}
-            >
-              <Code2 size={13} />
-            </button>
-            <button
-              type="button"
-              className={`btn btn-sm btn-split-caret${ideMenuOpen ? " open" : ""}`}
-              disabled={!workspacePath}
-              onClick={() => setIdeMenuOpen((v) => !v)}
-              aria-label="Choose IDE"
-              aria-expanded={ideMenuOpen}
-            >
-              <ChevronDown size={12} />
-            </button>
-          </div>
-          {ideMenuOpen && (
-            <div className="dropdown-menu">
-              {availableIdes.map((ide) => (
+        {isThreadView && !project?.ssh && workspacePath && (
+          <>
+            {/* External IDE Split Dropdown */}
+            <div className="dropdown-wrap" ref={ideWrapRef}>
+              <div className="btn-split-group">
                 <button
-                  key={ide.id}
                   type="button"
-                  className={`dropdown-item${ide.id === settings.preferredIde ? " active" : ""}`}
-                  disabled={!ide.installed}
-                  onClick={() => void handleOpenIde(ide.id)}
+                  className="btn btn-sm btn-split-main"
+                  title={t("openInIde")}
+                  onClick={() => void handleOpenIde()}
                 >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-                    <span
-                      className="ui-select-dot"
-                      style={{
-                        background: ide.installed
-                          ? "var(--status-ok)"
-                          : "var(--border-strong)",
-                      }}
-                    />
-                    <span>{ide.name}</span>
-                  </span>
-                  {ide.id === settings.preferredIde && (
-                    <Check size={13} style={{ color: "var(--accent)" }} />
-                  )}
+                  <Code2 size={13} />
                 </button>
-              ))}
-              <div className="dropdown-divider" />
-              <button
-                type="button"
-                className="dropdown-item"
-                onClick={() => {
-                  setIdeMenuOpen(false);
-                  void handleRevealFolder();
-                }}
-              >
-                <span>{t("revealInFolder")}</span>
-                <FolderOpen size={13} style={{ color: "var(--ink-muted)" }} />
-              </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm btn-split-caret${ideMenuOpen ? " open" : ""}`}
+                  onClick={() => setIdeMenuOpen((v) => !v)}
+                  aria-label="Choose IDE"
+                  aria-expanded={ideMenuOpen}
+                >
+                  <ChevronDown size={12} />
+                </button>
+              </div>
+              {ideMenuOpen && (
+                <div className="dropdown-menu">
+                  {availableIdes.map((ide) => (
+                    <button
+                      key={ide.id}
+                      type="button"
+                      className={`dropdown-item${ide.id === settings.preferredIde ? " active" : ""}`}
+                      disabled={!ide.installed}
+                      onClick={() => void handleOpenIde(ide.id)}
+                    >
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 7,
+                        }}
+                      >
+                        <span
+                          className="ui-select-dot"
+                          style={{
+                            background: ide.installed
+                              ? "var(--status-ok)"
+                              : "var(--border-strong)",
+                          }}
+                        />
+                        <span>{ide.name}</span>
+                      </span>
+                      {ide.id === settings.preferredIde && (
+                        <Check size={13} style={{ color: "var(--accent)" }} />
+                      )}
+                    </button>
+                  ))}
+                  <div className="dropdown-divider" />
+                  <button
+                    type="button"
+                    className="dropdown-item"
+                    onClick={() => {
+                      setIdeMenuOpen(false);
+                      void handleRevealFolder();
+                    }}
+                  >
+                    <span>{t("revealInFolder")}</span>
+                    <FolderOpen size={13} style={{ color: "var(--ink-muted)" }} />
+                  </button>
+                </div>
+              )}
             </div>
-          )}
-        </div>
 
-        {/* Reveal in File Manager */}
-        <button
-          type="button"
-          className="icon-btn"
-          disabled={!workspacePath}
-          title={t("revealInFolder")}
-          onClick={() => void handleRevealFolder()}
-        >
-          <FolderOpen size={15} />
-        </button>
+            {/* Reveal in File Manager */}
+            <button
+              type="button"
+              className="icon-btn"
+              title={t("revealInFolder")}
+              onClick={() => void handleRevealFolder()}
+            >
+              <FolderOpen size={15} />
+            </button>
+          </>
+        )}
 
-        </>}
         {/* Keep Awake Tri-State Toggle */}
         <button
           type="button"

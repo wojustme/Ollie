@@ -1,4 +1,5 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Plus,
   FolderPlus,
@@ -15,15 +16,32 @@ import {
   Bot,
   SlidersHorizontal,
   Server,
+  ShieldCheck,
+  Swords,
+  PanelLeftClose,
+  Pencil,
+  Code2,
+  Copy,
+  X,
 } from "lucide-react";
-import { formatRelativeTime, formatTokens, useI18n } from "../i18n";
-import { storeActions, useStoreSelector } from "../ipc/store";
+import { formatRelativeTime, useI18n } from "../i18n";
+import * as cmd from "../ipc/commands";
+import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import { sshLabel } from "../ipc/ssh";
 import type { ThreadRecord } from "../ipc/types";
 import { AgentIcon } from "../components/AgentBadge";
 import { getAgentMeta } from "../utils/agents";
 
 const sidebarWidth = (width: number) => Math.max(220, Math.min(420, Math.round(width)));
+const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
+
+type SidebarStatusFilter = "all" | "running" | "pending";
+
+interface ContextMenuState {
+  thread: ThreadRecord;
+  x: number;
+  y: number;
+}
 
 export const Sidebar: React.FC = () => {
   const { t, locale } = useI18n();
@@ -35,16 +53,21 @@ export const Sidebar: React.FC = () => {
   const pendingApprovals = useStoreSelector((s) => s.pendingApprovals);
   const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
   const preparingThreads = useStoreSelector((s) => s.preparingThreads);
+  const diffCountByThread = useStoreSelector((s) => s.diffCountByThread);
   const savedWidth = useStoreSelector((s) => s.settings.sidebarWidth);
+  const preferredIde = useStoreSelector((s) => s.settings.preferredIde);
+  const collapsed = useStoreSelector((s) => s.sidebarCollapsed);
   const isPreviewMode = useStoreSelector((s) => s.isPreviewMode);
   const activeTab = useStoreSelector((s) => s.activeTab);
+  const settingsSection = useStoreSelector((s) => s.settingsSection);
   const doctorItems = useStoreSelector((s) => s.doctorItems);
   const readyAgentsCount = useMemo(
     () => doctorItems.filter((d) => d.installed).length,
     [doctorItems]
   );
+  const totalPendingGates = pendingApprovals.length + pendingQuestions.length;
 
-  const width = sidebarWidth(savedWidth || 280);
+  const width = sidebarWidth(savedWidth || 272);
   const sidebar = useRef<HTMLElement>(null);
   const drag = useRef<{ pointerId: number; offset: number } | null>(null);
   const [directCollapsed, setDirectCollapsed] = useState(false);
@@ -52,6 +75,12 @@ export const Sidebar: React.FC = () => {
     Record<string, boolean>
   >({});
   const [showArchived, setShowArchived] = useState(false);
+  const [filterQuery, setFilterQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<SidebarStatusFilter>("all");
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
   const pendingCountByThread = useMemo(() => {
     const map: Record<string, number> = {};
@@ -64,19 +93,93 @@ export const Sidebar: React.FC = () => {
     return map;
   }, [pendingApprovals, pendingQuestions]);
 
-  const { directThreads, activeByProject, archivedThreads } = useMemo(() => {
+  const projectById = useMemo(
+    () => new Map(projects.map((p) => [p.projectId, p])),
+    [projects]
+  );
+
+  // Dismiss context menu on outside click, scroll, resize, or Escape
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (contextMenuRef.current?.contains(ev.target as Node)) return;
+      setContextMenu(null);
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        setContextMenu(null);
+      }
+    };
+    const close = () => setContextMenu(null);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", close);
+    window.addEventListener("blur", close);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("blur", close);
+    };
+  }, [contextMenu]);
+
+  const runningCount = useMemo(
+    () =>
+      threads.filter(
+        (th) => !th.archived && (th.status === "running" || Boolean(preparingThreads[th.threadId]))
+      ).length,
+    [threads, preparingThreads]
+  );
+
+  const pendingThreadCount = useMemo(
+    () =>
+      threads.filter(
+        (th) =>
+          !th.archived &&
+          ((pendingCountByThread[th.threadId] ?? 0) > 0 ||
+            th.status === "awaiting_approval" ||
+            th.status === "awaiting_question")
+      ).length,
+    [threads, pendingCountByThread]
+  );
+
+  const queryNorm = filterQuery.trim().toLowerCase();
+  const isFiltering = Boolean(queryNorm) || statusFilter !== "all";
+
+  const { directThreads, activeByProject, archivedThreads, totalMatched } = useMemo(() => {
     const direct: ThreadRecord[] = [];
     const byProj: Record<string, ThreadRecord[]> = {};
     const archived: ThreadRecord[] = [];
+    let matched = 0;
+
     for (const th of threads) {
+      const gateCount = pendingCountByThread[th.threadId] ?? 0;
+      const isRunning = th.status === "running" || Boolean(preparingThreads[th.threadId]);
+      const isPending =
+        gateCount > 0 ||
+        th.status === "awaiting_approval" ||
+        th.status === "awaiting_question";
+
+      if (statusFilter === "running" && !isRunning) continue;
+      if (statusFilter === "pending" && !isPending) continue;
+
+      if (queryNorm) {
+        const projName = th.projectId ? (projectById.get(th.projectId)?.name ?? "") : "";
+        const hay = `${th.title} ${projName} ${th.worktreeBranch ?? ""}`.toLowerCase();
+        if (!hay.includes(queryNorm)) continue;
+      }
+
       if (th.archived) {
         archived.push(th);
       } else if (th.projectId === null) {
         direct.push(th);
+        matched++;
       } else {
         const list = byProj[th.projectId] ?? [];
         list.push(th);
         byProj[th.projectId] = list;
+        matched++;
       }
     }
     const sortThreads = (a: ThreadRecord, b: ThreadRecord) => {
@@ -88,8 +191,15 @@ export const Sidebar: React.FC = () => {
       byProj[key]!.sort(sortThreads);
     }
     archived.sort(sortThreads);
-    return { directThreads: direct, activeByProject: byProj, archivedThreads: archived };
-  }, [threads]);
+    return {
+      directThreads: direct,
+      activeByProject: byProj,
+      archivedThreads: archived,
+      totalMatched: matched + archived.length,
+    };
+  }, [threads, pendingCountByThread, preparingThreads, statusFilter, queryNorm, projectById]);
+
+  if (collapsed) return null;
 
   const handlePointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (drag.current || ev.button !== 0 || !ev.isPrimary) return;
@@ -98,8 +208,6 @@ export const Sidebar: React.FC = () => {
     drag.current = { pointerId: ev.pointerId, offset: width - ev.clientX };
   };
 
-  // Resize the pane directly without rendering the whole thread list on every
-  // pointer move. The release position is authoritative, even on a quick drag.
   const resize = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (drag.current?.pointerId !== ev.pointerId || !sidebar.current) return;
     const next = sidebarWidth(ev.clientX + drag.current.offset);
@@ -128,22 +236,67 @@ export const Sidebar: React.FC = () => {
     storeActions.startDraftThread(projectId);
   };
 
-  const isDirectDraftActive = !!draftThread && draftThread.projectId === null;
+  const requestDeleteThread = (thread: ThreadRecord) => {
+    if (thread.projectId && projectById.get(thread.projectId)?.ssh) {
+      storeActions.openModal({ type: "ssh-delete-thread", threadId: thread.threadId });
+    } else {
+      storeActions.openModal({ type: "delete-thread", threadId: thread.threadId });
+    }
+  };
+
+  const startInlineRename = (thread: ThreadRecord) => {
+    setRenamingThreadId(thread.threadId);
+    setRenameDraft(thread.title);
+  };
+
+  const commitInlineRename = (thread: ThreadRecord) => {
+    setRenamingThreadId(null);
+    const trimmed = renameDraft.trim();
+    if (trimmed && trimmed !== thread.title) {
+      void storeActions.updateThread({
+        threadId: thread.threadId,
+        title: trimmed,
+      });
+    }
+  };
+
+  const openThreadContextMenu = (ev: React.MouseEvent, thread: ThreadRecord) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const menuW = 204;
+    const menuH = 228;
+    const x = Math.max(8, Math.min(ev.clientX, window.innerWidth - menuW - 8));
+    const y = Math.max(8, Math.min(ev.clientY, window.innerHeight - menuH - 8));
+    setContextMenu({ thread, x, y });
+  };
+
+  const isDirectDraftActive =
+    !!draftThread &&
+    draftThread.projectId === null &&
+    (activeTab === "chat" || activeTab === "diff");
 
   const renderThreadRow = (thread: ThreadRecord) => {
-    const isActive = thread.threadId === activeThreadId;
+    const isActive =
+      thread.threadId === activeThreadId &&
+      (activeTab === "chat" || activeTab === "diff");
     const gateCount = pendingCountByThread[thread.threadId] ?? 0;
-    const totalTokens = thread.totalInputTokens + thread.totalOutputTokens;
+    const diffCount =
+      thread.projectId !== null ? (diffCountByThread[thread.threadId] ?? 0) : 0;
     const preparing = preparingThreads[thread.threadId];
+    const isRenaming = renamingThreadId === thread.threadId;
 
     return (
       <div
         key={thread.threadId}
         className={`thread-item${isActive ? " active" : ""}`}
-        onClick={() => storeActions.selectThread(thread.threadId, { tab: "chat" })}
+        onClick={() => {
+          if (!isRenaming) storeActions.selectThread(thread.threadId, { tab: "chat" });
+        }}
+        onContextMenu={(ev) => openThreadContextMenu(ev, thread)}
         role="button"
         tabIndex={0}
         onKeyDown={(e) => {
+          if (isRenaming) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             storeActions.selectThread(thread.threadId, { tab: "chat" });
@@ -162,9 +315,14 @@ export const Sidebar: React.FC = () => {
             {preparing && thread.status !== "running" && (
               <span
                 className="status-dot awaiting"
-                title={preparing.kind === "review"
-                  ? t("reviewQueued", { agent: getAgentMeta(preparing.agentId).name, seq: preparing.turnSeq })
-                  : t("preparingTurn")}
+                title={
+                  preparing.kind === "review"
+                    ? t("reviewQueued", {
+                        agent: getAgentMeta(preparing.agentId).name,
+                        seq: preparing.turnSeq,
+                      })
+                    : t("preparingTurn")
+                }
               />
             )}
             {(gateCount > 0 ||
@@ -173,19 +331,35 @@ export const Sidebar: React.FC = () => {
               <span className="status-dot awaiting" title={t("tabApprovals")} />
             )}
             {thread.status === "error" && <span className="status-dot error" />}
-            <span className="thread-item-title" title={thread.title}>{thread.title}</span>
-            {thread.pinned && (
-              <Pin
-                size={11}
-                style={{ color: "var(--accent)", flexShrink: 0 }}
+            {isRenaming ? (
+              <input
+                type="text"
+                className="input thread-inline-rename"
+                value={renameDraft}
+                autoFocus
+                onClick={(ev) => ev.stopPropagation()}
+                onChange={(ev) => setRenameDraft(ev.target.value)}
+                onBlur={() => commitInlineRename(thread)}
+                onKeyDown={(ev) => {
+                  ev.stopPropagation();
+                  if (ev.key === "Enter") commitInlineRename(thread);
+                  if (ev.key === "Escape") setRenamingThreadId(null);
+                }}
               />
+            ) : (
+              <span className="thread-item-title" title={thread.title}>
+                {thread.title}
+              </span>
+            )}
+            {thread.pinned && !isRenaming && (
+              <Pin size={11} style={{ color: "var(--accent)", flexShrink: 0 }} />
             )}
           </div>
 
           <div className="thread-item-meta">
             <span>{formatRelativeTime(thread.updatedAt, locale)}</span>
-            {totalTokens > 0 && (
-              <span className="mono">{formatTokens(totalTokens)} tok</span>
+            {diffCount > 0 && (
+              <span className="sidebar-diff-pill mono">Δ{diffCount}</span>
             )}
             {gateCount > 0 && (
               <span className="badge badge-warn" style={{ padding: "0 5px", fontSize: 10 }}>
@@ -195,315 +369,579 @@ export const Sidebar: React.FC = () => {
           </div>
         </div>
 
-        <div
-          className="thread-item-actions"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            className="icon-btn icon-btn-sm"
-            title={thread.pinned ? t("unpinThread") : t("pinThread")}
-            onClick={() =>
-              void storeActions.updateThread({
-                threadId: thread.threadId,
-                pinned: !thread.pinned,
-              })
-            }
+        {!isRenaming && (
+          <div
+            className="thread-item-actions"
+            onClick={(e) => e.stopPropagation()}
           >
-            <Pin size={12} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn icon-btn-sm"
-            title={thread.archived ? t("unarchiveThread") : t("archiveThread")}
-            onClick={() =>
-              void storeActions.updateThread({
-                threadId: thread.threadId,
-                archived: !thread.archived,
-              })
-            }
-          >
-            {thread.archived ? (
-              <ArchiveRestore size={12} />
-            ) : (
-              <Archive size={12} />
-            )}
-          </button>
-          <button
-            type="button"
-            className="icon-btn icon-btn-sm"
-            title={t("deleteThread")}
-            onClick={() => {
-              if (projects.find((p) => p.projectId === thread.projectId)?.ssh) {
-                storeActions.openModal({ type: "ssh-delete-thread", threadId: thread.threadId });
-              } else void storeActions.deleteThread(thread.threadId);
-            }}
-          >
-            <Trash2 size={12} />
-          </button>
-        </div>
+            <button
+              type="button"
+              className="icon-btn icon-btn-sm"
+              title={thread.pinned ? t("unpinThread") : t("pinThread")}
+              onClick={() =>
+                void storeActions.updateThread({
+                  threadId: thread.threadId,
+                  pinned: !thread.pinned,
+                })
+              }
+            >
+              <Pin size={12} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn icon-btn-sm"
+              title={thread.archived ? t("unarchiveThread") : t("archiveThread")}
+              onClick={() =>
+                void storeActions.updateThread({
+                  threadId: thread.threadId,
+                  archived: !thread.archived,
+                })
+              }
+            >
+              {thread.archived ? (
+                <ArchiveRestore size={12} />
+              ) : (
+                <Archive size={12} />
+              )}
+            </button>
+            <button
+              type="button"
+              className="icon-btn icon-btn-sm thread-action-danger"
+              title={t("deleteThread")}
+              onClick={() => requestDeleteThread(thread)}
+            >
+              <Trash2 size={12} />
+            </button>
+          </div>
+        )}
       </div>
     );
   };
 
+  const contextProject = contextMenu?.thread.projectId
+    ? projectById.get(contextMenu.thread.projectId)
+    : undefined;
+  const contextLocalPath =
+    contextMenu && !contextProject?.ssh
+      ? contextMenu.thread.worktreePath ?? contextProject?.repoRootPath ?? null
+      : null;
+
+  const showStatusPills =
+    runningCount > 0 || pendingThreadCount > 0 || statusFilter !== "all";
+
   return (
-    <aside ref={sidebar} className="sidebar" style={{ width }}>
-      <div className="sidebar-top">
-        <div className="sidebar-brand-row">
-          <div className="brand-mark">
-            <span className="brand-emblem">O</span>
-            <span>{t("appTitle")}</span>
-          </div>
-          {isPreviewMode && (
-            <span className="badge badge-accent">{t("previewMode")}</span>
-          )}
-        </div>
-
-        <div className="sidebar-actions-row">
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={handleCreateDirectChat}
-            title={`${t("newChat")} (${t("directChat")})`}
-          >
-            <Plus size={14} />
-            <span>{t("newChat")}</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => storeActions.openModal("project", null)}
-            title={t("newProject")}
-          >
-            <FolderPlus size={14} />
-          </button>
-        </div>
-      </div>
-
-      <div className="sidebar-scroll">
-        <div className="project-group direct-chats-group">
-          <div className={`project-header${isDirectDraftActive ? " is-draft-target" : ""}`}>
+    <>
+      <aside ref={sidebar} className="sidebar" style={{ width }}>
+        <div className="sidebar-top">
+          <div className="sidebar-brand-row" data-tauri-drag-region>
+            <div className="brand-mark" data-tauri-drag-region>
+              <span className="brand-emblem">O</span>
+              <span className="brand-title-text">{t("appTitle")}</span>
+              {isPreviewMode && (
+                <span className="badge badge-accent">{t("previewMode")}</span>
+              )}
+            </div>
             <button
               type="button"
-              className="project-toggle"
-              onClick={() => setDirectCollapsed((v) => !v)}
+              className="icon-btn"
+              title={`${t("collapseSidebar")} (${isMac ? "⌘B" : "Ctrl+B"})`}
+              aria-label={t("collapseSidebar")}
+              onClick={() => storeActions.toggleSidebar(true)}
             >
-              {directCollapsed ? (
-                <ChevronRight size={13} />
-              ) : (
-                <ChevronDown size={13} />
-              )}
-              <MessageSquare
-                size={12}
-                style={{ color: "var(--accent)", flexShrink: 0 }}
-              />
-              <span className="project-name-text">{t("directChats")}</span>
-              {directThreads.length > 0 && (
-                <span className="sidebar-section-count">
-                  {directThreads.length}
-                </span>
-              )}
+              <PanelLeftClose size={15} />
             </button>
-            <div className="project-header-actions">
-              <button
-                type="button"
-                className="icon-btn icon-btn-sm"
-                title={t("newDirectChat")}
-                onClick={handleCreateDirectChat}
-              >
-                <Plus size={12} />
-              </button>
-            </div>
           </div>
 
-          {!directCollapsed && (
-            <div className="thread-list">
-              {directThreads.length === 0 ? (
-                <div className="sidebar-empty-hint">{t("noDirectChats")}</div>
-              ) : (
-                directThreads.map(renderThreadRow)
-              )}
-            </div>
-          )}
-        </div>
-
-        <div className="sidebar-section-divider" />
-
-        {projects.length === 0 ? (
-          <div className="sidebar-projects-empty">
-            <div className="sidebar-projects-empty-title">{t("noProjects")}</div>
-            <div className="sidebar-projects-empty-hint">
-              {t("noProjectsCompactHint")}
-            </div>
+          <div className="sidebar-actions-row">
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={handleCreateDirectChat}
+              title={`${t("newChat")} (${t("directChat")})`}
+            >
+              <Plus size={14} />
+              <span>{t("newChat")}</span>
+            </button>
             <button
               type="button"
               className="btn btn-sm"
-              style={{ marginTop: 8 }}
               onClick={() => storeActions.openModal("project", null)}
+              title={t("newProject")}
             >
-              <FolderPlus size={13} />
-              <span>{t("newProject")}</span>
+              <FolderPlus size={14} />
             </button>
           </div>
-        ) : (
-          projects.map((proj) => {
-            const collapsed = !!collapsedProjects[proj.projectId];
-            const list = activeByProject[proj.projectId] ?? [];
-            const isProjectDraftActive = draftThread?.projectId === proj.projectId;
-            return (
-              <div key={proj.projectId} className="project-group">
-                <div className={`project-header${isProjectDraftActive ? " is-draft-target" : ""}`}>
+
+          {/* Quick Filter & Live Status Pills */}
+          <div className="sidebar-filter-bar">
+            <div className="sidebar-filter-input-wrap">
+              <Search size={12.5} className="sidebar-filter-icon" />
+              <input
+                type="text"
+                className="input sidebar-filter-input"
+                value={filterQuery}
+                onChange={(ev) => setFilterQuery(ev.target.value)}
+                placeholder={t("sidebarFilterPlaceholder")}
+                aria-label={t("sidebarFilterPlaceholder")}
+              />
+              {filterQuery && (
+                <button
+                  type="button"
+                  className="icon-btn icon-btn-sm sidebar-filter-clear"
+                  onClick={() => setFilterQuery("")}
+                  aria-label={t("cancel")}
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+
+            {showStatusPills && (
+              <div className="sidebar-status-pills" role="group">
+                <button
+                  type="button"
+                  className={`sidebar-status-pill${statusFilter === "all" ? " active" : ""}`}
+                  onClick={() => setStatusFilter("all")}
+                >
+                  {t("sidebarFilterAll")}
+                </button>
+                {(runningCount > 0 || statusFilter === "running") && (
                   <button
                     type="button"
-                    className="project-toggle"
+                    className={`sidebar-status-pill${statusFilter === "running" ? " active" : ""}`}
                     onClick={() =>
-                      setCollapsedProjects((prev) => ({
-                        ...prev,
-                        [proj.projectId]: !prev[proj.projectId],
-                      }))
+                      setStatusFilter((v) => (v === "running" ? "all" : "running"))
                     }
                   >
-                    {collapsed ? (
-                      <ChevronRight size={13} />
-                    ) : (
-                      <ChevronDown size={13} />
-                    )}
-                    <span className="project-name-text">{proj.name}</span>
-                    {proj.ssh && (
-                      <span className={connectedSsh.has(proj.ssh.identity) ? "ssh-tag" : "ssh-tag offline"}
-                        title={proj.ssh.address + " · " + proj.repoRootPath}>
-                        <Server size={11} />
-                        <bdi>{sshLabel(proj.ssh.target)}</bdi>
-                      </span>
-                    )}
+                    <span className="status-dot running" />
+                    <span>{t("sidebarFilterRunning")}</span>
+                    <span className="mono">{runningCount}</span>
                   </button>
-                  <div className="project-header-actions">
-                    <button
-                      type="button"
-                      className="icon-btn icon-btn-sm"
-                      title={t("newThread")}
-                      onClick={() => handleCreateProjectThread(proj.projectId)}
-                    >
-                      <Plus size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn icon-btn-sm"
-                      title={t("projectSettings")}
-                      onClick={() =>
-                        storeActions.openModal("project", proj.projectId)
-                      }
-                    >
-                      <Settings2 size={12} />
-                    </button>
-                  </div>
-                </div>
-
-                {!collapsed && (
-                  <div className="thread-list">
-                    {list.length === 0 ? (
-                      <div className="sidebar-empty-hint">
-                        {t("noThreadsInProject")}
-                      </div>
-                    ) : (
-                      list.map(renderThreadRow)
-                    )}
-                  </div>
                 )}
-              </div>
-            );
-          })
-        )}
-
-        {archivedThreads.length > 0 && (
-          <div>
-            <button
-              type="button"
-              className="sidebar-archived-toggle"
-              onClick={() => setShowArchived((v) => !v)}
-            >
-              <span>
-                {t("archivedThreads")} ({archivedThreads.length})
-              </span>
-              {showArchived ? (
-                <ChevronDown size={13} />
-              ) : (
-                <ChevronRight size={13} />
-              )}
-            </button>
-            {showArchived && (
-              <div className="thread-list">
-                {archivedThreads.map(renderThreadRow)}
+                {(pendingThreadCount > 0 || statusFilter === "pending") && (
+                  <button
+                    type="button"
+                    className={`sidebar-status-pill${statusFilter === "pending" ? " active" : ""}`}
+                    onClick={() =>
+                      setStatusFilter((v) => (v === "pending" ? "all" : "pending"))
+                    }
+                  >
+                    <span className="status-dot awaiting" />
+                    <span>{t("sidebarFilterPending")}</span>
+                    <span className="mono">{pendingThreadCount}</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
-        )}
-      </div>
+        </div>
 
-      {/* Prominent Agent Management Nav Entry */}
-      <div className="sidebar-nav-section">
-        <button
-          type="button"
-          className={`sidebar-nav-btn${activeTab === "agents" ? " active" : ""}`}
-          onClick={() => storeActions.setActiveTab("agents")}
-        >
-          <span className="sidebar-nav-btn-left">
-            <Bot size={15} />
-            <span>{t("agentsManageTitle")}</span>
-          </span>
-          {doctorItems.length > 0 && (
-            <span
-              className={`badge ${
-                readyAgentsCount === 0 ? "badge-danger" : "badge-ok"
-              }`}
-              style={{ fontSize: 10.5, padding: "1px 6px" }}
-            >
-              {readyAgentsCount}/{doctorItems.length}
-            </span>
+        <div className="sidebar-scroll">
+          {isFiltering && totalMatched === 0 ? (
+            <div className="sidebar-empty-hint" style={{ padding: "18px 10px", textAlign: "center" }}>
+              {t("sidebarNoMatch")}
+            </div>
+          ) : (
+            <>
+              {(!isFiltering || directThreads.length > 0) && (
+                <div className="project-group direct-chats-group">
+                  <div className={`project-header${isDirectDraftActive ? " is-draft-target" : ""}`}>
+                    <button
+                      type="button"
+                      className="project-toggle"
+                      onClick={() => setDirectCollapsed((v) => !v)}
+                    >
+                      {directCollapsed && !isFiltering ? (
+                        <ChevronRight size={13} />
+                      ) : (
+                        <ChevronDown size={13} />
+                      )}
+                      <MessageSquare
+                        size={12}
+                        style={{ color: "var(--ink-secondary)", flexShrink: 0 }}
+                      />
+                      <span className="project-name-text">{t("directChats")}</span>
+                      {directThreads.length > 0 && (
+                        <span className="sidebar-section-count">
+                          {directThreads.length}
+                        </span>
+                      )}
+                    </button>
+                    <div className="project-header-actions">
+                      <button
+                        type="button"
+                        className="icon-btn icon-btn-sm"
+                        title={t("newDirectChat")}
+                        onClick={handleCreateDirectChat}
+                      >
+                        <Plus size={12} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {(!directCollapsed || isFiltering) && (
+                    <div className="thread-list">
+                      {directThreads.length === 0 ? (
+                        <div className="sidebar-empty-hint">{t("noDirectChats")}</div>
+                      ) : (
+                        directThreads.map(renderThreadRow)
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {!isFiltering && <div className="sidebar-section-divider" />}
+
+              {projects.length === 0 && !isFiltering ? (
+                <div className="sidebar-projects-empty">
+                  <div className="sidebar-projects-empty-title">{t("noProjects")}</div>
+                  <div className="sidebar-projects-empty-hint">
+                    {t("noProjectsCompactHint")}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ marginTop: 8 }}
+                    onClick={() => storeActions.openModal("project", null)}
+                  >
+                    <FolderPlus size={13} />
+                    <span>{t("newProject")}</span>
+                  </button>
+                </div>
+              ) : (
+                projects.map((proj) => {
+                  const list = activeByProject[proj.projectId] ?? [];
+                  if (isFiltering && list.length === 0) return null;
+                  const collapsedProj = !isFiltering && !!collapsedProjects[proj.projectId];
+                  const isProjectDraftActive =
+                    draftThread?.projectId === proj.projectId &&
+                    (activeTab === "chat" || activeTab === "diff");
+                  return (
+                    <div key={proj.projectId} className="project-group">
+                      <div
+                        className={`project-header${isProjectDraftActive ? " is-draft-target" : ""}`}
+                      >
+                        <button
+                          type="button"
+                          className="project-toggle"
+                          onClick={() =>
+                            setCollapsedProjects((prev) => ({
+                              ...prev,
+                              [proj.projectId]: !prev[proj.projectId],
+                            }))
+                          }
+                        >
+                          {collapsedProj ? (
+                            <ChevronRight size={13} />
+                          ) : (
+                            <ChevronDown size={13} />
+                          )}
+                          <span className="project-name-text">{proj.name}</span>
+                          {proj.ssh && (
+                            <span
+                              className={
+                                connectedSsh.has(proj.ssh.identity)
+                                  ? "ssh-tag"
+                                  : "ssh-tag offline"
+                              }
+                              title={proj.ssh.address + " · " + proj.repoRootPath}
+                            >
+                              <Server size={11} />
+                              <bdi>{sshLabel(proj.ssh.target)}</bdi>
+                            </span>
+                          )}
+                        </button>
+                        <div className="project-header-actions">
+                          <button
+                            type="button"
+                            className="icon-btn icon-btn-sm"
+                            title={t("newThread")}
+                            onClick={() => handleCreateProjectThread(proj.projectId)}
+                          >
+                            <Plus size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn icon-btn-sm"
+                            title={t("projectSettings")}
+                            onClick={() =>
+                              storeActions.openModal("project", proj.projectId)
+                            }
+                          >
+                            <Settings2 size={12} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {!collapsedProj && (
+                        <div className="thread-list">
+                          {list.length === 0 ? (
+                            <div className="sidebar-empty-hint">
+                              {t("noThreadsInProject")}
+                            </div>
+                          ) : (
+                            list.map(renderThreadRow)
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+
+              {archivedThreads.length > 0 && (
+                <div>
+                  <button
+                    type="button"
+                    className="sidebar-archived-toggle"
+                    onClick={() => setShowArchived((v) => !v)}
+                  >
+                    <span>
+                      {t("archivedThreads")} ({archivedThreads.length})
+                    </span>
+                    {showArchived || isFiltering ? (
+                      <ChevronDown size={13} />
+                    ) : (
+                      <ChevronRight size={13} />
+                    )}
+                  </button>
+                  {(showArchived || isFiltering) && (
+                    <div className="thread-list">
+                      {archivedThreads.map(renderThreadRow)}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
           )}
-        </button>
-      </div>
-
-      <div className="sidebar-bottom">
-        <div className="sidebar-bottom-group">
-          <button
-            type="button"
-            className="icon-btn"
-            title={`${t("search")} (⌘/Ctrl+Shift+F)`}
-            onClick={() => storeActions.openModal("search")}
-          >
-            <Search size={15} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            title={`${t("commandPalette")} (⌘/Ctrl+K)`}
-            onClick={() => storeActions.openModal("command")}
-          >
-            <Command size={15} />
-          </button>
         </div>
 
-        <div className="sidebar-bottom-group">
+        {/* Global Workspace Navigation */}
+        <nav className="sidebar-nav-section" aria-label={t("navWorkspace")}>
           <button
             type="button"
-            className="icon-btn"
-            title={t("settings")}
-            onClick={() => storeActions.openModal("settings")}
+            className={`sidebar-nav-btn${activeTab === "approvals" ? " active" : ""}`}
+            onClick={() => storeActions.setActiveTab("approvals")}
+            title={`${t("tabApprovals")} (${isMac ? "⌘2" : "Ctrl+2"})`}
           >
-            <SlidersHorizontal size={15} />
+            <span className="sidebar-nav-btn-left">
+              <ShieldCheck size={14} />
+              <span>{t("tabApprovals")}</span>
+            </span>
+            {totalPendingGates > 0 && (
+              <span className="tab-count warn">{totalPendingGates}</span>
+            )}
           </button>
-        </div>
-      </div>
 
-      <div
-        className="sidebar-resizer"
-        onPointerDown={handlePointerDown}
-        onPointerMove={resize}
-        onPointerUp={resize}
-        onPointerCancel={cancelResize}
-        onLostPointerCapture={cancelResize}
-      />
-    </aside>
+          <button
+            type="button"
+            className={`sidebar-nav-btn${activeTab === "arena" ? " active" : ""}`}
+            onClick={() => storeActions.setActiveTab("arena")}
+            title={`${t("tabArena")} (${isMac ? "⌘3" : "Ctrl+3"})`}
+          >
+            <span className="sidebar-nav-btn-left">
+              <Swords size={14} />
+              <span>{t("tabArena")}</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className={`sidebar-nav-btn${
+              activeTab === "agents" ||
+              (activeTab === "settings" &&
+                (settingsSection === "agents" || settingsSection === "mcp"))
+                ? " active"
+                : ""
+            }`}
+            onClick={() => storeActions.openSettings("agents")}
+            title={`${t("agentsManageTitle")} (${isMac ? "⌘4" : "Ctrl+4"})`}
+          >
+            <span className="sidebar-nav-btn-left">
+              <Bot size={14} />
+              <span>{t("agentsManageTitle")}</span>
+            </span>
+            {doctorItems.length > 0 && (
+              <span
+                className={`badge ${
+                  readyAgentsCount === 0 ? "badge-danger" : "badge-ok"
+                }`}
+                style={{ fontSize: 10.5, padding: "1px 6px" }}
+              >
+                {readyAgentsCount}/{doctorItems.length}
+              </span>
+            )}
+          </button>
+        </nav>
+
+        <div className="sidebar-bottom">
+          <div className="sidebar-bottom-group">
+            <button
+              type="button"
+              className="icon-btn"
+              title={`${t("search")} (${isMac ? "⌘⇧F" : "Ctrl+Shift+F"})`}
+              onClick={() => storeActions.openModal("search")}
+            >
+              <Search size={15} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title={`${t("commandPalette")} (${isMac ? "⌘K" : "Ctrl+K"})`}
+              onClick={() => storeActions.openModal("command")}
+            >
+              <Command size={15} />
+            </button>
+          </div>
+
+          <div className="sidebar-bottom-group">
+            <button
+              type="button"
+              className={`icon-btn${
+                activeTab === "settings" &&
+                (settingsSection === "general" || settingsSection === "shortcuts")
+                  ? " active"
+                  : ""
+              }`}
+              title={`${t("settings")} (${isMac ? "⌘," : "Ctrl+,"})`}
+              aria-pressed={activeTab === "settings"}
+              onClick={() => {
+                if (activeTab === "settings" && settingsSection === "general") {
+                  storeActions.setActiveTab("chat");
+                } else {
+                  storeActions.openSettings("general");
+                }
+              }}
+            >
+              <SlidersHorizontal size={15} />
+            </button>
+          </div>
+        </div>
+
+        <div
+          className="sidebar-resizer"
+          onPointerDown={handlePointerDown}
+          onPointerMove={resize}
+          onPointerUp={resize}
+          onPointerCancel={cancelResize}
+          onLostPointerCapture={cancelResize}
+        />
+      </aside>
+
+      {/* Thread Right-Click Context Menu */}
+      {contextMenu &&
+        createPortal(
+          <div
+            ref={contextMenuRef}
+            className="context-menu"
+            role="menu"
+            style={{ top: contextMenu.y, left: contextMenu.x }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item"
+              onClick={() => {
+                const target = contextMenu.thread;
+                setContextMenu(null);
+                startInlineRename(target);
+              }}
+            >
+              <Pencil size={13} />
+              <span>{t("ctxRename")}</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item"
+              onClick={() => {
+                const target = contextMenu.thread;
+                setContextMenu(null);
+                void storeActions.updateThread({
+                  threadId: target.threadId,
+                  pinned: !target.pinned,
+                });
+              }}
+            >
+              <Pin size={13} />
+              <span>{contextMenu.thread.pinned ? t("unpinThread") : t("pinThread")}</span>
+            </button>
+
+            {contextLocalPath && (
+              <>
+                <div className="dropdown-divider" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="context-menu-item"
+                  onClick={() => {
+                    const p = contextLocalPath;
+                    setContextMenu(null);
+                    void cmd.openInIde(p, preferredIde).catch((err) => {
+                      pushToast(err instanceof Error ? err.message : String(err), "error");
+                    });
+                  }}
+                >
+                  <Code2 size={13} />
+                  <span>{t("openInIde")}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="context-menu-item"
+                  onClick={() => {
+                    const p = contextLocalPath;
+                    setContextMenu(null);
+                    void navigator.clipboard
+                      ?.writeText(p)
+                      .then(() => pushToast(t("ctxCopiedPath"), "info"));
+                  }}
+                >
+                  <Copy size={13} />
+                  <span>{t("ctxCopyPath")}</span>
+                </button>
+              </>
+            )}
+
+            <div className="dropdown-divider" />
+
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item"
+              onClick={() => {
+                const target = contextMenu.thread;
+                setContextMenu(null);
+                void storeActions.updateThread({
+                  threadId: target.threadId,
+                  archived: !target.archived,
+                });
+              }}
+            >
+              {contextMenu.thread.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
+              <span>
+                {contextMenu.thread.archived ? t("unarchiveThread") : t("archiveThread")}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item context-menu-danger"
+              onClick={() => {
+                const target = contextMenu.thread;
+                setContextMenu(null);
+                requestDeleteThread(target);
+              }}
+            >
+              <Trash2 size={13} />
+              <span>{t("deleteThread")}</span>
+            </button>
+          </div>,
+          document.body
+        )}
+    </>
   );
 };

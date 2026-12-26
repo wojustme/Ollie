@@ -55,7 +55,7 @@ async fn expect_label(observer: &CdpClient, sid: &str, status: &str) {
     };
     let busy = matches!(status, "正在操作" | "In control");
     let expected_dot = if busy {
-        "rgb(255, 77, 77)"
+        "rgb(96, 165, 250)"
     } else {
         "rgb(80, 219, 157)"
     };
@@ -79,7 +79,7 @@ async fn expect_label(observer: &CdpClient, sid: &str, status: &str) {
                     assert_eq!(computed(dot, "background-color").await, expected_dot);
                     for text in [brand, label] {
                         let color = computed(text, "color").await;
-                        assert_eq!(color == "rgb(255, 115, 115)", busy, "{status}: {color}");
+                        assert_eq!(color == "rgb(147, 197, 253)", busy, "{status}: {color}");
                     }
                     break;
                 }

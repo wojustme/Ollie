@@ -11,11 +11,62 @@ interface Draft {
 
 const EMPTY: Draft = { prompt: "", revision: 0, attachments: [] };
 
-// Only retain text and attachment receipts in memory. The review toggle and
-// CLI settings belong to the current composer, not to a saved draft.
-export function createDraftCache(maxDrafts = 32, maxChars = 2 * 1024 * 1024) {
+// Only retain text and attachment receipts in memory. When a storageKey is
+// supplied in a browser/WebView runtime, unsent prompt texts are also debounced
+// to localStorage so restarting the desktop app does not lose work in progress.
+export function createDraftCache(
+  maxDrafts = 32,
+  maxChars = 2 * 1024 * 1024,
+  storageKey?: string
+) {
   const entries = new Map<string, Draft>();
   const listeners = new Map<string, Set<() => void>>();
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const storage =
+    storageKey && typeof window !== "undefined" ? window.localStorage : null;
+
+  if (storage) {
+    try {
+      const raw = storage.getItem(storageKey!);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") {
+          for (const [id, prompt] of Object.entries(parsed)) {
+            if (typeof prompt === "string" && prompt) {
+              entries.set(id, { prompt, revision: 0, attachments: [] });
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted or inaccessible storage
+    }
+  }
+
+  function persistSoon() {
+    if (!storage || !storageKey) return;
+    if (saveTimer !== null) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      try {
+        const serialized: Record<string, string> = {};
+        let total = 0;
+        let count = 0;
+        for (const [id, draft] of [...entries].reverse()) {
+          if (!draft.prompt) continue;
+          if (count >= maxDrafts || total + draft.prompt.length > 256 * 1024) break;
+          serialized[id] = draft.prompt;
+          total += draft.prompt.length;
+          count++;
+        }
+        if (count === 0) storage.removeItem(storageKey);
+        else storage.setItem(storageKey, JSON.stringify(serialized));
+      } catch {
+        // ignore quota or storage restrictions
+      }
+    }, 250);
+  }
 
   // Never evict an open editor or the target of an outstanding IPC reply.
   function trim() {
@@ -38,6 +89,7 @@ export function createDraftCache(maxDrafts = 32, maxChars = 2 * 1024 * 1024) {
     const active = listeners.get(id);
     if (active) active.forEach((listener) => listener());
     else trim();
+    persistSoon();
   }
 
   function forThread(id: string) {
@@ -93,4 +145,4 @@ export function createDraftCache(maxDrafts = 32, maxChars = 2 * 1024 * 1024) {
   return { forThread, discard: (id: string) => write(id, EMPTY) };
 }
 
-export const composerDrafts = createDraftCache();
+export const composerDrafts = createDraftCache(32, 2 * 1024 * 1024, "ollie:drafts:v1");

@@ -126,7 +126,7 @@ pub fn run() {
             });
             tauri::async_runtime::spawn(OllieEngine::maintain_resources(Arc::downgrade(&engine)));
 
-            match tray::setup_tray(&app_handle, Arc::clone(&engine)) {
+            match tray::setup_tray(&app_handle, Arc::clone(&engine), &initial_settings.locale) {
                 Ok(controller) => {
                     bridge.attach_tray(controller);
                     engine.refresh_tray();
@@ -134,6 +134,11 @@ pub fn run() {
                 Err(err) => {
                     warn!(error = %err, "failed to initialize native system tray");
                 }
+            }
+            #[cfg(target_os = "macos")]
+            if let Err(err) = platform::menu::setup_app_menu(&app_handle, &initial_settings.locale)
+            {
+                warn!(error = %err, "failed to initialize macOS application menu");
             }
 
             if let Some(main) = app.get_webview_window("main") {
@@ -198,6 +203,7 @@ pub fn run() {
             commands::threads::cancel_turn,
             commands::threads::stage_attachment,
             commands::threads::stage_attachment_bytes,
+            commands::threads::read_attachment_data_url,
             commands::threads::search_threads,
             // Approvals & QuestionGate
             commands::approvals::resolve_approval,
@@ -209,6 +215,7 @@ pub fn run() {
             commands::workspace::get_thread_diff_count,
             commands::workspace::revert_thread_to_turn,
             commands::workspace::land_worktree,
+            commands::workspace::list_workspace_files,
             // Agents & Doctor
             commands::agents::run_agent_doctor,
             commands::agents::refresh_agent_models,

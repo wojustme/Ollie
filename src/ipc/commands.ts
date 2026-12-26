@@ -202,6 +202,17 @@ export async function stageAttachment(source: AttachmentSource): Promise<Attachm
   });
 }
 
+export async function readAttachmentDataUrl(path: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return previewBackend.readAttachmentDataUrl(path);
+  }
+  try {
+    return await invoke<string>("read_attachment_data_url", { path });
+  } catch {
+    return null;
+  }
+}
+
 // Approvals & QuestionGate
 export async function resolveApproval(
   approvalId: string,
@@ -302,6 +313,23 @@ export async function landWorktree(
     threadId,
     targetBranch: targetBranch ?? null,
     commitMessage: commitMessage ?? null,
+  });
+}
+
+export async function listWorkspaceFiles(params: {
+  threadId?: string | null;
+  projectId?: string | null;
+  query?: string;
+  limit?: number;
+}): Promise<string[]> {
+  if (!isTauriRuntime()) {
+    return previewBackend.listWorkspaceFiles(params);
+  }
+  return invoke<string[]>("list_workspace_files", {
+    threadId: params.threadId ?? null,
+    projectId: params.projectId ?? null,
+    query: params.query ?? "",
+    limit: params.limit ?? 40,
   });
 }
 

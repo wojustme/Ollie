@@ -1,13 +1,6 @@
 import { Marked, type Tokens } from "marked";
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
+import { parseWorkspacePathRef } from "./filePaths.ts";
+import { escapeHtml, highlightCodeHtml } from "./syntax.ts";
 
 function createConfiguredMarked(copyLabel: string, expandLabel: string) {
   let folded: string[] = [];
@@ -15,13 +8,23 @@ function createConfiguredMarked(copyLabel: string, expandLabel: string) {
 
   instance.use({
     renderer: {
+      codespan(token: Tokens.Codespan) {
+        const ref = parseWorkspacePathRef(token.text);
+        if (ref) {
+          const lineAttr = ref.line ? ` data-file-line="${ref.line}"` : "";
+          return `<code class="md-file-ref" data-file-ref="${escapeHtml(ref.path)}"${lineAttr}>${escapeHtml(token.text)}</code>`;
+        }
+        return `<code>${escapeHtml(token.text)}</code>`;
+      },
       code(token: Tokens.Code) {
-        const lang = escapeHtml((token.lang ?? "").trim() || "text");
+        const rawLang = (token.lang ?? "").trim() || "text";
+        const lang = escapeHtml(rawLang);
         const fold = token.text.length > 8192 || token.text.split("\n", 81).length > 80;
         // Avoid escaping, parsing and laying out the body until expanded.
         // Keep raw text out of HTML attributes, including for the copy button.
-        const attr = fold ? ` data-folded="${folded.push(token.text) - 1}"` : "";
-        const code = `<pre><code class="language-${lang}"${attr}>${fold ? "" : escapeHtml(token.text)}</code></pre>`;
+        const attr = fold ? ` data-folded="${folded.push(token.text) - 1}" data-lang="${lang}"` : "";
+        const body = fold ? "" : highlightCodeHtml(token.text, rawLang);
+        const code = `<pre><code class="language-${lang}"${attr}>${body}</code></pre>`;
         return (
           '<div class="md-code-block"><div class="md-code-header">' +
           `<span>${lang}</span>` +

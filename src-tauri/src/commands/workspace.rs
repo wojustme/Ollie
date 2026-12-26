@@ -91,6 +91,25 @@ pub async fn revert_thread_to_turn(
 }
 
 #[tauri::command]
+pub async fn list_workspace_files(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: Option<String>,
+    project_id: Option<String>,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<String>, String> {
+    engine
+        .list_workspace_files(
+            thread_id.as_deref(),
+            project_id.as_deref(),
+            query.as_deref(),
+            limit.unwrap_or(40),
+        )
+        .await
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
 pub async fn land_worktree(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,

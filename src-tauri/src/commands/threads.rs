@@ -170,6 +170,18 @@ pub async fn stage_attachment_bytes(
 }
 
 #[tauri::command]
+pub async fn read_attachment_data_url(
+    engine: State<'_, Arc<OllieEngine>>,
+    path: String,
+) -> Result<String, String> {
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.read_attachment_data_url(&path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
 pub async fn search_threads(
     engine: State<'_, Arc<OllieEngine>>,
     query: String,

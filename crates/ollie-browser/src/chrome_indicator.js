@@ -90,11 +90,11 @@
     badge.hidden = hidden;
   }
   if (badge.busy !== busy) {
-    const rgb = busy ? "255,77,77" : "80,219,157";
+    const rgb = busy ? "96,165,250" : "80,219,157";
     badge.dot.style.background = "rgb(" + rgb + ")";
-    badge.dot.style.boxShadow = "0 0 0 3px rgba(" + rgb + ",.16)";
-    badge.name.style.color = busy ? "#ff7373" : "#fff";
-    badge.status.style.color = busy ? "#ff7373" : "inherit";
+    badge.dot.style.boxShadow = "0 0 0 3px rgba(" + rgb + ",.20)";
+    badge.name.style.color = busy ? "#93c5fd" : "#fff";
+    badge.status.style.color = busy ? "#93c5fd" : "inherit";
     badge.busy = busy;
   }
   const label = language === "zh" ? (busy ? "正在操作" : "已连接") : (busy ? "In control" : "Connected");

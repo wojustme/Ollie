@@ -83,13 +83,18 @@ export const SettingsModal: React.FC = () => {
           <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
             {t("runtimeInfo")}: Ollie v{appVersion} · {platform}/{arch}
           </span>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => storeActions.closeModal()}
-          >
-            OK
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+              {t("settingsAutoSaved")}
+            </span>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => storeActions.closeModal()}
+            >
+              {t("done")}
+            </button>
+          </div>
         </>
       }
     >

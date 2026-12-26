@@ -2,12 +2,13 @@ import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } fro
 import {
   AlertTriangle,
   ArrowRightLeft,
+  AtSign,
   Bold,
+  BookOpen,
   Check,
-  ChevronDown,
-  ChevronUp,
   Code,
   Compass,
+  FileCode2,
   FolderClosed,
   Italic,
   List,
@@ -16,12 +17,14 @@ import {
   Maximize,
   Minimize,
   Paperclip,
-  Plus,
   Quote,
   ScanSearch,
+  Send,
   Server,
   Shield,
   ShieldAlert,
+  ShieldCheck,
+  Slash,
   Square,
   SquareCode,
   X,
@@ -29,6 +32,7 @@ import {
 import "./composer.css";
 import { Select } from "./Select";
 import { ComposerPopover } from "./ComposerPopover";
+import { ContextUsageRing } from "./ContextUsageRing";
 import { ConversationConfig, useModelChoices } from "./ConversationConfig";
 import {
   EMPTY_ACTIVE_FORMATS,
@@ -86,7 +90,31 @@ const formatActions: ReadonlyArray<{
 ];
 const mac = /Mac/.test(navigator.platform);
 let lastConsumedFocusSeq = 0;
-type EditorSize = "folded" | "normal" | "expanded";
+
+interface SlashItem {
+  cmd: string;
+  desc: string;
+  run: () => void;
+}
+
+function detectTrailingMention(text: string): { query: string; startIndex: number } | null {
+  const m = /(?:^|[\s(])@([^\s@`]{0,64})$/.exec(text);
+  if (!m) return null;
+  const query = m[1] ?? "";
+  const atOffset = text.lastIndexOf("@" + query);
+  return atOffset >= 0 ? { query, startIndex: atOffset } : null;
+}
+
+function detectLeadingSlash(text: string): string | null {
+  if (!text.startsWith("/") || text.includes("\n") || text.includes(" ")) return null;
+  return text.slice(1).toLowerCase();
+}
+
+function splitFilePath(filePath: string): { base: string; dir: string } {
+  const idx = filePath.lastIndexOf("/");
+  if (idx < 0) return { base: filePath, dir: "" };
+  return { base: filePath.slice(idx + 1), dir: filePath.slice(0, idx) };
+}
 
 interface ComposerProps {
   thread: ThreadRecord;
@@ -105,8 +133,10 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const customAgents = useStoreSelector((s) => s.customAgents);
   const preparing = useStoreSelector((s) => s.preparingThreads[thread.threadId]);
   const forking = useStoreSelector((s) => !!s.forkingThreads[thread.threadId]);
-  const lastAgent = useStoreSelector((s) => s.turnsByThread[thread.threadId]?.at(-1)?.agentId);
-  const reviewSeq = useStoreSelector((s) => s.turnsByThread[thread.threadId]?.at(-1)?.reviewOfSeq);
+  const turns = useStoreSelector((s) => s.turnsByThread[thread.threadId]);
+  const lastTurn = turns?.at(-1);
+  const lastAgent = lastTurn?.agentId;
+  const reviewSeq = lastTurn?.reviewOfSeq;
   const composerFocusSeq = useStoreSelector((s) => s.composerFocusSeq);
   const isDraft = isDraftThreadId(thread.threadId);
   const busy = !!preparing || isTurnRunning || forking;
@@ -118,17 +148,19 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const staging = pending?.kind === "stage";
   const submitting = !!pending && !staging;
   const [autoReview, setAutoReview] = useState(false);
-  const [size, setSize] = useState<EditorSize>("normal");
+  const [expanded, setExpanded] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [activeFormats, setActiveFormats] = useState<ActiveFormats>(EMPTY_ACTIVE_FORMATS);
   const fileInput = useComposerAttachments(draft, busy || pickingFolder, !!ssh);
-  const restoreSize = useRef<EditorSize>("normal");
-  const folded = size === "folded" && !busy;
-  const expanded = size === "expanded";
   const editorRef = useRef<RichMarkdownInputHandle | null>(null);
   const doctorRequestedRef = useRef(false);
 
-  // A thread can be reopened while the previous composer is still saving.
+  // @ file mention & / slash command autocomplete state
+  const [suggestDismissed, setSuggestDismissed] = useState<string | null>(null);
+  const [suggestIdx, setSuggestIdx] = useState(0);
+  const [mentionFiles, setMentionFiles] = useState<string[]>([]);
+  const [mentionLoading, setMentionLoading] = useState(false);
+
   const pendingChoice = usePendingThreadUpdate(thread.threadId);
   const options = pendingChoice ? { ...thread, ...pendingChoice } : thread;
   const agentId = options.activeAgentId;
@@ -137,18 +169,59 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const speed = options.inferenceSpeed ?? "";
   const mode = clampExecutionMode(options.executionMode, project?.maxExecutionMode);
 
-  function resizeEditor(next: EditorSize) {
-    if (next === "folded") restoreSize.current = size;
-    setSize(next);
-    if (next !== "folded") requestAnimationFrame(() => editorRef.current?.focus("preserve"));
-  }
+  const canMentionWorkspace = Boolean(!ssh && project);
+  const activeSlashQuery = useMemo(() => detectLeadingSlash(prompt), [prompt]);
+  const activeMention = useMemo(
+    () => (canMentionWorkspace && activeSlashQuery === null ? detectTrailingMention(prompt) : null),
+    [canMentionWorkspace, activeSlashQuery, prompt]
+  );
+
+  // Clear dismissal whenever the user edits the trigger string
+  useEffect(() => {
+    if (suggestDismissed !== null && suggestDismissed !== prompt) {
+      setSuggestDismissed(null);
+    }
+  }, [prompt, suggestDismissed]);
+
+  const showSlashMenu =
+    activeSlashQuery !== null && suggestDismissed !== prompt && !busy;
+  const showMentionMenu =
+    activeMention !== null && suggestDismissed !== prompt && !busy;
+
+  useEffect(() => {
+    setSuggestIdx(0);
+  }, [activeSlashQuery, activeMention?.query, showSlashMenu, showMentionMenu]);
+
+  // Fetch matching workspace files when `@query` is active
+  useEffect(() => {
+    if (!showMentionMenu || !activeMention) return;
+    let live = true;
+    setMentionLoading(true);
+    const timer = window.setTimeout(() => {
+      void cmd
+        .listWorkspaceFiles({
+          threadId: isDraft ? null : thread.threadId,
+          projectId: project?.projectId ?? null,
+          query: activeMention.query,
+          limit: 30,
+        })
+        .then((files) => {
+          if (live) setMentionFiles(files);
+        })
+        .catch(() => {
+          if (live) setMentionFiles([]);
+        })
+        .finally(() => {
+          if (live) setMentionLoading(false);
+        });
+    }, 80);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [showMentionMenu, activeMention?.query, isDraft, thread.threadId, project?.projectId]);
 
   function handleFormat(kind: RichFormatAction) {
-    if (folded) {
-      setSize(restoreSize.current);
-      requestAnimationFrame(() => editorRef.current?.toggleFormat(kind));
-      return;
-    }
     editorRef.current?.toggleFormat(kind);
   }
 
@@ -159,13 +232,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     try {
       const path = await cmd.pickDirectory(thread.worktreePath ?? project?.repoRootPath);
       if (!path || editor !== editorRef.current || draft.read() !== snapshot) return;
-      // A visible path reference only. Never stage a whole directory.
-      if (folded) {
-        setSize(restoreSize.current);
-        requestAnimationFrame(() => editorRef.current?.insertInlineCode(path, true));
-      } else {
-        editor.insertInlineCode(path, true);
-      }
+      editor.insertInlineCode(path, true);
     } catch (err) {
       pushToast(String(err), "error");
     } finally {
@@ -184,7 +251,6 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   // Focus composer immediately whenever user opens or re-clicks a draft entry point
   useEffect(() => {
     if (!isDraft || composerFocusSeq <= lastConsumedFocusSeq) return;
-    setSize((cur) => (cur === "folded" ? restoreSize.current : cur));
     const frame = requestAnimationFrame(() => {
       lastConsumedFocusSeq = Math.max(lastConsumedFocusSeq, composerFocusSeq);
       editorRef.current?.focus("end");
@@ -227,11 +293,13 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     (!autoReview || reviewAvailable);
   const canSubmit = readyToSend && (!!prompt.trim() || attachments.length > 0);
 
-  // Consent to a second call is specific to this author and this send.
   useEffect(() => setAutoReview(false), [agentId]);
 
   const choices = useModelChoices(agentId, modelId);
-  const selected = useMemo(() => ({ agentId, modelId, effort, speed }), [agentId, modelId, effort, speed]);
+  const selected = useMemo(
+    () => ({ agentId, modelId, effort, speed }),
+    [agentId, modelId, effort, speed]
+  );
 
   const handleModeChange = (nextMode: AgentExecutionMode) => {
     if (nextMode === mode) return;
@@ -239,10 +307,161 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     void storeActions.updateThread({ threadId: thread.threadId, executionMode: clamped });
   };
 
+  const slashItems = useMemo<SlashItem[]>(() => {
+    const items: SlashItem[] = [
+      { cmd: "/plan", desc: t("slashPlanDesc"), run: () => handleModeChange("plan") },
+      { cmd: "/supervised", desc: t("slashSupervisedDesc"), run: () => handleModeChange("supervised") },
+    ];
+    if (!ssh) {
+      items.push(
+        { cmd: "/auto-edit", desc: t("slashAutoEditDesc"), run: () => handleModeChange("accept_edits") },
+        { cmd: "/full-access", desc: t("slashFullAccessDesc"), run: () => handleModeChange("auto") }
+      );
+    }
+    if (!isDraft && thread.projectId !== null) {
+      items.push({
+        cmd: "/diff",
+        desc: t("slashDiffDesc"),
+        run: () => storeActions.toggleDiffDrawer(),
+      });
+    }
+    if (reviewer && reviewAvailable) {
+      items.push({
+        cmd: "/review",
+        desc: t("slashReviewDesc"),
+        run: () => setAutoReview((v) => !v),
+      });
+    }
+    if (!isDraft && !ssh && lastTurn) {
+      items.push({
+        cmd: "/fork",
+        desc: t("slashForkDesc"),
+        run: () => void storeActions.forkThread(thread.threadId, lastTurn.seq),
+      });
+    }
+    items.push(
+      {
+        cmd: "/new",
+        desc: t("slashNewDesc"),
+        run: () => storeActions.startDraftThread(project?.projectId ?? null),
+      },
+      {
+        cmd: "/clear",
+        desc: t("slashClearDesc"),
+        run: () => draft.setPrompt(""),
+      },
+      {
+        cmd: "/settings",
+        desc: t("slashSettingsDesc"),
+        run: () => storeActions.openSettings("general"),
+      }
+    );
+    if (activeSlashQuery == null) return items;
+    const q = activeSlashQuery.trim();
+    if (!q) return items;
+    return items.filter(
+      (item) => item.cmd.slice(1).includes(q) || item.desc.toLowerCase().includes(q)
+    );
+  }, [
+    activeSlashQuery,
+    draft,
+    isDraft,
+    lastTurn,
+    mode,
+    project?.maxExecutionMode,
+    project?.projectId,
+    reviewAvailable,
+    reviewer,
+    ssh,
+    t,
+    thread.projectId,
+    thread.threadId,
+  ]);
+
+  const applyMention = (filePath: string) => {
+    if (!activeMention) return;
+    const before = prompt.slice(0, activeMention.startIndex);
+    const nextPrompt = `${before}\`${filePath}\` `;
+    draft.setPrompt(nextPrompt);
+    requestAnimationFrame(() => editorRef.current?.focus("end"));
+  };
+
+  const applySlash = (item: SlashItem) => {
+    draft.setPrompt("");
+    item.run();
+    requestAnimationFrame(() => editorRef.current?.focus("end"));
+  };
+
+  const triggerMentionInsert = () => {
+    if (!canMentionWorkspace) {
+      void handleFolder();
+      return;
+    }
+    const needsSpace = prompt.length > 0 && !/\s$/.test(prompt);
+    draft.setPrompt(`${prompt}${needsSpace ? " " : ""}@`);
+    requestAnimationFrame(() => editorRef.current?.focus("end"));
+  };
+
+  const handleBeforeKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>): boolean => {
+    if (showSlashMenu && slashItems.length > 0) {
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        setSuggestIdx((i) => (i + 1) % slashItems.length);
+        return true;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        setSuggestIdx((i) => (i - 1 + slashItems.length) % slashItems.length);
+        return true;
+      }
+      if (ev.key === "Enter" || ev.key === "Tab") {
+        const chosen = slashItems[Math.min(suggestIdx, slashItems.length - 1)];
+        if (chosen) {
+          ev.preventDefault();
+          applySlash(chosen);
+          return true;
+        }
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        setSuggestDismissed(prompt);
+        return true;
+      }
+    }
+
+    if (showMentionMenu) {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        setSuggestDismissed(prompt);
+        return true;
+      }
+      if (mentionFiles.length > 0) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          setSuggestIdx((i) => (i + 1) % mentionFiles.length);
+          return true;
+        }
+        if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          setSuggestIdx((i) => (i - 1 + mentionFiles.length) % mentionFiles.length);
+          return true;
+        }
+        if (ev.key === "Enter" || ev.key === "Tab") {
+          const chosen = mentionFiles[Math.min(suggestIdx, mentionFiles.length - 1)];
+          if (chosen) {
+            ev.preventDefault();
+            applyMention(chosen);
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  };
+
   const handleSubmit = async () => {
     if (!online || (ssh && isTurnRunning)) return;
-    // Input may have updated the draft before React commits the new props.
-    // Only submit the text visible in this editor with the same attachments.
     const current = draft.read();
     if (current.attachments !== attachments || current.prompt !== editorRef.current?.getMarkdown()) return;
     const text = current.prompt.trim();
@@ -279,7 +498,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   };
 
   const handleEscape = () => {
-    if (expanded) resizeEditor("normal");
+    if (expanded) setExpanded(false);
   };
 
   const modeOptions = useMemo(
@@ -287,10 +506,24 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     [project?.maxExecutionMode, ssh, agentId, t]
   );
   const genericStdio = customAgents.some((a) => a.agentId === agentId && a.protocol === "generic-stdio");
-  const permissionScope = genericStdio ? "modeStdioScope"
-    : agentId === "dsh" ? "modeDshScope"
-    : agentId === "antigravity" ? "modeAgyScope"
-    : "modeScope";
+  const permissionScope = genericStdio
+    ? "modeStdioScope"
+    : agentId === "dsh"
+      ? "modeDshScope"
+      : agentId === "antigravity"
+        ? "modeAgyScope"
+        : "modeScope";
+
+  const modeIcon =
+    mode === "plan" ? (
+      <BookOpen size={13.5} />
+    ) : mode === "accept_edits" ? (
+      <ShieldCheck size={13.5} />
+    ) : mode === "auto" ? (
+      <ShieldAlert size={13.5} />
+    ) : (
+      <Shield size={13.5} />
+    );
 
   return (
     <div className="composer-dock">
@@ -298,8 +531,77 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
       <div
         ref={fileInput.box}
         onPaste={fileInput.onPaste}
-        className={`composer-box${expanded ? " is-expanded" : ""}${folded ? " is-folded" : ""}`}
+        className={`composer-box${expanded ? " is-expanded" : ""}`}
       >
+        {/* @ File Mention & / Slash Command Floating Autocomplete */}
+        {showSlashMenu && slashItems.length > 0 && (
+          <div className="composer-suggest-popover" role="listbox" aria-label={t("slashMenuTitle")}>
+            <div className="composer-suggest-header">
+              <Slash size={11.5} />
+              <span>{t("slashMenuTitle")}</span>
+            </div>
+            <div className="composer-suggest-list">
+              {slashItems.map((item, idx) => (
+                <button
+                  key={item.cmd}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === suggestIdx}
+                  className={`composer-suggest-item${idx === suggestIdx ? " is-selected" : ""}`}
+                  onMouseDown={(ev) => {
+                    ev.preventDefault();
+                    applySlash(item);
+                  }}
+                  onMouseEnter={() => setSuggestIdx(idx)}
+                >
+                  <span className="mono composer-suggest-primary">{item.cmd}</span>
+                  <span className="composer-suggest-desc">{item.desc}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {showMentionMenu && (
+          <div className="composer-suggest-popover" role="listbox" aria-label={t("mentionButtonHint")}>
+            <div className="composer-suggest-header">
+              <AtSign size={11.5} />
+              <span>
+                {mentionLoading ? t("mentionFilesLoading") : t("mentionFilesPlaceholder")}
+              </span>
+            </div>
+            <div className="composer-suggest-list">
+              {mentionFiles.length === 0 ? (
+                <div className="composer-suggest-empty">
+                  {mentionLoading ? t("mentionFilesLoading") : t("mentionFilesEmpty")}
+                </div>
+              ) : (
+                mentionFiles.map((filePath, idx) => {
+                  const { base, dir } = splitFilePath(filePath);
+                  return (
+                    <button
+                      key={filePath}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === suggestIdx}
+                      className={`composer-suggest-item${idx === suggestIdx ? " is-selected" : ""}`}
+                      onMouseDown={(ev) => {
+                        ev.preventDefault();
+                        applyMention(filePath);
+                      }}
+                      onMouseEnter={() => setSuggestIdx(idx)}
+                    >
+                      <FileCode2 size={13} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+                      <span className="mono composer-suggest-primary">{base}</span>
+                      {dir && <span className="mono composer-suggest-desc">{dir}</span>}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+
         {handoff && (
           <div className="collaboration-note" role="status">
             <ArrowRightLeft size={13} />
@@ -309,30 +611,20 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
             })}
           </div>
         )}
-        {folded ? (
-          (prompt || attachments.length > 0) && (
-            <button type="button" className="compose-summary" onClick={() => resizeEditor(restoreSize.current)}>
-              <span>{prompt.trimStart().slice(0, 160) || t("composeExpand")}</span>
-              {attachments.length > 0 && (
-                <strong><Paperclip size={13} />{t("attachmentCount", { count: attachments.length })}</strong>
-              )}
-            </button>
-          )
-        ) : (
-          <AttachmentList
-            files={attachments}
-            agentId={agentId}
-            onRemove={!busy && !pending ? draft.remove : undefined}
-          />
-        )}
+
+        <AttachmentList
+          files={attachments}
+          agentId={agentId}
+          onRemove={!busy && !pending ? draft.remove : undefined}
+        />
 
         <RichMarkdownInput
           ref={editorRef}
           resetKey={thread.threadId}
-          hidden={folded}
           value={prompt}
           onChange={draft.setPrompt}
           onSubmit={() => void handleSubmit()}
+          onBeforeKeyDown={handleBeforeKeyDown}
           onActiveFormatsChange={setActiveFormats}
           onEscape={handleEscape}
           sendShortcut={sendShortcut}
@@ -350,7 +642,9 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
             <ScanSearch size={14} />
             <span>
               <strong>
-                {t(reviewAvailable ? "reviewOnceDetail" : "reviewUnavailable", { agent: reviewerName })}
+                {t(reviewAvailable ? "reviewOnceDetail" : "reviewUnavailable", {
+                  agent: reviewerName,
+                })}
               </strong>{" "}
               {t("reviewScope")}
             </span>
@@ -364,53 +658,126 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
             </button>
           </div>
         )}
+
         <div className="composer-toolbar">
           <div className="composer-controls">
-            {!ssh && <ComposerPopover
-              label={t("composeTools")}
-              panelClass="compose-tools-menu"
+            {!ssh && (
+              <button
+                type="button"
+                className="icon-btn"
+                title={`${t("attachFiles")} (${t("attachmentsLimit")})`}
+                aria-label={t("attachFiles")}
+                disabled={busy || !!pending || attachments.length >= MAX_ATTACHMENTS}
+                onClick={() => void fileInput.pickFiles()}
+              >
+                <Paperclip size={15} />
+              </button>
+            )}
+
+            {canMentionWorkspace && (
+              <button
+                type="button"
+                className="icon-btn"
+                title={t("mentionButtonHint")}
+                aria-label={t("mentionButtonHint")}
+                disabled={busy || !!pending}
+                onClick={triggerMentionInsert}
+              >
+                <AtSign size={15} />
+              </button>
+            )}
+
+            {!ssh && (
+              <button
+                type="button"
+                className="icon-btn"
+                title={t("composeFolder")}
+                aria-label={t("composeFolder")}
+                disabled={!!pending || pickingFolder}
+                onClick={() => void handleFolder()}
+              >
+                <FolderClosed size={14.5} />
+              </button>
+            )}
+
+            {!ssh && reviewer && (
+              <button
+                type="button"
+                className={`icon-btn${autoReview ? " active" : ""}`}
+                aria-pressed={autoReview}
+                disabled={busy || !!pending || (!autoReview && !reviewAvailable)}
+                title={t(reviewAvailable ? "reviewOnceDetail" : "reviewUnavailable", {
+                  agent: reviewerName,
+                })}
+                onClick={() => setAutoReview((v) => !v)}
+              >
+                <ScanSearch size={15} />
+              </button>
+            )}
+
+            {ssh ? (
+              <span className={online ? "ssh-tag" : "ssh-tag offline"} title={ssh.address}>
+                <Server size={13} />
+                <bdi>Codex · {sshLabel(ssh.target)}</bdi>
+              </span>
+            ) : (
+              <ConversationConfig
+                threadId={thread.threadId}
+                value={selected}
+                choices={choices}
+                agents={selectableAgents}
+                disabled={busy || submitting}
+              />
+            )}
+
+            {noInstalledAgents && (
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => storeActions.openSettings("agents")}
+                title={t("noInstalledAgentsHint")}
+              >
+                <AlertTriangle size={12} /> {t("openAgentsManager")}
+              </button>
+            )}
+          </div>
+
+          <div className="composer-actions">
+            <ContextUsageRing
+              turns={turns}
+              contextWindow={choices.current?.contextWindow ?? choices.available[0]?.contextWindow ?? null}
+              onStartNewChat={() => storeActions.startDraftThread(project?.projectId ?? null)}
+            />
+
+            <Select
+              className={`compose-permissions mode-${mode}`}
+              size="compact"
+              prefix={modeIcon}
+              value={mode}
+              options={modeOptions}
               disabled={busy || !!pending}
-              trigger={<Plus size={19} strokeWidth={1.9} />}
-            >
-              {(close) => (
-                <>
-                  <button
-                    type="button"
-                    className="compose-menu-item"
-                    title={t("attachmentsLimit")}
-                    disabled={attachments.length >= MAX_ATTACHMENTS}
-                    onClick={() => {
-                      close();
-                      void fileInput.pickFiles();
-                    }}
-                  >
-                    <Paperclip size={15} /> {t("attachFiles")}
-                  </button>
-                  {reviewer && (
-                    <button
-                      type="button"
-                      className="compose-menu-item"
-                      aria-pressed={autoReview}
-                      disabled={!autoReview && !reviewAvailable}
-                      title={t(reviewAvailable ? "reviewOnceDetail" : "reviewUnavailable", {
-                        agent: reviewerName,
-                      })}
-                      onClick={() => {
-                        setAutoReview(!autoReview);
-                        close();
-                      }}
-                    >
-                      <ScanSearch size={15} /> {t("reviewOnce")}
-                      {autoReview && <Check size={14} className="compose-check" />}
-                    </button>
-                  )}
-                </>
-              )}
-            </ComposerPopover>}
+              onChange={handleModeChange}
+              ariaLabel={`${t("composePermissions")} · ${formatModeLabel(mode, t)}`}
+              menuMinWidth={296}
+              footer={
+                <div className="compose-permission-scope">
+                  {project?.maxExecutionMode &&
+                    modeOptions.some((option) => option.locked) && (
+                      <strong>
+                        <Lock size={12} />
+                        {t("modeCappedByProject")} ·{" "}
+                        {formatModeLabel(project.maxExecutionMode, t)}
+                      </strong>
+                    )}
+                  {t(permissionScope)}
+                </div>
+              }
+            />
 
             <ComposerPopover
               label={t("composeFormat")}
               panelClass="compose-format-menu"
+              alignRight
               trigger={<span className="compose-aa">Aa</span>}
             >
               {(close) => (
@@ -437,85 +804,18 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               )}
             </ComposerPopover>
 
-            {!ssh && <button
-              type="button"
-              className="icon-btn"
-              title={t("composeFolder")}
-              aria-label={t("composeFolder")}
-              disabled={!!pending || pickingFolder}
-              onClick={() => void handleFolder()}
-            >
-              <FolderClosed size={15} strokeWidth={2.3} />
-            </button>}
-
-            {ssh ? (
-              <span className={online ? "ssh-tag" : "ssh-tag offline"} title={ssh.address}>
-                <Server size={13} /><bdi>Codex · {sshLabel(ssh.target)}</bdi>
-              </span>
-            ) : <ConversationConfig
-              threadId={thread.threadId}
-              value={selected}
-              choices={choices}
-              agents={selectableAgents}
-              disabled={busy || submitting}
-            />}
-            {noInstalledAgents && (
+            {!busy && !staging && (
               <button
                 type="button"
-                className="btn btn-xs"
-                onClick={() => storeActions.setActiveTab("agents")}
-                title={t("noInstalledAgentsHint")}
+                className="icon-btn"
+                aria-label={t(expanded ? "composeRestore" : "composeMaximize")}
+                title={t(expanded ? "composeRestore" : "composeMaximize")}
+                onClick={() => setExpanded((v) => !v)}
               >
-                <AlertTriangle size={12} /> {t("openAgentsManager")}
+                {expanded ? <Minimize size={15} /> : <Maximize size={15} />}
               </button>
             )}
-          </div>
-          <div className="composer-actions">
-            <Select
-              className={`compose-permissions mode-${mode}`}
-              size="compact"
-              prefix={mode === "auto" ? <ShieldAlert size={14} /> : <Shield size={14} />}
-              value={mode}
-              options={modeOptions}
-              disabled={busy || !!pending}
-              onChange={handleModeChange}
-              ariaLabel={`${t("composePermissions")} · ${formatModeLabel(mode, t)}`}
-              menuMinWidth={296}
-              footer={
-                <div className="compose-permission-scope">
-                  {project?.maxExecutionMode && modeOptions.some((option) => option.locked) && (
-                    <strong>
-                      <Lock size={12} />
-                      {t("modeCappedByProject")} · {formatModeLabel(project.maxExecutionMode, t)}
-                    </strong>
-                  )}
-                  {t(permissionScope)}
-                </div>
-              }
-            />
-            {!busy && !staging && (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm compose-fold"
-                  aria-expanded={!folded}
-                  aria-label={t(folded ? "composeExpand" : "collapse")}
-                  onClick={() => resizeEditor(folded ? restoreSize.current : "folded")}
-                >
-                  <span>{t(folded ? "composeExpand" : "collapse")}</span>
-                  {folded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                </button>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label={t(expanded ? "composeRestore" : "composeMaximize")}
-                  title={t(expanded ? "composeRestore" : "composeMaximize")}
-                  onClick={() => resizeEditor(expanded ? "normal" : "expanded")}
-                >
-                  {expanded ? <Minimize size={18} /> : <Maximize size={18} />}
-                </button>
-              </>
-            )}
+
             {forking || (staging && !busy) ? (
               <span role="status" className="badge badge-neutral">
                 {t(forking ? "forking" : "stagingFiles")}
@@ -560,51 +860,24 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                 )}
               </>
             ) : (
-              <div className="btn-split-group compose-send">
-                <button
-                  type="button"
-                  className="btn btn-primary btn-split-main compose-send-main"
-                  disabled={!canSubmit}
-                  title={
-                    unavailable
-                      ? t("savedAgentMissingHint")
-                      : t(sendShortcut === "enter" ? "shortcutEnter" : "shortcutModEnter")
-                  }
-                  aria-label={t("send")}
-                  onClick={() => void handleSubmit()}
-                >
-                  <span>{t("send")}</span>
-                  <kbd>{sendShortcut === "enter" ? "Enter" : mac ? "⌘ Enter" : "Ctrl+Enter"}</kbd>
-                </button>
-                <ComposerPopover
-                  buttonClass="btn btn-split-caret compose-send-toggle"
-                  label={t("sendShortcut")}
-                  trigger={<ChevronDown size={15} className="compose-chevron" />}
-                  alignRight
-                  panelClass="compose-shortcuts"
-                >
-                  {(close) => (
-                    <>
-                      {(["enter", "mod_enter"] as const).map((key) => (
-                        <button
-                          type="button"
-                          key={key}
-                          className="compose-menu-item"
-                          aria-pressed={sendShortcut === key}
-                          onClick={() => {
-                            close();
-                            if (sendShortcut !== key)
-                              void storeActions.updateSettings({ sendShortcut: key });
-                          }}
-                        >
-                          {t(key === "enter" ? "shortcutEnter" : "shortcutModEnter")}
-                          {sendShortcut === key && <Check size={14} className="compose-check" />}
-                        </button>
-                      ))}
-                    </>
-                  )}
-                </ComposerPopover>
-              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm compose-send-single"
+                disabled={!canSubmit}
+                title={
+                  unavailable
+                    ? t("savedAgentMissingHint")
+                    : t(sendShortcut === "enter" ? "shortcutEnter" : "shortcutModEnter")
+                }
+                aria-label={t("send")}
+                onClick={() => void handleSubmit()}
+              >
+                <Send size={13} />
+                <span>{t("send")}</span>
+                <kbd className="compose-send-kbd">
+                  {sendShortcut === "enter" ? "↵" : mac ? "⌘↵" : "Ctrl↵"}
+                </kbd>
+              </button>
             )}
           </div>
         </div>

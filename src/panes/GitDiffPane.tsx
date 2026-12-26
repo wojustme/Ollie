@@ -1,4 +1,4 @@
-import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Virtuoso } from "react-virtuoso";
 import {
@@ -9,15 +9,49 @@ import {
   MessageSquare,
   CheckCircle2,
   X,
+  Maximize2,
+  PanelRight,
+  PanelLeft,
+  Plus,
+  ChevronDown,
+  ChevronUp,
+  ChevronRight,
+  List,
+  FolderTree,
+  Folder,
+  FolderOpen,
+  Search,
+  Check,
+  UnfoldVertical,
+  FoldVertical,
 } from "lucide-react";
+import "./diff-pro.css";
 import { useI18n } from "../i18n";
 import { Select } from "../components/Select";
 import { SshLocation, SshOffline, useSshOnline } from "../components/SshStatus";
 import * as cmd from "../ipc/commands";
-import { createPatchLoader, parseUnifiedPatch, patchWindow, ROW_HEIGHT, type ParsedDiffRow } from "../ipc/patches";
+import { composerDrafts } from "../ipc/drafts";
+import {
+  buildDiffFileTree,
+  buildFoldedSplitDiffRows,
+  computeIntralineMap,
+  createPatchLoader,
+  flattenDiffFileTree,
+  foldContextRows,
+  parseUnifiedPatch,
+  patchWindow,
+  ROW_HEIGHT,
+  type DiffSegment,
+  type DiffTreeNode,
+  type FlatDiffTreeRow,
+  type FoldedDiffRow,
+  type ParsedDiffRow,
+  type SplitDiffRow,
+} from "../ipc/patches";
 import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import { effectiveMode, foreground, patchBudget } from "../ipc/performance";
 import { useForeground } from "../usePerformance";
+import { detectLanguageFromPath, highlightCodeHtml } from "../utils/syntax";
 import type {
   DiffFileEntry,
   DiffFileStatus,
@@ -25,58 +59,438 @@ import type {
   WorktreeDiffResponse,
 } from "../ipc/types";
 
-const PatchRow = React.memo(({ row, index }: { row: ParsedDiffRow; index: number }) => (
-  <tr className={`diff-row-${row.type}`} aria-rowindex={index + 1}>
-    <td className="diff-line-num">{row.oldLine ?? ""}</td>
-    <td className="diff-line-num">{row.newLine ?? ""}</td>
-    <td className="diff-line-code">{row.text}</td>
-  </tr>
-));
+type DiffViewLayout = "unified" | "split";
+type DiffFileViewMode = "tree" | "flat";
 
-const PatchTable = React.memo(({ text }: { text: string }) => {
-  const { rows, width } = useMemo(() => parseUnifiedPatch(text), [text]);
-  const viewport = useRef<HTMLDivElement>(null);
-  const [height, setHeight] = useState(640);
-  const [scroll, setScroll] = useState(0);
-  const scrolled = useRef(false);
-  const range = patchWindow(rows.length, scroll, height);
-  useLayoutEffect(() => {
-    const pane = viewport.current!;
-    // Avoid forcing a synchronous WebKit layout on every cached file switch.
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry) setHeight(entry.contentRect.height);
-    });
-    const measure = () => {
-      scrolled.current = true;
-      setScroll(Math.floor(pane.scrollTop / (8 * ROW_HEIGHT)) * 8 * ROW_HEIGHT);
-    };
-    observer.observe(pane);
-    pane.addEventListener("scroll", measure, { passive: true });
-    return () => {
-      observer.disconnect();
-      pane.removeEventListener("scroll", measure);
-    };
-  }, []);
-  useLayoutEffect(() => {
-    if (!scrolled.current) return;
-    scrolled.current = false;
-    viewport.current!.scrollTo(0, 0);
-    setScroll(0);
-  }, [rows]);
-  return (
-    <div ref={viewport} className="diff-viewer-wrap">
-      <table className="diff-table" aria-rowcount={rows.length} style={{ minWidth: `calc(118px + ${width}ch)` }}>
-        <tbody>
-          <tr aria-hidden="true" style={{ height: range.first * ROW_HEIGHT }} />
-          {rows.slice(range.first, range.end).map((row, slot) => (
-            <PatchRow key={(range.first + slot) % (range.end - range.first)} row={row} index={range.first + slot} />
-          ))}
-          <tr aria-hidden="true" style={{ height: Math.max(0, rows.length - range.end) * ROW_HEIGHT }} />
-        </tbody>
-      </table>
-    </div>
-  );
-});
+const EMPTY_GAP_SET: ReadonlySet<number> = new Set();
+const EMPTY_STR_SET: ReadonlySet<string> = new Set();
+
+// Persist reviewed checkboxes per thread across drawer/full switches and thread navigation.
+const reviewedByThread = new Map<string, Set<string>>();
+let persistedFileViewMode: DiffFileViewMode = "tree";
+
+function collectFullyReviewedDirs(
+  nodes: DiffTreeNode[],
+  reviewed: ReadonlySet<string>
+): Set<string> {
+  const fullyReviewed = new Set<string>();
+  const walk = (node: DiffTreeNode): boolean => {
+    if (node.kind === "file") return reviewed.has(node.path);
+    const all = node.children.length > 0 && node.children.every(walk);
+    if (all) fullyReviewed.add(node.path);
+    return all;
+  };
+  for (const node of nodes) walk(node);
+  return fullyReviewed;
+}
+
+function splitPathParts(path: string): { basename: string; dir: string } {
+  const idx = path.lastIndexOf("/");
+  if (idx < 0) return { basename: path, dir: "" };
+  return { basename: path.slice(idx + 1), dir: path.slice(0, idx) };
+}
+
+function renderDiffCodeHtml(
+  row: ParsedDiffRow,
+  lang: string,
+  segments?: DiffSegment[]
+): string {
+  const body = row.type === "add" || row.type === "del" || row.type === "ctx"
+    ? row.text.slice(1)
+    : row.text;
+  if (!segments || segments.length <= 1) {
+    return highlightCodeHtml(body, lang);
+  }
+  const emClass = row.type === "add" ? "diff-em-add" : "diff-em-del";
+  return segments
+    .map((seg) => {
+      const inner = highlightCodeHtml(seg.text, lang);
+      return seg.emphasized ? `<span class="${emClass}">${inner}</span>` : inner;
+    })
+    .join("");
+}
+
+const GapPatchRow = React.memo(
+  ({
+    colSpan,
+    index,
+    label,
+    onExpand,
+  }: {
+    colSpan: number;
+    index: number;
+    label: string;
+    onExpand: () => void;
+  }) => (
+    <tr className="diff-row-gap" aria-rowindex={index + 1}>
+      <td colSpan={colSpan} className="diff-gap-cell">
+        <button
+          type="button"
+          className="diff-gap-btn"
+          onClick={onExpand}
+          title={label}
+          aria-label={label}
+        >
+          <span className="diff-gap-btn-inner">
+            <UnfoldVertical size={12} className="diff-gap-icon" aria-hidden="true" />
+            <span>{label}</span>
+          </span>
+        </button>
+      </td>
+    </tr>
+  )
+);
+
+const PatchRow = React.memo(
+  ({
+    row,
+    index,
+    lang,
+    segments,
+    onQuote,
+    quoteTitle,
+  }: {
+    row: ParsedDiffRow;
+    index: number;
+    lang: string;
+    segments?: DiffSegment[];
+    onQuote?: (line: number) => void;
+    quoteTitle?: string;
+  }) => {
+    const sign = row.type === "add" ? "+" : row.type === "del" ? "-" : "";
+    const lineForQuote = row.newLine ?? row.oldLine;
+    const html = useMemo(() => renderDiffCodeHtml(row, lang, segments), [row, lang, segments]);
+    return (
+      <tr className={`diff-row-${row.type}`} aria-rowindex={index + 1}>
+        <td className="diff-line-num">
+          {lineForQuote != null && onQuote && (
+            <button
+              type="button"
+              className="diff-quote-btn"
+              title={quoteTitle}
+              aria-label={quoteTitle}
+              onClick={() => onQuote(lineForQuote)}
+            >
+              <Plus size={11} />
+            </button>
+          )}
+          {row.oldLine ?? ""}
+        </td>
+        <td className="diff-line-num">{row.newLine ?? ""}</td>
+        <td className="diff-line-sign" aria-hidden="true">{sign}</td>
+        <td
+          className="diff-line-code"
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+      </tr>
+    );
+  }
+);
+
+const SplitPatchRow = React.memo(
+  ({
+    item,
+    index,
+    lang,
+    intraline,
+    onQuote,
+    quoteTitle,
+  }: {
+    item: SplitDiffRow;
+    index: number;
+    lang: string;
+    intraline: Map<number, DiffSegment[]>;
+    onQuote?: (line: number) => void;
+    quoteTitle?: string;
+  }) => {
+    if (item.kind === "hunk" || item.kind === "meta") {
+      return (
+        <tr className={`diff-row-${item.kind}`} aria-rowindex={index + 1}>
+          <td colSpan={6} className="diff-line-code">
+            {item.text}
+          </td>
+        </tr>
+      );
+    }
+    const left = item.left;
+    const right = item.right;
+    const leftHtml = left
+      ? renderDiffCodeHtml(left.row, lang, intraline.get(left.idx))
+      : "";
+    const rightHtml = right
+      ? renderDiffCodeHtml(right.row, lang, intraline.get(right.idx))
+      : "";
+    const leftCls = left ? `diff-row-${left.row.type}` : "diff-cell-empty";
+    const rightCls = right ? `diff-row-${right.row.type}` : "diff-cell-empty";
+    const rightLine = right?.row.newLine ?? right?.row.oldLine ?? null;
+
+    return (
+      <tr aria-rowindex={index + 1}>
+        <td className={`diff-line-num ${leftCls}`}>{left?.row.oldLine ?? ""}</td>
+        <td className={`diff-line-sign ${leftCls}`} aria-hidden="true">
+          {left?.row.type === "del" ? "-" : ""}
+        </td>
+        <td
+          className={`diff-split-cell-code ${leftCls}`}
+          dangerouslySetInnerHTML={{ __html: leftHtml }}
+        />
+        <td className={`diff-line-num diff-split-divider ${rightCls}`}>
+          {rightLine != null && onQuote && (
+            <button
+              type="button"
+              className="diff-quote-btn"
+              title={quoteTitle}
+              aria-label={quoteTitle}
+              onClick={() => onQuote(rightLine)}
+            >
+              <Plus size={11} />
+            </button>
+          )}
+          {right?.row.newLine ?? ""}
+        </td>
+        <td className={`diff-line-sign ${rightCls}`} aria-hidden="true">
+          {right?.row.type === "add" ? "+" : ""}
+        </td>
+        <td
+          className={`diff-split-cell-code ${rightCls}`}
+          dangerouslySetInnerHTML={{ __html: rightHtml }}
+        />
+      </tr>
+    );
+  }
+);
+
+const PatchTable = React.memo(
+  ({
+    rows,
+    width,
+    filePath,
+    layout,
+    expandedGaps,
+    onExpandGap,
+    onQuoteLine,
+    hunkJumpRef,
+  }: {
+    rows: ParsedDiffRow[];
+    width: number;
+    filePath: string;
+    layout: DiffViewLayout;
+    expandedGaps: ReadonlySet<number>;
+    onExpandGap: (gapId: number) => void;
+    onQuoteLine: (line: number) => void;
+    hunkJumpRef: React.MutableRefObject<((dir: 1 | -1) => void) | null>;
+  }) => {
+    const { locale, t } = useI18n();
+    const isZh = locale === "zh-CN";
+    const lang = useMemo(() => detectLanguageFromPath(filePath), [filePath]);
+    const basename = useMemo(() => splitPathParts(filePath).basename, [filePath]);
+    const intraline = useMemo(() => computeIntralineMap(rows), [rows]);
+    const foldedRows = useMemo(
+      () => foldContextRows(rows, expandedGaps),
+      [rows, expandedGaps]
+    );
+    const splitRows = useMemo(
+      () => (layout === "split" ? buildFoldedSplitDiffRows(foldedRows) : null),
+      [layout, foldedRows]
+    );
+    const totalCount = splitRows ? splitRows.length : foldedRows.length;
+    const hunkIndices = useMemo(() => {
+      const list: number[] = [];
+      if (splitRows) {
+        splitRows.forEach((r, idx) => {
+          if (r.kind === "hunk") list.push(idx);
+        });
+      } else {
+        foldedRows.forEach((item, idx) => {
+          if (item.kind === "row" && item.row.type === "hunk") list.push(idx);
+        });
+      }
+      return list;
+    }, [foldedRows, splitRows]);
+
+    const formatGapLabel = useCallback(
+      (count: number) =>
+        isZh
+          ? `展开 ${count} 行未变更上下文`
+          : `Expand ${count} unchanged ${count === 1 ? "line" : "lines"}`,
+      [isZh]
+    );
+
+    const viewport = useRef<HTMLDivElement>(null);
+    const [height, setHeight] = useState(640);
+    const [scroll, setScroll] = useState(0);
+    const scrolled = useRef(false);
+    const range = patchWindow(totalCount, scroll, height);
+
+    useLayoutEffect(() => {
+      const pane = viewport.current!;
+      const observer = new ResizeObserver(([entry]) => {
+        if (entry) setHeight(entry.contentRect.height);
+      });
+      const measure = () => {
+        scrolled.current = true;
+        setScroll(Math.floor(pane.scrollTop / (8 * ROW_HEIGHT)) * 8 * ROW_HEIGHT);
+      };
+      observer.observe(pane);
+      pane.addEventListener("scroll", measure, { passive: true });
+      return () => {
+        observer.disconnect();
+        pane.removeEventListener("scroll", measure);
+      };
+    }, []);
+
+    useLayoutEffect(() => {
+      if (!scrolled.current) return;
+      scrolled.current = false;
+      viewport.current!.scrollTo(0, 0);
+      setScroll(0);
+    }, [rows, layout]);
+
+    useLayoutEffect(() => {
+      const pane = viewport.current;
+      if (!pane) return;
+      const maxScroll = Math.max(0, totalCount * ROW_HEIGHT - height);
+      if (scroll > maxScroll) {
+        const clamped =
+          Math.floor(Math.min(pane.scrollTop, maxScroll) / (8 * ROW_HEIGHT)) * 8 * ROW_HEIGHT;
+        setScroll(Math.max(0, clamped));
+      }
+    }, [totalCount, height, scroll]);
+
+    useEffect(() => {
+      hunkJumpRef.current = (dir: 1 | -1) => {
+        const pane = viewport.current;
+        if (!pane || hunkIndices.length === 0) return;
+        const curRow = Math.floor(pane.scrollTop / ROW_HEIGHT);
+        let target: number | undefined;
+        if (dir === 1) {
+          target = hunkIndices.find((idx) => idx > curRow + 1) ?? hunkIndices[0];
+        } else {
+          for (let i = hunkIndices.length - 1; i >= 0; i--) {
+            if (hunkIndices[i]! < curRow - 1) {
+              target = hunkIndices[i];
+              break;
+            }
+          }
+          if (target === undefined) target = hunkIndices[hunkIndices.length - 1];
+        }
+        if (target !== undefined) {
+          pane.scrollTo({ top: Math.max(0, target * ROW_HEIGHT - ROW_HEIGHT), behavior: "smooth" });
+        }
+      };
+      return () => {
+        hunkJumpRef.current = null;
+      };
+    }, [hunkIndices, hunkJumpRef]);
+
+    const poolSize = Math.max(1, range.end - range.first);
+
+    if (splitRows) {
+      return (
+        <div ref={viewport} className="diff-viewer-wrap">
+          <table className="diff-split-table" aria-rowcount={splitRows.length}>
+            <colgroup>
+              <col style={{ width: 44 }} />
+              <col style={{ width: 20 }} />
+              <col />
+              <col style={{ width: 44 }} />
+              <col style={{ width: 20 }} />
+              <col />
+            </colgroup>
+            <tbody>
+              <tr aria-hidden="true" style={{ height: range.first * ROW_HEIGHT }} />
+              {splitRows.slice(range.first, range.end).map((item, slot) => {
+                const displayIdx = range.first + slot;
+                const slotKey = displayIdx % poolSize;
+                if (item.kind === "gap" && item.gapId !== undefined && item.count !== undefined) {
+                  const gapId = item.gapId;
+                  return (
+                    <GapPatchRow
+                      key={`gap-${slotKey}`}
+                      colSpan={6}
+                      index={displayIdx}
+                      label={formatGapLabel(item.count)}
+                      onExpand={() => onExpandGap(gapId)}
+                    />
+                  );
+                }
+                const rightLine = item.right?.row.newLine ?? item.right?.row.oldLine ?? null;
+                return (
+                  <SplitPatchRow
+                    key={`row-${slotKey}`}
+                    item={item}
+                    index={displayIdx}
+                    lang={lang}
+                    intraline={intraline}
+                    onQuote={onQuoteLine}
+                    quoteTitle={
+                      rightLine != null
+                        ? t("diffQuoteLine", { file: basename, line: rightLine })
+                        : undefined
+                    }
+                  />
+                );
+              })}
+              <tr
+                aria-hidden="true"
+                style={{ height: Math.max(0, splitRows.length - range.end) * ROW_HEIGHT }}
+              />
+            </tbody>
+          </table>
+        </div>
+      );
+    }
+
+    return (
+      <div ref={viewport} className="diff-viewer-wrap">
+        <table
+          className="diff-table"
+          aria-rowcount={foldedRows.length}
+          style={{ minWidth: `calc(140px + ${width}ch)` }}
+        >
+          <tbody>
+            <tr aria-hidden="true" style={{ height: range.first * ROW_HEIGHT }} />
+            {foldedRows.slice(range.first, range.end).map((item, slot) => {
+              const displayIdx = range.first + slot;
+              const slotKey = displayIdx % poolSize;
+              if (item.kind === "gap") {
+                return (
+                  <GapPatchRow
+                    key={`gap-${slotKey}`}
+                    colSpan={4}
+                    index={displayIdx}
+                    label={formatGapLabel(item.count)}
+                    onExpand={() => onExpandGap(item.gapId)}
+                  />
+                );
+              }
+              const line = item.row.newLine ?? item.row.oldLine;
+              return (
+                <PatchRow
+                  key={`row-${slotKey}`}
+                  row={item.row}
+                  index={displayIdx}
+                  lang={lang}
+                  segments={intraline.get(item.idx)}
+                  onQuote={onQuoteLine}
+                  quoteTitle={
+                    line != null
+                      ? t("diffQuoteLine", { file: basename, line })
+                      : undefined
+                  }
+                />
+              );
+            })}
+            <tr
+              aria-hidden="true"
+              style={{ height: Math.max(0, foldedRows.length - range.end) * ROW_HEIGHT }}
+            />
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+);
 
 function statusLetter(status: DiffFileStatus): string {
   switch (status) {
@@ -91,14 +505,17 @@ function statusLetter(status: DiffFileStatus): string {
   }
 }
 
-export const GitDiffPane: React.FC = () => {
-  const { t } = useI18n();
+export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: paneMode = "full" }) => {
+  const { locale, t } = useI18n();
+  const isZh = locale === "zh-CN";
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
   const threads = useStoreSelector((s) => s.threads);
   const projects = useStoreSelector((s) => s.projects);
   const diffTurnSeq = useStoreSelector((s) => s.diffTurnSeq);
-  const mode = useStoreSelector(effectiveMode);
-  const budget = patchBudget(mode, useForeground());
+  const diffSelectedFile = useStoreSelector((s) => s.diffSelectedFile);
+  const modalOpen = useStoreSelector((s) => s.activeModal !== null);
+  const perfMode = useStoreSelector(effectiveMode);
+  const budget = patchBudget(perfMode, useForeground());
   const lastSnapshot = useStoreSelector((s) =>
     s.activeThreadId ? s.turnsByThread[s.activeThreadId]?.at(-1)?.postSnapshotRef : null
   );
@@ -113,27 +530,56 @@ export const GitDiffPane: React.FC = () => {
 
   const [snapshotSeqs, setSnapshotSeqs] = useState<number[]>([]);
   const [refresh, setRefresh] = useState(0);
+  const [viewLayout, setViewLayout] = useState<DiffViewLayout>("unified");
+  const [fileViewMode, setFileViewMode] = useState<DiffFileViewMode>(persistedFileViewMode);
+  const [filterQuery, setFilterQuery] = useState("");
+  const [collapsedDirs, setCollapsedDirs] = useState<ReadonlySet<string>>(() => new Set());
+  const [reviewedRevision, setReviewedRevision] = useState(0);
+  const [filesOpen, setFilesOpen] = useState(paneMode === "full");
+  const [filesWidth, setFilesWidth] = useState(248);
+  const filesAsideRef = useRef<HTMLElement | null>(null);
+  const filesDragRef = useRef<{ pointerId: number; offset: number } | null>(null);
+  const hunkJumpRef = useRef<((dir: 1 | -1) => void) | null>(null);
+
+  const changeFileViewMode = useCallback((next: DiffFileViewMode) => {
+    persistedFileViewMode = next;
+    setFileViewMode(next);
+  }, []);
+
+  useEffect(() => {
+    setFilterQuery("");
+    setCollapsedDirs(new Set());
+  }, [activeThreadId]);
+
   useEffect(() => {
     if (!activeThreadId || !hasProject) {
       setSnapshotSeqs([]);
       return;
     }
     let live = true;
-    void cmd.listSnapshotSeqs(activeThreadId).then((seqs) => {
-      if (live) setSnapshotSeqs(seqs.reverse());
-    }).catch((err) => {
-      if (live) pushToast(String(err), "error");
-    });
-    return () => { live = false; };
+    void cmd
+      .listSnapshotSeqs(activeThreadId)
+      .then((seqs) => {
+        if (live) setSnapshotSeqs(seqs.reverse());
+      })
+      .catch((err) => {
+        if (live) pushToast(String(err), "error");
+      });
+    return () => {
+      live = false;
+    };
   }, [activeThreadId, hasProject, lastSnapshot, refresh]);
 
-  const scopeOptions = useMemo(() => [
-    { value: "live", label: t("liveWorkingTree") },
-    ...snapshotSeqs.map((seq) => ({
-      value: String(seq),
-      label: t("turnSnapshot", { seq }),
-    })),
-  ], [snapshotSeqs, t]);
+  const scopeOptions = useMemo(
+    () => [
+      { value: "live", label: t("liveWorkingTree") },
+      ...snapshotSeqs.map((seq) => ({
+        value: String(seq),
+        label: t("turnSnapshot", { seq }),
+      })),
+    ],
+    [snapshotSeqs, t]
+  );
 
   const [summary, setSummary] = useState<{
     seq: number | null;
@@ -143,9 +589,17 @@ export const GitDiffPane: React.FC = () => {
   const [loadError, setLoadError] = useState<string | null>(null);
   const diff = summary?.seq === diffTurnSeq ? summary.diff : null;
   const loading = !diff && !loadError;
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const previewPath = useEffectEvent(() => selectedPath ?? "");
+  const [selectedPath, setSelectedPath] = useState<string | null>(diffSelectedFile);
+  const previewPath = useEffectEvent(() => selectedPath ?? diffSelectedFile ?? "");
   const [confirmRevert, setConfirmRevert] = useState(false);
+
+  // Sync external file jump target from store
+  useEffect(() => {
+    if (diffSelectedFile) {
+      setSelectedPath(diffSelectedFile);
+      storeActions.setDiffSelectedFile(null);
+    }
+  }, [diffSelectedFile]);
 
   // Land Worktree Modal State
   const [landOpen, setLandOpen] = useState(false);
@@ -171,7 +625,8 @@ export const GitDiffPane: React.FC = () => {
     setLoadError(null);
     setSummary(null);
     setPatch(null);
-    void cmd.getThreadDiffSummary(activeThreadId, diffTurnSeq, previewPath())
+    void cmd
+      .getThreadDiffSummary(activeThreadId, diffTurnSeq, previewPath())
       .then((response) => {
         if (!live) return;
         setSummary({ seq: diffTurnSeq, diff: response });
@@ -182,7 +637,9 @@ export const GitDiffPane: React.FC = () => {
       .catch((err) => {
         if (live) setLoadError(String(err));
       });
-    return () => { live = false; };
+    return () => {
+      live = false;
+    };
   }, [activeThreadId, hasProject, diffTurnSeq, refresh, remoteSnapshot]);
 
   const selectedFile = useMemo(
@@ -194,8 +651,12 @@ export const GitDiffPane: React.FC = () => {
     if (!activeThreadId || !diff || !online) return null;
     return createPatchLoader(async (file) => {
       const response = await cmd.getThreadFileDiff(
-        activeThreadId, diffTurnSeq, file.path, file.oldPath,
-        diffTurnSeq == null ? diff.headRef : null, true
+        activeThreadId,
+        diffTurnSeq,
+        file.path,
+        file.oldPath,
+        diffTurnSeq == null ? diff.headRef : null,
+        true
       );
       return response.files.find((f) => f.path === file.path)?.patch ?? "";
     });
@@ -205,21 +666,21 @@ export const GitDiffPane: React.FC = () => {
     selectPatch?.setCapacity(budget.files);
   }, [selectPatch, budget.files]);
 
-  // A warm patch should never pass through a blank loading state. Commit
-  // the selection and its bounded viewport together in the click handler.
-  // Cold reads remain asynchronous, and never block the file list.
-  const chooseFile = React.useCallback((file: DiffFileEntry) => {
-    const text = file.patch || selectPatch?.cached(file);
-    if (text === undefined) {
-      setPatch(null);
-      setSelectedPath(file.path);
-      return;
-    }
-    flushSync(() => {
-      setSelectedPath(file.path);
-      setPatch({ file, text });
-    });
-  }, [selectPatch]);
+  const chooseFile = useCallback(
+    (file: DiffFileEntry) => {
+      const text = file.patch || selectPatch?.cached(file);
+      if (text === undefined) {
+        setPatch(null);
+        setSelectedPath(file.path);
+        return;
+      }
+      flushSync(() => {
+        setSelectedPath(file.path);
+        setPatch({ file, text });
+      });
+    },
+    [selectPatch]
+  );
 
   useEffect(() => {
     if (import.meta.env.VITE_OLLIE_BENCH !== "1" || !selectPatch || !diff) return;
@@ -244,18 +705,241 @@ export const GitDiffPane: React.FC = () => {
   }, [selectPatch, selectedFile, patch?.file]);
 
   const patchText = selectedFile?.patch || (patch?.file === selectedFile ? patch.text : null);
+  const parsedPatch = useMemo(
+    () => (patchText ? parseUnifiedPatch(patchText) : null),
+    [patchText]
+  );
+
+  // Per-file expanded context gaps (auto-resets synchronously when file/patch changes)
+  const currentFilePath = selectedFile?.path ?? "";
+  const [gapState, setGapState] = useState<{
+    path: string;
+    text: string | null;
+    ids: ReadonlySet<number>;
+  }>({
+    path: "",
+    text: null,
+    ids: EMPTY_GAP_SET,
+  });
+  const expandedGaps =
+    gapState.path === currentFilePath && gapState.text === patchText
+      ? gapState.ids
+      : EMPTY_GAP_SET;
+
+  const allGapIds = useMemo(() => {
+    if (!parsedPatch) return [];
+    return foldContextRows(parsedPatch.rows, EMPTY_GAP_SET)
+      .filter((item): item is Extract<FoldedDiffRow, { kind: "gap" }> => item.kind === "gap")
+      .map((item) => item.gapId);
+  }, [parsedPatch]);
+
+  const hasCollapsedGaps = useMemo(
+    () => allGapIds.some((id) => !expandedGaps.has(id)),
+    [allGapIds, expandedGaps]
+  );
+
+  const handleExpandGap = useCallback(
+    (gapId: number) => {
+      setGapState((prev) => {
+        const same = prev.path === currentFilePath && prev.text === patchText;
+        const next = new Set(same ? prev.ids : []);
+        next.add(gapId);
+        return { path: currentFilePath, text: patchText, ids: next };
+      });
+    },
+    [currentFilePath, patchText]
+  );
+
+  const handleToggleAllContext = useCallback(() => {
+    setGapState((prev) => {
+      const same = prev.path === currentFilePath && prev.text === patchText;
+      const current = same ? prev.ids : EMPTY_GAP_SET;
+      const anyCollapsed = allGapIds.some((id) => !current.has(id));
+      return {
+        path: currentFilePath,
+        text: patchText,
+        ids: anyCollapsed ? new Set(allGapIds) : EMPTY_GAP_SET,
+      };
+    });
+  }, [currentFilePath, patchText, allGapIds]);
+
+  // Reviewed state persisted per thread
+  const reviewedSet: ReadonlySet<string> = useMemo(() => {
+    void reviewedRevision;
+    if (!activeThreadId) return EMPTY_STR_SET;
+    return reviewedByThread.get(activeThreadId) ?? EMPTY_STR_SET;
+  }, [activeThreadId, reviewedRevision]);
+
+  const toggleReviewed = useCallback(
+    (filePath: string) => {
+      if (!activeThreadId) return;
+      let set = reviewedByThread.get(activeThreadId);
+      if (!set) {
+        set = new Set<string>();
+        reviewedByThread.set(activeThreadId, set);
+      }
+      if (set.has(filePath)) set.delete(filePath);
+      else set.add(filePath);
+      setReviewedRevision((v) => v + 1);
+    },
+    [activeThreadId]
+  );
+
+  const totalFilesCount = diff?.files.length ?? 0;
+  const reviewedCount = useMemo(() => {
+    if (!diff) return 0;
+    let count = 0;
+    for (const file of diff.files) {
+      if (reviewedSet.has(file.path)) count++;
+    }
+    return count;
+  }, [diff, reviewedSet]);
+
+  const normalizedFilter = filterQuery.trim().toLowerCase();
+  const filteredFiles = useMemo(() => {
+    if (!diff) return [];
+    if (!normalizedFilter) return diff.files;
+    return diff.files.filter(
+      (f) =>
+        f.path.toLowerCase().includes(normalizedFilter) ||
+        (f.oldPath ? f.oldPath.toLowerCase().includes(normalizedFilter) : false)
+    );
+  }, [diff, normalizedFilter]);
+
+  const fileTree = useMemo(
+    () => (fileViewMode === "tree" ? buildDiffFileTree(filteredFiles) : []),
+    [fileViewMode, filteredFiles]
+  );
+
+  const flatTreeRows = useMemo(
+    () =>
+      fileViewMode === "tree"
+        ? flattenDiffFileTree(fileTree, normalizedFilter ? EMPTY_STR_SET : collapsedDirs)
+        : [],
+    [fileViewMode, fileTree, collapsedDirs, normalizedFilter]
+  );
+
+  const fullyReviewedDirs = useMemo(
+    () =>
+      fileViewMode === "tree"
+        ? collectFullyReviewedDirs(fileTree, reviewedSet)
+        : EMPTY_STR_SET,
+    [fileViewMode, fileTree, reviewedSet]
+  );
+
+  const toggleDir = useCallback((dirPath: string) => {
+    setCollapsedDirs((prev) => {
+      const next = new Set(prev);
+      if (next.has(dirPath)) next.delete(dirPath);
+      else next.add(dirPath);
+      return next;
+    });
+  }, []);
+
+  const navFiles = useMemo(() => {
+    if (fileViewMode === "tree") {
+      const fromTree = flatTreeRows
+        .filter((r): r is Extract<FlatDiffTreeRow, { kind: "file" }> => r.kind === "file")
+        .map((r) => r.node.file);
+      if (fromTree.length > 0) return fromTree;
+    }
+    if (filteredFiles.length > 0) return filteredFiles;
+    return diff?.files ?? [];
+  }, [fileViewMode, flatTreeRows, filteredFiles, diff]);
 
   useEffect(() => {
     if (!budget.preload || !diff || !selectedFile || !selectPatch || patchText === null) return;
     const next = diff.files[diff.files.indexOf(selectedFile) + 1];
     if (!next) return;
-    // Give explicit selections priority. Speculative reads use this exact
-    // snapshot and can never populate the next summary's cache.
     const timer = window.setTimeout(() => {
       if (foreground()) selectPatch.preload(next);
     }, 300);
     return () => window.clearTimeout(timer);
   }, [budget.preload, diff, selectedFile, selectPatch, patchText]);
+
+  // Keyboard navigation in Full Diff mode: j/k switch file, n/p jump hunks, r toggle reviewed
+  useEffect(() => {
+    if (paneMode !== "full" || modalOpen || landOpen || !diff || diff.files.length === 0) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      if (ev.key === "n") {
+        ev.preventDefault();
+        hunkJumpRef.current?.(1);
+      } else if (ev.key === "p") {
+        ev.preventDefault();
+        hunkJumpRef.current?.(-1);
+      } else if (ev.key === "r" && selectedFile) {
+        ev.preventDefault();
+        toggleReviewed(selectedFile.path);
+      } else if (ev.key === "j" || ev.key === "k") {
+        ev.preventDefault();
+        if (navFiles.length === 0) return;
+        const idx = selectedFile
+          ? navFiles.findIndex((f) => f.path === selectedFile.path)
+          : -1;
+        const delta = ev.key === "j" ? 1 : -1;
+        const base = idx >= 0 ? idx : ev.key === "j" ? -1 : 0;
+        const nextIdx = (base + delta + navFiles.length) % navFiles.length;
+        const nextFile = navFiles[nextIdx];
+        if (nextFile) chooseFile(nextFile);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [paneMode, modalOpen, landOpen, diff, selectedFile, navFiles, chooseFile, toggleReviewed]);
+
+  const handleQuoteLine = useCallback(
+    (line: number) => {
+      if (!activeThreadId || !selectedFile) return;
+      const refStr = `${selectedFile.path}:L${line}`;
+      const threadDraft = composerDrafts.forThread(activeThreadId);
+      const current = threadDraft.read().prompt;
+      const needsSpace = current.length > 0 && !/\s$/.test(current);
+      threadDraft.setPrompt(`${current}${needsSpace ? " " : ""}\`${refStr}\` `);
+      pushToast(t("diffQuotedToast", { ref: refStr }), "info");
+      if (paneMode === "full") {
+        storeActions.toggleDiffDrawer(true, { preferFullOnNarrow: false });
+      }
+      requestAnimationFrame(() => {
+        const editor = document.querySelector<HTMLElement>(".composer-textarea");
+        editor?.focus();
+      });
+    },
+    [activeThreadId, paneMode, selectedFile, t]
+  );
+
+  const handleFilesPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
+    if (filesDragRef.current || ev.button !== 0 || !ev.isPrimary) return;
+    ev.preventDefault();
+    ev.currentTarget.setPointerCapture(ev.pointerId);
+    filesDragRef.current = { pointerId: ev.pointerId, offset: filesWidth - ev.clientX };
+  };
+
+  const handleFilesResize = (ev: React.PointerEvent<HTMLDivElement>) => {
+    if (filesDragRef.current?.pointerId !== ev.pointerId || !filesAsideRef.current) return;
+    const next = Math.max(170, Math.min(440, Math.round(ev.clientX + filesDragRef.current.offset)));
+    filesAsideRef.current.style.width = `${next}px`;
+    if (ev.type === "pointerup") {
+      filesDragRef.current = null;
+      setFilesWidth(next);
+    }
+  };
+
+  const handleFilesCancel = (ev: React.PointerEvent<HTMLDivElement>) => {
+    if (filesDragRef.current?.pointerId !== ev.pointerId) return;
+    filesDragRef.current = null;
+    if (filesAsideRef.current) filesAsideRef.current.style.width = `${filesWidth}px`;
+  };
 
   const copyPatch = async () => {
     if (!patchText) return;
@@ -335,9 +1019,21 @@ export const GitDiffPane: React.FC = () => {
 
   return (
     <div className="diff-pane">
-      {project?.ssh && <SshLocation ssh={project.ssh} path={thread.worktreePath} branch={thread.worktreeBranch} />}
+      {project?.ssh && (
+        <SshLocation ssh={project.ssh} path={thread.worktreePath} branch={thread.worktreeBranch} />
+      )}
       <div className="diff-toolbar">
         <div className="diff-toolbar-left">
+          <button
+            type="button"
+            className={`icon-btn${filesOpen ? " active" : ""}`}
+            title={t("diffToggleFiles")}
+            aria-label={t("diffToggleFiles")}
+            onClick={() => setFilesOpen((v) => !v)}
+          >
+            <PanelLeft size={14} />
+          </button>
+
           <Select
             size="compact"
             value={diffTurnSeq == null ? "live" : String(diffTurnSeq)}
@@ -345,15 +1041,12 @@ export const GitDiffPane: React.FC = () => {
               storeActions.setDiffTurnSeq(val === "live" ? null : Number(val));
             }}
             ariaLabel="Diff Scope"
-            menuMinWidth={240}
+            menuMinWidth={220}
             options={scopeOptions}
           />
 
           {diff && (
             <>
-              <span className="badge badge-neutral mono">
-                {diff.baseRef.slice(-14)} → {diff.headRef.slice(-14)}
-              </span>
               <span className="badge badge-ok mono">+{diff.totalAdditions}</span>
               <span className="badge badge-danger mono">-{diff.totalDeletions}</span>
               <span className="badge badge-neutral">
@@ -364,17 +1057,58 @@ export const GitDiffPane: React.FC = () => {
         </div>
 
         <div className="diff-toolbar-right">
+          {paneMode === "full" && (
+            <div className="diff-view-switch" role="group" aria-label="Diff View">
+              <button
+                type="button"
+                className={`diff-view-btn${viewLayout === "unified" ? " active" : ""}`}
+                onClick={() => setViewLayout("unified")}
+              >
+                {t("diffViewUnified")}
+              </button>
+              <button
+                type="button"
+                className={`diff-view-btn${viewLayout === "split" ? " active" : ""}`}
+                onClick={() => setViewLayout("split")}
+              >
+                {t("diffViewSplit")}
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
-            className="btn btn-sm"
-            disabled={loading}
-            onClick={() => setRefresh((n) => n + 1)}
+            className="icon-btn"
+            title={t("diffPrevHunk")}
+            aria-label={t("diffPrevHunk")}
+            onClick={() => hunkJumpRef.current?.(-1)}
           >
-            <RefreshCw size={13} />
-            <span>{t("refreshDiff")}</span>
+            <ChevronUp size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title={t("diffNextHunk")}
+            aria-label={t("diffNextHunk")}
+            onClick={() => hunkJumpRef.current?.(1)}
+          >
+            <ChevronDown size={14} />
           </button>
 
-          {!project?.ssh && diffTurnSeq != null && diff &&
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={loading}
+            title={t("refreshDiff")}
+            aria-label={t("refreshDiff")}
+            onClick={() => setRefresh((n) => n + 1)}
+          >
+            <RefreshCw size={13.5} />
+          </button>
+
+          {!project?.ssh &&
+            diffTurnSeq != null &&
+            diff &&
             (confirmRevert ? (
               <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                 <span style={{ fontSize: 12, color: "var(--status-danger)" }}>
@@ -422,6 +1156,41 @@ export const GitDiffPane: React.FC = () => {
               <span>{t("landWorktree")}</span>
             </button>
           )}
+
+          {paneMode === "drawer" ? (
+            <>
+              <button
+                type="button"
+                className="icon-btn"
+                title={t("diffExpandFull")}
+                aria-label={t("diffExpandFull")}
+                onClick={() => storeActions.setActiveTab("diff")}
+              >
+                <Maximize2 size={13.5} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                title={t("diffCloseDrawer")}
+                aria-label={t("diffCloseDrawer")}
+                onClick={() => storeActions.toggleDiffDrawer(false)}
+              >
+                <X size={14} />
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="icon-btn"
+              title={t("diffCollapseSplit")}
+              aria-label={t("diffCollapseSplit")}
+              onClick={() =>
+                storeActions.toggleDiffDrawer(true, { preferFullOnNarrow: false })
+              }
+            >
+              <PanelRight size={14} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -439,49 +1208,282 @@ export const GitDiffPane: React.FC = () => {
         </div>
       ) : (
         <div className="diff-split">
-          <aside className="diff-files-sidebar">
-            <Virtuoso data={diff.files} fixedItemHeight={34} itemContent={(_, file) => {
-              const active = selectedFile?.path === file.path;
-              return (
-                <button
-                  key={file.path}
-                  type="button"
-                  className={`diff-file-btn${active ? " active" : ""}`}
-                  onClick={() => chooseFile(file)}
-                >
-                  <span className={`diff-status-char ${file.status}`}>
-                    {statusLetter(file.status)}
-                  </span>
-                  <span
-                    className="mono"
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      fontSize: 11.8,
-                    }}
-                    title={file.path}
-                  >
-                    {file.path}
-                  </span>
-                  <span
-                    className="mono"
-                    style={{ fontSize: 11, color: "var(--status-ok)" }}
-                  >
-                    +{file.additions}
-                  </span>
-                  <span
-                    className="mono"
-                    style={{ fontSize: 11, color: "var(--status-danger)" }}
-                  >
-                    -{file.deletions}
-                  </span>
-                </button>
-              );
-            }} />
-          </aside>
+          {filesOpen && (
+            <>
+              <aside
+                ref={filesAsideRef}
+                className="diff-files-sidebar diff-pro-sidebar"
+                style={{ width: filesWidth }}
+              >
+                <div className="diff-sidebar-header">
+                  <div className="diff-sidebar-controls">
+                    <div className="diff-filter-box">
+                      <Search size={12} className="diff-filter-icon" aria-hidden="true" />
+                      <input
+                        type="text"
+                        className="diff-filter-input"
+                        value={filterQuery}
+                        onChange={(e) => setFilterQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            if (filterQuery) setFilterQuery("");
+                            else e.currentTarget.blur();
+                          }
+                        }}
+                        placeholder={isZh ? "筛选文件…" : "Filter files…"}
+                        aria-label={isZh ? "筛选文件" : "Filter files"}
+                      />
+                      {filterQuery && (
+                        <button
+                          type="button"
+                          className="diff-filter-clear"
+                          onClick={() => setFilterQuery("")}
+                          title={isZh ? "清除筛选" : "Clear filter"}
+                          aria-label={isZh ? "清除筛选" : "Clear filter"}
+                        >
+                          <X size={11} />
+                        </button>
+                      )}
+                    </div>
+
+                    <div
+                      className="diff-tree-switch"
+                      role="group"
+                      aria-label={isZh ? "文件列表视图" : "File list view"}
+                    >
+                      <button
+                        type="button"
+                        className={`diff-tree-switch-btn${fileViewMode === "flat" ? " active" : ""}`}
+                        onClick={() => changeFileViewMode("flat")}
+                        title={isZh ? "平铺列表视图" : "Flat list view"}
+                        aria-label={isZh ? "平铺列表视图" : "Flat list view"}
+                        aria-pressed={fileViewMode === "flat"}
+                      >
+                        <List size={12.5} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`diff-tree-switch-btn${fileViewMode === "tree" ? " active" : ""}`}
+                        onClick={() => changeFileViewMode("tree")}
+                        title={isZh ? "目录树视图" : "Directory tree view"}
+                        aria-label={isZh ? "目录树视图" : "Directory tree view"}
+                        aria-pressed={fileViewMode === "tree"}
+                      >
+                        <FolderTree size={12.5} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="diff-reviewed-progress">
+                    <span
+                      className={`diff-reviewed-label${
+                        totalFilesCount > 0 && reviewedCount === totalFilesCount ? " all-done" : ""
+                      }`}
+                    >
+                      {isZh
+                        ? `已审阅 ${reviewedCount}/${totalFilesCount}`
+                        : `${reviewedCount}/${totalFilesCount} reviewed`}
+                    </span>
+                    <div className="diff-reviewed-bar" aria-hidden="true">
+                      <div
+                        className={`diff-reviewed-bar-fill${
+                          totalFilesCount > 0 && reviewedCount === totalFilesCount ? " all-done" : ""
+                        }`}
+                        style={{
+                          width: `${
+                            totalFilesCount > 0
+                              ? Math.round((reviewedCount / totalFilesCount) * 100)
+                              : 0
+                          }%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="diff-files-list-wrap">
+                  {filteredFiles.length === 0 ? (
+                    <div className="diff-filter-empty">
+                      <span>{isZh ? "没有匹配的文件" : "No matching files"}</span>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => setFilterQuery("")}
+                      >
+                        {isZh ? "清除筛选" : "Clear filter"}
+                      </button>
+                    </div>
+                  ) : fileViewMode === "tree" ? (
+                    <Virtuoso
+                      key="tree"
+                      style={{ flex: 1, minHeight: 0 }}
+                      data={flatTreeRows}
+                      fixedItemHeight={30}
+                      itemContent={(_, item) => {
+                        const indentPx = 4 + Math.min(item.depth, 8) * 14;
+                        if (item.kind === "dir") {
+                          const dirReviewed = fullyReviewedDirs.has(item.node.path);
+                          return (
+                            <div key={`dir:${item.node.path}`} className="diff-virtuoso-slot-tree">
+                              <button
+                                type="button"
+                                className={`diff-tree-dir-row${dirReviewed ? " is-reviewed" : ""}`}
+                                style={{ paddingLeft: indentPx }}
+                                onClick={() => toggleDir(item.node.path)}
+                                title={item.node.path}
+                                aria-expanded={!item.collapsed}
+                              >
+                                <span className="diff-tree-chevron" aria-hidden="true">
+                                  {item.collapsed ? (
+                                    <ChevronRight size={12} />
+                                  ) : (
+                                    <ChevronDown size={12} />
+                                  )}
+                                </span>
+                                {item.collapsed ? (
+                                  <Folder size={13} className="diff-tree-folder-icon" aria-hidden="true" />
+                                ) : (
+                                  <FolderOpen size={13} className="diff-tree-folder-icon" aria-hidden="true" />
+                                )}
+                                <span className="diff-tree-dir-name">{item.node.name}</span>
+                                {item.collapsed && (
+                                  <span className="diff-tree-dir-count">{item.node.fileCount}</span>
+                                )}
+                              </button>
+                            </div>
+                          );
+                        }
+
+                        const file = item.node.file;
+                        const active = selectedFile?.path === file.path;
+                        const reviewed = reviewedSet.has(file.path);
+                        const reviewLabel = reviewed
+                          ? isZh
+                            ? "取消已审阅标记"
+                            : "Unmark as reviewed"
+                          : isZh
+                            ? "标记为已审阅"
+                            : "Mark as reviewed";
+                        return (
+                          <div key={`file:${file.path}`} className="diff-virtuoso-slot-tree">
+                            <div
+                              className={`diff-tree-file-row${active ? " active" : ""}${
+                                reviewed ? " is-reviewed" : ""
+                              }`}
+                              style={{ paddingLeft: indentPx }}
+                            >
+                              <button
+                                type="button"
+                                role="checkbox"
+                                aria-checked={reviewed}
+                                className={`diff-reviewed-check${reviewed ? " checked" : ""}`}
+                                title={reviewLabel}
+                                aria-label={`${reviewLabel}: ${file.path}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleReviewed(file.path);
+                                }}
+                              >
+                                {reviewed && <Check size={10.5} strokeWidth={3} />}
+                              </button>
+                              <button
+                                type="button"
+                                className="diff-tree-file-btn"
+                                onClick={() => chooseFile(file)}
+                                title={file.path}
+                              >
+                                <span className={`diff-status-char ${file.status}`}>
+                                  {statusLetter(file.status)}
+                                </span>
+                                <span className="diff-tree-file-name">{item.node.name}</span>
+                                <span className="diff-file-stats">
+                                  <span style={{ color: "var(--status-ok)" }}>+{file.additions}</span>
+                                  <span style={{ color: "var(--status-danger)" }}>
+                                    -{file.deletions}
+                                  </span>
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }}
+                    />
+                  ) : (
+                    <Virtuoso
+                      key="flat"
+                      style={{ flex: 1, minHeight: 0 }}
+                      data={filteredFiles}
+                      fixedItemHeight={42}
+                      itemContent={(_, file) => {
+                        const active = selectedFile?.path === file.path;
+                        const reviewed = reviewedSet.has(file.path);
+                        const { basename, dir } = splitPathParts(file.path);
+                        const reviewLabel = reviewed
+                          ? isZh
+                            ? "取消已审阅标记"
+                            : "Unmark as reviewed"
+                          : isZh
+                            ? "标记为已审阅"
+                            : "Mark as reviewed";
+                        return (
+                          <div key={file.path} className="diff-virtuoso-slot-flat">
+                            <div
+                              className={`diff-file-row${active ? " active" : ""}${
+                                reviewed ? " is-reviewed" : ""
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                role="checkbox"
+                                aria-checked={reviewed}
+                                className={`diff-reviewed-check${reviewed ? " checked" : ""}`}
+                                title={reviewLabel}
+                                aria-label={`${reviewLabel}: ${file.path}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleReviewed(file.path);
+                                }}
+                              >
+                                {reviewed && <Check size={10.5} strokeWidth={3} />}
+                              </button>
+                              <button
+                                type="button"
+                                className="diff-file-select-btn"
+                                onClick={() => chooseFile(file)}
+                                title={file.path}
+                              >
+                                <span className={`diff-status-char ${file.status}`}>
+                                  {statusLetter(file.status)}
+                                </span>
+                                <span className="diff-file-labels">
+                                  <span className="diff-file-basename">{basename}</span>
+                                  {dir && <span className="diff-file-dir">{dir}</span>}
+                                </span>
+                                <span className="diff-file-stats">
+                                  <span style={{ color: "var(--status-ok)" }}>+{file.additions}</span>
+                                  <span style={{ color: "var(--status-danger)" }}>
+                                    -{file.deletions}
+                                  </span>
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }}
+                    />
+                  )}
+                </div>
+              </aside>
+              <div
+                className="diff-files-resizer"
+                onPointerDown={handleFilesPointerDown}
+                onPointerMove={handleFilesResize}
+                onPointerUp={handleFilesResize}
+                onPointerCancel={handleFilesCancel}
+                onLostPointerCapture={handleFilesCancel}
+              />
+            </>
+          )}
 
           {selectedFile && (
             <div className="diff-viewer">
@@ -494,17 +1496,77 @@ export const GitDiffPane: React.FC = () => {
                 <span className="mono">
                   +{selectedFile.additions} / -{selectedFile.deletions}
                 </span>
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  disabled={!patchText}
-                  onClick={() => void copyPatch()}
-                >
-                  {t("copyCode")}
-                </button>
+                <div className="diff-header-actions">
+                  {allGapIds.length > 0 && (
+                    <button
+                      type="button"
+                      className="diff-header-pill"
+                      onClick={handleToggleAllContext}
+                      title={
+                        hasCollapsedGaps
+                          ? isZh
+                            ? "展开当前文件全部折叠上下文"
+                            : "Expand all folded context in this file"
+                          : isZh
+                            ? "重新折叠未变更上下文"
+                            : "Fold unchanged context in this file"
+                      }
+                    >
+                      {hasCollapsedGaps ? (
+                        <>
+                          <UnfoldVertical size={12} />
+                          <span>{isZh ? "展开全部上下文" : "Expand context"}</span>
+                        </>
+                      ) : (
+                        <>
+                          <FoldVertical size={12} />
+                          <span>{isZh ? "折叠上下文" : "Fold context"}</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="checkbox"
+                    aria-checked={reviewedSet.has(selectedFile.path)}
+                    className={`diff-header-pill${
+                      reviewedSet.has(selectedFile.path) ? " is-reviewed" : ""
+                    }`}
+                    onClick={() => toggleReviewed(selectedFile.path)}
+                    title={
+                      reviewedSet.has(selectedFile.path)
+                        ? isZh
+                          ? `取消已审阅标记${paneMode === "full" ? " (R)" : ""}`
+                          : `Unmark as reviewed${paneMode === "full" ? " (R)" : ""}`
+                        : isZh
+                          ? `标记为已审阅${paneMode === "full" ? " (R)" : ""}`
+                          : `Mark as reviewed${paneMode === "full" ? " (R)" : ""}`
+                    }
+                  >
+                    <Check size={12} strokeWidth={2.5} />
+                    <span>{isZh ? "已审阅" : "Reviewed"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={!patchText}
+                    onClick={() => void copyPatch()}
+                  >
+                    {t("copyCode")}
+                  </button>
+                </div>
               </div>
-              {patchText ? (
-                <PatchTable text={patchText} />
+              {parsedPatch ? (
+                <PatchTable
+                  rows={parsedPatch.rows}
+                  width={parsedPatch.width}
+                  filePath={selectedFile.path}
+                  layout={paneMode === "drawer" ? "unified" : viewLayout}
+                  expandedGaps={expandedGaps}
+                  onExpandGap={handleExpandGap}
+                  onQuoteLine={handleQuoteLine}
+                  hunkJumpRef={hunkJumpRef}
+                />
               ) : (
                 <div className="empty-state">
                   <p>{patchText === null ? t("loadingDiff") : t("unrenderablePatch")}</p>
@@ -519,6 +1581,8 @@ export const GitDiffPane: React.FC = () => {
       {landOpen && (
         <div
           className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setLandOpen(false);
           }}
@@ -542,14 +1606,28 @@ export const GitDiffPane: React.FC = () => {
               <div className="modal-body">
                 {landResult ? (
                   <div className="card-item">
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--status-ok)", fontWeight: 600 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        color: "var(--status-ok)",
+                        fontWeight: 600,
+                      }}
+                    >
                       <CheckCircle2 size={16} />
                       <span>
-                        Merged into <code>{landResult.targetBranch}</code>
+                        {t("landMergedInto", { branch: landResult.targetBranch })}
                       </span>
                     </div>
-                    <div className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                      Commit: {landResult.mergedCommit} · {landResult.filesChanged} files
+                    <div
+                      className="mono"
+                      style={{ fontSize: 12, color: "var(--ink-secondary)" }}
+                    >
+                      {t("landCommitSummary", {
+                        commit: landResult.mergedCommit.slice(0, 10),
+                        count: landResult.filesChanged,
+                      })}
                     </div>
                   </div>
                 ) : (
@@ -586,7 +1664,7 @@ export const GitDiffPane: React.FC = () => {
                     className="btn"
                     onClick={() => setLandOpen(false)}
                   >
-                    {t("cancel")}
+                    {landResult ? t("done") : t("cancel")}
                   </button>
                   {!landResult && (
                     <button

@@ -1,5 +1,8 @@
-import React from "react";
+import React, { useEffect, useId, useRef } from "react";
 import { X } from "lucide-react";
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 interface ModalShellProps {
   title: React.ReactNode;
@@ -16,18 +19,65 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   children,
   footer,
 }) => {
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.contains(document.activeElement)) {
+      const first = dialog.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      (first ?? dialog).focus({ preventScroll: true });
+    }
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Tab" || !dialog) return;
+      const focusables = Array.from(
+        dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+      ).filter((el) => el.offsetParent !== null);
+      if (focusables.length === 0) return;
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      if (ev.shiftKey) {
+        if (document.activeElement === first || !dialog.contains(document.activeElement)) {
+          ev.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !dialog.contains(document.activeElement)) {
+        ev.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      if (previouslyFocused && document.contains(previouslyFocused)) {
+        previouslyFocused.focus({ preventScroll: true });
+      }
+    };
+  }, []);
+
   return (
     <div
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
+      aria-labelledby={titleId}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={`modal-dialog${wide ? " wide" : ""}`}>
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className={`modal-dialog${wide ? " wide" : ""}`}
+      >
         <div className="modal-header">
-          <h3 className="modal-title">{title}</h3>
+          <h3 id={titleId} className="modal-title">
+            {title}
+          </h3>
           <button
             type="button"
             className="icon-btn"

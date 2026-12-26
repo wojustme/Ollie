@@ -18,6 +18,18 @@ export const ToastHost: React.FC = () => {
             <Info size={15} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 1 }} />
           )}
           <span style={{ flex: 1, lineHeight: 1.4 }}>{toast.message}</span>
+          {toast.action && (
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => {
+                toast.action?.onClick();
+                dismissToast(toast.id);
+              }}
+            >
+              {toast.action.label}
+            </button>
+          )}
           <button
             type="button"
             className="icon-btn icon-btn-sm"

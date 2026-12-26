@@ -12,6 +12,10 @@ interface PaletteAction {
   run: () => void;
 }
 
+const isMacPlatform =
+  typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
+const modKey = (k: string) => (isMacPlatform ? `⌘${k}` : `Ctrl+${k}`);
+
 export const CommandPalette: React.FC = () => {
   const { t, locale } = useI18n();
   const threads = useStoreSelector((s) => s.threads);
@@ -37,12 +41,18 @@ export const CommandPalette: React.FC = () => {
       projects[0] ??
       null;
 
+    const grpAction = t("cmdGroupAction");
+    const grpView = t("cmdGroupView");
+    const grpModal = t("cmdGroupModal");
+    const grpPref = t("cmdGroupPreference");
+    const grpThread = t("cmdGroupThread");
+
     const base: PaletteAction[] = [
       {
         id: "new-direct-chat",
         label: t("newDirectChat"),
-        group: "Action",
-        shortcut: !activeScopeProjectId ? "⌘N" : undefined,
+        group: grpAction,
+        shortcut: !activeScopeProjectId ? modKey("N") : undefined,
         run: () => {
           storeActions.startDraftThread(null);
         },
@@ -51,10 +61,11 @@ export const CommandPalette: React.FC = () => {
         ? [
             {
               id: "new-project-thread",
-              label: `${t("newProjectThread")} · ${activeProject.name}` +
+              label:
+                `${t("newProjectThread")} · ${activeProject.name}` +
                 (activeProject.ssh ? " · " + sshLabel(activeProject.ssh.target) : ""),
-              group: "Action",
-              shortcut: activeScopeProjectId ? "⌘N" : undefined,
+              group: grpAction,
+              shortcut: activeScopeProjectId ? modKey("N") : undefined,
               run: () => {
                 storeActions.startDraftThread(activeProject.projectId);
               },
@@ -64,72 +75,91 @@ export const CommandPalette: React.FC = () => {
       {
         id: "new-project",
         label: t("newProject"),
-        group: "Action",
+        group: grpAction,
         run: () => storeActions.openModal("project", null),
       },
       {
         id: "ssh-connect",
         label: t("sshCommand"),
-        group: "Action",
+        group: grpAction,
         run: () => storeActions.openModal("ssh"),
       },
       {
+        id: "toggle-sidebar",
+        label: t("collapseSidebar"),
+        group: grpView,
+        shortcut: modKey("B"),
+        run: () => storeActions.toggleSidebar(),
+      },
+      {
         id: "tab-chat",
-        label: `View: ${t("tabChat")}`,
-        group: "View",
+        label: t("cmdViewPrefix", { name: t("tabChat") }),
+        group: grpView,
+        shortcut: modKey("1"),
         run: () => storeActions.setActiveTab("chat"),
       },
       ...(!hideDiffTab
         ? [
             {
-              id: "tab-diff",
-              label: `View: ${t("tabDiff")}`,
-              group: "View",
-              run: () => storeActions.setActiveTab("diff"),
+              id: "toggle-split-diff",
+              label: t("splitDiffToggle"),
+              group: grpView,
+              shortcut: modKey("D"),
+              run: () => storeActions.toggleDiffDrawer(),
             },
           ]
         : []),
       {
         id: "tab-approvals",
-        label: `View: ${t("tabApprovals")}`,
-        group: "View",
+        label: t("cmdViewPrefix", { name: t("tabApprovals") }),
+        group: grpView,
+        shortcut: modKey("2"),
         run: () => storeActions.setActiveTab("approvals"),
       },
       {
         id: "tab-arena",
-        label: `View: ${t("tabArena")}`,
-        group: "View",
+        label: t("cmdViewPrefix", { name: t("tabArena") }),
+        group: grpView,
+        shortcut: modKey("3"),
         run: () => storeActions.setActiveTab("arena"),
-      },
-      {
-        id: "open-search",
-        label: t("search"),
-        group: "Modal",
-        shortcut: "⌘⇧F",
-        run: () => storeActions.openModal("search"),
-      },
-      {
-        id: "open-accounts",
-        label: t("accounts"),
-        group: "Modal",
-        run: () => storeActions.openModal("accounts"),
       },
       {
         id: "open-agents",
         label: t("agentsManageTitle"),
-        group: "View",
-        run: () => storeActions.setActiveTab("agents"),
+        group: grpView,
+        shortcut: modKey("4"),
+        run: () => storeActions.openSettings("agents"),
+      },
+      {
+        id: "open-mcp",
+        label: t("agentsModeMcp"),
+        group: grpView,
+        run: () => storeActions.openSettings("mcp"),
+      },
+      {
+        id: "open-shortcuts",
+        label: locale === "zh-CN" ? "快捷键参考" : "Keyboard Shortcuts",
+        group: grpView,
+        run: () => storeActions.openSettings("shortcuts"),
       },
       {
         id: "open-settings",
         label: t("settings"),
-        group: "Modal",
-        run: () => storeActions.openModal("settings"),
+        group: grpView,
+        shortcut: modKey(","),
+        run: () => storeActions.openSettings("general"),
+      },
+      {
+        id: "open-search",
+        label: t("search"),
+        group: grpModal,
+        shortcut: isMacPlatform ? "⌘⇧F" : "Ctrl+Shift+F",
+        run: () => storeActions.openModal("search"),
       },
       {
         id: "toggle-theme",
-        label: `${t("theme")}: Light / Dark`,
-        group: "Preference",
+        label: `${t("theme")}: ${t("themeLight")} / ${t("themeDark")}`,
+        group: grpPref,
         run: () => {
           const isDark = document.documentElement.dataset.theme === "dark";
           void storeActions.updateSettings({ theme: isDark ? "light" : "dark" });
@@ -138,7 +168,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "toggle-lang",
         label: `${t("language")}: 中文 / English`,
-        group: "Preference",
+        group: grpPref,
         run: () =>
           void storeActions.updateSettings({
             locale: locale === "zh-CN" ? "en-US" : "zh-CN",
@@ -152,7 +182,7 @@ export const CommandPalette: React.FC = () => {
       base.push({
         id: `thread_${th.threadId}`,
         label: ssh ? th.title + " · SSH · " + sshLabel(ssh.target) : th.title,
-        group: "Thread",
+        group: grpThread,
         run: () => storeActions.selectThread(th.threadId, { tab: "chat" }),
       });
     }

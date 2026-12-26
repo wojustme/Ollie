@@ -2566,4 +2566,38 @@ export const previewBackend = {
       message: `Preview: reveal ${path} in Finder/Explorer.`,
     });
   },
+
+  async readAttachmentDataUrl(path: string): Promise<string | null> {
+    const label = (path.split("/").pop() ?? "image").replace(/[<>&"']/g, "");
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200" viewBox="0 0 320 200"><rect width="320" height="200" rx="12" fill="#e8e5dc"/><circle cx="105" cy="76" r="22" fill="#2557a7" opacity="0.24"/><path d="M52 152l58-56 44 40 36-32 78 48H52z" fill="#2557a7" opacity="0.45"/><text x="160" y="182" text-anchor="middle" font-family="sans-serif" font-size="13" fill="#4c5563">${label}</text></svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  },
+
+  async listWorkspaceFiles(params: {
+    threadId?: string | null;
+    projectId?: string | null;
+    query?: string;
+    limit?: number;
+  }): Promise<string[]> {
+    const sample = [
+      "src/App.tsx",
+      "src/styles.css",
+      "src/panes/Header.tsx",
+      "src/panes/Sidebar.tsx",
+      "src/panes/ConversationPane.tsx",
+      "src/panes/GitDiffPane.tsx",
+      "src/components/Composer.tsx",
+      "src/components/ConversationConfig.tsx",
+      "src/ipc/store.ts",
+      "crates/ollie-engine/src/workspace.rs",
+      "crates/ollie-engine/src/session_manager.rs",
+      "src-tauri/tauri.conf.json",
+      "README.md",
+      "package.json",
+    ];
+    const q = (params.query ?? "").trim().toLowerCase();
+    const limit = params.limit ?? 40;
+    if (!q) return sample.slice(0, limit);
+    return sample.filter((p) => p.toLowerCase().includes(q)).slice(0, limit);
+  },
 };

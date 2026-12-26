@@ -54,7 +54,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = React.memo(
         <div className="gate-card-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <HelpCircle size={16} style={{ color: "var(--accent)" }} />
-            <span style={{ fontWeight: 650, fontSize: 13 }}>QuestionGate</span>
+            <span style={{ fontWeight: 650, fontSize: 13 }}>{t("questionGateTitle")}</span>
             <AgentBadge agentId={question.agentId} />
           </div>
           {threadTitle && onJumpToThread && (

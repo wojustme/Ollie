@@ -56,6 +56,7 @@ export interface RichMarkdownInputProps {
   value: string;
   onChange: (markdown: string) => void;
   onSubmit: () => void;
+  onBeforeKeyDown?: (ev: React.KeyboardEvent<HTMLDivElement>) => boolean;
   onActiveFormatsChange?: (formats: ActiveFormats) => void;
   onEscape?: () => void;
   placeholder: string;
@@ -829,6 +830,7 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
       value,
       onChange,
       onSubmit,
+      onBeforeKeyDown,
       onActiveFormatsChange,
       onEscape,
       placeholder,
@@ -2115,6 +2117,10 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
       (ev: React.KeyboardEvent<HTMLDivElement>) => {
         // Strict IME composition guard
         if (ev.nativeEvent.isComposing || isComposingRef.current || ev.keyCode === 229) {
+          return;
+        }
+
+        if (onBeforeKeyDown?.(ev)) {
           return;
         }
 

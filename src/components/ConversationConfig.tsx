@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowRight, ChevronDown, Diamond, Loader2, Terminal, X } from "lucide-react";
+import { AlertTriangle, ArrowRight, Check, ChevronDown, Loader2, Search, X } from "lucide-react";
 import { useI18n, type I18nContextValue } from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
 import {
@@ -10,11 +10,10 @@ import {
   getModelsForAgent,
   getSpeedsForModel,
   resolveModelTiers,
-  toAgentSelectOption,
   type SelectableAgentItem,
 } from "../utils/agents";
+import { AgentIcon } from "./AgentBadge";
 import { ComposerPopover } from "./ComposerPopover";
-import { Select, type SelectOption } from "./Select";
 
 interface Choice {
   agentId: string;
@@ -30,10 +29,8 @@ interface ConfigProps {
   disabled: boolean;
 }
 
-// The toolbar uses the localized name. Inside the panel also show the CLI value.
-function tierLabel(id: string, format: typeof formatEffortLabel, t: I18nContextValue["t"], detail = false) {
-  const name = format(id, t).replace(/\s+\([^()]+\)$/, "");
-  return detail && name.toLowerCase() !== id.toLowerCase() ? `${name} · ${id}` : name;
+function tierLabel(id: string, format: typeof formatEffortLabel, t: I18nContextValue["t"]) {
+  return format(id, t).replace(/\s+\([^()]+\)$/, "");
 }
 
 export function useModelChoices(agentId: string, modelId: string) {
@@ -43,8 +40,6 @@ export function useModelChoices(agentId: string, modelId: string) {
   const overrides = useStoreSelector((s) => s.settings.agentOverrides);
   return useMemo(() => {
     const available = getModelsForAgent(agentId, doctor, models, overrides);
-    // Only the CLI can tell us which model is its actual default. The
-    // bundled catalog can be older than the user's installation.
     const current = available.find((m) => (modelId ? m.id === modelId : live && m.isDefault));
     const unlisted = !!modelId && live && available.length > 0 && !current;
     const profile = getEffortsForModel(agentId, modelId, doctor, models, overrides);
@@ -62,36 +57,39 @@ export const ConversationConfig = memo(function ConversationConfig(
   const agent = agents.find((item) => item.id === agentId);
   const meta = agent ?? getAgentMeta(agentId);
   const { current, efforts, speeds, unlisted } = props.choices;
-  const model = modelId || current?.id || t("modelDefault");
+  const model = current?.displayName || modelId || current?.id || t("modelDefault");
   const detail = [
-    efforts.length &&
-      (efforts.includes(effort) ? tierLabel(effort, formatEffortLabel, t) : t("chatConfigAuto")),
-    speeds.length &&
-      (speeds.includes(speed) ? tierLabel(speed, formatSpeedLabel, t) : t("chatConfigAutoSpeed")),
+    efforts.length && efforts.includes(effort) && tierLabel(effort, formatEffortLabel, t),
+    speeds.length && speeds.includes(speed) && tierLabel(speed, formatSpeedLabel, t),
   ]
     .filter(Boolean)
     .join(" · ");
   const source = !modelId && current ? t("chatConfigFollowing") : "";
   const label = [t("chatConfig"), meta.name, model, source, detail].filter(Boolean).join(" · ");
+  const hasWarn = Boolean(agent?.unavailableReason || unlisted);
 
   return (
     <ComposerPopover
       label={label}
       title={
-        agent?.unavailableReason ? t("savedAgentMissingHint") : unlisted ? t("chatConfigMissing") : label
+        agent?.unavailableReason
+          ? t("savedAgentMissingHint")
+          : unlisted
+            ? t("chatConfigMissing")
+            : label
       }
       buttonClass="btn composer-config-trigger"
       panelClass="composer-config-panel"
       disabled={disabled}
       trigger={
         <>
-          <span className="config-agent-mark" style={{ background: meta.colorVar }}>
-            {agent?.unavailableReason || unlisted ? (
-              <AlertTriangle size={14} />
-            ) : (
-              <Terminal size={15} strokeWidth={2.4} />
-            )}
-          </span>
+          {hasWarn ? (
+            <span className="config-agent-mark is-warn">
+              <AlertTriangle size={13} />
+            </span>
+          ) : (
+            <AgentIcon agentId={agentId} size="sm" />
+          )}
           <strong>{meta.name}</strong>
           <span className="config-pill-model">{model}</span>
           {detail && <span className="config-pill-detail">{detail}</span>}
@@ -99,111 +97,106 @@ export const ConversationConfig = memo(function ConversationConfig(
         </>
       }
     >
-      {(close) => <ConfigPanel {...props} close={close} />}
+      {(close) => <InstantConfigPanel {...props} close={close} />}
     </ComposerPopover>
   );
 });
 
-// Mount a local draft on each open. Discovery may replace the model catalog
-// while editing, but only Apply can change the thread or its next request.
-function ConfigPanel({ threadId, agents, value, close }: ConfigProps & { close: () => void }) {
+function InstantConfigPanel({
+  threadId,
+  agents,
+  value,
+  close,
+}: ConfigProps & { close: () => void }) {
   const { t } = useI18n();
-  const [draft, setDraft] = useState(value);
+  const [modelQuery, setModelQuery] = useState("");
   const [saving, setSaving] = useState(false);
-  const { agentId, modelId, effort, speed } = draft;
+
+  const { agentId, modelId, effort, speed } = value;
   const choices = useModelChoices(agentId, modelId);
   const { available, current, efforts, defaultEffort, speeds, live, unlisted } = choices;
-  const availableAgent = agents.some((a) => a.id === agentId && a.installed && !a.unavailableReason);
+  const availableAgent = agents.some(
+    (a) => a.id === agentId && a.installed && !a.unavailableReason
+  );
   const loading = useStoreSelector((s) => s.modelsLoadingByAgent[agentId]);
   const tiers = resolveModelTiers(choices, effort, speed);
   const safeEffort = tiers.reasoningEffort ?? "";
   const safeSpeed = tiers.inferenceSpeed ?? "";
-  const canApply = availableAgent && !saving && !loading;
+
   useEffect(() => {
     if (availableAgent) void storeActions.refreshAgentModels(agentId);
   }, [availableAgent, agentId]);
 
-  const agentOptions = useMemo(
-    () =>
-      agents.map((a) => ({
-        ...toAgentSelectOption(a, t),
-        disabled: !!a.unavailableReason,
-      })),
-    [agents, t]
-  );
-  const modelOptions: SelectOption[] = [
-    { value: "", label: t("modelFollowAgent") },
-    ...(modelId && !current
-      ? [
-          {
-            value: modelId,
-            label: modelId,
-            badge: unlisted ? t("chatConfigUnlisted") : undefined,
-            badgeTone: "warn" as const,
-          },
-        ]
-      : []),
-    ...available.map((m) => ({
-      value: m.id,
-      label: m.displayName || m.id,
-      badge: m.isDefault ? t("chatConfigRecommended") : undefined,
-      badgeTone: "accent" as const,
-      description: [
-        m.displayName !== m.id ? m.id : "",
-        m.contextWindow && `${Math.round(m.contextWindow / 1000)}k ctx`,
-      ]
-        .filter(Boolean)
-        .join(" · "),
-    })),
-  ];
-
-  async function apply() {
-    if (!canApply) return;
+  const commit = async (next: {
+    activeAgentId?: string;
+    activeModelId?: string | null;
+    reasoningEffort?: string | null;
+    inferenceSpeed?: string | null;
+  }) => {
     setSaving(true);
-    const saved = await storeActions.updateThread({
-      threadId,
+    try {
+      await storeActions.updateThread({ threadId, ...next });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const selectAgent = (nextAgentId: string) => {
+    if (nextAgentId === agentId) return;
+    setModelQuery("");
+    void commit({
+      activeAgentId: nextAgentId,
+      activeModelId: null,
+      reasoningEffort: null,
+      inferenceSpeed: null,
+    });
+  };
+
+  const selectModel = (nextModelId: string) => {
+    if (nextModelId === modelId) return;
+    void commit({
+      activeAgentId: agentId,
+      activeModelId: nextModelId || null,
+      ...resolveModelTiers(choices, safeEffort, safeSpeed),
+    });
+  };
+
+  const selectEffort = (nextEffort: string) => {
+    if (nextEffort === safeEffort) return;
+    void commit({
       activeAgentId: agentId,
       activeModelId: modelId || null,
-      ...tiers,
+      reasoningEffort: nextEffort || null,
+      inferenceSpeed: safeSpeed || null,
     });
-    if (saved) close();
-    else setSaving(false);
-  }
+  };
 
-  function parameter(kind: "effort" | "speed") {
-    const thinking = kind === "effort";
-    const title = t(thinking ? "chatConfigEffort" : "chatConfigSpeed");
-    const items = thinking ? efforts : speeds;
-    const format = thinking ? formatEffortLabel : formatSpeedLabel;
-    return (
-      <div className="field-group">
-        <span className="field-label">{title}</span>
-        <Select
-          value={thinking ? safeEffort : safeSpeed}
-          options={[
-            { value: "", label: t(items.length ? "chatConfigDefault" : "chatConfigUnsupported") },
-            ...items.map((id) => ({
-              value: id,
-              label: tierLabel(id, format, t, true),
-              badge: thinking && id === defaultEffort ? t("defaultBadge") : undefined,
-            })),
-          ]}
-          onChange={(id) => setDraft({ ...draft, [kind]: id })}
-          disabled={saving || !availableAgent || !items.length}
-          ariaLabel={title}
-          menuMinWidth={184}
-        />
-        <span className="field-hint">{t(thinking ? "chatConfigEffortHelp" : "chatConfigSpeedHelp")}</span>
-      </div>
+  const selectSpeed = (nextSpeed: string) => {
+    if (nextSpeed === safeSpeed) return;
+    void commit({
+      activeAgentId: agentId,
+      activeModelId: modelId || null,
+      reasoningEffort: safeEffort || null,
+      inferenceSpeed: nextSpeed || null,
+    });
+  };
+
+  const filteredModels = useMemo(() => {
+    const q = modelQuery.trim().toLowerCase();
+    if (!q) return available;
+    return available.filter(
+      (m) =>
+        m.id.toLowerCase().includes(q) ||
+        (m.displayName && m.displayName.toLowerCase().includes(q))
     );
-  }
+  }, [available, modelQuery]);
 
   return (
     <>
-      <div className="modal-header">
-        <div>
+      <div className="modal-header config-instant-header">
+        <div className="config-instant-title-row">
           <h3 className="modal-title">{t("chatConfig")}</h3>
-          <div className="field-hint">{t("chatConfigFlow")}</div>
+          {saving && <Loader2 size={13} className="spin" style={{ color: "var(--accent)" }} />}
         </div>
         <button
           className="icon-btn config-close"
@@ -211,38 +204,52 @@ function ConfigPanel({ threadId, agents, value, close }: ConfigProps & { close: 
           onClick={close}
           aria-label={t("chatConfigClose")}
         >
-          <X size={16} />
+          <X size={15} />
         </button>
       </div>
-      <div className="modal-body">
-        <div className="field-group">
-          <span className="field-label">Agent</span>
-          <Select
-            ariaLabel="Agent"
-            value={agentId}
-            options={agentOptions}
-            disabled={saving}
-            onChange={(id) => {
-              if (id !== agentId) setDraft({ agentId: id, modelId: "", effort: "", speed: "" });
-            }}
-            footer={(dismiss) => (
-              <button
-                type="button"
-                className="ui-select-footer-btn"
-                onClick={() => {
-                  dismiss();
-                  close();
-                  storeActions.setActiveTab("agents");
-                }}
-              >
-                {t("manageAgentsLink")} <ArrowRight size={12} />
-              </button>
-            )}
-          />
-        </div>
+
+      <div className="modal-body config-instant-body">
+        {/* Agent Pills */}
         <div className="field-group">
           <div className="field-label">
-            {t("chatConfigModels")}
+            <span>Agent</span>
+            <button
+              type="button"
+              className="config-link-btn"
+              onClick={() => {
+                close();
+                storeActions.openSettings("agents");
+              }}
+            >
+              <span>{t("manageAgentsLink")}</span>
+              <ArrowRight size={11} />
+            </button>
+          </div>
+          <div className="config-agent-grid">
+            {agents.map((a) => {
+              const selected = a.id === agentId;
+              const unavailable = Boolean(a.unavailableReason);
+              return (
+                <button
+                  key={a.id}
+                  type="button"
+                  disabled={unavailable}
+                  className={`config-agent-chip${selected ? " is-selected" : ""}${unavailable ? " is-unavailable" : ""}`}
+                  onClick={() => selectAgent(a.id)}
+                >
+                  <AgentIcon agentId={a.id} size="sm" />
+                  <span className="config-agent-chip-name">{a.name}</span>
+                  {selected && <Check size={12} className="config-agent-chip-check" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Model Selector List */}
+        <div className="field-group">
+          <div className="field-label">
+            <span>{t("chatConfigModels")}</span>
             <span className="field-hint config-count" aria-live="polite">
               {loading ? (
                 <>
@@ -256,48 +263,155 @@ function ConfigPanel({ threadId, agents, value, close }: ConfigProps & { close: 
               )}
             </span>
           </div>
-          <Select
-            className="config-model-select"
-            ariaLabel={t("chatConfigModels")}
-            value={modelId}
-            options={modelOptions}
-            disabled={saving || !availableAgent || modelOptions.length < 2}
-            onChange={(id) => setDraft({ ...draft, modelId: id, effort: safeEffort, speed: safeSpeed })}
-            renderValue={(option) => (
-              <>
-                <span className="config-model-mark">
-                  <Diamond size={18} />
+
+          {available.length > 6 && (
+            <div className="config-model-search">
+              <Search size={13} className="config-model-search-icon" />
+              <input
+                type="text"
+                className="input config-model-search-input"
+                value={modelQuery}
+                onChange={(e) => setModelQuery(e.target.value)}
+                placeholder={t("filterModelsPlaceholder")}
+              />
+            </div>
+          )}
+
+          <div className="config-model-list" role="listbox" aria-label={t("chatConfigModels")}>
+            {!modelQuery.trim() && (
+              <button
+                type="button"
+                role="option"
+                aria-selected={modelId === ""}
+                disabled={!availableAgent}
+                className={`config-model-row${modelId === "" ? " is-selected" : ""}`}
+                onClick={() => selectModel("")}
+              >
+                <span className="config-model-row-main">
+                  <strong>{t("modelFollowAgent")}</strong>
+                  {current && !modelId && (
+                    <span className="mono config-model-row-sub">{current.id}</span>
+                  )}
                 </span>
-                <span className="config-model-name">
-                  <strong>{current?.displayName || option?.label}</strong>
-                  <span className="mono">
-                    {current?.id || modelId || t("modelDefault")}
-                    {!modelId && current && ` · ${t("chatConfigFollowing")}`}
-                  </span>
-                </span>
-                {current?.isDefault && (
-                  <span className="ui-select-trigger-badge tone-accent">{t("chatConfigRecommended")}</span>
-                )}
-              </>
+                {modelId === "" && <Check size={13} className="config-model-check" />}
+              </button>
             )}
-          />
+
+            {modelId && !current && !modelQuery.trim() && (
+              <button
+                type="button"
+                role="option"
+                aria-selected="true"
+                className="config-model-row is-selected"
+                onClick={() => selectModel(modelId)}
+              >
+                <span className="config-model-row-main">
+                  <strong className="mono">{modelId}</strong>
+                  {unlisted && (
+                    <span className="badge badge-warn">{t("chatConfigUnlisted")}</span>
+                  )}
+                </span>
+                <Check size={13} className="config-model-check" />
+              </button>
+            )}
+
+            {filteredModels.map((m) => {
+              const selected = modelId === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  disabled={!availableAgent}
+                  className={`config-model-row${selected ? " is-selected" : ""}`}
+                  onClick={() => selectModel(m.id)}
+                >
+                  <span className="config-model-row-main">
+                    <span className="config-model-row-top">
+                      <strong>{m.displayName || m.id}</strong>
+                      {m.isDefault && (
+                        <span className="badge badge-accent">{t("chatConfigRecommended")}</span>
+                      )}
+                    </span>
+                    <span className="mono config-model-row-sub">
+                      {m.displayName && m.displayName !== m.id ? m.id : ""}
+                      {m.contextWindow
+                        ? `${m.displayName && m.displayName !== m.id ? " · " : ""}${Math.round(m.contextWindow / 1000)}k ctx`
+                        : ""}
+                    </span>
+                  </span>
+                  {selected && <Check size={13} className="config-model-check" />}
+                </button>
+              );
+            })}
+          </div>
           {unlisted && !loading && (
             <span className="field-hint" role="status">
               {t("chatConfigMissing")}
             </span>
           )}
         </div>
-        <div className="form-grid-2">
-          {parameter("effort")}
-          {parameter("speed")}
-        </div>
+
+        {/* Instant Segmented Pills for Reasoning Effort & Speed */}
+        {efforts.length > 0 && (
+          <div className="field-group">
+            <span className="field-label">{t("chatConfigEffort")}</span>
+            <div className="config-pills-row">
+              <button
+                type="button"
+                disabled={!availableAgent}
+                className={`config-pill-btn${safeEffort === "" ? " is-selected" : ""}`}
+                onClick={() => selectEffort("")}
+              >
+                {t("chatConfigDefault")}
+              </button>
+              {efforts.map((id) => (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={!availableAgent}
+                  className={`config-pill-btn${safeEffort === id ? " is-selected" : ""}`}
+                  title={id === defaultEffort ? t("recommendedEffort") : undefined}
+                  onClick={() => selectEffort(id)}
+                >
+                  <span>{tierLabel(id, formatEffortLabel, t)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {speeds.length > 0 && (
+          <div className="field-group">
+            <span className="field-label">{t("chatConfigSpeed")}</span>
+            <div className="config-pills-row">
+              <button
+                type="button"
+                disabled={!availableAgent}
+                className={`config-pill-btn${safeSpeed === "" ? " is-selected" : ""}`}
+                onClick={() => selectSpeed("")}
+              >
+                {t("chatConfigDefault")}
+              </button>
+              {speeds.map((id) => (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={!availableAgent}
+                  className={`config-pill-btn${safeSpeed === id ? " is-selected" : ""}`}
+                  onClick={() => selectSpeed(id)}
+                >
+                  {tierLabel(id, formatSpeedLabel, t)}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
-      <div className="modal-footer">
-        <span>{t("chatConfigScope")}</span>
-        <button type="button" className="btn btn-primary" disabled={!canApply} onClick={() => void apply()}>
-          {saving && <Loader2 size={13} className="spin" />}
-          {t("chatConfigApply")}
-        </button>
+
+      <div className="modal-footer config-instant-footer">
+        <span>{t("chatConfigInstantScope")}</span>
       </div>
     </>
   );

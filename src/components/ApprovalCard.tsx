@@ -61,12 +61,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
 
     return (
       <div
-        className={`gate-card${approval.riskLevel === "high" ? " risk-high" : ""}`}
-        style={
-          focused
-            ? { boxShadow: "0 0 0 2px var(--accent-soft)" }
-            : undefined
-        }
+        className={`gate-card${approval.riskLevel === "high" ? " risk-high" : ""}${focused ? " is-focused" : ""}`}
       >
         <div className="gate-card-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

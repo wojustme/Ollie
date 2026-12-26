@@ -16,6 +16,7 @@ import {
   Loader2,
   GitFork,
   RotateCcw,
+  RotateCw,
   FileDiff,
   ScanSearch,
   Compass,
@@ -25,8 +26,11 @@ import {
   Server,
   Plus,
   FolderPlus,
-  User,
   Users,
+  ShieldAlert,
+  HelpCircle,
+  AlertCircle,
+  ExternalLink,
 } from "lucide-react";
 import {
   formatTokenMetric,
@@ -35,7 +39,9 @@ import {
   formatTurnUsageTooltip,
   useI18n,
 } from "../i18n";
-import { storeActions, useStoreSelector } from "../ipc/store";
+import * as cmd from "../ipc/commands";
+import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
+import { approvalChoices } from "../ipc/approvals";
 import { composerDrafts } from "../ipc/drafts";
 import { historyActions, reviewerForTurn } from "../ipc/collaboration";
 import {
@@ -44,14 +50,16 @@ import {
   isAgentInstalled,
   resolveTurnHeaderMeta,
 } from "../utils/agents";
+import { extractFileRefFromSummary, joinWorkspacePath } from "../utils/filePaths";
 import type { ThreadRecord, ToolCallKind, ToolCallRecord, TurnRecord } from "../ipc/types";
 import { AgentBadge, AgentIcon } from "../components/AgentBadge";
 import { AttachmentList } from "../components/AttachmentList";
-import { MarkdownView } from "../components/MarkdownView";
+import { MarkdownView, type MarkdownFileClick } from "../components/MarkdownView";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { QuestionCard } from "../components/QuestionCard";
 import { TurnList } from "../components/TurnList";
 import { Composer } from "../components/Composer";
+import { QuickStartCards } from "../components/QuickStartCards";
 import { useSshOnline } from "../components/SshStatus";
 
 const EMPTY_TURNS: TurnRecord[] = [];
@@ -105,39 +113,68 @@ const ToolCallDetails: React.FC<{ call: ToolCallRecord }> = ({ call }) => {
   );
 };
 
-const ToolCallItem: React.FC<{ call: ToolCallRecord }> = React.memo(({ call }) => {
+const ToolCallItem: React.FC<{
+  call: ToolCallRecord;
+  onOpenFile?: (click: MarkdownFileClick) => void;
+}> = React.memo(({ call, onOpenFile }) => {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
+  const isProblem = call.status === "failed" || call.status === "denied";
+  const [open, setOpen] = useState(isProblem);
   const activity = call.name === "subAgentActivity";
   const collaboration = call.name === "collabAgentToolCall";
   const label = activity ? t("subAgentActivity") : collaboration ? t("subAgentCollaboration") : call.name;
   const timestamp = open && formatTurnTimestamp(call.startedAt);
+  const fileRef = useMemo(
+    () => (onOpenFile ? extractFileRefFromSummary(call.inputSummary) : null),
+    [call.inputSummary, onOpenFile]
+  );
+  const showStatusBadge = call.status !== "completed";
   const [statusClass, statusText] = {
-    completed: activity ? ["badge-neutral", t("toolRecorded")] : ["badge-ok", t("turnStatusCompleted")],
-    running: ["badge-warn", t("turnStatusRunning")],
+    completed: ["badge-neutral", t("turnStatusCompleted")],
+    running: ["badge-running", t("turnStatusRunning")],
     failed: ["badge-danger", t("turnStatusFailed")],
     denied: ["badge-danger", t("toolDenied")],
   }[call.status];
 
   return (
-    <div className="tool-card">
-      <button
-        type="button"
-        className="tool-card-header"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        <span className="tool-card-kind-icon">
-          {activity || collaboration ? <Users size={13} /> : toolKindIcon(call.kind)}
-        </span>
-        <span className="tool-card-name" title={call.name}>{label}</span>
-        <span className="tool-card-summary">
-          {open ? (label !== call.name && call.name) : call.inputSummary}
-        </span>
-        {timestamp && <time className="turn-inset-count mono" dateTime={call.startedAt}>{timestamp}</time>}
-        <span className={`badge ${statusClass}`}>{statusText}</span>
-      </button>
+    <div className={`tool-card${isProblem ? " is-problem" : ""}${call.status === "running" ? " is-running" : ""}`}>
+      <div className="tool-card-row">
+        <button
+          type="button"
+          className="tool-card-header"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          {open ? <ChevronDown size={12} className="tool-card-chevron" /> : <ChevronRight size={12} className="tool-card-chevron" />}
+          <span className="tool-card-kind-icon">
+            {activity || collaboration ? <Users size={12.5} /> : toolKindIcon(call.kind)}
+          </span>
+          <span className="tool-card-name" title={call.name}>{label}</span>
+          <span className="tool-card-summary">
+            {open ? (label !== call.name && call.name) : call.inputSummary}
+          </span>
+          {timestamp && <time className="turn-inset-count mono" dateTime={call.startedAt}>{timestamp}</time>}
+          {showStatusBadge && <span className={`badge ${statusClass}`}>{statusText}</span>}
+        </button>
+        {fileRef && onOpenFile && (
+          <button
+            type="button"
+            className="icon-btn icon-btn-sm tool-card-open-file"
+            title={`${fileRef.path} · ${t("fileRefClickHint")}`}
+            aria-label={fileRef.path}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              onOpenFile({
+                path: fileRef.path,
+                line: fileRef.line,
+                openExternal: ev.metaKey || ev.ctrlKey,
+              });
+            }}
+          >
+            <ExternalLink size={11.5} />
+          </button>
+        )}
+      </div>
       {open && <ToolCallDetails call={call} />}
     </div>
   );
@@ -153,10 +190,24 @@ interface TurnViewProps {
   onFork: (seq: number) => void;
   onRevert: (seq: number) => void;
   onViewDiff: (seq: number) => void;
+  onRetry: (turn: TurnRecord) => void;
+  onOpenFile?: (click: MarkdownFileClick) => void;
 }
 
 const TurnView: React.FC<TurnViewProps> = React.memo(
-  ({ turn, remote, busy, allowDiff, canFork, canRevert, onFork, onRevert, onViewDiff }) => {
+  ({
+    turn,
+    remote,
+    busy,
+    allowDiff,
+    canFork,
+    canRevert,
+    onFork,
+    onRevert,
+    onViewDiff,
+    onRetry,
+    onOpenFile,
+  }) => {
     const { locale, t } = useI18n();
     const customAgents = useStoreSelector((s) => s.customAgents);
     const doctorItems = useStoreSelector((s) => s.doctorItems);
@@ -254,7 +305,15 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
 
     const handleReEdit = useCallback(() => {
       if (busy || isRunning || !turn.prompt) return;
-      composerDrafts.forThread(turn.threadId).setPrompt(turn.prompt);
+      const threadDraft = composerDrafts.forThread(turn.threadId);
+      const prevPrompt = threadDraft.read().prompt;
+      threadDraft.setPrompt(turn.prompt);
+      if (prevPrompt.trim() && prevPrompt !== turn.prompt) {
+        pushToast(t("reEditOverwroteDraft"), "info", {
+          label: t("undo"),
+          onClick: () => threadDraft.setPrompt(prevPrompt),
+        });
+      }
       const focusComposer = () => {
         const editor = document.querySelector<HTMLElement>(".composer-textarea");
         if (!editor || editor.hidden) return;
@@ -306,7 +365,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
           focusComposer();
         }
       });
-    }, [busy, isRunning, turn.prompt, turn.threadId]);
+    }, [busy, isRunning, t, turn.prompt, turn.threadId]);
 
     const timestampText = formatTurnTimestamp(turn.startedAt);
     const durationText = formatTurnDuration(
@@ -370,6 +429,17 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
 
     const completedPlans = turn.planItems.filter((p) => p.status === "completed").length;
     const runningTools = turn.toolCalls.filter((c) => c.status === "running");
+    const failedTools = turn.toolCalls.filter(
+      (c) => c.status === "failed" || c.status === "denied"
+    );
+    const activePreviewTool =
+      runningTools[runningTools.length - 1] ??
+      failedTools[failedTools.length - 1] ??
+      turn.toolCalls[turn.toolCalls.length - 1] ??
+      null;
+    const compactTokenText = turn.usage
+      ? `${formatTokenMetric(turn.usage.inputTokens + turn.usage.outputTokens)} tok`
+      : null;
 
     const statusTone = isRunning
       ? "running"
@@ -409,39 +479,35 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
             </button>
           ) : (
             turn.prompt && (
-              <div className="user-bubble">
-                <div className="user-bubble-header">
-                  <div className="user-bubble-meta">
-                    <User size={13} strokeWidth={1.9} className="user-bubble-icon" />
-                    <span className="user-bubble-author">{t("userSpeaker")}</span>
-                    {timestampText && (
-                      <time className="user-bubble-time" dateTime={turn.startedAt}>
-                        {timestampText}
-                      </time>
-                    )}
-                  </div>
-                  <div className="user-bubble-actions">
-                    <button
-                      type="button"
-                      className="user-bubble-action"
-                      onClick={handleCopyPrompt}
-                    >
-                      {copiedPrompt ? <Check size={12.5} /> : <Copy size={12.5} />}
-                      <span>{copiedPrompt ? t("copied") : t("copyCode")}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="user-bubble-action"
-                      disabled={busy || isRunning}
-                      onClick={handleReEdit}
-                    >
-                      <Pencil size={12.5} />
-                      <span>{t("reEdit")}</span>
-                    </button>
-                  </div>
+              <>
+                <div className="user-bubble">
+                  <MarkdownView content={turn.prompt} />
                 </div>
-                <MarkdownView content={turn.prompt} />
-              </div>
+                <div className="user-bubble-hoverbar">
+                  {timestampText && (
+                    <time className="user-bubble-time" dateTime={turn.startedAt}>
+                      {timestampText}
+                    </time>
+                  )}
+                  <button
+                    type="button"
+                    className="user-bubble-action"
+                    onClick={handleCopyPrompt}
+                  >
+                    {copiedPrompt ? <Check size={12} /> : <Copy size={12} />}
+                    <span>{copiedPrompt ? t("copied") : t("copyCode")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="user-bubble-action"
+                    disabled={busy || isRunning}
+                    onClick={handleReEdit}
+                  >
+                    <Pencil size={12} />
+                    <span>{t("reEdit")}</span>
+                  </button>
+                </div>
+              </>
             )
           )}
 
@@ -460,12 +526,12 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
           )}
         </div>
 
-        {/* Assistant Execution Card */}
-        <div className={`assistant-card has-header${isRunning ? " running" : ""}`}>
-          {/* Card Header */}
+        {/* Assistant Execution Stream (Flat Editorial Layout) */}
+        <div className={`assistant-card has-header is-editorial${isRunning ? " running" : ""}`}>
+          {/* Compact Single-Line Identity Header */}
           <div className="assistant-card-header">
             <div className="assistant-card-identity">
-              <AgentIcon agentId={turn.agentId} size="lg" />
+              <AgentIcon agentId={turn.agentId} size="md" />
               <div className="assistant-card-titles">
                 <div className="assistant-card-name-row">
                   <span className="assistant-card-name">{agentMeta.name}</span>
@@ -474,32 +540,34 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                       {t("handoffFrom", { agent: getAgentMeta(from, customAgents).name })}
                     </span>
                   )}
+                  {headerMeta.parts.length > 0 && (
+                    <div className="assistant-card-meta" title={headerMeta.text}>
+                      {headerMeta.parts.map((part, idx) => (
+                        <span key={idx} className="assistant-card-meta-part">
+                          {idx > 0 && (
+                            <span className="assistant-card-meta-sep" aria-hidden="true">
+                              ·
+                            </span>
+                          )}
+                          <span className="assistant-card-meta-item">{part}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                {headerMeta.parts.length > 0 && (
-                  <div className="assistant-card-meta" title={headerMeta.text}>
-                    {headerMeta.parts.map((part, idx) => (
-                      <span key={idx} className="assistant-card-meta-part">
-                        {idx > 0 && (
-                          <span className="assistant-card-meta-sep" aria-hidden="true">
-                            ·
-                          </span>
-                        )}
-                        <span className="assistant-card-meta-item">{part}</span>
-                      </span>
-                    ))}
-                  </div>
-                )}
               </div>
             </div>
 
-            <span className={`turn-status-pill ${statusTone}`}>
-              <span className="turn-status-dot" aria-hidden="true" />
-              <span>{statusLabel}</span>
-            </span>
+            {statusTone !== "completed" && (
+              <span className={`turn-status-pill ${statusTone}`}>
+                <span className="turn-status-dot" aria-hidden="true" />
+                <span>{statusLabel}</span>
+              </span>
+            )}
           </div>
 
           <div className="assistant-card-body">
-            {/* Collapsible Thinking & Progress Inset Panel */}
+            {/* Collapsible Thinking & Progress Timeline */}
             {hasThinking && (
               <div className="turn-inset-panel thinking-panel">
                 <button
@@ -512,25 +580,23 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                   }}
                 >
                   <span className="turn-inset-title">
-                    {reasoningOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    {reasoningOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                     <span>{t("thinkingAndProgress")}</span>
                   </span>
                   <span className="turn-inset-status">
                     {isRunning
                       ? t("thinkingLiveUpdating")
                       : turn.planItems.length > 0
-                        ? `${completedPlans}/${turn.planItems.length} · ${t("thinkingProcessRecord")}`
+                        ? `${completedPlans}/${turn.planItems.length}`
                         : t("thinkingProcessRecord")}
                   </span>
                 </button>
 
                 {reasoningOpen && (
                   <div className="turn-inset-body">
-                    <div className="turn-inset-divider" />
                     <div className="turn-inset-content">
                       {turn.reasoningText && (
                         <div className="thinking-section">
-                          <div className="turn-inset-sublabel">{t("processNotes")}</div>
                           <div className="thinking-notes">{turn.reasoningText}</div>
                         </div>
                       )}
@@ -555,18 +621,18 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                               >
                                 {item.status === "completed" ? (
                                   <CheckCircle2
-                                    size={14}
+                                    size={13.5}
                                     style={{ color: "var(--status-ok)", flexShrink: 0 }}
                                   />
                                 ) : item.status === "in_progress" ? (
                                   <Loader2
-                                    size={14}
+                                    size={13.5}
                                     className="spin"
-                                    style={{ color: "var(--turn-running-ink)", flexShrink: 0 }}
+                                    style={{ color: "var(--status-running)", flexShrink: 0 }}
                                   />
                                 ) : (
                                   <Circle
-                                    size={14}
+                                    size={13.5}
                                     style={{ color: "var(--ink-muted)", flexShrink: 0 }}
                                   />
                                 )}
@@ -582,7 +648,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
               </div>
             )}
 
-            {/* Collapsed Tool Operations Summary Panel */}
+            {/* Collapsible Tool Operations Timeline with Live Rolling Preview */}
             {turn.toolCalls.length > 0 && (
               <div className="turn-inset-panel tool-ops-panel">
                 <button
@@ -592,28 +658,51 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                   onClick={() => setToolsOpen((v) => !v)}
                 >
                   <span className="turn-inset-title">
-                    {toolsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    {toolsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                     <span>{toolOpsLabel}</span>
-                  </span>
-                  {runningTools.length > 0 && (
-                    <span
-                      className="tool-ops-active-badge"
-                      title={runningTools.map((c) => c.name).join(", ")}
-                    >
-                      <span className="tool-ops-active-dot" aria-hidden="true" />
-                      <span>
-                        {t("toolsRunningCount", { count: runningTools.length })}
+                    {!toolsOpen && activePreviewTool && (
+                      <span className="tool-ops-live-preview mono">
+                        <span className="tool-ops-preview-name">
+                          {activePreviewTool.name === "subAgentActivity"
+                            ? t("subAgentActivity")
+                            : activePreviewTool.name === "collabAgentToolCall"
+                              ? t("subAgentCollaboration")
+                              : activePreviewTool.name}
+                        </span>
+                        {activePreviewTool.inputSummary && (
+                          <span className="tool-ops-preview-arg">
+                            {activePreviewTool.inputSummary}
+                          </span>
+                        )}
                       </span>
-                    </span>
-                  )}
+                    )}
+                  </span>
+                  <span className="tool-ops-header-badges">
+                    {failedTools.length > 0 && (
+                      <span className="badge badge-danger">
+                        <AlertCircle size={11} />
+                        <span>{t("toolErrorsCount", { count: failedTools.length })}</span>
+                      </span>
+                    )}
+                    {runningTools.length > 0 && (
+                      <span
+                        className="tool-ops-active-badge"
+                        title={runningTools.map((c) => c.name).join(", ")}
+                      >
+                        <span className="tool-ops-active-dot" aria-hidden="true" />
+                        <span>
+                          {t("toolsRunningCount", { count: runningTools.length })}
+                        </span>
+                      </span>
+                    )}
+                  </span>
                 </button>
 
                 {toolsOpen && (
                   <div className="turn-inset-body">
-                    <div className="turn-inset-divider" />
                     <div className="tool-ops-list">
                       {turn.toolCalls.map((call) => (
-                        <ToolCallItem key={call.callId} call={call} />
+                        <ToolCallItem key={call.callId} call={call} onOpenFile={onOpenFile} />
                       ))}
                     </div>
                   </div>
@@ -639,7 +728,11 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                 )}
               </div>
             ) : turn.assistantText ? (
-              <MarkdownView content={turn.assistantText} streaming={isRunning} />
+              <MarkdownView
+                content={turn.assistantText}
+                streaming={isRunning}
+                onOpenFile={onOpenFile}
+              />
             ) : null}
 
             {isRunning && turn.assistantText && (durationText || tokenStatsText) && (
@@ -671,20 +764,51 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
             )}
 
             {turn.status === "failed" && turn.errorMessage && (
-              <div className="turn-error-banner">{turn.errorMessage}</div>
+              <div className="turn-error-banner">
+                <span className="turn-error-text">{turn.errorMessage}</span>
+                {reviewSeq == null && (turn.prompt.trim() || turn.attachments.length > 0) && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-danger turn-retry-btn"
+                    disabled={busy}
+                    title={t("retryTurnHint")}
+                    onClick={() => onRetry(turn)}
+                  >
+                    <RotateCw size={12} />
+                    <span>{t("retryTurn")}</span>
+                  </button>
+                )}
+              </div>
             )}
 
             {/* Footer Actions & Stats Bar (hidden while running) */}
             {!isRunning && (
-              <div className="turn-meta-bar">
+              <div
+                className={`turn-meta-bar${confirmingReview || confirmingRevert ? " is-confirming" : ""}`}
+              >
                 <div className="turn-meta-actions">
+                  {(turn.status === "failed" || turn.status === "cancelled") &&
+                    reviewSeq == null &&
+                    (turn.prompt.trim() || turn.attachments.length > 0) && (
+                      <button
+                        type="button"
+                        className="btn btn-xs turn-meta-retry-btn"
+                        disabled={busy}
+                        title={t("retryTurnHint")}
+                        onClick={() => onRetry(turn)}
+                      >
+                        <RotateCw size={12} />
+                        <span>{t("retryTurn")}</span>
+                      </button>
+                    )}
+
                   {turn.assistantText && (
                     <button
                       type="button"
                       className="btn btn-ghost btn-xs turn-meta-action-btn"
                       onClick={handleCopyAnswer}
                     >
-                      {copiedAnswer ? <Check size={13} /> : <Copy size={13} />}
+                      {copiedAnswer ? <Check size={12.5} /> : <Copy size={12.5} />}
                       <span>{copiedAnswer ? t("copied") : t("copyReply")}</span>
                     </button>
                   )}
@@ -700,106 +824,111 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                       }
                       onClick={() => onViewDiff(turn.seq)}
                     >
-                      <FileDiff size={13} />
+                      <FileDiff size={12.5} />
                       <span>Diff</span>
                     </button>
                   )}
 
-                  {reviewer && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-xs turn-meta-action-btn"
-                      title={t(reviewAvailable ? "reviewBy" : "reviewUnavailable", {
-                        agent: reviewerName,
-                        seq: turn.seq,
-                      })}
-                      aria-expanded={confirmingReview}
-                      disabled={busy || !reviewAvailable}
-                      onClick={() => {
-                        setConfirmingRevert(false);
-                        setConfirmingReview((value) => !value);
-                      }}
-                    >
-                      <ScanSearch size={13} />
-                      <span>{t("review")}</span>
-                    </button>
-                  )}
-
-                  {!remote && <button
-                    type="button"
-                    className="btn btn-ghost btn-xs turn-meta-action-btn"
-                    onClick={() => onFork(turn.seq)}
-                    disabled={busy || isRunning || !canFork}
-                    title={t(canFork ? "forkDetail" : "snapshotUnavailable")}
-                  >
-                    <GitFork size={13} />
-                    <span>{t("forkFromTurn")}</span>
-                  </button>}
-
-                  {!remote && reviewSeq == null &&
-                    (confirmingRevert && canRevert ? (
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-xs"
-                          onClick={() => {
-                            setConfirmingRevert(false);
-                            onRevert(turn.seq);
-                          }}
-                        >
-                          {t("confirm")}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-xs"
-                          onClick={() => setConfirmingRevert(false)}
-                        >
-                          {t("cancel")}
-                        </button>
-                      </span>
-                    ) : (
+                  <span className="turn-meta-secondary">
+                    {reviewer && (
                       <button
                         type="button"
                         className="btn btn-ghost btn-xs turn-meta-action-btn"
-                        disabled={busy || isRunning || !canRevert}
+                        title={t(reviewAvailable ? "reviewBy" : "reviewUnavailable", {
+                          agent: reviewerName,
+                          seq: turn.seq,
+                        })}
+                        aria-expanded={confirmingReview}
+                        disabled={busy || !reviewAvailable}
                         onClick={() => {
-                          setConfirmingReview(false);
-                          setConfirmingRevert(true);
+                          setConfirmingRevert(false);
+                          setConfirmingReview((value) => !value);
                         }}
-                        title={t(canRevert ? "revertToTurn" : "snapshotUnavailable")}
                       >
-                        <RotateCcw size={13} />
-                        <span>{t("revertToTurn")}</span>
+                        <ScanSearch size={12.5} />
+                        <span>{t("review")}</span>
                       </button>
-                    ))}
+                    )}
 
-                  {reviewSeq == null && (
-                    <span
-                      className={`turn-context-tag ${turn.contextMode === "native_resume" ? "is-native" : "is-replay"}`}
-                    >
-                      {turn.contextMode === "native_resume"
-                        ? t("nativeResume")
-                        : t("replayFolded")}
-                    </span>
-                  )}
+                    {!remote && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs turn-meta-action-btn"
+                        onClick={() => onFork(turn.seq)}
+                        disabled={busy || isRunning || !canFork}
+                        title={t(canFork ? "forkDetail" : "snapshotUnavailable")}
+                      >
+                        <GitFork size={12.5} />
+                        <span>{t("forkFromTurn")}</span>
+                      </button>
+                    )}
+
+                    {!remote &&
+                      reviewSeq == null &&
+                      (confirmingRevert && canRevert ? (
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-xs"
+                            onClick={() => {
+                              setConfirmingRevert(false);
+                              onRevert(turn.seq);
+                            }}
+                          >
+                            {t("confirm")}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            onClick={() => setConfirmingRevert(false)}
+                          >
+                            {t("cancel")}
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs turn-meta-action-btn"
+                          disabled={busy || isRunning || !canRevert}
+                          onClick={() => {
+                            setConfirmingReview(false);
+                            setConfirmingRevert(true);
+                          }}
+                          title={t(canRevert ? "revertToTurn" : "snapshotUnavailable")}
+                        >
+                          <RotateCcw size={12.5} />
+                          <span>{t("revertToTurn")}</span>
+                        </button>
+                      ))}
+
+                    {reviewSeq == null && (
+                      <span
+                        className={`turn-context-tag ${turn.contextMode === "native_resume" ? "is-native" : "is-replay"}`}
+                      >
+                        {turn.contextMode === "native_resume"
+                          ? t("nativeResume")
+                          : t("replayFolded")}
+                      </span>
+                    )}
+                  </span>
                 </div>
 
-                {(durationText || tokenStatsText) && (
+                {(durationText || compactTokenText) && (
                   <div className="turn-meta-stats">
                     {durationText && (
                       <span
                         className="turn-meta-stat turn-meta-duration"
                         title={durationTooltip}
                       >
-                        {t("turnElapsed", { duration: durationText })}
+                        {durationText}
                       </span>
                     )}
-                    {tokenStatsText && (
+                    {compactTokenText && (
                       <span
-                        className="turn-meta-stat turn-meta-tokens"
+                        className="turn-meta-stat turn-meta-tokens mono"
                         title={tokenStatsTooltip}
                       >
-                        {tokenStatsText}
+                        {compactTokenText}
                       </span>
                     )}
                   </div>
@@ -942,9 +1071,107 @@ export const ConversationPane: React.FC = () => {
     [activeThreadId]
   );
 
+  const modalOpen = useStoreSelector((s) => s.activeModal !== null);
+  const preferredIde = useStoreSelector((s) => s.settings.preferredIde);
+  const [atBottom, setAtBottom] = useState(true);
+  const [scrollBottomSignal, setScrollBottomSignal] = useState(0);
+
   const handleViewDiff = useCallback((seq: number) => {
-    storeActions.setActiveTab("diff", seq);
+    storeActions.toggleDiffDrawer(true, { turnSeq: seq });
   }, []);
+
+  const handleRetry = useCallback(
+    (turn: TurnRecord) => {
+      if (!thread) return;
+      void storeActions.sendMessage({
+        threadId: thread.threadId,
+        prompt: turn.prompt,
+        agentId: thread.activeAgentId,
+        modelId: thread.activeModelId ?? null,
+        reasoningEffort: thread.reasoningEffort ?? null,
+        inferenceSpeed: thread.inferenceSpeed ?? null,
+        executionMode: thread.executionMode,
+        attachments: turn.attachments.length > 0 ? turn.attachments : undefined,
+      });
+    },
+    [thread]
+  );
+
+  const workspaceRoot =
+    project && !project.ssh ? (thread?.worktreePath ?? project.repoRootPath) : null;
+
+  const handleOpenFile = useMemo<((click: MarkdownFileClick) => void) | undefined>(() => {
+    if (!thread || !project) return undefined;
+    return ({ path, openExternal }) => {
+      if (project.ssh) {
+        storeActions.toggleDiffDrawer(true, { filePath: path });
+        return;
+      }
+      if (!workspaceRoot) return;
+      const fullPath = joinWorkspacePath(workspaceRoot, path);
+      if (openExternal) {
+        void cmd.openInIde(fullPath, preferredIde).catch((err) => {
+          pushToast(err instanceof Error ? err.message : String(err), "error");
+        });
+        return;
+      }
+      // Prefer inspecting modified files in Split Diff Drawer; fall back to opening directly in IDE
+      void cmd
+        .getThreadDiffSummary(thread.threadId, null)
+        .then((summary) => {
+          const matched = summary.files.find(
+            (f) => f.path === path || f.path.endsWith(`/${path}`)
+          );
+          if (matched) {
+            storeActions.toggleDiffDrawer(true, { filePath: matched.path });
+            return;
+          }
+          return cmd.openInIde(fullPath, preferredIde);
+        })
+        .catch(() => {
+          void cmd.openInIde(fullPath, preferredIde).catch((err) => {
+            pushToast(err instanceof Error ? err.message : String(err), "error");
+          });
+        });
+    };
+  }, [thread, project, workspaceRoot, preferredIde]);
+
+  // Inline Fail-Closed keyboard shortcuts when viewing Chat with a pending local approval
+  useEffect(() => {
+    if (modalOpen || threadApprovals.length === 0 || project?.ssh) return;
+    const current = threadApprovals[0];
+    if (!current) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+      const { profile, canAllow, canAllowTurn, canRemember } = approvalChoices(current);
+      if (profile && ev.key !== "d") return;
+      if (ev.key === "A" && ev.shiftKey && canRemember) {
+        ev.preventDefault();
+        void storeActions.resolveApproval(current.approvalId, "allow_always");
+      } else if (ev.key === "t" && !ev.shiftKey && canAllowTurn) {
+        ev.preventDefault();
+        void storeActions.resolveApproval(current.approvalId, "allow_turn");
+      } else if (ev.key === "a" && !ev.shiftKey && canAllow) {
+        ev.preventDefault();
+        void storeActions.resolveApproval(current.approvalId, "allow");
+      } else if (ev.key === "d") {
+        ev.preventDefault();
+        void storeActions.resolveApproval(current.approvalId, "deny");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [modalOpen, threadApprovals, project?.ssh]);
 
   // Switching a CLI or model should not re-render the two virtualized lists
   // or re-run their scroll effects. No thread settings affect history here.
@@ -959,6 +1186,8 @@ export const ConversationPane: React.FC = () => {
       turns={turns}
       navigate
       targetSeq={scrollToTurnSeq}
+      onAtBottomChange={setAtBottom}
+      scrollToBottomSignal={scrollBottomSignal}
       renderTurn={(turn) => (
         <TurnView
           key={turn.turnId}
@@ -970,12 +1199,14 @@ export const ConversationPane: React.FC = () => {
           onFork={handleFork}
           onRevert={handleRevert}
           onViewDiff={handleViewDiff}
+          onRetry={handleRetry}
+          onOpenFile={handleOpenFile}
         />
       )}
       footer={
         <>
-          {threadApprovals.map((appr) => (
-            <ApprovalCard key={appr.approvalId} approval={appr} />
+          {threadApprovals.map((appr, idx) => (
+            <ApprovalCard key={appr.approvalId} approval={appr} focused={idx === 0} />
           ))}
           {threadQuestions.map((ques) => (
             <QuestionCard key={ques.questionId} question={ques} />
@@ -984,8 +1215,8 @@ export const ConversationPane: React.FC = () => {
       }
     />
   ) : null, [
-    activeThreadId, turns, scrollToTurnSeq, busy, allowDiff, project, worktreePath,
-    handleFork, handleRevert, handleViewDiff, threadApprovals, threadQuestions,
+    activeThreadId, turns, scrollToTurnSeq, scrollBottomSignal, busy, allowDiff, project, worktreePath,
+    handleFork, handleRevert, handleViewDiff, handleRetry, handleOpenFile, threadApprovals, threadQuestions,
   ]);
 
   if (!thread && draftThread && virtualDraftThread) {
@@ -993,41 +1224,47 @@ export const ConversationPane: React.FC = () => {
     return (
       <div className="conversation-shell">
         <div className="conversation-body-wrap">
-          <div className="empty-state">
-            <div className="empty-state-icon">
-              {draftProject?.ssh ? <Server size={22} /> : <Sparkles size={22} />}
+          <div className="empty-state empty-state-chat">
+            <div className="empty-state-inner">
+              <div className="empty-state-hero">
+                <div className="empty-state-icon">
+                  {draftProject?.ssh ? <Server size={22} /> : <Sparkles size={22} />}
+                </div>
+                {isDraftDirect ? (
+                  <span className="branch-pill direct-chat-pill" title={t("directChatHint")}>
+                    <MessageSquare size={11} />
+                    <span>{t("directChat")}</span>
+                  </span>
+                ) : draftProject ? (
+                  <span className="branch-pill draft-project-pill" title={draftProject.repoRootPath}>
+                    <Folder size={11} />
+                    <span>{draftProject.name}</span>
+                  </span>
+                ) : null}
+                <h3>
+                  {isDraftDirect
+                    ? t("emptyDirectChatTitle")
+                    : draftProject
+                      ? t("emptyProjectDraftTitle", { project: draftProject.name })
+                      : t("emptyChatTitle")}
+                </h3>
+                <p>
+                  {draftProject?.ssh
+                    ? t("sshEmpty", { host: draftProject.ssh.address })
+                    : isDraftDirect
+                    ? t("emptyDirectChatSubtitle")
+                    : t("emptyChatSubtitle")}
+                </p>
+                {draftProject?.ssh && (
+                  <bdi dir="ltr" className="mono ssh-path">
+                    {draftProject.repoRootPath}
+                    {draftProject.defaultBranch && " · " + draftProject.defaultBranch}
+                  </bdi>
+                )}
+              </div>
+
+              <QuickStartCards thread={virtualDraftThread} project={draftProject} />
             </div>
-            {isDraftDirect ? (
-              <span className="branch-pill direct-chat-pill" title={t("directChatHint")}>
-                <MessageSquare size={11} />
-                <span>{t("directChat")}</span>
-              </span>
-            ) : draftProject ? (
-              <span className="branch-pill draft-project-pill" title={draftProject.repoRootPath}>
-                <Folder size={11} />
-                <span>{draftProject.name}</span>
-              </span>
-            ) : null}
-            <h3>
-              {isDraftDirect
-                ? t("emptyDirectChatTitle")
-                : draftProject
-                  ? t("emptyProjectDraftTitle", { project: draftProject.name })
-                  : t("emptyChatTitle")}
-            </h3>
-            <p>
-              {draftProject?.ssh
-                ? t("sshEmpty", { host: draftProject.ssh.address })
-                : isDraftDirect
-                ? t("emptyDirectChatSubtitle")
-                : t("emptyChatSubtitle")}
-            </p>
-            {draftProject?.ssh && (
-              <bdi dir="ltr" className="mono ssh-path">
-                {draftProject.repoRootPath}
-                {draftProject.defaultBranch && " · " + draftProject.defaultBranch}
-              </bdi>
-            )}
           </div>
         </div>
 
@@ -1091,16 +1328,74 @@ export const ConversationPane: React.FC = () => {
             )}
           </div>
         ) : turns.length === 0 ? (
-          <div className="empty-state">
-            <div className="empty-state-icon">
-              <Sparkles size={22} />
+          <div className="empty-state empty-state-chat">
+            <div className="empty-state-inner">
+              <div className="empty-state-hero">
+                <div className="empty-state-icon">
+                  {project?.ssh ? <Server size={22} /> : <Sparkles size={22} />}
+                </div>
+                {isDirectChat ? (
+                  <span className="branch-pill direct-chat-pill" title={t("directChatHint")}>
+                    <MessageSquare size={11} />
+                    <span>{t("directChat")}</span>
+                  </span>
+                ) : project ? (
+                  <span className="branch-pill draft-project-pill" title={project.repoRootPath}>
+                    <Folder size={11} />
+                    <span>{project.name}</span>
+                  </span>
+                ) : null}
+                <h3>
+                  {isDirectChat
+                    ? t("emptyDirectChatTitle")
+                    : project
+                      ? t("emptyProjectDraftTitle", { project: project.name })
+                      : t("emptyChatTitle")}
+                </h3>
+                <p>
+                  {project?.ssh
+                    ? t("sshEmpty", { host: project.ssh.address })
+                    : isDirectChat
+                    ? t("emptyDirectChatSubtitle")
+                    : t("emptyChatSubtitle")}
+                </p>
+                {project?.ssh && (
+                  <bdi dir="ltr" className="mono ssh-path">
+                    {project.repoRootPath}
+                    {project.defaultBranch && " · " + project.defaultBranch}
+                  </bdi>
+                )}
+              </div>
+
+              <QuickStartCards thread={thread} project={project} busy={busy} />
             </div>
-            <h3>{isDirectChat ? t("emptyDirectChatTitle") : t("emptyChatTitle")}</h3>
-            <p>{project?.ssh ? t("sshEmpty", { host: project.ssh.address }) :
-              isDirectChat ? t("emptyDirectChatSubtitle") : t("emptyChatSubtitle")}</p>
           </div>
         ) : history}
       </div>
+
+      {!atBottom && (threadApprovals.length > 0 || threadQuestions.length > 0) && (
+        <div className="pending-gate-banner" role="alert">
+          <div className="pending-gate-banner-copy">
+            {threadApprovals.length > 0 ? (
+              <ShieldAlert size={14} />
+            ) : (
+              <HelpCircle size={14} />
+            )}
+            <span>
+              {threadApprovals.length > 0
+                ? t("pendingApprovalBanner", { count: threadApprovals.length })
+                : t("pendingQuestionBanner", { count: threadQuestions.length })}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-xs btn-primary"
+            onClick={() => setScrollBottomSignal((n) => n + 1)}
+          >
+            {t("jumpToApproval")}
+          </button>
+        </div>
+      )}
 
       <Composer
         key={thread.threadId}

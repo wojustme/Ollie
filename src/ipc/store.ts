@@ -41,13 +41,15 @@ import type {
   UpdateThreadInput,
 } from "./types";
 
-export type ActiveTab = "chat" | "diff" | "approvals" | "arena" | "agents";
+export type SettingsSection = "general" | "agents" | "mcp" | "shortcuts";
+export type ActiveTab = "chat" | "diff" | "approvals" | "arena" | "agents" | "settings";
 export type ActiveModal =
   | null
   | "project"
   | "ssh"
   | "ssh-disconnect"
   | { type: "ssh-delete-thread"; threadId: string }
+  | { type: "delete-thread"; threadId: string }
   | "accounts"
   | "search"
   | "command"
@@ -85,10 +87,16 @@ export interface UpdateDraftThreadPatch {
   executionMode?: AgentExecutionMode;
 }
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 export interface ToastItem {
   id: string;
   level: "info" | "warn" | "error";
   message: string;
+  action?: ToastAction;
 }
 
 export interface OllieState {
@@ -124,8 +132,13 @@ export interface OllieState {
   draftThread: DraftThread | null;
   composerFocusSeq: number;
   activeTab: ActiveTab;
+  settingsSection: SettingsSection;
   activeModal: ActiveModal;
   editingProjectId: string | null;
+  sidebarCollapsed: boolean;
+  diffDrawerOpen: boolean;
+  diffDrawerWidth: number;
+  diffSelectedFile: string | null;
   diffTurnSeq: number | null;
   diffCountByThread: Record<string, number>;
   scrollToTurnSeq: number | null;
@@ -160,6 +173,29 @@ const DEFAULT_SETTINGS: AppSettings = {
   mcpServers: [],
 };
 
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    if (typeof window === "undefined") return fallback;
+    const raw = window.localStorage.getItem(key);
+    if (raw === "1" || raw === "true") return true;
+    if (raw === "0" || raw === "false") return false;
+  } catch {
+    // ignore storage restrictions
+  }
+  return fallback;
+}
+
+function readStoredNumber(key: string, fallback: number, min: number, max: number): number {
+  try {
+    if (typeof window === "undefined") return fallback;
+    const raw = Number(window.localStorage.getItem(key));
+    if (Number.isFinite(raw)) return Math.max(min, Math.min(max, Math.round(raw)));
+  } catch {
+    // ignore storage restrictions
+  }
+  return fallback;
+}
+
 let state: OllieState = {
   bootstrapped: false,
   isPreviewMode: !cmd.isTauriRuntime(),
@@ -193,8 +229,13 @@ let state: OllieState = {
   draftThread: null,
   composerFocusSeq: 0,
   activeTab: "chat",
+  settingsSection: "general",
   activeModal: null,
   editingProjectId: null,
+  sidebarCollapsed: readStoredBool("ollie:sidebarCollapsed", false),
+  diffDrawerOpen: false,
+  diffDrawerWidth: readStoredNumber("ollie:diffDrawerWidth", 540, 360, 960),
+  diffSelectedFile: null,
   diffTurnSeq: null,
   diffCountByThread: {},
   scrollToTurnSeq: null,
@@ -395,16 +436,18 @@ function upsertById<T>(
 
 export function pushToast(
   message: string,
-  level: ToastItem["level"] = "info"
+  level: ToastItem["level"] = "info",
+  action?: ToastAction,
+  durationMs = action ? 6000 : 4200
 ) {
   const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   setState((prev) => ({
     ...prev,
-    toasts: [...prev.toasts.slice(-3), { id, level, message }],
+    toasts: [...prev.toasts.slice(-3), { id, level, message, action }],
   }));
   const timer: unknown = globalThis.setTimeout(() => {
     dismissToast(id);
-  }, 4200);
+  }, durationMs);
   if (
     typeof timer === "object" &&
     timer !== null &&
@@ -1131,10 +1174,16 @@ export const storeActions = {
     setState((prev) => {
       const target = prev.threads.find((th) => th.threadId === threadId);
       let nextTab = opts?.tab ?? prev.activeTab;
+      let nextSettingsSection = prev.settingsSection;
+      if (nextTab === "agents") {
+        nextTab = "settings";
+        nextSettingsSection = "agents";
+      }
       if (nextTab === "arena" && prev.projects.find((p) => p.projectId === target?.projectId)?.ssh) {
         nextTab = "chat";
       }
-      if (target && target.projectId === null && nextTab === "diff") {
+      const isDirect = !!target && target.projectId === null;
+      if (isDirect && nextTab === "diff") {
         nextTab = "chat";
       }
       return {
@@ -1142,6 +1191,9 @@ export const storeActions = {
         activeThreadId: threadId,
         draftThread: null,
         activeTab: nextTab,
+        settingsSection: nextSettingsSection,
+        diffDrawerOpen: isDirect ? false : prev.diffDrawerOpen,
+        diffSelectedFile: null,
         scrollToTurnSeq: opts?.turnSeq ?? null,
         diffTurnSeq: null,
       };
@@ -1177,6 +1229,8 @@ export const storeActions = {
       activeThreadId: null,
       draftThread: draft,
       activeTab: "chat",
+      diffDrawerOpen: false,
+      diffSelectedFile: null,
       scrollToTurnSeq: null,
       diffTurnSeq: null,
       composerFocusSeq: prev.composerFocusSeq + 1,
@@ -1257,12 +1311,105 @@ export const storeActions = {
       if (tab === "diff" && !prev.activeThreadId && prev.draftThread) {
         return prev;
       }
+      if (tab === "agents") {
+        return {
+          ...prev,
+          activeTab: "settings",
+          settingsSection: "agents",
+          activeModal: null,
+          editingProjectId: null,
+        };
+      }
       return {
         ...prev,
         activeTab: tab,
+        diffDrawerOpen: tab === "diff" ? false : prev.diffDrawerOpen,
         diffTurnSeq: diffTurnSeq !== undefined ? diffTurnSeq : prev.diffTurnSeq,
       };
     });
+  },
+
+  openSettings(section: SettingsSection = "general") {
+    setState((prev) => ({
+      ...prev,
+      activeTab: "settings",
+      settingsSection: section,
+      activeModal: null,
+      editingProjectId: null,
+    }));
+  },
+
+  setSettingsSection(section: SettingsSection) {
+    setState((prev) =>
+      prev.settingsSection === section && prev.activeTab === "settings"
+        ? prev
+        : { ...prev, activeTab: "settings", settingsSection: section }
+    );
+  },
+
+  toggleSidebar(collapsed?: boolean) {
+    setState((prev) => {
+      const next = collapsed !== undefined ? collapsed : !prev.sidebarCollapsed;
+      try {
+        if (typeof window !== "undefined") {
+          window.localStorage.setItem("ollie:sidebarCollapsed", next ? "1" : "0");
+        }
+      } catch {
+        // ignore storage restrictions
+      }
+      return { ...prev, sidebarCollapsed: next };
+    });
+  },
+
+  toggleDiffDrawer(
+    open?: boolean,
+    opts?: { turnSeq?: number | null; filePath?: string | null; preferFullOnNarrow?: boolean }
+  ) {
+    setState((prev) => {
+      const thread = prev.threads.find((th) => th.threadId === prev.activeThreadId);
+      if (!thread || thread.projectId === null) return prev;
+      const isNarrow =
+        typeof window !== "undefined" &&
+        (opts?.preferFullOnNarrow ?? true) &&
+        window.innerWidth < 1080;
+      const nextOpen = open !== undefined ? open : !prev.diffDrawerOpen;
+      if (isNarrow && nextOpen) {
+        return {
+          ...prev,
+          activeTab: "diff",
+          diffDrawerOpen: false,
+          diffTurnSeq: opts?.turnSeq !== undefined ? opts.turnSeq : prev.diffTurnSeq,
+          diffSelectedFile: opts?.filePath !== undefined ? opts.filePath : prev.diffSelectedFile,
+        };
+      }
+      return {
+        ...prev,
+        activeTab: nextOpen ? "chat" : prev.activeTab,
+        diffDrawerOpen: nextOpen,
+        diffTurnSeq: opts?.turnSeq !== undefined ? opts.turnSeq : prev.diffTurnSeq,
+        diffSelectedFile: opts?.filePath !== undefined ? opts.filePath : prev.diffSelectedFile,
+      };
+    });
+  },
+
+  setDiffDrawerWidth(width: number) {
+    const clamped = Math.max(360, Math.min(960, Math.round(width)));
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem("ollie:diffDrawerWidth", String(clamped));
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+    setState((prev) =>
+      prev.diffDrawerWidth === clamped ? prev : { ...prev, diffDrawerWidth: clamped }
+    );
+  },
+
+  setDiffSelectedFile(filePath: string | null) {
+    setState((prev) =>
+      prev.diffSelectedFile === filePath ? prev : { ...prev, diffSelectedFile: filePath }
+    );
   },
 
   setDiffTurnSeq(turnSeq: number | null) {
@@ -1270,6 +1417,14 @@ export const storeActions = {
   },
 
   openModal(modal: ActiveModal, editingProjectId: string | null = null) {
+    if (modal === "settings") {
+      storeActions.openSettings("general");
+      return;
+    }
+    if (modal === "accounts") {
+      storeActions.openSettings("agents");
+      return;
+    }
     setState((prev) => ({
       ...prev,
       activeModal: modal,

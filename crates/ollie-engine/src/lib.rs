@@ -222,10 +222,11 @@ impl OllieEngine {
 
     pub fn refresh_tray(&self) {
         let running = self.running_turns.lock().len();
-        let pending_approvals = self.pending_approvals.lock().len();
+        let pending_gates =
+            self.pending_approvals.lock().len() + self.pending_questions.lock().len();
         self.bridge.update_tray(
             running,
-            pending_approvals,
+            pending_gates,
             self.keep_awake.mode(),
             self.keep_awake.is_active(),
         );
@@ -811,6 +812,10 @@ impl OllieEngine {
 
     pub fn reveal_in_file_manager(&self, path: &str) -> OllieResult<()> {
         ide::reveal_in_file_manager(Path::new(path)).map_err(OllieError::Config)
+    }
+
+    pub fn read_attachment_data_url(&self, path: &str) -> OllieResult<String> {
+        attachments::read_staged_image_data_url(&self.paths, path)
     }
 
     // =========================================================================

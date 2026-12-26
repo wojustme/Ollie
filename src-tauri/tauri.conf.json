@@ -15,6 +15,8 @@
       {
         "label": "main",
         "title": "Ollie",
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
         "backgroundColor": "#f6f5f0",
         "width": 1380,
         "height": 880,

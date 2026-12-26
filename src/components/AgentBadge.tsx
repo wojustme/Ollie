@@ -17,7 +17,10 @@ export const AgentIcon: React.FC<AgentIconProps> = React.memo(
       <span
         className={`agent-icon-wrap${size !== "md" ? ` ${size}` : ""}`}
         data-agent={agentId}
-        style={{ ["--agent-color" as string]: meta.colorVar }}
+        style={{
+          ["--agent-color" as string]: meta.colorVar,
+          ["--agent-solid" as string]: meta.solidColorVar,
+        }}
         title={meta.name}
       >
         <svg

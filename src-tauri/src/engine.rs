@@ -75,9 +75,12 @@ pub(crate) fn sync_background(window: &Window, theme: Theme) {
 
 impl HostBridge for TauriHostBridge {
     fn emit_event(&self, event: &EngineEvent) {
-        #[cfg(target_os = "macos")]
         if let EngineEvent::SettingsUpdated { settings } = event {
+            #[cfg(target_os = "macos")]
             self.sync_theme(&settings.theme);
+            if let Some(ref tray) = *self.tray.lock() {
+                tray.set_locale(&settings.locale);
+            }
         }
         if let Err(err) = self.app_handle.emit("ollie://event", event) {
             debug!(error = %err, "failed to emit ollie://event to frontend");
@@ -106,6 +109,13 @@ impl HostBridge for TauriHostBridge {
     ) {
         if let Some(ref tray) = *self.tray.lock() {
             tray.update(running_turns, pending_approvals, mode, active);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(main) = self.app_handle.get_webview_window("main") {
+            let count = (pending_approvals > 0).then_some(pending_approvals as i64);
+            if let Err(err) = main.set_badge_count(count) {
+                debug!(error = %err, "failed to update macOS dock badge count");
+            }
         }
     }
 }
