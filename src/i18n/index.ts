@@ -524,6 +524,85 @@ const enUS = {
   chromeTabClosed: "The selected tab has closed. Choose another tab.",
   chromeNoTabs: "No tabs available",
   chromeOpenTab: "Open a webpage in Chrome, then refresh the list.",
+  chromeCheckExtension: "Check Extension",
+  chromeCheckingExtension: "Checking…",
+  chromeCheckBadgeReady: "Installed & Ready",
+  chromeCheckBadgeAttention: "Needs Attention",
+  chromeCheckBadgeNotInstalled: "Not Installed",
+  chromeCheckShowDetails: "Details",
+  chromeCheckHideDetails: "Hide",
+  chromeCheckSummaryAllPassed: "All {total} checks passed",
+  chromeCheckSummaryPartial: "{passed}/{total} checks passed",
+  chromeCheckLatency: "{ms} ms",
+  chromeCheckLiveChip: "Chrome · Live connected",
+  chromeCheckChipEnabled: "Enabled",
+  chromeCheckChipDisabled: "Disabled",
+  chromeCheckChipUnregistered: "Unregistered ID",
+  chromeCheckChipUnpacked: "Unpacked",
+  chromeCheckChipPacked: "Packed (.crx)",
+  chromeCheckCheckedAt: "Checked {time}",
+  chromeCheckExpectedVersion: "Expected v{version}",
+  chromeCheckFailed: "Extension check failed: {reason}",
+  chromeCheckToastReady: "Chrome extension ready ({browser} · {ms} ms)",
+  chromeCheckToastReadySimple: "Chrome extension is installed and ready",
+  chromeCheckToastNotInstalled:
+    "Ollie Chrome Extension was not detected in browser profiles",
+  chromeCheckToastAttention:
+    "Extension check found {issues} item(s) needing attention",
+  chromeCheckItemExtensionFiles: "Extension files",
+  chromeCheckItemNativeHost: "Native Host",
+  chromeCheckItemBrowserInstall: "Browser install",
+  chromeCheckItemBridgeServer: "Bridge listener",
+  chromeCheckItemLiveConnection: "Live connection",
+  chromeCheckCodeFilesReady: "Local extension files & manifest are up to date",
+  chromeCheckCodeFilesMissing: "Local extension files are missing or outdated",
+  chromeCheckCodeHostRegistered: "Native Messaging manifest registered",
+  chromeCheckCodeHostPathMismatch:
+    "Native Host path points to a different Ollie binary",
+  chromeCheckCodeHostNotRegistered: "Native Messaging manifest not registered",
+  chromeCheckCodeInstallEnabled: "Installed and enabled in browser",
+  chromeCheckCodeInstallDisabled: "Installed in browser, but currently disabled",
+  chromeCheckCodeInstallUnregisteredId:
+    "Detected unregistered extension ID (possible off-store .crx)",
+  chromeCheckCodeInstallNotInstalled:
+    "Not detected in scanned browser profiles",
+  chromeCheckCodeBridgeListening: "Local extension bridge listener is active",
+  chromeCheckCodeBridgeDisabled: "Extension bridge is disabled in settings",
+  chromeCheckCodeBridgePaused: "Extension auto-connect is paused",
+  chromeCheckCodeBridgeNotListening:
+    "Local extension bridge listener is not running",
+  chromeCheckCodeLiveConnectedMetrics:
+    "Live ping {ms} ms · {tabs} open tab(s)",
+  chromeCheckCodeLiveConnectedPing: "Live ping {ms} ms",
+  chromeCheckCodeLiveConnected: "Live extension connection active",
+  chromeCheckCodeLiveInstalledNotConnected:
+    "Installed and enabled, waiting for connection",
+  chromeCheckCodeLivePaused: "Live connection paused",
+  chromeCheckCodeLiveDisconnected: "Extension is not connected yet",
+  chromeCheckHintFilesMissing:
+    "Click \"Open extension folder\" to re-sync v{version} into {dir}.",
+  chromeCheckHintHostPathMismatch:
+    "Click \"Reconnect extension\" or restart Ollie so the Native Host points to this running app.",
+  chromeCheckHintHostNotRegistered:
+    "Click \"Reconnect extension\" or restart Ollie to write com.ollie.browser_bridge.json automatically.",
+  chromeCheckHintInstallDisabled:
+    "Enable the Ollie extension in chrome://extensions. If Chrome disabled an off-store .crx package, remove the .crx extension first, turn on Developer Mode, and click \"Load unpacked\" with {dir}.",
+  chromeCheckHintInstallUnregisteredId:
+    "This extension ID does not match Ollie’s built-in allowlist ({expectedId}), so Chrome rejects Native Messaging. Remove any off-store .crx extension and load the unpacked folder from {dir} instead (or add its ID under Additional allowed Chrome Extension IDs below).",
+  chromeCheckHintInstallNotInstalled:
+    "Open chrome://extensions in Chrome, turn on Developer Mode, click \"Load unpacked\", and select {dir}.",
+  chromeCheckHintBridgeDisabled:
+    "Keep Built-in Browser-Use enabled and turn on \"Allow Chrome Extension auto-connect\" in Advanced Settings below.",
+  chromeCheckHintBridgePaused:
+    "Click \"Reconnect extension\" to resume accepting extension connections.",
+  chromeCheckHintBridgeNotListening:
+    "Click \"Reconnect extension\" or restart Ollie to start the local bridge listener.",
+  chromeCheckHintLiveInstalledNotConnected:
+    "Make sure Chrome is open, reload the Ollie extension in chrome://extensions, or click \"Reconnect extension\".",
+  chromeCheckHintLivePaused:
+    "Click \"Reconnect extension\" to re-establish live communication.",
+  chromeCheckHintLiveDisconnected:
+    "Load the unpacked extension folder in Chrome and it will connect automatically without restarting Ollie.",
   browserDoctorNotDetected: "No Chromium browser detected",
   browserDoctorNotDetectedHint:
     "Install Google Chrome, Microsoft Edge, or Brave, or configure a custom browser binary path in Advanced Settings below.",
@@ -1164,6 +1243,80 @@ const zhCN: Dictionary = {
   chromeTabClosed: "所选标签页已关闭，请重新选择。",
   chromeNoTabs: "暂无可用标签页",
   chromeOpenTab: "请在 Chrome 中打开网页，然后刷新列表。",
+  chromeCheckExtension: "检查插件",
+  chromeCheckingExtension: "检查中…",
+  chromeCheckBadgeReady: "插件已安装并就绪",
+  chromeCheckBadgeAttention: "需检查配置",
+  chromeCheckBadgeNotInstalled: "未检测到安装",
+  chromeCheckShowDetails: "查看详情",
+  chromeCheckHideDetails: "收起",
+  chromeCheckSummaryAllPassed: "已通过全部 {total} 项检查",
+  chromeCheckSummaryPartial: "已通过 {passed}/{total} 项检查",
+  chromeCheckLatency: "延迟 {ms} ms",
+  chromeCheckLiveChip: "Chrome · 已实时连接",
+  chromeCheckChipEnabled: "已启用",
+  chromeCheckChipDisabled: "已停用",
+  chromeCheckChipUnregistered: "未授权 ID",
+  chromeCheckChipUnpacked: "已解压加载",
+  chromeCheckChipPacked: "打包安装 (.crx)",
+  chromeCheckCheckedAt: "检查于 {time}",
+  chromeCheckExpectedVersion: "期望版本 v{version}",
+  chromeCheckFailed: "插件状态检查失败：{reason}",
+  chromeCheckToastReady: "Chrome 插件已安装并就绪（{browser} · 延迟 {ms} ms）",
+  chromeCheckToastReadySimple: "Chrome 插件已安装并就绪",
+  chromeCheckToastNotInstalled: "未在浏览器配置中检测到 Ollie Chrome 插件",
+  chromeCheckToastAttention: "插件检查发现 {issues} 项需处理，请查看下方诊断建议",
+  chromeCheckItemExtensionFiles: "本地插件文件",
+  chromeCheckItemNativeHost: "Native Host 注册",
+  chromeCheckItemBrowserInstall: "浏览器插件安装",
+  chromeCheckItemBridgeServer: "本地桥接服务",
+  chromeCheckItemLiveConnection: "实时通信连接",
+  chromeCheckCodeFilesReady: "本地插件目录与清单完整",
+  chromeCheckCodeFilesMissing: "本地插件文件缺失或版本过期",
+  chromeCheckCodeHostRegistered: "Native Messaging 清单已注册",
+  chromeCheckCodeHostPathMismatch: "已注册路径与当前运行的 Ollie 不一致",
+  chromeCheckCodeHostNotRegistered: "未检测到 Native Messaging 注册清单",
+  chromeCheckCodeInstallEnabled: "已在浏览器中安装并启用",
+  chromeCheckCodeInstallDisabled: "插件已安装，但当前处于停用状态",
+  chromeCheckCodeInstallUnregisteredId:
+    "检测到未授权 ID 的插件安装（疑似非商店 .crx）",
+  chromeCheckCodeInstallNotInstalled: "未在本地浏览器配置中检测到插件",
+  chromeCheckCodeBridgeListening: "本地插件桥接监听运行正常",
+  chromeCheckCodeBridgeDisabled: "已在设置中关闭插件自动连接",
+  chromeCheckCodeBridgePaused: "插件自动连接已手动暂停",
+  chromeCheckCodeBridgeNotListening: "本地插件桥接服务未在监听",
+  chromeCheckCodeLiveConnectedMetrics:
+    "实时通信正常 · 延迟 {ms} ms · {tabs} 个标签页",
+  chromeCheckCodeLiveConnectedPing: "实时通信正常 · 延迟 {ms} ms",
+  chromeCheckCodeLiveConnected: "实时通信已建立",
+  chromeCheckCodeLiveInstalledNotConnected:
+    "插件已安装并启用，尚未连入 Ollie",
+  chromeCheckCodeLivePaused: "实时连接已手动暂停",
+  chromeCheckCodeLiveDisconnected: "尚未建立实时通信连接",
+  chromeCheckHintFilesMissing:
+    "点击「打开本地插件目录」重新同步最新版插件文件（v{version}）到 {dir}。",
+  chromeCheckHintHostPathMismatch:
+    "点击「重新检测 / 恢复插件连接」或重启 Ollie，将 Native Host 路径刷新为当前应用。",
+  chromeCheckHintHostNotRegistered:
+    "点击「重新检测 / 恢复插件连接」或重启 Ollie，以自动写入 com.ollie.browser_bridge.json。",
+  chromeCheckHintInstallDisabled:
+    "请在 chrome://extensions 中启用 Ollie 插件；若 Chrome 强制禁用了非商店 .crx 安装包，请先移除旧的 .crx 扩展，开启「开发者模式」并点击「加载已解压的扩展程序」选择本地目录：{dir}",
+  chromeCheckHintInstallUnregisteredId:
+    "检测到的插件 ID 与 Ollie 内置白名单（{expectedId}）不一致，Chrome 会拒绝 Native Messaging 连接。请先移除非商店 .crx 扩展，改为「加载已解压的扩展程序」选择本地目录：{dir}（或将其 ID 加入下方「附加允许的 Chrome 插件 ID」）。",
+  chromeCheckHintInstallNotInstalled:
+    "在 Chrome 打开 chrome://extensions，开启「开发者模式」，点击「加载已解压的扩展程序」并选择：{dir}",
+  chromeCheckHintBridgeDisabled:
+    "请保持「内置 Browser-Use」开启，并在下方「高级设置」中启用「允许 Chrome 插件自动连接」。",
+  chromeCheckHintBridgePaused:
+    "点击「重新检测 / 恢复插件连接」即可立即恢复插件自动接入。",
+  chromeCheckHintBridgeNotListening:
+    "点击「重新检测 / 恢复插件连接」或重启 Ollie 以重新启动桥接监听。",
+  chromeCheckHintLiveInstalledNotConnected:
+    "请确认 Chrome 正在运行，在 chrome://extensions 中点击 Ollie 插件的刷新图标，或点击「重新检测 / 恢复插件连接」。",
+  chromeCheckHintLivePaused:
+    "点击「重新检测 / 恢复插件连接」即可恢复实时通信。",
+  chromeCheckHintLiveDisconnected:
+    "在 Chrome 加载已解压的扩展程序后将自动连入，无需重启 Ollie。",
   browserDoctorNotDetected: "未检测到可用的 Chromium 内核浏览器",
   browserDoctorNotDetectedHint:
     "请安装 Google Chrome、Microsoft Edge 或 Brave，或在下方「高级设置」中指定自定义浏览器可执行文件路径。",

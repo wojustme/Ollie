@@ -436,6 +436,44 @@ export interface CurrentChromeStatus {
   builtinExtensionId?: string;
 }
 
+export type ChromeExtensionCheckLevel = "ok" | "warn" | "error";
+
+export interface ChromeExtensionInstallRecord {
+  browserName: string;
+  profileName: string;
+  extensionId: string;
+  enabled: boolean;
+  unpacked: boolean;
+  allowedOriginMatched: boolean;
+  version: string | null;
+  installPath: string | null;
+  disableReasons: string[];
+}
+
+export interface ChromeExtensionCheckItem {
+  id: string; // "extension_files" | "native_host" | "browser_install" | "bridge_server" | "live_connection"
+  status: ChromeExtensionCheckLevel;
+  code: string;
+  detail: string;
+}
+
+export interface ChromeExtensionCheckReport {
+  overallStatus: ChromeExtensionCheckLevel;
+  ready: boolean;
+  installedInBrowser: boolean;
+  liveConnected: boolean;
+  extensionVersion: string | null;
+  expectedVersion: string;
+  builtinExtensionId: string;
+  extensionDir: string;
+  registeredBrowsers: string[];
+  installations: ChromeExtensionInstallRecord[];
+  pingMs: number | null;
+  openTabCount: number | null;
+  checkedAt: string;
+  items: ChromeExtensionCheckItem[];
+}
+
 export interface McpServerConfig {
   id: string;
   name: string;

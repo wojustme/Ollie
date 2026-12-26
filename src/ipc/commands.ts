@@ -12,6 +12,7 @@ import type {
   BootstrapState,
   BrowserDoctorStatus,
   ByosAccount,
+  ChromeExtensionCheckReport,
   ConnectSshInput,
   CreateAccountInput,
   CreateProjectInput,
@@ -373,6 +374,11 @@ export async function reconnectChromeExtension(): Promise<CurrentChromeStatus> {
 export async function prepareChromeExtensionDir(): Promise<string> {
   if (!isTauriRuntime()) return previewBackend.prepareChromeExtensionDir();
   return invoke<string>("prepare_chrome_extension_dir");
+}
+
+export async function checkChromeExtension(): Promise<ChromeExtensionCheckReport> {
+  if (!isTauriRuntime()) return previewBackend.checkChromeExtension();
+  return invoke<ChromeExtensionCheckReport>("check_chrome_extension");
 }
 
 export async function disconnectCurrentChrome(): Promise<CurrentChromeStatus> {

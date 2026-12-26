@@ -1483,6 +1483,98 @@ test("Chrome Extension preview supports auto new tab mode, dir prep, reconnect, 
   });
 });
 
+test("previewBackend.checkChromeExtension reports accurate 5-item diagnostics when disconnected and connected", async () => {
+  const expectedIds = [
+    "extension_files",
+    "native_host",
+    "browser_install",
+    "bridge_server",
+    "live_connection",
+  ];
+  const origSettings = (await previewBackend.bootstrapState()).settings;
+
+  try {
+    await previewBackend.disconnectCurrentChrome();
+
+    // Disconnected state
+    const disconnected = await previewBackend.checkChromeExtension();
+    assert.deepEqual(
+      disconnected.items.map((item) => item.id),
+      expectedIds
+    );
+    assert.equal(disconnected.ready, false);
+    assert.equal(disconnected.liveConnected, false);
+    assert.equal(disconnected.installedInBrowser, false);
+    assert.equal(disconnected.overallStatus, "warn");
+    assert.equal(disconnected.pingMs, null);
+    assert.equal(disconnected.openTabCount, null);
+    assert.equal(disconnected.extensionVersion, null);
+    assert.deepEqual(disconnected.installations, []);
+    assert.match(disconnected.builtinExtensionId, /^[a-p]{32}$/);
+    assert.ok(disconnected.extensionDir);
+    assert.ok(disconnected.expectedVersion);
+    assert.ok(!Number.isNaN(Date.parse(disconnected.checkedAt)));
+    assert.equal(
+      disconnected.items.find((i) => i.id === "browser_install")?.code,
+      "not_installed"
+    );
+    assert.equal(
+      disconnected.items.find((i) => i.id === "bridge_server")?.code,
+      "listening"
+    );
+    assert.equal(
+      disconnected.items.find((i) => i.id === "live_connection")?.code,
+      "disconnected"
+    );
+
+    // Extension-connected state
+    const status = await previewBackend.reconnectChromeExtension();
+    const connected = await previewBackend.checkChromeExtension();
+    assert.deepEqual(
+      connected.items.map((item) => item.id),
+      expectedIds
+    );
+    assert.equal(connected.ready, true);
+    assert.equal(connected.overallStatus, "ok");
+    assert.equal(connected.liveConnected, true);
+    assert.equal(connected.installedInBrowser, true);
+    assert.equal(typeof connected.pingMs, "number");
+    assert.ok(connected.pingMs >= 0);
+    assert.equal(connected.openTabCount, status.tabs.length);
+    assert.equal(connected.extensionVersion, status.extensionVersion);
+    assert.equal(connected.installations.length, 1);
+    assert.equal(connected.installations[0].browserName, "Google Chrome");
+    assert.equal(connected.installations[0].profileName, "Default");
+    assert.equal(connected.installations[0].enabled, true);
+    assert.equal(connected.installations[0].allowedOriginMatched, true);
+    assert.ok(connected.items.every((item) => item.status === "ok"));
+    assert.equal(
+      connected.items.find((i) => i.id === "browser_install")?.code,
+      "installed_enabled"
+    );
+    assert.equal(
+      connected.items.find((i) => i.id === "live_connection")?.code,
+      "connected"
+    );
+
+    // Disabled in settings state
+    await previewBackend.updateSettings({
+      ...origSettings,
+      browserUse: { ...origSettings.browserUse, extensionEnabled: false },
+    });
+    const disabled = await previewBackend.checkChromeExtension();
+    assert.equal(disabled.ready, false);
+    assert.equal(disabled.liveConnected, false);
+    assert.equal(
+      disabled.items.find((i) => i.id === "bridge_server")?.code,
+      "disabled_in_settings"
+    );
+  } finally {
+    await previewBackend.updateSettings(origSettings);
+    await previewBackend.disconnectCurrentChrome();
+  }
+});
+
 test("SSH challenges bind only explicit first-use trust and installation to their target", async () => {
   const { confirmSshProbe, parseSshTarget, remoteChild, remoteParent } = await import("./ipc/ssh.ts");
   assert.deepEqual(parseSshTarget(" dev ", "", ""), { host: "dev", user: null, port: null });

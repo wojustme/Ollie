@@ -11,6 +11,10 @@ import type {
   BootstrapState,
   BrowserDoctorStatus,
   ByosAccount,
+  ChromeExtensionCheckItem,
+  ChromeExtensionCheckLevel,
+  ChromeExtensionCheckReport,
+  ChromeExtensionInstallRecord,
   ConnectSshInput,
   CreateAccountInput,
   CreateProjectInput,
@@ -2323,6 +2327,116 @@ export const previewBackend = {
 
   async prepareChromeExtensionDir(): Promise<string> {
     return PREVIEW_EXTENSION_DIR;
+  },
+
+  async checkChromeExtension(): Promise<ChromeExtensionCheckReport> {
+    const expectedVersion = manifest.version;
+    const browserEnabled = db.settings.browserUse?.enabled !== false;
+    const extensionEnabled = db.settings.browserUse?.extensionEnabled !== false;
+    const bridgeDisabled = !browserEnabled || !extensionEnabled;
+    const liveConnected =
+      previewChrome.state === "connected" && previewChrome.source === "extension";
+    const extensionVersion = liveConnected
+      ? (previewChrome.extensionVersion ?? expectedVersion)
+      : null;
+
+    const installations: ChromeExtensionInstallRecord[] = liveConnected
+      ? [
+          {
+            browserName: "Google Chrome",
+            profileName: "Default",
+            extensionId: PREVIEW_BUILTIN_EXTENSION_ID,
+            enabled: true,
+            unpacked: true,
+            allowedOriginMatched: true,
+            version: extensionVersion,
+            installPath: PREVIEW_EXTENSION_DIR,
+            disableReasons: [],
+          },
+        ]
+      : [];
+
+    const pingMs = liveConnected ? 12 : null;
+    const openTabCount = liveConnected ? previewChrome.tabs.length : null;
+
+    const items: ChromeExtensionCheckItem[] = [
+      {
+        id: "extension_files",
+        status: "ok",
+        code: "ready",
+        detail: `${PREVIEW_EXTENSION_DIR}/manifest.json (v${expectedVersion})`,
+      },
+      {
+        id: "native_host",
+        status: "ok",
+        code: "registered",
+        detail: "Google Chrome",
+      },
+      liveConnected
+        ? {
+            id: "browser_install",
+            status: "ok",
+            code: "installed_enabled",
+            detail: "Google Chrome (Default)",
+          }
+        : {
+            id: "browser_install",
+            status: "warn",
+            code: "not_installed",
+            detail: "No matching Ollie extension found in scanned Chromium profiles",
+          },
+      bridgeDisabled
+        ? {
+            id: "bridge_server",
+            status: "warn",
+            code: "disabled_in_settings",
+            detail: "Chrome Extension bridge is disabled in settings",
+          }
+        : {
+            id: "bridge_server",
+            status: "ok",
+            code: "listening",
+            detail: "Extension bridge listening on local loopback",
+          },
+      liveConnected
+        ? {
+            id: "live_connection",
+            status: "ok",
+            code: "connected",
+            detail: `RTT ${pingMs} ms · ${openTabCount} tabs`,
+          }
+        : {
+            id: "live_connection",
+            status: "warn",
+            code: "disconnected",
+            detail: "Waiting for Chrome extension to connect",
+          },
+    ];
+
+    const overallStatus: ChromeExtensionCheckLevel = items.some(
+      (item) => item.status === "error"
+    )
+      ? "error"
+      : items.some((item) => item.status === "warn")
+        ? "warn"
+        : "ok";
+
+    return clone({
+      overallStatus,
+      ready: liveConnected && overallStatus === "ok",
+      installedInBrowser: liveConnected,
+      liveConnected,
+      extensionVersion,
+      expectedVersion,
+      builtinExtensionId: PREVIEW_BUILTIN_EXTENSION_ID,
+      extensionDir: PREVIEW_EXTENSION_DIR,
+      registeredBrowsers: ["Google Chrome"],
+      installations,
+      pingMs,
+      openTabCount,
+      checkedAt: nowIso(),
+      items,
+    });
   },
 
   async currentChromeStatus(): Promise<CurrentChromeStatus> {
