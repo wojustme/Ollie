@@ -205,6 +205,20 @@ struct LeaseState {
     next_waiter_id: u64,
 }
 
+impl LeaseState {
+    fn enqueue_waiter(&mut self, turn: &ActiveTurn) -> u64 {
+        self.next_waiter_id = self.next_waiter_id.wrapping_add(1);
+        let id = self.next_waiter_id;
+        self.queue.push_back(LeaseWaiter {
+            waiter_id: id,
+            thread_id: turn.thread_id.clone(),
+            turn_id: turn.turn_id.clone(),
+            cancel_flag: turn.cancel_flag.clone(),
+        });
+        id
+    }
+}
+
 /// Shared coordinator state kept separate from [`ComputerBridge`] listeners so bridge accept tasks
 /// never create an `Arc` reference cycle back to [`ComputerCoordinator`].
 struct CoordinatorInner {
@@ -409,7 +423,7 @@ impl CoordinatorInner {
     }
 
     fn finish_in_flight_call(&self, thread_id: &str, turn_id: &str) {
-        let notify = {
+        let (notify, released_due_to_pause) = {
             let mut state = self.lease_state.lock();
             if let Some(holder) = state
                 .holder
@@ -417,13 +431,34 @@ impl CoordinatorInner {
                 .filter(|h| h.thread_id == thread_id && h.turn_id == turn_id)
             {
                 holder.in_flight_calls = holder.in_flight_calls.saturating_sub(1);
-                true
+                if holder.in_flight_calls == 0
+                    && matches!(
+                        self.scopes.read().get(thread_id),
+                        Some(ThreadComputerScope::Paused)
+                    )
+                {
+                    state.holder = None;
+                    (true, true)
+                } else {
+                    (true, false)
+                }
             } else {
-                false
+                (false, false)
             }
         };
+        if released_due_to_pause {
+            if let Err(err) = self.manager.emergency_release_all() {
+                warn!(
+                    error = %err,
+                    "failed to release desktop inputs after deferred pause release"
+                );
+            }
+        }
         if notify {
             self.lease_notify.notify_waiters();
+        }
+        if released_due_to_pause {
+            self.publish_control_status(false);
         }
     }
 
@@ -617,15 +652,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                         None
                     }
                 } else {
-                    state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
-                    let id = state.next_waiter_id;
-                    state.queue.push_back(LeaseWaiter {
-                        waiter_id: id,
-                        thread_id: turn.thread_id.clone(),
-                        turn_id: turn.turn_id.clone(),
-                        cancel_flag: turn.cancel_flag.clone(),
-                    });
-                    enqueued_waiter_id = Some(id);
+                    enqueued_waiter_id = Some(state.enqueue_waiter(&turn));
                     None
                 }
             } else if state.queue.is_empty() {
@@ -638,15 +665,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                 });
                 Some(true)
             } else {
-                state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
-                let id = state.next_waiter_id;
-                state.queue.push_back(LeaseWaiter {
-                    waiter_id: id,
-                    thread_id: turn.thread_id.clone(),
-                    turn_id: turn.turn_id.clone(),
-                    cancel_flag: turn.cancel_flag.clone(),
-                });
-                enqueued_waiter_id = Some(id);
+                enqueued_waiter_id = Some(state.enqueue_waiter(&turn));
                 None
             }
         };
@@ -687,6 +706,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
 
             let live_scope = check_eligible()?;
 
+            let mut newly_enqueued = false;
             let acquired_now = {
                 let mut state = self.inner.lease_state.lock();
                 match enqueued_waiter_id {
@@ -701,21 +721,15 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                                     None
                                 }
                             } else {
-                                // Lease was revoked while waiting -> enqueue at tail
-                                state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
-                                let id = state.next_waiter_id;
-                                state.queue.push_back(LeaseWaiter {
-                                    waiter_id: id,
-                                    thread_id: turn.thread_id.clone(),
-                                    turn_id: turn.turn_id.clone(),
-                                    cancel_flag: turn.cancel_flag.clone(),
-                                });
+                                // Lease was transferred/revoked while waiting -> enqueue at tail
+                                let id = state.enqueue_waiter(&turn);
                                 enqueued_waiter_id = Some(id);
                                 queue_guard = Some(QueueWaiterGuard {
                                     inner: Arc::clone(&self.inner),
                                     waiter_id: id,
                                     armed: true,
                                 });
+                                newly_enqueued = true;
                                 None
                             }
                         } else if state.queue.is_empty() {
@@ -728,6 +742,15 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                             });
                             Some(true)
                         } else {
+                            // Holder cleared while other waiters are already queued -> enqueue at tail
+                            let id = state.enqueue_waiter(&turn);
+                            enqueued_waiter_id = Some(id);
+                            queue_guard = Some(QueueWaiterGuard {
+                                inner: Arc::clone(&self.inner),
+                                waiter_id: id,
+                                armed: true,
+                            });
+                            newly_enqueued = true;
                             None
                         }
                     }
@@ -750,6 +773,10 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                     }
                 }
             };
+
+            if newly_enqueued {
+                self.inner.publish_control_status(false);
+            }
 
             if let Some(status_changed) = acquired_now {
                 if let Some(mut g) = queue_guard.take() {
@@ -1021,10 +1048,13 @@ impl ComputerCoordinator {
         if matches!(scope, ThreadComputerScope::Paused) {
             let (released_holder, has_waiter) = {
                 let mut state = self.inner.lease_state.lock();
+                // Only clear the active holder immediately when no interactive tool call is
+                // currently executing; otherwise `finish_in_flight_call` defers release until the
+                // active OS call finishes so the next waiter cannot synthesize input concurrently.
                 let released = if state
                     .holder
                     .as_ref()
-                    .is_some_and(|h| h.thread_id == thread_id)
+                    .is_some_and(|h| h.thread_id == thread_id && h.in_flight_calls == 0)
                 {
                     state.holder = None;
                     true
@@ -1774,6 +1804,107 @@ mod tests {
             "emergency_stop_computer must cancel the scheduler lease of the controlling turn"
         );
         assert!(!engine.get_computer_control_status().active);
+        assert!(backend.actions().contains(&MockAction::ReleaseAllInputs));
+    }
+
+    #[tokio::test]
+    async fn pause_while_in_flight_defers_lease_handoff_until_active_call_finishes() {
+        let (tmp, _paths, backend, _bridge, coord) = make_mock_coordinator();
+        let cwd_a = tmp.path().join("ws_pause_a");
+        let cwd_b = tmp.path().join("ws_pause_b");
+        std::fs::create_dir_all(&cwd_a).unwrap();
+        std::fs::create_dir_all(&cwd_b).unwrap();
+
+        let _guard_a =
+            coord.register_active_turn("thr_a", "turn_a", &cwd_a, CancellationToken::new());
+        let _guard_b =
+            coord.register_active_turn("thr_b", "turn_b", &cwd_b, CancellationToken::new());
+
+        let mut reg_a = ToolRegistry::new();
+        reg_a.register_suite(Box::new(coord.make_suite_for_cwd(Some(cwd_a))));
+        let mut reg_b = ToolRegistry::new();
+        reg_b.register_suite(Box::new(coord.make_suite_for_cwd(Some(cwd_b))));
+        let reg_a = Arc::new(reg_a);
+        let reg_b = Arc::new(reg_b);
+
+        // Turn A starts an in-flight interactive call (`computer_wait` for 250ms)
+        let reg_a_task = Arc::clone(&reg_a);
+        let task_a = tokio::spawn(async move {
+            reg_a_task
+                .call_tool(
+                    "computer_wait",
+                    json!({ "duration_ms": 250 }),
+                    AgentExecutionMode::Auto,
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !coord.get_control_status().active {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Turn B queues behind Turn A
+        let reg_b_task = Arc::clone(&reg_b);
+        let task_b = tokio::spawn(async move {
+            reg_b_task
+                .call_tool(
+                    "computer_focus_window",
+                    json!({ "window_id": 10 }),
+                    AgentExecutionMode::Auto,
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while coord.get_control_status().queued_count < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Pause Turn A while its interactive call is STILL in-flight!
+        coord.set_thread_scope("thr_a", ThreadComputerScope::Paused);
+
+        // Wait briefly and verify Turn B has NOT preempted Turn A mid-call
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !task_a.is_finished(),
+            "Turn A should still be executing its in-flight call"
+        );
+        assert!(
+            !task_b.is_finished(),
+            "Turn B must not acquire the lease concurrently with Turn A's in-flight call"
+        );
+        assert_eq!(
+            coord.get_control_status().thread_id.as_deref(),
+            Some("thr_a")
+        );
+
+        // Once Turn A's in-flight call completes, finish_in_flight_call releases the lease and
+        // hands off to Turn B immediately (even though `_guard_a` is still alive!)
+        let out_a = tokio::time::timeout(Duration::from_secs(2), task_a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!out_a.is_error);
+
+        let out_b = tokio::time::timeout(Duration::from_secs(2), task_b)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!out_b.is_error);
+        assert_eq!(
+            coord.get_control_status().thread_id.as_deref(),
+            Some("thr_b")
+        );
+        assert_eq!(coord.get_control_status().queued_count, 0);
         assert!(backend.actions().contains(&MockAction::ReleaseAllInputs));
     }
 }
