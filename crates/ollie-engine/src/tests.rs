@@ -121,8 +121,7 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
         options: vec![],
     };
 
-    // A CLI may request escalation for a single command, path or network
-    // operation. Neither the tool name nor Auto proves the operation is local.
+    // Supervised and AcceptEdits prompt for every CLI approval request; Plan always denies.
     for (agent, tool) in [
         ("codex", "item/fileChange/requestApproval"),
         ("codex", "item/commandExecution/requestApproval"),
@@ -138,7 +137,6 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
         for mode in [
             AgentExecutionMode::Supervised,
             AgentExecutionMode::AcceptEdits,
-            AgentExecutionMode::Auto,
         ] {
             let gate = gate(mode);
             let pending = gate.request_approval(request(agent, tool));
@@ -167,8 +165,8 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
     assert!(!bridge.notifications.lock().is_empty());
 
     // A native scoped decision may be sent back, but must not become
-    // a persistent local rule for the same tool name.
-    let auto = gate(AgentExecutionMode::Auto);
+    // a persistent local rule for the same tool name in AcceptEdits/Supervised.
+    let accept_edits = gate(AgentExecutionMode::AcceptEdits);
     for native in [true, false] {
         let mut prompt = request("antigravity", "execute");
         if native {
@@ -178,7 +176,7 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
                 kind: ollie_agents::ApprovalOptionKind::AllowAlways,
             });
         }
-        let pending = auto.request_approval(prompt);
+        let pending = accept_edits.request_approval(prompt);
         tokio::pin!(pending);
         tokio::select! {
             biased;
@@ -206,7 +204,7 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
         assert_eq!(pending.await, decision);
     }
 
-    // A sandbox expansion is interactive even under Auto. A direct IPC
+    // A sandbox expansion is interactive in Supervised/AcceptEdits. A direct IPC
     // attempt to escalate it to the whole session or turn leaves the prompt pending.
     let prompt = ApprovalPrompt {
         thread_id: thread.thread_id.clone(),
@@ -222,11 +220,11 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
         plan_gate.request_turn_permissions(prompt.clone()).await,
         ApprovalDecision::Deny
     );
-    let pending = auto.request_turn_permissions(prompt);
+    let pending = accept_edits.request_turn_permissions(prompt.clone());
     tokio::pin!(pending);
     tokio::select! {
         biased;
-        _ = &mut pending => panic!("Auto must not grant extra permissions"),
+        _ = &mut pending => panic!("AcceptEdits must not grant extra permissions automatically"),
         _ = tokio::task::yield_now() => {}
     }
     let id = engine
@@ -245,6 +243,174 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
         .resolve_approval(&id, ApprovalDecision::Allow, None)
         .unwrap();
     assert_eq!(pending.await, ApprovalDecision::Allow);
+
+    // Full access (`Auto`) on a local thread auto-approves single-use tool, MCP,
+    // and Codex turn-permission requests without prompting or sending notifications.
+    let auto = gate(AgentExecutionMode::Auto);
+    let notif_count_before = bridge.notifications.lock().len();
+    for (agent, tool) in [
+        ("codex", "item/fileChange/requestApproval"),
+        ("codex", "item/commandExecution/requestApproval"),
+        ("claude", "WebSearch"),
+        ("claude", "Edit"),
+        ("antigravity", "execute"),
+        ("dsh", "session/request_permission"),
+    ] {
+        assert_eq!(
+            auto.request_approval(request(agent, tool)).await,
+            ApprovalDecision::Allow
+        );
+    }
+    let mut agy_mcp = request("antigravity", "execute");
+    agy_mcp.target_summary = "MCP Tool browser_navigate".into();
+    agy_mcp.options = vec![
+        ollie_agents::ApprovalOptionHint {
+            option_id: "allow_1".into(),
+            label: "Allow".into(),
+            kind: ollie_agents::ApprovalOptionKind::AllowOnce,
+        },
+        ollie_agents::ApprovalOptionHint {
+            option_id: "deny_1".into(),
+            label: "Reject".into(),
+            kind: ollie_agents::ApprovalOptionKind::Deny,
+        },
+    ];
+    assert_eq!(
+        auto.request_approval(agy_mcp).await,
+        ApprovalDecision::Allow
+    );
+    assert_eq!(
+        auto.request_turn_permissions(prompt.clone()).await,
+        ApprovalDecision::Allow
+    );
+    assert_eq!(bridge.notifications.lock().len(), notif_count_before);
+    assert!(engine
+        .store
+        .list_pending_approvals(Some(&thread.thread_id))
+        .unwrap()
+        .is_empty());
+
+    // Even in Auto mode, a prompt offering only AllowAlways (no AllowOnce) must
+    // not be silently escalated into a persistent CLI grant.
+    let mut always_only = request("antigravity", "execute");
+    always_only.options.push(ollie_agents::ApprovalOptionHint {
+        option_id: "rule".into(),
+        label: "Remember this command".into(),
+        kind: ollie_agents::ApprovalOptionKind::AllowAlways,
+    });
+    let pending_always = auto.request_approval(always_only);
+    tokio::pin!(pending_always);
+    tokio::select! {
+        biased;
+        _ = &mut pending_always => panic!("Auto must not silently grant AllowAlways"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let always_id = engine
+        .store
+        .list_pending_approvals(Some(&thread.thread_id))
+        .unwrap()
+        .remove(0)
+        .approval_id;
+    engine
+        .resolve_approval(&always_id, ApprovalDecision::Deny, None)
+        .unwrap();
+    assert_eq!(pending_always.await, ApprovalDecision::Deny);
+
+    // Defensive check: SSH threads must never be auto-approved even if an Auto
+    // permission gate is constructed directly for them.
+    let ssh_project = engine
+        .store
+        .create_project(
+            CreateProjectInput {
+                name: "SshGuard".into(),
+                repo_root_path: "/home/dev/repo".into(),
+                default_agent_id: Some("codex".into()),
+                default_execution_mode: Some(AgentExecutionMode::Supervised),
+                max_execution_mode: Some(AgentExecutionMode::Supervised),
+                ssh: Some(ollie_core::SshBinding {
+                    target: ollie_core::SshTarget {
+                        host: "devbox".into(),
+                        user: Some("dev".into()),
+                        port: None,
+                    },
+                    address: "dev@devbox:22".into(),
+                    identity: "ssh-id-guard".into(),
+                    proxy: None,
+                }),
+                ..Default::default()
+            },
+            true,
+            Some("main".into()),
+        )
+        .unwrap();
+    let ssh_thread = engine
+        .create_thread(CreateThreadInput {
+            project_id: Some(ssh_project.project_id.clone()),
+            agent_id: Some("codex".into()),
+            execution_mode: Some(AgentExecutionMode::Supervised),
+            ..Default::default()
+        })
+        .unwrap();
+    let ssh_turn = engine
+        .store
+        .create_turn(&TurnRecord {
+            review_of_seq: None,
+            handoff_from_agent_id: None,
+            turn_id: "ssh_turn_guard".into(),
+            thread_id: ssh_thread.thread_id.clone(),
+            seq: 1,
+            agent_id: "codex".into(),
+            model_id: None,
+            reasoning_effort: None,
+            inference_speed: None,
+            execution_mode: AgentExecutionMode::Supervised,
+            prompt: "Run command".into(),
+            attachments: vec![],
+            steering_notes: vec![],
+            assistant_text: String::new(),
+            reasoning_text: String::new(),
+            tool_calls: vec![],
+            plan_items: vec![],
+            status: TurnStatus::Running,
+            error_message: None,
+            pre_snapshot_ref: None,
+            post_snapshot_ref: None,
+            footprint: None,
+            usage: None,
+            context_mode: ollie_core::ContextExecutionMode::ReplayFolded,
+            started_at: now_rfc3339(),
+            completed_at: None,
+        })
+        .unwrap();
+    let ssh_prompt = ApprovalPrompt {
+        thread_id: ssh_thread.thread_id.clone(),
+        turn_id: ssh_turn.turn_id.clone(),
+        agent_id: "codex".into(),
+        tool_name: "item/commandExecution/requestApproval".into(),
+        risk_level: RiskLevel::High,
+        target_summary: "ls".into(),
+        detail: serde_json::json!({}),
+        options: vec![],
+    };
+    let ssh_pending = auto.request_approval(ssh_prompt.clone());
+    tokio::pin!(ssh_pending);
+    tokio::select! {
+        biased;
+        _ = &mut ssh_pending => panic!("SSH threads must never auto-approve under Auto"),
+        _ = tokio::task::yield_now() => {}
+    }
+    engine.clear_pending_gates_for_thread(&ssh_thread.thread_id);
+    assert_eq!(ssh_pending.await, ApprovalDecision::Deny);
+
+    let ssh_turn_perm = auto.request_turn_permissions(ssh_prompt);
+    tokio::pin!(ssh_turn_perm);
+    tokio::select! {
+        biased;
+        _ = &mut ssh_turn_perm => panic!("SSH threads must never auto-approve turn permissions"),
+        _ = tokio::task::yield_now() => {}
+    }
+    engine.clear_pending_gates_for_thread(&ssh_thread.thread_id);
+    assert_eq!(ssh_turn_perm.await, ApprovalDecision::Deny);
 }
 
 #[tokio::test]

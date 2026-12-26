@@ -22,7 +22,7 @@ Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebVi
 - **双模上下文引擎 / Dual-Mode Context Engine**  
   Codex 与 Antigravity 分别保存原生会话。切换回来时，绑定有效且间隔不超过 10 轮，补充期间的可见对话和审查意见。会话失效、回滚或间隔过长时，使用本地摘要和近期对话恢复。
 - **四级安全执行模式与 Fail-Closed 审批 / 4-Tier Execution Modes & Fail-Closed Gates**  
-  在输入框右下角选择「规划」「请求批准」「自动改码」或「完全访问」，项目可设置上限。「完全访问」限定在工作区，智能体转交的额外权限请求仍需批准。各 CLI 的沙箱能力不同，详见[四个智能体的权限对照](docs/permissions.md)。
+  在输入框右下角选择「规划」「请求批准」「自动改码」或「完全访问」，项目可设置上限。本地对话选择「完全访问」时免审批自动放行工具、MCP 与本轮额外沙箱权限申请；规划、独立审查与远端 SSH 仍严格受限。各 CLI 的沙箱与权限对照详见[四个智能体的权限对照](docs/permissions.md)。
 - **内置 MCP 框架与纯 Rust Browser-Use / Built-in MCP & Pure-Rust CDP Browser-Use**  
   内置纯 Rust `ollie-mcp` stdio 服务（支持 MCP `2024-11-05` / `2025-03-26`，由主程序 `mcp-stdio` 子命令或同目录 `ollie-mcp` 二进制托管）与纯 Rust CDP 浏览器自动化引擎 `ollie-browser`（17 个浏览器工具、持久化独立 Profile、AXTree + DOM 交互快照、CAPTCHA/登录墙检测与外部 `http`/`ws` CDP 接入）。同时支持在设置中管理外部 stdio MCP Servers，按轮次注入至 Codex、Claude Code 与 ACP 智能体，并在 `Plan` 模式下服务端拦截非只读工具。
 - **无项目直聊与懒创建草稿 / Project-less Direct Chat & Lazy Drafts**  

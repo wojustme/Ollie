@@ -45,7 +45,8 @@ test("permission choices use the same project ceiling for every agent and restri
   for (const agentId of ["antigravity", "dsh"]) {
     const options = executionModeOptions(zh, null, { agentId });
     assert.match(options.find((opt) => opt.value === "accept_edits").description, /执行命令前请你确认/);
-    assert.match(options.find((opt) => opt.value === "auto").description, /运行沙箱内命令/);
+    assert.equal(options.find((opt) => opt.value === "auto").description, zh("modeAcpAutoDesc"));
+    assert.match(options.find((opt) => opt.value === "auto").description, /免审批自动放行/);
   }
   for (const agentId of ["codex", "claude"]) {
     assert.equal(executionModeOptions(zh, null, { agentId }).at(-1).description, zh("modeAutoDesc"));

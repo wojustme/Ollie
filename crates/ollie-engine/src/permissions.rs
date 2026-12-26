@@ -26,13 +26,20 @@ pub(super) fn can_allow_once(options: &[ollie_agents::ApprovalOptionHint]) -> bo
 #[async_trait]
 impl PermissionGate for EnginePermissionGate {
     async fn request_approval(&self, prompt: ApprovalPrompt) -> ApprovalDecision {
-        // The CLI already applies our mode to ordinary workspace operations.
-        // A request that reaches Ollie may expand access, even if its tool
-        // name looks like a read or edit. Never infer scope from that name.
+        // Plan mode is strictly read-only and never approves tool escalations.
         if self.execution_mode == AgentExecutionMode::Plan {
             return ApprovalDecision::Deny;
         }
         let can_once = can_allow_once(&prompt.options);
+        // Full access (`Auto`) auto-approves local tool & MCP approvals without
+        // prompting, using single-use CLI semantics (never silently escalating
+        // to persistent AllowAlways). SSH threads are always excluded.
+        if self.execution_mode == AgentExecutionMode::Auto
+            && can_once
+            && self.engine.require_local_thread(&prompt.thread_id).is_ok()
+        {
+            return ApprovalDecision::Allow;
+        }
         if can_once && self.allow_turn.load(Ordering::Acquire) {
             return ApprovalDecision::Allow;
         }
@@ -44,8 +51,16 @@ impl PermissionGate for EnginePermissionGate {
         if self.execution_mode == AgentExecutionMode::Plan {
             return ApprovalDecision::Deny;
         }
+        // Full access (`Auto`) also grants local turn-scoped sandbox permission
+        // expansions without prompting. SSH threads are always excluded.
+        if self.execution_mode == AgentExecutionMode::Auto
+            && self.engine.require_local_thread(&prompt.thread_id).is_ok()
+        {
+            return ApprovalDecision::Allow;
+        }
         // Only an explicit response to this prompt may authorize an expanded
-        // sandbox. Restrict resolve_approval too, including direct IPC calls.
+        // sandbox in Supervised/AcceptEdits. Restrict resolve_approval too,
+        // including direct IPC calls.
         prompt.options = vec![ollie_agents::ApprovalOptionHint {
             option_id: "turn".into(),
             label: "Allow for this turn".into(),
