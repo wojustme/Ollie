@@ -19,6 +19,7 @@ import {
   Plus,
   Quote,
   ScanSearch,
+  Server,
   Shield,
   Square,
   SquareCode,
@@ -38,6 +39,8 @@ import {
 import { AttachmentList } from "./AttachmentList";
 import { MAX_ATTACHMENTS } from "../ipc/attachmentBatch";
 import { useComposerAttachments } from "./useComposerAttachments";
+import { SshOffline, useSshOnline } from "./SshStatus";
+import { sshLabel } from "../ipc/ssh";
 import { useI18n } from "../i18n";
 import * as cmd from "../ipc/commands";
 import { handoffFrom, reviewerFor } from "../ipc/collaboration";
@@ -94,6 +97,8 @@ interface ComposerProps {
 
 export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, isTurnRunning }) => {
   const { t } = useI18n();
+  const ssh = project?.ssh;
+  const online = useSshOnline(ssh);
   const sendShortcut = useStoreSelector((s) => s.settings.sendShortcut);
   const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
   const doctorItems = useStoreSelector((s) => s.doctorItems);
@@ -117,7 +122,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const [size, setSize] = useState<EditorSize>("normal");
   const [pickingFolder, setPickingFolder] = useState(false);
   const [activeFormats, setActiveFormats] = useState<ActiveFormats>(EMPTY_ACTIVE_FORMATS);
-  const fileInput = useComposerAttachments(draft, busy || pickingFolder);
+  const fileInput = useComposerAttachments(draft, busy || pickingFolder, !!ssh);
   const restoreSize = useRef<EditorSize>("normal");
   const folded = size === "folded" && !busy;
   const expanded = size === "expanded";
@@ -150,7 +155,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
 
   async function handleFolder() {
     const editor = editorRef.current;
-    if (!editor || pickingFolder) return;
+    if (ssh || !editor || pickingFolder) return;
     setPickingFolder(true);
     try {
       const path = await cmd.pickDirectory(thread.worktreePath ?? project?.repoRootPath);
@@ -171,11 +176,11 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
 
   // Ensure doctor has run at least once
   useEffect(() => {
-    if (doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
+    if (!ssh && doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
       doctorRequestedRef.current = true;
       void storeActions.runDoctor();
     }
-  }, [doctorItems.length, doctorLoading]);
+  }, [doctorItems.length, doctorLoading, ssh]);
 
   // Focus composer immediately whenever user opens or re-clicks a draft entry point
   useEffect(() => {
@@ -188,7 +193,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     return () => cancelAnimationFrame(frame);
   }, [composerFocusSeq, isDraft]);
 
-  const doctorReady = isDoctorReady(doctorItems);
+  const doctorReady = !ssh && isDoctorReady(doctorItems);
   const selectableAgents = useMemo(
     () =>
       getSelectableAgents({
@@ -207,13 +212,15 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const unavailable =
     doctorReady &&
     !selectableAgents.some((agent) => agent.id === agentId && agent.unavailableReason === null);
-  const reviewer = reviewerFor(agentId);
+  const reviewer = ssh ? null : reviewerFor(agentId);
   const reviewAvailable =
     !!reviewer && selectableAgents.some((a) => a.id === reviewer && a.unavailableReason === null);
   const reviewerName = reviewer ? getAgentMeta(reviewer).name : "";
   const previousAgent = useStoreSelector((s) => handoffFrom(s.turnsByThread[thread.threadId], agentId));
   const handoff = previousAgent && !busy;
   const canSubmit =
+    online &&
+    (!ssh || !attachments.length) &&
     !pickingFolder &&
     !unavailable &&
     !submitting &&
@@ -233,6 +240,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   };
 
   const handleSubmit = async () => {
+    if (!online || (ssh && isTurnRunning)) return;
     const text = prompt.trim();
     if (!text && attachments.length === 0) return;
     if (unavailable && !isTurnRunning) {
@@ -254,7 +262,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           prompt: text ? prompt : "",
           agentId,
           modelId: modelId || null,
-          ...resolveModelTiers(choices, effort, speed),
+          ...(ssh ? { reasoningEffort: null, inferenceSpeed: null } : resolveModelTiers(choices, effort, speed)),
           executionMode: mode,
           attachments: attachments.length > 0 ? attachments : undefined,
           autoReview,
@@ -272,7 +280,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
 
   const modeOptions = useMemo<SelectOption<AgentExecutionMode>[]>(
     () =>
-      EXECUTION_MODE_ORDER.map((m) => {
+      EXECUTION_MODE_ORDER.filter((m) => !ssh || m === "supervised" || m === "plan").map((m) => {
         const allowed = isModeAllowedByCeiling(m, project?.maxExecutionMode);
         return {
           value: m,
@@ -282,11 +290,24 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           locked: !allowed,
         };
       }),
-    [project?.maxExecutionMode, t]
+    [project?.maxExecutionMode, ssh, t]
+  );
+  const permissions = (
+    <Select
+      prefix={<Shield size={13} />}
+      value={mode}
+      options={modeOptions}
+      disabled={busy || !!pending}
+      onChange={handleModeChange}
+      ariaLabel={t("composePermissions")}
+      menuMinWidth={250}
+      size={ssh ? "compact" : "default"}
+    />
   );
 
   return (
     <div className="composer-dock">
+      {project && !online && <SshOffline projectId={project.projectId} />}
       <div
         ref={fileInput.box}
         onPaste={fileInput.onPaste}
@@ -338,8 +359,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
             reviewing || preparing?.kind === "review"
               ? t("reviewDraft")
               : isTurnRunning
-                ? t("composerSteerPlaceholder")
-                : t("composerPlaceholder")
+                ? t(ssh ? "sshNext" : "composerSteerPlaceholder")
+                : t(ssh ? "sshPrompt" : "composerPlaceholder")
           }
         />
 
@@ -364,7 +385,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
         )}
         <div className="composer-toolbar">
           <div className="composer-controls">
-            <ComposerPopover
+            {ssh ? permissions : <ComposerPopover
               label={t("composeTools")}
               title={`${t("composeTools")} · ${formatModeLabel(mode, t)}`}
               panelClass="compose-tools-menu"
@@ -414,18 +435,11 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                         </span>
                       )}
                     </div>
-                    <Select
-                      prefix={<Shield size={13} />}
-                      value={mode}
-                      options={modeOptions}
-                      onChange={handleModeChange}
-                      ariaLabel={t("composePermissions")}
-                      menuMinWidth={250}
-                    />
+                    {permissions}
                   </div>
                 </>
               )}
-            </ComposerPopover>
+            </ComposerPopover>}
 
             <ComposerPopover
               label={t("composeFormat")}
@@ -456,7 +470,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               )}
             </ComposerPopover>
 
-            <button
+            {!ssh && <button
               type="button"
               className="icon-btn"
               title={t("composeFolder")}
@@ -465,15 +479,19 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               onClick={() => void handleFolder()}
             >
               <FolderClosed size={15} strokeWidth={2.3} />
-            </button>
+            </button>}
 
-            <ConversationConfig
+            {ssh ? (
+              <span className={online ? "ssh-tag" : "ssh-tag offline"} title={ssh.address}>
+                <Server size={13} /><bdi>Codex · {sshLabel(ssh.target)}</bdi>
+              </span>
+            ) : <ConversationConfig
               threadId={thread.threadId}
               value={selected}
               choices={choices}
               agents={selectableAgents}
               disabled={busy || submitting}
-            />
+            />}
             {noInstalledAgents && (
               <button
                 type="button"
@@ -530,7 +548,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                   <span role="status" className="badge badge-neutral">
                     {t("preparingTurn")}
                   </span>
-                ) : (
+                ) : !ssh ? (
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -540,7 +558,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                     <Compass size={13} />
                     <span>{t("steer")}</span>
                   </button>
-                )}
+                ) : null}
                 {!isDraft && (
                   <button
                     type="button"

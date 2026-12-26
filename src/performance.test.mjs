@@ -1337,3 +1337,131 @@ test("Chrome preview cancels pending connections and keeps tab selection out of 
   assert.deepEqual((await previewBackend.bootstrapState()).settings, settings);
   assert.deepEqual(await previewBackend.probeBrowserDoctor(), managed);
 });
+
+test("SSH challenges bind only explicit first-use trust and installation to their target", async () => {
+  const { confirmSshProbe, parseSshTarget, remoteChild, remoteParent } = await import("./ipc/ssh.ts");
+  assert.deepEqual(parseSshTarget(" dev ", "", ""), { host: "dev", user: null, port: null });
+  assert.deepEqual(parseSshTarget("host", "me", "2222"), { host: "host", user: "me", port: 2222 });
+  for (const bad of ["-F", "ssh host", "host/example", "user@host"]) {
+    assert.equal(parseSshTarget(bad, "", ""), null);
+  }
+  for (const bad of ["0", "65536", "22.1", "1e3"]) assert.equal(parseSshTarget("host", "", bad), null);
+  assert.equal(remoteParent("/home"), "/");
+  assert.equal(remoteChild("/", "code base"), "/code base");
+  const target = { host: "dev" };
+  const binding = { target, address: "u@dev:22", identity: "test" };
+  const probe = { ...binding, state: "untrusted", fingerprint: "SHA256:sample" };
+  assert.deepEqual(confirmSshProbe(probe), { target, fingerprint: probe.fingerprint, expectedIdentity: binding.identity });
+  assert.equal(confirmSshProbe({ ...probe, fingerprint: null }), null);
+  assert.equal(confirmSshProbe(probe, binding), null);
+  assert.equal(confirmSshProbe({ ...probe, state: "install_required" }, { ...binding, identity: "other" }), null);
+  assert.deepEqual(confirmSshProbe({ ...probe, state: "install_required" }, binding),
+    { target, expectedIdentity: "test", install: true });
+});
+
+test("SSH proxy defaults off and a custom HTTP proxy requires a valid loopback port", async () => {
+  const { parseSshProxy, sshProxyDraft } = await import("./ipc/ssh.ts");
+  assert.equal(parseSshProxy(sshProxyDraft()), null);
+  assert.equal(parseSshProxy(sshProxyDraft(null)), null);
+  assert.deepEqual(parseSshProxy(sshProxyDraft({})), { port: null });
+  assert.deepEqual(parseSshProxy(sshProxyDraft({ port: null })), { port: null });
+  for (const port of [1, 7890, 65535]) {
+    assert.deepEqual(parseSshProxy(sshProxyDraft({ port })), { port });
+  }
+  const custom = { enabled: true, custom: true, port: "" };
+  for (const port of ["", "0", "-1", "65536", "7890.5", "1e3", "http://localhost:7890", "127.0.0.1:7890"]) {
+    assert.equal(parseSshProxy({ ...custom, port }), undefined);
+  }
+  assert.equal(parseSshProxy({ ...custom, enabled: false }), null);
+  assert.deepEqual(parseSshProxy({ ...custom, custom: false }), { port: null });
+});
+
+test("SSH projects on one host save, preserve and clear their own Codex proxy setting", async () => {
+  const { sshBinding } = await import("./ipc/ssh.ts");
+  const { getState, storeActions } = await loadStoreModule();
+  await storeActions.init();
+  const ssh = sshBinding(await previewBackend.connectSsh({ target: { host: "gpu-lab" } }));
+  const old = await storeActions.createProject({
+    ssh, name: "atlas-api", repoRootPath: "/home/lin/code/atlas-api",
+  });
+  const custom = await storeActions.createProject({
+    ssh: { ...ssh, proxy: { port: 7890 } }, name: "web-console", repoRootPath: "/home/lin/code/web-console",
+  });
+  assert.ok(old && custom);
+  const binding = (id) => getState().projects.find((p) => p.projectId === id).ssh;
+  try {
+    assert.equal(binding(old.projectId).proxy, undefined);
+    assert.deepEqual(binding(custom.projectId).proxy, { port: 7890 });
+    const projectId = old.projectId;
+    await storeActions.updateProject({ projectId, sshProxy: { port: null } });
+    await storeActions.updateProject({ projectId, name: "renamed" });
+    assert.deepEqual(binding(projectId), { ...ssh, proxy: { port: null } });
+    await storeActions.updateProject({ projectId, sshProxy: { port: 8888 } });
+    assert.deepEqual(binding(projectId).proxy, { port: 8888 });
+    await assert.rejects(previewBackend.updateProject({ projectId, sshProxy: { port: 0 } }));
+    await previewBackend.disconnectSsh(ssh);
+    await storeActions.updateProject({ projectId, sshProxy: null });
+    assert.equal(binding(projectId).proxy, null);
+    assert.deepEqual(binding(custom.projectId).proxy, { port: 7890 });
+    const saved = (await previewBackend.bootstrapState()).projects.find((p) => p.projectId === projectId);
+    assert.equal(saved.ssh.proxy, null);
+  } finally {
+    await storeActions.deleteProject(old.projectId);
+    await storeActions.deleteProject(custom.projectId);
+  }
+});
+
+test("remote Codex preview isolates SSH identity, approvals, snapshots and offline drafts", async () => {
+  const { confirmSshProbe, sshBinding } = await import("./ipc/ssh.ts");
+  const { getState, storeActions } = await loadStoreModule();
+  await storeActions.init();
+  const first = await previewBackend.connectSsh({ target: { host: "qa-ssh" } });
+  assert.equal(first.state, "untrusted");
+  assert.equal(await previewBackend.sshStatus(first), false);
+  const setup = await previewBackend.connectSsh(confirmSshProbe(first));
+  assert.equal(setup.state, "install_required");
+  const connected = await previewBackend.connectSsh(confirmSshProbe(setup));
+  assert.equal(connected.state, "ready");
+  const ssh = sshBinding(connected);
+  const repoRootPath = "/home/lin/code/atlas-api";
+  const project = await storeActions.createProject({
+    ssh, name: "atlas-api", repoRootPath, defaultAgentId: "codex", maxExecutionMode: "supervised",
+  });
+  assert.ok(project);
+  const doctor = previewBackend.runAgentDoctor;
+  try {
+    const local = await doctor();
+    previewBackend.runAgentDoctor = async () => local.filter((d) => d.agentId !== "codex");
+    await storeActions.runDoctor();
+    const draft = storeActions.startDraftThread(project.projectId);
+    assert.equal(draft.activeAgentId, "codex");
+    await storeActions.runDoctor();
+    assert.equal(getState().draftThread.activeAgentId, "codex");
+    await previewBackend.disconnectSsh(ssh);
+    assert.equal(await storeActions.sendMessage({ threadId: draft.draftKey, prompt: "offline" }), false);
+    assert.equal(getState().threads.some((th) => th.projectId === project.projectId), false);
+    await previewBackend.connectSsh({ target: ssh.target, expectedIdentity: ssh.identity });
+    assert.equal(await storeActions.sendMessage({ threadId: draft.draftKey, prompt: "add a test" }), true);
+    const thread = getState().threads.find((th) => th.projectId === project.projectId);
+    assert.match(thread.worktreePath, /^\/home\/lin\//);
+    const req = getState().pendingApprovals.find((a) => a.threadId === thread.threadId);
+    assert.equal(req.detail.cwd, thread.worktreePath);
+    await assert.rejects(previewBackend.disconnectSsh(ssh));
+    await assert.rejects(previewBackend.resolveApproval(req.approvalId, "allow_always"));
+    assert.equal((await previewBackend.getThreadDiff(thread.threadId)).files.length, 0);
+    await storeActions.resolveApproval(req.approvalId, "allow");
+    assert.deepEqual(await previewBackend.listSnapshotSeqs(thread.threadId), [1]);
+    assert.equal((await previewBackend.getThreadDiff(thread.threadId, 1)).files[0].path, "tests/health.test.ts");
+    await storeActions.sendMessage({ threadId: thread.threadId, prompt: "repeat" });
+    await storeActions.cancelTurn(thread.threadId);
+    assert.equal(getState().pendingApprovals.some((a) => a.threadId === thread.threadId), false);
+    await previewBackend.disconnectSsh(ssh);
+    assert.equal(getState().connectedSsh.has(ssh.identity), false);
+    await assert.rejects(previewBackend.getThreadDiff(thread.threadId));
+    await assert.rejects(previewBackend.connectSsh({ target: { host: "staging" } }));
+  } finally {
+    previewBackend.runAgentDoctor = doctor;
+    await storeActions.runDoctor();
+    await storeActions.deleteProject(project.projectId);
+  }
+});

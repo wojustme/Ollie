@@ -12,6 +12,7 @@ import type {
   BootstrapState,
   BrowserDoctorStatus,
   ByosAccount,
+  ConnectSshInput,
   CreateAccountInput,
   CreateProjectInput,
   CreateThreadInput,
@@ -23,8 +24,11 @@ import type {
   ProjectRecord,
   QuestionRequest,
   RefreshAgentModelsResponse,
+  RemoteDirs,
   SearchHit,
   SendMessageInput,
+  SshBinding,
+  SshProbe,
   ThreadRecord,
   TurnRecord,
   UpdateProjectInput,
@@ -69,6 +73,32 @@ export async function setKeepAwakeMode(
   return invoke<{ active: boolean; mode: KeepAwakeMode }>("set_keep_awake_mode", {
     mode,
   });
+}
+
+// Remote SSH workspaces
+export async function listSshHosts(): Promise<string[]> {
+  if (!isTauriRuntime()) return previewBackend.listSshHosts();
+  return invoke<string[]>("list_ssh_hosts");
+}
+
+export async function connectSsh(input: ConnectSshInput): Promise<SshProbe> {
+  if (!isTauriRuntime()) return previewBackend.connectSsh(input);
+  return invoke<SshProbe>("connect_ssh", { ...input });
+}
+
+export async function listRemoteDirs(ssh: SshBinding, path: string): Promise<RemoteDirs> {
+  if (!isTauriRuntime()) return previewBackend.listRemoteDirs(ssh, path);
+  return invoke<RemoteDirs>("list_remote_dirs", { ssh, path });
+}
+
+export async function sshStatus(ssh: SshBinding): Promise<boolean> {
+  if (!isTauriRuntime()) return previewBackend.sshStatus(ssh);
+  return invoke<boolean>("ssh_status", { ssh });
+}
+
+export async function disconnectSsh(ssh: SshBinding): Promise<void> {
+  if (!isTauriRuntime()) return previewBackend.disconnectSsh(ssh);
+  return invoke<void>("disconnect_ssh", { ssh });
 }
 
 // Projects

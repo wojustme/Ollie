@@ -187,7 +187,7 @@ const ArenaThreadColumn: React.FC<{
             options={[
               { value: "", label: t("selectThread") },
               ...threads
-                .filter((th) => !th.archived)
+                .filter((th) => !th.archived && !projects.find((p) => p.projectId === th.projectId)?.ssh)
                 .map((th) => ({
                   value: th.threadId,
                   label: th.title,
@@ -271,7 +271,8 @@ const ArenaThreadColumn: React.FC<{
 
 export const ArenaPane: React.FC = () => {
   const { t } = useI18n();
-  const projects = useStoreSelector((s) => s.projects);
+  const allProjects = useStoreSelector((s) => s.projects);
+  const projects = useMemo(() => allProjects.filter((project) => !project.ssh), [allProjects]);
   const activeThreadProjectId = useStoreSelector((s) => {
     const active = s.threads.find((th) => th.threadId === s.activeThreadId);
     return active ? active.projectId : undefined;

@@ -15,6 +15,7 @@ import {
   Check,
 } from "lucide-react";
 import { useI18n } from "../i18n";
+import { SshStatusMenu, useSshOnline } from "../components/SshStatus";
 import * as cmd from "../ipc/commands";
 import {
   pushToast,
@@ -72,7 +73,8 @@ export const Header: React.FC = () => {
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [ideMenuOpen]);
 
-  const workspacePath = thread?.worktreePath ?? project?.repoRootPath ?? null;
+  const online = useSshOnline(project?.ssh);
+  const workspacePath = project?.ssh ? null : thread?.worktreePath ?? project?.repoRootPath ?? null;
 
   const commitTitle = () => {
     setEditingTitle(false);
@@ -148,7 +150,7 @@ export const Header: React.FC = () => {
             id: "diff" as const,
             label: t("tabDiff"),
             icon: <FileDiff size={13} />,
-            count: diffCount > 0 ? diffCount : undefined,
+            count: online && diffCount > 0 ? diffCount : undefined,
           },
         ]
       : []),
@@ -165,6 +167,9 @@ export const Header: React.FC = () => {
   return (
     <header className="top-header">
       <div className="header-left">
+        {project?.ssh && (
+          <SshStatusMenu key={thread?.threadId ?? project.projectId} project={project} path={thread?.worktreePath} />
+        )}
         {thread ? (
           <>
             {editingTitle ? (
@@ -238,7 +243,7 @@ export const Header: React.FC = () => {
       </div>
 
       <nav className="header-tabs" aria-label="Workspace Views">
-        {tabs.map((tab) => (
+        {tabs.filter((tab) => !project?.ssh || tab.id !== "arena").map((tab) => (
           <button
             key={tab.id}
             type="button"
@@ -258,6 +263,7 @@ export const Header: React.FC = () => {
       </nav>
 
       <div className="header-right">
+        {!project?.ssh && <>
         {/* External IDE Split Dropdown */}
         <div className="dropdown-wrap" ref={ideWrapRef}>
           <div className="btn-split-group">
@@ -334,6 +340,7 @@ export const Header: React.FC = () => {
           <FolderOpen size={15} />
         </button>
 
+        </>}
         {/* Keep Awake Tri-State Toggle */}
         <button
           type="button"

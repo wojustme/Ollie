@@ -9,6 +9,8 @@ import { ApprovalsPane } from "./panes/ApprovalsPane";
 import { ArenaPane } from "./panes/ArenaPane";
 import { AgentsPane } from "./panes/AgentsPane";
 import { ProjectModal } from "./components/modals/ProjectModal";
+import { DeleteSshThread, DisconnectSsh, EditSshProject, SshModal } from "./components/modals/SshModal";
+import "./components/ssh.css";
 import { AccountsModal } from "./components/modals/AccountsModal";
 import { SearchModal } from "./components/modals/SearchModal";
 import { CommandPalette } from "./components/modals/CommandPalette";
@@ -23,6 +25,12 @@ export const App: React.FC = () => {
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
   const activeTab = useStoreSelector((s) => s.activeTab);
   const activeModal = useStoreSelector((s) => s.activeModal);
+  const modalProject = useStoreSelector((s) => s.projects.find((p) => p.projectId === s.editingProjectId));
+  const sshOnline = useStoreSelector((s) => {
+    const thread = s.threads.find((th) => th.threadId === s.activeThreadId);
+    const ssh = s.projects.find((p) => p.projectId === thread?.projectId)?.ssh;
+    return !ssh || s.connectedSsh.has(ssh.identity);
+  });
 
   // Bootstrap state & engine event stream once on mount
   useEffect(() => {
@@ -32,8 +40,8 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!activeThreadId) return;
     void storeActions.loadTurns(activeThreadId);
-    void storeActions.refreshDiffCount(activeThreadId);
-  }, [activeThreadId]);
+    if (sshOnline) void storeActions.refreshDiffCount(activeThreadId);
+  }, [activeThreadId, sshOnline]);
 
   // Theme resolution (Light / Dark / System)
   useEffect(() => {
@@ -127,7 +135,13 @@ export const App: React.FC = () => {
         </main>
       </div>
 
-      {activeModal === "project" && <ProjectModal />}
+      {activeModal === "project" && (modalProject?.ssh
+        ? <EditSshProject project={modalProject} />
+        : <ProjectModal />)}
+      {activeModal === "ssh" && <SshModal key={modalProject?.projectId} project={modalProject} />}
+      {activeModal === "ssh-disconnect" && modalProject?.ssh && <DisconnectSsh ssh={modalProject.ssh} />}
+      {activeModal && typeof activeModal === "object" && activeModal.type === "ssh-delete-thread" &&
+        <DeleteSshThread threadId={activeModal.threadId} />}
       {activeModal === "accounts" && <AccountsModal />}
       {activeModal === "search" && <SearchModal />}
       {activeModal === "command" && <CommandPalette />}

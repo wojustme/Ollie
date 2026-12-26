@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { Command } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { storeActions, useStoreSelector } from "../../ipc/store";
+import { sshLabel } from "../../ipc/ssh";
 
 interface PaletteAction {
   id: string;
@@ -50,7 +51,8 @@ export const CommandPalette: React.FC = () => {
         ? [
             {
               id: "new-project-thread",
-              label: `${t("newProjectThread")} · ${activeProject.name}`,
+              label: `${t("newProjectThread")} · ${activeProject.name}` +
+                (activeProject.ssh ? " · " + sshLabel(activeProject.ssh.target) : ""),
               group: "Action",
               shortcut: activeScopeProjectId ? "⌘N" : undefined,
               run: () => {
@@ -64,6 +66,12 @@ export const CommandPalette: React.FC = () => {
         label: t("newProject"),
         group: "Action",
         run: () => storeActions.openModal("project", null),
+      },
+      {
+        id: "ssh-connect",
+        label: t("sshCommand"),
+        group: "Action",
+        run: () => storeActions.openModal("ssh"),
       },
       {
         id: "tab-chat",
@@ -138,16 +146,20 @@ export const CommandPalette: React.FC = () => {
       },
     ];
 
+    const byProjectId = new Map(projects.map((p) => [p.projectId, p]));
     for (const th of threads.filter((x) => !x.archived)) {
+      const ssh = th.projectId ? byProjectId.get(th.projectId)?.ssh : undefined;
       base.push({
         id: `thread_${th.threadId}`,
-        label: th.title,
+        label: ssh ? th.title + " · SSH · " + sshLabel(ssh.target) : th.title,
         group: "Thread",
         run: () => storeActions.selectThread(th.threadId, { tab: "chat" }),
       });
     }
 
-    return base;
+    return activeScopeProjectId && activeProject?.ssh
+      ? base.filter((action) => action.id !== "tab-arena")
+      : base;
   }, [threads, projects, activeThreadId, draftThread, t, locale]);
 
   const filtered = useMemo(() => {

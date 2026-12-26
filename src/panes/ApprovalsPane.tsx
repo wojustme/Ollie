@@ -4,6 +4,7 @@ import { useI18n } from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
 import { ApprovalCard, TURN_PERMISSIONS } from "../components/ApprovalCard";
 import { QuestionCard } from "../components/QuestionCard";
+import { useThreadDestination } from "../components/SshStatus";
 
 export const ApprovalsPane: React.FC = () => {
   const { t } = useI18n();
@@ -11,6 +12,9 @@ export const ApprovalsPane: React.FC = () => {
   const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
   const threads = useStoreSelector((s) => s.threads);
   const [focusIdx, setFocusIdx] = useState(0);
+  const focused = pendingApprovals[Math.min(focusIdx, pendingApprovals.length - 1)];
+  const { ssh, ready } = useThreadDestination(focused?.threadId ?? "");
+  const modalOpen = useStoreSelector((s) => s.activeModal !== null);
 
   const threadTitleById = useMemo(() => {
     const map: Record<string, string> = {};
@@ -20,7 +24,7 @@ export const ApprovalsPane: React.FC = () => {
 
   // Keyboard shortcuts for focused Fail-Closed approval: A (allow), Shift+A (allow_always), D (deny)
   useEffect(() => {
-    if (pendingApprovals.length === 0) return;
+    if (modalOpen || pendingApprovals.length === 0) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
       if (
@@ -42,6 +46,10 @@ export const ApprovalsPane: React.FC = () => {
         setFocusIdx((i) => Math.min(pendingApprovals.length - 1, i + 1));
       } else if (ev.key === "k" || ev.key === "ArrowUp") {
         setFocusIdx((i) => Math.max(0, i - 1));
+      } else if (!ready || ssh) {
+        // Remote decisions must be made on the card showing the target host
+        // and worktree, even when a local request just left the queue.
+        return;
       } else if (current.toolName === TURN_PERMISSIONS && ev.key !== "d") {
         // Expanding the sandbox requires an explicit choice on the card.
         return;
@@ -58,7 +66,7 @@ export const ApprovalsPane: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [pendingApprovals, focusIdx]);
+  }, [pendingApprovals, focusIdx, ssh, ready, modalOpen]);
 
   const jumpToThread = (threadId: string) => {
     storeActions.selectThread(threadId, { tab: "chat" });
@@ -86,7 +94,7 @@ export const ApprovalsPane: React.FC = () => {
                 {t("approvalsInbox")} ({pendingApprovals.length})
               </span>
               <span style={{ fontSize: 11.5, fontWeight: 500, textTransform: "none" }}>
-                {pendingApprovals[Math.min(focusIdx, pendingApprovals.length - 1)]?.toolName !== TURN_PERMISSIONS &&
+                {ready && !ssh && focused?.toolName !== TURN_PERMISSIONS &&
                   t("approvalShortcutsHint")}
               </span>
             </div>

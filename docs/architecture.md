@@ -1,6 +1,6 @@
 # Ollie Desktop v1.0 Architecture
 
-Ollie targets macOS 13.5+ (Intel and Apple Silicon) and Windows 11 x64. The Tauri v2 host embeds a React 19 UI and runs the Rust engine in process. It invokes Git and locally installed CLI agents as subprocesses. The app requires no bundled Node.js or local HTTP server.
+Ollie targets macOS 13.5+ (Intel and Apple Silicon) and Windows 11 x64. The Tauri v2 host embeds a React 19 UI and runs the Rust engine in process. It invokes Git and locally installed CLI agents as subprocesses. The desktop UI requires no bundled Node.js runtime or HTTP server.
 
 ## 1. System Overview
 
@@ -8,7 +8,8 @@ Ollie targets macOS 13.5+ (Intel and Apple Silicon) and Windows 11 x64. The Taur
 React UI → Tauri commands → HostBridge / ollie-engine
    ↑                               ├─ ollie-core       Domain, context and settings
    └──── ollie://event ────────────┤
-                                   ├─ ollie-storage    SQLite (v6) and attachments
+                                   ├─ ollie-storage    SQLite (v7) and attachments
+                                   ├─ ollie-remote     SSH protocol and Linux helper
                                    ├─ ollie-workspace  Git, snapshots and diffs
                                    ├─ ollie-mcp        Stdio MCP framework & tool suites
                                    ├─ ollie-browser    Pure-Rust CDP Browser-Use engine
@@ -19,12 +20,13 @@ See the [IPC contract](ipc-contract.md) for command signatures and event orderin
 
 ## 2. Pure-Rust In-Process Engine
 
-Ollie's backend is organized into seven workspace crates plus the `src-tauri` desktop host:
+Ollie's backend is organized into eight workspace crates plus the `src-tauri` desktop host:
 
 | Crate | Responsibility |
 | --- | --- |
 | `crates/ollie-core` | Canonical domain types & IPC DTOs (including MCP/Browser-Use settings and project-less chats), `OllieError`, unified 4-tier execution modes (`Plan < Supervised < AcceptEdits < Auto`) with project ceiling clamping, dual-mode context compiler (`NativeResume` vs `ReplayFolded`), BYOS account selection/cooldown helpers, and cross-platform `OlliePaths`. |
-| `crates/ollie-storage` | Thread-safe `OllieStore` wrapping `parking_lot::Mutex<rusqlite::Connection>` (`rusqlite` with `bundled` + `modern_sqlite`), idempotent schema migrations (v1–v6), WAL pragmas, FTS5 `search_index` with safe query sanitization and LIKE fallback, and SHA-256 content-addressed attachment blob staging. |
+| `crates/ollie-storage` | Thread-safe `OllieStore` wrapping `parking_lot::Mutex<rusqlite::Connection>` (`rusqlite` with `bundled` + `modern_sqlite`), idempotent schema migrations (v1–v7), WAL pragmas, FTS5 `search_index` with safe query sanitization and LIKE fallback, and SHA-256 content-addressed attachment blob staging. |
+| `crates/ollie-remote` | Versioned SSH frames and the on-demand Linux helper for Codex, approvals, isolated worktrees, snapshots and Git Diff. |
 | `crates/ollie-workspace` | Async Git runner (`tokio::process::Command`), `WorktreeEngine` for per-thread isolation and GC, and hidden-ref snapshots, diffs, revert and land operations. |
 | `crates/ollie-mcp` | Transport-agnostic MCP tool & suite traits (`McpTool`, `McpToolSuite`, `ToolRegistry`), fail-closed Plan-mode enforcement, newline-delimited JSON-RPC 2.0 stdio server (`2024-11-05` / `2025-03-26`), the 17-tool `BrowserToolSuite`, and the `ollie-mcp` CLI entrypoint. |
 | `crates/ollie-browser` | Pure-Rust Chrome DevTools Protocol (CDP) Browser-Use engine with cross-platform Chromium discovery, zero-dependency async RFC 6455 WebSocket & HTTP/1.1 localhost client, multiplexed CDP RPC, managed persistent-profile launching or external `http`/`ws` CDP attachment, AXTree + DOM interactive snapshots with CAPTCHA/login-wall detection, and high-level browser automation actions. |
@@ -57,11 +59,21 @@ The first text delta is immediate. On losing window focus the engine batches tex
 
 Full-text search runs against an embedded FTS5 virtual table (`search_index`) kept in sync transactionally on thread and turn writes. Queries containing punctuation (`-`, `:`, `/`, etc.) are sanitized before hitting FTS5 and gracefully fall back to `LIKE` matching when needed.
 
-Schema migrations run idempotently up to **v6**:
-- **v5 (`nullable_thread_project_id`)**: Rebuilds `threads` with a nullable `project_id` and validates foreign keys so standalone project-less Direct Chats coexist cleanly alongside project-scoped threads.
-- **v6 (`session_binding_override_flags`)**: Adds `has_model_override`, `has_effort_override`, and `has_speed_override` columns to `session_bindings` so resolved effective model/effort/speed metadata can be emitted live and persisted per turn without losing explicit override state.
+Schema migrations run idempotently through **v7**.
+
+- **v5 (`nullable_thread_project_id`)** rebuilds `threads` with a nullable `project_id` and validates foreign keys so standalone Direct Chats can coexist with project threads.
+- **v6 (`session_binding_override_flags`)** adds `has_model_override`, `has_effort_override`, and `has_speed_override` columns to `session_bindings` to preserve explicit overrides when recording the effective model, effort and speed for a turn.
+- **v7 (`ssh_project_and_pending_turn`)** adds nullable `projects.ssh_json` and a partial unique index limiting each thread to one unconfirmed `turns.ssh_pending` dispatch.
 
 ---
+
+### Remote SSH execution
+
+[Remote projects](remote-ssh.md) store an immutable SSH binding and a Linux repository path. The engine routes operations before local path resolution. It namespaces the workspace lock and native session binding by verified SSH identity. Projects can share a verified login. Each operation starts a system SSH subprocess with host verification and a one-shot Linux helper. The desktop retains history, search and approvals. The helper invokes Git and Codex on the remote host without forwarding local BYOS or MCP settings.
+
+Projects can opt into a fresh desktop CONNECT relay for each Codex turn. The engine checks the effective OpenSSH forwarding rules, requests a dynamically allocated remote loopback port and sends the port and one-time password over SSH stdin. The Linux helper verifies the listener before applying proxy variables to the Codex child. The relay permits selected OpenAI and ChatGPT hosts on port 443, either directly or through a configured local HTTP upstream. Dropping the turn stops the relay and its active tunnels. Proxy preferences are independent of the shared SSH identity.
+
+The desktop waits for a stream handshake before recording dispatch, sends heartbeats during execution and relays interactive gates on that same channel. The remote helper reserves the turn ID exclusively and stores its final result. When the response is lost, reconnect queries the original ID. An unresolved turn blocks further writes to that thread. Deleting a thread leaves its remote worktree intact.
 
 ## 3. Git Worktrees & Hidden-Ref Snapshots
 
@@ -218,7 +230,8 @@ Ollie/
 ├── crates/
 │   ├── ollie-engine/               # Scheduler, turn lifecycle, MCP resolution, sessions & host bridge
 │   ├── ollie-core/                 # Domain types, context engine, BYOS, paths
-│   ├── ollie-storage/              # Bundled SQLite WAL (v6) + FTS5 + blob store
+│   ├── ollie-remote/               # SSH transport protocol + remote helper
+│   ├── ollie-storage/              # Bundled SQLite WAL (v7) + FTS5 + blob store
 │   ├── ollie-workspace/            # Cross-platform Git worktrees & hidden-ref snapshots
 │   ├── ollie-mcp/                  # Pure-Rust stdio MCP framework & BrowserToolSuite
 │   ├── ollie-browser/              # Pure-Rust CDP Browser-Use engine

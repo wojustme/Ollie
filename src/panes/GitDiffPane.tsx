@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useI18n } from "../i18n";
 import { Select } from "../components/Select";
+import { SshLocation, SshOffline, useSshOnline } from "../components/SshStatus";
 import * as cmd from "../ipc/commands";
 import { createPatchLoader, parseUnifiedPatch, patchWindow, ROW_HEIGHT, type ParsedDiffRow } from "../ipc/patches";
 import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
@@ -102,11 +103,13 @@ export const GitDiffPane: React.FC = () => {
     s.activeThreadId ? s.turnsByThread[s.activeThreadId]?.at(-1)?.postSnapshotRef : null
   );
   const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
-  const hasProject = !!thread && thread.projectId !== null;
   const project =
     thread && thread.projectId
       ? projects.find((p) => p.projectId === thread.projectId) ?? null
       : null;
+  const online = useSshOnline(project?.ssh);
+  const hasProject = !!project && online;
+  const remoteSnapshot = project?.ssh ? lastSnapshot : null;
 
   const [snapshotSeqs, setSnapshotSeqs] = useState<number[]>([]);
   const [refresh, setRefresh] = useState(0);
@@ -180,7 +183,7 @@ export const GitDiffPane: React.FC = () => {
         if (live) setLoadError(String(err));
       });
     return () => { live = false; };
-  }, [activeThreadId, hasProject, diffTurnSeq, refresh]);
+  }, [activeThreadId, hasProject, diffTurnSeq, refresh, remoteSnapshot]);
 
   const selectedFile = useMemo(
     () => diff?.files.find((f) => f.path === selectedPath) ?? diff?.files[0] ?? null,
@@ -188,7 +191,7 @@ export const GitDiffPane: React.FC = () => {
   );
 
   const selectPatch = useMemo(() => {
-    if (!activeThreadId || !diff) return null;
+    if (!activeThreadId || !diff || !online) return null;
     return createPatchLoader(async (file) => {
       const response = await cmd.getThreadFileDiff(
         activeThreadId, diffTurnSeq, file.path, file.oldPath,
@@ -196,7 +199,7 @@ export const GitDiffPane: React.FC = () => {
       );
       return response.files.find((f) => f.path === file.path)?.patch ?? "";
     });
-  }, [activeThreadId, diff, diffTurnSeq]);
+  }, [activeThreadId, diff, diffTurnSeq, online]);
 
   useEffect(() => {
     selectPatch?.setCapacity(budget.files);
@@ -326,8 +329,13 @@ export const GitDiffPane: React.FC = () => {
     );
   }
 
+  if (!online) {
+    return <div className="empty-state"><SshOffline projectId={thread.projectId} diff /></div>;
+  }
+
   return (
     <div className="diff-pane">
+      {project?.ssh && <SshLocation ssh={project.ssh} path={thread.worktreePath} branch={thread.worktreeBranch} />}
       <div className="diff-toolbar">
         <div className="diff-toolbar-left">
           <Select
@@ -366,7 +374,7 @@ export const GitDiffPane: React.FC = () => {
             <span>{t("refreshDiff")}</span>
           </button>
 
-          {diffTurnSeq != null && diff &&
+          {!project?.ssh && diffTurnSeq != null && diff &&
             (confirmRevert ? (
               <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                 <span style={{ fontSize: 12, color: "var(--status-danger)" }}>
@@ -400,7 +408,7 @@ export const GitDiffPane: React.FC = () => {
               </button>
             ))}
 
-          {thread.worktreePath && (
+          {!project?.ssh && thread.worktreePath && (
             <button
               type="button"
               className="btn btn-primary btn-sm"

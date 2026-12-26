@@ -22,6 +22,7 @@ import {
   Folder,
   MessageSquare,
   Sparkles,
+  Server,
   Plus,
   FolderPlus,
   User,
@@ -50,6 +51,7 @@ import { ApprovalCard } from "../components/ApprovalCard";
 import { QuestionCard } from "../components/QuestionCard";
 import { TurnList } from "../components/TurnList";
 import { Composer } from "../components/Composer";
+import { useSshOnline } from "../components/SshStatus";
 
 const EMPTY_TURNS: TurnRecord[] = [];
 
@@ -103,6 +105,7 @@ const ToolCallItem: React.FC<{ call: ToolCallRecord }> = React.memo(({ call }) =
 
 interface TurnViewProps {
   turn: TurnRecord;
+  remote: boolean;
   busy: boolean;
   allowDiff: boolean;
   canFork: boolean;
@@ -113,7 +116,7 @@ interface TurnViewProps {
 }
 
 const TurnView: React.FC<TurnViewProps> = React.memo(
-  ({ turn, busy, allowDiff, canFork, canRevert, onFork, onRevert, onViewDiff }) => {
+  ({ turn, remote, busy, allowDiff, canFork, canRevert, onFork, onRevert, onViewDiff }) => {
     const { locale, t } = useI18n();
     const customAgents = useStoreSelector((s) => s.customAgents);
     const doctorItems = useStoreSelector((s) => s.doctorItems);
@@ -141,7 +144,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     const [confirmingRevert, setConfirmingRevert] = useState(false);
     const [confirmingReview, setConfirmingReview] = useState(false);
     const reviewPanel = useRef<HTMLDivElement>(null);
-    const reviewer = reviewerForTurn(turn);
+    const reviewer = remote ? null : reviewerForTurn(turn);
     const reviewerName = reviewer ? getAgentMeta(reviewer, customAgents).name : "";
     const reviewAvailable = useStoreSelector((s) => !!reviewer &&
       isAgentInstalled(reviewer, s.doctorItems) && isAgentEnabled(reviewer, s.settings)
@@ -292,8 +295,12 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     const hasSnapshot = allowDiff && !!(turn.preSnapshotRef && turn.postSnapshotRef);
     const snapshotShortRef = (turn.postSnapshotRef ?? turn.preSnapshotRef ?? "").slice(-7);
     const headerMeta = useMemo(
-      () =>
-        resolveTurnHeaderMeta(
+      () => {
+        if (remote) {
+          const parts = [turn.modelId || t("modelDefault"), turn.reasoningEffort, turn.inferenceSpeed].filter(Boolean);
+          return { parts, text: parts.join(" · ") };
+        }
+        return resolveTurnHeaderMeta(
           turn,
           doctorItems,
           discoveredModels,
@@ -305,8 +312,10 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
               }
             : null,
           t
-        ),
+        );
+      },
       [
+        remote,
         turn.agentId,
         turn.modelId,
         turn.reasoningEffort,
@@ -676,7 +685,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                     </button>
                   )}
 
-                  <button
+                  {!remote && <button
                     type="button"
                     className="btn btn-ghost btn-xs turn-meta-action-btn"
                     onClick={() => onFork(turn.seq)}
@@ -685,9 +694,9 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                   >
                     <GitFork size={13} />
                     <span>{t("forkFromTurn")}</span>
-                  </button>
+                  </button>}
 
-                  {reviewSeq == null &&
+                  {!remote && reviewSeq == null &&
                     (confirmingRevert && canRevert ? (
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                         <button
@@ -901,7 +910,8 @@ export const ConversationPane: React.FC = () => {
   // or re-run their scroll effects. No thread settings affect history here.
   const busy = preparing || isTurnRunning;
   const worktreePath = thread?.worktreePath ?? null;
-  const allowDiff = !isDirectChat;
+  const online = useSshOnline(project?.ssh);
+  const allowDiff = !isDirectChat && online;
   const history = useMemo(() => activeThreadId && turns.length ? (
     <TurnList
       key={activeThreadId}
@@ -913,6 +923,7 @@ export const ConversationPane: React.FC = () => {
         <TurnView
           key={turn.turnId}
           turn={turn}
+          remote={!!project?.ssh}
           busy={busy}
           allowDiff={allowDiff}
           {...historyActions(turn, turns, project, worktreePath)}
@@ -944,7 +955,7 @@ export const ConversationPane: React.FC = () => {
         <div className="conversation-body-wrap">
           <div className="empty-state">
             <div className="empty-state-icon">
-              <Sparkles size={22} />
+              {draftProject?.ssh ? <Server size={22} /> : <Sparkles size={22} />}
             </div>
             {isDraftDirect ? (
               <span className="branch-pill direct-chat-pill" title={t("directChatHint")}>
@@ -965,10 +976,18 @@ export const ConversationPane: React.FC = () => {
                   : t("emptyChatTitle")}
             </h3>
             <p>
-              {isDraftDirect
+              {draftProject?.ssh
+                ? t("sshEmpty", { host: draftProject.ssh.address })
+                : isDraftDirect
                 ? t("emptyDirectChatSubtitle")
                 : t("emptyChatSubtitle")}
             </p>
+            {draftProject?.ssh && (
+              <bdi dir="ltr" className="mono ssh-path">
+                {draftProject.repoRootPath}
+                {draftProject.defaultBranch && " · " + draftProject.defaultBranch}
+              </bdi>
+            )}
           </div>
         </div>
 
@@ -1037,7 +1056,8 @@ export const ConversationPane: React.FC = () => {
               <Sparkles size={22} />
             </div>
             <h3>{isDirectChat ? t("emptyDirectChatTitle") : t("emptyChatTitle")}</h3>
-            <p>{isDirectChat ? t("emptyDirectChatSubtitle") : t("emptyChatSubtitle")}</p>
+            <p>{project?.ssh ? t("sshEmpty", { host: project.ssh.address }) :
+              isDirectChat ? t("emptyDirectChatSubtitle") : t("emptyChatSubtitle")}</p>
           </div>
         ) : history}
       </div>

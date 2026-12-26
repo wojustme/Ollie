@@ -3,6 +3,7 @@ import { Search, MessageSquare } from "lucide-react";
 import { formatRelativeTime, useI18n } from "../../i18n";
 import * as cmd from "../../ipc/commands";
 import { storeActions, useStoreSelector } from "../../ipc/store";
+import { sshLabel } from "../../ipc/ssh";
 import type { SearchHit } from "../../ipc/types";
 
 export const SearchModal: React.FC = () => {
@@ -15,7 +16,7 @@ export const SearchModal: React.FC = () => {
 
   const projectNameById = useMemo(() => {
     const map: Record<string, string> = {};
-    for (const p of projects) map[p.projectId] = p.name;
+    for (const p of projects) map[p.projectId] = p.ssh ? p.name + " · " + sshLabel(p.ssh.target) : p.name;
     return map;
   }, [projects]);
 

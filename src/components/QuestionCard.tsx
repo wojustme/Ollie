@@ -4,6 +4,7 @@ import { useI18n } from "../i18n";
 import { storeActions } from "../ipc/store";
 import type { QuestionRequest } from "../ipc/types";
 import { AgentBadge } from "./AgentBadge";
+import { SshLocation, useThreadDestination } from "./SshStatus";
 
 interface QuestionCardProps {
   question: QuestionRequest;
@@ -14,6 +15,7 @@ interface QuestionCardProps {
 export const QuestionCard: React.FC<QuestionCardProps> = React.memo(
   ({ question, threadTitle, onJumpToThread }) => {
     const { t } = useI18n();
+    const { ssh, path, ready } = useThreadDestination(question.threadId);
     const [selectedIds, setSelectedIds] = useState<string[]>([]);
     const [freeText, setFreeText] = useState("");
     const [busy, setBusy] = useState(false);
@@ -45,7 +47,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = React.memo(
       }
     };
 
-    const canSubmit = selectedIds.length > 0 || freeText.trim().length > 0;
+    const canSubmit = ready && (selectedIds.length > 0 || freeText.trim().length > 0);
 
     return (
       <div className="gate-card">
@@ -67,6 +69,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = React.memo(
           )}
         </div>
 
+        {ssh && <SshLocation ssh={ssh} path={path} />}
         <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-primary)" }}>
           {question.prompt}
         </div>

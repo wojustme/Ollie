@@ -21,8 +21,48 @@ export type AgentProtocolKind =
 
 export type WorktreePolicy = "isolated_worktree" | "shared_in_place";
 
+export interface SshTarget {
+  host: string;
+  user?: string | null;
+  port?: number | null;
+}
+
+// A proxy with no port uses Ollie's built-in relay. A port selects a local
+// HTTP CONNECT proxy on 127.0.0.1. The SSH login is shared, this choice is not.
+export interface SshProxy {
+  port?: number | null;
+}
+
+export interface SshBinding {
+  target: SshTarget;
+  identity: string;
+  address: string;
+  proxy?: SshProxy | null;
+}
+
+export interface SshProbe extends SshBinding {
+  state: "untrusted" | "install_required" | "ready";
+  fingerprint?: string | null;
+  message: string;
+  home?: string | null;
+}
+
+export interface ConnectSshInput {
+  target: SshTarget;
+  fingerprint?: string | null;
+  install?: boolean;
+  expectedIdentity?: string | null;
+}
+
+export interface RemoteDirs {
+  path: string;
+  entries: { name: string; isGit: boolean }[];
+  truncated?: boolean;
+}
+
 export interface ProjectRecord {
   projectId: string;
+  ssh?: SshBinding | null;
   name: string;
   repoRootPath: string;
   isGitRepo: boolean;
@@ -40,6 +80,7 @@ export interface ProjectRecord {
 }
 
 export interface CreateProjectInput {
+  ssh?: SshBinding | null;
   name: string;
   repoRootPath: string;
   defaultAgentId?: string;
@@ -54,6 +95,7 @@ export interface CreateProjectInput {
 
 export interface UpdateProjectInput {
   projectId: string;
+  sshProxy?: SshProxy | null;
   name?: string;
   defaultAgentId?: string;
   defaultModelId?: string | null;
@@ -431,6 +473,7 @@ export interface BootstrapState {
 }
 
 export type EngineEvent =
+  | { type: "ssh_status_changed"; identity: string; connected: boolean }
   | { type: "project_updated"; project: ProjectRecord }
   | { type: "project_deleted"; projectId: string }
   | { type: "thread_updated"; thread: ThreadRecord }

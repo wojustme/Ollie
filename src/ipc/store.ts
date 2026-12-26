@@ -44,6 +44,9 @@ export type ActiveTab = "chat" | "diff" | "approvals" | "arena" | "agents";
 export type ActiveModal =
   | null
   | "project"
+  | "ssh"
+  | "ssh-disconnect"
+  | { type: "ssh-delete-thread"; threadId: string }
   | "accounts"
   | "search"
   | "command"
@@ -95,6 +98,7 @@ export interface OllieState {
   appVersion: string;
   settings: AppSettings;
   projects: ProjectRecord[];
+  connectedSsh: ReadonlySet<string>;
   threads: ThreadRecord[];
   turnsByThread: Record<string, TurnRecord[]>;
   loadedTurnThreads: Record<string, boolean>;
@@ -159,6 +163,7 @@ let state: OllieState = {
   appVersion: manifest.version,
   settings: DEFAULT_SETTINGS,
   projects: [],
+  connectedSsh: new Set(),
   threads: [],
   turnsByThread: {},
   loadedTurnThreads: {},
@@ -491,7 +496,7 @@ function buildFreshDraft(projectId: string | null): DraftThread {
   let reasoningEffort = proj?.defaultReasoningEffort ?? null;
   let inferenceSpeed = proj?.defaultInferenceSpeed ?? null;
 
-  if (isDoctorReady(state.doctorItems)) {
+  if (!proj?.ssh && isDoctorReady(state.doctorItems)) {
     const resolved = resolveDefaultSelectableAgent(
       [proj?.defaultAgentId, state.settings.defaultAgentId],
       state.doctorItems,
@@ -563,6 +568,9 @@ function forgetThreads(ids: Set<string>) {
 
 export function handleEngineEvent(event: EngineEvent) {
   switch (event.type) {
+    case "ssh_status_changed":
+      storeActions.setSshConnected(event.identity, event.connected);
+      break;
     case "project_updated":
       setState((prev) => ({
         ...prev,
@@ -922,10 +930,10 @@ async function bootstrap() {
     await cmd.subscribeEngineEvents(handleEngineEvent);
     const boot = await cmd.bootstrapState();
     const firstThread = boot.threads.find((t) => !t.archived) ?? null;
-    const secondThread =
-      boot.threads.find(
-        (t) => !t.archived && t.threadId !== firstThread?.threadId
-      ) ?? null;
+    const remoteProjects = new Set(boot.projects.filter((p) => p.ssh).map((p) => p.projectId));
+    const arenaThreads = boot.threads.filter((th) =>
+      !th.archived && (!th.projectId || !remoteProjects.has(th.projectId))
+    );
 
     setState((prev) => ({
       ...prev,
@@ -947,11 +955,22 @@ async function bootstrap() {
       activeThreadId: prev.draftThread
         ? null
         : (prev.activeThreadId ?? firstThread?.threadId ?? null),
-      arenaLeftThreadId: prev.arenaLeftThreadId ?? firstThread?.threadId ?? null,
+      arenaLeftThreadId: prev.arenaLeftThreadId ?? arenaThreads[0]?.threadId ?? null,
       arenaRightThreadId:
-        prev.arenaRightThreadId ?? secondThread?.threadId ?? null,
+        prev.arenaRightThreadId ?? arenaThreads[1]?.threadId ?? null,
     }));
 
+    // A webview reload may keep the native session alive. This only queries
+    // the engine's in-memory status and never initiates SSH during startup.
+    const targets = new Map(boot.projects.flatMap(({ ssh }) => ssh ? [[ssh.identity, ssh] as const] : []));
+    for (const [identity, ssh] of targets) {
+      const before = state.connectedSsh;
+      void cmd.sshStatus(ssh).then((connected) => {
+        if (connected && state.connectedSsh.has(identity) === before.has(identity)) {
+          storeActions.setSshConnected(identity, true);
+        }
+      }).catch(() => {});
+    }
     // The mounted chat/arena pane requests its own history. Doctor only
     // checks executable availability; model probing follows the UI policy.
     void storeActions.runDoctor();
@@ -1063,6 +1082,8 @@ export const storeActions = {
 
   async refreshDiffCount(threadId: string, afterTurnSeq: number | null = null) {
     const thread = state.threads.find((th) => th.threadId === threadId);
+    const ssh = state.projects.find((p) => p.projectId === thread?.projectId)?.ssh;
+    if (ssh && (!thread?.worktreePath || !state.connectedSsh.has(ssh.identity))) return;
     if (thread && thread.projectId === null) {
       storeActions.setDiffCount(threadId, 0);
       return;
@@ -1097,6 +1118,9 @@ export const storeActions = {
     setState((prev) => {
       const target = prev.threads.find((th) => th.threadId === threadId);
       let nextTab = opts?.tab ?? prev.activeTab;
+      if (nextTab === "arena" && prev.projects.find((p) => p.projectId === target?.projectId)?.ssh) {
+        nextTab = "chat";
+      }
       if (target && target.projectId === null && nextTab === "diff") {
         nextTab = "chat";
       }
@@ -1120,6 +1144,7 @@ export const storeActions = {
     const cached = draftConfigsByKey.get(draftKey);
     const shouldRecomputeFromDoctor =
       !!cached &&
+      !proj?.ssh &&
       !draftUserModifiedKeys.has(draftKey) &&
       isDoctorReady(state.doctorItems) &&
       !isAgentInstalled(cached.activeAgentId, state.doctorItems);
@@ -1279,6 +1304,16 @@ export const storeActions = {
     }
   },
 
+  setSshConnected(identity: string, connected: boolean) {
+    setState((prev) => {
+      if (connected === prev.connectedSsh.has(identity)) return prev;
+      const connectedSsh = new Set(prev.connectedSsh);
+      if (connected) connectedSsh.add(identity);
+      else connectedSsh.delete(identity);
+      return { ...prev, connectedSsh };
+    });
+  },
+
   async createProject(input: CreateProjectInput): Promise<ProjectRecord | null> {
     try {
       const proj = await cmd.createProject(input);
@@ -1346,7 +1381,7 @@ export const storeActions = {
           state.settings,
           state.customAgents
         );
-        if (resolved && resolved !== preferred) {
+        if (!proj?.ssh && resolved && resolved !== preferred) {
           effectiveInput = {
             ...effectiveInput,
             agentId: resolved,
@@ -1551,6 +1586,14 @@ export const storeActions = {
   },
 
   async sendMessage(input: SendMessageInput) {
+    const projectId = isDraftThreadId(input.threadId)
+      ? draftConfigsByKey.get(input.threadId)?.projectId
+      : state.threads.find((th) => th.threadId === input.threadId)?.projectId;
+    const ssh = state.projects.find((p) => p.projectId === projectId)?.ssh;
+    if (ssh && !state.connectedSsh.has(ssh.identity)) {
+      pushToast(createTranslator(state.settings.locale)("sshOfflineDraft"), "warn");
+      return false;
+    }
     if (isDraftThreadId(input.threadId)) {
       return storeActions.sendDraftMessage(input);
     }
@@ -1658,7 +1701,7 @@ export const storeActions = {
               prev.settings,
               prev.customAgents
             );
-            if (resolved && resolved !== nextDraftThread.activeAgentId) {
+            if (!proj?.ssh && resolved && resolved !== nextDraftThread.activeAgentId) {
               nextDraftThread = {
                 ...nextDraftThread,
                 activeAgentId: resolved,

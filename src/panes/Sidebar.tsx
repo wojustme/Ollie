@@ -14,9 +14,11 @@ import {
   Command,
   Bot,
   SlidersHorizontal,
+  Server,
 } from "lucide-react";
 import { formatRelativeTime, formatTokens, useI18n } from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
+import { sshLabel } from "../ipc/ssh";
 import type { ThreadRecord } from "../ipc/types";
 import { AgentIcon } from "../components/AgentBadge";
 import { getAgentMeta } from "../utils/agents";
@@ -26,6 +28,7 @@ const sidebarWidth = (width: number) => Math.max(220, Math.min(420, Math.round(w
 export const Sidebar: React.FC = () => {
   const { t, locale } = useI18n();
   const projects = useStoreSelector((s) => s.projects);
+  const connectedSsh = useStoreSelector((s) => s.connectedSsh);
   const threads = useStoreSelector((s) => s.threads);
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
   const draftThread = useStoreSelector((s) => s.draftThread);
@@ -230,7 +233,11 @@ export const Sidebar: React.FC = () => {
             type="button"
             className="icon-btn icon-btn-sm"
             title={t("deleteThread")}
-            onClick={() => void storeActions.deleteThread(thread.threadId)}
+            onClick={() => {
+              if (projects.find((p) => p.projectId === thread.projectId)?.ssh) {
+                storeActions.openModal({ type: "ssh-delete-thread", threadId: thread.threadId });
+              } else void storeActions.deleteThread(thread.threadId);
+            }}
           >
             <Trash2 size={12} />
           </button>
@@ -362,6 +369,13 @@ export const Sidebar: React.FC = () => {
                       <ChevronDown size={13} />
                     )}
                     <span className="project-name-text">{proj.name}</span>
+                    {proj.ssh && (
+                      <span className={connectedSsh.has(proj.ssh.identity) ? "ssh-tag" : "ssh-tag offline"}
+                        title={proj.ssh.address + " · " + proj.repoRootPath}>
+                        <Server size={11} />
+                        <bdi>{sshLabel(proj.ssh.target)}</bdi>
+                      </span>
+                    )}
                   </button>
                   <div className="project-header-actions">
                     <button

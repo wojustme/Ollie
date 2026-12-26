@@ -33,6 +33,20 @@ Enabled MCP servers are injected automatically into Codex (`-c mcp_servers.*`), 
 - `update_project(input: UpdateProjectInput) -> ProjectRecord`
 - `delete_project(projectId: string) -> void`
 
+### Remote SSH projects
+
+- `list_ssh_hosts() -> string[]` lists explicit local SSH aliases without connecting.
+- `connect_ssh(target: SshTarget, fingerprint?: string, install?: boolean, expectedIdentity?: string) -> SshProbe`
+- `list_remote_dirs(ssh: SshBinding, path: string) -> { path: string, entries: { name: string, isGit: boolean }[], truncated: boolean }`
+- `ssh_status(ssh: SshBinding) -> boolean` reads the in-memory session state.
+- `disconnect_ssh(ssh: SshBinding) -> void` affects all projects on the same identity and rejects busy sessions.
+
+`SshTarget` contains `host` and optional `user` and `port`. A probe returns the target, resolved `address`, opaque `identity`, `state`, `message` and optional `fingerprint` and `home`. On `untrusted`, confirm the fingerprint and repeat with both `fingerprint` and `expectedIdentity`. On `install_required`, obtain installation consent and repeat with `install: true` and `expectedIdentity`. Only `ready` allows project creation. Reconnect with the saved identity.
+
+`CreateProjectInput.ssh` and `ProjectRecord.ssh` are optional `SshBinding` values containing immutable `target`, `address`, `identity` and an optional per-project `proxy`. Omitted or null `ssh` means local. Existing turn, approval and diff commands resolve the endpoint from the stored thread. Remote projects support Codex text prompts, Plan and Supervised only. The engine rejects persistent approval grants and offline execution. A reconnect can deliver a corrected `turn_finished` for the original turn ID.
+
+An absent or null `ssh.proxy` disables forwarding. `{ "port": null }` uses the built-in desktop relay. A number from 1 through 65535 selects an HTTP CONNECT upstream on desktop loopback. In `UpdateProjectInput`, omit `sshProxy` to preserve the current value, send null to disable it, or send a proxy object to enable it for subsequent turns. Local projects reject this field. SSH connection state is shared by identity, while proxy selection and credentials are scoped to the project and turn respectively.
+
 ### Threads & Turns
 - `create_thread(input: CreateThreadInput) -> ThreadRecord`
 - `update_thread(input: UpdateThreadInput) -> ThreadRecord`
@@ -135,5 +149,7 @@ Connecting waits for Chrome approval and a successful target query. Disconnectin
 - `reveal_in_file_manager(path: string) -> void`
 
 ## Events
+
+`ssh_status_changed { identity, connected }` updates every project sharing that verified login and host. A disconnected session requires explicit reconnection.
 
 The [TypeScript union](../src/ipc/types.ts) and [Rust enum](../crates/ollie-core/src/types.rs) describe the `type`-tagged messages. Match streaming updates on both `threadId` and `turnId`. Append `turn_delta` text and reasoning, merge `tool_call_updated` by tool ID, and replace the plan on `plan_updated`. Deliver `turn_metadata_updated { threadId, turnId, modelId, reasoningEffort, inferenceSpeed }` immediately once a runner resolves the turn's effective model, reasoning effort, or inference speed (including CLI defaults when thread settings are `null`); merge non-null fields onto the active turn. The `turn_finished` record supersedes buffered updates and includes any backfilled `modelId`, `reasoningEffort`, and `inferenceSpeed` persisted on completion. Deliver approval and question events immediately.

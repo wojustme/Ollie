@@ -4,6 +4,7 @@ import { useI18n } from "../i18n";
 import { storeActions } from "../ipc/store";
 import type { ApprovalDecision, ApprovalRequest } from "../ipc/types";
 import { AgentBadge } from "./AgentBadge";
+import { SshLocation, useThreadDestination } from "./SshStatus";
 
 export const TURN_PERMISSIONS = "item/permissions/requestApproval";
 
@@ -21,6 +22,7 @@ interface ApprovalCardProps {
 export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
   ({ approval, threadTitle, focused = false, onJumpToThread }) => {
     const { t } = useI18n();
+    const { ssh, path, ready } = useThreadDestination(approval.threadId);
     const [showDetail, setShowDetail] = useState(false);
     const [busy, setBusy] = useState(false);
 
@@ -100,6 +102,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
           )}
         </div>
 
+        {ssh && <SshLocation ssh={ssh} path={path} />}
         {profile && canShowProfile ? (
           <>
             <div className="gate-card-summary" style={{ display: "grid", gap: 5, whiteSpace: "pre-wrap" }}>
@@ -150,13 +153,13 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
             <button
               type="button"
               className="btn btn-danger btn-sm"
-              disabled={busy}
+              disabled={busy || !ready}
               onClick={() => void decide("deny")}
             >
               <X size={13} />
               <span>{t("deny")}</span>
             </button>
-            {!profile && (
+            {!profile && !ssh && ready && (
               <button
                 type="button"
                 className="btn btn-sm"
@@ -170,11 +173,11 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
             <button
               type="button"
               className="btn btn-ok btn-sm"
-              disabled={busy || (profile ? !canShowProfile : !!options && !once)}
+              disabled={busy || !ready || (profile ? !canShowProfile : !!options && !once)}
               onClick={() => void decide("allow")}
             >
               <Check size={13} />
-              <span>{profile ? t("allowTurn") : typeof once?.name === "string" ? once.name : t("allow")}</span>
+              <span>{profile ? t("allowTurn") : ssh ? t("sshAllow") : typeof once?.name === "string" ? once.name : t("allow")}</span>
             </button>
           </div>
         </div>

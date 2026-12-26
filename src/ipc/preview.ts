@@ -1,5 +1,6 @@
 import manifest from "../../package.json" with { type: "json" };
 import { handoffFrom, reviewerFor, reviewerForTurn } from "./collaboration.ts";
+import { validPort } from "./ssh.ts";
 import type {
   AgentDoctorItem,
   AppSettings,
@@ -9,6 +10,7 @@ import type {
   BootstrapState,
   BrowserDoctorStatus,
   ByosAccount,
+  ConnectSshInput,
   CreateAccountInput,
   CreateProjectInput,
   CreateThreadInput,
@@ -20,8 +22,11 @@ import type {
   ProjectRecord,
   QuestionRequest,
   RefreshAgentModelsResponse,
+  RemoteDirs,
   SearchHit,
   SendMessageInput,
+  SshBinding,
+  SshProbe,
   ThreadRecord,
   TurnRecord,
   UpdateProjectInput,
@@ -1269,6 +1274,14 @@ function createInitialDb(): PreviewDb {
 }
 
 const db = createInitialDb();
+const sshConnections = new Set<string>();
+const sshTrusted = new Set<string>();
+const sshInstalled = new Set<string>();
+const demoFingerprint = "SHA256:W6NdBQ8X2EZYhG95Loq9szNp3aUVp4ifnVwpByRCe9c";
+
+function previewSsh(thread: ThreadRecord | undefined) {
+  return db.projects.find((p) => p.projectId === thread?.projectId)?.ssh;
+}
 let previewChrome: CurrentChromeStatus = {
   state: "disconnected", tabs: [], selectedTargetId: null,
 };
@@ -1332,8 +1345,70 @@ export const previewBackend = {
     return { active: db.keepAwakeActive, mode };
   },
 
+  async listSshHosts() {
+    return ["dev-box", "gpu-lab", "staging"];
+  },
+
+  async connectSsh({ target, expectedIdentity, install, fingerprint }: ConnectSshInput): Promise<SshProbe> {
+    const host = target.host;
+    const address = (target.user || "lin") + "@" + host + ":" + (target.port || 22);
+    const identity = "preview:" + address;
+    if (host === "staging" || (expectedIdentity && expectedIdentity !== identity)) {
+      throw new Error("SSH host key changed. Verify the remote host before reconnecting.");
+    }
+    const binding = { target, identity, address };
+    if (host !== "gpu-lab" && !sshTrusted.has(identity)) {
+      if (fingerprint !== demoFingerprint || expectedIdentity !== identity) {
+        return { ...binding, state: "untrusted", fingerprint: demoFingerprint, message: "ED25519" };
+      }
+      sshTrusted.add(identity);
+    }
+    if (host !== "gpu-lab" && !sshInstalled.has(identity)) {
+      if (!install || expectedIdentity !== identity) {
+        return { ...binding, state: "install_required", message: "~/.ollie/remote/" };
+      }
+      sshInstalled.add(identity);
+    }
+    sshConnections.add(identity);
+    emit({ type: "ssh_status_changed", identity, connected: true });
+    return { ...binding, state: "ready", message: "", home: "/home/lin" };
+  },
+
+  async sshStatus(ssh: SshBinding): Promise<boolean> {
+    return sshConnections.has(ssh.identity);
+  },
+
+  async listRemoteDirs(ssh: SshBinding, path: string): Promise<RemoteDirs> {
+    if (!sshConnections.has(ssh.identity)) throw new Error("SSH disconnected");
+    const dir = path || "/home/lin";
+    const children: Record<string, string[]> = {
+      "/": ["home"], "/home": ["lin"], "/home/lin": ["code", "notes"],
+      "/home/lin/code": ["atlas-api", "web-console"],
+    };
+    return {
+      path: dir,
+      entries: (children[dir] ?? []).map((name) => ({ name, isGit: dir === "/home/lin/code" })),
+    };
+  },
+
+  async disconnectSsh({ identity }: SshBinding) {
+    if (db.threads.some((th) => previewSsh(th)?.identity === identity && activeStreams.has(th.threadId))) {
+      throw new Error("Stop running tasks first");
+    }
+    sshConnections.delete(identity);
+    emit({ type: "ssh_status_changed", identity, connected: false });
+  },
+
   async createProject(input: CreateProjectInput): Promise<ProjectRecord> {
+    if (input.ssh?.proxy?.port != null && !validPort(input.ssh.proxy.port)) {
+      throw new Error("Invalid local HTTP proxy port");
+    }
+    if (input.ssh && (!sshConnections.has(input.ssh.identity) ||
+        !["/home/lin/code/atlas-api", "/home/lin/code/web-console"].includes(input.repoRootPath))) {
+      throw new Error("Select a connected Git repository in /home/lin/code");
+    }
     const project: ProjectRecord = {
+      ssh: input.ssh ? clone(input.ssh) : input.ssh,
       projectId: uid("proj"),
       name: input.name,
       repoRootPath: input.repoRootPath,
@@ -1356,6 +1431,13 @@ export const previewBackend = {
   async updateProject(input: UpdateProjectInput): Promise<ProjectRecord> {
     const found = db.projects.find((p) => p.projectId === input.projectId);
     if (!found) throw new Error("Project not found");
+    if (input.sshProxy !== undefined) {
+      if (!found.ssh) throw new Error("Codex forwarding requires an SSH project");
+      if (input.sshProxy?.port != null && !validPort(input.sshProxy.port)) {
+        throw new Error("Invalid local HTTP proxy port");
+      }
+      found.ssh = { ...found.ssh, proxy: clone(input.sshProxy) };
+    }
     if (input.name !== undefined) found.name = input.name;
     if (input.defaultAgentId !== undefined) found.defaultAgentId = input.defaultAgentId;
     if (input.defaultModelId !== undefined) found.defaultModelId = input.defaultModelId;
@@ -1405,7 +1487,7 @@ export const previewBackend = {
       status: "idle",
       activeAgentId: input.agentId ?? proj?.defaultAgentId ?? db.settings.defaultAgentId,
       activeModelId: input.modelId ?? proj?.defaultModelId ?? null,
-      reasoningEffort: input.reasoningEffort ?? "medium",
+      reasoningEffort: proj?.ssh ? null : input.reasoningEffort ?? "medium",
       inferenceSpeed: input.inferenceSpeed ?? null,
       executionMode: input.executionMode ?? proj?.defaultExecutionMode ?? "supervised",
       nativeSessionId: null,
@@ -1413,12 +1495,12 @@ export const previewBackend = {
       historyEpoch: 1,
       pinned: false,
       archived: false,
-      worktreePath: proj
+      worktreePath: proj && !proj.ssh
         ? proj.worktreePolicy === "isolated_worktree"
           ? `/Users/dev/.ollie/worktrees/${threadId}`
           : proj.repoRootPath
         : null,
-      worktreeBranch: proj
+      worktreeBranch: proj && !proj.ssh
         ? proj.worktreePolicy === "isolated_worktree"
           ? `ollie/${threadId.slice(-6)}`
           : proj.defaultBranch
@@ -1545,6 +1627,16 @@ export const previewBackend = {
       throw new Error("Thread is busy");
     }
     const existing = db.turnsByThread[thread.threadId] ?? [];
+    const remote = previewSsh(thread);
+    if (remote) {
+      if (!sshConnections.has(remote.identity)) throw new Error("SSH disconnected");
+      if ((input.agentId ?? thread.activeAgentId) !== "codex" || source || input.autoReview ||
+          input.attachments?.length || !["plan", "supervised"].includes(input.executionMode ?? thread.executionMode)) {
+        throw new Error("Remote projects support Codex in Plan or Supervised mode only");
+      }
+      thread.worktreePath = "/home/lin/.ollie/worktrees/" + thread.threadId;
+      thread.worktreeBranch = "ollie/" + thread.threadId;
+    }
     const nextSeq = existing.length + 1;
     const agentId = input.agentId ?? thread.activeAgentId;
     const contextMode = !source && thread.nativeSessionId && thread.nativeSessionAgentId === agentId
@@ -1609,6 +1701,21 @@ export const previewBackend = {
     const streamToken = { cancelled: false, turnId: turn.turnId };
     activeStreams.set(thread.threadId, streamToken);
 
+    if (remote && turn.executionMode === "supervised") {
+      const approval: ApprovalRequest = {
+        approvalId: uid("appr"), shortCode: "SSH", threadId: thread.threadId, turnId: turn.turnId,
+        toolName: "apply_patch", agentId, riskLevel: "medium", status: "pending",
+        targetSummary: "tests/health.test.ts · GET /health → 200",
+        detail: { cwd: thread.worktreePath, path: "tests/health.test.ts" },
+        createdAt: nowIso(), decidedAt: null,
+      };
+      thread.status = "awaiting_approval";
+      db.pendingApprovals.push(approval);
+      emit({ type: "thread_updated", thread: clone(thread) });
+      emit({ type: "approval_requested", approval: clone(approval) });
+      return clone(turn);
+    }
+
     const reasoningChunks = source
       ? [
           "Reviewing the provided response and patch without tools or workspace access.",
@@ -1656,7 +1763,7 @@ export const previewBackend = {
           reasoningDelta: rc,
         });
         await sleep(110);
-        if (!metadataEmitted && !streamToken.cancelled) {
+        if (!remote && !metadataEmitted && !streamToken.cancelled) {
           metadataEmitted = true;
           const doc = db.doctorItems.find((d) => d.agentId === agentId);
           const needsModel = !turn.modelId;
@@ -1817,6 +1924,11 @@ export const previewBackend = {
     if (stream) {
       stream.cancelled = true;
       activeStreams.delete(threadId);
+      const approval = db.pendingApprovals.find((item) => item.turnId === stream.turnId);
+      if (approval) {
+        db.pendingApprovals = db.pendingApprovals.filter((item) => item !== approval);
+        emit({ type: "approval_resolved", approval: { ...approval, status: "expired" } });
+      }
     }
     const turns = db.turnsByThread[threadId] ?? [];
     const active = turns[turns.length - 1];
@@ -1853,6 +1965,11 @@ export const previewBackend = {
     const idx = db.pendingApprovals.findIndex((a) => a.approvalId === approvalId);
     if (idx === -1) throw new Error("Approval not found");
     const target = db.pendingApprovals[idx]!;
+    const thread = db.threads.find((t) => t.threadId === target.threadId);
+    const ssh = previewSsh(thread);
+    if (ssh && (decision === "allow_always" || !sshConnections.has(ssh.identity))) {
+      throw new Error("Only a connected SSH session can grant a one-time approval");
+    }
     target.status = decision === "deny" ? "denied" : "allowed";
     target.decidedAt = nowIso();
     db.pendingApprovals.splice(idx, 1);
@@ -1875,14 +1992,21 @@ export const previewBackend = {
       turn.status = "completed";
       turn.completedAt = nowIso();
       turn.postSnapshotRef = `refs/ollie/snapshots/t${turn.seq}-post-9e12`;
+      if (ssh) {
+        activeStreams.delete(target.threadId);
+        turn.footprint = {
+          filesRead: [], filesModified: decision === "allow" ? ["tests/health.test.ts"] : [],
+          commandsRun: [], summary: "Preview",
+        };
+      }
       turn.assistantText +=
         decision === "deny"
           ? "\n\n> Command execution was denied. No changes were executed."
+          : ssh ? "Added a test for `GET /health` in `tests/health.test.ts`."
           : "\n\n**Verification passed**: `cargo test --workspace` (42/42 green) and `pnpm run build` completed cleanly.";
       emit({ type: "turn_finished", turn: clone(turn) });
     }
 
-    const thread = db.threads.find((t) => t.threadId === target.threadId);
     if (thread) {
       const stillHasQuestion = db.pendingQuestions.some(
         (q) => q.threadId === thread.threadId
@@ -1919,6 +2043,20 @@ export const previewBackend = {
     turnSeq?: number | null
   ): Promise<WorktreeDiffResponse> {
     const thread = db.threads.find((t) => t.threadId === threadId);
+    const ssh = previewSsh(thread);
+    if (ssh) {
+      if (!sshConnections.has(ssh.identity)) throw new Error("SSH disconnected");
+      const changed = db.turnsByThread[threadId]?.some((turn) =>
+        (turnSeq == null || turn.seq === turnSeq) && turn.footprint?.filesModified.length
+      );
+      const patch = '@@ -0,0 +1,4 @@\n+test("GET /health", async () => {\n+  const res = await app.request("/health");\n+  expect(res.status).toBe(200);\n+});';
+      return {
+        threadId, baseRef: "main", headRef: "WORKTREE",
+        files: changed ? [{ path: "tests/health.test.ts", oldPath: null, status: "added",
+          additions: 4, deletions: 0, patch }] : [],
+        rawDiff: changed ? patch : "", totalAdditions: changed ? 4 : 0, totalDeletions: 0,
+      };
+    }
     if (!thread || thread.projectId === null || threadId === "thr_ag_bench") {
       return {
         threadId,

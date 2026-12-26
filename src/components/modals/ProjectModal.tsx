@@ -30,6 +30,7 @@ import {
   toAgentSelectOption,
 } from "../../utils/agents";
 import { ModalShell } from "./ModalShell";
+import { ProjectLocation } from "./SshModal";
 import { Select, type SelectOption } from "../Select";
 
 const CUSTOM_MODEL_SENTINEL = "__custom__";
@@ -469,6 +470,7 @@ export const ProjectModal: React.FC = () => {
           </>
         }
       >
+        {!existing && <ProjectLocation remote={false} />}
         <div className="field-group">
           <label className="field-label">{t("repoPath")}</label>
           <div style={{ display: "flex", gap: 8 }}>

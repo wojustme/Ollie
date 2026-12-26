@@ -5,7 +5,7 @@
 
 Ollie Desktop 使用 **Tauri v2、Rust 进程内引擎和 React 19**，通过系统 WebView 显示界面，调用本地安装的 Git 和智能体 CLI。支持 macOS 13.5 及以上版本的 Intel 和 Apple Silicon，以及 Windows 11 x64。
 
-Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebView. It connects to locally installed Git and agent CLIs without a local HTTP server or bundled Node.js runtime.
+Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebView. It invokes local Git and agent CLIs directly. Remote SSH projects can optionally route Codex HTTPS traffic through a temporary loopback proxy on the desktop.
 
 ---
 
@@ -33,6 +33,14 @@ Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebVi
   嵌入式 SQLite WAL + FTS5 秒级全文检索（`Cmd/Ctrl+Shift+F`）、命令面板（`Cmd/Ctrl+K`）、实时所见即所得 Markdown 输入框、左侧刻度导航与悬停预览气泡、全新轮次卡片与 Markdown 表格样式、每轮耗时/Token 统计与生效模型/推理强度/速度标识、Arena 双线程同屏对比、防休眠（Keep-Awake）、一键外部 IDE 打开与 Finder/Explorer 定位、Warm Alabaster 浅色 / Obsidian Slate 暗色 WCAG AA 主题，以及完整中英双语界面。
 
 ---
+
+## 连接 Linux 开发机 / Remote SSH
+
+在「新建项目 → 远端 SSH」中选择主机别名或手动输入地址，也可从命令面板选择「连接 SSH 主机…」。本机需使用 OpenSSH 8.5+ 的公钥或 Kerberos（GSSAPI）认证，远端需有 Linux x86_64、Git、已登录的 Codex CLI 和有提交记录的 Git 仓库。首次连接请核对指纹，按提示安装用户级助手，再选择仓库根目录。
+
+开发机无法直接访问模型服务时，在创建或编辑 SSH 项目时打开「远端 Codex 使用本机代理」。选择「Ollie 内置代理」即可走本机网络。若本机需要额外代理软件，选择「本机 HTTP 代理」并填写其 HTTP CONNECT 端口。每轮对话单独建立 SSH 反向转发。
+
+首次发送会在远端创建独立工作树。审批卡会标明主机和路径，支持单次允许、拒绝和取消。打开「变更」可查看累计和单轮 Git Diff。删除会话或项目时保留远端工作树。源码开发版请先按 [SSH 使用与构建指南](docs/remote-ssh.md) 准备 Linux 助手。
 
 ## 连接当前 Chrome / Connect to current Chrome
 
