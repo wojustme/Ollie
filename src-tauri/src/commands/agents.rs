@@ -3,7 +3,8 @@
 use crate::commands::err_to_string;
 use crate::engine::OllieEngine;
 use ollie_core::{
-    AgentDoctorItem, AgentModelDescriptor, BrowserDoctorStatus, CurrentChromeStatus, CustomAgentConfig,
+    AgentDoctorItem, AgentModelDescriptor, BrowserDoctorStatus, ChromeExtensionCheckReport,
+    CurrentChromeStatus, CustomAgentConfig,
 };
 use serde::Serialize;
 use std::sync::Arc;
@@ -121,4 +122,11 @@ pub fn prepare_chrome_extension_dir(
     engine
         .prepare_chrome_extension_dir()
         .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn check_chrome_extension(
+    engine: State<'_, Arc<OllieEngine>>,
+) -> Result<ChromeExtensionCheckReport, String> {
+    engine.check_chrome_extension().await.map_err(err_to_string)
 }

@@ -222,6 +222,7 @@ pub fn run() {
             commands::agents::disconnect_current_chrome,
             commands::agents::reconnect_chrome_extension,
             commands::agents::prepare_chrome_extension_dir,
+            commands::agents::check_chrome_extension,
             // BYOS Accounts & Keychain
             commands::accounts::create_account,
             commands::accounts::update_account,

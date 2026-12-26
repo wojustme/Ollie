@@ -5,7 +5,9 @@
 //! Keeps the single approved CDP connection alive here rather than reconnecting for every CLI.
 
 use crate::chrome_extension::{
-    sync_bundled_extension, sync_native_messaging_manifests, BUILTIN_EXTENSION_ID,
+    default_local_app_data_dir, has_valid_bridge_descriptor, inspect_bundled_extension_files,
+    inspect_chromium_installations, inspect_native_messaging_registrations, sync_bundled_extension,
+    sync_native_messaging_manifests, BUILTIN_EXTENSION_ID,
 };
 use crate::{OllieEngine, BUILTIN_BROWSER_MCP_ID};
 use ollie_agents::ResolvedMcpServer;
@@ -14,16 +16,17 @@ use ollie_browser::{
     session::is_internal_browser_url, BrowserConfig, BrowserResult, CdpClient,
 };
 use ollie_core::{
-    new_id, AgentExecutionMode, AppSettings, ChromeConnectionSource,
-    ChromeConnectionState as State, ChromeTab, CurrentChromeStatus, EngineEvent, OllieError,
+    new_id, now_rfc3339, AgentExecutionMode, AppSettings, ChromeConnectionSource,
+    ChromeConnectionState as State, ChromeExtensionCheckItem, ChromeExtensionCheckLevel,
+    ChromeExtensionCheckReport, ChromeTab, CurrentChromeStatus, EngineEvent, OllieError,
     OlliePaths, OllieResult,
 };
 use ollie_mcp::BrowserBridge;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
@@ -273,13 +276,25 @@ impl OllieEngine {
     /// Start the bundled Chrome extension sync, Native Messaging Host registration,
     /// and private IPC bridge listener for desktop production startup.
     pub fn start_chrome_extension_bridge(&self) {
-        self.start_chrome_extension_bridge_with_home(dirs::home_dir());
+        self.start_chrome_extension_bridge_with_dirs(dirs::home_dir(), default_local_app_data_dir());
     }
 
     /// Configurable startup entrypoint allowing tests to redirect native host manifests
     /// into a temporary home directory without ever touching the real `$HOME`.
     pub fn start_chrome_extension_bridge_with_home(&self, home_dir: Option<PathBuf>) {
+        let local_app_data = home_dir
+            .as_ref()
+            .map(|h| h.join("AppData").join("Local"));
+        self.start_chrome_extension_bridge_with_dirs(home_dir, local_app_data);
+    }
+
+    fn start_chrome_extension_bridge_with_dirs(
+        &self,
+        home_dir: Option<PathBuf>,
+        local_app_data: Option<PathBuf>,
+    ) {
         self.chrome_ext.set_home_dir(home_dir);
+        self.chrome_ext.set_local_app_data_dir(local_app_data);
         self.chrome_ext.set_host_enabled(true);
         let _ = self.chrome_ext.remember_runtime();
 
@@ -550,6 +565,331 @@ impl OllieEngine {
             status: status.clone(),
         });
         Ok(status)
+    }
+
+    /// Run a comprehensive read-only installation and health check of the Ollie Chrome Extension:
+    /// bundled extension files, Native Messaging Host registration, Chromium profile installation,
+    /// local bridge server state, and live CDP round-trip probe.
+    pub async fn check_chrome_extension(&self) -> OllieResult<ChromeExtensionCheckReport> {
+        let home_dir = self.chrome_ext.home_dir().or_else(dirs::home_dir);
+        let local_app_data = self
+            .chrome_ext
+            .local_app_data_dir()
+            .or_else(default_local_app_data_dir);
+        self.check_chrome_extension_with_dirs(home_dir.as_deref(), local_app_data.as_deref())
+            .await
+    }
+
+    /// Parameterized variant of [`Self::check_chrome_extension`] for hermetic testing without
+    /// touching the user's real `$HOME` or `%LOCALAPPDATA%`.
+    pub async fn check_chrome_extension_with_dirs(
+        &self,
+        home_dir: Option<&Path>,
+        local_app_data: Option<&Path>,
+    ) -> OllieResult<ChromeExtensionCheckReport> {
+        let settings = self.store.get_settings()?;
+        let expected_version = env!("CARGO_PKG_VERSION").to_string();
+        let extension_dir_path = self.paths.browser_extension_dir();
+        let extension_dir = extension_dir_path.to_string_lossy().into_owned();
+        let current_exe = std::env::current_exe().ok();
+
+        // Probe live Chrome Extension session first (3s bounded round-trip).
+        let active_extension = {
+            let session = self.chrome.lock();
+            match &*session {
+                ChromeSession::Connected(active)
+                    if active.source == ChromeConnectionSource::Extension =>
+                {
+                    Some((active.client.clone(), active.extension_version.clone()))
+                }
+                _ => None,
+            }
+        };
+
+        let (live_connected, ping_ms, open_tab_count, session_ext_version, live_probe_error) =
+            if let Some((client, ext_version)) = active_extension {
+                let start = Instant::now();
+                match tokio::time::timeout(Duration::from_secs(3), fetch_page_tabs(&client, None))
+                    .await
+                {
+                    Ok(Ok(tabs)) => {
+                        let elapsed_ms =
+                            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        (true, Some(elapsed_ms), Some(tabs.len()), ext_version, None)
+                    }
+                    Ok(Err(err)) => (
+                        false,
+                        None,
+                        None,
+                        ext_version,
+                        Some(format!("Extension session probe failed: {err}")),
+                    ),
+                    Err(_) => (
+                        false,
+                        None,
+                        None,
+                        ext_version,
+                        Some("Extension session probe timed out after 3s".to_string()),
+                    ),
+                }
+            } else {
+                (false, None, None, None, None)
+            };
+
+        // 1. extension_files
+        let (item_extension_files, _bundle_version) =
+            inspect_bundled_extension_files(&extension_dir_path, &expected_version);
+
+        // 2. native_host
+        let native_inspection =
+            inspect_native_messaging_registrations(home_dir, current_exe.as_deref());
+        let item_native_host = ChromeExtensionCheckItem {
+            id: "native_host".to_string(),
+            status: native_inspection.status,
+            code: native_inspection.code,
+            detail: native_inspection.detail,
+        };
+
+        // 3. browser_install
+        let installations = inspect_chromium_installations(
+            home_dir,
+            local_app_data,
+            &settings.browser_use.custom_extension_ids,
+        );
+        let enabled_matched: Vec<_> = installations
+            .iter()
+            .filter(|rec| rec.allowed_origin_matched && rec.enabled)
+            .collect();
+        let disabled_matched: Vec<_> = installations
+            .iter()
+            .filter(|rec| rec.allowed_origin_matched && !rec.enabled)
+            .collect();
+        let unregistered: Vec<_> = installations
+            .iter()
+            .filter(|rec| !rec.allowed_origin_matched)
+            .collect();
+
+        let (installed_in_browser, item_browser_install) = if !enabled_matched.is_empty() {
+            let summary = enabled_matched
+                .iter()
+                .map(|r| format!("{} ({})", r.browser_name, r.profile_name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                true,
+                ChromeExtensionCheckItem {
+                    id: "browser_install".to_string(),
+                    status: ChromeExtensionCheckLevel::Ok,
+                    code: "installed_enabled".to_string(),
+                    detail: format!("Installed and enabled in {summary}"),
+                },
+            )
+        } else if live_connected {
+            (
+                true,
+                ChromeExtensionCheckItem {
+                    id: "browser_install".to_string(),
+                    status: ChromeExtensionCheckLevel::Ok,
+                    code: "installed_enabled".to_string(),
+                    detail: "Verified via active extension connection".to_string(),
+                },
+            )
+        } else if !disabled_matched.is_empty() {
+            let summary = disabled_matched
+                .iter()
+                .map(|r| {
+                    if r.disable_reasons.is_empty() {
+                        format!("{} ({})", r.browser_name, r.profile_name)
+                    } else {
+                        format!(
+                            "{} ({}: {})",
+                            r.browser_name,
+                            r.profile_name,
+                            r.disable_reasons.join(", ")
+                        )
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                true,
+                ChromeExtensionCheckItem {
+                    id: "browser_install".to_string(),
+                    status: ChromeExtensionCheckLevel::Warn,
+                    code: "installed_disabled".to_string(),
+                    detail: format!("Extension is installed but disabled in {summary}"),
+                },
+            )
+        } else if !unregistered.is_empty() {
+            let summary = unregistered
+                .iter()
+                .map(|r| format!("{} ({}, ID {})", r.browser_name, r.profile_name, r.extension_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                true,
+                ChromeExtensionCheckItem {
+                    id: "browser_install".to_string(),
+                    status: ChromeExtensionCheckLevel::Warn,
+                    code: "unregistered_id".to_string(),
+                    detail: format!("Detected Ollie extension with unregistered ID in {summary}"),
+                },
+            )
+        } else {
+            (
+                false,
+                ChromeExtensionCheckItem {
+                    id: "browser_install".to_string(),
+                    status: ChromeExtensionCheckLevel::Error,
+                    code: "not_installed".to_string(),
+                    detail: format!(
+                        "Ollie Chrome Extension ({BUILTIN_EXTENSION_ID}) was not found in local Chromium profiles"
+                    ),
+                },
+            )
+        };
+
+        // 4. bridge_server
+        let bridge_enabled =
+            settings.browser_use.enabled && settings.browser_use.extension_enabled;
+        let paused = self.chrome_ext.is_paused();
+        let listener_running = self.chrome_ext.is_server_running();
+        let descriptor_valid = has_valid_bridge_descriptor(&self.paths);
+
+        let item_bridge_server = if !bridge_enabled {
+            ChromeExtensionCheckItem {
+                id: "bridge_server".to_string(),
+                status: ChromeExtensionCheckLevel::Warn,
+                code: "disabled_in_settings".to_string(),
+                detail: "Chrome extension bridge is disabled in Browser-Use settings".to_string(),
+            }
+        } else if paused {
+            ChromeExtensionCheckItem {
+                id: "bridge_server".to_string(),
+                status: ChromeExtensionCheckLevel::Warn,
+                code: "paused".to_string(),
+                detail: "Extension auto-connect is manually paused".to_string(),
+            }
+        } else if listener_running && descriptor_valid {
+            ChromeExtensionCheckItem {
+                id: "bridge_server".to_string(),
+                status: ChromeExtensionCheckLevel::Ok,
+                code: "listening".to_string(),
+                detail: "Local extension bridge listener is active".to_string(),
+            }
+        } else {
+            let detail = if !listener_running {
+                "Local extension bridge listener is not running".to_string()
+            } else {
+                format!(
+                    "Missing or invalid extension bridge descriptor at {}",
+                    self.paths.browser_extension_bridge_path().display()
+                )
+            };
+            ChromeExtensionCheckItem {
+                id: "bridge_server".to_string(),
+                status: ChromeExtensionCheckLevel::Error,
+                code: "not_listening".to_string(),
+                detail,
+            }
+        };
+
+        // 5. live_connection
+        let item_live_connection = if live_connected {
+            let latency = ping_ms.unwrap_or(0);
+            let tabs = open_tab_count.unwrap_or(0);
+            ChromeExtensionCheckItem {
+                id: "live_connection".to_string(),
+                status: ChromeExtensionCheckLevel::Ok,
+                code: "connected".to_string(),
+                detail: format!("Connected ({latency} ms, {tabs} open tabs)"),
+            }
+        } else if let Some(err_detail) = live_probe_error {
+            ChromeExtensionCheckItem {
+                id: "live_connection".to_string(),
+                status: ChromeExtensionCheckLevel::Error,
+                code: "disconnected".to_string(),
+                detail: err_detail,
+            }
+        } else if paused {
+            ChromeExtensionCheckItem {
+                id: "live_connection".to_string(),
+                status: ChromeExtensionCheckLevel::Warn,
+                code: "paused".to_string(),
+                detail: "Extension auto-connect is paused".to_string(),
+            }
+        } else if !enabled_matched.is_empty() {
+            ChromeExtensionCheckItem {
+                id: "live_connection".to_string(),
+                status: ChromeExtensionCheckLevel::Warn,
+                code: "installed_not_connected".to_string(),
+                detail: "Extension is installed and enabled in browser, waiting for connection"
+                    .to_string(),
+            }
+        } else {
+            ChromeExtensionCheckItem {
+                id: "live_connection".to_string(),
+                status: ChromeExtensionCheckLevel::Warn,
+                code: "disconnected".to_string(),
+                detail: if !bridge_enabled {
+                    "Extension bridge is disabled in settings".to_string()
+                } else {
+                    "Chrome extension is not connected".to_string()
+                },
+            }
+        };
+
+        let items = vec![
+            item_extension_files,
+            item_native_host,
+            item_browser_install,
+            item_bridge_server,
+            item_live_connection,
+        ];
+
+        let overall_status = if items
+            .iter()
+            .any(|item| item.status == ChromeExtensionCheckLevel::Error)
+        {
+            ChromeExtensionCheckLevel::Error
+        } else if items
+            .iter()
+            .any(|item| item.status == ChromeExtensionCheckLevel::Warn)
+        {
+            ChromeExtensionCheckLevel::Warn
+        } else {
+            ChromeExtensionCheckLevel::Ok
+        };
+        let ready = live_connected && overall_status == ChromeExtensionCheckLevel::Ok;
+
+        let extension_version = if live_connected {
+            session_ext_version
+        } else {
+            None
+        }
+        .or_else(|| {
+            enabled_matched
+                .iter()
+                .find_map(|r| r.version.clone())
+                .or_else(|| installations.iter().find_map(|r| r.version.clone()))
+        });
+
+        Ok(ChromeExtensionCheckReport {
+            overall_status,
+            ready,
+            installed_in_browser,
+            live_connected,
+            extension_version,
+            expected_version,
+            builtin_extension_id: BUILTIN_EXTENSION_ID.to_string(),
+            extension_dir,
+            registered_browsers: native_inspection.registered_browsers,
+            installations,
+            ping_ms,
+            open_tab_count,
+            checked_at: now_rfc3339(),
+            items,
+        })
     }
 
     pub async fn connect_current_chrome(&self) -> OllieResult<CurrentChromeStatus> {

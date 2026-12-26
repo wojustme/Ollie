@@ -14,7 +14,10 @@ use crate::OllieEngine;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
 use ollie_browser::CdpClient;
-use ollie_core::{OllieError, OlliePaths, OllieResult};
+use ollie_core::{
+    ChromeExtensionCheckItem, ChromeExtensionCheckLevel, ChromeExtensionInstallRecord, OllieError,
+    OlliePaths, OllieResult,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -306,42 +309,55 @@ fn prune_stale_entries(
 // Native Messaging Host Registration (macOS, Windows 11, Linux)
 // =============================================================================
 
-const MACOS_CHROMIUM_APP_SUPPORT_DIRS: &[&str] = &[
-    "Google/Chrome",
-    "Google/Chrome Beta",
-    "Google/Chrome Canary",
-    "Chromium",
-    "Microsoft Edge",
-    "BraveSoftware/Brave-Browser",
-    "Arc/User Data",
+const MAX_CHROMIUM_PREFS_BYTES: u64 = 64 * 1024 * 1024;
+
+const MACOS_CHROMIUM_BROWSERS: &[(&str, &str)] = &[
+    ("Google Chrome", "Google/Chrome"),
+    ("Google Chrome Beta", "Google/Chrome Beta"),
+    ("Google Chrome Canary", "Google/Chrome Canary"),
+    ("Chromium", "Chromium"),
+    ("Microsoft Edge", "Microsoft Edge"),
+    ("Brave", "BraveSoftware/Brave-Browser"),
+    ("Arc", "Arc/User Data"),
 ];
 
-const LINUX_CHROMIUM_CONFIG_DIRS: &[&str] = &[
-    ".config/google-chrome",
-    ".config/google-chrome-beta",
-    ".config/google-chrome-unstable",
-    ".config/chromium",
-    ".config/microsoft-edge",
-    ".config/BraveSoftware/Brave-Browser",
+const WINDOWS_CHROMIUM_USER_DATA_DIRS: &[(&str, &str)] = &[
+    ("Google Chrome", "Google/Chrome/User Data"),
+    ("Microsoft Edge", "Microsoft/Edge/User Data"),
+    ("Brave", "BraveSoftware/Brave-Browser/User Data"),
+    ("Chromium", "Chromium/User Data"),
 ];
 
-const WINDOWS_VENDOR_KEY_SPECS: &[(&str, &str, bool)] = &[
+const LINUX_CHROMIUM_BROWSERS: &[(&str, &str)] = &[
+    ("Google Chrome", ".config/google-chrome"),
+    ("Google Chrome Beta", ".config/google-chrome-beta"),
+    ("Google Chrome Unstable", ".config/google-chrome-unstable"),
+    ("Chromium", ".config/chromium"),
+    ("Microsoft Edge", ".config/microsoft-edge"),
+    ("Brave", ".config/BraveSoftware/Brave-Browser"),
+];
+
+const WINDOWS_VENDOR_KEY_SPECS: &[(&str, &str, &str, bool)] = &[
     (
+        "Google Chrome",
         r"Software\Google\Chrome",
         r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.ollie.browser_bridge",
         true,
     ),
     (
+        "Microsoft Edge",
         r"Software\Microsoft\Edge",
         r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.ollie.browser_bridge",
         false,
     ),
     (
+        "Brave",
         r"Software\BraveSoftware\Brave-Browser",
         r"HKCU\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.ollie.browser_bridge",
         false,
     ),
     (
+        "Chromium",
         r"Software\Chromium",
         r"HKCU\Software\Chromium\NativeMessagingHosts\com.ollie.browser_bridge",
         false,
@@ -360,7 +376,7 @@ pub fn sync_macos_native_messaging_manifests(
     let app_support = home_dir.join("Library").join("Application Support");
     let mut written = Vec::new();
 
-    for rel in MACOS_CHROMIUM_APP_SUPPORT_DIRS {
+    for (_, rel) in MACOS_CHROMIUM_BROWSERS {
         let browser_parent = app_support.join(rel);
         if !browser_parent.is_dir() {
             continue;
@@ -385,7 +401,7 @@ pub fn sync_linux_native_messaging_manifests(
     let content = serde_json::to_vec_pretty(&manifest)?;
     let mut written = Vec::new();
 
-    for rel in LINUX_CHROMIUM_CONFIG_DIRS {
+    for (_, rel) in LINUX_CHROMIUM_BROWSERS {
         let browser_parent = home_dir.join(rel);
         if !browser_parent.is_dir() {
             continue;
@@ -427,8 +443,8 @@ pub fn windows_native_messaging_registry_targets(
         .collect();
     WINDOWS_VENDOR_KEY_SPECS
         .iter()
-        .filter(|(vendor, _, always)| *always || existing.contains(&vendor.to_ascii_lowercase()))
-        .map(|(_, reg_key, _)| *reg_key)
+        .filter(|(_, vendor, _, always)| *always || existing.contains(&vendor.to_ascii_lowercase()))
+        .map(|(_, _, reg_key, _)| *reg_key)
         .collect()
 }
 
@@ -439,7 +455,7 @@ fn register_windows_hkcu_manifests(manifest_path: &Path) -> OllieResult<usize> {
 
     let manifest_str = manifest_path.to_string_lossy().into_owned();
     let mut existing_vendors = Vec::new();
-    for (vendor, _, always) in WINDOWS_VENDOR_KEY_SPECS {
+    for (_, vendor, _, always) in WINDOWS_VENDOR_KEY_SPECS {
         if *always {
             continue;
         }
@@ -522,6 +538,788 @@ pub fn sync_native_messaging_manifests(
             sync_linux_native_messaging_manifests(home_dir, executable_path, custom_extension_ids)?;
         Ok(written.len())
     }
+}
+
+// =============================================================================
+// Read-Only Chrome Extension Health & Installation Inspectors
+// =============================================================================
+
+/// Derive the 32-character Chromium extension ID (`a`..=`p`) from a base64-encoded
+/// SPKI DER RSA public `"key"` string in `manifest.json`.
+pub fn derive_extension_id_from_key(key_b64: &str) -> Option<String> {
+    let cleaned: String = key_b64.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let spki_der = STANDARD.decode(cleaned.as_bytes()).ok()?;
+    let digest = Sha256::digest(&spki_der);
+    let mut derived = String::with_capacity(32);
+    for &byte in &digest[..16] {
+        derived.push((b'a' + (byte >> 4)) as char);
+        derived.push((b'a' + (byte & 0x0f)) as char);
+    }
+    Some(derived)
+}
+
+/// Verify `<OLLIE_HOME>/browser/chrome-extension/manifest.json` exists, has version equal
+/// to `expected_version`, and its `"key"` derives [`BUILTIN_EXTENSION_ID`].
+pub fn inspect_bundled_extension_files(
+    extension_dir: &Path,
+    expected_version: &str,
+) -> (ChromeExtensionCheckItem, Option<String>) {
+    let manifest_path = extension_dir.join("manifest.json");
+    let Some(manifest) = read_json_file_bounded(&manifest_path) else {
+        return (
+            ChromeExtensionCheckItem {
+                id: "extension_files".to_string(),
+                status: ChromeExtensionCheckLevel::Error,
+                code: "missing_or_outdated".to_string(),
+                detail: format!(
+                    "Missing or unreadable extension manifest at {}",
+                    manifest_path.display()
+                ),
+            },
+            None,
+        );
+    };
+
+    let version = manifest
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let derived_id = manifest
+        .get("key")
+        .and_then(Value::as_str)
+        .and_then(derive_extension_id_from_key);
+
+    if version.as_deref() != Some(expected_version) {
+        return (
+            ChromeExtensionCheckItem {
+                id: "extension_files".to_string(),
+                status: ChromeExtensionCheckLevel::Error,
+                code: "missing_or_outdated".to_string(),
+                detail: format!(
+                    "Extension version mismatch (found {}, expected {})",
+                    version.as_deref().unwrap_or("missing"),
+                    expected_version
+                ),
+            },
+            version,
+        );
+    }
+
+    if derived_id.as_deref() != Some(BUILTIN_EXTENSION_ID) {
+        return (
+            ChromeExtensionCheckItem {
+                id: "extension_files".to_string(),
+                status: ChromeExtensionCheckLevel::Error,
+                code: "missing_or_outdated".to_string(),
+                detail: format!(
+                    "Extension manifest key does not match built-in ID {BUILTIN_EXTENSION_ID}"
+                ),
+            },
+            version,
+        );
+    }
+
+    (
+        ChromeExtensionCheckItem {
+            id: "extension_files".to_string(),
+            status: ChromeExtensionCheckLevel::Ok,
+            code: "ready".to_string(),
+            detail: format!("v{expected_version} ready at {}", extension_dir.display()),
+        },
+        version,
+    )
+}
+
+/// Summary of read-only Native Messaging Host manifest inspection across installed browsers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeMessagingInspection {
+    pub status: ChromeExtensionCheckLevel,
+    pub code: String,
+    pub detail: String,
+    pub registered_browsers: Vec<String>,
+    pub mismatched_browsers: Vec<String>,
+}
+
+/// Inspect macOS Chromium Native Messaging Host manifests under `home_dir`.
+pub fn inspect_macos_native_messaging_registrations(
+    home_dir: &Path,
+    expected_exe: Option<&Path>,
+) -> NativeMessagingInspection {
+    let app_support = home_dir.join("Library").join("Application Support");
+    let entries: Vec<(&str, PathBuf)> = MACOS_CHROMIUM_BROWSERS
+        .iter()
+        .filter_map(|(browser_name, rel)| {
+            let parent = app_support.join(rel);
+            if !parent.is_dir() {
+                return None;
+            }
+            Some((
+                *browser_name,
+                parent
+                    .join("NativeMessagingHosts")
+                    .join(format!("{NATIVE_MESSAGING_HOST_NAME}.json")),
+            ))
+        })
+        .collect();
+    inspect_native_messaging_manifest_entries(&entries, expected_exe)
+}
+
+/// Inspect Linux Chromium Native Messaging Host manifests under `home_dir`.
+pub fn inspect_linux_native_messaging_registrations(
+    home_dir: &Path,
+    expected_exe: Option<&Path>,
+) -> NativeMessagingInspection {
+    let entries: Vec<(&str, PathBuf)> = LINUX_CHROMIUM_BROWSERS
+        .iter()
+        .filter_map(|(browser_name, rel)| {
+            let parent = home_dir.join(rel);
+            if !parent.is_dir() {
+                return None;
+            }
+            Some((
+                *browser_name,
+                parent
+                    .join("NativeMessagingHosts")
+                    .join(format!("{NATIVE_MESSAGING_HOST_NAME}.json")),
+            ))
+        })
+        .collect();
+    inspect_native_messaging_manifest_entries(&entries, expected_exe)
+}
+
+/// Inspect explicit `(browser_name, manifest_path)` Native Messaging Host manifest entries
+/// (used directly on Windows after querying HKCU registry values and in cross-platform tests).
+pub fn inspect_windows_native_messaging_manifest_paths(
+    entries: &[(&str, PathBuf)],
+    expected_exe: Option<&Path>,
+) -> NativeMessagingInspection {
+    inspect_native_messaging_manifest_entries(entries, expected_exe)
+}
+
+/// Parse the `REG_SZ` default value path from `reg.exe query <key> /ve` output (locale-agnostic).
+pub fn parse_windows_reg_query_default_sz(stdout: &str) -> Option<PathBuf> {
+    for line in stdout.lines() {
+        if let Some((_, rhs)) = line.split_once("REG_SZ") {
+            let value = rhs.trim();
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn query_windows_native_messaging_manifest_entries() -> Vec<(&'static str, PathBuf)> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut entries = Vec::new();
+    for (browser_name, _, reg_key, _) in WINDOWS_VENDOR_KEY_SPECS {
+        let Ok(output) = Command::new("reg.exe")
+            .args(["query", reg_key, "/ve"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(manifest_path) = parse_windows_reg_query_default_sz(&stdout) {
+            entries.push((*browser_name, manifest_path));
+        }
+    }
+    entries
+}
+
+/// Inspect Native Messaging Host registrations for the current OS without mutating files.
+pub fn inspect_native_messaging_registrations(
+    home_dir: Option<&Path>,
+    expected_exe: Option<&Path>,
+) -> NativeMessagingInspection {
+    #[cfg(target_os = "macos")]
+    {
+        match home_dir {
+            Some(home) => inspect_macos_native_messaging_registrations(home, expected_exe),
+            None => inspect_native_messaging_manifest_entries(&[], expected_exe),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = home_dir;
+        let entries = query_windows_native_messaging_manifest_entries();
+        inspect_windows_native_messaging_manifest_paths(&entries, expected_exe)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        match home_dir {
+            Some(home) => inspect_linux_native_messaging_registrations(home, expected_exe),
+            None => inspect_native_messaging_manifest_entries(&[], expected_exe),
+        }
+    }
+}
+
+fn inspect_native_messaging_manifest_entries(
+    entries: &[(&str, PathBuf)],
+    expected_exe: Option<&Path>,
+) -> NativeMessagingInspection {
+    let expected_origin = format!(
+        "chrome-extension://{}/",
+        BUILTIN_EXTENSION_ID.to_ascii_lowercase()
+    );
+    let mut registered_browsers = Vec::new();
+    let mut mismatched_browsers = Vec::new();
+    let mut mismatched_details = Vec::new();
+    let mut invalid_browsers = Vec::new();
+
+    for (browser_name, manifest_path) in entries {
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let parsed = fs::read_to_string(manifest_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<NativeMessagingManifest>(&raw).ok());
+        let Some(manifest) = parsed else {
+            invalid_browsers.push(format!("{browser_name} (invalid JSON)"));
+            continue;
+        };
+        let origin_matched = manifest
+            .allowed_origins
+            .iter()
+            .any(|origin| origin.trim().eq_ignore_ascii_case(&expected_origin));
+        if manifest.name != NATIVE_MESSAGING_HOST_NAME
+            || manifest.host_type != "stdio"
+            || !origin_matched
+        {
+            invalid_browsers.push(format!("{browser_name} (invalid manifest or origin)"));
+            continue;
+        }
+
+        let manifest_exe = manifest.path.trim();
+        let path_ok = if manifest_exe.is_empty() {
+            false
+        } else if let Some(exe) = expected_exe {
+            paths_match(Path::new(manifest_exe), exe)
+        } else {
+            Path::new(manifest_exe).is_file()
+        };
+
+        if path_ok {
+            registered_browsers.push((*browser_name).to_string());
+        } else {
+            mismatched_browsers.push((*browser_name).to_string());
+            mismatched_details.push(format!("{browser_name} -> {manifest_exe}"));
+        }
+    }
+
+    if !mismatched_browsers.is_empty() {
+        let expected_desc = expected_exe
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "current executable".to_string());
+        let detail = if registered_browsers.is_empty() {
+            format!(
+                "Native host path mismatch ({}); expected {}",
+                mismatched_details.join(", "),
+                expected_desc
+            )
+        } else {
+            format!(
+                "Registered for {}; path mismatch in {} (expected {})",
+                registered_browsers.join(", "),
+                mismatched_details.join(", "),
+                expected_desc
+            )
+        };
+        return NativeMessagingInspection {
+            status: ChromeExtensionCheckLevel::Warn,
+            code: "path_mismatch".to_string(),
+            detail,
+            registered_browsers,
+            mismatched_browsers,
+        };
+    }
+
+    if !registered_browsers.is_empty() {
+        return NativeMessagingInspection {
+            status: ChromeExtensionCheckLevel::Ok,
+            code: "registered".to_string(),
+            detail: format!("Registered for {}", registered_browsers.join(", ")),
+            registered_browsers,
+            mismatched_browsers,
+        };
+    }
+
+    let detail = if !invalid_browsers.is_empty() {
+        format!(
+            "No valid {NATIVE_MESSAGING_HOST_NAME}.json manifest found ({})",
+            invalid_browsers.join(", ")
+        )
+    } else {
+        format!("No {NATIVE_MESSAGING_HOST_NAME}.json manifest found for installed browsers")
+    };
+    NativeMessagingInspection {
+        status: ChromeExtensionCheckLevel::Error,
+        code: "not_registered".to_string(),
+        detail,
+        registered_browsers,
+        mismatched_browsers,
+    }
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+        {
+            return true;
+        }
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read-only scan of Chromium-family browser profiles on macOS under `home_dir`.
+pub fn inspect_macos_chromium_installations(
+    home_dir: &Path,
+    custom_extension_ids: &[String],
+) -> Vec<ChromeExtensionInstallRecord> {
+    let app_support = home_dir.join("Library").join("Application Support");
+    let roots: Vec<(&str, PathBuf)> = MACOS_CHROMIUM_BROWSERS
+        .iter()
+        .map(|(name, rel)| (*name, app_support.join(rel)))
+        .collect();
+    let allowed_ids = collect_allowed_extension_ids(custom_extension_ids);
+    inspect_chromium_browser_roots(&roots, &allowed_ids)
+}
+
+/// Read-only scan of Chromium-family browser profiles on Windows under `local_app_data`.
+pub fn inspect_windows_chromium_installations(
+    local_app_data: &Path,
+    custom_extension_ids: &[String],
+) -> Vec<ChromeExtensionInstallRecord> {
+    let roots: Vec<(&str, PathBuf)> = WINDOWS_CHROMIUM_USER_DATA_DIRS
+        .iter()
+        .map(|(name, rel)| (*name, local_app_data.join(rel)))
+        .collect();
+    let allowed_ids = collect_allowed_extension_ids(custom_extension_ids);
+    inspect_chromium_browser_roots(&roots, &allowed_ids)
+}
+
+/// Read-only scan of Chromium-family browser profiles on Linux under `home_dir`.
+pub fn inspect_linux_chromium_installations(
+    home_dir: &Path,
+    custom_extension_ids: &[String],
+) -> Vec<ChromeExtensionInstallRecord> {
+    let roots: Vec<(&str, PathBuf)> = LINUX_CHROMIUM_BROWSERS
+        .iter()
+        .map(|(name, rel)| (*name, home_dir.join(rel)))
+        .collect();
+    let allowed_ids = collect_allowed_extension_ids(custom_extension_ids);
+    inspect_chromium_browser_roots(&roots, &allowed_ids)
+}
+
+/// Read-only scan of Chromium-family browser profiles for the current OS, parameterized by
+/// `home_dir` and `local_app_data` so unit tests stay completely hermetic.
+pub fn inspect_chromium_installations(
+    home_dir: Option<&Path>,
+    local_app_data: Option<&Path>,
+    custom_extension_ids: &[String],
+) -> Vec<ChromeExtensionInstallRecord> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = local_app_data;
+        home_dir
+            .map(|home| inspect_macos_chromium_installations(home, custom_extension_ids))
+            .unwrap_or_default()
+    }
+    #[cfg(windows)]
+    {
+        let _ = home_dir;
+        local_app_data
+            .map(|local| inspect_windows_chromium_installations(local, custom_extension_ids))
+            .unwrap_or_default()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = local_app_data;
+        home_dir
+            .map(|home| inspect_linux_chromium_installations(home, custom_extension_ids))
+            .unwrap_or_default()
+    }
+}
+
+fn collect_allowed_extension_ids(custom_extension_ids: &[String]) -> BTreeSet<String> {
+    let mut allowed = BTreeSet::new();
+    let builtin = BUILTIN_EXTENSION_ID.to_ascii_lowercase();
+    if is_valid_extension_id(&builtin) {
+        allowed.insert(builtin);
+    }
+    for raw in custom_extension_ids {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if is_valid_extension_id(&normalized) {
+            allowed.insert(normalized);
+        }
+    }
+    allowed
+}
+
+fn inspect_chromium_browser_roots(
+    roots: &[(&str, PathBuf)],
+    allowed_ids: &BTreeSet<String>,
+) -> Vec<ChromeExtensionInstallRecord> {
+    let mut records = Vec::new();
+    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    for (browser_name, browser_root) in roots {
+        if !browser_root.is_dir() {
+            continue;
+        }
+        for (profile_name, profile_dir) in discover_chromium_profile_dirs(browser_root) {
+            for prefs_file in ["Secure Preferences", "Preferences"] {
+                let prefs_path = profile_dir.join(prefs_file);
+                let Some(prefs_json) = read_json_file_bounded(&prefs_path) else {
+                    continue;
+                };
+                let Some(settings_map) = prefs_json
+                    .get("extensions")
+                    .and_then(|ext| ext.get("settings"))
+                    .and_then(Value::as_object)
+                else {
+                    continue;
+                };
+
+                let mut ext_ids: Vec<&String> = settings_map.keys().collect();
+                ext_ids.sort();
+                for ext_id in ext_ids {
+                    let Some(entry) = settings_map.get(ext_id) else {
+                        continue;
+                    };
+                    if !entry.is_object() {
+                        continue;
+                    }
+                    let ext_id_lower = ext_id.trim().to_ascii_lowercase();
+                    if ext_id_lower.is_empty() {
+                        continue;
+                    }
+                    let allowed_origin_matched = allowed_ids.contains(&ext_id_lower);
+                    let install_path = entry
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+
+                    if !allowed_origin_matched
+                        && !is_ollie_unregistered_extension(entry, install_path.as_deref())
+                    {
+                        continue;
+                    }
+
+                    let dedupe_key = (
+                        (*browser_name).to_string(),
+                        profile_name.clone(),
+                        ext_id_lower.clone(),
+                    );
+                    if !seen.insert(dedupe_key) {
+                        continue;
+                    }
+
+                    let disable_reasons = extract_disable_reasons(entry);
+                    let enabled = entry.get("state").and_then(Value::as_i64) != Some(0)
+                        && disable_reasons.is_empty();
+                    let unpacked = entry.get("location").and_then(Value::as_i64) == Some(4);
+                    let version =
+                        extract_extension_version(entry, &profile_dir, install_path.as_deref());
+
+                    records.push(ChromeExtensionInstallRecord {
+                        browser_name: (*browser_name).to_string(),
+                        profile_name: profile_name.clone(),
+                        extension_id: ext_id_lower,
+                        enabled,
+                        unpacked,
+                        allowed_origin_matched,
+                        version,
+                        install_path,
+                        disable_reasons,
+                    });
+                }
+            }
+        }
+    }
+
+    records
+}
+
+fn discover_chromium_profile_dirs(browser_root: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(browser_root) else {
+        return Vec::new();
+    };
+    let mut profiles = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
+            continue;
+        };
+        let has_prefs =
+            path.join("Secure Preferences").is_file() || path.join("Preferences").is_file();
+        if has_prefs {
+            profiles.push((name, path));
+        }
+    }
+    profiles.sort_by(|(a, _), (b, _)| {
+        let rank = |name: &str| {
+            if name == "Default" {
+                0u8
+            } else if name.starts_with("Profile ") {
+                1u8
+            } else {
+                2u8
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+    });
+    profiles
+}
+
+fn read_json_file_bounded(path: &Path) -> Option<Value> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CHROMIUM_PREFS_BYTES {
+        return None;
+    }
+    let content = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+fn is_ollie_unregistered_extension(entry: &Value, install_path: Option<&str>) -> bool {
+    if let Some(path) = install_path {
+        let normalized = path
+            .trim()
+            .trim_end_matches(['/', '\\'])
+            .to_ascii_lowercase();
+        if normalized.ends_with("chrome-extension") || normalized.ends_with("ollie-chrome") {
+            return true;
+        }
+    }
+
+    if let Some(manifest) = entry.get("manifest") {
+        if let Some(name) = manifest.get("name").and_then(Value::as_str) {
+            if name.contains("Ollie 浏览器桥接") || contains_ollie_word(name) {
+                return true;
+            }
+            if name == "__MSG_extName__"
+                && manifest
+                    .get("short_name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("ollie"))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn contains_ollie_word(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = b"ollie";
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    for start in 0..=bytes.len() - needle.len() {
+        let slice = &bytes[start..start + needle.len()];
+        if slice.eq_ignore_ascii_case(needle) {
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let right_idx = start + needle.len();
+            let right_ok = right_idx == bytes.len() || !bytes[right_idx].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_disable_reasons(entry: &Value) -> Vec<String> {
+    let Some(raw) = entry.get("disable_reasons") else {
+        return Vec::new();
+    };
+    match raw {
+        Value::Null => Vec::new(),
+        Value::Number(num) => {
+            if num.as_i64() == Some(0) || num.as_u64() == Some(0) {
+                Vec::new()
+            } else if let Some(mask) = num.as_u64() {
+                decode_disable_reason_bitmask(mask)
+            } else {
+                vec![format!("reason_{num}")]
+            }
+        }
+        Value::Array(items) => {
+            let mut reasons = Vec::new();
+            for item in items {
+                match item {
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            reasons.push(trimmed.to_string());
+                        }
+                    }
+                    Value::Number(num) => {
+                        if let Some(code) = num.as_u64() {
+                            reasons.push(disable_reason_label(code));
+                        } else {
+                            reasons.push(format!("reason_{num}"));
+                        }
+                    }
+                    Value::Null => {}
+                    other => reasons.push(other.to_string()),
+                }
+            }
+            reasons
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_string()]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+const KNOWN_DISABLE_REASON_BITS: &[(u64, &str)] = &[
+    (1, "user_action"),
+    (2, "permissions_increase"),
+    (4, "reload"),
+    (8, "unsupported_requirement"),
+    (16, "sideload_wipeout"),
+    (32, "unknown_from_sync"),
+    (64, "not_verified"),
+    (128, "greylist"),
+    (256, "corrupted"),
+    (512, "remote_install"),
+    (2048, "external_extension"),
+    (4096, "update_required_by_policy"),
+    (8192, "custodian_approval_required"),
+    (16384, "blocked_by_policy"),
+    (65536, "reinstall"),
+    (131072, "not_allowlisted"),
+    (262144, "not_ash_keeplisted"),
+    (524288, "published_in_store_required_by_policy"),
+    (1048576, "unsupported_manifest_version"),
+    (2097152, "unsupported_developer_extension"),
+];
+
+fn disable_reason_label(code: u64) -> String {
+    for &(bit, label) in KNOWN_DISABLE_REASON_BITS {
+        if code == bit {
+            return label.to_string();
+        }
+    }
+    format!("reason_{code}")
+}
+
+fn decode_disable_reason_bitmask(mut mask: u64) -> Vec<String> {
+    let mut reasons = Vec::new();
+    for &(bit, label) in KNOWN_DISABLE_REASON_BITS {
+        if (mask & bit) != 0 {
+            reasons.push(label.to_string());
+            mask &= !bit;
+        }
+    }
+    if mask != 0 {
+        reasons.push(format!("bitmask_0x{mask:x}"));
+    }
+    reasons
+}
+
+fn extract_extension_version(
+    entry: &Value,
+    profile_dir: &Path,
+    install_path: Option<&str>,
+) -> Option<String> {
+    if let Some(v) = entry
+        .get("manifest")
+        .and_then(|m| m.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(v.to_string());
+    }
+
+    if let Some(v) = entry
+        .get("service_worker_registration_info")
+        .and_then(|sw| sw.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(v.to_string());
+    }
+
+    let raw_path = install_path?;
+    let direct_manifest = Path::new(raw_path).join("manifest.json");
+    let manifest_path = if direct_manifest.is_file() {
+        Some(direct_manifest)
+    } else if !Path::new(raw_path).is_absolute() {
+        let rel_manifest = profile_dir
+            .join("Extensions")
+            .join(raw_path)
+            .join("manifest.json");
+        rel_manifest.is_file().then_some(rel_manifest)
+    } else {
+        None
+    }?;
+
+    read_json_file_bounded(&manifest_path)?
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub(crate) fn has_valid_bridge_descriptor(paths: &OlliePaths) -> bool {
+    let descriptor_path = paths.browser_extension_bridge_path();
+    fs::read_to_string(&descriptor_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ExtensionBridgeDescriptor>(&raw).ok())
+        .is_some_and(|d| !d.address.trim().is_empty() && !d.auth_token.trim().is_empty())
+}
+
+pub(crate) fn default_local_app_data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::data_local_dir)
 }
 
 fn write_if_changed_atomic(path: &Path, content: &[u8], owner_only: bool) -> OllieResult<()> {
@@ -1306,6 +2104,7 @@ pub(crate) struct ChromeExtensionRuntime {
     runtime: Mutex<Option<tokio::runtime::Handle>>,
     server: Mutex<Option<ExtensionBridgeServer>>,
     home_dir: Mutex<Option<PathBuf>>,
+    local_app_data_dir: Mutex<Option<PathBuf>>,
     host_enabled: AtomicBool,
     native_host_installed: AtomicBool,
     paused: AtomicBool,
@@ -1318,6 +2117,7 @@ impl Default for ChromeExtensionRuntime {
             runtime: Mutex::new(None),
             server: Mutex::new(None),
             home_dir: Mutex::new(None),
+            local_app_data_dir: Mutex::new(None),
             host_enabled: AtomicBool::new(false),
             native_host_installed: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -1350,6 +2150,14 @@ impl ChromeExtensionRuntime {
         self.home_dir.lock().clone()
     }
 
+    pub(crate) fn set_local_app_data_dir(&self, dir: Option<PathBuf>) {
+        *self.local_app_data_dir.lock() = dir;
+    }
+
+    pub(crate) fn local_app_data_dir(&self) -> Option<PathBuf> {
+        self.local_app_data_dir.lock().clone()
+    }
+
     pub(crate) fn set_host_enabled(&self, enabled: bool) {
         self.host_enabled.store(enabled, Ordering::SeqCst);
     }
@@ -1372,6 +2180,10 @@ impl ChromeExtensionRuntime {
 
     pub(crate) fn is_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_server_running(&self) -> bool {
+        self.server.lock().is_some()
     }
 
     pub(crate) fn ensure_server_running(&self, paths: &OlliePaths) -> io::Result<()> {
@@ -2310,6 +3122,607 @@ mod tests {
 
         engine.disconnect_current_chrome();
         assert!(matches!(pending.await, Err(OllieError::Cancelled(_))));
+        engine.shutdown().await;
+    }
+
+    #[test]
+    fn inspect_chromium_installations_parses_modern_chrome_preferences_and_unregistered_crx() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let unpacked_disk_dir = tmp.path().join("disk-unpacked/chrome-extension");
+        fs::create_dir_all(&unpacked_disk_dir).unwrap();
+        fs::write(
+            unpacked_disk_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Ollie Browser Bridge","version":"1.2.9"}"#,
+        )
+        .unwrap();
+
+        // 1. macOS layout: Default (modern Chrome Secure Preferences without "state"),
+        //    Profile 1 (disabled with array [1] + unregistered .crx by zh_CN name + unrelated Collie),
+        //    Profile 2 (disabled with legacy "state": 0 + disk manifest.json version fallback).
+        let chrome_root = fake_home.join("Library/Application Support/Google/Chrome");
+        let default_dir = chrome_root.join("Default");
+        let profile1_dir = chrome_root.join("Profile 1");
+        let profile2_dir = chrome_root.join("Profile 2");
+        fs::create_dir_all(&default_dir).unwrap();
+        fs::create_dir_all(&profile1_dir).unwrap();
+        fs::create_dir_all(&profile2_dir).unwrap();
+
+        let custom_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let unregistered_crx_id = "ffffffffffffffffffffffffffffffff";
+        let unregistered_unpacked_id = "gggggggggggggggggggggggggggggggg";
+        let unrelated_id = "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh";
+
+        // Default/Secure Preferences: modern Chrome omits "state" when enabled and sets "disable_reasons": [].
+        fs::write(
+            default_dir.join("Secure Preferences"),
+            json!({
+                "extensions": {
+                    "settings": {
+                        BUILTIN_EXTENSION_ID: {
+                            "disable_reasons": [],
+                            "location": 4,
+                            "path": "/Users/alice/.ollie/browser/chrome-extension",
+                            "service_worker_registration_info": {
+                                "version": "1.2.1"
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Default/Preferences has stale duplicate of BUILTIN_EXTENSION_ID (must be deduped in favor of Secure Preferences)
+        // plus a custom allowed extension ID present only in Preferences.
+        fs::write(
+            default_dir.join("Preferences"),
+            json!({
+                "extensions": {
+                    "settings": {
+                        BUILTIN_EXTENSION_ID: {
+                            "state": 0,
+                            "disable_reasons": [1],
+                            "location": 4,
+                            "service_worker_registration_info": { "version": "0.0.1" }
+                        },
+                        custom_id: {
+                            "state": 1,
+                            "disable_reasons": 0,
+                            "location": 4,
+                            "manifest": { "version": "1.3.0" }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Profile 1/Secure Preferences: disabled with [1], unregistered .crx (zh_CN name), and unrelated "Collie".
+        fs::write(
+            profile1_dir.join("Secure Preferences"),
+            json!({
+                "extensions": {
+                    "settings": {
+                        BUILTIN_EXTENSION_ID: {
+                            "disable_reasons": [1],
+                            "location": 4,
+                            "path": "/Users/alice/.ollie/browser/chrome-extension",
+                            "service_worker_registration_info": { "version": "1.2.1" }
+                        },
+                        unregistered_crx_id: {
+                            "disable_reasons": [64],
+                            "location": 1,
+                            "path": format!("{unregistered_crx_id}/1.2.0_0"),
+                            "manifest": {
+                                "name": "Ollie 浏览器桥接",
+                                "version": "1.2.0"
+                            }
+                        },
+                        unrelated_id: {
+                            "disable_reasons": [],
+                            "location": 1,
+                            "manifest": {
+                                "name": "Collie Companion Helper",
+                                "version": "2.0.0"
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Profile 2/Secure Preferences: disabled via "state": 0 and version read from disk manifest.json,
+        // plus unregistered unpacked install detected via path ending in `chrome-extension`.
+        fs::write(
+            profile2_dir.join("Secure Preferences"),
+            json!({
+                "extensions": {
+                    "settings": {
+                        BUILTIN_EXTENSION_ID: {
+                            "state": 0,
+                            "location": 4,
+                            "path": unpacked_disk_dir.to_string_lossy()
+                        },
+                        unregistered_unpacked_id: {
+                            "disable_reasons": [],
+                            "location": 4,
+                            "path": unpacked_disk_dir.to_string_lossy()
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mac_records =
+            inspect_macos_chromium_installations(&fake_home, &[custom_id.to_string()]);
+        assert_eq!(mac_records.len(), 6);
+        assert!(!mac_records.iter().any(|r| r.extension_id == unrelated_id));
+
+        // Verify Default builtin record came from Secure Preferences (enabled without "state", v1.2.1).
+        let default_builtin = mac_records
+            .iter()
+            .find(|r| r.profile_name == "Default" && r.extension_id == BUILTIN_EXTENSION_ID)
+            .expect("Default builtin record");
+        assert_eq!(default_builtin.browser_name, "Google Chrome");
+        assert!(default_builtin.enabled);
+        assert!(default_builtin.unpacked);
+        assert!(default_builtin.allowed_origin_matched);
+        assert_eq!(default_builtin.version.as_deref(), Some("1.2.1"));
+        assert!(default_builtin.disable_reasons.is_empty());
+
+        // Verify Default custom allowed ID from Preferences (state: 1, disable_reasons: 0).
+        let default_custom = mac_records
+            .iter()
+            .find(|r| r.profile_name == "Default" && r.extension_id == custom_id)
+            .expect("Default custom record");
+        assert!(default_custom.enabled);
+        assert!(default_custom.allowed_origin_matched);
+        assert_eq!(default_custom.version.as_deref(), Some("1.3.0"));
+
+        // Verify Profile 1 disabled with disable_reasons: [1].
+        let p1_builtin = mac_records
+            .iter()
+            .find(|r| r.profile_name == "Profile 1" && r.extension_id == BUILTIN_EXTENSION_ID)
+            .expect("Profile 1 builtin record");
+        assert!(!p1_builtin.enabled);
+        assert_eq!(p1_builtin.disable_reasons, vec!["user_action"]);
+
+        // Verify Profile 1 unregistered .crx detected by Chinese manifest name.
+        let p1_crx = mac_records
+            .iter()
+            .find(|r| r.profile_name == "Profile 1" && r.extension_id == unregistered_crx_id)
+            .expect("Profile 1 unregistered crx record");
+        assert!(!p1_crx.allowed_origin_matched);
+        assert!(!p1_crx.unpacked);
+        assert!(!p1_crx.enabled);
+        assert_eq!(p1_crx.version.as_deref(), Some("1.2.0"));
+        assert_eq!(p1_crx.disable_reasons, vec!["not_verified"]);
+
+        // Verify Profile 2 disabled with state: 0 and version read from disk manifest.json.
+        let p2_builtin = mac_records
+            .iter()
+            .find(|r| r.profile_name == "Profile 2" && r.extension_id == BUILTIN_EXTENSION_ID)
+            .expect("Profile 2 builtin record");
+        assert!(!p2_builtin.enabled);
+        assert_eq!(p2_builtin.version.as_deref(), Some("1.2.9"));
+
+        // Verify Profile 2 unregistered unpacked detected by path suffix + disk manifest version.
+        let p2_unreg = mac_records
+            .iter()
+            .find(|r| r.profile_name == "Profile 2" && r.extension_id == unregistered_unpacked_id)
+            .expect("Profile 2 unregistered unpacked record");
+        assert!(!p2_unreg.allowed_origin_matched);
+        assert!(p2_unreg.enabled);
+        assert!(p2_unreg.unpacked);
+        assert_eq!(p2_unreg.version.as_deref(), Some("1.2.9"));
+
+        // 2. Windows layout (%LOCALAPPDATA%/Microsoft/Edge/User Data/Default) with bitmask disable_reasons.
+        let fake_local = tmp.path().join("local-app-data");
+        let edge_default = fake_local.join("Microsoft/Edge/User Data/Default");
+        fs::create_dir_all(&edge_default).unwrap();
+        fs::write(
+            edge_default.join("Secure Preferences"),
+            json!({
+                "extensions": {
+                    "settings": {
+                        BUILTIN_EXTENSION_ID: {
+                            "disable_reasons": 1,
+                            "location": 4,
+                            "service_worker_registration_info": { "version": "1.2.1" }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let win_records = inspect_windows_chromium_installations(&fake_local, &[]);
+        assert_eq!(win_records.len(), 1);
+        assert_eq!(win_records[0].browser_name, "Microsoft Edge");
+        assert!(!win_records[0].enabled);
+        assert_eq!(win_records[0].disable_reasons, vec!["user_action"]);
+
+        // 3. Linux layout (~/.config/chromium/Default) with unregistered path ending in ollie-chrome.
+        let linux_default = fake_home.join(".config/chromium/Default");
+        fs::create_dir_all(&linux_default).unwrap();
+        fs::write(
+            linux_default.join("Preferences"),
+            json!({
+                "extensions": {
+                    "settings": {
+                        unregistered_unpacked_id: {
+                            "location": 4,
+                            "path": "/home/alice/Ollie/extensions/ollie-chrome",
+                            "manifest": { "name": "Ollie Browser Bridge", "version": "1.2.1" }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let linux_records = inspect_linux_chromium_installations(&fake_home, &[]);
+        assert_eq!(linux_records.len(), 1);
+        assert_eq!(linux_records[0].browser_name, "Chromium");
+        assert!(linux_records[0].enabled);
+        assert!(!linux_records[0].allowed_origin_matched);
+    }
+
+    #[test]
+    fn inspect_native_messaging_registrations_detects_registered_mismatch_and_missing() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let chrome_dir = fake_home.join("Library/Application Support/Google/Chrome");
+        fs::create_dir_all(&chrome_dir).unwrap();
+
+        let current_exe = Path::new("/Applications/Ollie.app/Contents/MacOS/ollie-desktop");
+        let old_exe = Path::new("/Users/alice/Downloads/Ollie.app/Contents/MacOS/ollie-desktop");
+
+        // 1. Not registered (no manifest file yet).
+        let missing = inspect_macos_native_messaging_registrations(&fake_home, Some(current_exe));
+        assert_eq!(missing.status, ChromeExtensionCheckLevel::Error);
+        assert_eq!(missing.code, "not_registered");
+        assert!(missing.registered_browsers.is_empty());
+
+        // 2. Registered with matching path & BUILTIN_EXTENSION_ID origin.
+        sync_macos_native_messaging_manifests(&fake_home, current_exe, &[]).unwrap();
+        let ok = inspect_macos_native_messaging_registrations(&fake_home, Some(current_exe));
+        assert_eq!(ok.status, ChromeExtensionCheckLevel::Ok);
+        assert_eq!(ok.code, "registered");
+        assert_eq!(ok.registered_browsers, vec!["Google Chrome"]);
+        assert!(ok.mismatched_browsers.is_empty());
+
+        // 3. Path mismatch (manifest points to old_exe while checking against current_exe).
+        sync_macos_native_messaging_manifests(&fake_home, old_exe, &[]).unwrap();
+        let mismatch = inspect_macos_native_messaging_registrations(&fake_home, Some(current_exe));
+        assert_eq!(mismatch.status, ChromeExtensionCheckLevel::Warn);
+        assert_eq!(mismatch.code, "path_mismatch");
+        assert!(mismatch.registered_browsers.is_empty());
+        assert_eq!(mismatch.mismatched_browsers, vec!["Google Chrome"]);
+
+        // 4. Invalid origin (manifest does not allow BUILTIN_EXTENSION_ID) -> not_registered.
+        let manifest_path = chrome_dir
+            .join("NativeMessagingHosts")
+            .join(format!("{NATIVE_MESSAGING_HOST_NAME}.json"));
+        fs::write(
+            &manifest_path,
+            json!({
+                "name": NATIVE_MESSAGING_HOST_NAME,
+                "description": "Ollie",
+                "path": current_exe.to_string_lossy(),
+                "type": "stdio",
+                "allowed_origins": ["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bad_origin =
+            inspect_macos_native_messaging_registrations(&fake_home, Some(current_exe));
+        assert_eq!(bad_origin.status, ChromeExtensionCheckLevel::Error);
+        assert_eq!(bad_origin.code, "not_registered");
+
+        // 5. Linux & Windows manifest helpers + locale-agnostic reg.exe REG_SZ parser.
+        let linux_chrome = fake_home.join(".config/google-chrome");
+        fs::create_dir_all(&linux_chrome).unwrap();
+        sync_linux_native_messaging_manifests(&fake_home, current_exe, &[]).unwrap();
+        let linux_ok = inspect_linux_native_messaging_registrations(&fake_home, Some(current_exe));
+        assert_eq!(linux_ok.status, ChromeExtensionCheckLevel::Ok);
+        assert_eq!(linux_ok.code, "registered");
+        assert_eq!(linux_ok.registered_browsers, vec!["Google Chrome"]);
+
+        let win_paths = OlliePaths::new(tmp.path().join("ollie-win"));
+        let win_exe = Path::new(r"C:\Program Files\Ollie\ollie-desktop.exe");
+        let win_manifest = write_windows_native_messaging_manifest(&win_paths, win_exe, &[]).unwrap();
+        let win_ok = inspect_windows_native_messaging_manifest_paths(
+            &[("Google Chrome", win_manifest)],
+            Some(win_exe),
+        );
+        assert_eq!(win_ok.status, ChromeExtensionCheckLevel::Ok);
+        assert_eq!(win_ok.code, "registered");
+        assert_eq!(win_ok.registered_browsers, vec!["Google Chrome"]);
+
+        let reg_out = "\r\nHKEY_CURRENT_USER\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.ollie.browser_bridge\r\n    (默认)    REG_SZ    C:\\Users\\Alice\\AppData\\Local\\Ollie\\browser\\native-messaging\\com.ollie.browser_bridge.json\r\n";
+        assert_eq!(
+            parse_windows_reg_query_default_sz(reg_out),
+            Some(PathBuf::from(
+                r"C:\Users\Alice\AppData\Local\Ollie\browser\native-messaging\com.ollie.browser_bridge.json"
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn check_chrome_extension_reports_disconnected_and_live_connected_states() {
+        let (tmp, engine, _bridge) = make_ext_test_engine();
+        let fake_home = tmp.path().join("fake-home");
+
+        #[cfg(target_os = "macos")]
+        let chrome_profile_dir =
+            fake_home.join("Library/Application Support/Google/Chrome/Default");
+        #[cfg(windows)]
+        let chrome_profile_dir =
+            fake_home.join("AppData/Local/Google/Chrome/User Data/Default");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let chrome_profile_dir = fake_home.join(".config/google-chrome/Default");
+
+        let fake_local = fake_home.join("AppData/Local");
+
+        // 1. Before bridge startup: files missing, native host unregistered, not installed, not listening.
+        let initial = engine
+            .check_chrome_extension_with_dirs(Some(&fake_home), Some(&fake_local))
+            .await
+            .unwrap();
+        let item_ids: Vec<&str> = initial.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            item_ids,
+            vec![
+                "extension_files",
+                "native_host",
+                "browser_install",
+                "bridge_server",
+                "live_connection",
+            ]
+        );
+        assert_eq!(initial.overall_status, ChromeExtensionCheckLevel::Error);
+        assert!(!initial.ready);
+        assert!(!initial.installed_in_browser);
+        assert!(!initial.live_connected);
+        assert_eq!(initial.ping_ms, None);
+        assert_eq!(initial.open_tab_count, None);
+        assert_eq!(initial.items[0].code, "missing_or_outdated");
+        assert_eq!(initial.items[2].code, "not_installed");
+        assert_eq!(initial.items[3].code, "not_listening");
+        assert_eq!(initial.items[4].code, "disconnected");
+
+        // 2. Create browser dir & start bridge with hermetic fake_home.
+        fs::create_dir_all(&chrome_profile_dir).unwrap();
+        engine.start_chrome_extension_bridge_with_home(Some(fake_home.clone()));
+
+        // 2a. Disabled installation in browser -> installed_disabled (Warn).
+        let secure_prefs = chrome_profile_dir.join("Secure Preferences");
+        fs::write(
+            &secure_prefs,
+            json!({
+                "extensions": {
+                    "settings": {
+                        BUILTIN_EXTENSION_ID: {
+                            "disable_reasons": [1],
+                            "location": 4,
+                            "path": engine.paths.browser_extension_dir().to_string_lossy(),
+                            "service_worker_registration_info": { "version": env!("CARGO_PKG_VERSION") }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let disabled_report = engine.check_chrome_extension().await.unwrap();
+        assert!(disabled_report.installed_in_browser);
+        assert!(!disabled_report.live_connected);
+        assert!(!disabled_report.ready);
+        assert_eq!(disabled_report.items[0].code, "ready");
+        assert_eq!(disabled_report.items[1].code, "registered");
+        assert_eq!(disabled_report.items[2].code, "installed_disabled");
+        assert_eq!(disabled_report.items[2].status, ChromeExtensionCheckLevel::Warn);
+        assert_eq!(disabled_report.items[3].code, "listening");
+        assert_eq!(disabled_report.items[4].code, "disconnected");
+
+        // 2a-bis. Unregistered .crx ID in browser -> unregistered_id (Warn).
+        fs::write(
+            &secure_prefs,
+            json!({
+                "extensions": {
+                    "settings": {
+                        "ffffffffffffffffffffffffffffffff": {
+                            "disable_reasons": [],
+                            "location": 1,
+                            "manifest": { "name": "Ollie Browser Bridge", "version": "1.2.1" }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let unreg_report = engine.check_chrome_extension().await.unwrap();
+        assert!(unreg_report.installed_in_browser);
+        assert!(!unreg_report.ready);
+        assert_eq!(unreg_report.items[2].code, "unregistered_id");
+        assert_eq!(unreg_report.items[2].status, ChromeExtensionCheckLevel::Warn);
+        assert_eq!(unreg_report.items[4].code, "disconnected");
+
+        // 2b. Enabled installation in browser, not yet connected -> installed_enabled + installed_not_connected.
+        fs::write(
+            &secure_prefs,
+            json!({
+                "extensions": {
+                    "settings": {
+                        BUILTIN_EXTENSION_ID: {
+                            "disable_reasons": [],
+                            "location": 4,
+                            "path": engine.paths.browser_extension_dir().to_string_lossy(),
+                            "service_worker_registration_info": { "version": env!("CARGO_PKG_VERSION") }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let waiting_report = engine.check_chrome_extension().await.unwrap();
+        assert!(waiting_report.installed_in_browser);
+        assert!(!waiting_report.live_connected);
+        assert!(!waiting_report.ready);
+        assert_eq!(waiting_report.overall_status, ChromeExtensionCheckLevel::Warn);
+        assert_eq!(waiting_report.items[2].code, "installed_enabled");
+        assert_eq!(waiting_report.items[2].status, ChromeExtensionCheckLevel::Ok);
+        assert_eq!(waiting_report.items[4].code, "installed_not_connected");
+        assert_eq!(waiting_report.items[4].status, ChromeExtensionCheckLevel::Warn);
+
+        // 3. Connect mock extension over the real IPC bridge + Native Host relay!
+        let paths = engine.paths.clone();
+        let (mut ext_to_host, host_stdin) = tokio::io::duplex(1024 * 1024);
+        let (host_stdout, mut host_to_ext) = tokio::io::duplex(1024 * 1024);
+        let relay_task = tokio::spawn(async move {
+            let _ = relay_native_streams(&paths, host_stdin, host_stdout).await;
+        });
+        let ext_task = tokio::spawn(async move {
+            let hello = json!({
+                "type": "hello",
+                "protocolVersion": 1,
+                "extensionId": BUILTIN_EXTENSION_ID,
+                "extensionVersion": env!("CARGO_PKG_VERSION"),
+                "browser": "chrome",
+            })
+            .to_string();
+            write_native_message_async(&mut ext_to_host, hello.as_bytes())
+                .await
+                .unwrap();
+            let _welcome = read_native_message_async(&mut host_to_ext)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut reassembler = ChunkReassembler::new();
+            while let Ok(Some(raw)) = read_native_message_async(&mut host_to_ext).await {
+                let text = String::from_utf8(raw).unwrap();
+                let Some(complete) = reassembler.accept_message(&text).unwrap() else {
+                    continue;
+                };
+                let msg: Value = serde_json::from_str(&complete).unwrap();
+                if msg.get("type").and_then(Value::as_str) == Some("cdp") {
+                    let id = msg["payload"]["id"].as_u64().unwrap();
+                    let method = msg["payload"]["method"].as_str().unwrap();
+                    let result = match method {
+                        "Target.getTargets" => json!({
+                            "targetInfos": [
+                                {
+                                    "targetId": "tab-1",
+                                    "type": "page",
+                                    "title": "Ollie Docs",
+                                    "url": "https://example.com/docs"
+                                },
+                                {
+                                    "targetId": "tab-2",
+                                    "type": "page",
+                                    "title": "GitHub",
+                                    "url": "https://github.com/"
+                                }
+                            ]
+                        }),
+                        _ => json!({}),
+                    };
+                    let resp = json!({
+                        "type": "cdp",
+                        "payload": { "id": id, "result": result }
+                    })
+                    .to_string();
+                    write_native_message_async(&mut ext_to_host, resp.as_bytes())
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if engine.current_chrome_status().await.unwrap().state
+                    == ChromeConnectionState::Connected
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("mock extension should connect");
+
+        let live_report = engine.check_chrome_extension().await.unwrap();
+        assert_eq!(live_report.overall_status, ChromeExtensionCheckLevel::Ok);
+        assert!(live_report.ready);
+        assert!(live_report.installed_in_browser);
+        assert!(live_report.live_connected);
+        assert!(live_report.ping_ms.is_some());
+        assert_eq!(live_report.open_tab_count, Some(2));
+        assert_eq!(
+            live_report.extension_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(live_report.expected_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(live_report.builtin_extension_id, BUILTIN_EXTENSION_ID);
+        assert!(!live_report.checked_at.is_empty());
+        assert!(live_report
+            .items
+            .iter()
+            .all(|item| item.status == ChromeExtensionCheckLevel::Ok));
+        assert_eq!(live_report.items[0].code, "ready");
+        assert_eq!(live_report.items[1].code, "registered");
+        assert_eq!(live_report.items[2].code, "installed_enabled");
+        assert_eq!(live_report.items[3].code, "listening");
+        assert_eq!(live_report.items[4].code, "connected");
+
+        // Verify JSON camelCase serialization contract.
+        let serialized = serde_json::to_value(&live_report).unwrap();
+        assert_eq!(serialized["overallStatus"], "ok");
+        assert_eq!(serialized["ready"], true);
+        assert_eq!(serialized["installedInBrowser"], true);
+        assert_eq!(serialized["liveConnected"], true);
+        assert_eq!(serialized["openTabCount"], 2);
+        assert!(serialized["pingMs"].is_u64());
+        assert_eq!(serialized["builtinExtensionId"], BUILTIN_EXTENSION_ID);
+        assert!(serialized["checkedAt"].is_string());
+
+        // Even if profile preferences are unreadable (e.g. custom Chrome data dir),
+        // an active live connection still reports installed_in_browser = true & Ok/installed_enabled.
+        fs::remove_file(&secure_prefs).unwrap();
+        let custom_dir_live = engine.check_chrome_extension().await.unwrap();
+        assert!(custom_dir_live.live_connected);
+        assert!(custom_dir_live.installed_in_browser);
+        assert!(custom_dir_live.ready);
+        assert_eq!(custom_dir_live.items[2].status, ChromeExtensionCheckLevel::Ok);
+        assert_eq!(custom_dir_live.items[2].code, "installed_enabled");
+
+        // 4. Disconnecting pauses auto-connect -> bridge_server & live_connection report paused.
+        engine.disconnect_current_chrome();
+        let paused_report = engine.check_chrome_extension().await.unwrap();
+        assert!(!paused_report.ready);
+        assert_eq!(paused_report.items[3].code, "paused");
+        assert_eq!(paused_report.items[4].code, "paused");
+
+        // 5. Disabling extension_enabled in settings -> bridge_server reports disabled_in_settings.
+        let mut settings = engine.store.get_settings().unwrap();
+        settings.browser_use.extension_enabled = false;
+        engine.update_settings(settings).unwrap();
+        let settings_disabled = engine.check_chrome_extension().await.unwrap();
+        assert_eq!(settings_disabled.items[3].code, "disabled_in_settings");
+
+        ext_task.abort();
+        relay_task.abort();
         engine.shutdown().await;
     }
 }

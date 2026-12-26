@@ -763,6 +763,56 @@ pub struct CurrentChromeStatus {
     pub builtin_extension_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromeExtensionCheckLevel {
+    Ok,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChromeExtensionInstallRecord {
+    pub browser_name: String,
+    pub profile_name: String,
+    pub extension_id: String,
+    pub enabled: bool,
+    pub unpacked: bool,
+    pub allowed_origin_matched: bool,
+    pub version: Option<String>,
+    pub install_path: Option<String>,
+    pub disable_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChromeExtensionCheckItem {
+    pub id: String,
+    pub status: ChromeExtensionCheckLevel,
+    pub code: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChromeExtensionCheckReport {
+    pub overall_status: ChromeExtensionCheckLevel,
+    pub ready: bool,
+    pub installed_in_browser: bool,
+    pub live_connected: bool,
+    pub extension_version: Option<String>,
+    pub expected_version: String,
+    pub builtin_extension_id: String,
+    pub extension_dir: String,
+    pub registered_browsers: Vec<String>,
+    pub installations: Vec<ChromeExtensionInstallRecord>,
+    pub ping_ms: Option<u64>,
+    pub open_tab_count: Option<usize>,
+    pub checked_at: String,
+    pub items: Vec<ChromeExtensionCheckItem>,
+}
+
 /// Per-agent user overrides stored inside `AppSettings.agent_overrides`.
 ///
 /// Supports enabling/hiding builtin agents in pickers, overriding the CLI executable path
@@ -1172,4 +1222,85 @@ fn turn_metadata_updated_serializes_with_expected_ipc_contract() {
     assert_eq!(partial_json["modelId"], "claude-sonnet-4-6");
     assert!(partial_json["reasoningEffort"].is_null());
     assert!(partial_json["inferenceSpeed"].is_null());
+}
+
+#[test]
+fn chrome_extension_check_report_ipc_contract() {
+    let report = ChromeExtensionCheckReport {
+        overall_status: ChromeExtensionCheckLevel::Ok,
+        ready: true,
+        installed_in_browser: true,
+        live_connected: true,
+        extension_version: Some("1.2.1".into()),
+        expected_version: "1.2.1".into(),
+        builtin_extension_id: "ibljclceabclpfcnffhfimhpcbcddmon".into(),
+        extension_dir: "/tmp/.ollie/browser/chrome-extension".into(),
+        registered_browsers: vec!["Google Chrome".into()],
+        installations: vec![ChromeExtensionInstallRecord {
+            browser_name: "Google Chrome".into(),
+            profile_name: "Default".into(),
+            extension_id: "ibljclceabclpfcnffhfimhpcbcddmon".into(),
+            enabled: true,
+            unpacked: true,
+            allowed_origin_matched: true,
+            version: Some("1.2.1".into()),
+            install_path: Some("/tmp/.ollie/browser/chrome-extension".into()),
+            disable_reasons: vec![],
+        }],
+        ping_ms: Some(12),
+        open_tab_count: Some(3),
+        checked_at: "2026-12-26T14:20:11.000Z".into(),
+        items: vec![
+            ChromeExtensionCheckItem {
+                id: "extension_files".into(),
+                status: ChromeExtensionCheckLevel::Ok,
+                code: "ready".into(),
+                detail: "ok".into(),
+            },
+            ChromeExtensionCheckItem {
+                id: "native_host".into(),
+                status: ChromeExtensionCheckLevel::Warn,
+                code: "path_mismatch".into(),
+                detail: "warn".into(),
+            },
+            ChromeExtensionCheckItem {
+                id: "browser_install".into(),
+                status: ChromeExtensionCheckLevel::Error,
+                code: "not_installed".into(),
+                detail: "error".into(),
+            },
+        ],
+    };
+
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["overallStatus"], "ok");
+    assert_eq!(json["ready"], true);
+    assert_eq!(json["installedInBrowser"], true);
+    assert_eq!(json["liveConnected"], true);
+    assert_eq!(json["extensionVersion"], "1.2.1");
+    assert_eq!(json["expectedVersion"], "1.2.1");
+    assert_eq!(json["builtinExtensionId"], "ibljclceabclpfcnffhfimhpcbcddmon");
+    assert_eq!(json["extensionDir"], "/tmp/.ollie/browser/chrome-extension");
+    assert_eq!(json["registeredBrowsers"], serde_json::json!(["Google Chrome"]));
+    assert_eq!(json["pingMs"], 12);
+    assert_eq!(json["openTabCount"], 3);
+    assert_eq!(json["checkedAt"], "2026-12-26T14:20:11.000Z");
+
+    let inst = &json["installations"][0];
+    assert_eq!(inst["browserName"], "Google Chrome");
+    assert_eq!(inst["profileName"], "Default");
+    assert_eq!(inst["extensionId"], "ibljclceabclpfcnffhfimhpcbcddmon");
+    assert_eq!(inst["enabled"], true);
+    assert_eq!(inst["unpacked"], true);
+    assert_eq!(inst["allowedOriginMatched"], true);
+    assert_eq!(inst["version"], "1.2.1");
+    assert_eq!(inst["installPath"], "/tmp/.ollie/browser/chrome-extension");
+    assert_eq!(inst["disableReasons"], serde_json::json!([]));
+
+    assert_eq!(json["items"][0]["status"], "ok");
+    assert_eq!(json["items"][1]["status"], "warn");
+    assert_eq!(json["items"][2]["status"], "error");
+
+    let roundtrip: ChromeExtensionCheckReport = serde_json::from_value(json).unwrap();
+    assert_eq!(roundtrip, report);
 }
