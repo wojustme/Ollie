@@ -9,6 +9,7 @@ pub mod engine;
 pub mod platform;
 
 use crate::engine::{HostBridge, OllieEngine, TauriHostBridge};
+use crate::platform::computer_hud::COMPUTER_HUD_LABEL;
 use crate::platform::keep_awake::KeepAwakeController;
 use crate::platform::tray;
 use ollie_agents::AgentRuntime;
@@ -16,6 +17,7 @@ use ollie_core::OlliePaths;
 use ollie_storage::OllieStore;
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcut, ShortcutState};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -99,6 +101,21 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        if let Some(engine) = app.try_state::<Arc<OllieEngine>>() {
+                            let stopped = engine.emergency_stop_computer();
+                            info!(
+                                stopped_threads = ?stopped,
+                                "global Computer-Use emergency-stop shortcut triggered"
+                            );
+                        }
+                    }
+                })
+                .build(),
+        )
         .setup(move |app| {
             #[cfg(feature = "performance-bench")]
             {
@@ -144,7 +161,9 @@ pub fn run() {
             if let Some(main) = app.get_webview_window("main") {
                 engine.set_window_focused(main.is_focused().unwrap_or(true));
             }
-            app.manage(engine);
+            app.manage(bridge);
+            app.manage(engine.clone());
+            engine.start_computer_use();
             info!(
                 platform = platform::platform_name(),
                 arch = platform::arch_name(),
@@ -153,8 +172,8 @@ pub fn run() {
             );
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::Focused(focused) = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::Focused(focused) => {
                 if window.label() == "main" {
                     if let Some(engine) = window.try_state::<Arc<OllieEngine>>() {
                         engine.set_window_focused(*focused);
@@ -162,18 +181,43 @@ pub fn run() {
                 }
             }
             #[cfg(target_os = "macos")]
-            if let WindowEvent::ThemeChanged(theme) = event {
+            WindowEvent::ThemeChanged(theme) => {
                 if window.label() == "main" {
                     engine::sync_background(window, *theme);
                 }
             }
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let engine = window.state::<Arc<OllieEngine>>();
-                if !engine.is_quitting() && engine.should_minimize_to_tray() {
-                    api.prevent_close();
-                    let _ = window.hide();
+            WindowEvent::CloseRequested { api, .. } => {
+                if window.label() == COMPUTER_HUD_LABEL {
+                    let quitting = window
+                        .try_state::<Arc<OllieEngine>>()
+                        .is_some_and(|engine| engine.is_quitting());
+                    if !quitting {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                } else if window.label() == "main" {
+                    let keep_in_tray = window.try_state::<Arc<OllieEngine>>().is_some_and(
+                        |engine| !engine.is_quitting() && engine.should_minimize_to_tray(),
+                    );
+                    if keep_in_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    } else {
+                        if let Some(engine) = window.try_state::<Arc<OllieEngine>>() {
+                            engine.mark_quitting();
+                        }
+                        if let Some(bridge) = window.try_state::<Arc<TauriHostBridge>>() {
+                            bridge.close_computer_hud();
+                        }
+                    }
                 }
             }
+            WindowEvent::Destroyed if window.label() == "main" => {
+                if let Some(bridge) = window.try_state::<Arc<TauriHostBridge>>() {
+                    bridge.close_computer_hud();
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             // Bootstrap & Settings
@@ -230,6 +274,15 @@ pub fn run() {
             commands::agents::reconnect_chrome_extension,
             commands::agents::prepare_chrome_extension_dir,
             commands::agents::check_chrome_extension,
+            // Computer-Use Desktop Automation
+            commands::computer::probe_computer_doctor,
+            commands::computer::request_computer_permission,
+            commands::computer::list_desktop_windows,
+            commands::computer::get_thread_computer_scope,
+            commands::computer::set_thread_computer_scope,
+            commands::computer::get_computer_control_status,
+            commands::computer::emergency_stop_computer,
+            commands::computer::clear_computer_screenshots,
             // BYOS Accounts & Keychain
             commands::accounts::create_account,
             commands::accounts::update_account,
@@ -245,11 +298,18 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            if let Some(bridge) = app_handle.try_state::<Arc<TauriHostBridge>>() {
+                bridge.close_computer_hud();
+                bridge.unregister_computer_shortcut();
+            }
             if let Some(engine) = app_handle.try_state::<Arc<OllieEngine>>() {
                 let engine = Arc::clone(engine.inner());
                 tauri::async_runtime::block_on(async move {
                     engine.shutdown().await;
                 });
+            }
+            if let Some(gs) = app_handle.try_state::<GlobalShortcut<tauri::Wry>>() {
+                let _ = gs.unregister_all();
             }
         }
     });

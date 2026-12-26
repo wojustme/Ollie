@@ -4,6 +4,7 @@ pub mod accounts;
 pub mod agents;
 pub mod approvals;
 pub mod bootstrap;
+pub mod computer;
 pub mod native;
 pub mod projects;
 pub mod threads;

@@ -18,8 +18,15 @@ All frontend-to-backend communication uses Tauri v2 `invoke(command, args)` and 
 - `cdpEndpoint?: string | null` (optional external `http://` or `ws://` remote debugging endpoint)
 - `viewportWidth: number`, `viewportHeight: number` (default `1280 x 800`, clamped to `320..=7680` / `240..=7680`)
 
+`AppSettings.computerUse` configures the built-in pure-Rust Computer-Use MCP server (`ollie_computer`):
+- `enabled: boolean` (default `false`)
+- `maxScreenshotDimension: number` (default `1280`; recommended `1024`, `1280`, or `1568`)
+- `allowTerminalApps: boolean` (default `false`; blocks desktop terminal emulators unless explicitly unlocked)
+- `customBlockedApps: string[]` (additional blocked app names, macOS bundle IDs, or executable names)
+- `emergencyStopShortcut: string` (global emergency-stop hotkey; macOS default `"CommandOrControl+Shift+Escape"`, Windows default `"Alt+Shift+Escape"`)
+
 `AppSettings.mcpServers` is a list of user-configured external stdio MCP servers (`McpServerConfig`):
-- `id: string` (unique identifier; `"ollie_browser"` is reserved and ignored if supplied)
+- `id: string` (unique identifier; `"ollie_browser"` and `"ollie_computer"` are reserved and ignored if supplied)
 - `name: string`
 - `command: string` (blank commands are ignored)
 - `args: string[]`
@@ -138,6 +145,22 @@ Connecting waits for Chrome approval and a successful target query. Disconnectin
 
 `probe_browser_doctor` inspects browser availability and any live managed/external CDP endpoint without launching a browser. `close_managed_browser` closes an active managed Chromium session via CDP `Browser.close`, removes `endpoint.json`, and returns the refreshed `BrowserDoctorStatus`.
 
+### Computer-Use (Desktop Automation)
+- `probe_computer_doctor() -> ComputerDoctorStatus`
+- `request_computer_permission(kind: "screen_recording" | "accessibility") -> ComputerDoctorStatus`
+- `list_desktop_windows() -> DesktopWindowInfo[]`
+- `get_thread_computer_scope(threadId: string) -> ThreadComputerScope`
+- `set_thread_computer_scope(threadId: string, scope: ThreadComputerScope) -> ThreadComputerScope`
+- `get_computer_control_status() -> ComputerControlStatus`
+- `emergency_stop_computer() -> { stoppedThreadIds: string[] }`
+- `clear_computer_screenshots() -> { deletedCount: number }`
+
+`probe_computer_doctor` performs a silent, non-prompting OS permission check (macOS Screen Recording & Accessibility, displays, screenshot cache stats, and global shortcut registration state). `request_computer_permission` triggers the OS permission prompt only on explicit user action.
+
+`ThreadComputerScope` is stored in host memory per `threadId` (`full_desktop`, `locked_window`, `locked_app`, or `paused`) so switching scopes never changes CLI MCP arguments or invalidates warm CLI sessions. `ollie_computer` is injected only into local non-review turns when `AppSettings.computerUse.enabled` is `true`, and `Plan` mode enforces read-only filtering on the server.
+
+While a local turn holds an interactive desktop-control lease, the host lazily displays a borderless, non-focusable always-on-top HUD window (`computer-hud`, loading `index.html?hud=computer`) that hides automatically during screenshot capture and exposes a clickable Stop button invoking `emergency_stop_computer`. Pressing the configured global `emergencyStopShortcut` also invokes `emergency_stop_computer`, releasing held inputs, revoking active/queued leases, hiding the HUD, and cancelling affected turns.
+
 ### BYOS Accounts & Keychain
 - `create_account(input: CreateAccountInput) -> ByosAccount`
 - `update_account(accountId: string, label?: string | null, priority?: number | null, enabled?: boolean | null) -> ByosAccount`
@@ -152,5 +175,7 @@ Connecting waits for Chrome approval and a successful target query. Disconnectin
 ## Events
 
 `ssh_status_changed { identity, connected }` updates every project sharing that verified login and host. A disconnected session requires explicit reconnection.
+
+`computer_control_changed { status: ComputerControlStatus }` reports live desktop-control lease ownership, target app/window, queued turns, and active emergency shortcut to both the main window and the floating `computer-hud` window. `thread_computer_scope_changed { threadId, scope: ThreadComputerScope }` notifies UI components whenever a thread's in-memory desktop target scope changes.
 
 The [TypeScript union](../src/ipc/types.ts) and [Rust enum](../crates/ollie-core/src/types.rs) describe the `type`-tagged messages. Match streaming updates on both `threadId` and `turnId`. Append `turn_delta` text and reasoning, merge `tool_call_updated` by tool ID, and replace the plan on `plan_updated`. Deliver `turn_metadata_updated { threadId, turnId, modelId, reasoningEffort, inferenceSpeed }` immediately once a runner resolves the turn's effective model, reasoning effort, or inference speed (including CLI defaults when thread settings are `null`); merge non-null fields onto the active turn. The `turn_finished` record supersedes buffered updates and includes any backfilled `modelId`, `reasoningEffort`, and `inferenceSpeed` persisted on completion. Deliver approval and question events immediately.

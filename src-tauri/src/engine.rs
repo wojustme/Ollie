@@ -1,27 +1,67 @@
 //! Tauri UI adapter for the headless Ollie engine.
+use crate::platform::computer_hud::ComputerHudController;
 use crate::platform::tray::TrayController;
-use ollie_core::{EngineEvent, KeepAwakeMode};
+use ollie_core::{ComputerControlStatus, EngineEvent, KeepAwakeMode};
 pub use ollie_engine::{HostBridge, OllieEngine};
 use parking_lot::Mutex;
+use std::str::FromStr;
 #[cfg(target_os = "macos")]
-use tauri::{window::Color, Manager, Theme, Window};
-use tauri::{AppHandle, Emitter, Wry};
+use tauri::{window::Color, Theme, Window};
+use tauri::{AppHandle, Emitter, Manager, Wry};
+use tauri_plugin_global_shortcut::{GlobalShortcut, Shortcut};
 use tauri_plugin_notification::NotificationExt;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
-/// Production Tauri v2 bridge emitting `"ollie://event"`, native notifications, and tray updates.
+#[derive(Debug, Clone)]
+struct RegisteredEmergencyShortcut {
+    raw: String,
+    shortcut: Shortcut,
+}
+
+/// Normalize minor accelerator aliases (such as `Meta`/`Opt`) and parse into a global `Shortcut`.
+pub(crate) fn parse_emergency_shortcut(raw: &str) -> Result<Shortcut, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("emergency stop shortcut is empty".to_string());
+    }
+
+    let mut tokens = Vec::new();
+    for part in trimmed.split('+') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(format!("invalid shortcut \"{trimmed}\": empty token"));
+        }
+        let normalized = match token.to_ascii_lowercase().as_str() {
+            "meta" => "Super",
+            "opt" => "Alt",
+            _ => token,
+        };
+        tokens.push(normalized);
+    }
+
+    let normalized_expr = tokens.join("+");
+    Shortcut::from_str(&normalized_expr).map_err(|err| err.to_string())
+}
+
+/// Production Tauri v2 bridge emitting `"ollie://event"`, native notifications, tray updates,
+/// Computer-Use floating HUD visibility, and global emergency-stop shortcut registration.
 pub struct TauriHostBridge {
     app_handle: AppHandle<Wry>,
     tray: Mutex<Option<TrayController>>,
+    computer_hud: ComputerHudController,
+    emergency_shortcut: Mutex<Option<RegisteredEmergencyShortcut>>,
     #[cfg(target_os = "macos")]
     theme: Mutex<String>,
 }
 
 impl TauriHostBridge {
     pub fn new(app_handle: AppHandle<Wry>) -> Self {
+        let computer_hud = ComputerHudController::new(app_handle.clone());
         Self {
             app_handle,
             tray: Mutex::new(None),
+            computer_hud,
+            emergency_shortcut: Mutex::new(None),
             #[cfg(target_os = "macos")]
             theme: Mutex::default(),
         }
@@ -29,6 +69,14 @@ impl TauriHostBridge {
 
     pub fn attach_tray(&self, controller: TrayController) {
         *self.tray.lock() = Some(controller);
+    }
+
+    pub(crate) fn close_computer_hud(&self) {
+        self.computer_hud.close();
+    }
+
+    pub(crate) fn unregister_computer_shortcut(&self) {
+        let _ = self.sync_computer_emergency_shortcut("", false);
     }
 
     #[cfg(target_os = "macos")]
@@ -116,6 +164,127 @@ impl HostBridge for TauriHostBridge {
             if let Err(err) = main.set_badge_count(count) {
                 debug!(error = %err, "failed to update macOS dock badge count");
             }
+        }
+    }
+
+    fn set_computer_hud(&self, status: &ComputerControlStatus) {
+        self.computer_hud.set_hud_status(status);
+    }
+
+    fn set_computer_hud_hidden_for_capture(&self, hidden: bool) {
+        self.computer_hud.set_hidden_for_capture(hidden);
+    }
+
+    fn sync_computer_emergency_shortcut(&self, shortcut: &str, enabled: bool) -> bool {
+        let mut slot = self.emergency_shortcut.lock();
+        let Some(gs) = self.app_handle.try_state::<GlobalShortcut<Wry>>() else {
+            slot.take();
+            return false;
+        };
+
+        let trimmed = shortcut.trim();
+        let desired = if enabled && !trimmed.is_empty() {
+            match parse_emergency_shortcut(trimmed) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    warn!(
+                        shortcut = %trimmed,
+                        error = %err,
+                        "invalid Computer-Use emergency-stop shortcut; leaving unregistered"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(parsed) = desired {
+            if let Some(prev) = slot.as_mut() {
+                if prev.shortcut == parsed && gs.is_registered(prev.shortcut) {
+                    trimmed.clone_into(&mut prev.raw);
+                    return true;
+                }
+            }
+        }
+
+        if let Some(prev) = slot.take() {
+            if let Err(err) = gs.unregister(prev.shortcut) {
+                debug!(
+                    shortcut = %prev.raw,
+                    error = %err,
+                    "failed to unregister previous Computer-Use emergency-stop shortcut"
+                );
+            }
+        }
+
+        let Some(parsed) = desired else {
+            return false;
+        };
+
+        match gs.register(parsed) {
+            Ok(()) => {
+                *slot = Some(RegisteredEmergencyShortcut {
+                    raw: trimmed.to_string(),
+                    shortcut: parsed,
+                });
+                info!(
+                    shortcut = %trimmed,
+                    "registered Computer-Use global emergency-stop shortcut"
+                );
+                true
+            }
+            Err(err) => {
+                warn!(
+                    shortcut = %trimmed,
+                    error = %err,
+                    "failed to register Computer-Use global emergency-stop shortcut"
+                );
+                false
+            }
+        }
+    }
+
+    fn is_computer_shortcut_registered(&self) -> bool {
+        let slot = self.emergency_shortcut.lock();
+        let Some(entry) = slot.as_ref() else {
+            return false;
+        };
+        self.app_handle
+            .try_state::<GlobalShortcut<Wry>>()
+            .is_some_and(|gs| gs.is_registered(entry.shortcut))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_emergency_shortcut;
+
+    #[test]
+    fn parses_default_presets_and_aliases() {
+        for preset in [
+            "CommandOrControl+Shift+Escape",
+            "Alt+Shift+Escape",
+            "CommandOrControl+Alt+Escape",
+            "CommandOrControl+Shift+F12",
+            "CmdOrCtrl+Shift+Esc",
+            "Meta+Shift+Escape",
+            "Opt+Shift+Esc",
+        ] {
+            assert!(
+                parse_emergency_shortcut(preset).is_ok(),
+                "expected valid shortcut preset: {preset}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_empty_or_malformed_shortcuts() {
+        for bad in ["", "   ", "Shift+", "+Escape", "CommandOrControl+NoSuchKey"] {
+            assert!(
+                parse_emergency_shortcut(bad).is_err(),
+                "expected invalid shortcut to fail: {bad}"
+            );
         }
     }
 }

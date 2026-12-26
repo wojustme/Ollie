@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSAccessibilityUsageDescription</key>
+  <string>Ollie uses macOS Accessibility only when you enable Computer-Use so coding agents can focus target windows and perform supervised keyboard and mouse actions.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Ollie uses macOS Screen Recording only when you enable Computer-Use so coding agents can inspect desktop windows and capture screenshots during local turns.</string>
+</dict>
+</plist>
