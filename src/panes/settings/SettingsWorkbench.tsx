@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Bot, Keyboard, Plug, SlidersHorizontal } from "lucide-react";
 import { useI18n } from "../../i18n";
-import { DEFAULT_BROWSER_USE_SETTINGS, useStoreSelector } from "../../ipc/store";
+import {
+  DEFAULT_BROWSER_USE_SETTINGS,
+  DEFAULT_COMPUTER_USE_SETTINGS,
+  useStoreSelector,
+} from "../../ipc/store";
 import { BUILTIN_AGENT_IDS } from "../../ipc/types";
 import { isDoctorReady } from "../../utils/agents";
 import { AgentsPane } from "../AgentsPane";
@@ -61,9 +65,11 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
   const activeMcpCount = useStoreSelector((s) => {
     const browserEnabled =
       s.settings.browserUse?.enabled ?? DEFAULT_BROWSER_USE_SETTINGS.enabled;
+    const computerEnabled =
+      s.settings.computerUse?.enabled ?? DEFAULT_COMPUTER_USE_SETTINGS.enabled;
     const enabledExternal =
       s.settings.mcpServers?.filter((srv) => srv.enabled).length ?? 0;
-    return (browserEnabled ? 1 : 0) + enabledExternal;
+    return (browserEnabled ? 1 : 0) + (computerEnabled ? 1 : 0) + enabledExternal;
   });
   const tabRefs = React.useRef<
     Partial<Record<SettingsSection, HTMLButtonElement | null>>
@@ -111,7 +117,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
       },
       {
         id: "mcp",
-        label: isZh ? "MCP 与浏览器" : "MCP & Browser-Use",
+        label: isZh ? "MCP、浏览器与桌面" : "MCP, Browser & Computer",
         icon: <Plug size={15} />,
         badge: String(activeMcpCount),
       },

@@ -121,6 +121,11 @@ export const App: React.FC = () => {
   // Sync HTML lang and native overlay titlebar markers
   useEffect(() => {
     document.documentElement.lang = locale;
+    try {
+      localStorage.setItem("ollie:locale", locale);
+    } catch {
+      // ignore storage restrictions
+    }
   }, [locale]);
 
   useEffect(() => {

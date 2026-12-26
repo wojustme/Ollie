@@ -15,12 +15,18 @@ import type {
   ChromeExtensionCheckLevel,
   ChromeExtensionCheckReport,
   ChromeExtensionInstallRecord,
+  ClearComputerScreenshotsResult,
+  ComputerControlStatus,
+  ComputerDoctorStatus,
+  ComputerPermissionKind,
   ConnectSshInput,
   CreateAccountInput,
   CreateProjectInput,
   CreateThreadInput,
   CurrentChromeStatus,
   CustomAgentConfig,
+  DesktopWindowInfo,
+  EmergencyStopComputerResult,
   EngineEvent,
   KeepAwakeMode,
   LandWorktreeResult,
@@ -32,6 +38,7 @@ import type {
   SendMessageInput,
   SshBinding,
   SshProbe,
+  ThreadComputerScope,
   ThreadRecord,
   TurnRecord,
   UpdateProjectInput,
@@ -124,6 +131,9 @@ interface PreviewDb {
   customAgents: CustomAgentConfig[];
   doctorItems: AgentDoctorItem[];
   browserStatus: BrowserDoctorStatus;
+  computerDoctor: ComputerDoctorStatus;
+  computerControlStatus: ComputerControlStatus;
+  threadComputerScopes: Record<string, ThreadComputerScope>;
 }
 
 function createInitialDb(): PreviewDb {
@@ -1248,6 +1258,13 @@ function createInitialDb(): PreviewDb {
         extensionGroupTabs: true,
         customExtensionIds: [],
       },
+      computerUse: {
+        enabled: false,
+        maxScreenshotDimension: 1280,
+        allowTerminalApps: false,
+        customBlockedApps: [],
+        emergencyStopShortcut: "CommandOrControl+Shift+Escape",
+      },
       mcpServers: [],
     },
     keepAwakeActive: true,
@@ -1278,6 +1295,64 @@ function createInitialDb(): PreviewDb {
       profileDir: "~/.ollie/browser/profile",
       error: null,
     },
+    computerDoctor: {
+      supported: true,
+      platform: "macos",
+      screenRecordingGranted: true,
+      accessibilityGranted: false,
+      needsRestartAfterGrant: false,
+      displays: [
+        {
+          displayId: 1,
+          name: "Built-in Retina Display",
+          x: 0,
+          y: 0,
+          width: 1728,
+          height: 1117,
+          scaleFactor: 2,
+          isPrimary: true,
+        },
+        {
+          displayId: 2,
+          name: "Studio Display",
+          x: 1728,
+          y: 0,
+          width: 2560,
+          height: 1440,
+          scaleFactor: 2,
+          isPrimary: false,
+        },
+      ],
+      screenshotCount: 6,
+      screenshotBytes: 1_482_340,
+      screenshotsDir: "~/.ollie/computer/screenshots",
+      emergencyStopShortcut: "CommandOrControl+Shift+Escape",
+      shortcutRegistered: true,
+      error: null,
+    },
+    computerControlStatus: {
+      active:
+        typeof window !== "undefined" &&
+        new URLSearchParams(window.location.search).get("hud") === "computer",
+      threadId:
+        typeof window !== "undefined" &&
+        new URLSearchParams(window.location.search).get("hud") === "computer"
+          ? t1.threadId
+          : null,
+      targetApp:
+        typeof window !== "undefined" &&
+        new URLSearchParams(window.location.search).get("hud") === "computer"
+          ? "Figma"
+          : null,
+      targetWindowTitle:
+        typeof window !== "undefined" &&
+        new URLSearchParams(window.location.search).get("hud") === "computer"
+          ? "Ollie Design System — Figma"
+          : null,
+      queuedCount: 0,
+      emergencyStopShortcut: "CommandOrControl+Shift+Escape",
+    },
+    threadComputerScopes: {},
   };
 }
 
@@ -1359,6 +1434,27 @@ export const previewBackend = {
         previewChrome.source === "extension")
     ) {
       await previewBackend.disconnectCurrentChrome();
+    }
+    if (settings.computerUse?.emergencyStopShortcut) {
+      const nextShortcut = settings.computerUse.emergencyStopShortcut.trim();
+      if (nextShortcut) {
+        db.computerDoctor.emergencyStopShortcut = nextShortcut;
+        db.computerControlStatus.emergencyStopShortcut = nextShortcut;
+      }
+    }
+    if (settings.computerUse?.enabled === false && db.computerControlStatus.active) {
+      db.computerControlStatus = {
+        ...db.computerControlStatus,
+        active: false,
+        threadId: null,
+        targetApp: null,
+        targetWindowTitle: null,
+        queuedCount: 0,
+      };
+      emit({
+        type: "computer_control_changed",
+        status: clone(db.computerControlStatus),
+      });
     }
     emit({ type: "settings_updated", settings: clone(db.settings) });
     return clone(db.settings);
@@ -2494,6 +2590,201 @@ export const previewBackend = {
       activeEndpoint: null,
     };
     return previewBackend.probeBrowserDoctor();
+  },
+
+  async probeComputerDoctor(): Promise<ComputerDoctorStatus> {
+    const shortcut =
+      db.settings.computerUse?.emergencyStopShortcut?.trim() ||
+      db.computerDoctor.emergencyStopShortcut;
+    db.computerDoctor.emergencyStopShortcut = shortcut;
+    return clone(db.computerDoctor);
+  },
+
+  async requestComputerPermission(
+    kind: ComputerPermissionKind
+  ): Promise<ComputerDoctorStatus> {
+    if (kind === "screen_recording") {
+      db.computerDoctor.screenRecordingGranted = true;
+      db.computerDoctor.needsRestartAfterGrant = true;
+    } else if (kind === "accessibility") {
+      db.computerDoctor.accessibilityGranted = true;
+    }
+    return clone(db.computerDoctor);
+  },
+
+  async listDesktopWindows(): Promise<DesktopWindowInfo[]> {
+    const allowTerminal = db.settings.computerUse?.allowTerminalApps === true;
+    const customBlocked = new Set(
+      (db.settings.computerUse?.customBlockedApps ?? []).map((s) =>
+        s.trim().toLowerCase()
+      )
+    );
+    const rawWindows: DesktopWindowInfo[] = [
+      {
+        windowId: 1042,
+        appName: "Figma",
+        processName: "Figma",
+        pid: 4120,
+        title: "Ollie Design System — Figma",
+        displayId: 1,
+        x: 120,
+        y: 68,
+        width: 1440,
+        height: 920,
+        isFocused: true,
+        blockedReason: null,
+      },
+      {
+        windowId: 1088,
+        appName: "Google Chrome",
+        processName: "Google Chrome",
+        pid: 3891,
+        title: "Ollie Preview — localhost:1420",
+        displayId: 1,
+        x: 64,
+        y: 88,
+        width: 1320,
+        height: 860,
+        isFocused: false,
+        blockedReason: null,
+      },
+      {
+        windowId: 1125,
+        appName: "Visual Studio Code",
+        processName: "Code",
+        pid: 5104,
+        title: "ollie-desktop — ComputerUseSection.tsx",
+        displayId: 2,
+        x: 1800,
+        y: 60,
+        width: 1600,
+        height: 1040,
+        isFocused: false,
+        blockedReason: null,
+      },
+      {
+        windowId: 1190,
+        appName: "Notes",
+        processName: "Notes",
+        pid: 2802,
+        title: "Release Checklist v1.4",
+        displayId: 1,
+        x: 220,
+        y: 140,
+        width: 820,
+        height: 640,
+        isFocused: false,
+        blockedReason: null,
+      },
+      {
+        windowId: 1204,
+        appName: "iTerm2",
+        processName: "iTerm2",
+        pid: 6200,
+        title: "zsh — ~/codes/Ollie",
+        displayId: 2,
+        x: 1920,
+        y: 200,
+        width: 960,
+        height: 620,
+        isFocused: false,
+        blockedReason: allowTerminal ? null : "denylist",
+      },
+      {
+        windowId: 1299,
+        appName: "1Password",
+        processName: "1Password",
+        pid: 2110,
+        title: "1Password Vault",
+        displayId: 1,
+        x: 420,
+        y: 220,
+        width: 780,
+        height: 540,
+        isFocused: false,
+        blockedReason: "denylist",
+      },
+      {
+        windowId: 1301,
+        appName: "Ollie",
+        processName: "ollie-desktop",
+        pid: 1001,
+        title: "Ollie",
+        displayId: 1,
+        x: 100,
+        y: 50,
+        width: 1380,
+        height: 880,
+        isFocused: false,
+        blockedReason: "ollie_self",
+      },
+    ];
+    return rawWindows.map((win) => {
+      if (win.blockedReason) return win;
+      const appLower = win.appName.toLowerCase();
+      const procLower = win.processName.toLowerCase();
+      if (
+        Array.from(customBlocked).some(
+          (entry) =>
+            entry && (appLower.includes(entry) || procLower.includes(entry))
+        )
+      ) {
+        return { ...win, blockedReason: "denylist" };
+      }
+      return win;
+    });
+  },
+
+  async getThreadComputerScope(
+    threadId: string
+  ): Promise<ThreadComputerScope> {
+    return clone(
+      db.threadComputerScopes[threadId] ?? { mode: "full_desktop" }
+    );
+  },
+
+  async setThreadComputerScope(
+    threadId: string,
+    scope: ThreadComputerScope
+  ): Promise<ThreadComputerScope> {
+    const saved = clone(scope);
+    db.threadComputerScopes[threadId] = saved;
+    emit({
+      type: "thread_computer_scope_changed",
+      threadId,
+      scope: clone(saved),
+    });
+    return clone(saved);
+  },
+
+  async getComputerControlStatus(): Promise<ComputerControlStatus> {
+    return clone(db.computerControlStatus);
+  },
+
+  async emergencyStopComputer(): Promise<EmergencyStopComputerResult> {
+    const stoppedThreadIds = db.computerControlStatus.threadId
+      ? [db.computerControlStatus.threadId]
+      : [];
+    db.computerControlStatus = {
+      ...db.computerControlStatus,
+      active: false,
+      threadId: null,
+      targetApp: null,
+      targetWindowTitle: null,
+      queuedCount: 0,
+    };
+    emit({
+      type: "computer_control_changed",
+      status: clone(db.computerControlStatus),
+    });
+    return { stoppedThreadIds };
+  },
+
+  async clearComputerScreenshots(): Promise<ClearComputerScreenshotsResult> {
+    const deletedCount = db.computerDoctor.screenshotCount;
+    db.computerDoctor.screenshotCount = 0;
+    db.computerDoctor.screenshotBytes = 0;
+    return { deletedCount };
   },
 
   async createAccount(input: CreateAccountInput): Promise<ByosAccount> {

@@ -459,7 +459,7 @@ const enUS = {
   register: "Register",
   // MCP & Browser-Use
   agentsModeCli: "CLI Agents",
-  agentsModeMcp: "MCP & Browser-Use",
+  agentsModeMcp: "MCP, Browser & Computer",
   browserUseTitle: "Built-in Browser-Use",
   browserUseSubtitle:
     "Pure Rust CDP browser automation exposed as a built-in MCP server to all agents.",
@@ -672,7 +672,7 @@ const enUS = {
   mcpServerIdLabel: "Server ID (Slug)",
   mcpServerIdPlaceholder: "filesystem",
   mcpServerIdHint:
-    "Letters, digits, underscores, or hyphens ([a-zA-Z0-9_-]+). Reserved: ollie_browser.",
+    "Letters, digits, underscores, or hyphens ([a-zA-Z0-9_-]+). Reserved: ollie_browser, ollie_computer.",
   mcpServerNameLabel: "Display Name",
   mcpServerNamePlaceholder: "Filesystem MCP",
   mcpServerCommandLabel: "Command",
@@ -698,7 +698,7 @@ const enUS = {
   mcpValidationIdFormat:
     "Server ID may only contain letters, digits, underscores, and hyphens ([a-zA-Z0-9_-]+).",
   mcpValidationIdReserved:
-    "“ollie_browser” is reserved for the built-in Browser-Use server.",
+    "“ollie_browser” and “ollie_computer” are reserved for built-in Ollie servers.",
   mcpValidationIdDuplicate: "An MCP server with ID “{id}” already exists.",
   mcpValidationNameRequired: "Display name is required.",
   mcpValidationCommandRequired: "Command is required.",
@@ -800,6 +800,107 @@ const enUS = {
   ctxRename: "Rename",
   ctxCopyPath: "Copy workspace path",
   ctxCopiedPath: "Copied workspace path",
+  // Computer-Use (Desktop Automation)
+  computerUseTitle: "Built-in Computer-Use",
+  computerUseSubtitle:
+    "Pure Rust desktop screenshot & mouse/keyboard automation exposed as a built-in MCP server. Off by default; always blocks Ollie itself and OS security dialogs, and enforces Plan mode read-only.",
+  computerUseBuiltinBadge: "ollie_computer · 11 tools",
+  computerUseEnabledToast: "Built-in Computer-Use enabled",
+  computerUseDisabledToast: "Built-in Computer-Use disabled",
+  computerSettingsSavedToast: "Computer-Use settings saved",
+  computerDoctorTitle: "Computer Doctor",
+  computerDoctorChecking: "Checking desktop permissions and displays…",
+  computerDoctorRefresh: "Refresh Doctor",
+  computerDoctorUnsupported:
+    "Desktop automation is not supported on this platform ({platform}). macOS 13.5+ and Windows 11 are supported.",
+  computerDoctorReady: "Ready",
+  computerDoctorPermissionsNeeded: "Permissions needed",
+  computerPermScreenRecording: "Screen Recording",
+  computerPermAccessibility: "Accessibility",
+  computerPermGranted: "Granted",
+  computerPermMissing: "Not granted",
+  computerPermRequest: "Request Permission",
+  computerRestartAfterGrantHint:
+    "macOS requires quitting and restarting Ollie after granting Screen Recording permission for screen capture to take effect.",
+  computerWindowsInfoTitle: "Windows 11 DPI & UIPI",
+  computerWindowsInfoDesc:
+    "Multi-monitor mixed-DPI coordinate calibration is active. Because Ollie runs as a standard user, Windows UIPI blocks clicks into Administrator-elevated windows and surfaces a clear diagnostic.",
+  computerDisplaysLabel: "Detected Displays",
+  computerDisplayPrimary: "Primary",
+  computerNoDisplays: "No displays detected",
+  computerShortcutRegistered: "Global hotkey active",
+  computerShortcutNotRegistered: "Hotkey not registered",
+  computerResolutionLabel: "Screenshot Max Resolution",
+  computerResolutionHint:
+    "Downscales screenshots proportionally to balance visual clarity and multimodal token cost.",
+  computerResolution1024: "1024 px — Compact & fast",
+  computerResolution1280: "1280 px — Balanced (Recommended)",
+  computerResolution1568: "1568 px — High detail",
+  computerAllowTerminalLabel: "Allow Terminal Apps",
+  computerAllowTerminalDesc:
+    "Terminal, iTerm2, Warp, Alacritty, Kitty, and Windows Terminal are blocked by default.",
+  computerAllowTerminalWarning:
+    "Security warning: allowing GUI terminal apps lets agents type arbitrary commands outside Ollie’s CLI sandbox and command approval gates. Keep off unless specifically needed.",
+  computerBlockedAppsLabel: "Custom Blocked Apps",
+  computerBlockedAppsPlaceholder:
+    "One app name, bundle ID, or executable per line or comma-separated (e.g. Slack, KeePassXC)",
+  computerBlockedAppsHint:
+    "Ollie itself and OS security dialogs (macOS TCC / SecurityAgent, Windows UAC) are always blocked. Password managers are blocked by default.",
+  computerEmergencyShortcutLabel: "Emergency Stop Shortcut",
+  computerEmergencyShortcutHint:
+    "Immediately aborts the active desktop control turn and releases any held modifier keys from any app.",
+  computerEmergencyShortcutPlaceholder: "CommandOrControl+Shift+Escape",
+  computerShortcutPresets: "Presets",
+  computerResetShortcut: "Reset Default",
+  computerSaveControls: "Save",
+  computerScreenshotCacheLabel: "Screenshot Cache",
+  computerScreenshotCacheStats: "{count} files · {size}",
+  computerScreenshotCacheHint:
+    "Stored locally under {dir}. Retains at most 100 recent screenshots and auto-cleans files older than 24 hours.",
+  computerClearScreenshots: "Clear Screenshots",
+  computerOpenScreenshotsDir: "Open Folder",
+  computerActiveControlBanner: "Ollie is actively controlling: {target}",
+  computerDesktopFallback: "Desktop",
+  computerEmergencyStopBtn: "Emergency Stop",
+  computerDoctorFailed: "Computer-Use doctor probe failed: {reason}",
+  computerPermissionRequestFailed: "Permission request failed: {reason}",
+  computerScopeUpdateFailed: "Failed to update desktop scope: {reason}",
+  computerEmergencyStoppedToast:
+    "Emergency stop triggered — cancelled {count} active desktop control turn(s).",
+  computerEmergencyStopIdleToast:
+    "Emergency stop triggered — no active desktop control session.",
+  computerEmergencyStopFailed: "Emergency stop failed: {reason}",
+  computerScreenshotsClearedToast: "Cleared {count} cached screenshot(s).",
+  computerScreenshotsClearFailed: "Failed to clear screenshots: {reason}",
+  computerScopeTitle: "Desktop Control Scope",
+  computerScopeSubtitle:
+    "Applies live in memory for this thread without restarting CLI warm sessions.",
+  computerScopeFullDesktop: "Full Desktop",
+  computerScopeFullDesktopDesc:
+    "Allow visible non-blocked windows (Ollie & security dialogs stay protected)",
+  computerScopePaused: "Paused",
+  computerScopePausedDesc:
+    "Temporarily pause desktop automation for this thread only",
+  computerScopeLockedShort: "Lock: {target}",
+  computerScopeControllingShort: "Controlling: {target}",
+  computerScopeWindowsHeader: "Lock to running window / app",
+  computerScopeRefreshWindows: "Refresh windows",
+  computerScopeLoadingWindows: "Scanning desktop windows…",
+  computerScopeNoWindows: "No eligible visible windows found.",
+  computerScopeLockApp: "Lock App",
+  computerScopeLockAppTitle: "Lock to all windows of {app}",
+  computerScopeWindowUntitled: "(Untitled window)",
+  computerScopeHiddenBlocked: "{count} protected/blocked window(s) hidden",
+  computerScopeStopNow: "Stop desktop control",
+  computerScopeOpenSettings: "Computer-Use settings",
+  toolViewScreenshot: "View Screenshot",
+  toolScreenshotUnavailable:
+    "Preview unavailable (file may have been cleaned up or moved).",
+  computerHudControlling: "Ollie controlling: {target}",
+  computerHudIdle: "Ollie Desktop Ready",
+  computerHudQueued: "+{count} queued",
+  computerHudStop: "Stop",
+  computerHudStopping: "Stopping…",
 } as const;
 
 type Dictionary = Record<keyof typeof enUS, string>;
@@ -1260,7 +1361,7 @@ const zhCN: Dictionary = {
   register: "注册",
   // MCP & Browser-Use
   agentsModeCli: "CLI 智能体",
-  agentsModeMcp: "MCP 与 Browser-Use",
+  agentsModeMcp: "MCP、浏览器与桌面",
   browserUseTitle: "内置 Browser-Use",
   browserUseSubtitle:
     "基于纯 Rust CDP 的内置浏览器操控引擎，以内置 MCP 服务自动提供给全部智能体。",
@@ -1464,7 +1565,7 @@ const zhCN: Dictionary = {
   mcpServerIdLabel: "服务 ID（Slug）",
   mcpServerIdPlaceholder: "filesystem",
   mcpServerIdHint:
-    "仅支持字母、数字、下划线或连字符（[a-zA-Z0-9_-]+），不能与保留名 ollie_browser 冲突。",
+    "仅支持字母、数字、下划线或连字符（[a-zA-Z0-9_-]+），不能与保留名 ollie_browser、ollie_computer 冲突。",
   mcpServerNameLabel: "显示名称",
   mcpServerNamePlaceholder: "本地文件系统 MCP",
   mcpServerCommandLabel: "启动命令",
@@ -1490,7 +1591,7 @@ const zhCN: Dictionary = {
   mcpValidationIdFormat:
     "服务 ID 仅允许包含字母、数字、下划线和连字符（[a-zA-Z0-9_-]+）。",
   mcpValidationIdReserved:
-    "「ollie_browser」为内置 Browser-Use 保留标识，请使用其他 ID。",
+    "「ollie_browser」与「ollie_computer」为内置服务保留标识，请使用其他 ID。",
   mcpValidationIdDuplicate: "服务 ID「{id}」已存在，请使用唯一标识。",
   mcpValidationNameRequired: "请填写显示名称。",
   mcpValidationCommandRequired: "请填写启动命令。",
@@ -1592,6 +1693,105 @@ const zhCN: Dictionary = {
   ctxRename: "重命名",
   ctxCopyPath: "复制工作区路径",
   ctxCopiedPath: "已复制工作区路径",
+  // Computer-Use (Desktop Automation)
+  computerUseTitle: "内置桌面操控 (Computer-Use)",
+  computerUseSubtitle:
+    "基于纯 Rust 的本机截图与键鼠操控引擎，作为内置 MCP 服务按需提供给智能体。默认关闭，始终硬拦截 Ollie 自身窗口与系统鉴权弹窗，Plan 模式仅允许只读观测。",
+  computerUseBuiltinBadge: "ollie_computer · 11 个工具",
+  computerUseEnabledToast: "已启用内置桌面操控",
+  computerUseDisabledToast: "已停用内置桌面操控",
+  computerSettingsSavedToast: "已保存桌面操控配置",
+  computerDoctorTitle: "桌面环境体检 (Computer Doctor)",
+  computerDoctorChecking: "正在检测系统权限与显示器…",
+  computerDoctorRefresh: "重新体检",
+  computerDoctorUnsupported:
+    "当前平台（{platform}）暂不支持桌面操控，目前支持 macOS 13.5+ 与 Windows 11。",
+  computerDoctorReady: "已就绪",
+  computerDoctorPermissionsNeeded: "需要授权",
+  computerPermScreenRecording: "屏幕录制权限",
+  computerPermAccessibility: "辅助功能权限",
+  computerPermGranted: "已授权",
+  computerPermMissing: "未授权",
+  computerPermRequest: "请求授权",
+  computerRestartAfterGrantHint:
+    "macOS 授予「屏幕录制」权限后，需完全退出并重启 Ollie 才能生效。",
+  computerWindowsInfoTitle: "Windows 11 DPI 与 UIPI 保护",
+  computerWindowsInfoDesc:
+    "已启用跨屏异构 DPI 精确坐标校准。Ollie 以普通用户权限运行，受 Windows UIPI 隔离限制无法点击管理员提权窗口，命中时将直接返回清晰诊断提示。",
+  computerDisplaysLabel: "已检测显示器",
+  computerDisplayPrimary: "主屏",
+  computerNoDisplays: "未检测到显示器",
+  computerShortcutRegistered: "全局热键已注册",
+  computerShortcutNotRegistered: "热键未注册",
+  computerResolutionLabel: "截图最大长边分辨率",
+  computerResolutionHint:
+    "按长边等比降采样，平衡视觉识别清晰度与多模态 Token 消耗。",
+  computerResolution1024: "1024 px — 轻量快速",
+  computerResolution1280: "1280 px — 均衡清晰（推荐）",
+  computerResolution1568: "1568 px — 高清细节",
+  computerAllowTerminalLabel: "允许操控桌面终端模拟器",
+  computerAllowTerminalDesc:
+    "默认拦截 Terminal、iTerm2、Warp、Alacritty、Kitty 及 Windows Terminal 等桌面终端。",
+  computerAllowTerminalWarning:
+    "安全提示：放行桌面终端模拟器可能让智能体通过图形终端输入任意命令，绕过 Ollie 的 CLI 沙箱与命令审批策略。除非确有需要，建议保持关闭。",
+  computerBlockedAppsLabel: "自定义屏蔽应用列表",
+  computerBlockedAppsPlaceholder:
+    "每行一个或用逗号分隔，支持应用名、Bundle ID 或可执行文件名（如 Slack、KeePassXC）",
+  computerBlockedAppsHint:
+    "Ollie 自身窗口与系统鉴权弹窗（macOS TCC / SecurityAgent、Windows UAC）始终硬拦截不可关闭；密码管理器默认拦截。",
+  computerEmergencyShortcutLabel: "全局急停快捷键",
+  computerEmergencyShortcutHint:
+    "在任意应用前台按下均可立即中止桌面操控回合，并自动释放可能按下的修饰键。",
+  computerEmergencyShortcutPlaceholder: "CommandOrControl+Shift+Escape",
+  computerShortcutPresets: "快捷预设",
+  computerResetShortcut: "恢复默认",
+  computerSaveControls: "保存",
+  computerScreenshotCacheLabel: "截图缓存",
+  computerScreenshotCacheStats: "{count} 张 · {size}",
+  computerScreenshotCacheHint:
+    "保存于本地 {dir}。最多保留最近 100 张，超过 24 小时自动清理。",
+  computerClearScreenshots: "一键清空截图",
+  computerOpenScreenshotsDir: "打开目录",
+  computerActiveControlBanner: "Ollie 正在控制：{target}",
+  computerDesktopFallback: "桌面",
+  computerEmergencyStopBtn: "立即急停",
+  computerDoctorFailed: "桌面操控环境检测失败：{reason}",
+  computerPermissionRequestFailed: "权限请求失败：{reason}",
+  computerScopeUpdateFailed: "切换桌面控制范围失败：{reason}",
+  computerEmergencyStoppedToast:
+    "已触发桌面急停，中止了 {count} 个正在操控桌面的轮次。",
+  computerEmergencyStopIdleToast:
+    "已触发桌面急停（当前无活跃桌面控制会话）。",
+  computerEmergencyStopFailed: "急停失败：{reason}",
+  computerScreenshotsClearedToast: "已清理 {count} 张缓存截图。",
+  computerScreenshotsClearFailed: "清空截图缓存失败：{reason}",
+  computerScopeTitle: "本会话桌面控制范围",
+  computerScopeSubtitle:
+    "按会话即时生效，不改 CLI 启动参数，热进程池 100% 复用不重启。",
+  computerScopeFullDesktop: "全桌面",
+  computerScopeFullDesktopDesc:
+    "允许操作所有非黑名单可见窗口（自动拦截 Ollie 自身与高危弹窗）",
+  computerScopePaused: "已暂停",
+  computerScopePausedDesc: "仅在本会话临时暂停桌面操控，不影响其他会话",
+  computerScopeLockedShort: "锁定: {target}",
+  computerScopeControllingShort: "正在控制: {target}",
+  computerScopeWindowsHeader: "锁定到运行中的窗口或应用",
+  computerScopeRefreshWindows: "刷新窗口列表",
+  computerScopeLoadingWindows: "正在枚举可见桌面窗口…",
+  computerScopeNoWindows: "未发现可锁定的可见桌面窗口。",
+  computerScopeLockApp: "锁定应用",
+  computerScopeLockAppTitle: "锁定 {app} 的全部窗口",
+  computerScopeWindowUntitled: "（无标题窗口）",
+  computerScopeHiddenBlocked: "已自动隐藏 {count} 个受保护/拦截窗口",
+  computerScopeStopNow: "停止桌面控制",
+  computerScopeOpenSettings: "桌面操控设置",
+  toolViewScreenshot: "查看截图",
+  toolScreenshotUnavailable: "无法加载缩略图（截图可能已被清理或移动）。",
+  computerHudControlling: "Ollie 正在控制: {target}",
+  computerHudIdle: "Ollie 桌面控制待命",
+  computerHudQueued: "+{count} 排队",
+  computerHudStop: "停止",
+  computerHudStopping: "正在停止…",
 };
 
 export type TranslationKey = keyof typeof enUS;

@@ -1949,3 +1949,237 @@ test("Composer and ContextUsageRing store selectors remain Object.is-stable duri
     handleEngineEvent({ type: "thread_deleted", threadId });
   }
 });
+
+test("Computer-Use pure helpers parse blocked apps, shortcuts, byte sizes, and screenshot paths accurately", async () => {
+  const {
+    extractScreenshotPath,
+    formatByteSize,
+    formatComputerShortcut,
+    formatCustomBlockedApps,
+    isScreenshotToolName,
+    normalizeComputerUseSettings,
+    parseCustomBlockedApps,
+    parseShortcutDisplayKeys,
+  } = await import("./ipc/computer.ts");
+
+  assert.deepEqual(
+    parseCustomBlockedApps("Slack, 1Password\nslack\n  KeePassXC , "),
+    ["Slack", "1Password", "KeePassXC"]
+  );
+  assert.equal(formatCustomBlockedApps(["Slack", "Notes"]), "Slack\nNotes");
+
+  assert.equal(
+    formatComputerShortcut("CommandOrControl+Shift+Escape", true),
+    "⌘⇧⎋"
+  );
+  assert.equal(
+    formatComputerShortcut("CommandOrControl+Shift+Escape", false),
+    "Ctrl+Shift+Esc"
+  );
+  assert.equal(formatComputerShortcut("Alt+Shift+Escape", false), "Alt+Shift+Esc");
+  assert.deepEqual(parseShortcutDisplayKeys("Alt+Shift+Escape", true), {
+    keys: ["⌥", "⇧", "⎋"],
+    joinWithPlus: false,
+  });
+
+  assert.equal(formatByteSize(0), "0 B");
+  assert.equal(formatByteSize(512), "512 B");
+  assert.equal(formatByteSize(1536), "1.5 KB");
+  assert.equal(formatByteSize(1_572_864), "1.5 MB");
+
+  const macDefaults = normalizeComputerUseSettings(undefined, "macos");
+  assert.deepEqual(macDefaults, {
+    enabled: false,
+    maxScreenshotDimension: 1280,
+    allowTerminalApps: false,
+    customBlockedApps: [],
+    emergencyStopShortcut: "CommandOrControl+Shift+Escape",
+  });
+  const winDefaults = normalizeComputerUseSettings({ maxScreenshotDimension: -10 }, "windows");
+  assert.equal(winDefaults.maxScreenshotDimension, 1280);
+  assert.equal(winDefaults.emergencyStopShortcut, "Alt+Shift+Escape");
+
+  assert.equal(isScreenshotToolName("computer_screenshot"), true);
+  assert.equal(isScreenshotToolName("ollie_computer__computer_click"), true);
+  assert.equal(isScreenshotToolName("mcp__ollie_browser__browser_screenshot"), true);
+  assert.equal(isScreenshotToolName("read_file"), false);
+
+  assert.equal(
+    extractScreenshotPath(
+      "computer_screenshot",
+      "Captured 1280x800 (ratio 16/10) -> /Users/alice/.ollie/computer/screenshots/shot_01.jpg"
+    ),
+    "/Users/alice/.ollie/computer/screenshots/shot_01.jpg"
+  );
+  assert.equal(
+    extractScreenshotPath(
+      "ollie_computer__computer_click",
+      '{"ok":true,"path":"/Users/Alice Smith/.ollie/computer/screenshots/click 2.jpeg"}'
+    ),
+    "/Users/Alice Smith/.ollie/computer/screenshots/click 2.jpeg"
+  );
+  assert.equal(
+    extractScreenshotPath(
+      "browser_screenshot",
+      "Saved screenshot to C:\\Users\\alice\\.ollie\\browser\\screenshots\\page.png"
+    ),
+    "C:\\Users\\alice\\.ollie\\browser\\screenshots\\page.png"
+  );
+  assert.equal(
+    extractScreenshotPath(
+      "computer_screenshot",
+      "Saved: screenshots/relative_capture.png"
+    ),
+    "screenshots/relative_capture.png"
+  );
+  assert.equal(
+    extractScreenshotPath(
+      "read_file",
+      "/Users/alice/.ollie/computer/screenshots/shot_01.jpg"
+    ),
+    null
+  );
+  assert.equal(
+    extractScreenshotPath(
+      "computer_screenshot",
+      "/Users/alice/.ollie/computer/not_screenshots/shot_01.jpg"
+    ),
+    null
+  );
+});
+
+test("Computer-Use store & preview backend handle Doctor, permissions, windows denylist, scope locking, draft transfer, and emergency stop", async () => {
+  const {
+    DEFAULT_COMPUTER_USE_SETTINGS,
+    getState,
+    handleEngineEvent,
+    storeActions,
+  } = await loadStoreModule();
+  const { previewBackend } = await import("./ipc/preview.ts");
+
+  assert.equal(DEFAULT_COMPUTER_USE_SETTINGS.enabled, false);
+  assert.equal(DEFAULT_COMPUTER_USE_SETTINGS.maxScreenshotDimension, 1280);
+  assert.equal(DEFAULT_COMPUTER_USE_SETTINGS.allowTerminalApps, false);
+  assert.deepEqual(DEFAULT_COMPUTER_USE_SETTINGS.customBlockedApps, []);
+
+  await storeActions.init();
+  const origSettings = structuredClone(getState().settings);
+
+  try {
+    // 1. Computer Doctor probe & permission request
+    const doc = await storeActions.probeComputerDoctor();
+    assert.ok(doc && doc.supported);
+    assert.equal(doc.displays.length, 2);
+    assert.equal(doc.accessibilityGranted, false);
+
+    const grantedDoc = await storeActions.requestComputerPermission("accessibility");
+    assert.equal(grantedDoc?.accessibilityGranted, true);
+    assert.equal(getState().computerDoctor?.accessibilityGranted, true);
+
+    const screenDoc = await storeActions.requestComputerPermission("screen_recording");
+    assert.equal(screenDoc?.needsRestartAfterGrant, true);
+
+    // 2. Window listing respects allowTerminalApps & customBlockedApps
+    const windowsBlocked = await previewBackend.listDesktopWindows();
+    const termBlocked = windowsBlocked.find((w) => w.appName === "iTerm2");
+    assert.equal(termBlocked?.blockedReason, "denylist");
+    assert.equal(
+      windowsBlocked.find((w) => w.appName === "Ollie")?.blockedReason,
+      "ollie_self"
+    );
+
+    await storeActions.updateSettings({
+      computerUse: {
+        ...DEFAULT_COMPUTER_USE_SETTINGS,
+        enabled: true,
+        allowTerminalApps: true,
+        customBlockedApps: ["Notes"],
+        emergencyStopShortcut: "Alt+Shift+Escape",
+      },
+    });
+    const windowsAllowed = await previewBackend.listDesktopWindows();
+    assert.equal(
+      windowsAllowed.find((w) => w.appName === "iTerm2")?.blockedReason,
+      null
+    );
+    assert.equal(
+      windowsAllowed.find((w) => w.appName === "Notes")?.blockedReason,
+      "denylist"
+    );
+
+    // 3. Thread computer scope switching & live events
+    const threadId = getState().threads[0].threadId;
+    const lockedScope = {
+      mode: "locked_window",
+      windowId: 1042,
+      appName: "Figma",
+      title: "Ollie Design System — Figma",
+    };
+    await storeActions.setThreadComputerScope(threadId, lockedScope);
+    assert.deepEqual(getState().threadComputerScopes[threadId], lockedScope);
+    assert.deepEqual(await previewBackend.getThreadComputerScope(threadId), lockedScope);
+
+    await storeActions.setThreadComputerScope(threadId, { mode: "paused" });
+    assert.deepEqual(getState().threadComputerScopes[threadId], { mode: "paused" });
+
+    // 4. Draft thread scope carries over to newly materialized thread
+    const draft = storeActions.startDraftThread(null);
+    await storeActions.setThreadComputerScope(draft.draftKey, {
+      mode: "locked_app",
+      appName: "Figma",
+    });
+    assert.deepEqual(getState().threadComputerScopes[draft.draftKey], {
+      mode: "locked_app",
+      appName: "Figma",
+    });
+    const sent = await storeActions.sendMessage({
+      threadId: draft.draftKey,
+      prompt: "Inspect Figma frame",
+      agentId: "codex",
+    });
+    assert.equal(sent, true);
+    const createdThreadId = getState().activeThreadId;
+    assert.ok(createdThreadId && !createdThreadId.startsWith("__draft__:"));
+    assert.equal(getState().threadComputerScopes[draft.draftKey], undefined);
+    assert.deepEqual(getState().threadComputerScopes[createdThreadId], {
+      mode: "locked_app",
+      appName: "Figma",
+    });
+    assert.deepEqual(await previewBackend.getThreadComputerScope(createdThreadId), {
+      mode: "locked_app",
+      appName: "Figma",
+    });
+
+    // 5. Control status event & emergency stop
+    handleEngineEvent({
+      type: "computer_control_changed",
+      status: {
+        active: true,
+        threadId,
+        targetApp: "Figma",
+        targetWindowTitle: "Ollie Design System — Figma",
+        queuedCount: 1,
+        emergencyStopShortcut: "Alt+Shift+Escape",
+      },
+    });
+    assert.equal(getState().computerControlStatus?.active, true);
+    assert.equal(getState().computerControlStatus?.targetApp, "Figma");
+
+    await storeActions.emergencyStopComputer();
+    assert.equal(getState().computerControlStatus?.active, false);
+
+    // 6. Clear cached screenshots
+    const cleared = await storeActions.clearComputerScreenshots();
+    assert.ok(cleared && cleared.deletedCount >= 0);
+    const afterClear = await storeActions.probeComputerDoctor();
+    assert.equal(afterClear?.screenshotCount, 0);
+    assert.equal(afterClear?.screenshotBytes, 0);
+
+    // Cleanup created thread
+    await storeActions.cancelTurn(createdThreadId);
+    await storeActions.deleteThread(createdThreadId);
+    assert.equal(getState().threadComputerScopes[createdThreadId], undefined);
+  } finally {
+    await storeActions.updateSettings(origSettings);
+  }
+});

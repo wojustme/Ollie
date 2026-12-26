@@ -495,6 +495,80 @@ export interface BrowserDoctorStatus {
   error: string | null;
 }
 
+export interface ComputerUseSettings {
+  enabled: boolean;
+  maxScreenshotDimension: number;
+  allowTerminalApps: boolean;
+  customBlockedApps: string[];
+  emergencyStopShortcut: string;
+}
+
+export interface DesktopDisplayInfo {
+  displayId: number;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleFactor: number;
+  isPrimary: boolean;
+}
+
+export interface DesktopWindowInfo {
+  windowId: number;
+  appName: string;
+  processName: string;
+  pid: number;
+  title: string;
+  displayId: number | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isFocused: boolean;
+  blockedReason: string | null;
+}
+
+export interface ComputerDoctorStatus {
+  supported: boolean;
+  platform: string;
+  screenRecordingGranted: boolean;
+  accessibilityGranted: boolean;
+  needsRestartAfterGrant: boolean;
+  displays: DesktopDisplayInfo[];
+  screenshotCount: number;
+  screenshotBytes: number;
+  screenshotsDir: string;
+  emergencyStopShortcut: string;
+  shortcutRegistered: boolean;
+  error: string | null;
+}
+
+export type ThreadComputerScope =
+  | { mode: "full_desktop" }
+  | { mode: "locked_window"; windowId: number; appName: string; title: string }
+  | { mode: "locked_app"; appName: string }
+  | { mode: "paused" };
+
+export interface ComputerControlStatus {
+  active: boolean;
+  threadId: string | null;
+  targetApp: string | null;
+  targetWindowTitle: string | null;
+  queuedCount: number;
+  emergencyStopShortcut: string;
+}
+
+export type ComputerPermissionKind = "screen_recording" | "accessibility";
+
+export interface EmergencyStopComputerResult {
+  stoppedThreadIds: string[];
+}
+
+export interface ClearComputerScreenshotsResult {
+  deletedCount: number;
+}
+
 export interface AppSettings {
   performanceMode: "eco" | "balanced" | "performance";
   locale: "zh-CN" | "en-US";
@@ -507,6 +581,7 @@ export interface AppSettings {
   minimizeToTray: boolean;
   agentOverrides?: Record<string, AgentOverrideConfig>;
   browserUse?: BrowserUseSettings;
+  computerUse?: ComputerUseSettings;
   mcpServers?: McpServerConfig[];
 }
 
@@ -584,6 +659,12 @@ export type EngineEvent =
   | { type: "power_changed"; onBattery: boolean }
   | { type: "settings_updated"; settings: AppSettings }
   | { type: "chrome_status_changed"; status: CurrentChromeStatus }
+  | { type: "computer_control_changed"; status: ComputerControlStatus }
+  | {
+      type: "thread_computer_scope_changed";
+      threadId: string;
+      scope: ThreadComputerScope;
+    }
   | {
       type: "system_notice";
       level: string;

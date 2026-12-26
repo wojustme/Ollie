@@ -13,12 +13,18 @@ import type {
   BrowserDoctorStatus,
   ByosAccount,
   ChromeExtensionCheckReport,
+  ClearComputerScreenshotsResult,
+  ComputerControlStatus,
+  ComputerDoctorStatus,
+  ComputerPermissionKind,
   ConnectSshInput,
   CreateAccountInput,
   CreateProjectInput,
   CreateThreadInput,
   CurrentChromeStatus,
   CustomAgentConfig,
+  DesktopWindowInfo,
+  EmergencyStopComputerResult,
   EngineEvent,
   KeepAwakeMode,
   LandWorktreeResult,
@@ -30,6 +36,7 @@ import type {
   SendMessageInput,
   SshBinding,
   SshProbe,
+  ThreadComputerScope,
   ThreadRecord,
   TurnRecord,
   UpdateProjectInput,
@@ -436,6 +443,59 @@ export async function disconnectCurrentChrome(): Promise<CurrentChromeStatus> {
 export async function closeManagedBrowser(): Promise<BrowserDoctorStatus> {
   if (!isTauriRuntime()) return previewBackend.closeManagedBrowser();
   return invoke<BrowserDoctorStatus>("close_managed_browser");
+}
+
+// Computer-Use (Desktop Automation)
+export async function probeComputerDoctor(): Promise<ComputerDoctorStatus> {
+  if (!isTauriRuntime()) return previewBackend.probeComputerDoctor();
+  return invoke<ComputerDoctorStatus>("probe_computer_doctor");
+}
+
+export async function requestComputerPermission(
+  kind: ComputerPermissionKind
+): Promise<ComputerDoctorStatus> {
+  if (!isTauriRuntime()) return previewBackend.requestComputerPermission(kind);
+  return invoke<ComputerDoctorStatus>("request_computer_permission", { kind });
+}
+
+export async function listDesktopWindows(): Promise<DesktopWindowInfo[]> {
+  if (!isTauriRuntime()) return previewBackend.listDesktopWindows();
+  return invoke<DesktopWindowInfo[]>("list_desktop_windows");
+}
+
+export async function getThreadComputerScope(
+  threadId: string
+): Promise<ThreadComputerScope> {
+  if (!isTauriRuntime()) return previewBackend.getThreadComputerScope(threadId);
+  return invoke<ThreadComputerScope>("get_thread_computer_scope", { threadId });
+}
+
+export async function setThreadComputerScope(
+  threadId: string,
+  scope: ThreadComputerScope
+): Promise<ThreadComputerScope> {
+  if (!isTauriRuntime()) {
+    return previewBackend.setThreadComputerScope(threadId, scope);
+  }
+  return invoke<ThreadComputerScope>("set_thread_computer_scope", {
+    threadId,
+    scope,
+  });
+}
+
+export async function getComputerControlStatus(): Promise<ComputerControlStatus> {
+  if (!isTauriRuntime()) return previewBackend.getComputerControlStatus();
+  return invoke<ComputerControlStatus>("get_computer_control_status");
+}
+
+export async function emergencyStopComputer(): Promise<EmergencyStopComputerResult> {
+  if (!isTauriRuntime()) return previewBackend.emergencyStopComputer();
+  return invoke<EmergencyStopComputerResult>("emergency_stop_computer");
+}
+
+export async function clearComputerScreenshots(): Promise<ClearComputerScreenshotsResult> {
+  if (!isTauriRuntime()) return previewBackend.clearComputerScreenshots();
+  return invoke<ClearComputerScreenshotsResult>("clear_computer_screenshots");
 }
 
 // BYOS Accounts
