@@ -28,6 +28,16 @@ fn init_tracing() {
         .try_init();
 }
 
+/// Detect whether `ollie-desktop` was launched by Chrome as a Native Messaging Host
+/// (`chrome-extension://<id>/`, `chrome-native-host`, or `--chrome-native-host`).
+pub fn is_chrome_native_host_args(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| {
+        a.starts_with("chrome-extension://")
+            || a == "chrome-native-host"
+            || a == "--chrome-native-host"
+    })
+}
+
 /// Extract trailing CLI flags when invoked as a self-hosted stdio MCP server
 /// (`ollie-desktop mcp-stdio ...` or `ollie-desktop --mcp-stdio ...`).
 pub fn extract_mcp_stdio_args(args: &[String]) -> Option<&[String]> {
@@ -46,6 +56,9 @@ pub fn run_mcp_stdio(args: &[String]) -> i32 {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
+    if is_chrome_native_host_args(&args) {
+        std::process::exit(ollie_engine::run_chrome_native_host());
+    }
     if let Some(mcp_args) = extract_mcp_stdio_args(&args) {
         std::process::exit(run_mcp_stdio(mcp_args));
     }
@@ -107,6 +120,10 @@ pub fn run() {
             );
 
             engine.recover_interrupted_state();
+            let engine_for_ext = Arc::clone(&engine);
+            tauri::async_runtime::spawn(async move {
+                engine_for_ext.start_chrome_extension_bridge();
+            });
             tauri::async_runtime::spawn(OllieEngine::maintain_resources(Arc::downgrade(&engine)));
 
             match tray::setup_tray(&app_handle, Arc::clone(&engine)) {
@@ -203,6 +220,8 @@ pub fn run() {
             commands::agents::current_chrome_status,
             commands::agents::select_chrome_tab,
             commands::agents::disconnect_current_chrome,
+            commands::agents::reconnect_chrome_extension,
+            commands::agents::prepare_chrome_extension_dir,
             // BYOS Accounts & Keychain
             commands::accounts::create_account,
             commands::accounts::update_account,
@@ -230,7 +249,48 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_mcp_stdio_args;
+    use super::{extract_mcp_stdio_args, is_chrome_native_host_args};
+
+    #[test]
+    fn detects_chrome_native_host_launch_arguments() {
+        let mac_args: Vec<String> = [
+            "/Applications/Ollie.app/Contents/MacOS/ollie-desktop",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(is_chrome_native_host_args(&mac_args));
+
+        let win_args: Vec<String> = [
+            r"C:\Program Files\Ollie\ollie-desktop.exe",
+            "--parent-window=12345",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(is_chrome_native_host_args(&win_args));
+
+        let explicit_flag: Vec<String> = ["ollie-desktop", "--chrome-native-host"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(is_chrome_native_host_args(&explicit_flag));
+
+        let explicit_subcmd: Vec<String> = ["ollie-desktop", "chrome-native-host"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(is_chrome_native_host_args(&explicit_subcmd));
+
+        let gui_args: Vec<String> = ["ollie-desktop", "--other"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(!is_chrome_native_host_args(&gui_args));
+        assert!(!is_chrome_native_host_args(&[]));
+    }
 
     #[test]
     fn detects_mcp_stdio_first_arg_and_preserves_trailing_flags() {

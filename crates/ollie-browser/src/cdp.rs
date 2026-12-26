@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::AbortHandle;
 use tracing::{debug, trace, warn};
 
@@ -42,11 +42,64 @@ pub struct CdpEvent {
     pub params: Value,
 }
 
+enum CdpTransport {
+    WebSocket(AsyncMutex<WsWriter>),
+    Channel(Mutex<Option<mpsc::Sender<String>>>),
+}
+
+impl CdpTransport {
+    async fn send_text(&self, text: &str) -> BrowserResult<()> {
+        match self {
+            Self::WebSocket(writer) => {
+                let mut writer = writer.lock().await;
+                writer.send_text(text).await
+            }
+            Self::Channel(tx_lock) => {
+                let tx = tx_lock.lock().clone().ok_or_else(|| {
+                    BrowserError::WebSocket("CDP channel transport is closed".into())
+                })?;
+                tx.send(text.to_string()).await.map_err(|_| {
+                    BrowserError::WebSocket("CDP channel transport is closed".into())
+                })
+            }
+        }
+    }
+
+    async fn send_pong(&self, payload: &[u8]) -> BrowserResult<()> {
+        match self {
+            Self::WebSocket(writer) => {
+                let mut writer = writer.lock().await;
+                writer.send_pong(payload).await
+            }
+            Self::Channel(_) => Ok(()),
+        }
+    }
+
+    async fn send_close(&self, code: Option<u16>, reason: &str) -> BrowserResult<()> {
+        match self {
+            Self::WebSocket(writer) => {
+                let mut writer = writer.lock().await;
+                writer.send_close(code, reason).await
+            }
+            Self::Channel(tx_lock) => {
+                tx_lock.lock().take();
+                Ok(())
+            }
+        }
+    }
+
+    fn close_channel_sync(&self) {
+        if let Self::Channel(tx_lock) = self {
+            tx_lock.lock().take();
+        }
+    }
+}
+
 struct CdpClientInner {
     ws_url: String,
     next_id: AtomicU64,
     alive: AtomicBool,
-    writer: AsyncMutex<WsWriter>,
+    transport: CdpTransport,
     pending: Mutex<HashMap<u64, oneshot::Sender<BrowserResult<Value>>>>,
     console_buffers: Mutex<HashMap<String, VecDeque<ConsoleMessage>>>,
     events_tx: broadcast::Sender<CdpEvent>,
@@ -84,7 +137,7 @@ impl CdpClient {
             ws_url: ws_url.to_string(),
             next_id: AtomicU64::new(1),
             alive: AtomicBool::new(true),
-            writer: AsyncMutex::new(writer),
+            transport: CdpTransport::WebSocket(AsyncMutex::new(writer)),
             pending: Mutex::new(HashMap::new()),
             console_buffers: Mutex::new(HashMap::new()),
             events_tx,
@@ -101,6 +154,38 @@ impl CdpClient {
             inner,
             indicator: None,
         })
+    }
+
+    /// Construct a multiplexed CDP client backed by arbitrary async JSON-text channels
+    /// (for example, the Ollie Chrome Extension Native Messaging bridge).
+    pub fn from_channels(
+        label: String,
+        outgoing_tx: mpsc::Sender<String>,
+        incoming_rx: mpsc::Receiver<String>,
+    ) -> Self {
+        let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+
+        let inner = Arc::new(CdpClientInner {
+            ws_url: label,
+            next_id: AtomicU64::new(1),
+            alive: AtomicBool::new(true),
+            transport: CdpTransport::Channel(Mutex::new(Some(outgoing_tx))),
+            pending: Mutex::new(HashMap::new()),
+            console_buffers: Mutex::new(HashMap::new()),
+            events_tx,
+            reader_abort: Mutex::new(None),
+        });
+
+        let reader_inner = Arc::clone(&inner);
+        let join = tokio::spawn(async move {
+            cdp_channel_reader_loop(incoming_rx, reader_inner).await;
+        });
+        *inner.reader_abort.lock() = Some(join.abort_handle());
+
+        Self {
+            inner,
+            indicator: None,
+        }
     }
 
     /// Only for the desktop's explicitly approved "current Chrome" connection.
@@ -176,20 +261,32 @@ impl CdpClient {
         let (tx, rx) = oneshot::channel();
         self.inner.pending.lock().insert(id, tx);
 
-        let write_result = {
-            let mut writer = self.inner.writer.lock().await;
-            if !self.is_alive() {
-                self.inner.pending.lock().remove(&id);
-                return Err(BrowserError::WebSocket(
-                    "CDP WebSocket connection is closed".into(),
-                ));
+        let write_result = match &self.inner.transport {
+            CdpTransport::WebSocket(writer) => {
+                let mut writer = writer.lock().await;
+                if !self.is_alive() {
+                    self.inner.pending.lock().remove(&id);
+                    return Err(BrowserError::WebSocket(
+                        "CDP WebSocket connection is closed".into(),
+                    ));
+                }
+                writer.send_text(&serialized).await
             }
-            writer.send_text(&serialized).await
+            CdpTransport::Channel(_) => {
+                if !self.is_alive() {
+                    self.inner.pending.lock().remove(&id);
+                    return Err(BrowserError::WebSocket(
+                        "CDP channel transport is closed".into(),
+                    ));
+                }
+                self.inner.transport.send_text(&serialized).await
+            }
         };
 
         if let Err(err) = write_result {
             self.inner.pending.lock().remove(&id);
             self.inner.alive.store(false, Ordering::SeqCst);
+            self.inner.transport.close_channel_sync();
             return Err(err);
         }
 
@@ -233,13 +330,14 @@ impl CdpClient {
         self.inner.console_buffers.lock().remove(session_id);
     }
 
-    /// Gracefully close the underlying WebSocket connection and stop the background reader.
+    /// Gracefully close the underlying transport and stop the background reader.
     pub async fn close(&self) {
         self.inner.alive.store(false, Ordering::SeqCst);
-        {
-            let mut writer = self.inner.writer.lock().await;
-            let _ = writer.send_close(Some(1000), "client closing").await;
-        }
+        let _ = self
+            .inner
+            .transport
+            .send_close(Some(1000), "client closing")
+            .await;
         self.disconnect();
     }
 
@@ -252,11 +350,21 @@ impl CdpClient {
             return;
         }
         self.inner.alive.store(false, Ordering::SeqCst);
+        self.inner.transport.close_channel_sync();
         if let Some(handle) = self.inner.reader_abort.lock().take() {
             handle.abort();
         }
         fail_all_pending(&self.inner, "CDP client closed");
     }
+}
+
+async fn cdp_channel_reader_loop(mut rx: mpsc::Receiver<String>, inner: Arc<CdpClientInner>) {
+    while let Some(text) = rx.recv().await {
+        handle_cdp_json_message(&inner, &text);
+    }
+    inner.alive.store(false, Ordering::SeqCst);
+    inner.transport.close_channel_sync();
+    fail_all_pending(&inner, "CDP channel closed");
 }
 
 async fn cdp_reader_loop(mut reader: WsReader, inner: Arc<CdpClientInner>) {
@@ -269,16 +377,17 @@ async fn cdp_reader_loop(mut reader: WsReader, inner: Arc<CdpClientInner>) {
                 trace!("Ignoring unexpected binary WebSocket frame on CDP channel");
             }
             Ok(Some(WsIncoming::Ping(payload))) => {
-                let mut writer = inner.writer.lock().await;
-                if let Err(err) = writer.send_pong(&payload).await {
+                if let Err(err) = inner.transport.send_pong(&payload).await {
                     break format!("Failed sending Pong on CDP channel: {err}");
                 }
             }
             Ok(Some(WsIncoming::Pong(_))) => {}
             Ok(Some(WsIncoming::Close(code, close_reason))) => {
                 debug!(?code, close_reason, "CDP peer closed WebSocket connection");
-                let mut writer = inner.writer.lock().await;
-                let _ = writer.send_close(code.or(Some(1000)), "").await;
+                let _ = inner
+                    .transport
+                    .send_close(code.or(Some(1000)), "")
+                    .await;
                 break "CDP peer closed connection".to_string();
             }
             Ok(None) => {
@@ -609,5 +718,114 @@ mod tests {
             q.back().unwrap().text,
             format!("msg-{}", MAX_CONSOLE_MESSAGES_PER_SESSION + 24)
         );
+    }
+
+    #[tokio::test]
+    async fn channel_transport_handles_rpc_events_console_and_disconnect() {
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(16);
+        let (in_tx, in_rx) = mpsc::channel::<String>(16);
+
+        let client = CdpClient::from_channels(
+            "extension://com.ollie.browser_bridge".into(),
+            out_tx,
+            in_rx,
+        );
+        assert!(client.is_alive());
+        assert_eq!(client.ws_url(), "extension://com.ollie.browser_bridge");
+
+        let mut events = client.subscribe_events();
+
+        // Simulate peer handling commands + emitting console event.
+        let peer = tokio::spawn(async move {
+            // 1. Success response
+            let req1: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+            assert_eq!(req1["method"], "Target.getTargets");
+            let id1 = req1["id"].as_u64().unwrap();
+            in_tx
+                .send(
+                    json!({
+                        "id": id1,
+                        "result": { "targetInfos": [{ "targetId": "tab-1", "type": "page" }] }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+
+            // Emit a console event on session "ext-sess-1"
+            in_tx
+                .send(
+                    json!({
+                        "method": "Runtime.consoleAPICalled",
+                        "sessionId": "ext-sess-1",
+                        "params": {
+                            "type": "log",
+                            "args": [{ "type": "string", "value": "bridge ok" }],
+                            "timestamp": 1735123456789.0
+                        }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+
+            // 2. CDP error response
+            let req2: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+            assert_eq!(req2["method"], "Page.navigate");
+            assert_eq!(req2["sessionId"], "ext-sess-1");
+            let id2 = req2["id"].as_u64().unwrap();
+            in_tx
+                .send(
+                    json!({
+                        "id": id2,
+                        "error": { "code": -32000, "message": "Cannot navigate internal page" }
+                    })
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+
+            // 3. Receive third command and drop in_tx to simulate peer disconnect.
+            let _req3 = out_rx.recv().await.unwrap();
+            drop(in_tx);
+        });
+
+        let res1 = client.send("Target.getTargets", json!({}), None).await.unwrap();
+        assert_eq!(res1["targetInfos"][0]["targetId"], "tab-1");
+
+        let ev = events.recv().await.unwrap();
+        assert_eq!(ev.method, "Runtime.consoleAPICalled");
+        assert_eq!(ev.session_id.as_deref(), Some("ext-sess-1"));
+
+        let console = client.console_messages("ext-sess-1", None);
+        assert_eq!(console.len(), 1);
+        assert_eq!(console[0].text, "bridge ok");
+
+        let err2 = client
+            .send(
+                "Page.navigate",
+                json!({ "url": "chrome://settings" }),
+                Some("ext-sess-1"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, BrowserError::Cdp { code: -32000, .. }));
+
+        // Pending command fails cleanly when peer drops incoming channel.
+        let err3 = client
+            .send("Runtime.evaluate", json!({}), Some("ext-sess-1"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err3, BrowserError::WebSocket(_)));
+        peer.await.unwrap();
+        assert!(!client.is_alive());
+
+        // Synchronous disconnect on a fresh client closes outgoing channel immediately.
+        let (out_tx2, mut out_rx2) = mpsc::channel::<String>(4);
+        let (_in_tx2, in_rx2) = mpsc::channel::<String>(4);
+        let client2 = CdpClient::from_channels("extension://test".into(), out_tx2, in_rx2);
+        client2.disconnect();
+        assert!(!client2.is_alive());
+        assert!(out_rx2.recv().await.is_none());
     }
 }

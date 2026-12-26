@@ -1379,14 +1379,14 @@ async fn current_chrome_uses_live_targets_without_overwriting_manual_settings() 
             .unwrap();
         assert_eq!(connected.state, State::Connected);
         assert!(connected.tabs.iter().any(|t| t.target_id == first));
-        assert!(app.select_chrome_tab("bogus".into()).await.is_err());
-        app.select_chrome_tab(first).await.unwrap();
+        assert!(app.select_chrome_tab(Some("bogus".into())).await.is_err());
+        app.select_chrome_tab(Some(first)).await.unwrap();
         let resolve = |mode| app.resolve_turn_mcp_servers(mode).remove(0);
         let plan = resolve(AgentExecutionMode::Plan);
         assert_eq!(plan.args[1], "--browser-bridge");
         assert_ne!(resolve(AgentExecutionMode::Supervised).args, plan.args);
         assert_eq!(resolve(AgentExecutionMode::Plan).args, plan.args);
-        let selected = app.select_chrome_tab(second.clone()).await.unwrap();
+        let selected = app.select_chrome_tab(Some(second.clone())).await.unwrap();
         assert_eq!(selected.selected_target_id, Some(second));
         assert_ne!(resolve(AgentExecutionMode::Plan).args, plan.args);
         assert_eq!(

@@ -34,6 +34,10 @@ pub struct BrowserConfig {
     /// different tab when a selected target disappears.
     #[serde(default)]
     pub preferred_target_id: Option<String>,
+    /// When true and no explicit `preferred_target_id` is pinned, automatically
+    /// create a fresh tab via `Target.createTarget` instead of reusing an existing tab.
+    #[serde(default)]
+    pub auto_create_tab: bool,
     pub viewport_width: u32,
     pub viewport_height: u32,
 }
@@ -50,6 +54,7 @@ impl BrowserConfig {
             binary_path: None,
             cdp_endpoint: None,
             preferred_target_id: None,
+            auto_create_tab: false,
             viewport_width: 1280,
             viewport_height: 800,
         }
@@ -277,6 +282,9 @@ pub async fn probe_browser_status(config: &BrowserConfig) -> BrowserRuntimeStatu
     };
 
     if let Some(external_ep) = config.external_endpoint() {
+        if external_ep.starts_with("extension://") {
+            return status;
+        }
         match resolve_cdp_ws_url(external_ep, Duration::from_secs(2)).await {
             Ok(ws_url) => {
                 status.active_endpoint = Some(ws_url);

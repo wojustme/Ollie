@@ -94,7 +94,7 @@ pub async fn current_chrome_status(
 #[tauri::command]
 pub async fn select_chrome_tab(
     engine: State<'_, Arc<OllieEngine>>,
-    target_id: String,
+    target_id: Option<String>,
 ) -> Result<CurrentChromeStatus, String> {
     engine.select_chrome_tab(target_id).await.map_err(err_to_string)
 }
@@ -102,4 +102,23 @@ pub async fn select_chrome_tab(
 #[tauri::command]
 pub fn disconnect_current_chrome(engine: State<'_, Arc<OllieEngine>>) -> CurrentChromeStatus {
     engine.disconnect_current_chrome()
+}
+
+#[tauri::command]
+pub async fn reconnect_chrome_extension(
+    engine: State<'_, Arc<OllieEngine>>,
+) -> Result<CurrentChromeStatus, String> {
+    engine
+        .reconnect_chrome_extension()
+        .await
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub fn prepare_chrome_extension_dir(
+    engine: State<'_, Arc<OllieEngine>>,
+) -> Result<String, String> {
+    engine
+        .prepare_chrome_extension_dir()
+        .map_err(err_to_string)
 }

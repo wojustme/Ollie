@@ -104,6 +104,9 @@ impl SessionState {
             }
             self.active_target_id = None;
         }
+        if config.auto_create_tab && config.external_target_id().is_none() {
+            return Ok(None);
+        }
         Ok(choose_default_tab(tabs).map(|tab| tab.target_id.clone()))
     }
 }
@@ -405,11 +408,13 @@ impl BrowserManager {
             }
             guard.active_target_id = None;
 
-            // Best-effort switch to another remaining page tab if one exists.
-            if let Ok(remaining) = fetch_page_tabs(&client, None).await {
-                if let Some(next) = choose_default_tab(&remaining) {
-                    if guard.attach(&client, &next.target_id).await.is_ok() {
-                        guard.active_target_id = Some(next.target_id.clone());
+            if !self.inner.config.auto_create_tab {
+                // Best-effort switch to another remaining page tab if one exists.
+                if let Ok(remaining) = fetch_page_tabs(&client, None).await {
+                    if let Some(next) = choose_default_tab(&remaining) {
+                        if guard.attach(&client, &next.target_id).await.is_ok() {
+                            guard.active_target_id = Some(next.target_id.clone());
+                        }
                     }
                 }
             }
@@ -833,6 +838,139 @@ mod tests {
             state.target_for_action(&tabs, &config).unwrap().as_deref(),
             Some("0abcdef")
         );
+    }
+
+    #[test]
+    fn auto_create_tab_returns_none_unless_pinned_or_active_exists() {
+        let tabs = vec![TabInfo {
+            target_id: "tab-existing".into(),
+            title: "User Reading".into(),
+            url: "https://example.com".into(),
+            active: false,
+        }];
+        let mut config = BrowserConfig::from_browser_dir("unused");
+        config.cdp_endpoint = Some("extension://com.ollie.browser_bridge".into());
+        config.auto_create_tab = true;
+
+        // Without active_target_id or preferred_target_id, request a fresh tab instead of hijacking tab 0.
+        let mut state = SessionState::default();
+        assert_eq!(state.target_for_action(&tabs, &config).unwrap(), None);
+
+        // Once active_target_id is set and exists, reuse it.
+        state.active_target_id = Some("tab-existing".into());
+        assert_eq!(
+            state.target_for_action(&tabs, &config).unwrap().as_deref(),
+            Some("tab-existing")
+        );
+
+        // If the active tab is closed while unpinned, clear it and return None so a new tab is created.
+        state.active_target_id = Some("tab-closed".into());
+        assert_eq!(state.target_for_action(&tabs, &config).unwrap(), None);
+        assert_eq!(state.active_target_id, None);
+
+        // If the user explicitly pinned a tab, preserve strict TabNotFound behavior when closed.
+        config.preferred_target_id = Some("tab-pinned".into());
+        state.active_target_id = Some("tab-pinned".into());
+        assert!(matches!(
+            state.target_for_action(&tabs, &config),
+            Err(BrowserError::TabNotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn auto_create_tab_creates_fresh_tab_via_channel_client_and_still_allows_tab_select() {
+        use tokio::sync::mpsc;
+
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
+        let (in_tx, in_rx) = mpsc::channel::<String>(32);
+        let client = CdpClient::from_channels(
+            "extension://com.ollie.browser_bridge".into(),
+            out_tx,
+            in_rx,
+        );
+
+        let peer = tokio::spawn(async move {
+            let mut tabs = vec![json!({
+                "targetId": "tab-user-1",
+                "type": "page",
+                "title": "User Docs",
+                "url": "https://docs.example.com"
+            })];
+            let mut created_count = 0usize;
+            while let Some(raw) = out_rx.recv().await {
+                let req: Value = serde_json::from_str(&raw).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let result = match method {
+                    "Target.getTargets" => json!({ "targetInfos": tabs }),
+                    "Target.createTarget" => {
+                        created_count += 1;
+                        let new_id = format!("tab-ollie-{created_count}");
+                        let url = req["params"]["url"].as_str().unwrap_or("about:blank");
+                        tabs.push(json!({
+                            "targetId": new_id,
+                            "type": "page",
+                            "title": "Ollie Tab",
+                            "url": url
+                        }));
+                        json!({ "targetId": new_id })
+                    }
+                    "Target.attachToTarget" => {
+                        let tid = req["params"]["targetId"].as_str().unwrap();
+                        json!({ "sessionId": format!("sess-{tid}") })
+                    }
+                    "Target.activateTarget" | "Page.enable" | "Runtime.enable" | "Log.enable" => {
+                        json!({})
+                    }
+                    "Runtime.evaluate" => {
+                        let sid = req["sessionId"].as_str().unwrap_or("");
+                        let expr = req["params"]["expression"].as_str().unwrap_or("");
+                        if expr.contains("window.location.href") {
+                            json!({
+                                "result": {
+                                    "type": "object",
+                                    "value": { "url": "https://docs.example.com", "title": "User Docs" }
+                                }
+                            })
+                        } else {
+                            json!({ "result": { "type": "string", "value": sid } })
+                        }
+                    }
+                    _ => json!({}),
+                };
+                in_tx
+                    .send(json!({ "id": id, "result": result }).to_string())
+                    .await
+                    .unwrap();
+            }
+            created_count
+        });
+
+        let mut config = BrowserConfig::from_browser_dir("unused");
+        config.auto_create_tab = true;
+        let manager = BrowserManager::from_shared_client(config, client.clone());
+
+        // list_tabs sees existing user tabs without creating anything yet.
+        let initial_tabs = manager.list_tabs().await.unwrap();
+        assert_eq!(initial_tabs.len(), 1);
+        assert_eq!(initial_tabs[0].target_id, "tab-user-1");
+
+        // First page action automatically creates tab-ollie-1 instead of hijacking tab-user-1!
+        let sid = manager.evaluate_js("'check'").await.unwrap();
+        assert_eq!(sid, json!("sess-tab-ollie-1"));
+
+        // Second page action reuses tab-ollie-1 without creating another tab.
+        let sid2 = manager.evaluate_js("'check2'").await.unwrap();
+        assert_eq!(sid2, json!("sess-tab-ollie-1"));
+
+        // Explicit tab_select can still switch to any open user tab!
+        let selected = manager.tab_select("tab-user-1").await.unwrap();
+        assert_eq!(selected.target_id, "tab-user-1");
+        let sid3 = manager.evaluate_js("'check3'").await.unwrap();
+        assert_eq!(sid3, json!("sess-tab-user-1"));
+
+        client.disconnect();
+        assert_eq!(peer.await.unwrap(), 1);
     }
 
     async fn check_shared_snapshot_refs(first: &BrowserManager, second: &BrowserManager) {

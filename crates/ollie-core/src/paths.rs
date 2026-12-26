@@ -112,6 +112,21 @@ impl OlliePaths {
         self.browser_dir().join("screenshots")
     }
 
+    /// Bundled Chrome extension unpacked directory (`browser/chrome-extension`).
+    pub fn browser_extension_dir(&self) -> PathBuf {
+        self.browser_dir().join("chrome-extension")
+    }
+
+    /// Private Chrome extension bridge descriptor file (`browser/extension-bridge.json`).
+    pub fn browser_extension_bridge_path(&self) -> PathBuf {
+        self.browser_dir().join("extension-bridge.json")
+    }
+
+    /// Native Messaging Host manifest directory (`browser/native-messaging`).
+    pub fn browser_native_messaging_dir(&self) -> PathBuf {
+        self.browser_dir().join("native-messaging")
+    }
+
     /// Create all required Ollie directories safely if they do not yet exist.
     pub fn ensure_dirs(&self) -> OllieResult<()> {
         for dir in [
@@ -301,6 +316,18 @@ mod tests {
         assert_eq!(
             paths.browser_screenshots_dir(),
             tmp.join("browser").join("screenshots")
+        );
+        assert_eq!(
+            paths.browser_extension_dir(),
+            tmp.join("browser").join("chrome-extension")
+        );
+        assert_eq!(
+            paths.browser_extension_bridge_path(),
+            tmp.join("browser").join("extension-bridge.json")
+        );
+        assert_eq!(
+            paths.browser_native_messaging_dir(),
+            tmp.join("browser").join("native-messaging")
         );
 
         paths.ensure_dirs().unwrap();

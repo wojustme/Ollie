@@ -4,6 +4,7 @@
 
 mod attachments;
 mod chrome;
+pub mod chrome_extension;
 mod codex_proxy;
 mod collaboration;
 mod events;
@@ -15,6 +16,10 @@ mod remote;
 mod scheduler;
 mod session_manager;
 mod ssh_transport;
+pub use chrome_extension::{
+    run_chrome_native_host, sync_bundled_extension, sync_native_messaging_manifests,
+    BUILTIN_EXTENSION_ID, NATIVE_MESSAGING_HOST_NAME,
+};
 pub use ollie_remote::Directories as RemoteDirectories;
 pub use ssh_transport::ssh_auth_main;
 #[cfg(test)]
@@ -89,6 +94,7 @@ pub struct OllieEngine {
     store: Arc<OllieStore>,
     agents: Arc<AgentRuntime>,
     chrome: Mutex<chrome::ChromeSession>,
+    chrome_ext: chrome_extension::ChromeExtensionRuntime,
     ssh: Mutex<HashMap<String, Arc<remote::Session>>>,
     keep_awake: Arc<KeepAwakeController>,
     bridge: Arc<dyn HostBridge>,
@@ -112,11 +118,12 @@ impl OllieEngine {
             scheduler.set_mode(settings.performance_mode);
             agents.set_agent_overrides(settings.agent_overrides);
         }
-        Arc::new(Self {
+        let engine = Arc::new(Self {
             paths,
             store,
             agents,
             chrome: Mutex::default(),
+            chrome_ext: chrome_extension::ChromeExtensionRuntime::default(),
             ssh: Mutex::default(),
             keep_awake,
             bridge,
@@ -125,7 +132,9 @@ impl OllieEngine {
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
             quitting: AtomicBool::new(false),
-        })
+        });
+        engine.chrome_ext.attach_engine(Arc::downgrade(&engine));
+        engine
     }
 
     /// Cleanly reset any threads/approvals/questions left mid-flight from a prior crash.
@@ -251,12 +260,9 @@ impl OllieEngine {
     }
 
     pub fn update_settings(&self, settings: AppSettings) -> OllieResult<AppSettings> {
+        let previous = self.store.get_settings().ok();
         let saved = self.store.save_settings(&settings)?;
-        if !saved.browser_use.enabled {
-            self.disconnect_current_chrome();
-        } else {
-            self.chrome.lock().set_indicator_locale(&saved.locale);
-        }
+        self.apply_chrome_settings_update(previous.as_ref(), &saved);
         self.scheduler.set_mode(saved.performance_mode);
         self.agents
             .set_agent_overrides(saved.agent_overrides.clone());
@@ -756,6 +762,7 @@ impl OllieEngine {
     pub async fn shutdown(&self) {
         info!("shutting down OllieEngine");
         self.mark_quitting();
+        self.stop_chrome_extension_bridge();
         self.disconnect_current_chrome();
         self.scheduler.shutdown();
 

@@ -45,6 +45,7 @@ pub fn browser_config_from_settings(
         binary_path,
         cdp_endpoint,
         preferred_target_id: None,
+        auto_create_tab: false,
         viewport_width: settings.viewport_width.clamp(320, 7680),
         viewport_height: settings.viewport_height.clamp(240, 7680),
     }
@@ -365,6 +366,7 @@ mod tests {
             cdp_endpoint: Some("  ws://127.0.0.1:9222/devtools/browser/1  ".to_string()),
             viewport_width: 100,
             viewport_height: 99_999,
+            ..BrowserUseSettings::default()
         };
 
         let cfg = browser_config_from_settings(&paths, &settings);

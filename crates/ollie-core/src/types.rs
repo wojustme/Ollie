@@ -666,6 +666,12 @@ pub struct BrowserUseSettings {
     pub viewport_width: u32,
     #[serde(default = "default_viewport_height")]
     pub viewport_height: u32,
+    #[serde(default = "default_true")]
+    pub extension_enabled: bool,
+    #[serde(default = "default_true")]
+    pub extension_group_tabs: bool,
+    #[serde(default)]
+    pub custom_extension_ids: Vec<String>,
 }
 
 impl Default for BrowserUseSettings {
@@ -677,6 +683,9 @@ impl Default for BrowserUseSettings {
             cdp_endpoint: None,
             viewport_width: default_viewport_width(),
             viewport_height: default_viewport_height(),
+            extension_enabled: true,
+            extension_group_tabs: true,
+            custom_extension_ids: Vec::new(),
         }
     }
 }
@@ -712,7 +721,7 @@ pub struct BrowserDoctorStatus {
 }
 
 /// Ephemeral picker data. Never include Chrome connection details in AppSettings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChromeTab {
     pub target_id: String,
@@ -720,7 +729,7 @@ pub struct ChromeTab {
     pub url: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ChromeConnectionState {
     Disconnected,
@@ -729,12 +738,29 @@ pub enum ChromeConnectionState {
     Lost,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromeConnectionSource {
+    Extension,
+    RemoteDebugging,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CurrentChromeStatus {
     pub state: ChromeConnectionState,
     pub tabs: Vec<ChromeTab>,
     pub selected_target_id: Option<String>,
+    #[serde(default)]
+    pub source: Option<ChromeConnectionSource>,
+    #[serde(default)]
+    pub extension_version: Option<String>,
+    #[serde(default)]
+    pub native_host_installed: bool,
+    #[serde(default)]
+    pub extension_dir: String,
+    #[serde(default)]
+    pub builtin_extension_id: String,
 }
 
 /// Per-agent user overrides stored inside `AppSettings.agent_overrides`.
@@ -920,6 +946,8 @@ pub enum EngineEvent {
     #[serde(rename_all = "camelCase")]
     SettingsUpdated { settings: AppSettings },
     #[serde(rename_all = "camelCase")]
+    ChromeStatusChanged { status: CurrentChromeStatus },
+    #[serde(rename_all = "camelCase")]
     PowerChanged { on_battery: bool },
     #[serde(rename_all = "camelCase")]
     SystemNotice {
@@ -962,7 +990,66 @@ fn app_settings_backwards_compatible_without_browser_use_or_mcp_servers() {
     assert_eq!(parsed.browser_use.cdp_endpoint, None);
     assert_eq!(parsed.browser_use.viewport_width, 1280);
     assert_eq!(parsed.browser_use.viewport_height, 800);
+    assert!(parsed.browser_use.extension_enabled);
+    assert!(parsed.browser_use.extension_group_tabs);
+    assert!(parsed.browser_use.custom_extension_ids.is_empty());
     assert!(parsed.mcp_servers.is_empty());
+}
+
+#[test]
+fn chrome_extension_status_and_event_ipc_contract() {
+    let status = CurrentChromeStatus {
+        state: ChromeConnectionState::Connected,
+        tabs: vec![ChromeTab {
+            target_id: "tab-42".into(),
+            title: "GitHub".into(),
+            url: "https://github.com/".into(),
+        }],
+        selected_target_id: None,
+        source: Some(ChromeConnectionSource::Extension),
+        extension_version: Some("1.2.1".into()),
+        native_host_installed: true,
+        extension_dir: "/tmp/.ollie/browser/chrome-extension".into(),
+        builtin_extension_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+    };
+    let ev = EngineEvent::ChromeStatusChanged {
+        status: status.clone(),
+    };
+    let json = serde_json::to_value(&ev).unwrap();
+    assert_eq!(json["type"], "chrome_status_changed");
+    assert_eq!(json["status"]["state"], "connected");
+    assert_eq!(json["status"]["source"], "extension");
+    assert_eq!(json["status"]["extensionVersion"], "1.2.1");
+    assert_eq!(json["status"]["nativeHostInstalled"], true);
+    assert_eq!(
+        json["status"]["extensionDir"],
+        "/tmp/.ollie/browser/chrome-extension"
+    );
+    assert_eq!(
+        json["status"]["builtinExtensionId"],
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
+    assert!(json["status"]["selectedTargetId"].is_null());
+
+    let roundtrip: EngineEvent = serde_json::from_value(json).unwrap();
+    assert!(matches!(
+        roundtrip,
+        EngineEvent::ChromeStatusChanged { status: s } if s == status
+    ));
+
+    let remote_source = serde_json::to_value(ChromeConnectionSource::RemoteDebugging).unwrap();
+    assert_eq!(remote_source, "remote_debugging");
+
+    // Partial legacy status JSON without new fields deserializes cleanly via #[serde(default)].
+    let minimal: CurrentChromeStatus = serde_json::from_str(
+        r#"{"state":"disconnected","tabs":[],"selectedTargetId":null}"#,
+    )
+    .unwrap();
+    assert_eq!(minimal.source, None);
+    assert_eq!(minimal.extension_version, None);
+    assert!(!minimal.native_host_installed);
+    assert!(minimal.extension_dir.is_empty());
+    assert!(minimal.builtin_extension_id.is_empty());
 }
 
 #[test]

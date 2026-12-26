@@ -216,6 +216,7 @@ pub fn build_registry(opts: &StdioCliOptions) -> Result<ToolRegistry, String> {
         binary_path: opts.browser_binary.clone(),
         cdp_endpoint: opts.cdp_endpoint.clone(),
         preferred_target_id: None,
+        auto_create_tab: false,
         viewport_width: opts.viewport_width,
         viewport_height: opts.viewport_height,
     };
