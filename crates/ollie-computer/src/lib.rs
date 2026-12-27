@@ -14,6 +14,7 @@ pub mod guard;
 pub mod input;
 pub mod manager;
 pub mod platform;
+pub mod snapshot;
 
 pub use capture::{
     clear_screenshots, downscale_image, draw_cursor_crosshair, encode_jpeg, prune_screenshots,
@@ -38,11 +39,20 @@ pub use input::{
     interpolate_points, parse_key_chord, select_all_chord, KeyChord, KeySpec, PressedInputGuard,
 };
 pub use manager::{
-    ActionPointResult, ClickOptions, ComputerManager, ComputerStatusReport, CursorPosition,
-    KeyResult, MoveDragAction, MoveDragOptions, ScreenshotOptions, ScrollOptions, TypeResult,
-    TypeTextOptions, WaitOptions, WaitResult,
+    ActionPointResult, BatchOptions, BatchResult, BatchStep, BatchStepResult, ClickFeedbackHook,
+    ClickOptions, ComputerManager, ComputerStatusReport, CursorPosition, KeyResult,
+    MoveDragAction, MoveDragOptions, ScreenshotOptions, ScrollOptions, TypeResult,
+    TypeTextOptions, WaitOptions, WaitResult, DEFAULT_BATCH_DELAY_MS, MAX_BATCH_DELAY_MS,
+    MAX_BATCH_STEPS,
 };
 pub use platform::{
     default_platform_backend, MockAction, MockPlatformBackend, MockPlatformState,
     PermissionStatus, PlatformBackend, RawCapture,
+};
+pub use snapshot::{
+    build_snapshot_output, format_snapshot_tree, normalize_element_ref, AccessibilityNode,
+    SnapshotElement, SnapshotOptions, SnapshotOutput, DEFAULT_SNAPSHOT_MAX_DEPTH,
+    DEFAULT_SNAPSHOT_MAX_ELEMENTS, DEFAULT_SNAPSHOT_TIMEOUT_MS, MAX_SNAPSHOT_MAX_DEPTH,
+    MAX_SNAPSHOT_MAX_ELEMENTS, MAX_SNAPSHOT_TIMEOUT_MS, MAX_SNAPSHOT_TREE_BYTES,
+    MIN_SNAPSHOT_MAX_DEPTH, MIN_SNAPSHOT_MAX_ELEMENTS, MIN_SNAPSHOT_TIMEOUT_MS,
 };

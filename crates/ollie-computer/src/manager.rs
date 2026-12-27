@@ -26,12 +26,29 @@ use crate::input::{
     interpolate_points, parse_key_chord, select_all_chord, KeySpec, PressedInputGuard,
 };
 use crate::platform::{default_platform_backend, PlatformBackend};
+use crate::snapshot::{
+    build_snapshot_output, normalize_element_ref, AccessibilityNode, SnapshotOptions,
+    SnapshotOutput,
+};
 
 const MAX_KEY_REPEAT: u32 = 50;
 const MAX_SCROLL_AMOUNT: i32 = 50;
 const MIN_WAIT_MS: u64 = 100;
 const MAX_WAIT_MS: u64 = 15_000;
 const WAIT_POLL_INTERVAL_MS: u64 = 100;
+
+/// Default inter-step delay (ms) for [`ComputerManager::execute_batch`].
+pub const DEFAULT_BATCH_DELAY_MS: u64 = 60;
+/// Maximum allowed inter-step delay (ms) for [`ComputerManager::execute_batch`].
+pub const MAX_BATCH_DELAY_MS: u64 = 2_000;
+/// Maximum number of steps permitted in a single [`ComputerManager::execute_batch`] call.
+pub const MAX_BATCH_STEPS: usize = 25;
+
+/// Hook implemented by the desktop host (e.g., Tauri) to display a transient visual click ripple
+/// at the logical OS coordinates where Computer-Use performs a click.
+pub trait ClickFeedbackHook: Send + Sync {
+    fn on_click(&self, logical_x: i32, logical_y: i32, button: MouseButton, clicks: u8);
+}
 
 /// Options for [`ComputerManager::screenshot`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -48,8 +65,13 @@ pub struct ScreenshotOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClickOptions {
-    pub x: f64,
-    pub y: f64,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default, alias = "ref", alias = "element_ref")]
+    pub element_ref: Option<String>,
+    #[serde(default, alias = "window_id")]
     pub window_id: Option<u32>,
     #[serde(default)]
     pub button: MouseButton,
@@ -59,14 +81,29 @@ pub struct ClickOptions {
     pub modifiers: Vec<KeyModifier>,
 }
 
+impl Default for ClickOptions {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            element_ref: None,
+            window_id: None,
+            button: MouseButton::Left,
+            clicks: default_clicks(),
+            modifiers: Vec::new(),
+        }
+    }
+}
+
 fn default_clicks() -> u8 {
     1
 }
 
 /// Motion kind for [`ComputerManager::move_drag`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MoveDragAction {
+    #[default]
     Move,
     Drag,
 }
@@ -93,8 +130,12 @@ pub struct ScrollOptions {
     pub direction: ScrollDirection,
     #[serde(default = "default_scroll_amount")]
     pub amount: i32,
+    #[serde(default)]
     pub x: Option<f64>,
+    #[serde(default)]
     pub y: Option<f64>,
+    #[serde(default, alias = "ref", alias = "element_ref")]
+    pub element_ref: Option<String>,
 }
 
 fn default_scroll_amount() -> i32 {
@@ -106,8 +147,12 @@ fn default_scroll_amount() -> i32 {
 #[serde(rename_all = "camelCase")]
 pub struct TypeTextOptions {
     pub text: String,
+    #[serde(default)]
     pub x: Option<f64>,
+    #[serde(default)]
     pub y: Option<f64>,
+    #[serde(default, alias = "ref", alias = "element_ref")]
+    pub element_ref: Option<String>,
     #[serde(default)]
     pub clear: bool,
     #[serde(default)]
@@ -121,6 +166,167 @@ pub struct WaitOptions {
     pub duration_ms: Option<u64>,
     pub window_title: Option<String>,
     pub timeout_ms: Option<u64>,
+}
+
+fn default_batch_delay_ms() -> u64 {
+    DEFAULT_BATCH_DELAY_MS
+}
+
+fn default_key_repeat() -> u32 {
+    1
+}
+
+/// Single step in a sequential [`ComputerManager::execute_batch`] call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BatchStep {
+    #[serde(rename_all = "camelCase")]
+    FocusWindow {
+        #[serde(default, alias = "window_id")]
+        window_id: Option<u32>,
+        #[serde(default)]
+        app: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Click {
+        #[serde(default)]
+        x: Option<f64>,
+        #[serde(default)]
+        y: Option<f64>,
+        #[serde(default, alias = "ref", alias = "element_ref")]
+        element_ref: Option<String>,
+        #[serde(default, alias = "window_id")]
+        window_id: Option<u32>,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_clicks")]
+        clicks: u8,
+        #[serde(default)]
+        modifiers: Vec<KeyModifier>,
+    },
+    #[serde(rename_all = "camelCase")]
+    MoveDrag {
+        #[serde(default)]
+        mode: MoveDragAction,
+        #[serde(default, alias = "from_x")]
+        from_x: Option<f64>,
+        #[serde(default, alias = "from_y")]
+        from_y: Option<f64>,
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default)]
+        steps: Option<u32>,
+        #[serde(default, alias = "step_interval_ms")]
+        step_interval_ms: Option<u64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Scroll {
+        direction: ScrollDirection,
+        #[serde(default = "default_scroll_amount")]
+        amount: i32,
+        #[serde(default)]
+        x: Option<f64>,
+        #[serde(default)]
+        y: Option<f64>,
+        #[serde(default, alias = "ref", alias = "element_ref")]
+        element_ref: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    TypeText {
+        text: String,
+        #[serde(default)]
+        x: Option<f64>,
+        #[serde(default)]
+        y: Option<f64>,
+        #[serde(default, alias = "ref", alias = "element_ref")]
+        element_ref: Option<String>,
+        #[serde(default)]
+        clear: bool,
+        #[serde(default)]
+        submit: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    PressKey {
+        key: String,
+        #[serde(default = "default_key_repeat")]
+        repeat: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    Wait {
+        #[serde(default, alias = "duration_ms")]
+        duration_ms: Option<u64>,
+        #[serde(default, alias = "window_title")]
+        window_title: Option<String>,
+        #[serde(default, alias = "timeout_ms")]
+        timeout_ms: Option<u64>,
+    },
+}
+
+impl BatchStep {
+    /// Short snake_case action label for logging and step results.
+    pub fn action_name(&self) -> &'static str {
+        match self {
+            Self::FocusWindow { .. } => "focus_window",
+            Self::Click { .. } => "click",
+            Self::MoveDrag { .. } => "move_drag",
+            Self::Scroll { .. } => "scroll",
+            Self::TypeText { .. } => "type_text",
+            Self::PressKey { .. } => "press_key",
+            Self::Wait { .. } => "wait",
+        }
+    }
+}
+
+/// Options for [`ComputerManager::execute_batch`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchOptions {
+    pub steps: Vec<BatchStep>,
+    #[serde(default = "default_batch_delay_ms", alias = "delay_ms")]
+    pub delay_ms: u64,
+}
+
+impl Default for BatchOptions {
+    fn default() -> Self {
+        Self {
+            steps: Vec::new(),
+            delay_ms: DEFAULT_BATCH_DELAY_MS,
+        }
+    }
+}
+
+impl BatchOptions {
+    /// Returns `delay_ms` clamped to `0..=2000`.
+    pub fn clamped_delay_ms(&self) -> u64 {
+        self.delay_ms.min(MAX_BATCH_DELAY_MS)
+    }
+}
+
+/// Per-step outcome recorded inside [`BatchResult`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchStepResult {
+    pub index: usize,
+    pub action: String,
+    pub ok: bool,
+    pub summary: String,
+    pub error: Option<String>,
+}
+
+/// Aggregated result returned by [`ComputerManager::execute_batch`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchResult {
+    pub completed_steps: usize,
+    pub total_steps: usize,
+    pub aborted: bool,
+    pub error: Option<String>,
+    pub steps: Vec<BatchStepResult>,
+    pub target_window_id: Option<u32>,
+    pub target_app: Option<String>,
+    pub target_window_title: Option<String>,
 }
 
 /// Combined response for `computer_status`.
@@ -155,6 +361,8 @@ pub struct ActionPointResult {
     pub target_app: Option<String>,
     pub target_window_title: Option<String>,
     pub target_window_id: Option<u32>,
+    #[serde(default)]
+    pub used_ax_action: bool,
 }
 
 /// Result returned by `type_text`.
@@ -166,6 +374,9 @@ pub struct TypeResult {
     pub submitted: bool,
     pub target_app: Option<String>,
     pub target_window_title: Option<String>,
+    pub target_window_id: Option<u32>,
+    #[serde(default)]
+    pub used_ax_action: bool,
 }
 
 /// Result returned by `press_key`.
@@ -176,6 +387,7 @@ pub struct KeyResult {
     pub repeat: u32,
     pub target_app: Option<String>,
     pub target_window_title: Option<String>,
+    pub target_window_id: Option<u32>,
 }
 
 /// Result returned by `wait`.
@@ -191,6 +403,7 @@ struct SessionState {
     viewport: Option<ViewportMapping>,
     last_target_window: Option<WindowInfo>,
     takeover: MouseTakeoverDetector,
+    last_snapshot_elements: HashMap<String, (WindowInfo, AccessibilityNode)>,
 }
 
 impl SessionState {
@@ -199,6 +412,7 @@ impl SessionState {
             viewport: None,
             last_target_window: None,
             takeover: MouseTakeoverDetector::new(threshold_px),
+            last_snapshot_elements: HashMap::new(),
         }
     }
 }
@@ -211,6 +425,7 @@ pub struct ComputerManager {
     config: RwLock<ComputerConfig>,
     backend: Arc<dyn PlatformBackend>,
     hud_hook: RwLock<Option<Arc<dyn HudVisibilityHook>>>,
+    click_feedback_hook: RwLock<Option<Arc<dyn ClickFeedbackHook>>>,
     sessions: Mutex<HashMap<String, SessionState>>,
 }
 
@@ -226,6 +441,7 @@ impl ComputerManager {
             config: RwLock::new(config),
             backend,
             hud_hook: RwLock::new(None),
+            click_feedback_hook: RwLock::new(None),
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -233,6 +449,11 @@ impl ComputerManager {
     /// Register or replace the optional HUD visibility hook invoked around screenshot capture.
     pub fn set_hud_hook(&self, hook: Option<Arc<dyn HudVisibilityHook>>) {
         *self.hud_hook.write() = hook;
+    }
+
+    /// Register or replace the optional click visual feedback hook invoked when clicks fire.
+    pub fn set_click_feedback_hook(&self, hook: Option<Arc<dyn ClickFeedbackHook>>) {
+        *self.click_feedback_hook.write() = hook;
     }
 
     /// Snapshot current configuration.
@@ -282,6 +503,27 @@ impl ComputerManager {
             .lock()
             .get(session_id)
             .and_then(|s| s.last_target_window.clone())
+    }
+
+    /// Inspect the last successfully targeted window ID for `session_id`.
+    pub fn last_target_window_id(&self, session_id: &str) -> Option<u32> {
+        self.sessions
+            .lock()
+            .get(session_id)
+            .and_then(|s| s.last_target_window.as_ref().map(|w| w.window_id))
+    }
+
+    /// Look up a cached accessibility snapshot element by `element_ref` (e.g., `"u1"`) for `session_id`.
+    pub fn resolve_snapshot_element(
+        &self,
+        session_id: &str,
+        element_ref: &str,
+    ) -> Option<(WindowInfo, AccessibilityNode)> {
+        let key = normalize_element_ref(element_ref);
+        self.sessions
+            .lock()
+            .get(session_id)
+            .and_then(|s| s.last_snapshot_elements.get(&key).cloned())
     }
 
     /// Manually record or clear the last target window for `session_id`.
@@ -496,6 +738,53 @@ impl ComputerManager {
         Ok(output)
     }
 
+    /// `computer_snapshot`: extract a compact native OS Accessibility Tree (macOS `AXUIElement` /
+    /// Windows `UIAutomation`) for the target window, enforcing `SafetyGuard` + `scope` + strict
+    /// password-field redaction, assigning `[u1]..[uN]` refs cached for subsequent ref-based actions.
+    pub fn snapshot(
+        &self,
+        session_id: &str,
+        scope: &ComputerScope,
+        opts: SnapshotOptions,
+    ) -> ComputerResult<SnapshotOutput> {
+        if matches!(scope, ComputerScope::Paused) {
+            return Err(ComputerError::ScopeViolation {
+                detail: "Computer-Use is paused for this conversation.".to_string(),
+            });
+        }
+        self.ensure_accessibility()?;
+
+        let cfg = self.config();
+        let guard = SafetyGuard::from_config(&cfg);
+        let target = self.resolve_snapshot_target_window(session_id, &guard, scope, opts.window_id)?;
+
+        guard.check_window(&target)?;
+        guard.check_scope(Some(&target), scope)?;
+
+        let start = Instant::now();
+        let raw_nodes = self.backend.capture_accessibility_tree(&target, &opts)?;
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let output = build_snapshot_output(target.clone(), raw_nodes, &opts, elapsed_ms);
+
+        let mut ref_map = HashMap::with_capacity(output.elements.len());
+        for elem in &output.elements {
+            ref_map.insert(
+                normalize_element_ref(&elem.ref_id),
+                (target.clone(), elem.to_node()),
+            );
+        }
+
+        let threshold = cfg.effective_takeover_threshold();
+        let mut sessions = self.sessions.lock();
+        let st = sessions
+            .entry(session_id.to_string())
+            .or_insert_with(|| SessionState::new(threshold));
+        st.last_snapshot_elements = ref_map;
+        st.last_target_window = Some(target);
+
+        Ok(output)
+    }
+
     /// `computer_cursor`: return cursor position in OS logical coordinates and
     /// mapped screenshot canvas coordinates (if a viewport has been captured for `session_id`).
     pub fn cursor(&self, session_id: &str) -> ComputerResult<CursorPosition> {
@@ -572,9 +861,10 @@ impl ComputerManager {
         Ok(refreshed)
     }
 
-    /// `computer_click`: map image coordinates to OS logical coordinates, enforce safety/scope/UIPI,
-    /// restore focus if Ollie was frontmost after an approval, check physical mouse takeover,
-    /// and perform click with RAII modifier release.
+    /// `computer_click`: click either a snapshot `element_ref` (attempting silent AX/UIA `AXPress`
+    /// / `Invoke` first for simple left single clicks, transparently falling back to physical click
+    /// at element center) or mapped screenshot `(x, y)` coordinates, enforcing safety/scope/UIPI,
+    /// focus restoration, physical mouse takeover detection, click feedback hook, and RAII modifier release.
     pub fn click(
         &self,
         session_id: &str,
@@ -589,11 +879,86 @@ impl ComputerManager {
         }
 
         self.ensure_accessibility()?;
-        self.check_mouse_takeover(session_id)?;
 
         let cfg = self.config();
         let guard = SafetyGuard::from_config(&cfg);
-        let (lx, ly) = self.map_image_point(session_id, opts.x, opts.y)?;
+
+        if let Some(ref_str) = opts
+            .element_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (live_win, node) =
+                self.lookup_and_validate_ref(session_id, ref_str, &guard, scope)?;
+            if let Some(wid) = opts.window_id {
+                if wid != live_win.window_id {
+                    return Err(ComputerError::InvalidArgument(format!(
+                        "element_ref '{ref_str}' belongs to window #{}, not requested window #{wid}",
+                        live_win.window_id
+                    )));
+                }
+            }
+
+            let (cx, cy) = node.center_point();
+            let can_try_silent_ax = opts.button == MouseButton::Left
+                && opts.clicks == 1
+                && opts.modifiers.is_empty();
+
+            if can_try_silent_ax && self.backend.ax_perform_click(&live_win, &node)? {
+                self.notify_click_feedback(cx, cy, opts.button, opts.clicks);
+                self.set_last_target_window(session_id, Some(live_win.clone()));
+                return Ok(ActionPointResult {
+                    logical_x: cx,
+                    logical_y: cy,
+                    target_app: Some(live_win.app_name),
+                    target_window_title: Some(live_win.title),
+                    target_window_id: Some(live_win.window_id),
+                    used_ax_action: true,
+                });
+            }
+
+            // Transparent physical click fallback at element center (cx, cy)
+            self.check_mouse_takeover(session_id)?;
+            if !live_win.is_focused {
+                self.backend.focus_window(&live_win)?;
+            }
+            let target_win = self.validate_and_prepare_point_target(&guard, scope, cx, cy)?;
+
+            self.notify_click_feedback(cx, cy, opts.button, opts.clicks);
+            let mut input_guard = PressedInputGuard::new(self.backend.as_ref());
+            for modifier in &opts.modifiers {
+                input_guard.press_modifier(*modifier)?;
+            }
+            self.backend
+                .mouse_click(cx, cy, opts.button, opts.clicks)?;
+            input_guard.release_all();
+
+            self.record_synthetic_mouse(session_id, cx, cy);
+            let resolved_win = target_win.unwrap_or(live_win);
+            self.set_last_target_window(session_id, Some(resolved_win.clone()));
+
+            return Ok(ActionPointResult {
+                logical_x: cx,
+                logical_y: cy,
+                target_app: Some(resolved_win.app_name),
+                target_window_title: Some(resolved_win.title),
+                target_window_id: Some(resolved_win.window_id),
+                used_ax_action: false,
+            });
+        }
+
+        let (ix, iy) = match (opts.x, opts.y) {
+            (Some(x), Some(y)) => (x, y),
+            _ => {
+                return Err(ComputerError::InvalidArgument(
+                    "click requires either 'element_ref' or both 'x' and 'y'".to_string(),
+                ));
+            }
+        };
+
+        self.check_mouse_takeover(session_id)?;
+        let (lx, ly) = self.map_image_point(session_id, ix, iy)?;
 
         // If caller passed an explicit window_id, validate and ensure it is focused before hit-testing.
         if let Some(wid) = opts.window_id {
@@ -612,6 +977,7 @@ impl ComputerManager {
 
         let target_win = self.validate_and_prepare_point_target(&guard, scope, lx, ly)?;
 
+        self.notify_click_feedback(lx, ly, opts.button, opts.clicks);
         let mut input_guard = PressedInputGuard::new(self.backend.as_ref());
         for modifier in &opts.modifiers {
             input_guard.press_modifier(*modifier)?;
@@ -631,6 +997,7 @@ impl ComputerManager {
             target_app: target_win.as_ref().map(|w| w.app_name.clone()),
             target_window_title: target_win.as_ref().map(|w| w.title.clone()),
             target_window_id: target_win.as_ref().map(|w| w.window_id),
+            used_ax_action: false,
         })
     }
 
@@ -722,11 +1089,13 @@ impl ComputerManager {
             target_app: target_win.as_ref().map(|w| w.app_name.clone()),
             target_window_title: target_win.as_ref().map(|w| w.title.clone()),
             target_window_id: target_win.as_ref().map(|w| w.window_id),
+            used_ax_action: false,
         })
     }
 
-    /// `computer_scroll`: optionally position mouse at `(x, y)`, validate target safety/scope/UIPI,
-    /// restore focus if Ollie stole focus during approval, and synthesize mouse wheel scroll.
+    /// `computer_scroll`: optionally position mouse at `element_ref` center or `(x, y)`,
+    /// validate target safety/scope/UIPI, restore focus if Ollie stole focus during approval,
+    /// and synthesize mouse wheel scroll.
     pub fn scroll(
         &self,
         session_id: &str,
@@ -740,23 +1109,44 @@ impl ComputerManager {
         let guard = SafetyGuard::from_config(&cfg);
         let amount = opts.amount.abs().clamp(1, MAX_SCROLL_AMOUNT);
 
-        let (lx, ly, target_win) = match (opts.x, opts.y) {
-            (Some(ix), Some(iy)) => {
-                let (lx, ly) = self.map_image_point(session_id, ix, iy)?;
-                let win = self.validate_and_prepare_point_target(&guard, scope, lx, ly)?;
-                self.backend.mouse_move(lx, ly)?;
-                self.record_synthetic_mouse(session_id, lx, ly);
-                (lx, ly, win)
+        let (lx, ly, target_win) = if let Some(ref_str) = opts
+            .element_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (live_win, node) =
+                self.lookup_and_validate_ref(session_id, ref_str, &guard, scope)?;
+            let (cx, cy) = node.center_point();
+            if !live_win.is_focused {
+                self.backend.focus_window(&live_win)?;
             }
-            (None, None) => {
-                let win = self.ensure_target_focus_for_keyboard(session_id, &guard, scope)?;
-                let (cx, cy) = self.backend.cursor_position()?;
-                (cx, cy, win)
-            }
-            _ => {
-                return Err(ComputerError::InvalidArgument(
-                    "x and y must either both be provided or both omitted for scroll".to_string(),
-                ));
+            let win = self
+                .validate_and_prepare_point_target(&guard, scope, cx, cy)?
+                .or(Some(live_win));
+            self.backend.mouse_move(cx, cy)?;
+            self.record_synthetic_mouse(session_id, cx, cy);
+            (cx, cy, win)
+        } else {
+            match (opts.x, opts.y) {
+                (Some(ix), Some(iy)) => {
+                    let (lx, ly) = self.map_image_point(session_id, ix, iy)?;
+                    let win = self.validate_and_prepare_point_target(&guard, scope, lx, ly)?;
+                    self.backend.mouse_move(lx, ly)?;
+                    self.record_synthetic_mouse(session_id, lx, ly);
+                    (lx, ly, win)
+                }
+                (None, None) => {
+                    let win = self.ensure_target_focus_for_keyboard(session_id, &guard, scope)?;
+                    let (cx, cy) = self.backend.cursor_position()?;
+                    (cx, cy, win)
+                }
+                _ => {
+                    return Err(ComputerError::InvalidArgument(
+                        "x and y must either both be provided or both omitted for scroll"
+                            .to_string(),
+                    ));
+                }
             }
         };
 
@@ -771,12 +1161,15 @@ impl ComputerManager {
             target_app: target_win.as_ref().map(|w| w.app_name.clone()),
             target_window_title: target_win.as_ref().map(|w| w.title.clone()),
             target_window_id: target_win.as_ref().map(|w| w.window_id),
+            used_ax_action: false,
         })
     }
 
-    /// `computer_type`: optionally click `(x, y)` to focus field, otherwise automatically restore
-    /// focus from Ollie to `last_target_window` if needed, validate target window, optionally clear
-    /// (`Meta+a`/`Ctrl+a` + `Backspace`), type Unicode text directly without clipboard, and optionally submit (`Enter`).
+    /// `computer_type`: target an `element_ref` (attempting silent AX/UIA `set_value` first when
+    /// `!clear && !submit && !is_secure`, falling back to clicking center + typing), or optionally
+    /// click `(x, y)` to focus a field, otherwise restore focus from Ollie to `last_target_window`,
+    /// validate target window, optionally clear (`Meta+a`/`Ctrl+a` + `Backspace`), type Unicode
+    /// text directly without clipboard, and optionally submit (`Enter`).
     pub fn type_text(
         &self,
         session_id: &str,
@@ -784,67 +1177,79 @@ impl ComputerManager {
         opts: TypeTextOptions,
     ) -> ComputerResult<TypeResult> {
         self.ensure_accessibility()?;
-        self.check_mouse_takeover(session_id)?;
 
         let cfg = self.config();
         let guard = SafetyGuard::from_config(&cfg);
 
-        let target_win = match (opts.x, opts.y) {
-            (Some(ix), Some(iy)) => {
-                let click_res = self.click(
-                    session_id,
-                    scope,
-                    ClickOptions {
-                        x: ix,
-                        y: iy,
-                        window_id: None,
-                        button: MouseButton::Left,
-                        clicks: 1,
-                        modifiers: Vec::new(),
-                    },
-                )?;
-                // Hard pre-typing focus guard: verify the actually focused frontmost window
-                // is NOT Ollie itself or any blocked/out-of-scope target before injecting keys.
-                let mut frontmost = self.backend.frontmost_window()?;
-                if let Some(ref fg) = frontmost {
-                    if guard.is_ollie_window(fg) {
-                        if let Some(wid) = click_res.target_window_id {
-                            if let Some(clicked_win) = self
-                                .backend
-                                .list_windows()
-                                .ok()
-                                .and_then(|ws| ws.into_iter().find(|w| w.window_id == wid && !w.is_minimized))
-                            {
-                                guard.check_window(&clicked_win)?;
-                                guard.check_scope(Some(&clicked_win), scope)?;
-                                self.check_uipi(&clicked_win)?;
-                                self.backend.focus_window(&clicked_win)?;
-                                frontmost = self.backend.frontmost_window()?;
-                            }
-                        }
-                    }
-                }
-                if let Some(ref fg) = frontmost {
-                    guard.check_window(fg)?;
-                    guard.check_scope(Some(fg), scope)?;
-                    self.check_uipi(fg)?;
-                    self.set_last_target_window(session_id, Some(fg.clone()));
-                    Some(fg.clone())
-                } else {
-                    click_res.target_window_id.and_then(|wid| {
-                        self.backend
-                            .list_windows()
-                            .ok()
-                            .and_then(|ws| ws.into_iter().find(|w| w.window_id == wid))
-                    })
-                }
+        let target_win = if let Some(ref_str) = opts
+            .element_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (live_win, node) =
+                self.lookup_and_validate_ref(session_id, ref_str, &guard, scope)?;
+            let can_try_silent_ax = !opts.clear && !opts.submit && !node.is_secure;
+            if can_try_silent_ax && self.backend.ax_set_value(&live_win, &node, &opts.text)? {
+                self.set_last_target_window(session_id, Some(live_win.clone()));
+                return Ok(TypeResult {
+                    char_count: opts.text.chars().count(),
+                    cleared: false,
+                    submitted: false,
+                    target_app: Some(live_win.app_name),
+                    target_window_title: Some(live_win.title),
+                    target_window_id: Some(live_win.window_id),
+                    used_ax_action: true,
+                });
             }
-            (None, None) => self.ensure_target_focus_for_keyboard(session_id, &guard, scope)?,
-            _ => {
-                return Err(ComputerError::InvalidArgument(
-                    "x and y must either both be provided or both omitted for type_text"
-                        .to_string(),
-                ));
+
+            // Fallback: physically click element center and focus-verify before typing
+            self.check_mouse_takeover(session_id)?;
+            let (cx, cy) = node.center_point();
+            if !live_win.is_focused {
+                self.backend.focus_window(&live_win)?;
+            }
+            let hit_win = self.validate_and_prepare_point_target(&guard, scope, cx, cy)?;
+            self.notify_click_feedback(cx, cy, MouseButton::Left, 1);
+            self.backend.mouse_click(cx, cy, MouseButton::Left, 1)?;
+            self.record_synthetic_mouse(session_id, cx, cy);
+
+            let clicked_wid = hit_win
+                .as_ref()
+                .map(|w| w.window_id)
+                .or(Some(live_win.window_id));
+            self.verify_frontmost_for_typing(session_id, &guard, scope, clicked_wid)?
+        } else {
+            self.check_mouse_takeover(session_id)?;
+            match (opts.x, opts.y) {
+                (Some(ix), Some(iy)) => {
+                    let click_res = self.click(
+                        session_id,
+                        scope,
+                        ClickOptions {
+                            x: Some(ix),
+                            y: Some(iy),
+                            element_ref: None,
+                            window_id: None,
+                            button: MouseButton::Left,
+                            clicks: 1,
+                            modifiers: Vec::new(),
+                        },
+                    )?;
+                    self.verify_frontmost_for_typing(
+                        session_id,
+                        &guard,
+                        scope,
+                        click_res.target_window_id,
+                    )?
+                }
+                (None, None) => self.ensure_target_focus_for_keyboard(session_id, &guard, scope)?,
+                _ => {
+                    return Err(ComputerError::InvalidArgument(
+                        "x and y must either both be provided or both omitted for type_text"
+                            .to_string(),
+                    ));
+                }
             }
         };
 
@@ -873,6 +1278,8 @@ impl ComputerManager {
             submitted: opts.submit,
             target_app: target_win.as_ref().map(|w| w.app_name.clone()),
             target_window_title: target_win.as_ref().map(|w| w.title.clone()),
+            target_window_id: target_win.as_ref().map(|w| w.window_id),
+            used_ax_action: false,
         })
     }
 
@@ -914,6 +1321,320 @@ impl ComputerManager {
             repeat,
             target_app: target_win.as_ref().map(|w| w.app_name.clone()),
             target_window_title: target_win.as_ref().map(|w| w.title.clone()),
+            target_window_id: target_win.as_ref().map(|w| w.window_id),
+        })
+    }
+
+    /// `computer_batch`: execute a bounded sequence of desktop actions (`1..=25` steps) with
+    /// cancellable inter-step delays (`0..=2000ms`), short-circuiting immediately on the first
+    /// error (safety block, takeover, cancellation, out-of-bounds) while returning every completed
+    /// step summary plus the failing step error.
+    pub async fn execute_batch(
+        &self,
+        session_id: &str,
+        scope: &ComputerScope,
+        opts: BatchOptions,
+        cancel: Option<&CancelFlag>,
+    ) -> ComputerResult<BatchResult> {
+        if matches!(scope, ComputerScope::Paused) {
+            return Err(ComputerError::ScopeViolation {
+                detail: "Computer-Use is paused for this conversation.".to_string(),
+            });
+        }
+        if opts.steps.is_empty() {
+            return Err(ComputerError::InvalidArgument(
+                "execute_batch requires at least 1 step.".to_string(),
+            ));
+        }
+        if opts.steps.len() > MAX_BATCH_STEPS {
+            return Err(ComputerError::InvalidArgument(format!(
+                "execute_batch supports at most {MAX_BATCH_STEPS} steps (got {}).",
+                opts.steps.len()
+            )));
+        }
+
+        let delay_ms = opts.clamped_delay_ms();
+        let total_steps = opts.steps.len();
+        let mut step_results = Vec::with_capacity(total_steps);
+        let mut completed_steps = 0usize;
+        let mut aborted = false;
+        let mut batch_error: Option<String> = None;
+        let mut target_window_id: Option<u32> = None;
+        let mut target_app: Option<String> = None;
+        let mut target_window_title: Option<String> = None;
+
+        for (index, step) in opts.steps.into_iter().enumerate() {
+            let action_name = step.action_name().to_string();
+
+            if let Some(flag) = cancel {
+                if flag.is_cancelled() {
+                    let msg = "Batch interrupted by emergency stop / cancellation.".to_string();
+                    step_results.push(BatchStepResult {
+                        index,
+                        action: action_name,
+                        ok: false,
+                        summary: String::new(),
+                        error: Some(msg.clone()),
+                    });
+                    aborted = true;
+                    batch_error = Some(msg);
+                    break;
+                }
+            }
+
+            struct StepOutcome {
+                summary: String,
+                window_id: Option<u32>,
+                app_name: Option<String>,
+                window_title: Option<String>,
+            }
+
+            let step_outcome: ComputerResult<StepOutcome> =
+                match step {
+                    BatchStep::FocusWindow { window_id, app } => self
+                        .focus_window(session_id, scope, window_id, app.as_deref())
+                        .map(|w| StepOutcome {
+                            summary: format!(
+                                "Focused {} \"{}\" (w{})",
+                                w.app_name, w.title, w.window_id
+                            ),
+                            window_id: Some(w.window_id),
+                            app_name: Some(w.app_name),
+                            window_title: Some(w.title),
+                        }),
+                    BatchStep::Click {
+                        x,
+                        y,
+                        element_ref,
+                        window_id,
+                        button,
+                        clicks,
+                        modifiers,
+                    } => self
+                        .click(
+                            session_id,
+                            scope,
+                            ClickOptions {
+                                x,
+                                y,
+                                element_ref,
+                                window_id,
+                                button,
+                                clicks,
+                                modifiers,
+                            },
+                        )
+                        .map(|r| {
+                            let mode = if r.used_ax_action { " [ax]" } else { "" };
+                            StepOutcome {
+                                summary: format!("Clicked ({}, {}){mode}", r.logical_x, r.logical_y),
+                                window_id: r.target_window_id,
+                                app_name: r.target_app,
+                                window_title: r.target_window_title,
+                            }
+                        }),
+                    BatchStep::MoveDrag {
+                        mode,
+                        from_x,
+                        from_y,
+                        x,
+                        y,
+                        button,
+                        steps,
+                        step_interval_ms,
+                    } => self
+                        .move_drag(
+                            session_id,
+                            scope,
+                            MoveDragOptions {
+                                action: mode,
+                                from_x,
+                                from_y,
+                                x,
+                                y,
+                                button,
+                                steps,
+                                step_interval_ms,
+                            },
+                            cancel,
+                        )
+                        .map(|r| {
+                            let verb = match mode {
+                                MoveDragAction::Move => "Moved",
+                                MoveDragAction::Drag => "Dragged",
+                            };
+                            StepOutcome {
+                                summary: format!("{verb} to ({}, {})", r.logical_x, r.logical_y),
+                                window_id: r.target_window_id,
+                                app_name: r.target_app,
+                                window_title: r.target_window_title,
+                            }
+                        }),
+                    BatchStep::Scroll {
+                        direction,
+                        amount,
+                        x,
+                        y,
+                        element_ref,
+                    } => self
+                        .scroll(
+                            session_id,
+                            scope,
+                            ScrollOptions {
+                                direction,
+                                amount,
+                                x,
+                                y,
+                                element_ref,
+                            },
+                        )
+                        .map(|r| StepOutcome {
+                            summary: format!(
+                                "Scrolled {:?} x{} at ({}, {})",
+                                direction, amount, r.logical_x, r.logical_y
+                            ),
+                            window_id: r.target_window_id,
+                            app_name: r.target_app,
+                            window_title: r.target_window_title,
+                        }),
+                    BatchStep::TypeText {
+                        text,
+                        x,
+                        y,
+                        element_ref,
+                        clear,
+                        submit,
+                    } => self
+                        .type_text(
+                            session_id,
+                            scope,
+                            TypeTextOptions {
+                                text,
+                                x,
+                                y,
+                                element_ref,
+                                clear,
+                                submit,
+                            },
+                        )
+                        .map(|r| {
+                            let mode = if r.used_ax_action { " [ax]" } else { "" };
+                            StepOutcome {
+                                summary: format!(
+                                    "Typed {} chars (cleared={}, submitted={}){mode}",
+                                    r.char_count, r.cleared, r.submitted
+                                ),
+                                window_id: r.target_window_id,
+                                app_name: r.target_app,
+                                window_title: r.target_window_title,
+                            }
+                        }),
+                    BatchStep::PressKey { key, repeat } => self
+                        .press_key(session_id, scope, &key, repeat)
+                        .map(|r| StepOutcome {
+                            summary: format!("Pressed {} (x{})", r.key, r.repeat),
+                            window_id: r.target_window_id,
+                            app_name: r.target_app,
+                            window_title: r.target_window_title,
+                        }),
+                    BatchStep::Wait {
+                        duration_ms,
+                        window_title,
+                        timeout_ms,
+                    } => self
+                        .wait(
+                            scope,
+                            WaitOptions {
+                                duration_ms,
+                                window_title,
+                                timeout_ms,
+                            },
+                            cancel,
+                        )
+                        .await
+                        .map(|r| {
+                            let summary = if let Some(ref w) = r.matched_window {
+                                format!(
+                                    "Matched window \"{}\" after {}ms",
+                                    w.title, r.elapsed_ms
+                                )
+                            } else {
+                                format!("Waited {}ms", r.elapsed_ms)
+                            };
+                            StepOutcome {
+                                summary,
+                                window_id: r.matched_window.as_ref().map(|w| w.window_id),
+                                app_name: r.matched_window.as_ref().map(|w| w.app_name.clone()),
+                                window_title: r.matched_window.as_ref().map(|w| w.title.clone()),
+                            }
+                        }),
+                };
+
+            match step_outcome {
+                Ok(out) => {
+                    if out.window_id.is_some() {
+                        target_window_id = out.window_id;
+                    }
+                    if out.app_name.is_some() {
+                        target_app = out.app_name;
+                    }
+                    if out.window_title.is_some() {
+                        target_window_title = out.window_title;
+                    }
+                    completed_steps += 1;
+                    step_results.push(BatchStepResult {
+                        index,
+                        action: action_name,
+                        ok: true,
+                        summary: out.summary,
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    step_results.push(BatchStepResult {
+                        index,
+                        action: action_name,
+                        ok: false,
+                        summary: String::new(),
+                        error: Some(msg.clone()),
+                    });
+                    aborted = true;
+                    batch_error = Some(msg);
+                    break;
+                }
+            }
+
+            if index + 1 < total_steps && delay_ms > 0 {
+                if let Err(err) = sleep_or_cancel(Duration::from_millis(delay_ms), cancel).await {
+                    aborted = true;
+                    batch_error = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+
+        if target_window_id.is_none() {
+            if let Some(last) = self.last_target_window(session_id) {
+                target_window_id = Some(last.window_id);
+                if target_app.is_none() {
+                    target_app = Some(last.app_name);
+                }
+                if target_window_title.is_none() {
+                    target_window_title = Some(last.title);
+                }
+            }
+        }
+
+        Ok(BatchResult {
+            completed_steps,
+            total_steps,
+            aborted,
+            error: batch_error,
+            steps: step_results,
+            target_window_id,
+            target_app,
+            target_window_title,
         })
     }
 
@@ -1003,6 +1724,197 @@ impl ComputerManager {
             st.takeover.reset();
         }
         res
+    }
+
+    fn notify_click_feedback(
+        &self,
+        logical_x: i32,
+        logical_y: i32,
+        button: MouseButton,
+        clicks: u8,
+    ) {
+        if let Some(hook) = self.click_feedback_hook.read().clone() {
+            hook.on_click(logical_x, logical_y, button, clicks);
+        }
+    }
+
+    fn resolve_snapshot_target_window(
+        &self,
+        session_id: &str,
+        guard: &SafetyGuard,
+        scope: &ComputerScope,
+        requested_window_id: Option<u32>,
+    ) -> ComputerResult<WindowInfo> {
+        let windows = self.backend.list_windows()?;
+
+        match scope {
+            ComputerScope::Paused => Err(ComputerError::ScopeViolation {
+                detail: "Computer-Use is paused for this conversation.".to_string(),
+            }),
+            ComputerScope::LockedWindow { window_id, .. } => {
+                if let Some(req) = requested_window_id {
+                    if req != *window_id {
+                        return Err(ComputerError::ScopeViolation {
+                            detail: format!(
+                                "Session is locked to window #{window_id}; cannot snapshot window #{req}."
+                            ),
+                        });
+                    }
+                }
+                windows
+                    .into_iter()
+                    .find(|w| w.window_id == *window_id && !w.is_minimized)
+                    .ok_or_else(|| ComputerError::WindowNotFound(format!("window #{window_id}")))
+            }
+            ComputerScope::LockedApp { app_name } => {
+                if let Some(req) = requested_window_id {
+                    let target = windows
+                        .into_iter()
+                        .find(|w| w.window_id == req && !w.is_minimized)
+                        .ok_or_else(|| ComputerError::WindowNotFound(format!("window #{req}")))?;
+                    guard.check_scope(Some(&target), scope)?;
+                    return Ok(target);
+                }
+                if let Some(last) = self.last_target_window(session_id) {
+                    if let Some(live) = windows.iter().find(|w| {
+                        w.window_id == last.window_id
+                            && !w.is_minimized
+                            && guard.window_matches_scope(w, scope)
+                            && guard.classify_window(w).is_none()
+                    }) {
+                        return Ok(live.clone());
+                    }
+                }
+                windows
+                    .into_iter()
+                    .find(|w| {
+                        !w.is_minimized
+                            && guard.window_matches_scope(w, scope)
+                            && guard.classify_window(w).is_none()
+                    })
+                    .ok_or_else(|| {
+                        ComputerError::WindowNotFound(format!(
+                            "No visible window found for locked application '{app_name}'"
+                        ))
+                    })
+            }
+            ComputerScope::FullDesktop => {
+                if let Some(req) = requested_window_id {
+                    return windows
+                        .into_iter()
+                        .find(|w| w.window_id == req && !w.is_minimized)
+                        .ok_or_else(|| ComputerError::WindowNotFound(format!("window #{req}")));
+                }
+                if let Some(last) = self.last_target_window(session_id) {
+                    if let Some(live) = windows.iter().find(|w| {
+                        w.window_id == last.window_id
+                            && !w.is_minimized
+                            && guard.classify_window(w).is_none()
+                    }) {
+                        return Ok(live.clone());
+                    }
+                }
+                if let Ok(Some(fg)) = self.backend.frontmost_window() {
+                    if !fg.is_minimized && !guard.is_ollie_window(&fg) {
+                        return Ok(fg);
+                    }
+                }
+                windows
+                    .into_iter()
+                    .find(|w| !w.is_minimized && !guard.is_ollie_window(w))
+                    .ok_or_else(|| {
+                        ComputerError::WindowNotFound(
+                            "No non-Ollie desktop window available for snapshot.".to_string(),
+                        )
+                    })
+            }
+        }
+    }
+
+    fn lookup_and_validate_ref(
+        &self,
+        session_id: &str,
+        element_ref: &str,
+        guard: &SafetyGuard,
+        scope: &ComputerScope,
+    ) -> ComputerResult<(WindowInfo, AccessibilityNode)> {
+        if matches!(scope, ComputerScope::Paused) {
+            return Err(ComputerError::ScopeViolation {
+                detail: "Computer-Use is paused for this conversation.".to_string(),
+            });
+        }
+        let (cached_win, node) = self
+            .resolve_snapshot_element(session_id, element_ref)
+            .ok_or_else(|| {
+                ComputerError::InvalidArgument(format!(
+                    "Unknown or expired element_ref '{element_ref}'; call computer_snapshot first."
+                ))
+            })?;
+
+        let live_win = self
+            .backend
+            .list_windows()?
+            .into_iter()
+            .find(|w| w.window_id == cached_win.window_id && !w.is_minimized)
+            .ok_or_else(|| {
+                ComputerError::WindowNotFound(format!(
+                    "Window #{} for element_ref '{element_ref}' is no longer visible",
+                    cached_win.window_id
+                ))
+            })?;
+
+        guard.check_window(&live_win)?;
+        guard.check_scope(Some(&live_win), scope)?;
+        self.check_uipi(&live_win)?;
+
+        Ok((live_win, node))
+    }
+
+    fn verify_frontmost_for_typing(
+        &self,
+        session_id: &str,
+        guard: &SafetyGuard,
+        scope: &ComputerScope,
+        clicked_window_id: Option<u32>,
+    ) -> ComputerResult<Option<WindowInfo>> {
+        // Hard pre-typing focus guard: verify the actually focused frontmost window
+        // is NOT Ollie itself or any blocked/out-of-scope target before injecting keys.
+        let mut frontmost = self.backend.frontmost_window()?;
+        if let Some(ref fg) = frontmost {
+            if guard.is_ollie_window(fg) {
+                if let Some(wid) = clicked_window_id {
+                    if let Some(clicked_win) = self
+                        .backend
+                        .list_windows()
+                        .ok()
+                        .and_then(|ws| {
+                            ws.into_iter()
+                                .find(|w| w.window_id == wid && !w.is_minimized)
+                        })
+                    {
+                        guard.check_window(&clicked_win)?;
+                        guard.check_scope(Some(&clicked_win), scope)?;
+                        self.check_uipi(&clicked_win)?;
+                        self.backend.focus_window(&clicked_win)?;
+                        frontmost = self.backend.frontmost_window()?;
+                    }
+                }
+            }
+        }
+        if let Some(ref fg) = frontmost {
+            guard.check_window(fg)?;
+            guard.check_scope(Some(fg), scope)?;
+            self.check_uipi(fg)?;
+            self.set_last_target_window(session_id, Some(fg.clone()));
+            Ok(Some(fg.clone()))
+        } else {
+            Ok(clicked_window_id.and_then(|wid| {
+                self.backend
+                    .list_windows()
+                    .ok()
+                    .and_then(|ws| ws.into_iter().find(|w| w.window_id == wid))
+            }))
+        }
     }
 
     fn ensure_accessibility(&self) -> ComputerResult<()> {
@@ -1279,8 +2191,9 @@ mod tests {
                 "thread-1",
                 &ComputerScope::FullDesktop,
                 ClickOptions {
-                    x: 640.0,
-                    y: 400.0,
+                    x: Some(640.0),
+                    y: Some(400.0),
+                    element_ref: None,
                     window_id: None,
                     button: MouseButton::Left,
                     clicks: 2,
@@ -1326,8 +2239,9 @@ mod tests {
                 "s1",
                 &ComputerScope::FullDesktop,
                 ClickOptions {
-                    x: 100.0,
-                    y: 100.0,
+                    x: Some(100.0),
+                    y: Some(100.0),
+                    element_ref: None,
                     window_id: None,
                     button: MouseButton::Left,
                     clicks: 1,
@@ -1349,8 +2263,9 @@ mod tests {
                 "s1",
                 &ComputerScope::FullDesktop,
                 ClickOptions {
-                    x: 400.0,
-                    y: 100.0,
+                    x: Some(400.0),
+                    y: Some(100.0),
+                    element_ref: None,
                     window_id: None,
                     button: MouseButton::Left,
                     clicks: 1,
@@ -1372,8 +2287,9 @@ mod tests {
                 "s1",
                 &ComputerScope::FullDesktop,
                 ClickOptions {
-                    x: 650.0,
-                    y: 100.0,
+                    x: Some(650.0),
+                    y: Some(100.0),
+                    element_ref: None,
                     window_id: None,
                     button: MouseButton::Left,
                     clicks: 1,
@@ -1395,8 +2311,9 @@ mod tests {
                 "s1",
                 &ComputerScope::FullDesktop,
                 ClickOptions {
-                    x: 900.0,
-                    y: 100.0,
+                    x: Some(900.0),
+                    y: Some(100.0),
+                    element_ref: None,
                     window_id: None,
                     button: MouseButton::Left,
                     clicks: 1,
@@ -1430,8 +2347,9 @@ mod tests {
             "s1",
             &ComputerScope::FullDesktop,
             ClickOptions {
-                x: 800.0,
-                y: 400.0,
+                x: Some(800.0),
+                y: Some(400.0),
+                element_ref: None,
                 window_id: None,
                 button: MouseButton::Left,
                 clicks: 1,
@@ -1458,6 +2376,7 @@ mod tests {
                     text: "Hello 世界".to_string(),
                     x: None,
                     y: None,
+                    element_ref: None,
                     clear: true,
                     submit: true,
                 },
@@ -1495,6 +2414,7 @@ mod tests {
                     text: "should never type".to_string(),
                     x: None,
                     y: None,
+                    element_ref: None,
                     clear: false,
                     submit: false,
                 },
@@ -1580,8 +2500,9 @@ mod tests {
                 "s1",
                 &ComputerScope::FullDesktop,
                 ClickOptions {
-                    x: 200.0,
-                    y: 200.0,
+                    x: Some(200.0),
+                    y: Some(200.0),
+                    element_ref: None,
                     window_id: None,
                     button: MouseButton::Left,
                     clicks: 1,
@@ -1804,6 +2725,7 @@ mod tests {
                     amount: 5,
                     x: Some(640.0),
                     y: Some(400.0),
+                    element_ref: None,
                 },
             )
             .unwrap();
@@ -1893,6 +2815,7 @@ mod tests {
                     text: "hello".into(),
                     x: Some(300.0),
                     y: Some(300.0),
+                    element_ref: None,
                     clear: false,
                     submit: false,
                 },
@@ -1928,6 +2851,7 @@ mod tests {
                     text: "secret".into(),
                     x: Some(300.0),
                     y: Some(300.0),
+                    element_ref: None,
                     clear: false,
                     submit: false,
                 },
@@ -1941,5 +2865,461 @@ mod tests {
                 .any(|a| matches!(a, MockAction::TypeText(_))),
             "must never inject text when a blocked window holds keyboard focus"
         );
+    }
+
+    struct RecordingClickHook {
+        events: Mutex<Vec<(i32, i32, MouseButton, u8)>>,
+    }
+
+    impl RecordingClickHook {
+        fn new() -> Self {
+            Self {
+                events: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn events(&self) -> Vec<(i32, i32, MouseButton, u8)> {
+            self.events.lock().clone()
+        }
+    }
+
+    impl ClickFeedbackHook for RecordingClickHook {
+        fn on_click(&self, logical_x: i32, logical_y: i32, button: MouseButton, clicks: u8) {
+            self.events
+                .lock()
+                .push((logical_x, logical_y, button, clicks));
+        }
+    }
+
+    fn sample_ax_nodes() -> Vec<AccessibilityNode> {
+        vec![
+            AccessibilityNode {
+                role: "button".to_string(),
+                title: "Send".to_string(),
+                value: None,
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                x: 400,
+                y: 280,
+                width: 80,
+                height: 30,
+                depth: 1,
+                ax_path: vec![0, 1],
+            },
+            AccessibilityNode {
+                role: "textfield".to_string(),
+                title: "Message".to_string(),
+                value: Some("Draft".to_string()),
+                enabled: true,
+                focused: true,
+                is_secure: false,
+                x: 100,
+                y: 280,
+                width: 280,
+                height: 30,
+                depth: 2,
+                ax_path: vec![0, 2],
+            },
+            AccessibilityNode {
+                role: "secure_textfield".to_string(),
+                title: "Password".to_string(),
+                value: Some("never-expose-me".to_string()),
+                enabled: true,
+                focused: false,
+                is_secure: true,
+                x: 100,
+                y: 330,
+                width: 280,
+                height: 30,
+                depth: 2,
+                ax_path: vec![0, 3],
+            },
+        ]
+    }
+
+    #[test]
+    fn snapshot_formats_tree_redacts_passwords_and_skips_ollie_frontmost() {
+        let (_tmp, backend, mgr) = setup_manager(vec![
+            win(1, 9999, "Ollie Desktop", "com.ollie.desktop", "Ollie", 0, 0, 400, 900, true),
+            win(42, 500, "Messages", "com.apple.MobileSMS", "Team Chat", 400, 0, 900, 700, false),
+        ]);
+        backend.set_ax_tree(42, sample_ax_nodes());
+
+        let snap = mgr
+            .snapshot("s1", &ComputerScope::FullDesktop, SnapshotOptions::default())
+            .unwrap();
+        assert_eq!(snap.window.window_id, 42);
+        assert_eq!(mgr.last_target_window_id("s1"), Some(42));
+        assert!(!snap.truncated);
+        assert_eq!(snap.elements.len(), 3);
+        assert_eq!(snap.elements[0].ref_id, "u1");
+        assert_eq!(snap.elements[1].ref_id, "u2");
+        assert_eq!(snap.elements[2].ref_id, "u3");
+        assert!(snap.elements[2].is_secure);
+        assert_eq!(snap.elements[2].value, None);
+        assert!(snap.tree.contains("Window [w42] \"Team Chat\" (app=\"Messages\""));
+        assert!(snap.tree.contains("  [u1] button \"Send\" (400,280 80x30)"));
+        assert!(snap
+            .tree
+            .contains("    [u2] textfield \"Message\" value=\"Draft\" (100,280 280x30) focused"));
+        assert!(snap
+            .tree
+            .contains("    [u3] secure_textfield \"Password\" [redacted] (100,330 280x30)"));
+        assert!(!snap.tree.contains("never-expose-me"));
+
+        // Paused scope blocks snapshot
+        assert!(matches!(
+            mgr.snapshot("s1", &ComputerScope::Paused, SnapshotOptions::default()),
+            Err(ComputerError::ScopeViolation { .. })
+        ));
+    }
+
+    #[test]
+    fn ref_click_and_type_use_silent_ax_when_available_and_fallback_transparently() {
+        let (_tmp, backend, mgr) = setup_manager(vec![
+            win(1, 9999, "Ollie Desktop", "com.ollie.desktop", "Ollie", 0, 0, 400, 900, true),
+            win(42, 500, "Messages", "com.apple.MobileSMS", "Team Chat", 0, 0, 900, 700, false),
+        ]);
+        // Put Messages at 400..1300 so point hit-testing doesn't collide with Ollie at 0..400
+        backend.state.lock().windows[1].x = 400;
+        let mut nodes = sample_ax_nodes();
+        nodes[0].x = 600; // center (640, 295) inside Messages (400..1300)
+        nodes[1].x = 450; // center (590, 295) inside Messages
+        nodes[2].x = 450; // center (590, 345) inside Messages
+        backend.set_ax_tree(42, nodes);
+
+        let click_hook = Arc::new(RecordingClickHook::new());
+        mgr.set_click_feedback_hook(Some(click_hook.clone()));
+
+        mgr.snapshot("s1", &ComputerScope::FullDesktop, SnapshotOptions::default())
+            .unwrap();
+
+        // 1) Silent AX click succeeds: NO focus stolen, NO physical mouse click, click ripple still fires!
+        backend.state.lock().ax_click_succeeds = true;
+        backend.state.lock().ax_set_value_succeeds = true;
+        // Even if physical cursor was moved far away, silent AX does NOT trigger mouse takeover!
+        mgr.record_synthetic_mouse("s1", 10, 10);
+        backend.set_cursor(1300, 800);
+
+        let click_res = mgr
+            .click(
+                "s1",
+                &ComputerScope::FullDesktop,
+                ClickOptions {
+                    element_ref: Some("u1".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(click_res.used_ax_action);
+        assert_eq!((click_res.logical_x, click_res.logical_y), (640, 295));
+        assert_eq!(click_res.target_window_id, Some(42));
+        assert_eq!(
+            backend.actions(),
+            vec![MockAction::AxClick {
+                window_id: 42,
+                ax_path: vec![0, 1],
+            }]
+        );
+        assert_eq!(
+            click_hook.events(),
+            vec![(640, 295, MouseButton::Left, 1)]
+        );
+
+        // 2) Silent AX set_value succeeds on non-secure textfield u2 (when !clear && !submit)
+        backend.clear_actions();
+        let type_res = mgr
+            .type_text(
+                "s1",
+                &ComputerScope::FullDesktop,
+                TypeTextOptions {
+                    text: "Hello silent AX".into(),
+                    x: None,
+                    y: None,
+                    element_ref: Some("u2".into()),
+                    clear: false,
+                    submit: false,
+                },
+            )
+            .unwrap();
+        assert!(type_res.used_ax_action);
+        assert_eq!(type_res.char_count, 15);
+        assert_eq!(type_res.target_window_id, Some(42));
+        assert_eq!(
+            backend.actions(),
+            vec![MockAction::AxSetValue {
+                window_id: 42,
+                ax_path: vec![0, 2],
+                text: "Hello silent AX".into(),
+            }]
+        );
+
+        // 3) Transparent fallback to physical click & type when AX returns false
+        mgr.reset_takeover("s1");
+        backend.state.lock().ax_click_succeeds = false;
+        backend.state.lock().ax_set_value_succeeds = false;
+        backend.clear_actions();
+
+        let fallback_click = mgr
+            .click(
+                "s1",
+                &ComputerScope::FullDesktop,
+                ClickOptions {
+                    element_ref: Some("[u1]".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!fallback_click.used_ax_action);
+        assert!(backend.actions().contains(&MockAction::MouseClick {
+            x: 640,
+            y: 295,
+            button: MouseButton::Left,
+            clicks: 1,
+        }));
+        assert_eq!(click_hook.events().len(), 2);
+
+        // 4) Secure field u3 NEVER calls ax_set_value even when ax_set_value_succeeds = true
+        backend.state.lock().ax_set_value_succeeds = true;
+        backend.clear_actions();
+        let secure_type = mgr
+            .type_text(
+                "s1",
+                &ComputerScope::FullDesktop,
+                TypeTextOptions {
+                    text: "pw123".into(),
+                    x: None,
+                    y: None,
+                    element_ref: Some("u3".into()),
+                    clear: false,
+                    submit: false,
+                },
+            )
+            .unwrap();
+        assert!(!secure_type.used_ax_action);
+        assert!(!backend
+            .actions()
+            .iter()
+            .any(|a| matches!(a, MockAction::AxSetValue { .. })));
+        assert!(backend
+            .actions()
+            .contains(&MockAction::TypeText("pw123".into())));
+
+        // 5) Scroll with element_ref moves cursor to element center and scrolls
+        backend.clear_actions();
+        let scroll_res = mgr
+            .scroll(
+                "s1",
+                &ComputerScope::FullDesktop,
+                ScrollOptions {
+                    direction: ScrollDirection::Down,
+                    amount: 4,
+                    x: None,
+                    y: None,
+                    element_ref: Some("u2".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!((scroll_res.logical_x, scroll_res.logical_y), (590, 295));
+        assert!(backend.actions().contains(&MockAction::MouseMove(590, 295)));
+        assert!(backend.actions().contains(&MockAction::MouseScroll {
+            direction: ScrollDirection::Down,
+            amount: 4,
+        }));
+    }
+
+    #[tokio::test]
+    async fn execute_batch_runs_full_sequence_and_short_circuits_on_blocked_or_cancel() {
+        let (_tmp, backend, mgr) = setup_manager(vec![
+            win(10, 100, "Safari", "com.apple.Safari", "Docs", 0, 0, 900, 700, true),
+            win(20, 200, "1Password", "com.1password.1password", "Vault", 900, 0, 500, 700, false),
+        ]);
+        backend.set_ax_tree(10, sample_ax_nodes());
+        backend.state.lock().ax_click_succeeds = true;
+        backend.state.lock().ax_set_value_succeeds = true;
+
+        mgr.snapshot("s1", &ComputerScope::FullDesktop, SnapshotOptions::default())
+            .unwrap();
+
+        // 1) Full batch run
+        let fut = mgr.execute_batch(
+            "s1",
+            &ComputerScope::FullDesktop,
+            BatchOptions {
+                steps: vec![
+                    BatchStep::FocusWindow {
+                        window_id: Some(10),
+                        app: None,
+                    },
+                    BatchStep::Click {
+                        x: None,
+                        y: None,
+                        element_ref: Some("u1".into()),
+                        window_id: None,
+                        button: MouseButton::Left,
+                        clicks: 1,
+                        modifiers: vec![],
+                    },
+                    BatchStep::TypeText {
+                        text: "hello batch".into(),
+                        x: None,
+                        y: None,
+                        element_ref: Some("u2".into()),
+                        clear: false,
+                        submit: false,
+                    },
+                    BatchStep::PressKey {
+                        key: "Enter".into(),
+                        repeat: 1,
+                    },
+                    BatchStep::Wait {
+                        duration_ms: Some(100),
+                        window_title: None,
+                        timeout_ms: None,
+                    },
+                ],
+                delay_ms: 0,
+            },
+            None,
+        );
+        fn assert_send<T: Send>(_: &T) {}
+        assert_send(&fut);
+
+        let ok = fut.await.unwrap();
+        assert!(!ok.aborted);
+        assert_eq!(ok.completed_steps, 5);
+        assert_eq!(ok.total_steps, 5);
+        assert!(ok.error.is_none());
+        assert_eq!(ok.target_window_id, Some(10));
+        assert_eq!(ok.target_app.as_deref(), Some("Safari"));
+        assert!(ok.steps.iter().all(|s| s.ok));
+
+        // 2) Short-circuit on blocked target (step 1 fails, step 2 MUST NOT execute!)
+        backend.clear_actions();
+        let partial = mgr
+            .execute_batch(
+                "s1",
+                &ComputerScope::FullDesktop,
+                BatchOptions {
+                    steps: vec![
+                        BatchStep::PressKey {
+                            key: "Escape".into(),
+                            repeat: 1,
+                        },
+                        BatchStep::FocusWindow {
+                            window_id: Some(20), // 1Password -> BlockedTarget!
+                            app: None,
+                        },
+                        BatchStep::TypeText {
+                            text: "must-not-run".into(),
+                            x: None,
+                            y: None,
+                            element_ref: None,
+                            clear: false,
+                            submit: false,
+                        },
+                    ],
+                    delay_ms: 0,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(partial.aborted);
+        assert_eq!(partial.completed_steps, 1);
+        assert_eq!(partial.total_steps, 3);
+        assert_eq!(partial.steps.len(), 2);
+        assert!(partial.steps[0].ok);
+        assert!(!partial.steps[1].ok);
+        assert!(partial.error.as_deref().unwrap_or("").contains("1Password"));
+        assert!(!backend
+            .actions()
+            .iter()
+            .any(|a| matches!(a, MockAction::TypeText(_))));
+
+        // 3) Immediate cancellation aborts batch before step 0 runs
+        let flag = CancelFlag::new();
+        flag.cancel();
+        let cancelled = mgr
+            .execute_batch(
+                "s1",
+                &ComputerScope::FullDesktop,
+                BatchOptions {
+                    steps: vec![BatchStep::PressKey {
+                        key: "Enter".into(),
+                        repeat: 1,
+                    }],
+                    delay_ms: 0,
+                },
+                Some(&flag),
+            )
+            .await
+            .unwrap();
+        assert!(cancelled.aborted);
+        assert_eq!(cancelled.completed_steps, 0);
+        assert!(cancelled
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("cancellation"));
+
+        // 4) Exceeding MAX_BATCH_STEPS is rejected cleanly
+        let too_many: Vec<BatchStep> = (0..=MAX_BATCH_STEPS)
+            .map(|_| BatchStep::PressKey {
+                key: "Escape".into(),
+                repeat: 1,
+            })
+            .collect();
+        assert!(matches!(
+            mgr.execute_batch(
+                "s1",
+                &ComputerScope::FullDesktop,
+                BatchOptions {
+                    steps: too_many,
+                    delay_ms: 0,
+                },
+                None,
+            )
+            .await,
+            Err(ComputerError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn click_feedback_hook_fires_on_coordinate_click() {
+        let (_tmp, _backend, mgr) = setup_manager(vec![win(
+            10,
+            100,
+            "Safari",
+            "com.apple.Safari",
+            "Docs",
+            0,
+            0,
+            1440,
+            900,
+            true,
+        )]);
+        let hook = Arc::new(RecordingClickHook::new());
+        mgr.set_click_feedback_hook(Some(hook.clone()));
+
+        mgr.screenshot("s1", &ComputerScope::FullDesktop, ScreenshotOptions::default())
+            .unwrap();
+        mgr.click(
+            "s1",
+            &ComputerScope::FullDesktop,
+            ClickOptions {
+                x: Some(640.0),
+                y: Some(400.0),
+                element_ref: None,
+                window_id: None,
+                button: MouseButton::Right,
+                clicks: 2,
+                modifiers: vec![],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(hook.events(), vec![(720, 450, MouseButton::Right, 2)]);
     }
 }

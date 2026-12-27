@@ -1,6 +1,7 @@
 //! Cross-platform OS backend trait (`PlatformBackend`), OS selection, and deterministic
 //! `MockPlatformBackend` for unit and integration testing.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use image::RgbaImage;
@@ -11,6 +12,7 @@ use crate::config::{
 };
 use crate::error::{ComputerError, ComputerResult};
 use crate::input::KeySpec;
+use crate::snapshot::{AccessibilityNode, SnapshotOptions};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -124,6 +126,46 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Best-effort emergency release of held modifiers and mouse buttons.
     fn release_all_inputs(&self) -> ComputerResult<()>;
+
+    /// Capture an accessibility element tree for `window`, bounded by `opts`.
+    ///
+    /// Implementations MUST NEVER read or return values for secure/password text fields.
+    fn capture_accessibility_tree(
+        &self,
+        window: &WindowInfo,
+        opts: &SnapshotOptions,
+    ) -> ComputerResult<Vec<AccessibilityNode>> {
+        let _ = (window, opts);
+        Err(ComputerError::UnsupportedPlatform(format!(
+            "Accessibility tree capture is not supported on '{}'",
+            self.platform_name()
+        )))
+    }
+
+    /// Attempt to trigger a click/press on `node` directly via native AX/UIA without moving
+    /// the physical mouse cursor. Returns `Ok(true)` if silently triggered, or `Ok(false)` to
+    /// fall back transparently to a physical mouse click at element center.
+    fn ax_perform_click(
+        &self,
+        window: &WindowInfo,
+        node: &AccessibilityNode,
+    ) -> ComputerResult<bool> {
+        let _ = (window, node);
+        Ok(false)
+    }
+
+    /// Attempt to set the text value of `node` directly via native AX/UIA without moving
+    /// the physical mouse cursor or synthesizing keystrokes. Returns `Ok(true)` if silently set,
+    /// or `Ok(false)` to fall back transparently to physical click + type.
+    fn ax_set_value(
+        &self,
+        window: &WindowInfo,
+        node: &AccessibilityNode,
+        text: &str,
+    ) -> ComputerResult<bool> {
+        let _ = (window, node, text);
+        Ok(false)
+    }
 }
 
 /// Construct the native [`PlatformBackend`] for the current target operating system.
@@ -321,6 +363,15 @@ pub enum MockAction {
     KeyTap(KeySpec),
     TypeText(String),
     ReleaseAllInputs,
+    AxClick {
+        window_id: u32,
+        ax_path: Vec<usize>,
+    },
+    AxSetValue {
+        window_id: u32,
+        ax_path: Vec<usize>,
+        text: String,
+    },
 }
 
 /// Internal state of [`MockPlatformBackend`] for deterministic testing without touching OS UI.
@@ -340,6 +391,12 @@ pub struct MockPlatformState {
     /// Optional forced failure on a specific action for testing RAII input guard cleanup.
     pub fail_next_mouse_click: bool,
     pub fail_next_key_tap: bool,
+    /// Mock accessibility tree nodes keyed by `window_id`.
+    pub ax_trees: HashMap<u32, Vec<AccessibilityNode>>,
+    /// Whether `ax_perform_click` succeeds silently (`true`) or falls back to physical click (`false`).
+    pub ax_click_succeeds: bool,
+    /// Whether `ax_set_value` succeeds silently (`true`) or falls back to physical click+type (`false`).
+    pub ax_set_value_succeeds: bool,
     /// Ordered log of all actions performed against the mock.
     pub actions: Vec<MockAction>,
 }
@@ -371,6 +428,9 @@ impl Default for MockPlatformState {
             move_count: 0,
             fail_next_mouse_click: false,
             fail_next_key_tap: false,
+            ax_trees: HashMap::new(),
+            ax_click_succeeds: false,
+            ax_set_value_succeeds: false,
             actions: Vec::new(),
         }
     }
@@ -404,6 +464,11 @@ impl MockPlatformBackend {
 
     pub fn set_cursor(&self, x: i32, y: i32) {
         self.state.lock().cursor = (x, y);
+    }
+
+    /// Populate mock accessibility nodes for `window_id`.
+    pub fn set_ax_tree(&self, window_id: u32, nodes: Vec<AccessibilityNode>) {
+        self.state.lock().ax_trees.insert(window_id, nodes);
     }
 
     /// Move a window to the front of z-order and mark it focused.
@@ -679,5 +744,76 @@ impl PlatformBackend for MockPlatformBackend {
     fn release_all_inputs(&self) -> ComputerResult<()> {
         self.state.lock().actions.push(MockAction::ReleaseAllInputs);
         Ok(())
+    }
+
+    fn capture_accessibility_tree(
+        &self,
+        window: &WindowInfo,
+        opts: &SnapshotOptions,
+    ) -> ComputerResult<Vec<AccessibilityNode>> {
+        let st = self.state.lock();
+        if !st.permissions.accessibility_granted {
+            return Err(ComputerError::PermissionDenied {
+                permission: PermissionKind::Accessibility,
+                detail: "Accessibility permission is not granted.".to_string(),
+            });
+        }
+        let max_depth = opts.clamped_max_depth();
+        let max_elements = opts.clamped_max_elements();
+        let nodes = st
+            .ax_trees
+            .get(&window.window_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for mut node in nodes {
+            if node.depth > max_depth {
+                continue;
+            }
+            node.sanitize_security();
+            out.push(node);
+            // Collect up to max_elements + 1 so caller detects truncation accurately.
+            if out.len() > max_elements {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn ax_perform_click(
+        &self,
+        window: &WindowInfo,
+        node: &AccessibilityNode,
+    ) -> ComputerResult<bool> {
+        let mut st = self.state.lock();
+        if !st.ax_click_succeeds {
+            return Ok(false);
+        }
+        st.actions.push(MockAction::AxClick {
+            window_id: window.window_id,
+            ax_path: node.ax_path.clone(),
+        });
+        Ok(true)
+    }
+
+    fn ax_set_value(
+        &self,
+        window: &WindowInfo,
+        node: &AccessibilityNode,
+        text: &str,
+    ) -> ComputerResult<bool> {
+        if node.is_secure {
+            return Ok(false);
+        }
+        let mut st = self.state.lock();
+        if !st.ax_set_value_succeeds {
+            return Ok(false);
+        }
+        st.actions.push(MockAction::AxSetValue {
+            window_id: window.window_id,
+            ax_path: node.ax_path.clone(),
+            text: text.to_string(),
+        });
+        Ok(true)
     }
 }

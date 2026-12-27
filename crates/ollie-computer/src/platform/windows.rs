@@ -10,9 +10,26 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 
 use enigo::{Direction, Enigo, Keyboard, Mouse, Settings};
 use parking_lot::Mutex;
+use windows::core::BSTR;
+use windows::Win32::Foundation::{
+    HWND as WinHwnd, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DataItemControlTypeId,
+    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
+    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_SliderControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TextControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, HWND, POINT, RECT,
 };
@@ -44,6 +61,46 @@ use crate::platform::enigo_common::{
     map_button, map_key, release_common_inputs, scroll_with_enigo,
 };
 use crate::platform::{PermissionStatus, PlatformBackend, RawCapture};
+use crate::snapshot::{AccessibilityNode, SnapshotOptions};
+
+const UIA_RELOOKUP_MAX_DRIFT_PX: i32 = 120;
+
+/// RAII guard for COM initialization on the current thread.
+struct ComInitGuard {
+    should_uninit: bool,
+}
+
+impl ComInitGuard {
+    fn enter() -> ComputerResult<Self> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // Thread already initialized COM in another apartment (e.g., STA); safe to proceed
+            // without calling CoUninitialize.
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(ComputerError::InputFailed(format!(
+                "CoInitializeEx failed for UIAutomation: 0x{:08x}",
+                hr.0 as u32
+            )))
+        }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
 
 struct HandleGuard(HANDLE);
 
@@ -447,6 +504,304 @@ impl PlatformBackend for WindowsBackend {
         }
         Ok(())
     }
+
+    fn capture_accessibility_tree(
+        &self,
+        window: &WindowInfo,
+        opts: &SnapshotOptions,
+    ) -> ComputerResult<Vec<AccessibilityNode>> {
+        let _com = ComInitGuard::enter()?;
+        let automation: IUIAutomation = unsafe {
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|err| {
+                ComputerError::CaptureFailed(format!("Failed to initialize UIAutomation: {err}"))
+            })?
+        };
+        let hwnd = WinHwnd(window.window_id as usize as *mut c_void);
+        if hwnd.0.is_null() {
+            return Err(ComputerError::WindowNotFound(format!(
+                "Invalid HWND for window #{}",
+                window.window_id
+            )));
+        }
+        let root = unsafe { automation.ElementFromHandle(hwnd) }.map_err(|err| {
+            ComputerError::WindowNotFound(format!(
+                "UIAutomation ElementFromHandle failed for window #{}: {err}",
+                window.window_id
+            ))
+        })?;
+        let walker = unsafe { automation.ControlViewWalker() }.map_err(|err| {
+            ComputerError::CaptureFailed(format!("UIAutomation ControlViewWalker failed: {err}"))
+        })?;
+
+        let max_elements = opts.clamped_max_elements();
+        let max_depth = opts.clamped_max_depth();
+        let deadline = Instant::now() + Duration::from_millis(opts.clamped_timeout_ms());
+
+        let mut out = Vec::with_capacity(max_elements.min(256));
+        let mut path = Vec::with_capacity(max_depth);
+        walk_uia_children(
+            &walker,
+            &root,
+            1,
+            max_depth,
+            max_elements,
+            deadline,
+            &mut path,
+            &mut out,
+        );
+        Ok(out)
+    }
+
+    fn ax_perform_click(
+        &self,
+        window: &WindowInfo,
+        node: &AccessibilityNode,
+    ) -> ComputerResult<bool> {
+        if node.ax_path.is_empty() {
+            return Ok(false);
+        }
+        let Ok(_com) = ComInitGuard::enter() else {
+            return Ok(false);
+        };
+        let Some(target) = resolve_uia_node(window, node) else {
+            return Ok(false);
+        };
+        if let Ok(enabled) = unsafe { target.CurrentIsEnabled() } {
+            if !enabled.as_bool() {
+                return Ok(false);
+            }
+        }
+        let Ok(invoke) =
+            (unsafe { target.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) })
+        else {
+            return Ok(false);
+        };
+        Ok(unsafe { invoke.Invoke() }.is_ok())
+    }
+
+    fn ax_set_value(
+        &self,
+        window: &WindowInfo,
+        node: &AccessibilityNode,
+        text: &str,
+    ) -> ComputerResult<bool> {
+        if node.is_secure || node.ax_path.is_empty() {
+            return Ok(false);
+        }
+        let Ok(_com) = ComInitGuard::enter() else {
+            return Ok(false);
+        };
+        let Some(target) = resolve_uia_node(window, node) else {
+            return Ok(false);
+        };
+        // Live password-field check: NEVER programmatically read or set password fields via UIA.
+        if unsafe { target.CurrentIsPassword() }
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        if let Ok(enabled) = unsafe { target.CurrentIsEnabled() } {
+            if !enabled.as_bool() {
+                return Ok(false);
+            }
+        }
+        let Ok(value_pattern) =
+            (unsafe { target.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) })
+        else {
+            return Ok(false);
+        };
+        if unsafe { value_pattern.CurrentIsReadOnly() }
+            .map(|b| b.as_bool())
+            .unwrap_or(true)
+        {
+            return Ok(false);
+        }
+        let bstr = BSTR::from(text);
+        Ok(unsafe { value_pattern.SetValue(&bstr) }.is_ok())
+    }
+}
+
+fn map_uia_control_type(ct: UIA_CONTROLTYPE_ID, is_password: bool) -> Option<&'static str> {
+    if is_password {
+        return Some("secure_textfield");
+    }
+    match ct {
+        UIA_ButtonControlTypeId => Some("button"),
+        UIA_EditControlTypeId => Some("textfield"),
+        UIA_CheckBoxControlTypeId => Some("checkbox"),
+        UIA_RadioButtonControlTypeId => Some("radio"),
+        UIA_ComboBoxControlTypeId => Some("combobox"),
+        UIA_MenuItemControlTypeId => Some("menuitem"),
+        UIA_HyperlinkControlTypeId => Some("link"),
+        UIA_TabItemControlTypeId => Some("tab"),
+        UIA_TabControlTypeId => Some("tabgroup"),
+        UIA_SliderControlTypeId => Some("slider"),
+        UIA_DataItemControlTypeId | UIA_ListItemControlTypeId | UIA_TreeItemControlTypeId => {
+            Some("row")
+        }
+        UIA_TextControlTypeId => Some("text"),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_uia_children(
+    walker: &IUIAutomationTreeWalker,
+    parent: &IUIAutomationElement,
+    depth: usize,
+    max_depth: usize,
+    max_elements: usize,
+    deadline: Instant,
+    path: &mut Vec<usize>,
+    out: &mut Vec<AccessibilityNode>,
+) {
+    if depth > max_depth || out.len() > max_elements || Instant::now() >= deadline {
+        return;
+    }
+
+    let mut current = match unsafe { walker.GetFirstChildElement(parent) } {
+        Ok(first) => Some(first),
+        Err(_) => None,
+    };
+    let mut idx = 0usize;
+
+    while let Some(child) = current {
+        if out.len() > max_elements || Instant::now() >= deadline {
+            break;
+        }
+        path.push(idx);
+
+        let is_secure = unsafe { child.CurrentIsPassword() }
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let control_type = unsafe { child.CurrentControlType() }.ok();
+
+        if let Some(norm_role) = control_type.and_then(|ct| map_uia_control_type(ct, is_secure)) {
+            let rect = unsafe { child.CurrentBoundingRectangle() }.ok();
+            let (x, y, width, height) = if let Some(r) = rect {
+                (
+                    r.left,
+                    r.top,
+                    r.right.saturating_sub(r.left).max(0) as u32,
+                    r.bottom.saturating_sub(r.top).max(0) as u32,
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
+            let has_bounds = width > 0 && height > 0;
+            let title = unsafe { child.CurrentName() }
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+
+            // Strict security: NEVER read CurrentValue when CurrentIsPassword is true.
+            let value = if is_secure {
+                None
+            } else if matches!(norm_role, "textfield" | "combobox" | "slider") {
+                unsafe { child.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+                    .ok()
+                    .and_then(|vp| unsafe { vp.CurrentValue() }.ok())
+                    .map(|b| b.to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+
+            let include = match norm_role {
+                "text" | "row" | "tabgroup" => has_bounds && !title.trim().is_empty(),
+                "menuitem" => has_bounds || !title.trim().is_empty(),
+                _ => has_bounds,
+            };
+
+            if include {
+                let enabled = unsafe { child.CurrentIsEnabled() }
+                    .map(|b| b.as_bool())
+                    .unwrap_or(true);
+                let focused = unsafe { child.CurrentHasKeyboardFocus() }
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                let mut node = AccessibilityNode {
+                    role: norm_role.to_string(),
+                    title,
+                    value,
+                    enabled,
+                    focused,
+                    is_secure,
+                    x,
+                    y,
+                    width,
+                    height,
+                    depth,
+                    ax_path: path.clone(),
+                };
+                node.sanitize_security();
+                out.push(node);
+            }
+        }
+
+        if depth < max_depth && out.len() <= max_elements && Instant::now() < deadline {
+            walk_uia_children(
+                walker,
+                &child,
+                depth + 1,
+                max_depth,
+                max_elements,
+                deadline,
+                path,
+                out,
+            );
+        }
+
+        path.pop();
+        idx += 1;
+        current = unsafe { walker.GetNextSiblingElement(&child) }.ok();
+    }
+}
+
+fn resolve_uia_node(window: &WindowInfo, node: &AccessibilityNode) -> Option<IUIAutomationElement> {
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let hwnd = WinHwnd(window.window_id as usize as *mut c_void);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut current = unsafe { automation.ElementFromHandle(hwnd) }.ok()?;
+    let walker = unsafe { automation.ControlViewWalker() }.ok()?;
+
+    for &target_idx in &node.ax_path {
+        let mut child = unsafe { walker.GetFirstChildElement(&current) }.ok()?;
+        for _ in 0..target_idx {
+            child = unsafe { walker.GetNextSiblingElement(&child) }.ok()?;
+        }
+        current = child;
+    }
+
+    // Sanity check control type & bounding box before silent UIA invocation.
+    let live_secure = unsafe { current.CurrentIsPassword() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    if let Ok(ct) = unsafe { current.CurrentControlType() } {
+        if let Some(mapped) = map_uia_control_type(ct, live_secure) {
+            if !node.role.is_empty() && mapped != node.role {
+                return None;
+            }
+        }
+    }
+    if node.width > 0 && node.height > 0 {
+        if let Ok(r) = unsafe { current.CurrentBoundingRectangle() } {
+            let lw = r.right.saturating_sub(r.left).max(0) as u32;
+            let lh = r.bottom.saturating_sub(r.top).max(0) as u32;
+            let live_cx = r.left.saturating_add((lw / 2) as i32);
+            let live_cy = r.top.saturating_add((lh / 2) as i32);
+            if (live_cx - node.center_x()).abs() > UIA_RELOOKUP_MAX_DRIFT_PX
+                || (live_cy - node.center_y()).abs() > UIA_RELOOKUP_MAX_DRIFT_PX
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(current)
 }
 
 /// Move pointer across the entire Windows virtual desktop (including negative multi-monitor offsets
