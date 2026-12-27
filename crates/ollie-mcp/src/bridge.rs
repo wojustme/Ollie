@@ -574,7 +574,10 @@ mod tests {
             writer.flush().await.unwrap();
             let list_raw = lines.next_line().await.unwrap().unwrap();
             let list_val: Value = serde_json::from_str(&list_raw).unwrap();
-            assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 11);
+            assert_eq!(
+                list_val["result"]["tools"].as_array().unwrap().len(),
+                crate::COMPUTER_TOOL_COUNT
+            );
 
             // Interactive tool denied in Plan mode
             writer

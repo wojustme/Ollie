@@ -82,6 +82,7 @@ pub trait HostBridge: Send + Sync {
     );
     fn set_computer_hud(&self, _status: &ollie_core::ComputerControlStatus) {}
     fn set_computer_hud_hidden_for_capture(&self, _hidden: bool) {}
+    fn show_computer_click_ripple(&self, _logical_x: i32, _logical_y: i32, _button: &str, _clicks: u8) {}
     fn sync_computer_emergency_shortcut(&self, _shortcut: &str, _enabled: bool) -> bool {
         false
     }

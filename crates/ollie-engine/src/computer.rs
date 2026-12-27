@@ -17,8 +17,8 @@ use crate::{HostBridge, OllieEngine, BUILTIN_COMPUTER_MCP_ID};
 use async_trait::async_trait;
 use ollie_agents::{CancellationToken, ResolvedMcpServer};
 use ollie_computer::{
-    CancelFlag, ComputerConfig, ComputerManager, ComputerScope, DoctorReport, HudVisibilityHook,
-    PermissionKind, WindowInfo,
+    CancelFlag, ClickFeedbackHook, ComputerConfig, ComputerManager, ComputerScope, DoctorReport,
+    HudVisibilityHook, MouseButton, PermissionKind, WindowInfo,
 };
 #[cfg(test)]
 use ollie_computer::PlatformBackend;
@@ -169,6 +169,23 @@ impl HudVisibilityHook for EngineHudHook {
         if prev == 1 {
             self.bridge.set_computer_hud_hidden_for_capture(false);
         }
+    }
+}
+
+/// Forwards click feedback events from [`ComputerManager`] to [`HostBridge::show_computer_click_ripple`].
+struct BridgeClickFeedbackHook {
+    bridge: Arc<dyn HostBridge>,
+}
+
+impl ClickFeedbackHook for BridgeClickFeedbackHook {
+    fn on_click(&self, logical_x: i32, logical_y: i32, button: MouseButton, clicks: u8) {
+        let button_str = match button {
+            MouseButton::Left => "left",
+            MouseButton::Right => "right",
+            MouseButton::Middle => "middle",
+        };
+        self.bridge
+            .show_computer_click_ripple(logical_x, logical_y, button_str, clicks);
     }
 }
 
@@ -852,6 +869,9 @@ impl ComputerCoordinator {
     ) -> Self {
         let hook = Arc::new(EngineHudHook::new(Arc::clone(&bridge), hud_settle));
         manager.set_hud_hook(Some(hook));
+        manager.set_click_feedback_hook(Some(Arc::new(BridgeClickFeedbackHook {
+            bridge: Arc::clone(&bridge),
+        })));
 
         let inner = Arc::new(CoordinatorInner {
             manager,
@@ -1267,6 +1287,7 @@ mod tests {
         events: Mutex<Vec<EngineEvent>>,
         hud_statuses: Mutex<Vec<ComputerControlStatus>>,
         hud_hidden_calls: Mutex<Vec<bool>>,
+        click_ripples: Mutex<Vec<(i32, i32, String, u8)>>,
         shortcut_syncs: Mutex<Vec<(String, bool)>>,
         shortcut_registered: AtomicBool,
     }
@@ -1277,6 +1298,7 @@ mod tests {
                 events: Mutex::new(Vec::new()),
                 hud_statuses: Mutex::new(Vec::new()),
                 hud_hidden_calls: Mutex::new(Vec::new()),
+                click_ripples: Mutex::new(Vec::new()),
                 shortcut_syncs: Mutex::new(Vec::new()),
                 shortcut_registered: AtomicBool::new(false),
             })
@@ -1301,6 +1323,17 @@ mod tests {
         }
         fn set_computer_hud_hidden_for_capture(&self, hidden: bool) {
             self.hud_hidden_calls.lock().push(hidden);
+        }
+        fn show_computer_click_ripple(
+            &self,
+            logical_x: i32,
+            logical_y: i32,
+            button: &str,
+            clicks: u8,
+        ) {
+            self.click_ripples
+                .lock()
+                .push((logical_x, logical_y, button.to_string(), clicks));
         }
         fn sync_computer_emergency_shortcut(&self, shortcut: &str, enabled: bool) -> bool {
             self.shortcut_syncs
@@ -1906,5 +1939,76 @@ mod tests {
         );
         assert_eq!(coord.get_control_status().queued_count, 0);
         assert!(backend.actions().contains(&MockAction::ReleaseAllInputs));
+    }
+
+    #[tokio::test]
+    async fn click_feedback_hook_forwards_clicks_to_host_bridge_ripple() {
+        let (tmp, _paths, backend, bridge, coord) = make_mock_coordinator();
+        backend.set_ax_tree(
+            10,
+            vec![ollie_computer::AccessibilityNode {
+                role: "button".to_string(),
+                title: "Submit".to_string(),
+                value: None,
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                x: 400,
+                y: 300,
+                width: 80,
+                height: 40,
+                depth: 1,
+                ax_path: vec![0, 1],
+            }],
+        );
+        backend.state.lock().ax_click_succeeds = true;
+
+        let cwd = tmp.path().join("ws_ripple");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let _guard =
+            coord.register_active_turn("thr_r", "turn_r", &cwd, CancellationToken::new());
+
+        let mut reg = ToolRegistry::new();
+        reg.register_suite(Box::new(coord.make_suite_for_cwd(Some(cwd))));
+
+        // 1. Establish viewport & perform physical right double-click
+        let shot = reg
+            .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
+            .await
+            .unwrap();
+        assert!(!shot.is_error);
+
+        let right_click = reg
+            .call_tool(
+                "computer_click",
+                json!({ "x": 320, "y": 200, "button": "right", "clicks": 2 }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!right_click.is_error, "right click failed: {right_click:?}");
+
+        // 2. Snapshot + silent AX ref click also fires click ripple at element center (440, 320)
+        let snap = reg
+            .call_tool("computer_snapshot", json!({}), AgentExecutionMode::Auto)
+            .await
+            .unwrap();
+        assert!(!snap.is_error, "snapshot failed: {snap:?}");
+
+        let ax_click = reg
+            .call_tool(
+                "computer_click",
+                json!({ "ref": "u1" }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!ax_click.is_error, "ax click failed: {ax_click:?}");
+
+        let ripples = bridge.click_ripples.lock().clone();
+        assert_eq!(ripples.len(), 2, "expected 2 click ripples: {ripples:?}");
+        assert_eq!(ripples[0].2, "right");
+        assert_eq!(ripples[0].3, 2);
+        assert_eq!(ripples[1], (440, 320, "left".to_string(), 1));
     }
 }

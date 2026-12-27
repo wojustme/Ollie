@@ -551,6 +551,24 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
             is_minimized: false,
             blocked_reason: None,
         }],
+        ax_trees: std::collections::HashMap::from([(
+            101,
+            vec![ollie_computer::AccessibilityNode {
+                role: "button".to_string(),
+                title: "Export".to_string(),
+                value: None,
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                x: 200,
+                y: 120,
+                width: 90,
+                height: 32,
+                depth: 1,
+                ax_path: vec![0, 1],
+            }],
+        )]),
+        ax_click_succeeds: true,
         ..Default::default()
     };
     let manager = Arc::new(ComputerManager::with_backend(
@@ -588,7 +606,8 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
         .await
         .is_ok());
 
-    // 2. Plan bridge lists all 11 tools, allows read-only tools, denies interactive tools, and records cwd
+    // 2. Plan bridge lists all 13 tools, allows read-only tools (including computer_snapshot),
+    // denies interactive tools (including computer_batch), and records cwd
     let mut plan_proc = McpSubprocess::spawn_with_env_and_cwd(
         &["--computer-bridge", plan_bridge.address()],
         Some(plan_bridge.relay_env()),
@@ -608,7 +627,7 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
     let list = plan_proc.request("tools/list", None).await;
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), COMPUTER_TOOL_COUNT);
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 13);
 
     let win_res = plan_proc.call_tool("computer_windows", json!({})).await;
     assert_eq!(win_res["isError"], false);
@@ -616,6 +635,15 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
         .as_str()
         .unwrap()
         .contains("Figma"));
+
+    let snap_res = plan_proc.call_tool("computer_snapshot", json!({})).await;
+    assert_eq!(snap_res["isError"], false, "snapshot in plan mode failed: {snap_res}");
+    let snap_json: Value =
+        serde_json::from_str(snap_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(snap_json["tree"]
+        .as_str()
+        .unwrap()
+        .contains("[u1] button \"Export\""));
 
     let denied = plan_proc
         .call_tool("computer_click", json!({ "x": 100, "y": 100 }))
@@ -625,9 +653,21 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
         .as_str()
         .unwrap()
         .contains("Denied in Plan mode"));
+
+    let denied_batch = plan_proc
+        .call_tool(
+            "computer_batch",
+            json!({ "actions": [{ "action": "click", "ref": "u1" }] }),
+        )
+        .await;
+    assert_eq!(denied_batch["isError"], true);
+    assert!(denied_batch["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Denied in Plan mode"));
     plan_proc.finish().await;
 
-    // 3. Auto bridge executes screenshot + click with capture_after="screenshot"
+    // 3. Auto bridge executes screenshot + click + batch with capture_after="both"
     let mut auto_proc = McpSubprocess::spawn_with_env_and_cwd(
         &["--computer-bridge", auto_bridge.address()],
         Some(auto_bridge.relay_env()),
@@ -652,6 +692,31 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
     assert_eq!(click["isError"], false, "click failed: {click}");
     assert_eq!(click["content"].as_array().unwrap().len(), 2);
     assert_eq!(click["content"][1]["mimeType"], "image/jpeg");
+
+    let batch = auto_proc
+        .call_tool(
+            "computer_batch",
+            json!({
+                "actions": [
+                    { "action": "focus", "window_id": 101 },
+                    { "action": "click", "ref": "u1" }
+                ],
+                "delay_ms": 0,
+                "capture_after": "both",
+                "settle_ms": 0
+            }),
+        )
+        .await;
+    assert_eq!(batch["isError"], false, "batch failed: {batch}");
+    assert_eq!(batch["content"].as_array().unwrap().len(), 2);
+    assert_eq!(batch["content"][1]["mimeType"], "image/jpeg");
+    let batch_json: Value = serde_json::from_str(batch["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_json["completedSteps"], 2);
+    assert!(batch_json["snapshot"]["tree"]
+        .as_str()
+        .unwrap()
+        .contains("[u1] button \"Export\""));
+    assert_eq!(batch_json["screenshot"]["viewport"]["windowId"], 101);
     auto_proc.finish().await;
 
     // Verify both authenticated handshakes delivered the child's canonical cwd
@@ -664,7 +729,7 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
 }
 
 #[tokio::test]
-async fn subprocess_standalone_computer_suite_registers_11_tools_and_enforces_plan_mode() {
+async fn subprocess_standalone_computer_suite_registers_13_tools_and_enforces_plan_mode() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().to_string_lossy().into_owned();
     let mut proc = McpSubprocess::spawn(&[
@@ -679,12 +744,25 @@ async fn subprocess_standalone_computer_suite_registers_11_tools_and_enforces_pl
     let list = proc.request("tools/list", None).await;
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), ollie_mcp::COMPUTER_TOOL_COUNT);
+    assert_eq!(tools.len(), 13);
 
     let denied = proc
         .call_tool("computer_key", json!({ "key": "Enter" }))
         .await;
     assert_eq!(denied["isError"], true);
     assert!(denied["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Denied in Plan mode"));
+
+    let denied_batch = proc
+        .call_tool(
+            "computer_batch",
+            json!({ "actions": [{ "action": "key", "key": "Enter" }] }),
+        )
+        .await;
+    assert_eq!(denied_batch["isError"], true);
+    assert!(denied_batch["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("Denied in Plan mode"));

@@ -1,23 +1,30 @@
 //! Built-in Computer-Use MCP tool suite backed by `ollie-computer`.
 //!
-//! Exposes 11 orthogonal desktop automation tools split across:
-//! - 4 read-only observation tools (`readOnlyHint: true`, allowed in Plan mode, no exclusive lease):
-//!   `computer_status`, `computer_windows`, `computer_screenshot`, `computer_cursor`
-//! - 7 interactive tools (`readOnlyHint: false`, denied in Plan mode by `ToolRegistry`,
+//! Exposes 13 orthogonal desktop automation tools split across:
+//! - 5 read-only observation tools (`readOnlyHint: true`, allowed in Plan mode, no exclusive lease):
+//!   `computer_status`, `computer_windows`, `computer_screenshot`, `computer_cursor`,
+//!   `computer_snapshot`
+//! - 8 interactive tools (`readOnlyHint: false`, denied in Plan mode by `ToolRegistry`,
 //!   acquire turn-level exclusive lease via [`ComputerLeaseProvider`]):
 //!   `computer_focus_window`, `computer_click`, `computer_move_drag`, `computer_scroll`,
-//!   `computer_type`, `computer_key`, `computer_wait`
+//!   `computer_type`, `computer_key`, `computer_wait`, `computer_batch`
 //!
-//! All 7 interactive tools support optional `capture_after?: "none" | "screenshot"` (default `"none"`)
+//! All 8 interactive tools support optional `capture_after?: "none" | "screenshot" | "snapshot" | "both"`
+//! (default `"none"`), `capture_scope?: "window" | "display"` (default `"window"`),
 //! and `settle_ms?: u64` (default `180`, clamped `0..=5000`).
 
-use crate::protocol::{ToolAnnotations, ToolCallOutput, ToolSpec};
+use crate::protocol::{ContentBlock, ToolAnnotations, ToolCallOutput, ToolSpec};
 use crate::registry::{McpTool, McpToolSuite};
 use async_trait::async_trait;
 use ollie_computer::{
-    CancelFlag, CaptureRegion, ClickOptions, ComputerManager, ComputerScope, KeyModifier,
-    MouseButton, MoveDragAction, MoveDragOptions, ScreenshotOptions, ScreenshotOutput,
-    ScrollDirection, ScrollOptions, TypeTextOptions, WaitOptions,
+    BatchOptions, BatchStep, CancelFlag, CaptureRegion, ClickOptions, ComputerError,
+    ComputerManager, ComputerScope, KeyModifier, MouseButton, MoveDragAction, MoveDragOptions,
+    ScreenshotOptions, ScreenshotOutput, ScrollDirection, ScrollOptions, SnapshotOptions,
+    SnapshotOutput, TypeTextOptions, WaitOptions, DEFAULT_BATCH_DELAY_MS,
+    DEFAULT_SNAPSHOT_MAX_DEPTH, DEFAULT_SNAPSHOT_MAX_ELEMENTS, DEFAULT_SNAPSHOT_TIMEOUT_MS,
+    MAX_BATCH_DELAY_MS, MAX_BATCH_STEPS, MAX_SNAPSHOT_MAX_DEPTH, MAX_SNAPSHOT_MAX_ELEMENTS,
+    MAX_SNAPSHOT_TIMEOUT_MS, MIN_SNAPSHOT_MAX_DEPTH, MIN_SNAPSHOT_MAX_ELEMENTS,
+    MIN_SNAPSHOT_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
 use std::str::FromStr;
@@ -25,7 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Exact number of built-in tools registered by [`ComputerToolSuite`].
-pub const COMPUTER_TOOL_COUNT: usize = 11;
+pub const COMPUTER_TOOL_COUNT: usize = 13;
 
 /// Reserved MCP server ID for Ollie's built-in Computer-Use suite.
 pub const COMPUTER_MCP_SERVER_ID: &str = "ollie_computer";
@@ -168,7 +175,7 @@ impl McpToolSuite for ComputerToolSuite {
         let m = self.manager;
         let p = self.provider;
         vec![
-            // 4 read-only observation tools (`readOnlyHint: true`, no exclusive lease)
+            // 5 read-only observation tools (`readOnlyHint: true`, no exclusive lease)
             Arc::new(ComputerStatusTool {
                 manager: Arc::clone(&m),
                 provider: Arc::clone(&p),
@@ -185,7 +192,11 @@ impl McpToolSuite for ComputerToolSuite {
                 manager: Arc::clone(&m),
                 provider: Arc::clone(&p),
             }),
-            // 7 interactive tools (`readOnlyHint: false`, exclusive turn-level lease)
+            Arc::new(ComputerSnapshotTool {
+                manager: Arc::clone(&m),
+                provider: Arc::clone(&p),
+            }),
+            // 8 interactive tools (`readOnlyHint: false`, exclusive turn-level lease)
             Arc::new(ComputerFocusWindowTool {
                 manager: Arc::clone(&m),
                 provider: Arc::clone(&p),
@@ -211,6 +222,10 @@ impl McpToolSuite for ComputerToolSuite {
                 provider: Arc::clone(&p),
             }),
             Arc::new(ComputerWaitTool {
+                manager: Arc::clone(&m),
+                provider: Arc::clone(&p),
+            }),
+            Arc::new(ComputerBatchTool {
                 manager: m,
                 provider: p,
             }),
@@ -226,11 +241,20 @@ impl McpToolSuite for ComputerToolSuite {
 enum CaptureAfter {
     None,
     Screenshot,
+    Snapshot,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureScope {
+    Window,
+    Display,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct PostCaptureOptions {
     capture_after: CaptureAfter,
+    capture_scope: CaptureScope,
     settle_ms: u64,
 }
 
@@ -317,15 +341,52 @@ fn require_f64(args: &Value, keys: &[&str], field_name: &str) -> Result<f64, Too
         .ok_or_else(|| ToolCallOutput::error(format!("Missing required numeric parameter '{field_name}'.")))
 }
 
+fn get_u64_checked(
+    args: &Value,
+    keys: &[&str],
+    field_name: &str,
+) -> Result<Option<u64>, ToolCallOutput> {
+    for k in keys {
+        if let Some(val) = args.get(*k) {
+            if val.is_null() {
+                continue;
+            }
+            let raw = val.as_u64().ok_or_else(|| {
+                ToolCallOutput::error(format!("Invalid integer parameter '{field_name}'."))
+            })?;
+            return Ok(Some(raw));
+        }
+    }
+    Ok(None)
+}
+
+fn get_element_ref(args: &Value) -> Option<String> {
+    get_non_empty_str(args, &["ref", "element_ref", "elementRef"]).map(ToString::to_string)
+}
+
 fn parse_post_capture(args: &Value) -> Result<PostCaptureOptions, ToolCallOutput> {
     let capture_after = match get_non_empty_str(args, &["capture_after", "captureAfter"]) {
         None => CaptureAfter::None,
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
             "none" => CaptureAfter::None,
             "screenshot" => CaptureAfter::Screenshot,
+            "snapshot" => CaptureAfter::Snapshot,
+            "both" => CaptureAfter::Both,
             other => {
                 return Err(ToolCallOutput::error(format!(
-                    "Invalid 'capture_after' value '{other}' (expected \"none\" or \"screenshot\")."
+                    "Invalid 'capture_after' value '{other}' (expected \"none\", \"screenshot\", \"snapshot\", or \"both\")."
+                )));
+            }
+        },
+    };
+    let capture_scope = match get_non_empty_str(args, &["capture_scope", "captureScope"]) {
+        None => CaptureScope::Window,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "window" => CaptureScope::Window,
+            "display" => CaptureScope::Display,
+            other => {
+                return Err(ToolCallOutput::error(format!(
+                    "Invalid 'capture_scope' value '{other}' (expected \"window\" or \"display\")."
                 )));
             }
         },
@@ -335,6 +396,7 @@ fn parse_post_capture(args: &Value) -> Result<PostCaptureOptions, ToolCallOutput
         .min(MAX_SETTLE_MS);
     Ok(PostCaptureOptions {
         capture_after,
+        capture_scope,
         settle_ms,
     })
 }
@@ -454,11 +516,96 @@ async fn sleep_cancellable(duration: Duration, cancel: Option<&CancelFlag>) -> R
     }
 }
 
+fn capture_post_screenshot(
+    manager: &ComputerManager,
+    session_id: &str,
+    scope: &ComputerScope,
+    capture_scope: CaptureScope,
+    preferred_window_id: Option<u32>,
+) -> ollie_computer::ComputerResult<ScreenshotOutput> {
+    if capture_scope == CaptureScope::Display || matches!(scope, ComputerScope::LockedWindow { .. })
+    {
+        return manager.screenshot(session_id, scope, ScreenshotOptions::default());
+    }
+
+    if let Some(wid) = preferred_window_id {
+        let win_opts = ScreenshotOptions {
+            window_id: Some(wid),
+            ..Default::default()
+        };
+        match manager.screenshot(session_id, scope, win_opts) {
+            Ok(shot) => return Ok(shot),
+            Err(ComputerError::WindowNotFound(_) | ComputerError::CaptureFailed(_))
+                if matches!(scope, ComputerScope::FullDesktop) =>
+            {
+                return manager.screenshot(session_id, scope, ScreenshotOptions::default());
+            }
+            Err(
+                ComputerError::WindowNotFound(_)
+                | ComputerError::CaptureFailed(_)
+                | ComputerError::ScopeViolation { .. },
+            ) if matches!(scope, ComputerScope::LockedApp { .. }) => {
+                return manager.screenshot(session_id, scope, ScreenshotOptions::default());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    manager.screenshot(session_id, scope, ScreenshotOptions::default())
+}
+
+fn capture_post_snapshot(
+    manager: &ComputerManager,
+    session_id: &str,
+    scope: &ComputerScope,
+    preferred_window_id: Option<u32>,
+) -> ollie_computer::ComputerResult<SnapshotOutput> {
+    let window_id = if matches!(scope, ComputerScope::LockedWindow { .. }) {
+        None
+    } else {
+        preferred_window_id
+    };
+    let opts = SnapshotOptions {
+        window_id,
+        ..Default::default()
+    };
+    match manager.snapshot(session_id, scope, opts) {
+        Ok(snap) => Ok(snap),
+        Err(ComputerError::WindowNotFound(_) | ComputerError::ScopeViolation { .. })
+            if window_id.is_some() =>
+        {
+            manager.snapshot(session_id, scope, SnapshotOptions::default())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn format_json_with_error(value: &Value, is_error: bool) -> ToolCallOutput {
+    let rendered = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    ToolCallOutput {
+        content: vec![ContentBlock::Text { text: rendered }],
+        is_error,
+    }
+}
+
 async fn finalize_interactive_result<T: serde::Serialize>(
     manager: &Arc<ComputerManager>,
     ctx: &ComputerToolContext,
     payload: &T,
+    target_window_id: Option<u32>,
     post: PostCaptureOptions,
+) -> ToolCallOutput {
+    finalize_interactive_result_with_error(manager, ctx, payload, target_window_id, post, false)
+        .await
+}
+
+async fn finalize_interactive_result_with_error<T: serde::Serialize>(
+    manager: &Arc<ComputerManager>,
+    ctx: &ComputerToolContext,
+    payload: &T,
+    target_window_id: Option<u32>,
+    post: PostCaptureOptions,
+    force_is_error: bool,
 ) -> ToolCallOutput {
     let mut value = match serde_json::to_value(payload) {
         Ok(val) => val,
@@ -467,66 +614,148 @@ async fn finalize_interactive_result<T: serde::Serialize>(
         }
     };
 
-    if post.capture_after == CaptureAfter::None {
-        return ToolCallOutput::json(&value);
+    if post.capture_after == CaptureAfter::None
+        || (force_is_error && ctx.cancel.as_ref().is_some_and(CancelFlag::is_cancelled))
+    {
+        return format_json_with_error(&value, force_is_error);
     }
 
-    if let Err(err) = sleep_cancellable(Duration::from_millis(post.settle_ms), ctx.cancel.as_ref()).await {
+    if let Err(err) =
+        sleep_cancellable(Duration::from_millis(post.settle_ms), ctx.cancel.as_ref()).await
+    {
+        if force_is_error {
+            return format_json_with_error(&value, true);
+        }
         return ToolCallOutput::error(err);
     }
+
+    let preferred_window_id =
+        target_window_id.or_else(|| manager.last_target_window_id(&ctx.session_id));
 
     let mgr = Arc::clone(manager);
     let session_id = ctx.session_id.clone();
     let scope = ctx.scope.clone();
-    let shot_res = tokio::task::spawn_blocking(move || {
-        mgr.screenshot(&session_id, &scope, ScreenshotOptions::default())
+    let capture_after = post.capture_after;
+    let capture_scope = post.capture_scope;
+
+    let capture_res = tokio::task::spawn_blocking(move || {
+        let mut shot_out: Option<ScreenshotOutput> = None;
+        let mut snap_out: Option<SnapshotOutput> = None;
+        let mut snap_err: Option<String> = None;
+
+        if matches!(capture_after, CaptureAfter::Snapshot | CaptureAfter::Both) {
+            match capture_post_snapshot(&mgr, &session_id, &scope, preferred_window_id) {
+                Ok(snap) => snap_out = Some(snap),
+                Err(err) => {
+                    if capture_after == CaptureAfter::Snapshot {
+                        return Err(format!("post-action snapshot failed: {err}"));
+                    }
+                    snap_err = Some(err.to_string());
+                }
+            }
+        }
+
+        if matches!(capture_after, CaptureAfter::Screenshot | CaptureAfter::Both) {
+            match capture_post_screenshot(
+                &mgr,
+                &session_id,
+                &scope,
+                capture_scope,
+                preferred_window_id,
+            ) {
+                Ok(shot) => shot_out = Some(shot),
+                Err(err) => return Err(format!("post-action screenshot failed: {err}")),
+            }
+        }
+
+        Ok((shot_out, snap_out, snap_err))
     })
     .await;
 
-    let shot = match shot_res {
-        Ok(Ok(s)) => s,
+    let (shot_opt, snap_opt, snap_err) = match capture_res {
+        Ok(Ok(res)) => res,
         Ok(Err(err)) => {
-            return ToolCallOutput::error(format!(
-                "Action succeeded, but post-action screenshot failed: {err}"
-            ));
+            if force_is_error {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("captureError".to_string(), json!(err));
+                }
+                return format_json_with_error(&value, true);
+            }
+            return ToolCallOutput::error(format!("Action succeeded, but {err}"));
         }
         Err(err) => {
-            return ToolCallOutput::error(format!(
-                "Action succeeded, but post-action screenshot task failed: {err}"
-            ));
+            let msg = format!("post-action capture task failed: {err}");
+            if force_is_error {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("captureError".to_string(), json!(msg));
+                }
+                return format_json_with_error(&value, true);
+            }
+            return ToolCallOutput::error(format!("Action succeeded, but {msg}"));
         }
     };
 
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert(
-            "screenshot".to_string(),
-            json!({
-                "width": shot.width,
-                "height": shot.height,
-                "targetLabel": shot.target_label,
-                "path": shot.path.to_string_lossy(),
-                "viewport": shot.viewport,
-            }),
-        );
+    if let Some(snap) = snap_opt {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "snapshot".to_string(),
+                json!({
+                    "tree": snap.tree,
+                    "window": snap.window,
+                    "elementCount": snap.elements.len(),
+                    "truncated": snap.truncated,
+                    "elapsedMs": snap.elapsed_ms,
+                }),
+            );
+        }
+    } else if let Some(err) = snap_err {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("snapshotError".to_string(), json!(err));
+        }
     }
-    let rendered = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
-    ToolCallOutput::with_image(rendered, shot.base64, shot.mime_type)
+
+    if let Some(shot) = shot_opt {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "screenshot".to_string(),
+                json!({
+                    "width": shot.width,
+                    "height": shot.height,
+                    "targetLabel": shot.target_label,
+                    "path": shot.path.to_string_lossy(),
+                    "viewport": shot.viewport,
+                }),
+            );
+        }
+        let rendered = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+        let mut out = ToolCallOutput::with_image(rendered, shot.base64, shot.mime_type);
+        out.is_error = force_is_error;
+        return out;
+    }
+
+    format_json_with_error(&value, force_is_error)
 }
 
 fn post_capture_schema_props() -> Value {
     json!({
         "capture_after": {
             "type": "string",
-            "enum": ["none", "screenshot"],
+            "enum": ["none", "screenshot", "snapshot", "both"],
             "default": "none",
-            "description": "When set to \"screenshot\", waits settle_ms after the action and returns a fresh screenshot image alongside the result."
+            "description": "Post-action observation mode: \"none\", \"screenshot\" (fresh JPEG image), \"snapshot\" (compact accessibility tree with [u1] refs), or \"both\" (embedded snapshot + JPEG image)."
+        },
+        "capture_scope": {
+            "type": "string",
+            "enum": ["window", "display"],
+            "default": "window",
+            "description": "When capture_after includes a screenshot, \"window\" (default) captures the targeted window first (falling back to display if closed) and \"display\" captures the full display (respecting locked session scopes)."
         },
         "settle_ms": {
             "type": "integer",
             "minimum": 0,
             "maximum": 5000,
             "default": 180,
-            "description": "Optional delay in milliseconds (0..=5000, default 180) before capturing when capture_after is \"screenshot\"."
+            "description": "Optional delay in milliseconds (0..=5000, default 180) before capturing when capture_after is not \"none\"."
         }
     })
 }
@@ -761,6 +990,113 @@ impl McpTool for ComputerCursorTool {
     }
 }
 
+struct ComputerSnapshotTool {
+    manager: Arc<ComputerManager>,
+    provider: Arc<dyn ComputerLeaseProvider>,
+}
+
+#[async_trait]
+impl McpTool for ComputerSnapshotTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "computer_snapshot".to_string(),
+            description: "Extract a compact native OS Accessibility Tree (macOS AXUIElement / Windows UIAutomation) for the target desktop window with automatic password-field redaction and indexed refs ([u1], [u2], ...). Pass those refs as 'ref' to computer_click, computer_type, computer_scroll, or computer_batch for fast, silent, coordinate-free desktop interaction."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "window_id": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional target window ID (from computer_windows). Defaults to the locked window, last targeted window, or frontmost allowed window."
+                    },
+                    "max_elements": {
+                        "type": "integer",
+                        "minimum": MIN_SNAPSHOT_MAX_ELEMENTS,
+                        "maximum": MAX_SNAPSHOT_MAX_ELEMENTS,
+                        "default": DEFAULT_SNAPSHOT_MAX_ELEMENTS,
+                        "description": "Maximum interactive accessibility elements to include (1..=500, default 200)."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": MIN_SNAPSHOT_MAX_DEPTH,
+                        "maximum": MAX_SNAPSHOT_MAX_DEPTH,
+                        "default": DEFAULT_SNAPSHOT_MAX_DEPTH,
+                        "description": "Maximum tree traversal depth from the window root (1..=24, default 12)."
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": MIN_SNAPSHOT_TIMEOUT_MS,
+                        "maximum": MAX_SNAPSHOT_TIMEOUT_MS,
+                        "default": DEFAULT_SNAPSHOT_TIMEOUT_MS,
+                        "description": "Accessibility traversal timeout in milliseconds (200..=5000, default 1500)."
+                    }
+                }
+            }),
+            annotations: ToolAnnotations::read_only(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> ToolCallOutput {
+        let window_id = match get_u32(&args, &["window_id", "windowId"], "window_id") {
+            Ok(v) => v,
+            Err(out) => return out,
+        };
+        let max_elements = match get_u32(&args, &["max_elements", "maxElements"], "max_elements") {
+            Ok(v) => v,
+            Err(out) => return out,
+        };
+        let max_depth = match get_u32(&args, &["max_depth", "maxDepth"], "max_depth") {
+            Ok(v) => v,
+            Err(out) => return out,
+        };
+        let timeout_ms = match get_u64_checked(&args, &["timeout_ms", "timeoutMs"], "timeout_ms") {
+            Ok(v) => v,
+            Err(out) => return out,
+        };
+
+        let ctx = match self.provider.resolve_context().await {
+            Ok(c) => c,
+            Err(err) => return ToolCallOutput::error(err),
+        };
+        if matches!(ctx.scope, ComputerScope::Paused) {
+            return ToolCallOutput::error(
+                "Computer-Use is paused for this conversation. Resume or select a target window before capturing snapshots.",
+            );
+        }
+
+        let mut opts = SnapshotOptions {
+            window_id,
+            ..Default::default()
+        };
+        if let Some(v) = max_elements {
+            opts.max_elements = v as usize;
+        }
+        if let Some(v) = max_depth {
+            opts.max_depth = v as usize;
+        }
+        if let Some(v) = timeout_ms {
+            opts.timeout_ms = v;
+        }
+
+        let mgr = Arc::clone(&self.manager);
+        match tokio::task::spawn_blocking(move || mgr.snapshot(&ctx.session_id, &ctx.scope, opts))
+            .await
+        {
+            Ok(Ok(snap)) => ToolCallOutput::json(&json!({
+                "tree": snap.tree,
+                "window": snap.window,
+                "elementCount": snap.elements.len(),
+                "truncated": snap.truncated,
+                "elapsedMs": snap.elapsed_ms,
+                "hint": "Use element refs such as \"u1\" or \"[u1]\" from the tree above as the 'ref' parameter in computer_click, computer_type, computer_scroll, or computer_batch."
+            })),
+            Ok(Err(err)) => ToolCallOutput::error(err.to_string()),
+            Err(err) => ToolCallOutput::error(format!("computer_snapshot task failed: {err}")),
+        }
+    }
+}
+
 // =============================================================================
 // 2. Interactive Tools (`readOnlyHint: false`, exclusive turn-level lease)
 // =============================================================================
@@ -838,7 +1174,8 @@ impl McpTool for ComputerFocusWindowTool {
         };
 
         lease_guard.update_target(Some(&focused.app_name), Some(&focused.title));
-        finalize_interactive_result(&self.manager, &ctx, &focused, post).await
+        finalize_interactive_result(&self.manager, &ctx, &focused, Some(focused.window_id), post)
+            .await
     }
 }
 
@@ -852,12 +1189,16 @@ impl McpTool for ComputerClickTool {
     fn spec(&self) -> ToolSpec {
         let mut props = serde_json::Map::new();
         props.insert(
+            "ref".to_string(),
+            json!({ "type": "string", "description": "Optional accessibility snapshot element ref (e.g. \"u1\" or \"[u1]\" from computer_snapshot). Attempts silent native AX/UIA click first and falls back to physical click at element center. Provide EITHER 'ref' OR both 'x' and 'y'." }),
+        );
+        props.insert(
             "x".to_string(),
-            json!({ "type": "number", "description": "Horizontal coordinate in the latest screenshot image space." }),
+            json!({ "type": "number", "description": "Horizontal coordinate in the latest screenshot image space (required alongside 'y' when 'ref' is omitted)." }),
         );
         props.insert(
             "y".to_string(),
-            json!({ "type": "number", "description": "Vertical coordinate in the latest screenshot image space." }),
+            json!({ "type": "number", "description": "Vertical coordinate in the latest screenshot image space (required alongside 'x' when 'ref' is omitted)." }),
         );
         props.insert(
             "window_id".to_string(),
@@ -881,26 +1222,31 @@ impl McpTool for ComputerClickTool {
         );
         ToolSpec {
             name: "computer_click".to_string(),
-            description: "Click at screenshot coordinates (x, y) after mapping to OS logical coordinates, verifying safety guards/scope/UIPI, restoring target focus if needed, and checking for physical mouse takeover."
+            description: "Click a snapshot element ref (e.g. \"u1\", attempting silent AX/UIA press first) or screenshot coordinates (x, y) after mapping to OS logical coordinates, verifying safety guards/scope/UIPI, restoring target focus if needed, and checking for physical mouse takeover."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
-                "properties": merge_post_capture_props(props),
-                "required": ["x", "y"]
+                "properties": merge_post_capture_props(props)
             }),
             annotations: ToolAnnotations::interactive(),
         }
     }
 
     async fn call(&self, args: Value) -> ToolCallOutput {
-        let x = match require_f64(&args, &["x"], "x") {
+        let element_ref = get_element_ref(&args);
+        let x = match get_f64(&args, &["x"], "x") {
             Ok(v) => v,
             Err(out) => return out,
         };
-        let y = match require_f64(&args, &["y"], "y") {
+        let y = match get_f64(&args, &["y"], "y") {
             Ok(v) => v,
             Err(out) => return out,
         };
+        if element_ref.is_none() && (x.is_none() || y.is_none()) {
+            return ToolCallOutput::error(
+                "Missing required target: provide either 'ref' (e.g. \"u1\") or both 'x' and 'y'.",
+            );
+        }
         let window_id = match get_u32(&args, &["window_id", "windowId"], "window_id") {
             Ok(v) => v,
             Err(out) => return out,
@@ -938,6 +1284,7 @@ impl McpTool for ComputerClickTool {
         let opts = ClickOptions {
             x,
             y,
+            element_ref,
             window_id,
             button,
             clicks: clicks_raw as u8,
@@ -955,7 +1302,14 @@ impl McpTool for ComputerClickTool {
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
         );
-        finalize_interactive_result(&self.manager, &ctx, &result, post).await
+        finalize_interactive_result(
+            &self.manager,
+            &ctx,
+            &result,
+            result.target_window_id,
+            post,
+        )
+        .await
     }
 }
 
@@ -1088,7 +1442,14 @@ impl McpTool for ComputerMoveDragTool {
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
         );
-        finalize_interactive_result(&self.manager, &ctx, &result, post).await
+        finalize_interactive_result(
+            &self.manager,
+            &ctx,
+            &result,
+            result.target_window_id,
+            post,
+        )
+        .await
     }
 }
 
@@ -1110,6 +1471,10 @@ impl McpTool for ComputerScrollTool {
             json!({ "type": "integer", "minimum": 1, "maximum": 50, "default": 3, "description": "Scroll wheel notches (1..=50, default 3)." }),
         );
         props.insert(
+            "ref".to_string(),
+            json!({ "type": "string", "description": "Optional accessibility snapshot element ref (e.g. \"u1\") to position cursor at element center before scrolling." }),
+        );
+        props.insert(
             "x".to_string(),
             json!({ "type": "number", "description": "Optional screenshot X coordinate to position cursor before scrolling." }),
         );
@@ -1119,7 +1484,7 @@ impl McpTool for ComputerScrollTool {
         );
         ToolSpec {
             name: "computer_scroll".to_string(),
-            description: "Scroll the mouse wheel vertically or horizontally at the current cursor or specified screenshot coordinates (x, y)."
+            description: "Scroll the mouse wheel vertically or horizontally at a snapshot element ref, specified screenshot coordinates (x, y), or the current cursor position."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -1144,6 +1509,7 @@ impl McpTool for ComputerScrollTool {
             Ok(v) => v.unwrap_or(3),
             Err(out) => return out,
         };
+        let element_ref = get_element_ref(&args);
         let x = match get_f64(&args, &["x"], "x") {
             Ok(v) => v,
             Err(out) => return out,
@@ -1152,6 +1518,11 @@ impl McpTool for ComputerScrollTool {
             Ok(v) => v,
             Err(out) => return out,
         };
+        if element_ref.is_none() && (x.is_some() != y.is_some()) {
+            return ToolCallOutput::error(
+                "Parameters 'x' and 'y' must either both be provided or both omitted for computer_scroll.",
+            );
+        }
         let post = match parse_post_capture(&args) {
             Ok(p) => p,
             Err(out) => return out,
@@ -1170,6 +1541,7 @@ impl McpTool for ComputerScrollTool {
             amount,
             x,
             y,
+            element_ref,
         };
         let result = match tokio::task::spawn_blocking(move || mgr.scroll(&session_id, &scope, opts))
             .await
@@ -1183,7 +1555,14 @@ impl McpTool for ComputerScrollTool {
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
         );
-        finalize_interactive_result(&self.manager, &ctx, &result, post).await
+        finalize_interactive_result(
+            &self.manager,
+            &ctx,
+            &result,
+            result.target_window_id,
+            post,
+        )
+        .await
     }
 }
 
@@ -1199,6 +1578,10 @@ impl McpTool for ComputerTypeTool {
         props.insert(
             "text".to_string(),
             json!({ "type": "string", "description": "Unicode text to type directly into the focused input without modifying the OS clipboard." }),
+        );
+        props.insert(
+            "ref".to_string(),
+            json!({ "type": "string", "description": "Optional accessibility snapshot element ref (e.g. \"u2\"). Attempts silent native AX/UIA set_value first (when clear=false, submit=false, and non-secure), falling back to clicking element center and typing." }),
         );
         props.insert(
             "x".to_string(),
@@ -1218,7 +1601,7 @@ impl McpTool for ComputerTypeTool {
         );
         ToolSpec {
             name: "computer_type".to_string(),
-            description: "Type Unicode text directly via OS keyboard synthesis (never touching the clipboard), optionally clicking (x, y), clearing existing input, or pressing Enter."
+            description: "Type Unicode text directly via OS keyboard synthesis (never touching the clipboard) or silently via native AX/UIA when targeting a snapshot element ref, optionally clicking (x, y), clearing existing input, or pressing Enter."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -1233,6 +1616,7 @@ impl McpTool for ComputerTypeTool {
         let Some(text) = get_str(&args, &["text"]).map(ToString::to_string) else {
             return ToolCallOutput::error("Missing required string parameter 'text'.");
         };
+        let element_ref = get_element_ref(&args);
         let x = match get_f64(&args, &["x"], "x") {
             Ok(v) => v,
             Err(out) => return out,
@@ -1241,6 +1625,11 @@ impl McpTool for ComputerTypeTool {
             Ok(v) => v,
             Err(out) => return out,
         };
+        if element_ref.is_none() && (x.is_some() != y.is_some()) {
+            return ToolCallOutput::error(
+                "Parameters 'x' and 'y' must either both be provided or both omitted for computer_type.",
+            );
+        }
         let clear = get_bool(&args, &["clear"], false);
         let submit = get_bool(&args, &["submit"], false);
         let post = match parse_post_capture(&args) {
@@ -1260,6 +1649,7 @@ impl McpTool for ComputerTypeTool {
             text,
             x,
             y,
+            element_ref,
             clear,
             submit,
         };
@@ -1275,7 +1665,14 @@ impl McpTool for ComputerTypeTool {
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
         );
-        finalize_interactive_result(&self.manager, &ctx, &result, post).await
+        finalize_interactive_result(
+            &self.manager,
+            &ctx,
+            &result,
+            result.target_window_id,
+            post,
+        )
+        .await
     }
 }
 
@@ -1344,7 +1741,14 @@ impl McpTool for ComputerKeyTool {
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
         );
-        finalize_interactive_result(&self.manager, &ctx, &result, post).await
+        finalize_interactive_result(
+            &self.manager,
+            &ctx,
+            &result,
+            result.target_window_id,
+            post,
+        )
+        .await
     }
 }
 
@@ -1409,7 +1813,226 @@ impl McpTool for ComputerWaitTool {
         if let Some(ref win) = result.matched_window {
             lease_guard.update_target(Some(&win.app_name), Some(&win.title));
         }
-        finalize_interactive_result(&self.manager, &ctx, &result, post).await
+        finalize_interactive_result(
+            &self.manager,
+            &ctx,
+            &result,
+            result.matched_window.as_ref().map(|w| w.window_id),
+            post,
+        )
+        .await
+    }
+}
+
+fn parse_batch_step(raw: &Value, index: usize) -> Result<BatchStep, ToolCallOutput> {
+    let Some(obj) = raw.as_object() else {
+        return Err(ToolCallOutput::error(format!(
+            "Batch action at index {index} must be a JSON object."
+        )));
+    };
+    let mut normalized = obj.clone();
+    let Some(action_str) = normalized
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+    else {
+        return Err(ToolCallOutput::error(format!(
+            "Batch action at index {index} is missing a string 'action' field."
+        )));
+    };
+
+    match action_str.as_str() {
+        "focus" | "focus_window" | "focuswindow" => {
+            normalized.insert("action".to_string(), json!("focus_window"));
+        }
+        "click" => {
+            normalized.insert("action".to_string(), json!("click"));
+        }
+        "move_drag" | "movedrag" => {
+            normalized.insert("action".to_string(), json!("move_drag"));
+        }
+        "drag" => {
+            normalized.insert("action".to_string(), json!("move_drag"));
+            normalized
+                .entry("mode".to_string())
+                .or_insert_with(|| json!("drag"));
+        }
+        "move" => {
+            normalized.insert("action".to_string(), json!("move_drag"));
+            normalized
+                .entry("mode".to_string())
+                .or_insert_with(|| json!("move"));
+        }
+        "scroll" => {
+            normalized.insert("action".to_string(), json!("scroll"));
+        }
+        "type" | "type_text" | "typetext" => {
+            normalized.insert("action".to_string(), json!("type_text"));
+        }
+        "key" | "press_key" | "presskey" => {
+            normalized.insert("action".to_string(), json!("press_key"));
+        }
+        "wait" => {
+            normalized.insert("action".to_string(), json!("wait"));
+        }
+        other => {
+            return Err(ToolCallOutput::error(format!(
+                "Batch action at index {index} has unknown action '{other}' (expected one of: focus_window, click, move_drag, scroll, type_text, press_key, wait)."
+            )));
+        }
+    }
+
+    serde_json::from_value::<BatchStep>(Value::Object(normalized)).map_err(|err| {
+        ToolCallOutput::error(format!(
+            "Invalid batch action at index {index} ('{action_str}'): {err}"
+        ))
+    })
+}
+
+struct ComputerBatchTool {
+    manager: Arc<ComputerManager>,
+    provider: Arc<dyn ComputerLeaseProvider>,
+}
+
+#[async_trait]
+impl McpTool for ComputerBatchTool {
+    fn spec(&self) -> ToolSpec {
+        let mut props = serde_json::Map::new();
+        props.insert(
+            "actions".to_string(),
+            json!({
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_BATCH_STEPS,
+                "description": "Ordered list of 1..=25 sequential desktop actions to execute in a single round-trip. Short-circuits immediately on the first safety/takeover/cancel/error while returning completed steps and the abort reason.",
+                "items": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["focus_window", "click", "move_drag", "scroll", "type_text", "press_key", "wait"],
+                            "description": "Canonical step action (also accepts aliases: \"focus\", \"drag\", \"move\", \"type\", \"key\")."
+                        },
+                        "window_id": { "type": "integer", "minimum": 0 },
+                        "app": { "type": "string" },
+                        "ref": { "type": "string", "description": "Accessibility snapshot element ref (e.g. \"u1\") for click, type_text, or scroll." },
+                        "x": { "type": "number" },
+                        "y": { "type": "number" },
+                        "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                        "clicks": { "type": "integer", "enum": [1, 2, 3] },
+                        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["meta", "ctrl", "alt", "shift"] } },
+                        "mode": { "type": "string", "enum": ["move", "drag"], "description": "Motion mode for move_drag." },
+                        "from_x": { "type": "number" },
+                        "from_y": { "type": "number" },
+                        "steps": { "type": "integer", "minimum": 1, "maximum": 200 },
+                        "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+                        "amount": { "type": "integer", "minimum": 1, "maximum": 50 },
+                        "text": { "type": "string" },
+                        "clear": { "type": "boolean" },
+                        "submit": { "type": "boolean" },
+                        "key": { "type": "string" },
+                        "repeat": { "type": "integer", "minimum": 1, "maximum": 50 },
+                        "duration_ms": { "type": "integer", "minimum": 100, "maximum": 15000 },
+                        "window_title": { "type": "string" },
+                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 15000 }
+                    }
+                }
+            }),
+        );
+        props.insert(
+            "delay_ms".to_string(),
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "maximum": MAX_BATCH_DELAY_MS,
+                "default": DEFAULT_BATCH_DELAY_MS,
+                "description": "Cancellable delay in milliseconds between consecutive actions (0..=2000, default 60)."
+            }),
+        );
+        ToolSpec {
+            name: "computer_batch".to_string(),
+            description: "Execute a sequence of 1..=25 desktop actions (focus_window, click, move_drag, scroll, type_text, press_key, wait) in one round-trip with cancellable inter-step delays, immediate short-circuit on error/takeover/safety block, and optional post-batch screenshot/snapshot capture."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": merge_post_capture_props(props),
+                "required": ["actions"]
+            }),
+            annotations: ToolAnnotations::interactive(),
+        }
+    }
+
+    async fn call(&self, args: Value) -> ToolCallOutput {
+        let Some(actions_arr) = args
+            .get("actions")
+            .or_else(|| args.get("steps"))
+            .and_then(Value::as_array)
+        else {
+            return ToolCallOutput::error(
+                "Missing required array parameter 'actions' (1..=25 batch steps).",
+            );
+        };
+        if actions_arr.is_empty() {
+            return ToolCallOutput::error("Parameter 'actions' must contain at least 1 step.");
+        }
+        if actions_arr.len() > MAX_BATCH_STEPS {
+            return ToolCallOutput::error(format!(
+                "Parameter 'actions' supports at most {MAX_BATCH_STEPS} steps (got {}).",
+                actions_arr.len()
+            ));
+        }
+
+        let mut steps = Vec::with_capacity(actions_arr.len());
+        for (idx, item) in actions_arr.iter().enumerate() {
+            match parse_batch_step(item, idx) {
+                Ok(step) => steps.push(step),
+                Err(out) => return out,
+            }
+        }
+
+        let delay_ms = match get_u64_checked(&args, &["delay_ms", "delayMs"], "delay_ms") {
+            Ok(v) => v.unwrap_or(DEFAULT_BATCH_DELAY_MS).min(MAX_BATCH_DELAY_MS),
+            Err(out) => return out,
+        };
+        let post = match parse_post_capture(&args) {
+            Ok(p) => p,
+            Err(out) => return out,
+        };
+
+        let (ctx, lease_guard) = match self.provider.acquire_interactive("computer_batch").await {
+            Ok(res) => res,
+            Err(err) => return ToolCallOutput::error(err),
+        };
+
+        let opts = BatchOptions { steps, delay_ms };
+        let result = match self
+            .manager
+            .execute_batch(&ctx.session_id, &ctx.scope, opts, ctx.cancel.as_ref())
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => return ToolCallOutput::error(err.to_string()),
+        };
+
+        if result.target_app.is_some() || result.target_window_title.is_some() {
+            lease_guard.update_target(
+                result.target_app.as_deref(),
+                result.target_window_title.as_deref(),
+            );
+        }
+
+        finalize_interactive_result_with_error(
+            &self.manager,
+            &ctx,
+            &result,
+            result.target_window_id,
+            post,
+            result.aborted,
+        )
+        .await
     }
 }
 
@@ -1418,9 +2041,11 @@ mod tests {
     use super::*;
     use crate::protocol::ContentBlock;
     use crate::ToolRegistry;
-    use ollie_computer::{ComputerConfig, MockPlatformBackend, MockPlatformState, WindowInfo};
+    use ollie_computer::{
+        AccessibilityNode, ComputerConfig, MockPlatformBackend, MockPlatformState, WindowInfo,
+    };
     use ollie_core::AgentExecutionMode;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 
@@ -1442,16 +2067,79 @@ mod tests {
         }
     }
 
-    fn make_mock_manager() -> (TempDir, Arc<ComputerManager>) {
+    fn sample_ax_nodes() -> Vec<AccessibilityNode> {
+        vec![
+            AccessibilityNode {
+                role: "button".to_string(),
+                title: "Send".to_string(),
+                value: None,
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                x: 400,
+                y: 260,
+                width: 80,
+                height: 32,
+                depth: 1,
+                ax_path: vec![0, 1],
+            },
+            AccessibilityNode {
+                role: "textfield".to_string(),
+                title: "Message".to_string(),
+                value: Some("Draft".to_string()),
+                enabled: true,
+                focused: true,
+                is_secure: false,
+                x: 120,
+                y: 260,
+                width: 240,
+                height: 32,
+                depth: 1,
+                ax_path: vec![0, 2],
+            },
+            AccessibilityNode {
+                role: "secure_textfield".to_string(),
+                title: "Password".to_string(),
+                value: Some("super-secret".to_string()),
+                enabled: true,
+                focused: false,
+                is_secure: true,
+                x: 120,
+                y: 310,
+                width: 240,
+                height: 32,
+                depth: 1,
+                ax_path: vec![0, 3],
+            },
+        ]
+    }
+
+    fn make_mock_manager_with_backend() -> (TempDir, Arc<MockPlatformBackend>, Arc<ComputerManager>) {
         let tmp = TempDir::new().unwrap();
         let mut cfg = ComputerConfig::new(tmp.path().join("screenshots"));
         cfg.self_pid = 99999;
+        let mut ax_trees = HashMap::new();
+        ax_trees.insert(42, sample_ax_nodes());
         let state = MockPlatformState {
             windows: vec![sample_window()],
+            ax_trees,
             ..Default::default()
         };
         let backend = Arc::new(MockPlatformBackend::with_state(state));
-        (tmp, Arc::new(ComputerManager::with_backend(cfg, backend)))
+        let manager = Arc::new(ComputerManager::with_backend(cfg, backend.clone()));
+        (tmp, backend, manager)
+    }
+
+    fn make_mock_manager() -> (TempDir, Arc<ComputerManager>) {
+        let (tmp, _backend, manager) = make_mock_manager_with_backend();
+        (tmp, manager)
+    }
+
+    fn parse_text_json(out: &ToolCallOutput) -> Value {
+        match &out.content[0] {
+            ContentBlock::Text { text } => serde_json::from_str(text).unwrap(),
+            other => panic!("expected text block, got {other:?}"),
+        }
     }
 
     struct CountingLeaseProvider {
@@ -1491,7 +2179,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn suite_registers_exact_11_tools_and_enforces_plan_mode_and_read_only_no_lease() {
+    async fn suite_registers_exact_13_tools_and_enforces_plan_mode_and_read_only_no_lease() {
         let (_tmp, manager) = make_mock_manager();
         let provider = Arc::new(CountingLeaseProvider {
             resolve_calls: AtomicUsize::new(0),
@@ -1506,13 +2194,14 @@ mod tests {
 
         let specs = registry.list_specs();
         assert_eq!(specs.len(), COMPUTER_TOOL_COUNT);
-        assert_eq!(specs.len(), 11);
+        assert_eq!(specs.len(), 13);
 
         let expected_read_only: HashSet<&str> = [
             "computer_status",
             "computer_windows",
             "computer_screenshot",
             "computer_cursor",
+            "computer_snapshot",
         ]
         .into_iter()
         .collect();
@@ -1525,6 +2214,7 @@ mod tests {
             "computer_type",
             "computer_key",
             "computer_wait",
+            "computer_batch",
         ]
         .into_iter()
         .collect();
@@ -1549,14 +2239,15 @@ mod tests {
                     "tool '{}' must be readOnlyHint=false",
                     spec.name
                 );
-                // Every interactive tool must declare capture_after & settle_ms in its schema
+                // Every interactive tool must declare capture_after, capture_scope & settle_ms
                 let props = spec.input_schema["properties"].as_object().unwrap();
                 assert!(props.contains_key("capture_after"), "{}", spec.name);
+                assert!(props.contains_key("capture_scope"), "{}", spec.name);
                 assert!(props.contains_key("settle_ms"), "{}", spec.name);
             }
         }
 
-        // Plan mode allows all 4 read-only tools and NEVER acquires interactive lease
+        // Plan mode allows all 5 read-only tools (including computer_snapshot) and NEVER acquires interactive lease
         for ro in &expected_read_only {
             let out = registry
                 .call_tool(ro, json!({}), AgentExecutionMode::Plan)
@@ -1564,10 +2255,10 @@ mod tests {
                 .unwrap();
             assert!(!out.is_error, "Plan mode should allow '{ro}': {out:?}");
         }
-        assert_eq!(provider.resolve_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(provider.resolve_calls.load(Ordering::SeqCst), 5);
         assert_eq!(provider.interactive_calls.load(Ordering::SeqCst), 0);
 
-        // Plan mode denies all 7 interactive tools before touching provider or manager
+        // Plan mode denies all 8 interactive tools (including computer_batch) before touching provider or manager
         for rw in &expected_interactive {
             let out = registry
                 .call_tool(rw, json!({}), AgentExecutionMode::Plan)
@@ -1587,25 +2278,203 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capture_after_screenshot_returns_multimodal_jpeg_with_saved_path() {
-        let (_tmp, manager) = make_mock_manager();
+    async fn snapshot_and_ref_based_click_type_scroll_surface_used_ax_action() {
+        let (_tmp, backend, manager) = make_mock_manager_with_backend();
+        backend.state.lock().ax_click_succeeds = true;
+        backend.state.lock().ax_set_value_succeeds = true;
+
         let mut registry = ToolRegistry::new();
         registry.register_suite(Box::new(ComputerToolSuite::new(manager)));
 
-        // First establish viewport mapping via computer_screenshot
+        // 1. computer_snapshot returns formatted tree, metadata, redacted password, and ref guidance
+        let snap = registry
+            .call_tool(
+                "computer_snapshot",
+                json!({ "window_id": 42, "max_elements": 50, "max_depth": 8, "timeout_ms": 1000 }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!snap.is_error, "snapshot failed: {snap:?}");
+        let snap_json = parse_text_json(&snap);
+        assert_eq!(snap_json["elementCount"], 3);
+        assert_eq!(snap_json["truncated"], false);
+        assert_eq!(snap_json["window"]["windowId"], 42);
+        let tree = snap_json["tree"].as_str().unwrap();
+        assert!(tree.contains("[u1] button \"Send\""));
+        assert!(tree.contains("[u2] textfield \"Message\""));
+        assert!(tree.contains("[redacted]"));
+        assert!(!tree.contains("super-secret"));
+        assert!(snap_json["hint"].as_str().unwrap().contains("[u1]"));
+
+        // 2. computer_click with missing ref and coords returns validation error
+        let invalid_click = registry
+            .call_tool("computer_click", json!({}), AgentExecutionMode::Auto)
+            .await
+            .unwrap();
+        assert!(invalid_click.is_error);
+
+        // 3. Silent AX click via `ref` sets usedAxAction = true
+        let ax_click = registry
+            .call_tool(
+                "computer_click",
+                json!({ "ref": "[u1]" }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!ax_click.is_error, "ax click failed: {ax_click:?}");
+        let ax_click_json = parse_text_json(&ax_click);
+        assert_eq!(ax_click_json["usedAxAction"], true);
+        assert_eq!(ax_click_json["targetWindowId"], 42);
+
+        // 4. Silent AX type via `element_ref` alias sets usedAxAction = true
+        let ax_type = registry
+            .call_tool(
+                "computer_type",
+                json!({ "element_ref": "u2", "text": "Hello AX" }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!ax_type.is_error, "ax type failed: {ax_type:?}");
+        let ax_type_json = parse_text_json(&ax_type);
+        assert_eq!(ax_type_json["usedAxAction"], true);
+        assert_eq!(ax_type_json["charCount"], 8);
+
+        // 5. Fallback to physical click when AX fails sets usedAxAction = false
+        backend.state.lock().ax_click_succeeds = false;
+        let phys_click = registry
+            .call_tool(
+                "computer_click",
+                json!({ "elementRef": "u1" }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!phys_click.is_error, "physical fallback click failed: {phys_click:?}");
+        let phys_click_json = parse_text_json(&phys_click);
+        assert_eq!(phys_click_json["usedAxAction"], false);
+
+        // 6. computer_scroll accepts `ref`
+        let scrolled = registry
+            .call_tool(
+                "computer_scroll",
+                json!({ "direction": "down", "amount": 4, "ref": "u2" }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!scrolled.is_error, "ref scroll failed: {scrolled:?}");
+        let scroll_json = parse_text_json(&scrolled);
+        assert_eq!(scroll_json["targetWindowId"], 42);
+    }
+
+    #[tokio::test]
+    async fn computer_batch_executes_aliases_and_short_circuits_with_partial_progress() {
+        let (_tmp, backend, manager) = make_mock_manager_with_backend();
+        backend.state.lock().ax_click_succeeds = true;
+        backend.state.lock().ax_set_value_succeeds = true;
+
+        let mut registry = ToolRegistry::new();
+        registry.register_suite(Box::new(ComputerToolSuite::new(manager.clone())));
+
+        // Seed snapshot + viewport
+        assert!(!registry
+            .call_tool("computer_snapshot", json!({}), AgentExecutionMode::Auto)
+            .await
+            .unwrap()
+            .is_error);
+        assert!(!registry
+            .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
+            .await
+            .unwrap()
+            .is_error);
+
+        // 1. Successful batch with aliases ("focus", "type", "key", "click") and capture_after="both"
+        let ok_batch = registry
+            .call_tool(
+                "computer_batch",
+                json!({
+                    "actions": [
+                        { "action": "focus", "window_id": 42 },
+                        { "action": "type", "ref": "u2", "text": "ship it" },
+                        { "action": "click", "ref": "u1" },
+                        { "action": "key", "key": "Enter" }
+                    ],
+                    "delay_ms": 0,
+                    "capture_after": "both",
+                    "settle_ms": 0
+                }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!ok_batch.is_error, "batch failed: {ok_batch:?}");
+        assert_eq!(ok_batch.content.len(), 2);
+        let ok_json = parse_text_json(&ok_batch);
+        assert_eq!(ok_json["completedSteps"], 4);
+        assert_eq!(ok_json["totalSteps"], 4);
+        assert_eq!(ok_json["aborted"], false);
+        assert!(ok_json["snapshot"]["tree"].as_str().unwrap().contains("[u1]"));
+        assert_eq!(ok_json["screenshot"]["viewport"]["windowId"], 42);
+        assert!(matches!(
+            &ok_batch.content[1],
+            ContentBlock::Image { mime_type, .. } if mime_type == "image/jpeg"
+        ));
+
+        // 2. Mid-batch short-circuit: step 0 succeeds, step 1 fails on unknown ref, step 2 never runs,
+        // is_error = true, AND capture_after="screenshot" is still attached since not cancelled!
+        let aborted_batch = registry
+            .call_tool(
+                "computer_batch",
+                json!({
+                    "actions": [
+                        { "action": "focus_window", "window_id": 42 },
+                        { "action": "click", "ref": "u999" },
+                        { "action": "press_key", "key": "Escape" }
+                    ],
+                    "delay_ms": 0,
+                    "capture_after": "screenshot",
+                    "settle_ms": 0
+                }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(aborted_batch.is_error, "aborted batch must set is_error=true");
+        assert_eq!(
+            aborted_batch.content.len(),
+            2,
+            "non-cancelled aborted batch should still attach screenshot: {aborted_batch:?}"
+        );
+        let abort_json = parse_text_json(&aborted_batch);
+        assert_eq!(abort_json["aborted"], true);
+        assert_eq!(abort_json["completedSteps"], 1);
+        assert_eq!(abort_json["totalSteps"], 3);
+        assert_eq!(abort_json["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(abort_json["steps"][0]["ok"], true);
+        assert_eq!(abort_json["steps"][1]["ok"], false);
+        assert!(abort_json["error"].as_str().is_some());
+        assert_eq!(abort_json["screenshot"]["viewport"]["windowId"], 42);
+    }
+
+    #[tokio::test]
+    async fn capture_after_window_centric_display_scope_snapshot_both_and_fallback() {
+        let (_tmp, backend, manager) = make_mock_manager_with_backend();
+        let mut registry = ToolRegistry::new();
+        registry.register_suite(Box::new(ComputerToolSuite::new(manager.clone())));
+
+        // Establish initial display viewport
         let initial = registry
             .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap();
         assert!(!initial.is_error, "{initial:?}");
         assert_eq!(initial.content.len(), 2);
-        assert!(matches!(
-            &initial.content[1],
-            ContentBlock::Image { mime_type, data } if mime_type == "image/jpeg" && !data.is_empty()
-        ));
 
-        // Interactive click with capture_after="screenshot" and settle_ms=0 returns text + JPEG
-        let clicked = registry
+        // 1. Default capture_scope ("window") prefers target window_id=42 over full display
+        let win_clicked = registry
             .call_tool(
                 "computer_click",
                 json!({
@@ -1618,40 +2487,138 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(!clicked.is_error, "click failed: {clicked:?}");
-        assert_eq!(clicked.content.len(), 2);
-        match &clicked.content[0] {
-            ContentBlock::Text { text } => {
-                let parsed: Value = serde_json::from_str(text).unwrap();
-                assert_eq!(parsed["targetApp"], "Notes");
-                assert!(parsed["screenshot"]["path"]
-                    .as_str()
-                    .unwrap()
-                    .contains("screenshots"));
-                assert_eq!(parsed["screenshot"]["width"], 1280);
-            }
-            other => panic!("expected text block, got {other:?}"),
-        }
+        assert!(!win_clicked.is_error, "window capture click failed: {win_clicked:?}");
+        assert_eq!(win_clicked.content.len(), 2);
+        let win_json = parse_text_json(&win_clicked);
+        assert_eq!(win_json["targetApp"], "Notes");
+        assert_eq!(win_json["screenshot"]["viewport"]["windowId"], 42);
+        assert!(win_json["screenshot"]["targetLabel"]
+            .as_str()
+            .unwrap()
+            .contains("window 42"));
+        assert!(win_json["screenshot"]["path"]
+            .as_str()
+            .unwrap()
+            .contains("screenshots"));
+        assert_eq!(win_json["screenshot"]["width"], 1280);
         assert!(matches!(
-            &clicked.content[1],
+            &win_clicked.content[1],
             ContentBlock::Image { mime_type, data } if mime_type == "image/jpeg" && !data.is_empty()
         ));
 
-        // Interactive click with default capture_after ("none") returns text-only
-        let clicked_no_img = registry
+        // 2. Explicit capture_scope="display" captures full display (windowId == null)
+        let disp_clicked = registry
             .call_tool(
                 "computer_click",
-                json!({ "x": 320, "y": 240 }),
+                json!({
+                    "x": 320,
+                    "y": 240,
+                    "capture_after": "screenshot",
+                    "capture_scope": "display",
+                    "settle_ms": 0
+                }),
                 AgentExecutionMode::Auto,
             )
             .await
             .unwrap();
-        assert!(!clicked_no_img.is_error);
-        assert_eq!(clicked_no_img.content.len(), 1);
+        assert!(!disp_clicked.is_error, "display capture click failed: {disp_clicked:?}");
+        let disp_json = parse_text_json(&disp_clicked);
+        assert!(disp_json["screenshot"]["viewport"]["windowId"].is_null());
+        assert!(disp_json["screenshot"]["targetLabel"]
+            .as_str()
+            .unwrap()
+            .contains("display 1"));
+
+        // 3. capture_after="snapshot" embeds accessibility snapshot and returns text-only
+        let snap_after = registry
+            .call_tool(
+                "computer_key",
+                json!({
+                    "key": "Enter",
+                    "capture_after": "snapshot",
+                    "settle_ms": 0
+                }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!snap_after.is_error, "snapshot after key failed: {snap_after:?}");
+        assert_eq!(snap_after.content.len(), 1);
+        let snap_after_json = parse_text_json(&snap_after);
+        assert_eq!(snap_after_json["snapshot"]["elementCount"], 3);
+        assert_eq!(snap_after_json["snapshot"]["truncated"], false);
+        assert!(snap_after_json["snapshot"]["tree"]
+            .as_str()
+            .unwrap()
+            .contains("[u1] button \"Send\""));
+
+        // 4. capture_after="both" returns BOTH snapshot metadata AND JPEG image
+        let both_after = registry
+            .call_tool(
+                "computer_key",
+                json!({
+                    "key": "Tab",
+                    "capture_after": "both",
+                    "settle_ms": 0
+                }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!both_after.is_error, "both after key failed: {both_after:?}");
+        assert_eq!(both_after.content.len(), 2);
+        let both_json = parse_text_json(&both_after);
+        assert!(both_json["snapshot"]["tree"]
+            .as_str()
+            .unwrap()
+            .contains("[u2] textfield \"Message\""));
+        assert_eq!(both_json["screenshot"]["viewport"]["windowId"], 42);
+        assert!(matches!(
+            &both_after.content[1],
+            ContentBlock::Image { mime_type, data } if mime_type == "image/jpeg" && !data.is_empty()
+        ));
+
+        // 5. Fallback to display screenshot when preferred window disappears under FullDesktop
+        backend.state.lock().windows.clear();
+        let fallback_wait = registry
+            .call_tool(
+                "computer_wait",
+                json!({
+                    "duration_ms": 100,
+                    "capture_after": "screenshot",
+                    "capture_scope": "window",
+                    "settle_ms": 0
+                }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !fallback_wait.is_error,
+            "expected graceful fallback to display when window disappears: {fallback_wait:?}"
+        );
+        let fallback_json = parse_text_json(&fallback_wait);
+        assert!(fallback_json["screenshot"]["viewport"]["windowId"].is_null());
+        assert!(fallback_json["screenshot"]["targetLabel"]
+            .as_str()
+            .unwrap()
+            .contains("display 1"));
+
+        // 6. Default capture_after ("none") returns text-only
+        let wait_no_img = registry
+            .call_tool(
+                "computer_wait",
+                json!({ "duration_ms": 100 }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!wait_no_img.is_error);
+        assert_eq!(wait_no_img.content.len(), 1);
     }
 
     #[tokio::test]
-    async fn paused_scope_refuses_screenshots_and_interactive_tools() {
+    async fn paused_scope_refuses_screenshots_snapshots_and_interactive_tools() {
         let (_tmp, manager) = make_mock_manager();
         let provider = Arc::new(DefaultComputerLeaseProvider::new(
             "paused-session",
@@ -1665,6 +2632,12 @@ mod tests {
             .await
             .unwrap();
         assert!(shot.is_error);
+
+        let snap = registry
+            .call_tool("computer_snapshot", json!({}), AgentExecutionMode::Auto)
+            .await
+            .unwrap();
+        assert!(snap.is_error);
 
         let click = registry
             .call_tool(
