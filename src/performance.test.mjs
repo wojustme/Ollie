@@ -1953,6 +1953,7 @@ test("Composer and ContextUsageRing store selectors remain Object.is-stable duri
 test("Computer-Use pure helpers parse blocked apps, shortcuts, byte sizes, and screenshot paths accurately", async () => {
   const {
     extractScreenshotPath,
+    extractScreenshotPathFromToolOutput,
     formatByteSize,
     formatComputerShortcut,
     formatCustomBlockedApps,
@@ -2001,8 +2002,79 @@ test("Computer-Use pure helpers parse blocked apps, shortcuts, byte sizes, and s
 
   assert.equal(isScreenshotToolName("computer_screenshot"), true);
   assert.equal(isScreenshotToolName("ollie_computer__computer_click"), true);
+  assert.equal(isScreenshotToolName("computer_batch"), true);
+  assert.equal(isScreenshotToolName("ollie_computer__computer_batch"), true);
+  assert.equal(isScreenshotToolName("mcp__ollie_computer__computer_batch"), true);
   assert.equal(isScreenshotToolName("mcp__ollie_browser__browser_screenshot"), true);
   assert.equal(isScreenshotToolName("read_file"), false);
+
+  assert.equal(
+    extractScreenshotPathFromToolOutput(
+      "computer_batch",
+      "Completed 3/3 actions -> /Users/alice/.ollie/computer/screenshots/batch_01.jpg"
+    ),
+    "/Users/alice/.ollie/computer/screenshots/batch_01.jpg"
+  );
+  assert.equal(
+    extractScreenshotPathFromToolOutput(
+      "ollie_computer__computer_batch",
+      '{"ok":true,"steps_completed":2,"screenshot_path":"/Users/alice/.ollie/computer/screenshots/batch_02.png"}'
+    ),
+    "/Users/alice/.ollie/computer/screenshots/batch_02.png"
+  );
+  assert.equal(
+    extractScreenshotPathFromToolOutput(
+      "computer_batch",
+      '{"ok":true,"steps_completed":2,"capture_after":"none"}'
+    ),
+    null
+  );
+
+  // Computer-Use v1.5 i18n badge & subtitle checks
+  const tEn = createTranslator("en-US");
+  const tZh = createTranslator("zh-CN");
+  assert.equal(tEn("computerUseBuiltinBadge"), "ollie_computer · 13 tools");
+  assert.equal(tZh("computerUseBuiltinBadge"), "ollie_computer · 13 个工具");
+  assert.match(tEn("computerUseSubtitle"), /AXTree \/ UIAutomation/);
+  assert.match(tEn("computerUseSubtitle"), /batching/i);
+  assert.match(tEn("computerUseSubtitle"), /screenshots/i);
+  assert.match(tZh("computerUseSubtitle"), /AXTree \/ UIAutomation/);
+  assert.match(tZh("computerUseSubtitle"), /批处理/);
+  assert.match(tZh("computerUseSubtitle"), /截图/);
+
+  // Click-ripple payload & URL query parsing
+  ensureTsHooks();
+  const {
+    normalizeClickRipplePayload,
+    parseInitialClickRippleFromSearch,
+  } = await import("./components/ComputerRippleWindow.tsx");
+
+  assert.deepEqual(normalizeClickRipplePayload({ seq: 1 }), {
+    button: "left",
+    clicks: 1,
+    seq: 1,
+  });
+  assert.deepEqual(
+    normalizeClickRipplePayload({ seq: 7, button: "right", clicks: 2 }),
+    { button: "right", clicks: 2, seq: 7 }
+  );
+  assert.deepEqual(
+    normalizeClickRipplePayload({ seq: 9, button: "middle", clicks: 5 }),
+    { button: "middle", clicks: 3, seq: 9 }
+  );
+  assert.equal(normalizeClickRipplePayload({ seq: -1 }), null);
+  assert.equal(normalizeClickRipplePayload(null), null);
+
+  assert.deepEqual(
+    parseInitialClickRippleFromSearch("?hud=click-ripple&seq=4&button=right&clicks=2"),
+    { button: "right", clicks: 2, seq: 4 }
+  );
+  assert.deepEqual(
+    parseInitialClickRippleFromSearch("?hud=click-ripple&seq=0"),
+    { button: "left", clicks: 1, seq: 0 }
+  );
+  assert.equal(parseInitialClickRippleFromSearch("?hud=click-ripple"), null);
+  assert.equal(parseInitialClickRippleFromSearch("?hud=click-ripple&seq=abc"), null);
 
   assert.equal(
     extractScreenshotPath(

@@ -204,6 +204,8 @@ export function extractScreenshotPath(
   return null;
 }
 
+export const extractScreenshotPathFromToolOutput = extractScreenshotPath;
+
 export function getScreenshotFileName(filePath: string): string {
   const idx = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
   return idx >= 0 ? filePath.slice(idx + 1) : filePath;

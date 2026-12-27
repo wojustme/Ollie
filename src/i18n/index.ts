@@ -803,8 +803,8 @@ const enUS = {
   // Computer-Use (Desktop Automation)
   computerUseTitle: "Built-in Computer-Use",
   computerUseSubtitle:
-    "Pure Rust desktop screenshot & mouse/keyboard automation exposed as a built-in MCP server. Off by default; always blocks Ollie itself and OS security dialogs, and enforces Plan mode read-only.",
-  computerUseBuiltinBadge: "ollie_computer · 11 tools",
+    "Pure Rust desktop automation with native Accessibility tree (AXTree / UIAutomation) snapshots, action batching, visual screenshots, and mouse/keyboard control exposed as a built-in MCP server. Off by default; always blocks Ollie itself and OS security dialogs, and enforces Plan mode read-only.",
+  computerUseBuiltinBadge: "ollie_computer · 13 tools",
   computerUseEnabledToast: "Built-in Computer-Use enabled",
   computerUseDisabledToast: "Built-in Computer-Use disabled",
   computerSettingsSavedToast: "Computer-Use settings saved",
@@ -1709,8 +1709,8 @@ const zhCN: Dictionary = {
   // Computer-Use (Desktop Automation)
   computerUseTitle: "内置桌面操控 (Computer-Use)",
   computerUseSubtitle:
-    "基于纯 Rust 的本机截图与键鼠操控引擎，作为内置 MCP 服务按需提供给智能体。默认关闭，始终硬拦截 Ollie 自身窗口与系统鉴权弹窗，Plan 模式仅允许只读观测。",
-  computerUseBuiltinBadge: "ollie_computer · 11 个工具",
+    "基于纯 Rust 的本机桌面操控引擎，提供原生无障碍树（AXTree / UIAutomation）快照、动作批处理、视觉截图与键鼠操控，作为内置 MCP 服务按需提供给智能体。默认关闭，始终硬拦截 Ollie 自身窗口与系统鉴权弹窗，Plan 模式仅允许只读观测。",
+  computerUseBuiltinBadge: "ollie_computer · 13 个工具",
   computerUseEnabledToast: "已启用内置桌面操控",
   computerUseDisabledToast: "已停用内置桌面操控",
   computerSettingsSavedToast: "已保存桌面操控配置",

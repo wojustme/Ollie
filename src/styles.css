@@ -6747,6 +6747,151 @@ html[data-hud="computer"] #root {
   }
 }
 
+/* Transient Click Ripple Overlay (?hud=click-ripple, 72x72 transparent viewport) */
+html[data-hud="click-ripple"],
+html[data-hud="click-ripple"] body,
+html[data-hud="click-ripple"] #root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent !important;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.computer-ripple-viewport {
+  width: 100%;
+  height: 100%;
+  min-width: 72px;
+  min-height: 72px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: transparent;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.computer-ripple-stage {
+  --ripple-accent: #2563eb;
+  --ripple-fill: rgba(37, 99, 235, 0.16);
+  --ripple-glow: rgba(37, 99, 235, 0.34);
+  --ripple-halo: rgba(255, 255, 255, 0.78);
+  position: relative;
+  width: 72px;
+  height: 72px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.computer-ripple-stage.is-right {
+  --ripple-accent: #d97706;
+  --ripple-fill: rgba(217, 119, 6, 0.16);
+  --ripple-glow: rgba(217, 119, 6, 0.34);
+}
+
+.computer-ripple-stage.is-middle {
+  --ripple-accent: #0d9488;
+  --ripple-fill: rgba(13, 148, 136, 0.16);
+  --ripple-glow: rgba(13, 148, 136, 0.34);
+}
+
+.computer-ripple-ring,
+.computer-ripple-ring-outer,
+.computer-ripple-dot {
+  position: absolute;
+  border-radius: 999px;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.computer-ripple-ring {
+  width: 54px;
+  height: 54px;
+  border: 2.25px solid var(--ripple-accent);
+  background: var(--ripple-fill);
+  box-shadow: 0 0 0 1px var(--ripple-halo), 0 0 10px var(--ripple-glow);
+  animation: computer-ripple-expand 360ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.computer-ripple-ring-outer {
+  width: 64px;
+  height: 64px;
+  border: 1.75px solid var(--ripple-accent);
+  background: transparent;
+  box-shadow: 0 0 0 1px var(--ripple-halo);
+  animation: computer-ripple-expand-outer 315ms cubic-bezier(0.16, 1, 0.3, 1) 45ms both;
+}
+
+.computer-ripple-dot {
+  width: 9px;
+  height: 9px;
+  background: var(--ripple-accent);
+  box-shadow: 0 0 0 1.5px var(--ripple-halo), 0 0 6px var(--ripple-glow);
+  animation: computer-ripple-dot-fade 360ms ease-out forwards;
+}
+
+@keyframes computer-ripple-expand {
+  0% {
+    transform: scale(0.24);
+    opacity: 0.96;
+  }
+  55% {
+    opacity: 0.62;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+@keyframes computer-ripple-expand-outer {
+  0% {
+    transform: scale(0.32);
+    opacity: 0.85;
+  }
+  60% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+@keyframes computer-ripple-dot-fade {
+  0% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  30% {
+    transform: scale(0.92);
+    opacity: 0.92;
+  }
+  100% {
+    transform: scale(0.45);
+    opacity: 0;
+  }
+}
+
+@keyframes computer-ripple-reduced-fade {
+  0% {
+    opacity: 0.92;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
 .md-code-block summary {
   cursor: pointer;
   padding: 8px 12px;
@@ -6845,5 +6990,20 @@ html[data-hud="computer"] #root {
   .computer-hud-dot.is-pulsing,
   .spin {
     animation: none;
+  }
+
+  .computer-ripple-ring {
+    transform: scale(0.62);
+    animation: computer-ripple-reduced-fade 360ms ease-out forwards;
+  }
+
+  .computer-ripple-ring-outer {
+    transform: scale(0.84);
+    animation: computer-ripple-reduced-fade 360ms ease-out forwards;
+  }
+
+  .computer-ripple-dot {
+    transform: scale(1);
+    animation: computer-ripple-reduced-fade 360ms ease-out forwards;
   }
 }
