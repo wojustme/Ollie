@@ -58,6 +58,10 @@ import {
   resolveTurnHeaderMeta,
 } from "../utils/agents";
 import { extractFileRefFromSummary, joinWorkspacePath } from "../utils/filePaths";
+import {
+  resolveEffectiveToolCallStatus,
+  summarizeTurnToolCalls,
+} from "../utils/toolSummary";
 import type {
   AgentDoctorItem,
   AgentModelDescriptor,
@@ -382,10 +386,17 @@ const ToolCallDetails: React.FC<{
 
 const ToolCallItem: React.FC<{
   call: ToolCallRecord;
+  turnStatus: TurnRecord["status"];
+  isTurnRunning: boolean;
   onOpenFile?: (click: MarkdownFileClick) => void;
-}> = React.memo(({ call, onOpenFile }) => {
+}> = React.memo(({ call, turnStatus, isTurnRunning, onOpenFile }) => {
   const { t } = useI18n();
-  const isProblem = call.status === "failed" || call.status === "denied";
+  const effectiveStatus = resolveEffectiveToolCallStatus(
+    call.status,
+    turnStatus,
+    isTurnRunning
+  );
+  const isProblem = effectiveStatus === "failed" || effectiveStatus === "denied";
   const [open, setOpen] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const activity = call.name === "subAgentActivity";
@@ -403,16 +414,17 @@ const ToolCallItem: React.FC<{
   const screenshot = useToolScreenshotSrc(
     open || lightboxOpen ? screenshotPath : null
   );
-  const showStatusBadge = call.status !== "completed";
+  const showStatusBadge = effectiveStatus !== "completed";
   const [statusClass, statusText] = {
     completed: ["badge-neutral", t("turnStatusCompleted")],
     running: ["badge-running", t("turnStatusRunning")],
     failed: ["badge-danger", t("turnStatusFailed")],
     denied: ["badge-danger", t("toolDenied")],
-  }[call.status];
+    cancelled: ["badge-neutral", t("turnStatusCancelled")],
+  }[effectiveStatus];
 
   return (
-    <div className={`tool-card${isProblem ? " is-problem" : ""}${call.status === "running" ? " is-running" : ""}`}>
+    <div className={`tool-card${isProblem ? " is-problem" : ""}${effectiveStatus === "running" ? " is-running" : ""}`}>
       <div className="tool-card-row">
         <button
           type="button"
@@ -774,15 +786,12 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     );
 
     const completedPlans = turn.planItems.filter((p) => p.status === "completed").length;
-    const runningTools = turn.toolCalls.filter((c) => c.status === "running");
-    const failedTools = turn.toolCalls.filter(
-      (c) => c.status === "failed" || c.status === "denied"
-    );
-    const activePreviewTool =
-      runningTools[runningTools.length - 1] ??
-      failedTools[failedTools.length - 1] ??
-      turn.toolCalls[turn.toolCalls.length - 1] ??
-      null;
+    const {
+      runningTools,
+      failedTools,
+      recoveredErrors,
+      activePreviewTool,
+    } = summarizeTurnToolCalls(turn.toolCalls, turn.status, isRunning);
     const compactTokenText = turn.usage
       ? `${formatTokenMetric(turn.usage.inputTokens + turn.usage.outputTokens)} tok`
       : null;
@@ -1033,9 +1042,16 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                   </span>
                   <span className="tool-ops-header-badges">
                     {failedTools.length > 0 && (
-                      <span className="badge badge-danger">
+                      <span
+                        className={`badge ${recoveredErrors ? "badge-warn" : "badge-danger"}`}
+                        title={recoveredErrors ? t("toolRecoveredErrorsHint") : undefined}
+                      >
                         <AlertCircle size={11} />
-                        <span>{t("toolErrorsCount", { count: failedTools.length })}</span>
+                        <span>
+                          {recoveredErrors
+                            ? t("toolRecoveredErrorsCount", { count: failedTools.length })
+                            : t("toolErrorsCount", { count: failedTools.length })}
+                        </span>
                       </span>
                     )}
                     {runningTools.length > 0 && (
@@ -1056,7 +1072,13 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                   <div className="turn-inset-body">
                     <div className="tool-ops-list">
                       {turn.toolCalls.map((call) => (
-                        <ToolCallItem key={call.callId} call={call} onOpenFile={onOpenFile} />
+                        <ToolCallItem
+                          key={call.callId}
+                          call={call}
+                          turnStatus={turn.status}
+                          isTurnRunning={isRunning}
+                          onOpenFile={onOpenFile}
+                        />
                       ))}
                     </div>
                   </div>

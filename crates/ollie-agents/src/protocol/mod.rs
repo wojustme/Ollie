@@ -755,10 +755,27 @@ impl TurnAccumulator {
         let answer_text = raw_answer.trim().to_string();
         let reasoning_text = self.reasoning_text.trim().to_string();
 
+        let finalized_at = Utc::now().to_rfc3339();
+        let orphan_status = match status {
+            TurnOutcomeStatus::Completed => ToolCallStatus::Completed,
+            TurnOutcomeStatus::Failed
+            | TurnOutcomeStatus::RateLimited
+            | TurnOutcomeStatus::Cancelled => ToolCallStatus::Failed,
+        };
         let tool_calls: Vec<ToolCallRecord> = self
             .tool_order
             .iter()
-            .filter_map(|id| self.tools.get(id).cloned())
+            .filter_map(|id| {
+                self.tools.get(id).cloned().map(|mut rec| {
+                    if rec.status == ToolCallStatus::Running {
+                        rec.status = orphan_status;
+                        if rec.completed_at.is_none() {
+                            rec.completed_at = Some(finalized_at.clone());
+                        }
+                    }
+                    rec
+                })
+            })
             .collect();
 
         let files_read: Vec<String> = self.files_read.into_iter().collect();
@@ -1209,4 +1226,67 @@ pub fn extract_usage_from_value(val: &Value) -> Option<TokenUsage> {
 /// Emits an event to the channel if the receiver is still open.
 pub async fn emit_event(tx: &AgentEventCallback, event: AgentRuntimeEvent) {
     let _ = tx.send(event).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn into_outcome_finalizes_orphan_running_tool_calls() {
+        let mut completed_acc = TurnAccumulator::default();
+        completed_acc.record_tool_started(
+            "call_done".into(),
+            "read".into(),
+            "File a.json".into(),
+        );
+        completed_acc.record_tool_completed(
+            "call_done".into(),
+            "read".into(),
+            None,
+            "ok".into(),
+            ToolCallStatus::Completed,
+            &[],
+            &[],
+            None,
+        );
+        completed_acc.record_tool_started(
+            "call_orphan".into(),
+            "read".into(),
+            "File computer_batch.json".into(),
+        );
+        completed_acc.record_tool_started(
+            "call_err".into(),
+            "execute".into(),
+            "MCP Tool computer_type".into(),
+        );
+        completed_acc.record_tool_completed(
+            "call_err".into(),
+            "execute".into(),
+            None,
+            "blocked".into(),
+            ToolCallStatus::Failed,
+            &[],
+            &[],
+            None,
+        );
+
+        let outcome = completed_acc.into_outcome(TurnOutcomeStatus::Completed, None, 20);
+        assert_eq!(outcome.tool_calls.len(), 3);
+        assert_eq!(outcome.tool_calls[0].status, ToolCallStatus::Completed);
+        assert_eq!(outcome.tool_calls[1].status, ToolCallStatus::Completed);
+        assert!(outcome.tool_calls[1].completed_at.is_some());
+        assert_eq!(outcome.tool_calls[2].status, ToolCallStatus::Failed);
+
+        let mut failed_acc = TurnAccumulator::default();
+        failed_acc.record_tool_started(
+            "call_inflight".into(),
+            "execute".into(),
+            "cmd".into(),
+        );
+        let failed_outcome =
+            failed_acc.into_outcome(TurnOutcomeStatus::Failed, Some("boom".into()), 20);
+        assert_eq!(failed_outcome.tool_calls[0].status, ToolCallStatus::Failed);
+        assert!(failed_outcome.tool_calls[0].completed_at.is_some());
+    }
 }

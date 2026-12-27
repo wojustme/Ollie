@@ -51,6 +51,8 @@ const K_AX_VALUE_TYPE_CG_SIZE: u32 = 2;
 /// Maximum drift (in logical px) allowed between snapshot center and live element center
 /// before refusing a silent AX action in favor of safe physical fallback.
 const AX_RELOOKUP_MAX_DRIFT_PX: i32 = 120;
+/// Non-interactive click-through click-ripple overlay window title created by Ollie Desktop.
+const OLLIE_CLICK_RIPPLE_TITLE: &str = "Ollie Click Feedback";
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -202,102 +204,140 @@ impl MacosBackend {
         let displays = self.list_displays().unwrap_or_default();
         let frontmost_pid = frontmost_app_pid();
         let self_pid = std::process::id();
+        build_window_infos_from_raw(
+            raw_windows,
+            &displays,
+            frontmost_pid,
+            self_pid,
+            for_hit_test,
+            lookup_process_identifier,
+        )
+    }
+}
 
-        let mut proc_cache: HashMap<u32, String> = HashMap::new();
-        let mut assigned_focus = false;
-        let mut out = Vec::with_capacity(raw_windows.len());
+fn build_window_infos_from_raw<F>(
+    raw_windows: Vec<RawCgWindow>,
+    displays: &[DisplayInfo],
+    frontmost_pid: Option<u32>,
+    self_pid: u32,
+    for_hit_test: bool,
+    mut lookup_proc: F,
+) -> Vec<WindowInfo>
+where
+    F: FnMut(u32, &str) -> String,
+{
+    let mut proc_cache: HashMap<u32, String> = HashMap::new();
+    let mut assigned_focus = false;
+    let mut out = Vec::with_capacity(raw_windows.len());
 
-        for raw in raw_windows {
-            if raw.alpha <= 0.01 {
-                continue;
-            }
-            if raw.owner_name == "Window Server"
-                && (IGNORED_WINDOW_SERVER_NAMES.contains(&raw.title.as_str())
-                    || raw.title.is_empty())
-            {
-                continue;
-            }
-
-            let is_high_layer_security = raw.layer > 0
-                && HIGH_LAYER_SECURITY_OWNERS
-                    .iter()
-                    .any(|owner| raw.owner_name.eq_ignore_ascii_case(owner));
-            let is_high_layer_guarded = is_high_layer_security || (raw.layer > 0 && raw.pid == self_pid);
-
-            if for_hit_test {
-                if raw.layer < 0 || raw.width <= 1 || raw.height <= 1 {
-                    continue;
-                }
-                // Skip invisible desktop/Dock background sheets on layer > 0 unless interactive/security/self
-                if raw.layer > 0
-                    && !is_high_layer_guarded
-                    && matches!(
-                        raw.owner_name.as_str(),
-                        "Dock" | "Control Center" | "SystemUIServer" | "WindowManager"
-                    )
-                {
-                    continue;
-                }
-            } else {
-                if raw.width < 20 || raw.height < 20 {
-                    continue;
-                }
-                if raw.layer != 0 && !is_high_layer_guarded {
-                    continue;
-                }
-                if matches!(
-                    raw.owner_name.as_str(),
-                    "Dock" | "Control Center" | "SystemUIServer" | "Window Server" | "WindowManager"
-                ) && !is_high_layer_guarded
-                {
-                    continue;
-                }
-            }
-
-            let process_name = proc_cache
-                .entry(raw.pid)
-                .or_insert_with(|| lookup_process_identifier(raw.pid, &raw.owner_name))
-                .clone();
-
-            let cx = raw.x.saturating_add((raw.width / 2) as i32);
-            let cy = raw.y.saturating_add((raw.height / 2) as i32);
-            let display_id = displays
-                .iter()
-                .find(|d| d.contains_point(cx, cy))
-                .map(|d| d.display_id);
-
-            // High-layer OS security modals (SecurityAgent, TCC, LocalAuthentication) hold
-            // effective focus even when NSWorkspace still reports the underlying layer-0 app;
-            // mark the topmost security overlay focused so `frontmost_window()` fails closed.
-            let is_focused = if !assigned_focus
-                && (is_high_layer_security
-                    || (raw.layer == 0 && frontmost_pid.is_some_and(|fp| fp == raw.pid)))
-            {
-                assigned_focus = true;
-                true
-            } else {
-                false
-            };
-
-            out.push(WindowInfo {
-                window_id: raw.window_id,
-                app_name: raw.owner_name,
-                process_name,
-                pid: raw.pid,
-                title: raw.title,
-                display_id,
-                x: raw.x,
-                y: raw.y,
-                width: raw.width,
-                height: raw.height,
-                is_focused,
-                is_minimized: false,
-                blocked_reason: None,
-            });
+    for raw in raw_windows {
+        if raw.alpha <= 0.01 {
+            continue;
+        }
+        if raw.owner_name == "Window Server"
+            && (IGNORED_WINDOW_SERVER_NAMES.contains(&raw.title.as_str())
+                || raw.title.is_empty())
+        {
+            continue;
         }
 
-        out
+        let is_high_layer_security = raw.layer > 0
+            && HIGH_LAYER_SECURITY_OWNERS
+                .iter()
+                .any(|owner| raw.owner_name.eq_ignore_ascii_case(owner));
+        let is_self_click_ripple =
+            raw.layer > 0 && raw.pid == self_pid && raw.title == OLLIE_CLICK_RIPPLE_TITLE;
+        let is_self_high_layer_overlay =
+            raw.layer > 0 && raw.pid == self_pid && !is_self_click_ripple;
+
+        if for_hit_test {
+            if raw.layer < 0 || raw.width <= 1 || raw.height <= 1 || is_self_click_ripple {
+                continue;
+            }
+            let is_high_layer_guarded = is_high_layer_security || is_self_high_layer_overlay;
+            // Skip invisible desktop/Dock background sheets on layer > 0 unless interactive/security/self
+            if raw.layer > 0
+                && !is_high_layer_guarded
+                && matches!(
+                    raw.owner_name.as_str(),
+                    "Dock" | "Control Center" | "SystemUIServer" | "WindowManager"
+                )
+            {
+                continue;
+            }
+        } else {
+            // `list_windows` and `frontmost_window` only track normal layer-0 windows plus
+            // high-layer OS security modals. Excluding Ollie's own non-focusable layer > 0
+            // overlays (status-bar `Item-0`, floating HUD, click-ripple) prevents
+            // `frontmost_window()` from falling back to `ollie_self` when `NSWorkspace`
+            // transiently reports no layer-0 match, while Ollie's main layer-0 window and
+            // hit-test guards remain fully protected.
+            if raw.width < 20 || raw.height < 20 {
+                continue;
+            }
+            if raw.layer != 0 && !is_high_layer_security {
+                continue;
+            }
+            if matches!(
+                raw.owner_name.as_str(),
+                "Dock" | "Control Center" | "SystemUIServer" | "Window Server" | "WindowManager"
+            ) && !is_high_layer_security
+            {
+                continue;
+            }
+        }
+
+        let process_name = proc_cache
+            .entry(raw.pid)
+            .or_insert_with(|| lookup_proc(raw.pid, &raw.owner_name))
+            .clone();
+
+        let cx = raw.x.saturating_add((raw.width / 2) as i32);
+        let cy = raw.y.saturating_add((raw.height / 2) as i32);
+        let display_id = displays
+            .iter()
+            .find(|d| d.contains_point(cx, cy))
+            .map(|d| d.display_id);
+
+        // High-layer OS security modals (SecurityAgent, TCC, LocalAuthentication) hold
+        // effective focus even when NSWorkspace still reports the underlying layer-0 app;
+        // mark the topmost security overlay focused so `frontmost_window()` fails closed.
+        let is_focused = if !assigned_focus
+            && (is_high_layer_security
+                || (raw.layer == 0 && frontmost_pid.is_some_and(|fp| fp == raw.pid)))
+        {
+            assigned_focus = true;
+            true
+        } else {
+            false
+        };
+
+        out.push(WindowInfo {
+            window_id: raw.window_id,
+            app_name: raw.owner_name,
+            process_name,
+            pid: raw.pid,
+            title: raw.title,
+            display_id,
+            x: raw.x,
+            y: raw.y,
+            width: raw.width,
+            height: raw.height,
+            is_focused,
+            is_minimized: false,
+            blocked_reason: None,
+        });
     }
+
+    out
+}
+
+fn select_frontmost_window(windows: &[WindowInfo]) -> Option<WindowInfo> {
+    windows
+        .iter()
+        .find(|w| w.is_focused)
+        .or_else(|| windows.first())
+        .cloned()
 }
 
 impl PlatformBackend for MacosBackend {
@@ -375,11 +415,7 @@ impl PlatformBackend for MacosBackend {
 
     fn frontmost_window(&self) -> ComputerResult<Option<WindowInfo>> {
         let windows = self.build_window_infos(false);
-        Ok(windows
-            .iter()
-            .find(|w| w.is_focused)
-            .or_else(|| windows.first())
-            .cloned())
+        Ok(select_frontmost_window(&windows))
     }
 
     fn window_at_point(&self, x: i32, y: i32) -> ComputerResult<Option<WindowInfo>> {
@@ -1354,4 +1390,136 @@ unsafe fn parse_cg_window_dict(dict: CFDictionaryRef) -> Option<RawCgWindow> {
         layer,
         alpha,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_win(
+        window_id: u32,
+        pid: u32,
+        owner_name: &str,
+        title: &str,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        layer: i32,
+    ) -> RawCgWindow {
+        RawCgWindow {
+            window_id,
+            pid,
+            owner_name: owner_name.to_string(),
+            title: title.to_string(),
+            x,
+            y,
+            width,
+            height,
+            layer,
+            alpha: 1.0,
+        }
+    }
+
+    fn primary_display() -> Vec<DisplayInfo> {
+        vec![DisplayInfo {
+            display_id: 1,
+            name: "Built-in Retina Display".to_string(),
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+            scale_factor: 2.0,
+            is_primary: true,
+        }]
+    }
+
+    #[test]
+    fn frontmost_window_skips_ollie_high_layer_tray_and_hud_overlays() {
+        let self_pid = 78068;
+        let raw = vec![
+            raw_win(1069, self_pid, "Ollie", "Item-0", 846, 0, 38, 24, 25),
+            raw_win(1077, self_pid, "Ollie", "Ollie Computer Control", 540, 44, 360, 44, 3),
+            raw_win(1078, self_pid, "Ollie", OLLIE_CLICK_RIPPLE_TITLE, 657, 623, 72, 72, 4),
+            raw_win(893, 24816, "微信", "微信", 280, 130, 880, 640, 0),
+            raw_win(1068, self_pid, "Ollie", "Ollie", 30, 25, 1380, 875, 0),
+        ];
+
+        // Even when NSWorkspace.frontmostApplication() transiently misses a layer-0 match,
+        // frontmost_window() must pick the topmost real layer-0 window (WeChat), never Ollie's
+        // menu-bar Item-0 or floating HUD overlay.
+        let windows = build_window_infos_from_raw(
+            raw,
+            &primary_display(),
+            None,
+            self_pid,
+            false,
+            |_, owner| owner.to_string(),
+        );
+        let ids: Vec<u32> = windows.iter().map(|w| w.window_id).collect();
+        assert_eq!(ids, vec![893, 1068]);
+
+        let frontmost = select_frontmost_window(&windows).expect("frontmost window");
+        assert_eq!(frontmost.window_id, 893);
+        assert_eq!(frontmost.app_name, "微信");
+    }
+
+    #[test]
+    fn frontmost_window_still_fails_closed_for_ollie_main_window_and_security_modals() {
+        let self_pid = 78068;
+        let raw_ollie_top = vec![
+            raw_win(1069, self_pid, "Ollie", "Item-0", 846, 0, 38, 24, 25),
+            raw_win(1068, self_pid, "Ollie", "Ollie", 30, 25, 1380, 875, 0),
+            raw_win(893, 24816, "微信", "微信", 280, 130, 880, 640, 0),
+        ];
+        let windows = build_window_infos_from_raw(
+            raw_ollie_top,
+            &primary_display(),
+            Some(self_pid),
+            self_pid,
+            false,
+            |_, owner| owner.to_string(),
+        );
+        let frontmost = select_frontmost_window(&windows).expect("frontmost window");
+        assert_eq!(frontmost.window_id, 1068);
+        assert!(frontmost.is_focused);
+
+        let raw_sec = vec![
+            raw_win(55, 900, "SecurityAgent", "Auth", 500, 300, 420, 240, 1000),
+            raw_win(893, 24816, "微信", "微信", 280, 130, 880, 640, 0),
+        ];
+        let sec_windows = build_window_infos_from_raw(
+            raw_sec,
+            &primary_display(),
+            Some(24816),
+            self_pid,
+            false,
+            |_, owner| owner.to_string(),
+        );
+        let sec_frontmost = select_frontmost_window(&sec_windows).expect("security modal");
+        assert_eq!(sec_frontmost.window_id, 55);
+        assert!(sec_frontmost.is_focused);
+    }
+
+    #[test]
+    fn hit_test_guards_ollie_hud_and_tray_but_skips_click_through_ripple() {
+        let self_pid = 78068;
+        let raw = vec![
+            raw_win(1069, self_pid, "Ollie", "Item-0", 846, 0, 38, 24, 25),
+            raw_win(1077, self_pid, "Ollie", "Ollie Computer Control", 540, 44, 360, 44, 3),
+            raw_win(1078, self_pid, "Ollie", OLLIE_CLICK_RIPPLE_TITLE, 657, 623, 72, 72, 4),
+            raw_win(893, 24816, "微信", "微信", 280, 130, 880, 640, 0),
+        ];
+
+        let hit_windows = build_window_infos_from_raw(
+            raw,
+            &primary_display(),
+            Some(24816),
+            self_pid,
+            true,
+            |_, owner| owner.to_string(),
+        );
+        let ids: Vec<u32> = hit_windows.iter().map(|w| w.window_id).collect();
+        assert_eq!(ids, vec![1069, 1077, 893]);
+    }
 }

@@ -372,80 +372,52 @@ fn parse_acp_session_update(params: &serde_json::Map<String, Value>) -> Vec<Pars
                     }
                 }
                 "tool_call" => {
-                    let tool_name = str_field(update, "kind")
-                        .or_else(|| str_field(update, "title"))
-                        .unwrap_or_else(|| "tool".to_string());
-                    let call_id = str_field(update, "toolCallId")
-                        .unwrap_or_else(|| Uuid::new_v4().to_string());
-                    let summary = extract_acp_tool_summary(update);
-                    vec![ParsedProtocolEvent::ToolStarted {
-                        call_id,
-                        tool_name,
-                        summary,
-                    }]
+                    if let Some(terminal_status) = update
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .and_then(parse_acp_terminal_tool_status)
+                    {
+                        vec![build_acp_tool_completed(update, terminal_status)]
+                    } else {
+                        let tool_name = str_field(update, "kind")
+                            .or_else(|| str_field(update, "title"))
+                            .unwrap_or_else(|| "tool".to_string());
+                        let call_id = str_field(update, "toolCallId")
+                            .unwrap_or_else(|| Uuid::new_v4().to_string());
+                        let summary = extract_acp_tool_summary(update);
+                        vec![ParsedProtocolEvent::ToolStarted {
+                            call_id,
+                            tool_name,
+                            summary,
+                        }]
+                    }
                 }
                 "tool_call_update" => {
                     let status_str = update.get("status").and_then(Value::as_str).unwrap_or("");
-                    match status_str {
-                        "completed" | "failed" => {
-                            let tool_name = str_field(update, "kind")
-                                .or_else(|| str_field(update, "title"))
-                                .unwrap_or_else(|| "tool".to_string());
-                            let summary = extract_acp_tool_summary(update);
-                            let output_preview = extract_acp_tool_output(update);
-                            let locations = extract_acp_locations(update);
-                            let lower_kind = tool_name.to_ascii_lowercase();
-                            let files_read = if lower_kind == "read" {
-                                locations.clone()
-                            } else {
-                                Vec::new()
-                            };
-                            let files_modified = if matches!(
-                                lower_kind.as_str(),
-                                "edit" | "write" | "delete" | "patch"
-                            ) {
-                                locations
-                            } else {
-                                Vec::new()
-                            };
-                            vec![ParsedProtocolEvent::ToolCompleted {
-                                call_id: str_field(update, "toolCallId")
-                                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
-                                tool_name,
-                                summary: if summary.is_empty() {
-                                    None
+                    if let Some(terminal_status) = parse_acp_terminal_tool_status(status_str) {
+                        vec![build_acp_tool_completed(update, terminal_status)]
+                    } else {
+                        match status_str.trim().to_ascii_lowercase().as_str() {
+                            "in_progress" | "in-progress" | "running" | "pending" => {
+                                let text = update
+                                    .get("content")
+                                    .or_else(|| update.get("delta"))
+                                    .or_else(|| update.get("output"))
+                                    .map(extract_text_content)
+                                    .unwrap_or_default();
+                                if text.trim().is_empty() {
+                                    Vec::new()
                                 } else {
-                                    Some(summary)
-                                },
-                                output_preview: truncate_text(&output_preview, 1024),
-                                status: if status_str == "failed" {
-                                    ToolCallStatus::Failed
-                                } else {
-                                    ToolCallStatus::Completed
-                                },
-                                files_read,
-                                files_modified,
-                                command_run: None,
-                            }]
-                        }
-                        "in_progress" | "running" => {
-                            let text = update
-                                .get("content")
-                                .or_else(|| update.get("delta"))
-                                .or_else(|| update.get("output"))
-                                .map(extract_text_content)
-                                .unwrap_or_default();
-                            if text.trim().is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![ParsedProtocolEvent::ToolOutputDelta {
-                                    call_id: str_field(update, "toolCallId").unwrap_or_default(),
-                                    text,
-                                    stream: "stdout".to_string(),
-                                }]
+                                    vec![ParsedProtocolEvent::ToolOutputDelta {
+                                        call_id: str_field(update, "toolCallId")
+                                            .unwrap_or_default(),
+                                        text,
+                                        stream: "stdout".to_string(),
+                                    }]
+                                }
                             }
+                            _ => Vec::new(),
                         }
-                        _ => Vec::new(),
                     }
                 }
                 "plan" => {
@@ -1354,4 +1326,133 @@ fn extract_acp_locations(update: &serde_json::Map<String, Value>) -> Vec<String>
         }
     }
     paths
+}
+
+fn parse_acp_terminal_tool_status(status: &str) -> Option<ToolCallStatus> {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" | "succeeded" | "success" | "ok" => Some(ToolCallStatus::Completed),
+        "failed" | "error" | "errored" | "cancelled" | "canceled" => Some(ToolCallStatus::Failed),
+        "denied" | "rejected" => Some(ToolCallStatus::Denied),
+        _ => None,
+    }
+}
+
+fn build_acp_tool_completed(
+    update: &serde_json::Map<String, Value>,
+    status: ToolCallStatus,
+) -> ParsedProtocolEvent {
+    let tool_name = str_field(update, "kind")
+        .or_else(|| str_field(update, "title"))
+        .unwrap_or_else(|| "tool".to_string());
+    let summary = extract_acp_tool_summary(update);
+    let output_preview = extract_acp_tool_output(update);
+    let locations = extract_acp_locations(update);
+    let lower_kind = tool_name.to_ascii_lowercase();
+    let files_read = if lower_kind == "read" {
+        locations.clone()
+    } else {
+        Vec::new()
+    };
+    let files_modified = if matches!(lower_kind.as_str(), "edit" | "write" | "delete" | "patch") {
+        locations
+    } else {
+        Vec::new()
+    };
+    ParsedProtocolEvent::ToolCompleted {
+        call_id: str_field(update, "toolCallId").unwrap_or_else(|| Uuid::new_v4().to_string()),
+        tool_name,
+        summary: if summary.is_empty() {
+            None
+        } else {
+            Some(summary)
+        },
+        output_preview: truncate_text(&output_preview, 1024),
+        status,
+        files_read,
+        files_modified,
+        command_run: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn acp_tool_call_with_terminal_status_emits_tool_completed() {
+        let payload = json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_fast_read",
+                    "kind": "read",
+                    "title": "File computer_batch.json",
+                    "status": "completed",
+                    "rawOutput": "ok"
+                }
+            }
+        });
+        let events = parse_json_object(payload.as_object().unwrap());
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ParsedProtocolEvent::ToolCompleted {
+                call_id,
+                tool_name,
+                status,
+                output_preview,
+                ..
+            } => {
+                assert_eq!(call_id, "call_fast_read");
+                assert_eq!(tool_name, "read");
+                assert_eq!(*status, ToolCallStatus::Completed);
+                assert_eq!(output_preview, "ok");
+            }
+            other => panic!("expected ToolCompleted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn acp_tool_call_update_normalizes_done_and_denied_statuses() {
+        let done_payload = json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_1",
+                    "kind": "read",
+                    "status": "DONE"
+                }
+            }
+        });
+        let done_events = parse_json_object(done_payload.as_object().unwrap());
+        assert!(matches!(
+            done_events.as_slice(),
+            [ParsedProtocolEvent::ToolCompleted {
+                status: ToolCallStatus::Completed,
+                ..
+            }]
+        ));
+
+        let denied_payload = json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_2",
+                    "kind": "execute",
+                    "status": "denied"
+                }
+            }
+        });
+        let denied_events = parse_json_object(denied_payload.as_object().unwrap());
+        assert!(matches!(
+            denied_events.as_slice(),
+            [ParsedProtocolEvent::ToolCompleted {
+                status: ToolCallStatus::Denied,
+                ..
+            }]
+        ));
+    }
 }

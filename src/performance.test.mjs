@@ -30,6 +30,10 @@ import {
   resolveTurnHeaderMeta,
 } from "./utils/agents.ts";
 import { updateMarkdownStream, clearMarkdownCache, renderMarkdownCached } from "./utils/markdown.ts";
+import {
+  resolveEffectiveToolCallStatus,
+  summarizeTurnToolCalls,
+} from "./utils/toolSummary.ts";
 
 const page = (end) => Array.from({ length: PAGE_SIZE }, (_, i) => ({
   seq: end + i + 1 - PAGE_SIZE, status: "completed",
@@ -2394,4 +2398,70 @@ test("re-edit draft lifecycle and in-place turn truncation discard subsequent co
     await storeActions.cancelTurn(tid);
     await storeActions.deleteThread(tid);
   }
+});
+
+test("summarizeTurnToolCalls hides stale running tools and softens recovered errors on completed turns", () => {
+  const tEn = createTranslator("en-US");
+  const tZh = createTranslator("zh-CN");
+  assert.equal(tEn("toolRecoveredErrorsCount", { count: 2 }), "2 recovered");
+  assert.equal(tZh("toolRecoveredErrorsCount", { count: 2 }), "2 项中途失败");
+
+  const calls = [
+    {
+      callId: "c1",
+      name: "execute",
+      kind: "shell",
+      inputSummary: "MCP Tool computer_type",
+      outputPreview: "Blocked target 'Ollie'",
+      status: "failed",
+      startedAt: "2026-12-27T07:25:15Z",
+      completedAt: "2026-12-27T07:25:15Z",
+    },
+    {
+      callId: "c2",
+      name: "read",
+      kind: "read",
+      inputSummary: "File computer_batch.json",
+      outputPreview: "",
+      status: "running",
+      startedAt: "2026-12-27T07:25:24Z",
+      completedAt: null,
+    },
+    {
+      callId: "c3",
+      name: "execute",
+      kind: "shell",
+      inputSummary: "MCP Tool computer_batch",
+      outputPreview: "ok",
+      status: "completed",
+      startedAt: "2026-12-27T07:25:55Z",
+      completedAt: "2026-12-27T07:25:55Z",
+    },
+  ];
+
+  // Completed turn: stale `running` call is reconciled, recovered errors use softer warning mode,
+  // and collapsed preview shows the final completed tool rather than the stale running call.
+  const completedSummary = summarizeTurnToolCalls(calls, "completed", false);
+  assert.equal(completedSummary.runningTools.length, 0);
+  assert.equal(completedSummary.failedTools.length, 1);
+  assert.equal(completedSummary.recoveredErrors, true);
+  assert.equal(completedSummary.activePreviewTool?.callId, "c3");
+  assert.equal(resolveEffectiveToolCallStatus("running", "completed", false), "completed");
+  assert.equal(resolveEffectiveToolCallStatus("running", "cancelled", false), "cancelled");
+  assert.equal(resolveEffectiveToolCallStatus("running", "failed", false), "failed");
+
+  // Running turn: active running call is still counted and prioritized in the preview.
+  const liveSummary = summarizeTurnToolCalls(calls, "running", true);
+  assert.equal(liveSummary.runningTools.length, 1);
+  assert.equal(liveSummary.failedTools.length, 1);
+  assert.equal(liveSummary.recoveredErrors, false);
+  assert.equal(liveSummary.activePreviewTool?.callId, "c2");
+  assert.equal(resolveEffectiveToolCallStatus("running", "running", true), "running");
+
+  // Failed turn: keeps danger semantics (recoveredErrors = false) and hides stale running count.
+  const failedSummary = summarizeTurnToolCalls(calls, "failed", false);
+  assert.equal(failedSummary.runningTools.length, 0);
+  assert.equal(failedSummary.failedTools.length, 1);
+  assert.equal(failedSummary.recoveredErrors, false);
+  assert.equal(failedSummary.activePreviewTool?.callId, "c1");
 });

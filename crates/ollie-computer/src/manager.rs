@@ -973,6 +973,28 @@ impl ComputerManager {
             if !explicit.is_focused {
                 self.backend.focus_window(explicit)?;
             }
+        } else if let Some(vp_wid) = self.last_viewport(session_id).and_then(|vp| vp.window_id) {
+            // When coordinates come from a window-scoped screenshot and Ollie's own window
+            // currently covers `(lx, ly)` (e.g. user clicked Ollie to approve or watch progress),
+            // restore focus to that viewport's target window before hit-testing.
+            if let Ok(Some(hit)) = self.backend.window_at_point(lx, ly) {
+                if guard.is_ollie_window(&hit) {
+                    if let Some(target) = self
+                        .backend
+                        .list_windows()
+                        .ok()
+                        .and_then(|ws| {
+                            ws.into_iter()
+                                .find(|w| w.window_id == vp_wid && !w.is_minimized)
+                        })
+                    {
+                        guard.check_window(&target)?;
+                        guard.check_scope(Some(&target), scope)?;
+                        self.check_uipi(&target)?;
+                        self.backend.focus_window(&target)?;
+                    }
+                }
+            }
         }
 
         let target_win = self.validate_and_prepare_point_target(&guard, scope, lx, ly)?;
@@ -2389,6 +2411,50 @@ mod tests {
         assert_eq!(type_actions[0], MockAction::FocusWindow(20));
         assert!(type_actions.contains(&MockAction::TypeText("Hello 世界".to_string())));
         assert_eq!(*type_actions.last().unwrap(), MockAction::KeyTap(KeySpec::Enter));
+    }
+
+    #[test]
+    fn type_text_with_coords_restores_window_scoped_target_covered_by_ollie() {
+        let (_tmp, backend, mgr) = setup_manager(vec![
+            win(893, 24816, "微信", "com.tencent.xinWeChat", "微信", 280, 130, 880, 640, true),
+            win(1068, 9999, "Ollie", "dev.ollie.desktop", "Ollie", 30, 25, 1380, 875, false),
+        ]);
+
+        // Capture a window-scoped screenshot of WeChat (#893).
+        mgr.screenshot(
+            "s1",
+            &ComputerScope::FullDesktop,
+            ScreenshotOptions {
+                window_id: Some(893),
+                ..ScreenshotOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Simulate Ollie's main window coming in front and completely overlapping WeChat.
+        backend.bring_to_front(1068);
+        backend.clear_actions();
+
+        let typed = mgr
+            .type_text(
+                "s1",
+                &ComputerScope::FullDesktop,
+                TypeTextOptions {
+                    text: "hello".to_string(),
+                    x: Some(600.0),
+                    y: Some(600.0),
+                    element_ref: None,
+                    clear: false,
+                    submit: false,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(typed.target_window_id, Some(893));
+        assert_eq!(typed.target_app.as_deref(), Some("微信"));
+        let actions = backend.actions();
+        assert_eq!(actions[0], MockAction::FocusWindow(893));
+        assert!(actions.contains(&MockAction::TypeText("hello".to_string())));
     }
 
     #[test]
