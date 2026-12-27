@@ -198,15 +198,44 @@ fn apply_hud_visibility(app_handle: &AppHandle<Wry>, state: &Mutex<HudState>) {
             let _ = window.set_position(LogicalPosition::new(x, y));
         }
 
-        // Never call set_focus(): the HUD is non-focusable so showing it never steals focus
-        // from the target application being controlled.
-        if let Err(err) = window.show() {
-            debug!(error = %err, "failed to show Computer-Use HUD window");
-        }
+        // Show the HUD without activating Ollie.app or stealing focus from the target app.
+        show_hud_non_activating(&window);
     } else if let Some(window) = app_handle.get_webview_window(COMPUTER_HUD_LABEL) {
         if let Err(err) = window.hide() {
             debug!(error = %err, "failed to hide Computer-Use HUD window");
         }
+    }
+}
+
+/// Show the floating HUD pill without activating Ollie or stealing keyboard focus.
+///
+/// On macOS, Tauri's `window.show()` calls `NSWindow::makeKeyAndOrderFront`, which activates
+/// `Ollie.app` and pulls Ollie's main window in front of the target application even when
+/// `focusable(false)` is set. Calling `orderFrontRegardless` directly avoids activating Ollie.
+#[cfg(target_os = "macos")]
+fn show_hud_non_activating(window: &tauri::WebviewWindow<Wry>) {
+    use objc2_app_kit::{NSFloatingWindowLevel, NSWindow};
+
+    match window.ns_window() {
+        Ok(ptr) if !ptr.is_null() => {
+            // SAFETY: Executed exclusively on the main thread inside `apply_hud_visibility`.
+            // `ns_window()` returns a valid `NSWindow` pointer owned by Tauri while `window` is alive.
+            unsafe {
+                let ns_win = &*(ptr as *const NSWindow);
+                ns_win.setHidesOnDeactivate(false);
+                ns_win.setLevel(NSFloatingWindowLevel);
+                ns_win.orderFrontRegardless();
+            }
+        }
+        Ok(_) => debug!("Computer-Use HUD ns_window pointer was null"),
+        Err(err) => debug!(error = %err, "failed to access ns_window for Computer-Use HUD"),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn show_hud_non_activating(window: &tauri::WebviewWindow<Wry>) {
+    if let Err(err) = window.show() {
+        debug!(error = %err, "failed to show Computer-Use HUD window");
     }
 }
 

@@ -3075,6 +3075,7 @@ dependencies = [
 name = "ollie-desktop"
 version = "1.4.1"
 dependencies = [
+ "objc2-app-kit",
  "ollie-agents",
  "ollie-core",
  "ollie-engine",

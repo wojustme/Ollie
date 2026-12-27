@@ -9,7 +9,16 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use std::time::{Duration, Instant};
+
 use crate::config::{ComputerConfig, ComputerScope, WindowInfo, DEFAULT_TAKEOVER_THRESHOLD_PX};
+
+/// Maximum elapsed time after a synthetic mouse move during which cursor deviation
+/// is treated as an active physical user takeover (5 seconds).
+///
+/// Prevents false positives when a model spends tens of seconds reading screenshots
+/// or reasoning between steps while the user casually shifts the cursor.
+pub const DEFAULT_TAKEOVER_WINDOW: Duration = Duration::from_secs(5);
 use crate::error::{ComputerError, ComputerResult};
 
 /// Reason a window or application is blocked by [`SafetyGuard`].
@@ -439,11 +448,12 @@ fn is_terminal(app_norm: &str, proc_norm: &str) -> bool {
 }
 
 /// Detects physical mouse takeover by comparing the real OS cursor position against
-/// the last synthetic cursor destination placed by Ollie.
+/// the last synthetic cursor destination placed by Ollie within a short recency window.
 #[derive(Debug, Clone)]
 pub struct MouseTakeoverDetector {
     threshold_px: f64,
-    last_synthetic: Option<(i32, i32)>,
+    window: Duration,
+    last_synthetic: Option<((i32, i32), Instant)>,
 }
 
 impl Default for MouseTakeoverDetector {
@@ -453,8 +463,14 @@ impl Default for MouseTakeoverDetector {
 }
 
 impl MouseTakeoverDetector {
-    /// Create a detector with the given deviation threshold in logical pixels (default `120.0`).
+    /// Create a detector with the given deviation threshold in logical pixels (default `120.0`)
+    /// and the default recency window (`5s`).
     pub fn new(threshold_px: f64) -> Self {
+        Self::with_window(threshold_px, DEFAULT_TAKEOVER_WINDOW)
+    }
+
+    /// Create a detector with explicit deviation threshold and recency window.
+    pub fn with_window(threshold_px: f64, window: Duration) -> Self {
         let threshold_px = if threshold_px.is_finite() && threshold_px > 0.0 {
             threshold_px
         } else {
@@ -462,13 +478,19 @@ impl MouseTakeoverDetector {
         };
         Self {
             threshold_px,
+            window,
             last_synthetic: None,
         }
     }
 
     /// Record the logical coordinate that Ollie just moved the mouse to.
     pub fn record_synthetic(&mut self, x: i32, y: i32) {
-        self.last_synthetic = Some((x, y));
+        self.record_synthetic_at(x, y, Instant::now());
+    }
+
+    /// Record a synthetic cursor coordinate at an explicit timestamp (for deterministic tests).
+    pub fn record_synthetic_at(&mut self, x: i32, y: i32, now: Instant) {
+        self.last_synthetic = Some(((x, y), now));
     }
 
     /// Clear tracked synthetic coordinates (e.g., on new turn or user resumption).
@@ -485,14 +507,24 @@ impl MouseTakeoverDetector {
 
     /// Returns the last recorded synthetic cursor position, if any.
     pub fn last_synthetic(&self) -> Option<(i32, i32)> {
-        self.last_synthetic
+        self.last_synthetic.map(|(pos, _)| pos)
     }
 
     /// Compare the real cursor position `actual` against `last_synthetic`.
     ///
-    /// Returns [`ComputerError::UserTakeover`] if Euclidean distance strictly exceeds `threshold_px`.
+    /// Returns [`ComputerError::UserTakeover`] if Euclidean distance strictly exceeds `threshold_px`
+    /// while the baseline is still within `self.window`. Stale baselines older than `self.window`
+    /// do not trigger false takeovers.
     pub fn check(&self, actual: (i32, i32)) -> ComputerResult<()> {
-        if let Some(expected) = self.last_synthetic {
+        self.check_at(actual, Instant::now())
+    }
+
+    /// Compare `actual` against `last_synthetic` at an explicit timestamp `now`.
+    pub fn check_at(&self, actual: (i32, i32), now: Instant) -> ComputerResult<()> {
+        if let Some((expected, recorded_at)) = self.last_synthetic {
+            if now.saturating_duration_since(recorded_at) > self.window {
+                return Ok(());
+            }
             let dx = f64::from(actual.0) - f64::from(expected.0);
             let dy = f64::from(actual.1) - f64::from(expected.1);
             let distance = dx.hypot(dy);
@@ -759,5 +791,30 @@ mod tests {
         // Reset clears tracking
         detector.reset();
         assert!(detector.check((999, 999)).is_ok());
+    }
+
+    #[test]
+    fn mouse_takeover_detector_expires_stale_baseline_after_window() {
+        let mut detector = MouseTakeoverDetector::with_window(120.0, Duration::from_secs(5));
+        let t0 = Instant::now();
+        detector.record_synthetic_at(731, 664, t0);
+
+        // Within 5s window: 178px move triggers takeover
+        assert!(detector
+            .check_at((672, 832), t0 + Duration::from_secs(2))
+            .unwrap_err()
+            .is_user_takeover());
+        assert!(detector
+            .check_at((672, 832), t0 + Duration::from_secs(5))
+            .unwrap_err()
+            .is_user_takeover());
+
+        // Past 5s window (e.g. model spent 41s reasoning): stale baseline does not false-trigger
+        assert!(detector
+            .check_at((672, 832), t0 + Duration::from_secs(6))
+            .is_ok());
+        assert!(detector
+            .check_at((672, 832), t0 + Duration::from_secs(41))
+            .is_ok());
     }
 }

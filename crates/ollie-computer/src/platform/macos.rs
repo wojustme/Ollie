@@ -397,6 +397,35 @@ impl PlatformBackend for MacosBackend {
             try_ax_raise_window(pid, &window.title);
         }
 
+        // Wait synchronously (up to ~250ms) for macOS WindowServer to actually switch
+        // the frontmost application so subsequent clicks/keystrokes never land on Ollie.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let mut retried = false;
+        while frontmost_app_pid() != Some(window.pid) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                tracing::debug!(
+                    pid = window.pid,
+                    app = %window.app_name,
+                    frontmost = ?frontmost_app_pid(),
+                    "timed out waiting for macOS target app to become frontmost"
+                );
+                break;
+            }
+            if !retried && deadline.saturating_duration_since(now) <= std::time::Duration::from_millis(120) {
+                retried = true;
+                #[allow(deprecated)]
+                let _ = app
+                    .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        if frontmost_app_pid() == Some(window.pid) {
+            // Brief settle for Cocoa/Electron key window & first responder activation.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+
         Ok(())
     }
 

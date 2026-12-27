@@ -562,8 +562,14 @@ impl ComputerManager {
         self.check_uipi(&target)?;
 
         self.backend.focus_window(&target)?;
-        self.set_last_target_window(session_id, Some(target.clone()));
-        Ok(target)
+        let refreshed = self
+            .backend
+            .list_windows()
+            .ok()
+            .and_then(|ws| ws.into_iter().find(|w| w.window_id == target.window_id))
+            .unwrap_or(target);
+        self.set_last_target_window(session_id, Some(refreshed.clone()));
+        Ok(refreshed)
     }
 
     /// `computer_click`: map image coordinates to OS logical coordinates, enforce safety/scope/UIPI,
@@ -797,12 +803,41 @@ impl ComputerManager {
                         modifiers: Vec::new(),
                     },
                 )?;
-                click_res.target_window_id.and_then(|wid| {
-                    self.backend
-                        .list_windows()
-                        .ok()
-                        .and_then(|ws| ws.into_iter().find(|w| w.window_id == wid))
-                })
+                // Hard pre-typing focus guard: verify the actually focused frontmost window
+                // is NOT Ollie itself or any blocked/out-of-scope target before injecting keys.
+                let mut frontmost = self.backend.frontmost_window()?;
+                if let Some(ref fg) = frontmost {
+                    if guard.is_ollie_window(fg) {
+                        if let Some(wid) = click_res.target_window_id {
+                            if let Some(clicked_win) = self
+                                .backend
+                                .list_windows()
+                                .ok()
+                                .and_then(|ws| ws.into_iter().find(|w| w.window_id == wid && !w.is_minimized))
+                            {
+                                guard.check_window(&clicked_win)?;
+                                guard.check_scope(Some(&clicked_win), scope)?;
+                                self.check_uipi(&clicked_win)?;
+                                self.backend.focus_window(&clicked_win)?;
+                                frontmost = self.backend.frontmost_window()?;
+                            }
+                        }
+                    }
+                }
+                if let Some(ref fg) = frontmost {
+                    guard.check_window(fg)?;
+                    guard.check_scope(Some(fg), scope)?;
+                    self.check_uipi(fg)?;
+                    self.set_last_target_window(session_id, Some(fg.clone()));
+                    Some(fg.clone())
+                } else {
+                    click_res.target_window_id.and_then(|wid| {
+                        self.backend
+                            .list_windows()
+                            .ok()
+                            .and_then(|ws| ws.into_iter().find(|w| w.window_id == wid))
+                    })
+                }
             }
             (None, None) => self.ensure_target_focus_for_keyboard(session_id, &guard, scope)?,
             _ => {
@@ -1835,5 +1870,76 @@ mod tests {
             Err(ComputerError::UnsupportedPlatform(_))
         ));
         assert!(stub.release_all_inputs().is_ok());
+    }
+
+    #[test]
+    fn type_text_with_coords_refuses_typing_if_frontmost_remains_ollie() {
+        let (_tmp, backend, mgr) = setup_manager(vec![
+            win(10, 100, "WeChat", "com.tencent.xinWeChat", "WeChat", 0, 0, 880, 640, false),
+            win(99, 9999, "Ollie", "dev.ollie.desktop", "Ollie", 900, 0, 540, 900, true),
+        ]);
+        mgr.screenshot("s1", &ComputerScope::FullDesktop, ScreenshotOptions::default())
+            .unwrap();
+
+        // Simulate a stubborn OS focus race where Ollie remains focused even after focus_window()
+        // by overriding focus_window behavior via keeping Ollie focused after click:
+        // MockPlatformBackend updates focus_window normally, so test both:
+        // 1) Normal case: clicking WeChat while Ollie was focused restores focus to WeChat and types safely.
+        let ok_res = mgr
+            .type_text(
+                "s1",
+                &ComputerScope::FullDesktop,
+                TypeTextOptions {
+                    text: "hello".into(),
+                    x: Some(300.0),
+                    y: Some(300.0),
+                    clear: false,
+                    submit: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(ok_res.target_app.as_deref(), Some("WeChat"));
+        assert!(backend
+            .actions()
+            .contains(&MockAction::TypeText("hello".into())));
+
+        // 2) Stubborn/adversarial case: if frontmost is a blocked SecurityAgent modal right before typing
+        backend.clear_actions();
+        backend.state.lock().windows = vec![
+            win(10, 100, "WeChat", "com.tencent.xinWeChat", "WeChat", 0, 0, 880, 640, false),
+            win(
+                77,
+                555,
+                "SecurityAgent",
+                "com.apple.SecurityAgent",
+                "Authenticate",
+                900,
+                0,
+                400,
+                300,
+                true,
+            ),
+        ];
+        let err = mgr
+            .type_text(
+                "s1",
+                &ComputerScope::FullDesktop,
+                TypeTextOptions {
+                    text: "secret".into(),
+                    x: Some(300.0),
+                    y: Some(300.0),
+                    clear: false,
+                    submit: false,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, ComputerError::BlockedTarget { .. }));
+        assert!(
+            !backend
+                .actions()
+                .iter()
+                .any(|a| matches!(a, MockAction::TypeText(_))),
+            "must never inject text when a blocked window holds keyboard focus"
+        );
     }
 }
