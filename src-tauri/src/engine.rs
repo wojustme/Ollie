@@ -1,5 +1,6 @@
 //! Tauri UI adapter for the headless Ollie engine.
 use crate::platform::computer_hud::ComputerHudController;
+use crate::platform::computer_ripple::ComputerRippleController;
 use crate::platform::tray::TrayController;
 use ollie_core::{ComputerControlStatus, EngineEvent, KeepAwakeMode};
 pub use ollie_engine::{HostBridge, OllieEngine};
@@ -44,11 +45,13 @@ pub(crate) fn parse_emergency_shortcut(raw: &str) -> Result<Shortcut, String> {
 }
 
 /// Production Tauri v2 bridge emitting `"ollie://event"`, native notifications, tray updates,
-/// Computer-Use floating HUD visibility, and global emergency-stop shortcut registration.
+/// Computer-Use floating HUD & click-ripple overlay visibility, and global emergency-stop
+/// shortcut registration.
 pub struct TauriHostBridge {
     app_handle: AppHandle<Wry>,
     tray: Mutex<Option<TrayController>>,
     computer_hud: ComputerHudController,
+    computer_ripple: ComputerRippleController,
     emergency_shortcut: Mutex<Option<RegisteredEmergencyShortcut>>,
     #[cfg(target_os = "macos")]
     theme: Mutex<String>,
@@ -57,10 +60,12 @@ pub struct TauriHostBridge {
 impl TauriHostBridge {
     pub fn new(app_handle: AppHandle<Wry>) -> Self {
         let computer_hud = ComputerHudController::new(app_handle.clone());
+        let computer_ripple = ComputerRippleController::new(app_handle.clone());
         Self {
             app_handle,
             tray: Mutex::new(None),
             computer_hud,
+            computer_ripple,
             emergency_shortcut: Mutex::new(None),
             #[cfg(target_os = "macos")]
             theme: Mutex::default(),
@@ -71,8 +76,9 @@ impl TauriHostBridge {
         *self.tray.lock() = Some(controller);
     }
 
-    pub(crate) fn close_computer_hud(&self) {
+    pub(crate) fn shutdown_computer_host(&self) {
         self.computer_hud.close();
+        self.computer_ripple.close();
     }
 
     pub(crate) fn unregister_computer_shortcut(&self) {
@@ -173,6 +179,12 @@ impl HostBridge for TauriHostBridge {
 
     fn set_computer_hud_hidden_for_capture(&self, hidden: bool) {
         self.computer_hud.set_hidden_for_capture(hidden);
+        self.computer_ripple.set_hidden_for_capture(hidden);
+    }
+
+    fn show_computer_click_ripple(&self, logical_x: i32, logical_y: i32, button: &str, clicks: u8) {
+        self.computer_ripple
+            .show_ripple(logical_x, logical_y, button, clicks);
     }
 
     fn sync_computer_emergency_shortcut(&self, shortcut: &str, enabled: bool) -> bool {

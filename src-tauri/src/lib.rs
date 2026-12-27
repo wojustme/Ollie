@@ -10,6 +10,7 @@ pub mod platform;
 
 use crate::engine::{HostBridge, OllieEngine, TauriHostBridge};
 use crate::platform::computer_hud::COMPUTER_HUD_LABEL;
+use crate::platform::computer_ripple::COMPUTER_RIPPLE_LABEL;
 use crate::platform::keep_awake::KeepAwakeController;
 use crate::platform::tray;
 use ollie_agents::AgentRuntime;
@@ -187,7 +188,7 @@ pub fn run() {
                 }
             }
             WindowEvent::CloseRequested { api, .. } => {
-                if window.label() == COMPUTER_HUD_LABEL {
+                if window.label() == COMPUTER_HUD_LABEL || window.label() == COMPUTER_RIPPLE_LABEL {
                     let quitting = window
                         .try_state::<Arc<OllieEngine>>()
                         .is_some_and(|engine| engine.is_quitting());
@@ -207,14 +208,14 @@ pub fn run() {
                             engine.mark_quitting();
                         }
                         if let Some(bridge) = window.try_state::<Arc<TauriHostBridge>>() {
-                            bridge.close_computer_hud();
+                            bridge.shutdown_computer_host();
                         }
                     }
                 }
             }
             WindowEvent::Destroyed if window.label() == "main" => {
                 if let Some(bridge) = window.try_state::<Arc<TauriHostBridge>>() {
-                    bridge.close_computer_hud();
+                    bridge.shutdown_computer_host();
                 }
             }
             _ => {}
@@ -299,7 +300,7 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             if let Some(bridge) = app_handle.try_state::<Arc<TauriHostBridge>>() {
-                bridge.close_computer_hud();
+                bridge.shutdown_computer_host();
                 bridge.unregister_computer_shortcut();
             }
             if let Some(engine) = app_handle.try_state::<Arc<OllieEngine>>() {
