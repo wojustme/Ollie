@@ -2,8 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   FolderOpen,
-  Keyboard,
+  Info,
   Monitor,
   MousePointerClick,
   RefreshCw,
@@ -28,7 +30,6 @@ import {
 } from "../ipc/computer";
 import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import type { ComputerPermissionKind } from "../ipc/types";
-import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
 
 export const ComputerUseSection: React.FC = () => {
@@ -58,6 +59,7 @@ export const ComputerUseSection: React.FC = () => {
   const [shortcutDraft, setShortcutDraft] = useState(
     computerUse.emergencyStopShortcut
   );
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [requestingPerm, setRequestingPerm] =
     useState<ComputerPermissionKind | null>(null);
   const [clearingScreenshots, setClearingScreenshots] = useState(false);
@@ -182,16 +184,17 @@ export const ComputerUseSection: React.FC = () => {
     }
   };
 
-  const resolutionOptions = useMemo(
+  const resolutionSegments = useMemo(
     () =>
       COMPUTER_SCREENSHOT_DIMENSIONS.map((dim) => ({
-        value: String(dim),
+        value: dim,
         label:
           dim === 1024
-            ? t("computerResolution1024")
+            ? t("computerResolutionCompact1024")
             : dim === 1568
-              ? t("computerResolution1568")
-              : t("computerResolution1280"),
+              ? t("computerResolutionCompact1568")
+              : t("computerResolutionCompact1280"),
+        recommended: dim === 1280,
       })),
     [t]
   );
@@ -229,6 +232,13 @@ export const ComputerUseSection: React.FC = () => {
     controlStatus?.targetApp ||
     controlStatus?.targetWindowTitle ||
     t("computerDesktopFallback");
+
+  const effectiveShortcutLabel = formatComputerShortcut(
+    doctor?.emergencyStopShortcut || computerUse.emergencyStopShortcut,
+    isMac
+  );
+
+  const screenshotCount = doctor?.screenshotCount ?? 0;
 
   return (
     <div className="agents-detail-card mcp-section-card computer-section-card">
@@ -291,10 +301,10 @@ export const ComputerUseSection: React.FC = () => {
         </div>
       )}
 
-      {/* Computer Doctor Card */}
-      <div className={`browser-doctor-banner computer-doctor-card ${doctorTone}`}>
-        <div className="computer-doctor-top-row">
-          <div className="browser-doctor-top">
+      {/* Computer Doctor Card (detached from .browser-doctor-banner flex-wrap:wrap) */}
+      <div className={`computer-doctor-card ${doctorTone}`}>
+        <div className="computer-doctor-head">
+          <div className="computer-doctor-title-group">
             {doctorLoading && !doctor ? (
               <>
                 <RefreshCw size={14} className="spin" />
@@ -329,25 +339,6 @@ export const ComputerUseSection: React.FC = () => {
                     ? t("computerDoctorReady")
                     : t("computerDoctorPermissionsNeeded")}
                 </span>
-                <span
-                  className={`badge ${
-                    doctor.shortcutRegistered ? "badge-neutral" : "badge-warn"
-                  } mono`}
-                  title={`${
-                    doctor.shortcutRegistered
-                      ? t("computerShortcutRegistered")
-                      : t("computerShortcutNotRegistered")
-                  } (${doctor.emergencyStopShortcut})`}
-                >
-                  <Keyboard size={11} />
-                  <span>
-                    {formatComputerShortcut(
-                      doctor.emergencyStopShortcut ||
-                        computerUse.emergencyStopShortcut,
-                      isMac
-                    )}
-                  </span>
-                </span>
               </>
             ) : (
               <>
@@ -379,99 +370,113 @@ export const ComputerUseSection: React.FC = () => {
           </div>
         )}
 
-        {/* macOS TCC Permissions */}
+        {/* macOS TCC Permission Tiles */}
         {doctor?.supported && isMac && (
           <div className="computer-perm-grid">
             <div
-              className={`computer-perm-row ${
+              className={`computer-perm-card ${
                 doctor.screenRecordingGranted ? "is-ok" : "is-warn"
               }`}
             >
-              <div className="computer-perm-info">
+              <div className="computer-perm-card-main">
                 {doctor.screenRecordingGranted ? (
                   <CheckCircle2
-                    size={14}
-                    style={{ color: "var(--status-ok)", flexShrink: 0 }}
+                    size={15}
+                    className="computer-perm-icon is-ok"
+                    aria-hidden="true"
                   />
                 ) : (
                   <AlertTriangle
-                    size={14}
-                    style={{ color: "var(--status-warn)", flexShrink: 0 }}
+                    size={15}
+                    className="computer-perm-icon is-warn"
+                    aria-hidden="true"
                   />
                 )}
-                <span className="computer-perm-label">
-                  {t("computerPermScreenRecording")}
-                </span>
-                <span
-                  className={`badge ${
-                    doctor.screenRecordingGranted ? "badge-ok" : "badge-warn"
-                  }`}
-                >
-                  {doctor.screenRecordingGranted
-                    ? t("computerPermGranted")
-                    : t("computerPermMissing")}
-                </span>
+                <div className="computer-perm-text">
+                  <span className="computer-perm-label">
+                    {t("computerPermScreenRecording")}
+                  </span>
+                  <span className="computer-perm-desc">
+                    {t("computerPermScreenRecordingDesc")}
+                  </span>
+                </div>
               </div>
-              {!doctor.screenRecordingGranted && (
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  disabled={doctorLoading || requestingPerm !== null}
-                  onClick={() => void handleRequestPermission("screen_recording")}
-                >
-                  {t("computerPermRequest")}
-                </button>
-              )}
+              <div className="computer-perm-action">
+                {doctor.screenRecordingGranted ? (
+                  <span className="badge badge-ok">
+                    {t("computerPermGranted")}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={doctorLoading || requestingPerm !== null}
+                    onClick={() =>
+                      void handleRequestPermission("screen_recording")
+                    }
+                  >
+                    {requestingPerm === "screen_recording"
+                      ? t("computerPermRequesting")
+                      : t("computerPermRequest")}
+                  </button>
+                )}
+              </div>
             </div>
 
             <div
-              className={`computer-perm-row ${
+              className={`computer-perm-card ${
                 doctor.accessibilityGranted ? "is-ok" : "is-warn"
               }`}
             >
-              <div className="computer-perm-info">
+              <div className="computer-perm-card-main">
                 {doctor.accessibilityGranted ? (
                   <CheckCircle2
-                    size={14}
-                    style={{ color: "var(--status-ok)", flexShrink: 0 }}
+                    size={15}
+                    className="computer-perm-icon is-ok"
+                    aria-hidden="true"
                   />
                 ) : (
                   <AlertTriangle
-                    size={14}
-                    style={{ color: "var(--status-warn)", flexShrink: 0 }}
+                    size={15}
+                    className="computer-perm-icon is-warn"
+                    aria-hidden="true"
                   />
                 )}
-                <span className="computer-perm-label">
-                  {t("computerPermAccessibility")}
-                </span>
-                <span
-                  className={`badge ${
-                    doctor.accessibilityGranted ? "badge-ok" : "badge-warn"
-                  }`}
-                >
-                  {doctor.accessibilityGranted
-                    ? t("computerPermGranted")
-                    : t("computerPermMissing")}
-                </span>
+                <div className="computer-perm-text">
+                  <span className="computer-perm-label">
+                    {t("computerPermAccessibility")}
+                  </span>
+                  <span className="computer-perm-desc">
+                    {t("computerPermAccessibilityDesc")}
+                  </span>
+                </div>
               </div>
-              {!doctor.accessibilityGranted && (
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  disabled={doctorLoading || requestingPerm !== null}
-                  onClick={() => void handleRequestPermission("accessibility")}
-                >
-                  {t("computerPermRequest")}
-                </button>
-              )}
+              <div className="computer-perm-action">
+                {doctor.accessibilityGranted ? (
+                  <span className="badge badge-ok">
+                    {t("computerPermGranted")}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={doctorLoading || requestingPerm !== null}
+                    onClick={() => void handleRequestPermission("accessibility")}
+                  >
+                    {requestingPerm === "accessibility"
+                      ? t("computerPermRequesting")
+                      : t("computerPermRequest")}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}
 
-        {/* macOS Restart Hint after granting Screen Recording */}
+        {/* Subtle inline macOS restart hint */}
         {doctor?.supported && isMac && doctor.needsRestartAfterGrant && (
-          <div className="computer-restart-hint" role="status">
-            <AlertTriangle size={13.5} style={{ flexShrink: 0, marginTop: 1 }} />
+          <div className="computer-inline-hint" role="status">
+            <Info size={13} className="computer-inline-hint-icon" />
             <span>{t("computerRestartAfterGrantHint")}</span>
           </div>
         )}
@@ -490,36 +495,58 @@ export const ComputerUseSection: React.FC = () => {
           </div>
         )}
 
-        {/* Detected Displays Summary */}
+        {/* Compact Doctor Metadata Footer (Displays + Emergency Hotkey) */}
         {doctor?.supported && (
-          <div className="computer-displays-block">
-            <span className="browser-doctor-meta-key">
-              {t("computerDisplaysLabel")}
-            </span>
-            {doctor.displays.length > 0 ? (
-              <div className="computer-displays-chips">
-                {doctor.displays.map((disp) => (
-                  <span
-                    key={disp.displayId}
-                    className="computer-display-chip mono"
-                    title={`${disp.name} (${disp.x},${disp.y}) ${disp.width}×${disp.height} @${disp.scaleFactor}x`}
-                  >
-                    <Monitor size={11.5} />
-                    <span>{disp.name}</span>
-                    <span className="computer-display-dim">
-                      {disp.width}×{disp.height} @{disp.scaleFactor}x
-                    </span>
-                    {disp.isPrimary && (
-                      <span className="badge badge-accent">
-                        {t("computerDisplayPrimary")}
+          <div className="computer-doctor-footer">
+            <div className="computer-doctor-meta-group">
+              <span className="computer-meta-label">
+                {t("computerDisplaysLabel")}
+              </span>
+              {doctor.displays.length > 0 ? (
+                <div className="computer-displays-chips">
+                  {doctor.displays.map((disp) => (
+                    <span
+                      key={disp.displayId}
+                      className="computer-display-chip"
+                      title={`${disp.name} (${disp.x},${disp.y}) ${disp.width}×${disp.height} @${disp.scaleFactor}x`}
+                    >
+                      <Monitor size={11.5} className="computer-display-icon" />
+                      <span className="computer-display-name">{disp.name}</span>
+                      <span className="computer-display-dim mono">
+                        {disp.width}×{disp.height} @{disp.scaleFactor}x
                       </span>
-                    )}
-                  </span>
-                ))}
-              </div>
-            ) : (
-              <span className="field-hint">{t("computerNoDisplays")}</span>
-            )}
+                      {disp.isPrimary && (
+                        <span className="badge badge-accent">
+                          {t("computerDisplayPrimary")}
+                        </span>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <span className="field-hint">{t("computerNoDisplays")}</span>
+              )}
+            </div>
+
+            <div
+              className="computer-hotkey-status"
+              title={`${
+                doctor.shortcutRegistered
+                  ? t("computerShortcutRegistered")
+                  : t("computerShortcutNotRegistered")
+              } (${doctor.emergencyStopShortcut || computerUse.emergencyStopShortcut})`}
+            >
+              <span
+                className={`computer-hotkey-dot ${
+                  doctor.shortcutRegistered ? "is-ok" : "is-warn"
+                }`}
+                aria-hidden="true"
+              />
+              <span className="computer-meta-label">
+                {t("computerHotkeyMetaLabel")}
+              </span>
+              <kbd className="kbd computer-kbd">{effectiveShortcutLabel}</kbd>
+            </div>
           </div>
         )}
 
@@ -528,205 +555,298 @@ export const ComputerUseSection: React.FC = () => {
         )}
       </div>
 
-      {/* Controls Grid */}
-      <div className="computer-controls-body">
-        {/* Screenshot Max Resolution */}
-        <div className="computer-control-row">
-          <div className="computer-control-copy">
-            <span className="field-label">{t("computerResolutionLabel")}</span>
-            <span className="field-hint">{t("computerResolutionHint")}</span>
-          </div>
-          <div className="computer-control-input">
-            <Select
-              value={String(computerUse.maxScreenshotDimension)}
-              options={resolutionOptions}
-              ariaLabel={t("computerResolutionLabel")}
-              onChange={(val) => {
-                const dim = Number(val);
-                if (Number.isFinite(dim)) {
-                  void updateComputerUse(
-                    { maxScreenshotDimension: dim },
-                    "computerSettingsSavedToast"
-                  );
-                }
-              }}
-            />
-          </div>
-        </div>
-
-        <div className="browser-advanced-divider" />
-
-        {/* Allow Terminal Apps Toggle + Sandbox Escape Warning */}
-        <div className="computer-terminal-block">
-          <Switch
-            checked={computerUse.allowTerminalApps}
-            onChange={(checked) =>
-              void updateComputerUse(
-                { allowTerminalApps: checked },
-                "computerSettingsSavedToast"
-              )
-            }
-            label={t("computerAllowTerminalLabel")}
-            description={t("computerAllowTerminalDesc")}
-          />
-          <div
-            className={`computer-security-note${
-              computerUse.allowTerminalApps ? " is-danger" : ""
-            }`}
-          >
-            <ShieldAlert size={14} style={{ flexShrink: 0, marginTop: 1 }} />
-            <span>{t("computerAllowTerminalWarning")}</span>
-          </div>
-        </div>
-
-        <div className="browser-advanced-divider" />
-
-        {/* Custom Blocked Apps */}
-        <form
-          className="field-group"
-          onSubmit={(ev) => void handleSaveBlockedApps(ev)}
-        >
-          <div className="computer-field-head">
-            <label className="field-label" htmlFor="computer-blocked-apps">
-              {t("computerBlockedAppsLabel")}
-            </label>
-            {blockedAppsDirty && (
-              <button type="submit" className="btn btn-primary btn-xs">
-                <Save size={11.5} />
-                <span>{t("computerSaveControls")}</span>
-              </button>
-            )}
-          </div>
-          <textarea
-            id="computer-blocked-apps"
-            rows={2}
-            className="textarea mono"
-            value={blockedAppsDraft}
-            onChange={(ev) => setBlockedAppsDraft(ev.target.value)}
-            placeholder={t("computerBlockedAppsPlaceholder")}
-          />
-          <div className="field-hint">{t("computerBlockedAppsHint")}</div>
-        </form>
-
-        <div className="browser-advanced-divider" />
-
-        {/* Emergency Stop Shortcut */}
-        <form
-          className="field-group"
-          onSubmit={(ev) => void handleSaveShortcut(ev)}
-        >
-          <div className="computer-field-head">
-            <label className="field-label" htmlFor="computer-emergency-shortcut">
-              {t("computerEmergencyShortcutLabel")}
-            </label>
-            <span className="badge badge-neutral mono">
-              {formatComputerShortcut(
-                shortcutDraft.trim() || defaultShortcut,
-                isMac
-              )}
-            </span>
-          </div>
-
-          <div className="computer-shortcut-input-row">
-            <input
-              id="computer-emergency-shortcut"
-              type="text"
-              className="input mono"
-              value={shortcutDraft}
-              onChange={(ev) => setShortcutDraft(ev.target.value)}
-              placeholder={defaultShortcut}
-            />
-            <button
-              type="submit"
-              className="btn btn-primary btn-sm"
-              disabled={!shortcutDirty}
-            >
-              <Save size={12} />
-              <span>{t("computerSaveControls")}</span>
-            </button>
-            {computerUse.emergencyStopShortcut !== defaultShortcut && (
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => void handleApplyShortcutPreset(defaultShortcut)}
+      {/* Core Quick Preferences (compact, high-signal, shown cleanly when enabled) */}
+      {computerUse.enabled && (
+        <>
+          <div className="computer-quick-panel">
+            {/* Screenshot Max Resolution Segmented Control */}
+            <div className="computer-setting-row">
+              <div className="computer-setting-copy">
+                <span className="field-label">
+                  {t("computerResolutionLabel")}
+                </span>
+                <span className="field-hint">
+                  {t("computerResolutionHint")}
+                </span>
+              </div>
+              <div
+                className="computer-segmented"
+                role="radiogroup"
+                aria-label={t("computerResolutionLabel")}
               >
-                <RotateCcw size={12} />
-                <span>{t("computerResetShortcut")}</span>
-              </button>
-            )}
+                {resolutionSegments.map((seg) => {
+                  const selected =
+                    computerUse.maxScreenshotDimension === seg.value;
+                  return (
+                    <button
+                      key={seg.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      className={`computer-seg-btn${
+                        selected ? " is-selected" : ""
+                      }`}
+                      onClick={() =>
+                        void updateComputerUse(
+                          { maxScreenshotDimension: seg.value },
+                          "computerSettingsSavedToast"
+                        )
+                      }
+                    >
+                      <span className="mono">{seg.label}</span>
+                      {seg.recommended && (
+                        <span className="computer-seg-rec">
+                          {t("computerResolutionRecTag")}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="browser-advanced-divider" />
+
+            {/* Emergency Stop Quick Presets */}
+            <div className="computer-setting-row">
+              <div className="computer-setting-copy">
+                <span className="field-label">
+                  {t("computerEmergencyShortcutLabel")}
+                </span>
+                <span className="field-hint">
+                  {t("computerEmergencyShortcutHint")}
+                </span>
+              </div>
+              <div className="computer-preset-group">
+                {shortcutPresets.map((preset) => {
+                  const selected =
+                    computerUse.emergencyStopShortcut.toLowerCase() ===
+                    preset.toLowerCase();
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      className={`computer-preset-chip${
+                        selected ? " is-selected" : ""
+                      }`}
+                      onClick={() => void handleApplyShortcutPreset(preset)}
+                    >
+                      {formatComputerShortcut(preset, isMac)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
 
-          <div className="computer-shortcut-presets">
-            <span className="field-hint">{t("computerShortcutPresets")}:</span>
-            {shortcutPresets.map((preset) => {
-              const selected =
-                computerUse.emergencyStopShortcut.toLowerCase() ===
-                preset.toLowerCase();
-              return (
-                <button
-                  key={preset}
-                  type="button"
-                  className={`computer-preset-chip mono${
-                    selected ? " is-selected" : ""
-                  }`}
-                  onClick={() => void handleApplyShortcutPreset(preset)}
-                >
-                  {formatComputerShortcut(preset, isMac)}
-                </button>
-              );
-            })}
-          </div>
-          <div className="field-hint">{t("computerEmergencyShortcutHint")}</div>
-        </form>
-
-        <div className="browser-advanced-divider" />
-
-        {/* Screenshot Cache Summary & Clear Button */}
-        <div className="computer-cache-row">
-          <div className="computer-control-copy">
-            <div className="computer-cache-title-row">
-              <span className="field-label">
-                {t("computerScreenshotCacheLabel")}
+          {/* Collapsible Safety Guardrails & Cache Management (matches Browser-Use progressive disclosure) */}
+          <div className="browser-advanced-section">
+            <button
+              type="button"
+              className="browser-advanced-toggle computer-advanced-toggle"
+              aria-expanded={advancedOpen}
+              onClick={() => setAdvancedOpen((open) => !open)}
+            >
+              {advancedOpen ? (
+                <ChevronDown size={14} />
+              ) : (
+                <ChevronRight size={14} />
+              )}
+              <span>{t("computerAdvancedToggle")}</span>
+              <span
+                className={`badge ${
+                  computerUse.allowTerminalApps
+                    ? "badge-danger"
+                    : "badge-neutral"
+                }`}
+              >
+                {computerUse.allowTerminalApps
+                  ? t("computerTerminalAllowedBadge")
+                  : t("computerTerminalBlockedBadge")}
               </span>
+              {computerUse.customBlockedApps.length > 0 && (
+                <span className="badge badge-info">
+                  {t("computerCustomBlockedCountBadge", {
+                    count: computerUse.customBlockedApps.length,
+                  })}
+                </span>
+              )}
               <span className="badge badge-neutral mono">
                 {t("computerScreenshotCacheStats", {
-                  count: doctor?.screenshotCount ?? 0,
+                  count: screenshotCount,
                   size: formatByteSize(doctor?.screenshotBytes ?? 0),
                 })}
               </span>
-            </div>
-            <span className="field-hint">
-              {t("computerScreenshotCacheHint", {
-                dir: doctor?.screenshotsDir ?? "~/.ollie/computer/screenshots",
-              })}
-            </span>
-          </div>
-
-          <div className="computer-cache-actions">
-            {doctor?.screenshotsDir && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => void handleOpenScreenshotsDir()}
-              >
-                <FolderOpen size={12.5} />
-                <span>{t("computerOpenScreenshotsDir")}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={
-                clearingScreenshots || (doctor?.screenshotCount ?? 0) === 0
-              }
-              onClick={() => void handleClearScreenshots()}
-            >
-              <Trash2 size={12.5} />
-              <span>{t("computerClearScreenshots")}</span>
             </button>
+
+            {advancedOpen && (
+              <div className="browser-advanced-body computer-advanced-body">
+                {/* Allow Terminal Apps Toggle */}
+                <div className="computer-terminal-block">
+                  <Switch
+                    checked={computerUse.allowTerminalApps}
+                    onChange={(checked) =>
+                      void updateComputerUse(
+                        { allowTerminalApps: checked },
+                        "computerSettingsSavedToast"
+                      )
+                    }
+                    label={t("computerAllowTerminalLabel")}
+                    description={t("computerAllowTerminalDesc")}
+                  />
+                  {computerUse.allowTerminalApps && (
+                    <div
+                      className="computer-security-note is-danger"
+                      role="alert"
+                    >
+                      <ShieldAlert
+                        size={14}
+                        style={{ flexShrink: 0, marginTop: 1 }}
+                      />
+                      <span>{t("computerAllowTerminalWarning")}</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="browser-advanced-divider" />
+
+                {/* Custom Blocked Apps */}
+                <form
+                  className="field-group"
+                  onSubmit={(ev) => void handleSaveBlockedApps(ev)}
+                >
+                  <div className="computer-field-head">
+                    <label
+                      className="field-label"
+                      htmlFor="computer-blocked-apps"
+                    >
+                      {t("computerBlockedAppsLabel")}
+                    </label>
+                    {blockedAppsDirty && (
+                      <button type="submit" className="btn btn-primary btn-xs">
+                        <Save size={11.5} />
+                        <span>{t("computerSaveControls")}</span>
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    id="computer-blocked-apps"
+                    rows={2}
+                    className="textarea mono"
+                    value={blockedAppsDraft}
+                    onChange={(ev) => setBlockedAppsDraft(ev.target.value)}
+                    placeholder={t("computerBlockedAppsPlaceholder")}
+                  />
+                  <div className="field-hint">
+                    {t("computerBlockedAppsHint")}
+                  </div>
+                </form>
+
+                <div className="browser-advanced-divider" />
+
+                {/* Custom Emergency Stop Shortcut Expression */}
+                <form
+                  className="field-group"
+                  onSubmit={(ev) => void handleSaveShortcut(ev)}
+                >
+                  <div className="computer-field-head">
+                    <label
+                      className="field-label"
+                      htmlFor="computer-emergency-shortcut"
+                    >
+                      {t("computerEmergencyShortcutCustomLabel")}
+                    </label>
+                    <kbd className="kbd computer-kbd">
+                      {formatComputerShortcut(
+                        shortcutDraft.trim() || defaultShortcut,
+                        isMac
+                      )}
+                    </kbd>
+                  </div>
+                  <div className="computer-shortcut-input-row">
+                    <input
+                      id="computer-emergency-shortcut"
+                      type="text"
+                      className="input mono"
+                      value={shortcutDraft}
+                      onChange={(ev) => setShortcutDraft(ev.target.value)}
+                      placeholder={defaultShortcut}
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-primary btn-sm"
+                      disabled={!shortcutDirty}
+                    >
+                      <Save size={12} />
+                      <span>{t("computerSaveControls")}</span>
+                    </button>
+                    {computerUse.emergencyStopShortcut !== defaultShortcut && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        onClick={() =>
+                          void handleApplyShortcutPreset(defaultShortcut)
+                        }
+                      >
+                        <RotateCcw size={12} />
+                        <span>{t("computerResetShortcut")}</span>
+                      </button>
+                    )}
+                  </div>
+                </form>
+
+                <div className="browser-advanced-divider" />
+
+                {/* Screenshot Cache Management */}
+                <div className="computer-cache-row">
+                  <div className="computer-setting-copy">
+                    <div className="computer-cache-title-row">
+                      <span className="field-label">
+                        {t("computerScreenshotCacheLabel")}
+                      </span>
+                      <span className="badge badge-neutral mono">
+                        {t("computerScreenshotCacheStats", {
+                          count: screenshotCount,
+                          size: formatByteSize(doctor?.screenshotBytes ?? 0),
+                        })}
+                      </span>
+                    </div>
+                    <span className="field-hint">
+                      {t("computerScreenshotCacheHint", {
+                        dir:
+                          doctor?.screenshotsDir ??
+                          "~/.ollie/computer/screenshots",
+                      })}
+                    </span>
+                  </div>
+
+                  <div className="computer-cache-actions">
+                    {doctor?.screenshotsDir && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void handleOpenScreenshotsDir()}
+                      >
+                        <FolderOpen size={12.5} />
+                        <span>{t("computerOpenScreenshotsDir")}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={clearingScreenshots || screenshotCount === 0}
+                      onClick={() => void handleClearScreenshots()}
+                    >
+                      <Trash2 size={12.5} />
+                      <span>{t("computerClearScreenshots")}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
-        </div>
-      </div>
+        </>
+      )}
     </div>
   );
 };
