@@ -246,6 +246,7 @@ export interface SendMessageInput {
   executionMode?: AgentExecutionMode;
   attachments?: AttachmentRef[];
   autoReview?: boolean;
+  editFromSeq?: number | null;
 }
 
 export type RiskLevel = "low" | "medium" | "high";

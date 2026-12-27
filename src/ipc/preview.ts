@@ -1756,7 +1756,20 @@ export const previewBackend = {
     if (activeStreams.has(thread.threadId) || queuedReviews.has(thread.threadId)) {
       throw new Error("Thread is busy");
     }
-    const existing = db.turnsByThread[thread.threadId] ?? [];
+    let existing = db.turnsByThread[thread.threadId] ?? [];
+    let editTarget: TurnRecord | undefined;
+    if (input.editFromSeq != null) {
+      if (input.editFromSeq < 1) {
+        throw new Error("Invalid turn sequence to re-edit");
+      }
+      editTarget = existing.find((t) => t.seq === input.editFromSeq);
+      if (!editTarget) {
+        throw new Error(`turn #${input.editFromSeq} not found`);
+      }
+      if (editTarget.reviewOfSeq != null) {
+        throw new Error("Cannot re-edit a peer review turn");
+      }
+    }
     const remote = previewSsh(thread);
     if (remote) {
       if (!sshConnections.has(remote.identity)) throw new Error("SSH disconnected");
@@ -1767,16 +1780,27 @@ export const previewBackend = {
       thread.worktreePath = "/home/lin/.ollie/worktrees/" + thread.threadId;
       thread.worktreeBranch = "ollie/" + thread.threadId;
     }
-    const nextSeq = existing.length + 1;
+    if (editTarget) {
+      existing = existing.filter((t) => t.seq < editTarget!.seq);
+      db.turnsByThread[thread.threadId] = existing;
+      thread.historyEpoch += 1;
+      thread.nativeSessionId = null;
+      thread.nativeSessionAgentId = null;
+      thread.totalInputTokens = existing.reduce((sum, t) => sum + (t.usage?.inputTokens ?? 0), 0);
+      thread.totalOutputTokens = existing.reduce((sum, t) => sum + (t.usage?.outputTokens ?? 0), 0);
+    }
+    const nextSeq = editTarget ? editTarget.seq : existing.length + 1;
     const agentId = input.agentId ?? thread.activeAgentId;
     const contextMode = !source && thread.nativeSessionId && thread.nativeSessionAgentId === agentId
       ? "native_resume" : "replay_folded";
 
     const isDirect = thread.projectId === null;
     if (
-      thread.title === "New Thread" ||
-      thread.title === "New Chat" ||
-      thread.title === "新对话"
+      nextSeq === 1 &&
+      (thread.title === "New Thread" ||
+        thread.title === "New Chat" ||
+        thread.title === "新对话" ||
+        (editTarget && thread.title === editTarget.prompt.slice(0, 48)))
     ) {
       thread.title = input.prompt.slice(0, 48);
     }

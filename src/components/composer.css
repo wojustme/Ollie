@@ -61,11 +61,37 @@
   color: var(--accent);
   font-weight: 550;
 }
+.composer-box.is-reediting {
+  border-color: var(--accent-border, var(--accent));
+}
 .composer-box .collaboration-note {
   flex: none;
   max-height: 11vh;
   overflow-y: auto;
   padding-inline: 7px;
+}
+.composer-box .reedit-banner {
+  align-items: center;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--ink-primary);
+}
+.composer-box .reedit-banner > svg {
+  margin-top: 0;
+}
+.reedit-banner-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+}
+.reedit-banner-close {
+  flex: none;
+  margin-left: auto;
+  width: 22px;
+  height: 22px;
 }
 
 .composer-textarea {

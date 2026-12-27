@@ -650,11 +650,14 @@ for raw in sys.stdin:
     .unwrap();
     assert_eq!(out1.status, TurnOutcomeStatus::Completed);
 
-    // Turn 2: same MCP config -> reuses warm Claude process
+    // Turn 2: same MCP config and native session -> reuses warm Claude process
+    let mut req2 = req1.clone();
+    req2.turn_id = "t2".to_string();
+    req2.native_session_id = out1.native_session_id.clone();
     let out2 = tokio::time::timeout(
         Duration::from_secs(8),
         runtime.run_turn(
-            req1.clone(),
+            req2,
             mpsc::channel(64).0,
             Arc::new(FailClosedPermissionGate),
             Arc::new(CancelQuestionGate),
@@ -667,6 +670,8 @@ for raw in sys.stdin:
 
     // Turn 3: changed MCP config -> spawns fresh Claude process with updated --mcp-config
     let mut req3 = req1;
+    req3.turn_id = "t3".to_string();
+    req3.native_session_id = out2.native_session_id.clone();
     req3.mcp_servers
         .push(sample_server("ext_db", "/usr/bin/mcp-db", &[], &[]));
     let out3 = tokio::time::timeout(

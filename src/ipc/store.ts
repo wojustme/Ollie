@@ -704,13 +704,36 @@ export function handleEngineEvent(event: EngineEvent) {
       break;
     }
 
-    case "turn_started":
+    case "turn_started": {
+      for (const [turnId, delta] of pendingDeltas.entries()) {
+        if (delta.threadId === event.turn.threadId && turnId !== event.turn.turnId) {
+          pendingDeltas.delete(turnId);
+        }
+      }
+      const prevCached = state.turnsByThread[event.turn.threadId];
+      const truncated = !!prevCached?.some(
+        (t) => t.seq >= event.turn.seq && t.turnId !== event.turn.turnId
+      );
+      if (truncated) {
+        pageRequests.delete(event.turn.threadId);
+        diffRequests.delete(event.turn.threadId);
+      }
+      const activeReEdit = composerDrafts.forThread(event.turn.threadId).read().reEdit;
+      if (activeReEdit && activeReEdit.turnSeq >= event.turn.seq) {
+        composerDrafts.forThread(event.turn.threadId).clearReEdit();
+      }
       setState((prev) => {
         const { threadId, reviewOfSeq } = event.turn;
         const job = prev.preparingThreads[threadId];
         const reviewStarted = job?.kind === "review" && job.turnSeq === reviewOfSeq;
-        const existing = prev.turnsByThread[event.turn.threadId] ?? [];
+        const existing = (prev.turnsByThread[threadId] ?? []).filter(
+          (t) => t.seq < event.turn.seq || t.turnId === event.turn.turnId
+        );
         const updated = upsertById(existing, event.turn, (t) => t.turnId, false);
+        const clearStaleDiffSeq =
+          prev.activeThreadId === threadId &&
+          prev.diffTurnSeq !== null &&
+          prev.diffTurnSeq >= event.turn.seq;
         return {
           ...prev,
           preparingThreads: reviewStarted
@@ -719,15 +742,17 @@ export function handleEngineEvent(event: EngineEvent) {
           scrollToTurnSeq: reviewStarted && prev.activeThreadId === threadId
             ? event.turn.seq
             : prev.scrollToTurnSeq,
+          diffTurnSeq: clearStaleDiffSeq ? null : prev.diffTurnSeq,
           turnsByThread: {
             ...prev.turnsByThread,
-            [event.turn.threadId]: updated.length > 4 * PAGE_SIZE
+            [threadId]: updated.length > 4 * PAGE_SIZE
               ? updated.slice(-3 * PAGE_SIZE)
               : updated,
           },
         };
       });
       break;
+    }
 
     case "turn_metadata_updated":
       setState((prev) => {
@@ -1890,6 +1915,11 @@ export const storeActions = {
   async revertToTurn(threadId: string, turnSeq: number) {
     try {
       await cmd.revertThreadToTurn(threadId, turnSeq);
+      const threadDraft = composerDrafts.forThread(threadId);
+      const activeReEdit = threadDraft.read().reEdit;
+      if (activeReEdit && activeReEdit.turnSeq > turnSeq) {
+        threadDraft.cancelReEdit();
+      }
       setState((prev) => ({
         ...prev,
         turnsByThread: {

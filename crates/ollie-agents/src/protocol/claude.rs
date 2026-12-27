@@ -336,6 +336,7 @@ fn trim_utf8_tail(buf: &mut String, max_bytes: usize) {
 
 struct WarmClaudeState {
     signature: String,
+    session_id: Option<String>,
     resolved_model: Option<String>,
     active_turn_tx: Option<mpsc::Sender<String>>,
     last_used: Instant,
@@ -359,6 +360,7 @@ impl WarmClaudeProcess {
         cwd: &Path,
         env: &BTreeMap<String, String>,
         signature: String,
+        session_id: Option<String>,
     ) -> Result<Arc<Self>, AgentError> {
         let mut child = spawn_agent_process(binary, args, cwd, env)?;
         let stdin = child
@@ -378,6 +380,7 @@ impl WarmClaudeProcess {
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let state = Arc::new(Mutex::new(WarmClaudeState {
             signature,
+            session_id,
             resolved_model: None,
             active_turn_tx: None,
             last_used: Instant::now(),
@@ -420,10 +423,6 @@ impl WarmClaudeProcess {
             child: tokio::sync::Mutex::new(child),
             tasks: Mutex::new(vec![writer_handle, stderr_handle, reader_handle]),
         }))
-    }
-
-    fn is_alive(&self) -> bool {
-        !self.state.lock().closed
     }
 
     async fn send_frame(&self, frame: &Value) -> Result<(), AgentError> {
@@ -470,11 +469,12 @@ impl ClaudeWarmPool {
         }
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn acquire(
         &self,
         key: &str,
         signature: &str,
+        native_id: Option<&str>,
         binary: &str,
         args: &[String],
         cwd: &Path,
@@ -482,12 +482,27 @@ impl ClaudeWarmPool {
     ) -> Result<(Arc<WarmClaudeProcess>, Option<Arc<WarmClaudeProcess>>), AgentError> {
         let mut guard = self.procs.lock();
         if let Some(existing) = guard.get(key) {
-            if existing.is_alive() && existing.state.lock().signature == signature {
+            let st = existing.state.lock();
+            // A replay, fork, revert, or re-edit clears native_id. Never reuse an
+            // older process whose in-memory session still holds discarded turns.
+            if !st.closed
+                && !st.busy
+                && st.signature == signature
+                && native_id.is_some()
+                && st.session_id.as_deref() == native_id
+            {
                 return Ok((existing.clone(), None));
             }
         }
         let old = guard.remove(key);
-        let fresh = WarmClaudeProcess::spawn(binary, args, cwd, env, signature.to_string())?;
+        let fresh = WarmClaudeProcess::spawn(
+            binary,
+            args,
+            cwd,
+            env,
+            signature.to_string(),
+            native_id.map(str::to_string),
+        )?;
         guard.insert(key.to_string(), fresh.clone());
         Ok((fresh, old))
     }
@@ -729,17 +744,17 @@ pub async fn run_claude_turn(
     let signature = build_claude_process_signature(request, &env_hash);
     let pool_key = format!("{}::{}", request.thread_id, manifest.id);
 
-    let args = build_claude_spawn_args(
-        &manifest.command,
-        request.native_session_id.as_deref(),
-        request,
-        true,
-    );
-    // A mode change starts a fresh process with --resume. A hot change could
-    // be rejected while the previous policy still handles the next prompt.
+    let native_id = request
+        .native_session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    let args = build_claude_spawn_args(&manifest.command, native_id, request, true);
+    // A mode change or cleared session ID starts a fresh process so discarded
+    // history or an old permission policy can never leak into the next turn.
     let (proc, old_proc) = pool.acquire(
         &pool_key,
         &signature,
+        native_id,
         binary,
         &args,
         &request.workspace_root,
@@ -854,6 +869,7 @@ pub async fn run_claude_turn(
                         for ev in events {
                             match ev {
                                 ParsedProtocolEvent::SessionReady { session_ref } => {
+                                    proc.state.lock().session_id = Some(session_ref.clone());
                                     acc.native_session_id = Some(session_ref.clone());
                                     emit_event(
                                         event_tx,
@@ -1046,6 +1062,7 @@ pub async fn run_claude_turn(
                                     usage,
                                 } => {
                                     if let Some(sid) = session_ref {
+                                        proc.state.lock().session_id = Some(sid.clone());
                                         if acc.native_session_id.is_none() {
                                             acc.native_session_id = Some(sid.clone());
                                             emit_event(

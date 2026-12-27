@@ -422,6 +422,10 @@ pub struct SendMessageInput {
     pub execution_mode: Option<AgentExecutionMode>,
     #[serde(default)]
     pub attachments: Vec<AttachmentRef>,
+    /// When set, discard this 1-based turn and all subsequent turns (and their
+    /// conversation context) before running the new message in place at this `seq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_from_seq: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

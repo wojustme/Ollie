@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
@@ -550,6 +550,7 @@ interface TurnViewProps {
   allowDiff: boolean;
   canFork: boolean;
   canRevert: boolean;
+  reEditState: "editing" | "will-discard" | null;
   customAgents: CustomAgentConfig[];
   doctorItems: AgentDoctorItem[];
   discoveredModels: Record<string, AgentModelDescriptor[]>;
@@ -570,6 +571,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     allowDiff,
     canFork,
     canRevert,
+    reEditState,
     customAgents,
     doctorItems,
     discoveredModels,
@@ -657,16 +659,9 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     }, [turn.assistantText]);
 
     const handleReEdit = useCallback(() => {
-      if (busy || isRunning || !turn.prompt) return;
+      if (busy || isRunning || (!turn.prompt && turn.attachments.length === 0)) return;
       const threadDraft = composerDrafts.forThread(turn.threadId);
-      const prevPrompt = threadDraft.read().prompt;
-      threadDraft.setPrompt(turn.prompt);
-      if (prevPrompt.trim() && prevPrompt !== turn.prompt) {
-        pushToast(t("reEditOverwroteDraft"), "info", {
-          label: t("undo"),
-          onClick: () => threadDraft.setPrompt(prevPrompt),
-        });
-      }
+      threadDraft.beginReEdit(turn.seq, turn.prompt, turn.attachments);
       const focusComposer = () => {
         const editor = document.querySelector<HTMLElement>(".composer-textarea");
         if (!editor || editor.hidden) return;
@@ -718,7 +713,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
           focusComposer();
         }
       });
-    }, [busy, isRunning, t, turn.prompt, turn.threadId]);
+    }, [busy, isRunning, turn.attachments, turn.prompt, turn.seq, turn.threadId]);
 
     const timestampText = formatTurnTimestamp(turn.startedAt);
     const hasValidStart = Boolean(turn.startedAt) && !Number.isNaN(Date.parse(turn.startedAt));
@@ -812,8 +807,15 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
         ? t("toolOperationsSingle")
         : t("toolOperationsCount", { count: turn.toolCalls.length });
 
+    const turnBlockClass =
+      reEditState === "editing"
+        ? "turn-block is-reediting"
+        : reEditState === "will-discard"
+          ? "turn-block is-reedit-discarded"
+          : "turn-block";
+
     return (
-      <article className="turn-block" data-turn-seq={turn.seq}>
+      <article className={turnBlockClass} data-turn-seq={turn.seq}>
         {/* User Prompt Bubble */}
         <div className="user-bubble-wrap">
           <AttachmentList files={turn.attachments} agentId={turn.agentId} />
@@ -850,12 +852,13 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                   </button>
                   <button
                     type="button"
-                    className="user-bubble-action"
+                    className={`user-bubble-action${reEditState === "editing" ? " is-active" : ""}`}
+                    aria-pressed={reEditState === "editing"}
                     disabled={busy || isRunning}
                     onClick={handleReEdit}
                   >
                     <Pencil size={12} />
-                    <span>{t("reEdit")}</span>
+                    <span>{reEditState === "editing" ? t("reEditEditingBadge") : t("reEdit")}</span>
                   </button>
                 </div>
               </>
@@ -1529,6 +1532,19 @@ export const ConversationPane: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [modalOpen, threadApprovals, project?.ssh]);
 
+  const activeDraft = useMemo(
+    () => (activeThreadId ? composerDrafts.forThread(activeThreadId) : null),
+    [activeThreadId]
+  );
+  const reEditSeq = useSyncExternalStore(
+    useCallback(
+      (listener) => (activeDraft ? activeDraft.subscribe(listener) : () => {}),
+      [activeDraft]
+    ),
+    useCallback(() => activeDraft?.read().reEdit?.turnSeq ?? null, [activeDraft]),
+    () => null
+  );
+
   // Switching a CLI or model should not re-render the two virtualized lists
   // or re-run their scroll effects. No thread settings affect history here.
   const busy = preparing || isTurnRunning;
@@ -1567,6 +1583,14 @@ export const ConversationPane: React.FC = () => {
           threadActiveAgentId === turn.agentId
             ? threadActiveModelId
             : null;
+        const reEditState =
+          reEditSeq == null
+            ? null
+            : turn.seq === reEditSeq
+              ? "editing"
+              : turn.seq > reEditSeq
+                ? "will-discard"
+                : null;
         return (
           <TurnView
             key={turn.turnId}
@@ -1575,6 +1599,7 @@ export const ConversationPane: React.FC = () => {
             busy={busy}
             allowDiff={allowDiff}
             {...historyActions(turn, turns, project, worktreePath)}
+            reEditState={reEditState}
             customAgents={customAgents}
             doctorItems={doctorItems}
             discoveredModels={discoveredModels}
@@ -1592,7 +1617,7 @@ export const ConversationPane: React.FC = () => {
     />
   ) : null, [
     activeThreadId, turns, scrollToTurnSeq, scrollBottomSignal, busy, allowDiff, project, worktreePath,
-    customAgents, doctorItems, discoveredModels, agentOverrides, threadActiveAgentId, threadActiveModelId,
+    reEditSeq, customAgents, doctorItems, discoveredModels, agentOverrides, threadActiveAgentId, threadActiveModelId,
     handleFork, handleRevert, handleViewDiff, handleRetry, handleOpenFile, historyFooter,
   ]);
 

@@ -2,10 +2,17 @@ import type { AttachmentRef } from "./types";
 
 type Operation = "stage" | "send" | "steer";
 
+export interface ReEditTarget {
+  turnSeq: number;
+  previousPrompt: string;
+  previousAttachments: AttachmentRef[];
+}
+
 interface Draft {
   prompt: string;
   revision: number;
   attachments: AttachmentRef[];
+  reEdit?: ReEditTarget;
   pending?: { kind: Operation };
 }
 
@@ -54,10 +61,11 @@ export function createDraftCache(
         let total = 0;
         let count = 0;
         for (const [id, draft] of [...entries].reverse()) {
-          if (!draft.prompt) continue;
-          if (count >= maxDrafts || total + draft.prompt.length > 256 * 1024) break;
-          serialized[id] = draft.prompt;
-          total += draft.prompt.length;
+          const persistedPrompt = draft.reEdit ? draft.reEdit.previousPrompt : draft.prompt;
+          if (!persistedPrompt) continue;
+          if (count >= maxDrafts || total + persistedPrompt.length > 256 * 1024) break;
+          serialized[id] = persistedPrompt;
+          total += persistedPrompt.length;
           count++;
         }
         if (count === 0) storage.removeItem(storageKey);
@@ -85,7 +93,7 @@ export function createDraftCache(
 
   function write(id: string, next: Draft) {
     entries.delete(id);
-    if (next.prompt || next.attachments.length || next.pending) entries.set(id, next);
+    if (next.prompt || next.attachments.length || next.reEdit || next.pending) entries.set(id, next);
     const active = listeners.get(id);
     if (active) active.forEach((listener) => listener());
     else trim();
@@ -121,6 +129,39 @@ export function createDraftCache(
         const draft = read();
         if (!draft.pending) write(id, { ...draft, attachments: draft.attachments.filter((f) => f !== file) });
       },
+      beginReEdit(turnSeq: number, prompt: string, attachments: AttachmentRef[] = []) {
+        const draft = read();
+        if (draft.pending) return;
+        if (draft.reEdit?.turnSeq === turnSeq) return;
+        const previousPrompt = draft.reEdit ? draft.reEdit.previousPrompt : draft.prompt;
+        const previousAttachments = draft.reEdit
+          ? draft.reEdit.previousAttachments
+          : draft.attachments;
+        write(id, {
+          ...draft,
+          prompt,
+          attachments: [...attachments],
+          revision: draft.revision + 1,
+          reEdit: { turnSeq, previousPrompt, previousAttachments },
+        });
+      },
+      cancelReEdit() {
+        const draft = read();
+        if (draft.pending || !draft.reEdit) return;
+        const { previousPrompt, previousAttachments } = draft.reEdit;
+        write(id, {
+          ...draft,
+          prompt: previousPrompt,
+          attachments: previousAttachments,
+          revision: draft.revision + 1,
+          reEdit: undefined,
+        });
+      },
+      clearReEdit() {
+        const draft = read();
+        if (draft.pending || !draft.reEdit) return;
+        write(id, { ...draft, reEdit: undefined });
+      },
       // Bind completion to the exact snapshot shown at invocation. An old
       // picker or IPC acknowledgement cannot resurrect a deleted draft.
       begin(snapshot: Draft, kind: Operation) {
@@ -133,7 +174,10 @@ export function createDraftCache(
           const next = { ...current, pending: undefined };
           if (accepted) {
             if (kind === "stage") next.attachments = [...current.attachments, ...added];
-            if (kind === "send") next.attachments = [];
+            if (kind === "send") {
+              next.attachments = [];
+              next.reEdit = undefined;
+            }
             if (kind !== "stage" && current.revision === snapshot.revision) next.prompt = "";
           }
           write(id, next);

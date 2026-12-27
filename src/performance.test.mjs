@@ -2255,3 +2255,143 @@ test("Computer-Use store & preview backend handle Doctor, permissions, windows d
     await storeActions.updateSettings(origSettings);
   }
 });
+
+test("re-edit draft lifecycle and in-place turn truncation discard subsequent context", async () => {
+  // 1. Draft cache re-edit state machine
+  const drafts = createDraftCache();
+  const threadDraft = drafts.forThread("thread_reedit_unit");
+  const attOriginal = {
+    attachmentId: "att_orig",
+    name: "orig.txt",
+    mimeType: "text/plain",
+    path: "/tmp/orig.txt",
+    sizeBytes: 12,
+  };
+  const attTurn2 = {
+    attachmentId: "att_t2",
+    name: "t2.png",
+    mimeType: "image/png",
+    path: "/tmp/t2.png",
+    sizeBytes: 120,
+  };
+
+  threadDraft.setPrompt("unsent draft");
+  const stageOrig = threadDraft.begin(threadDraft.read(), "stage");
+  stageOrig?.(true, [attOriginal]);
+  assert.equal(threadDraft.read().prompt, "unsent draft");
+  assert.equal(threadDraft.read().attachments.length, 1);
+
+  // Enter re-edit on turn #2
+  threadDraft.beginReEdit(2, "turn 2 prompt", [attTurn2]);
+  assert.equal(threadDraft.read().reEdit?.turnSeq, 2);
+  assert.equal(threadDraft.read().prompt, "turn 2 prompt");
+  assert.deepEqual(threadDraft.read().attachments, [attTurn2]);
+
+  // Editing text and re-triggering beginReEdit on the same turn keeps edits intact
+  threadDraft.setPrompt("turn 2 edited");
+  threadDraft.beginReEdit(2, "turn 2 prompt", [attTurn2]);
+  assert.equal(threadDraft.read().prompt, "turn 2 edited");
+
+  // Switching to re-edit turn #1 preserves the original pre-reedit draft for cancel
+  threadDraft.beginReEdit(1, "turn 1 prompt", []);
+  assert.equal(threadDraft.read().reEdit?.turnSeq, 1);
+  assert.equal(threadDraft.read().prompt, "turn 1 prompt");
+  assert.deepEqual(threadDraft.read().attachments, []);
+
+  // Cancel restores original unsent draft & attachments
+  threadDraft.cancelReEdit();
+  assert.equal(threadDraft.read().reEdit, undefined);
+  assert.equal(threadDraft.read().prompt, "unsent draft");
+  assert.deepEqual(threadDraft.read().attachments, [attOriginal]);
+
+  // Failed send keeps re-edit target intact; accepted send clears prompt, attachments, and reEdit
+  threadDraft.beginReEdit(2, "turn 2 retry", [attTurn2]);
+  const failSend = threadDraft.begin(threadDraft.read(), "send");
+  failSend?.(false);
+  assert.equal(threadDraft.read().reEdit?.turnSeq, 2);
+  assert.equal(threadDraft.read().prompt, "turn 2 retry");
+  assert.deepEqual(threadDraft.read().attachments, [attTurn2]);
+
+  const okSend = threadDraft.begin(threadDraft.read(), "send");
+  okSend?.(true);
+  assert.equal(threadDraft.read().reEdit, undefined);
+  assert.equal(threadDraft.read().prompt, "");
+  assert.deepEqual(threadDraft.read().attachments, []);
+
+  // 2. End-to-end store + previewBackend in-place re-edit truncation
+  const { getState, storeActions } = await loadStoreModule();
+  await storeActions.init();
+  const thread = await storeActions.createThread({ projectId: null, agentId: "codex" });
+  assert.ok(thread);
+  const tid = thread.threadId;
+
+  const waitTurnDone = async (expectedSeq) => {
+    for (let i = 0; i < 200; i++) {
+      const turns = getState().turnsByThread[tid] ?? [];
+      const found = turns.find((t) => t.seq === expectedSeq);
+      if (found && found.status !== "running" && found.status !== "pending") return found;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error(`Timed out waiting for turn #${expectedSeq}`);
+  };
+
+  try {
+    assert.equal(await storeActions.sendMessage({ threadId: tid, prompt: "first prompt" }), true);
+    await waitTurnDone(1);
+    assert.equal(await storeActions.sendMessage({ threadId: tid, prompt: "second prompt" }), true);
+    await waitTurnDone(2);
+    assert.equal(await storeActions.sendMessage({ threadId: tid, prompt: "third prompt" }), true);
+    await waitTurnDone(3);
+    assert.equal((getState().turnsByThread[tid] ?? []).length, 3);
+    const epochBefore = getState().threads.find((t) => t.threadId === tid)?.historyEpoch ?? 0;
+
+    // Re-edit Turn #2: replaces Turn #2 in place and drops Turn #3
+    assert.equal(
+      await storeActions.sendMessage({
+        threadId: tid,
+        prompt: "second prompt edited",
+        editFromSeq: 2,
+      }),
+      true
+    );
+    const edited2 = await waitTurnDone(2);
+    assert.equal(edited2.seq, 2);
+    assert.equal(edited2.prompt, "second prompt edited");
+    assert.equal(edited2.contextMode, "replay_folded");
+    const turnsAfter2 = getState().turnsByThread[tid] ?? [];
+    assert.deepEqual(
+      turnsAfter2.map((t) => [t.seq, t.prompt]),
+      [
+        [1, "first prompt"],
+        [2, "second prompt edited"],
+      ]
+    );
+    const threadAfter2 = getState().threads.find((t) => t.threadId === tid);
+    assert.equal(threadAfter2?.historyEpoch, epochBefore + 1);
+
+    // Re-edit Turn #1: drops all turns and replaces Turn #1 in place
+    assert.equal(
+      await storeActions.sendMessage({
+        threadId: tid,
+        prompt: "fresh start",
+        editFromSeq: 1,
+      }),
+      true
+    );
+    const edited1 = await waitTurnDone(1);
+    assert.equal(edited1.seq, 1);
+    assert.equal(edited1.contextMode, "replay_folded");
+    const turnsAfter1 = getState().turnsByThread[tid] ?? [];
+    assert.deepEqual(
+      turnsAfter1.map((t) => [t.seq, t.prompt]),
+      [[1, "fresh start"]]
+    );
+    assert.equal(
+      getState().threads.find((t) => t.threadId === tid)?.title,
+      "fresh start"
+    );
+  } finally {
+    await storeActions.cancelTurn(tid);
+    await storeActions.deleteThread(tid);
+  }
+});

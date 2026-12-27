@@ -51,6 +51,23 @@ impl OllieEngine {
             None => None,
         };
 
+        let edit_target = if let Some(edit_seq) = input.edit_from_seq {
+            if edit_seq < 1 {
+                return Err(OllieError::InvalidInput(
+                    "Invalid turn sequence to re-edit".into(),
+                ));
+            }
+            let target = self.store.turn_at(&thread.thread_id, edit_seq)?;
+            if target.review_of_seq.is_some() {
+                return Err(OllieError::InvalidInput(
+                    "Cannot re-edit a peer review turn".into(),
+                ));
+            }
+            Some(target)
+        } else {
+            None
+        };
+
         let agent_id = input
             .agent_id
             .as_deref()
@@ -99,28 +116,16 @@ impl OllieEngine {
             .unwrap_or(thread.execution_mode)
             .clamp_to_ceiling(project.as_ref().and_then(|p| p.max_execution_mode));
 
-        // Persist updated active agent/model/effort/speed/mode selection on the thread.
-        if agent_id != thread.active_agent_id
-            || model_id != thread.active_model_id
-            || reasoning_effort != thread.reasoning_effort
-            || inference_speed != thread.inference_speed
-            || execution_mode != thread.execution_mode
-        {
-            thread = self.store.update_thread(UpdateThreadInput {
-                thread_id: thread.thread_id.clone(),
-                title: None,
-                active_agent_id: Some(agent_id.clone()),
-                active_model_id: Some(model_id.clone()),
-                reasoning_effort: Some(reasoning_effort.clone()),
-                inference_speed: Some(inference_speed.clone()),
-                execution_mode: Some(execution_mode),
-                pinned: None,
-                archived: None,
-            })?;
+        if edit_target.is_some() && ssh.is_none() {
+            crate::session_manager::choose_account(&self.store, &agent_id, None)?;
         }
 
         lease.check()?;
-        let seq = self.store.next_turn_seq(&thread.thread_id)?;
+        let seq = if let Some(ref target) = edit_target {
+            target.seq
+        } else {
+            self.store.next_turn_seq(&thread.thread_id)?
+        };
         let mut remote = None;
         let (workspace_dir, wt_path_update, wt_branch_update) =
             if let (Some(ssh), Some(proj)) = (ssh, project.as_ref()) {
@@ -174,6 +179,60 @@ impl OllieEngine {
         if remote.is_none() {
             lease.lock_workspace(&workspace_dir)?;
         }
+
+        // A known Git workspace must remain recoverable before we let a CLI edit it.
+        // Standalone (project-less) direct chats do not track Git snapshots.
+        let capture_snapshots = project.is_some();
+        let pre_snapshot_ref = if let Some(run) = &remote {
+            Some(run.prepared.pre_snapshot_ref.clone())
+        } else if let Some(ref proj) = project {
+            let snapshot =
+                capture_snapshot(&workspace_dir, &thread.thread_id, seq, SnapshotPhase::Pre)
+                    .await
+                    .map_err(|err| {
+                        OllieError::Git(format!("Cannot create pre-turn snapshot: {err}"))
+                    })?;
+            if proj.is_git_repo && snapshot.is_none() {
+                return Err(OllieError::Git(
+                    "Git workspace unavailable. Restore the repository before starting a turn."
+                        .into(),
+                ));
+            }
+            snapshot
+        } else {
+            None
+        };
+
+        lease.check()?;
+
+        // Persist updated active agent/model/effort/speed/mode selection on the thread.
+        if agent_id != thread.active_agent_id
+            || model_id != thread.active_model_id
+            || reasoning_effort != thread.reasoning_effort
+            || inference_speed != thread.inference_speed
+            || execution_mode != thread.execution_mode
+        {
+            thread = self.store.update_thread(UpdateThreadInput {
+                thread_id: thread.thread_id.clone(),
+                title: None,
+                active_agent_id: Some(agent_id.clone()),
+                active_model_id: Some(model_id.clone()),
+                reasoning_effort: Some(reasoning_effort.clone()),
+                inference_speed: Some(inference_speed.clone()),
+                execution_mode: Some(execution_mode),
+                pinned: None,
+                archived: None,
+            })?;
+        }
+
+        // When re-editing from `target.seq`, discard the edited turn and all subsequent
+        // turns/checkpoints/session bindings before preparing the new turn's context.
+        if let Some(ref target) = edit_target {
+            self.store
+                .delete_turns_after_seq(&thread.thread_id, target.seq - 1)?;
+            thread = self.store.get_thread(&thread.thread_id)?;
+        }
+
         let turn_id = new_id("turn");
         let plan = SessionPlan::prepare(
             &self.store,
@@ -202,30 +261,6 @@ impl OllieEngine {
             }
         }
 
-        // A known Git workspace must remain recoverable before we let a CLI edit it.
-        // Standalone (project-less) direct chats do not track Git snapshots.
-        let capture_snapshots = project.is_some();
-        let pre_snapshot_ref = if let Some(run) = &remote {
-            Some(run.prepared.pre_snapshot_ref.clone())
-        } else if let Some(ref proj) = project {
-            let snapshot =
-                capture_snapshot(&workspace_dir, &thread.thread_id, seq, SnapshotPhase::Pre)
-                    .await
-                    .map_err(|err| {
-                        OllieError::Git(format!("Cannot create pre-turn snapshot: {err}"))
-                    })?;
-            if proj.is_git_repo && snapshot.is_none() {
-                return Err(OllieError::Git(
-                    "Git workspace unavailable. Restore the repository before starting a turn."
-                        .into(),
-                ));
-            }
-            snapshot
-        } else {
-            None
-        };
-
-        lease.check()?;
         let turn = TurnRecord {
             review_of_seq: None,
             handoff_from_agent_id: handoff,
@@ -256,7 +291,12 @@ impl OllieEngine {
         };
         let persisted_turn = self.store.create_turn(&turn)?;
 
-        let auto_title = if seq == 1 && is_default_thread_title(&thread.title) {
+        let auto_title = if seq == 1
+            && (is_default_thread_title(&thread.title)
+                || edit_target
+                    .as_ref()
+                    .is_some_and(|old| thread.title == build_heuristic_title(&old.prompt)))
+        {
             Some(build_heuristic_title(&input.prompt))
         } else {
             None

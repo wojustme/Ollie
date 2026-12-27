@@ -2422,6 +2422,25 @@ pre,
   cursor: not-allowed;
 }
 
+.user-bubble-action.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.turn-block.is-reediting .user-bubble {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-ring), var(--user-bubble-shadow);
+}
+
+.turn-block.is-reediting .user-bubble-hoverbar {
+  opacity: 1;
+}
+
+.turn-block.is-reedit-discarded {
+  opacity: 0.45;
+  transition: opacity 150ms ease;
+}
+
 .user-bubble > .markdown-body {
   margin-top: 0;
   font-size: var(--text-base);

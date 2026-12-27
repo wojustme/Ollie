@@ -75,7 +75,7 @@ An absent or null `ssh.proxy` disables forwarding. `{ "port": null }` uses the b
 
 A page contains the last 40 turns by default, in ascending sequence order. The navigator uses a 12-turn neighbourhood for explicit jumps. Pass the first sequence as the exclusive `beforeSeq` cursor. Limits are clamped to 1–200. On project and thread edits or message submission, omitting a model, reasoning or speed override preserves the previous selection for the same agent. Explicit `null` clears it.
 
-`send_message` can wait in a cancellable queue. A cancelled queued request rejects without creating a turn. After `turn_started`, `cancel_turn` signals the runner and `turn_finished` supplies the final state. Codex and ACP steering only succeeds after a remote acknowledgement.
+`send_message` can wait in a cancellable queue. A cancelled queued request rejects without creating a turn. After `turn_started`, `cancel_turn` signals the runner and `turn_finished` supplies the final state. Codex and ACP steering only succeeds after a remote acknowledgement. When `SendMessageInput.editFromSeq` (1-based turn sequence) is supplied for a non-review turn, `send_message` validates the request before mutating history, then discards that turn and all subsequent turns, checkpoints, and native session bindings, bumps `historyEpoch`, and runs the replacement prompt in place at `editFromSeq` using only earlier turns (`< editFromSeq`) as replayed context (without modifying Git workspace files).
 
 ### Collaboration
 

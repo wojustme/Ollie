@@ -556,3 +556,126 @@ async fn fork_preserves_session_override_flags_when_clearing_overrides_on_child(
 
     e.shutdown().await;
 }
+
+#[tokio::test]
+async fn re_edit_replaces_turn_in_place_and_discards_subsequent_context() {
+    let (temp, e, _, thread) = fixture(false).await;
+    let id = &thread.thread_id;
+
+    // Build a 3-turn conversation on Codex; turns 2 and 3 resume the native session.
+    let t1 = send(&e, id, "codex", "first prompt alpha", false).await;
+    let t2 = send(&e, id, "codex", "second prompt secret_beta", false).await;
+    let t3 = send(&e, id, "codex", "third prompt secret_gamma", false).await;
+    assert_eq!(t1.seq, 1);
+    assert_eq!(t2.seq, 2);
+    assert_eq!(t3.seq, 3);
+    assert_eq!(t2.context_mode, ContextExecutionMode::NativeResume);
+    assert_eq!(t3.context_mode, ContextExecutionMode::NativeResume);
+    let epoch_before = e.store.get_thread(id).unwrap().history_epoch;
+
+    // Invalid edit_from_seq must fail without mutating turns or history_epoch.
+    assert!(e
+        .send_message(SendMessageInput {
+            thread_id: id.clone(),
+            prompt: "bad seq".into(),
+            edit_from_seq: Some(0),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    assert!(e
+        .send_message(SendMessageInput {
+            thread_id: id.clone(),
+            prompt: "missing seq".into(),
+            edit_from_seq: Some(99),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    assert_eq!(e.store.list_turns(id).unwrap().len(), 3);
+    assert_eq!(e.store.get_thread(id).unwrap().history_epoch, epoch_before);
+
+    // Re-edit Turn #2: replaces Turn #2 in place, drops Turn #3, bumps history_epoch,
+    // starts a fresh native session with ReplayFolded of Turn #1 only.
+    let edited_t2 = e
+        .send_message(SendMessageInput {
+            thread_id: id.clone(),
+            prompt: "second prompt revised_delta".into(),
+            agent_id: Some("codex".into()),
+            edit_from_seq: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let edited_t2 = wait_for(&e, id, edited_t2.seq).await;
+    assert_eq!(edited_t2.seq, 2);
+    assert_eq!(edited_t2.context_mode, ContextExecutionMode::ReplayFolded);
+    assert_eq!(edited_t2.prompt, "second prompt revised_delta");
+
+    let turns_after_edit2 = e.store.list_turns(id).unwrap();
+    assert_eq!(turns_after_edit2.len(), 2);
+    assert_eq!(turns_after_edit2[0].seq, 1);
+    assert_eq!(turns_after_edit2[0].prompt, "first prompt alpha");
+    assert_eq!(turns_after_edit2[1].seq, 2);
+    assert_eq!(turns_after_edit2[1].prompt, "second prompt revised_delta");
+    assert_eq!(
+        e.store.get_thread(id).unwrap().history_epoch,
+        epoch_before + 1
+    );
+
+    // Inspect Codex prompt log: the edited Turn #2 only received Turn #1 in its replayed context.
+    let codex_prompts = log_lines(temp.path(), "codex-prompts");
+    let edited_payload = codex_prompts.last().unwrap()[1].as_str().unwrap();
+    assert!(
+        edited_payload.contains("first prompt alpha"),
+        "expected Turn #1 context to be preserved: {edited_payload}"
+    );
+    assert!(
+        edited_payload.contains("second prompt revised_delta"),
+        "expected revised Turn #2 prompt: {edited_payload}"
+    );
+    assert!(
+        !edited_payload.contains("secret_beta") && !edited_payload.contains("secret_gamma"),
+        "discarded turns must not leak into re-edited context: {edited_payload}"
+    );
+
+    // Next normal message after re-edit resumes the fresh session natively at seq 3.
+    let next_t3 = send(&e, id, "codex", "follow up after re-edit", false).await;
+    assert_eq!(next_t3.seq, 3);
+    assert_eq!(next_t3.context_mode, ContextExecutionMode::NativeResume);
+
+    // Re-edit Turn #1: discards ALL turns and starts completely fresh without Turn #1-#3 context,
+    // and updates the heuristic thread title.
+    let edited_t1 = e
+        .send_message(SendMessageInput {
+            thread_id: id.clone(),
+            prompt: "brand new start omega".into(),
+            agent_id: Some("codex".into()),
+            edit_from_seq: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let edited_t1 = wait_for(&e, id, edited_t1.seq).await;
+    assert_eq!(edited_t1.seq, 1);
+    assert_eq!(edited_t1.context_mode, ContextExecutionMode::ReplayFolded);
+    let turns_after_edit1 = e.store.list_turns(id).unwrap();
+    assert_eq!(turns_after_edit1.len(), 1);
+    assert_eq!(turns_after_edit1[0].prompt, "brand new start omega");
+    assert_eq!(
+        e.store.get_thread(id).unwrap().title,
+        "brand new start omega"
+    );
+
+    let codex_prompts = log_lines(temp.path(), "codex-prompts");
+    let last_payload = codex_prompts.last().unwrap()[1].as_str().unwrap();
+    assert!(last_payload.contains("brand new start omega"));
+    assert!(
+        !last_payload.contains("first prompt alpha")
+            && !last_payload.contains("revised_delta")
+            && !last_payload.contains("follow up after re-edit"),
+        "re-editing Turn #1 must discard all prior conversation context: {last_payload}"
+    );
+
+    e.shutdown().await;
+}

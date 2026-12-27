@@ -17,6 +17,7 @@ import {
   Maximize,
   Minimize,
   Paperclip,
+  Pencil,
   Quote,
   ScanSearch,
   Send,
@@ -153,7 +154,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
 
   const draft = useMemo(() => composerDrafts.forThread(thread.threadId), [thread.threadId]);
   const snapshot = useSyncExternalStore(draft.subscribe, draft.read);
-  const { prompt, attachments, pending } = snapshot;
+  const { prompt, attachments, reEdit, pending } = snapshot;
   const staging = pending?.kind === "stage";
   const submitting = !!pending && !staging;
   const [autoReview, setAutoReview] = useState(false);
@@ -290,8 +291,23 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const reviewAvailable =
     !!reviewer && selectableAgents.some((a) => a.id === reviewer && a.unavailableReason === null);
   const reviewerName = reviewer ? getAgentMeta(reviewer).name : "";
-  const previousAgent = useStoreSelector((s) => handoffFrom(s.turnsByThread[thread.threadId], agentId));
+  const previousAgent = useStoreSelector((s) => {
+    const allTurns = s.turnsByThread[thread.threadId];
+    if (!reEdit || !allTurns) return handoffFrom(allTurns, agentId);
+    return handoffFrom(
+      allTurns.filter((turn) => turn.seq < reEdit.turnSeq),
+      agentId
+    );
+  });
   const handoff = previousAgent && !busy;
+  const discardedAfter =
+    reEdit && lastTurnSeq != null ? Math.max(0, lastTurnSeq - reEdit.turnSeq) : 0;
+
+  useEffect(() => {
+    if (reEdit && !busy && !pending && lastTurnSeq != null && reEdit.turnSeq > lastTurnSeq) {
+      draft.cancelReEdit();
+    }
+  }, [busy, draft, lastTurnSeq, pending, reEdit]);
   const readyToSend =
     online &&
     (!ssh || !attachments.length) &&
@@ -503,6 +519,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           executionMode: mode,
           attachments: attachments.length > 0 ? attachments : undefined,
           autoReview,
+          ...(current.reEdit ? { editFromSeq: current.reEdit.turnSeq } : {}),
         });
         if (accepted) setAutoReview(false);
       }
@@ -513,6 +530,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
 
   const handleEscape = () => {
     if (expanded) setExpanded(false);
+    else if (reEdit && !pending) draft.cancelReEdit();
   };
 
   const modeOptions = useMemo(
@@ -545,7 +563,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
       <div
         ref={fileInput.box}
         onPaste={fileInput.onPaste}
-        className={`composer-box${expanded ? " is-expanded" : ""}`}
+        className={`composer-box${expanded ? " is-expanded" : ""}${reEdit && !isTurnRunning ? " is-reediting" : ""}`}
       >
         {/* @ File Mention & / Slash Command Floating Autocomplete */}
         {showSlashMenu && slashItems.length > 0 && (
@@ -613,6 +631,30 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                 })
               )}
             </div>
+          </div>
+        )}
+
+        {reEdit && !isTurnRunning && (
+          <div className="collaboration-note reedit-banner" role="status">
+            <Pencil size={13} />
+            <span className="reedit-banner-text">
+              {discardedAfter > 0
+                ? t("reEditBannerWithSubsequent", {
+                    seq: reEdit.turnSeq,
+                    count: discardedAfter,
+                  })
+                : t("reEditBannerSingle", { seq: reEdit.turnSeq })}
+            </span>
+            <button
+              type="button"
+              className="icon-btn reedit-banner-close"
+              disabled={!!pending}
+              onClick={draft.cancelReEdit}
+              title={t("reEditCancel")}
+              aria-label={t("reEditCancel")}
+            >
+              <X size={14} />
+            </button>
           </div>
         )}
 
