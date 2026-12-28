@@ -22,13 +22,9 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DataItemControlTypeId,
-    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
-    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_SliderControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TextControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
+    self as uia, CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_InvokePatternId, UIA_ValuePatternId,
+    UIA_CONTROLTYPE_ID,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, HWND, POINT, RECT,
@@ -627,20 +623,20 @@ fn map_uia_control_type(ct: UIA_CONTROLTYPE_ID, is_password: bool) -> Option<&'s
         return Some("secure_textfield");
     }
     match ct {
-        UIA_ButtonControlTypeId => Some("button"),
-        UIA_EditControlTypeId => Some("textfield"),
-        UIA_CheckBoxControlTypeId => Some("checkbox"),
-        UIA_RadioButtonControlTypeId => Some("radio"),
-        UIA_ComboBoxControlTypeId => Some("combobox"),
-        UIA_MenuItemControlTypeId => Some("menuitem"),
-        UIA_HyperlinkControlTypeId => Some("link"),
-        UIA_TabItemControlTypeId => Some("tab"),
-        UIA_TabControlTypeId => Some("tabgroup"),
-        UIA_SliderControlTypeId => Some("slider"),
-        UIA_DataItemControlTypeId | UIA_ListItemControlTypeId | UIA_TreeItemControlTypeId => {
-            Some("row")
-        }
-        UIA_TextControlTypeId => Some("text"),
+        uia::UIA_ButtonControlTypeId => Some("button"),
+        uia::UIA_EditControlTypeId => Some("textfield"),
+        uia::UIA_CheckBoxControlTypeId => Some("checkbox"),
+        uia::UIA_RadioButtonControlTypeId => Some("radio"),
+        uia::UIA_ComboBoxControlTypeId => Some("combobox"),
+        uia::UIA_MenuItemControlTypeId => Some("menuitem"),
+        uia::UIA_HyperlinkControlTypeId => Some("link"),
+        uia::UIA_TabItemControlTypeId => Some("tab"),
+        uia::UIA_TabControlTypeId => Some("tabgroup"),
+        uia::UIA_SliderControlTypeId => Some("slider"),
+        uia::UIA_DataItemControlTypeId
+        | uia::UIA_ListItemControlTypeId
+        | uia::UIA_TreeItemControlTypeId => Some("row"),
+        uia::UIA_TextControlTypeId => Some("text"),
         _ => None,
     }
 }
@@ -660,10 +656,7 @@ fn walk_uia_children(
         return;
     }
 
-    let mut current = match unsafe { walker.GetFirstChildElement(parent) } {
-        Ok(first) => Some(first),
-        Err(_) => None,
-    };
+    let mut current = unsafe { walker.GetFirstChildElement(parent) }.ok();
     let mut idx = 0usize;
 
     while let Some(child) = current {
