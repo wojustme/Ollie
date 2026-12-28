@@ -245,6 +245,13 @@ export function getAgentMeta(
   const builtin = BUILTIN_AGENT_META[agentId];
   if (builtin) return builtin;
   const custom = customAgents?.find((c) => c.agentId === agentId);
+  if (agentId === "ollie" && !custom) {
+    return {
+      id: agentId, name: "Ollie", short: "OL",
+      colorVar: "var(--accent)", solidColorVar: "var(--accent)", fallbackColor: "#0f766e",
+      defaultModels: [], defaultEfforts: [], defaultSpeeds: [],
+    };
+  }
   const name = custom?.displayName ?? agentId;
   return {
     id: agentId,
@@ -316,18 +323,34 @@ export interface GetSelectableAgentsParams {
   settings: Pick<AppSettings, "agentOverrides">;
   customAgents: CustomAgentConfig[];
   currentAgentId?: string | null;
+  /** Local chat only. SSH and Arena use CLI discovery exclusively. */
+  includeBuiltin?: boolean;
+}
+
+/** The in-process agent never depends on CLI installation or Doctor state. */
+export function getSelectableAgents(params: GetSelectableAgentsParams): SelectableAgentItem[] {
+  if (!params.includeBuiltin || params.customAgents.some((c) => c.agentId === "ollie")) {
+    return getSelectableCliAgents(params);
+  }
+  const cli = getSelectableCliAgents({
+    ...params, currentAgentId: params.currentAgentId === "ollie" ? null : params.currentAgentId,
+  });
+  const meta = getAgentMeta("ollie");
+  return [...cli, {
+    id: meta.id, name: meta.name, colorVar: meta.colorVar,
+    installed: true, enabled: true, version: null, unavailableReason: null,
+  }];
 }
 
 /**
- * Returns selectable agents for execution/creation dropdowns.
- * - Once doctor completes (`doctorItems.length > 0`), ONLY locally installed & enabled agents are listed.
+ * - Once doctor completes (`doctorItems.length > 0`), ONLY locally installed & enabled CLIs are listed.
  * - If `currentAgentId` is provided (e.g. editing an existing project, viewing an existing thread, or a saved setting)
  *   and is currently uninstalled or disabled, it is preserved at the front with `unavailableReason` set so existing
  *   configuration is never silently corrupted while preventing selection of other uninstalled agents.
  * - Before doctor completes (`doctorItems.length === 0`), never flashes all 4 built-in agents; returns either
  *   just `currentAgentId` (if supplied) or an empty list.
  */
-export function getSelectableAgents({
+function getSelectableCliAgents({
   doctorItems,
   settings,
   customAgents,
@@ -395,13 +418,15 @@ export function resolveDefaultSelectableAgent(
   preferredIds: Array<string | null | undefined>,
   doctorItems: AgentDoctorItem[],
   settings: Pick<AppSettings, "agentOverrides">,
-  customAgents: CustomAgentConfig[]
+  customAgents: CustomAgentConfig[],
+  includeBuiltin = false
 ): string | null {
-  if (!isDoctorReady(doctorItems)) return null;
+  if (!includeBuiltin && !isDoctorReady(doctorItems)) return null;
   const runnable = getSelectableAgents({
     doctorItems,
     settings,
     customAgents,
+    includeBuiltin,
   });
   if (runnable.length === 0) return null;
 

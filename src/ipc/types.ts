@@ -284,6 +284,8 @@ export interface SendMessageInput {
   executionMode?: AgentExecutionMode;
   attachments?: AttachmentRef[];
   autoReview?: boolean;
+  /** One request only. Absent means the built-in agent cannot read the project. */
+  allowProjectRead?: boolean;
   editFromSeq?: number | null;
 }
 

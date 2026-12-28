@@ -150,6 +150,13 @@ export const CommandPalette: React.FC = () => {
         run: () => storeActions.openSettings("agents"),
       },
       {
+        id: "open-llm",
+        label: t("llmSettings"),
+        keywords: "LLM OpenAI Chat Completions API Key Ollie Agent 模型配置 服务商",
+        group: grpView,
+        run: () => storeActions.openSettings("llm"),
+      },
+      {
         id: "open-mcp",
         label: t("agentsModeMcp"),
         keywords: [t("mcpBuiltinTools"), t("mcpExternal"), t("browserUseTitle"), t("computerUseTitle"), "browser-use computer-use"].join(" "),

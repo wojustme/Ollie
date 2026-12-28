@@ -29,6 +29,7 @@ export const SearchModal: React.FC = () => {
   }, [projects]);
   const agentIds = useMemo(() => Array.from(new Set([
     ...BUILTIN_AGENT_IDS,
+    "ollie",
     ...customAgents.map((a) => a.agentId),
     ...threads.map((thread) => thread.activeAgentId),
   ])), [customAgents, threads]);

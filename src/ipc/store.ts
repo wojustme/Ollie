@@ -4,6 +4,8 @@ import { useSyncExternalStore } from "react";
 import type { Scope, TaskKind } from "../workbench/model";
 import { createTranslator } from "../i18n";
 import * as cmd from "./commands";
+import { getLlmConfig, type LlmConfig } from "./llm";
+import { builtinDefault, builtinDefaultEffort, builtinInputIssue, findBuiltinModel, isBuiltinAgent, isChatgptModel, limitedChatgptVersion } from "./builtin";
 import { clearPreparing, isThreadRunning, reviewerForTurn, type PendingTurn } from "./collaboration";
 import {
   createDefaultComputerUseSettings,
@@ -59,7 +61,7 @@ import type {
   UpdateThreadInput,
 } from "./types";
 
-export type SettingsSection = "general" | "agents" | "mcp" | "shortcuts";
+export type SettingsSection = "general" | "agents" | "llm" | "mcp" | "shortcuts";
 export type WorkbenchTool = "files" | "terminal" | "checks" | "services";
 export type WorkbenchTarget = { id: string; kind: "terminal" | TaskKind };
 export type ActiveTab = "workbench" | "chat" | "diff" | "approvals" | "arena" | "agents" | "settings";
@@ -148,6 +150,7 @@ export interface OllieState {
   arch: string;
   appVersion: string;
   settings: AppSettings;
+  llmConfig: LlmConfig;
   projects: ProjectRecord[];
   connectedSsh: ReadonlySet<string>;
   sshAgents: ReadonlyMap<string, AgentDoctorItem[]>;
@@ -163,6 +166,7 @@ export interface OllieState {
   customAgents: CustomAgentConfig[];
   doctorItems: AgentDoctorItem[];
   doctorLoading: boolean;
+  doctorChecked: boolean;
   browserStatus: BrowserDoctorStatus | null;
   browserLoading: boolean;
   chromeStatus: CurrentChromeStatus | null;
@@ -258,6 +262,7 @@ let state: OllieState = {
   arch: "aarch64",
   appVersion: manifest.version,
   settings: DEFAULT_SETTINGS,
+  llmConfig: { providers: [], primary: "", reasoningEffort: null },
   projects: [],
   connectedSsh: new Set(),
   sshAgents: new Map(),
@@ -273,6 +278,7 @@ let state: OllieState = {
   customAgents: [],
   doctorItems: [],
   doctorLoading: false,
+  doctorChecked: false,
   browserStatus: null,
   browserLoading: false,
   chromeStatus: null,
@@ -629,12 +635,12 @@ function buildFreshDraft(projectId: string | null): DraftThread {
 
   // A saved SSH agent can disappear between logins. Keep the selected agent
   // visible and require a new explicit choice before sending any draft.
-  if (!proj?.ssh && isDoctorReady(state.doctorItems)) {
+  if (!proj?.ssh && state.doctorChecked) {
     const resolved = resolveDefaultSelectableAgent(
       [proj?.defaultAgentId, state.settings.defaultAgentId],
       state.doctorItems,
       state.settings,
-      state.customAgents
+      state.customAgents, true
     );
     if (resolved && resolved !== preferredAgent) {
       activeAgentId = resolved;
@@ -642,6 +648,12 @@ function buildFreshDraft(projectId: string | null): DraftThread {
       reasoningEffort = null;
       inferenceSpeed = null;
     }
+  }
+
+  if (!proj?.ssh && isBuiltinAgent(activeAgentId, state.customAgents)) {
+    activeModelId = builtinDefault(state.llmConfig, proj);
+    reasoningEffort = builtinDefaultEffort(state.llmConfig, proj);
+    inferenceSpeed = null;
   }
 
   const executionMode = clampExecutionMode(
@@ -899,6 +911,18 @@ export function handleEngineEvent(event: EngineEvent) {
           },
         };
       });
+      // The same plan may have automated follow-ups in several chats. Pause
+      // those queues together without applying an inferred reset time to them.
+      const limited = limitedChatgptVersion(event.turn, state.customAgents);
+      if (limited) {
+        for (const [id, queue] of Object.entries(state.messageQueues)) {
+          if (queue.items.some(({ settings }) => {
+            if (!isBuiltinAgent(settings.agentId, state.customAgents)) return false;
+            const provider = findBuiltinModel(state.llmConfig, settings.modelId)?.provider;
+            return provider?.id === "chatgpt" && provider.version === limited;
+          })) pauseMessageQueue(id);
+        }
+      }
       // Refresh diff file count badge for this thread
       if (event.turn.reviewOfSeq == null) {
         void storeActions.refreshDiffCount(event.turn.threadId, event.turn.seq);
@@ -1154,7 +1178,13 @@ function deriveSpeedsFromModels(models: AgentModelDescriptor[]): string[] {
 async function bootstrap() {
   try {
     await cmd.subscribeEngineEvents(handleEngineEvent);
-    const [boot, pending] = await Promise.all([cmd.bootstrapState(), cmd.listPendingMessages()]);
+    const [boot, pending, llmConfig] = await Promise.all([
+      cmd.bootstrapState(), cmd.listPendingMessages(),
+      getLlmConfig().catch((error) => {
+        pushToast(`LLM configuration: ${errorMessage(error)}`, "error");
+        return state.llmConfig;
+      }),
+    ]);
     const firstThread = boot.threads.find((t) => !t.archived) ?? null;
     const arenaThreads = boot.threads.filter((th) => !th.archived);
 
@@ -1166,6 +1196,7 @@ async function bootstrap() {
       arch: boot.arch,
       appVersion: boot.appVersion,
       settings: boot.settings,
+      llmConfig,
       projects: boot.projects,
       threads: boot.threads,
       messageQueues: restoreMessageQueues(pending),
@@ -1268,12 +1299,41 @@ function queueSettings(thread: ThreadRecord | DraftThread, input?: SendMessageIn
   };
 }
 
+// Bind before creation or durable enqueue. Never route a retry or a pending message
+// through a new default, even if its original provider has been disconnected.
+function prepareMessage(input: SendMessageInput, thread?: ThreadRecord | DraftThread, queued = false) {
+  const agentId = input.agentId ?? thread?.activeAgentId;
+  if (!isBuiltinAgent(agentId, state.customAgents)) return input;
+  const project = state.projects.find((p) => p.projectId === thread?.projectId);
+  const modelId = queued ? input.modelId : input.modelId ??
+    (thread?.activeAgentId === agentId ? thread?.activeModelId : undefined);
+  const target = findBuiltinModel(state.llmConfig, modelId);
+  const t = createTranslator(state.settings.locale);
+  if (!target || !modelId) {
+    pushToast(t("ollieModelMissing"), "warn", { label: t("ollieConnect"), onClick: () => storeActions.openSettings("llm") });
+    return;
+  }
+  const reasoningEffort = input.reasoningEffort !== undefined ? input.reasoningEffort :
+    !queued && thread?.activeAgentId === agentId && thread?.activeModelId === modelId ? thread.reasoningEffort : null;
+  const issue = builtinInputIssue(target, input.attachments, reasoningEffort);
+  if (issue) {
+    pushToast(t(issue), "warn");
+    return;
+  }
+  if (project?.ssh || input.autoReview || input.inferenceSpeed ||
+    (input.allowProjectRead && (!project || !target.model.tools))) {
+    pushToast(t("ollieUnsupported"), "warn");
+    return;
+  }
+  return { ...input, agentId, modelId, reasoningEffort, inferenceSpeed: null };
+}
+
 export function queueNeedsReview(saved: QueueSettings, current: QueueSettings) {
   return saved.agentId !== current.agentId || saved.modelId !== current.modelId ||
     clampExecutionMode(saved.executionMode, current.executionMode) !== saved.executionMode;
 }
 
-function queueContext(thread: ThreadRecord | DraftThread, project?: ProjectRecord): QueueContext {
+export function queueContext(thread: ThreadRecord | DraftThread, project?: ProjectRecord): QueueContext {
   return {
     historyEpoch: "historyEpoch" in thread ? thread.historyEpoch : 0,
     projectId: thread.projectId,
@@ -1438,6 +1498,21 @@ function scheduleNextMessage(threadId: string) {
   });
 }
 
+async function sendPreparedMessage(input: SendMessageInput, requestId?: string) {
+  try {
+    return await cmd.sendMessage(input, requestId);
+  } catch (error) {
+    // A failed token refresh can invalidate the local account and model list
+    // before a turn exists. Never overwrite a newer choice made in Settings.
+    if (isChatgptModel(input.modelId)) {
+      const previous = state.llmConfig;
+      const current = await getLlmConfig().catch(() => null);
+      if (current && state.llmConfig === previous) storeActions.setLlmConfig(current);
+    }
+    throw error;
+  }
+}
+
 async function submitTurn(
   threadId: string,
   job: PendingTurn,
@@ -1503,6 +1578,32 @@ export const storeActions = {
   flushMessageQueue,
   init() {
     return initTask ??= bootstrap();
+  },
+
+  setLlmConfig(llmConfig: LlmConfig) {
+    // An unconfigured draft can gain its first target when the user returns from
+    // Settings. Already selected targets, including stale ones, must stay pinned.
+    for (const [key, draft] of draftConfigsByKey) {
+      if (draft.activeModelId || !isBuiltinAgent(draft.activeAgentId, state.customAgents)) continue;
+      const project = state.projects.find((p) => p.projectId === draft.projectId);
+      if (project?.ssh) continue;
+      const activeModelId = builtinDefault(llmConfig, project);
+      if (activeModelId) draftConfigsByKey.set(key, {
+        ...draft, activeModelId, reasoningEffort: builtinDefaultEffort(llmConfig, project),
+      });
+    }
+    setState((prev) => ({
+      ...prev, llmConfig,
+      draftThread: prev.draftThread && (draftConfigsByKey.get(prev.draftThread.draftKey) ?? prev.draftThread),
+    }));
+    for (const [id, queue] of Object.entries(state.messageQueues)) {
+      if (queue.items.some(({ settings, input }) => {
+        if (!isBuiltinAgent(settings.agentId, state.customAgents)) return false;
+        const found = findBuiltinModel(llmConfig, settings.modelId);
+        return !found || !!builtinInputIssue(found, input.attachments, input.reasoningEffort) ||
+          (input.allowProjectRead && !found.model.tools);
+      })) pauseMessageQueue(id);
+    }
   },
 
   async loadTurns(threadId: string, force = false) {
@@ -1597,8 +1698,9 @@ export const storeActions = {
     const shouldRecomputeFromDoctor =
       !!cached &&
       !proj?.ssh &&
+      !isBuiltinAgent(cached.activeAgentId, state.customAgents) &&
       !draftUserModifiedKeys.has(draftKey) &&
-      isDoctorReady(state.doctorItems) &&
+      state.doctorChecked &&
       !isAgentInstalled(cached.activeAgentId, state.doctorItems);
     const draft: DraftThread =
       cached && !shouldRecomputeFromDoctor
@@ -1668,12 +1770,14 @@ export const storeActions = {
       project?.maxExecutionMode
     );
 
+    const builtin = isBuiltinAgent(nextAgentId, state.customAgents);
     const nextDraft: DraftThread = {
       ...current,
       activeAgentId: nextAgentId,
-      activeModelId: nextModelId,
-      reasoningEffort: nextEffort,
-      inferenceSpeed: nextSpeed,
+      activeModelId: builtin
+        ? nextModelId ?? builtinDefault(state.llmConfig, project) : nextModelId,
+      reasoningEffort: builtin && !nextModelId ? builtinDefaultEffort(state.llmConfig, project) : nextEffort,
+      inferenceSpeed: builtin ? null : nextSpeed,
       executionMode: nextMode,
     };
 
@@ -1971,16 +2075,14 @@ export const storeActions = {
         ...input,
         projectId: normalizedProjectId,
       };
-      if (!input.agentId && isDoctorReady(state.doctorItems)) {
-        const proj = normalizedProjectId
-          ? state.projects.find((p) => p.projectId === normalizedProjectId)
-          : undefined;
+      const proj = state.projects.find((p) => p.projectId === normalizedProjectId);
+      if (!input.agentId && state.doctorChecked) {
         const preferred = proj?.defaultAgentId ?? state.settings.defaultAgentId;
         const resolved = resolveDefaultSelectableAgent(
           [proj?.defaultAgentId, state.settings.defaultAgentId],
           state.doctorItems,
           state.settings,
-          state.customAgents
+          state.customAgents, true
         );
         if (!proj?.ssh && resolved && resolved !== preferred) {
           effectiveInput = {
@@ -1991,6 +2093,15 @@ export const storeActions = {
             inferenceSpeed: null,
           };
         }
+      }
+      if (isBuiltinAgent(effectiveInput.agentId ?? proj?.defaultAgentId ?? state.settings.defaultAgentId, state.customAgents)) {
+        if (proj?.ssh) return null;
+        effectiveInput = {
+          ...effectiveInput, agentId: "ollie", inferenceSpeed: null,
+          reasoningEffort: effectiveInput.reasoningEffort !== undefined ? effectiveInput.reasoningEffort :
+            effectiveInput.modelId ? null : builtinDefaultEffort(state.llmConfig, proj),
+          modelId: effectiveInput.modelId ?? builtinDefault(state.llmConfig, proj),
+        };
       }
       const thread = await cmd.createThread(effectiveInput);
       touchThread(thread.threadId);
@@ -2011,6 +2122,22 @@ export const storeActions = {
   },
 
   async updateThread(input: UpdateThreadInput) {
+    if (isBuiltinAgent(input.activeAgentId, state.customAgents)) {
+      const thread = draftConfigsByKey.get(input.threadId) ?? state.threads.find((th) => th.threadId === input.threadId);
+      const project = state.projects.find((p) => p.projectId === thread?.projectId);
+      if (project?.ssh) return false;
+      // Switching agents explicitly requests defaults, even if the previous write is still pending.
+      const selected = input.activeModelId !== undefined
+        ? input.activeModelId
+        : thread?.activeAgentId === "ollie" ? thread.activeModelId : null;
+      const same = thread?.activeAgentId === "ollie" && selected === thread.activeModelId;
+      input = {
+        ...input, inferenceSpeed: null,
+        activeModelId: selected ?? builtinDefault(state.llmConfig, project),
+        reasoningEffort: !selected ? builtinDefaultEffort(state.llmConfig, project) :
+          input.reasoningEffort !== undefined ? input.reasoningEffort : same ? thread.reasoningEffort : null,
+      };
+    }
     if (isDraftThreadId(input.threadId)) {
       return storeActions.updateDraftThread({
         draftKey: input.threadId,
@@ -2097,6 +2224,9 @@ export const storeActions = {
       }
       input = { ...retry.input, ...retry.settings };
     }
+    const prepared = prepareMessage(input, draft, !!retry);
+    if (!prepared) return false;
+    input = prepared;
     // Retrying a failed creation must carry the new draft across untouched.
     const finishRetry = retry && source.begin(source.read(), "send");
     if (retry && !finishRetry) return false;
@@ -2221,7 +2351,10 @@ export const storeActions = {
     });
 
     const message = { ...input, threadId: created.threadId, executionMode: effectiveMode };
-    const sent = await submitTurn(created.threadId, job, () => cmd.sendMessage(message, retry?.requestId), retry?.requestId);
+    const sent = await submitTurn(created.threadId, job, () => {
+      const checked = prepareMessage(message, created, !!retry);
+      return checked && sendPreparedMessage(checked, retry?.requestId);
+    }, retry?.requestId);
     if (sent) return true;
     if (!state.threads.some((th) => th.threadId === created.threadId)) return false;
     const queue = state.messageQueues[created.threadId];
@@ -2246,7 +2379,9 @@ export const storeActions = {
     if (!busy && !queue) return storeActions.sendMessage(input);
     // Replacing history must always be an explicit, immediate action.
     if (input.editFromSeq != null) return false;
-    const item = queuedMessage(thread, input);
+    const prepared = prepareMessage(input, thread);
+    if (!prepared) return false;
+    const item = queuedMessage(thread, prepared);
     setMessageQueue(threadId, [...(queue?.items ?? []), item], queue?.paused ?? false);
     return persistQueue(threadId, { kind: "add", entry: durableEntry(item), front: false });
   },
@@ -2300,13 +2435,22 @@ export const storeActions = {
     return editDraft;
   },
 
-  finishQueuedEdit(threadId: string, id: number, save: boolean) {
+  finishQueuedEdit(threadId: string, id: number, save: boolean, allowProjectRead?: boolean) {
     const item = state.messageQueues[threadId]?.items.find((entry) => entry.id === id);
     if (!item?.editDraft) return;
     const { prompt, attachments, pending } = item.editDraft.read();
     if (save && (pending || (!prompt.trim() && !attachments.length))) return;
+    if (save && isBuiltinAgent(item.settings.agentId, state.customAgents)) {
+      const target = findBuiltinModel(state.llmConfig, item.settings.modelId);
+      const issue = builtinInputIssue(target, attachments, item.input.reasoningEffort);
+      if (issue) {
+        pushToast(createTranslator(state.settings.locale)(issue), "warn");
+        return;
+      }
+    }
     const input = save ? {
       ...item.input,
+      ...(allowProjectRead !== undefined && { allowProjectRead }),
       prompt: prompt.trim() ? prompt : "",
       attachments: attachments.length ? attachments : undefined,
     } : item.input;
@@ -2323,6 +2467,7 @@ export const storeActions = {
     const turn = state.turnsByThread[threadId]?.at(-1);
     const thread = state.threads.find((th) => th.threadId === threadId);
     if (!queue || !item || !thread || item.unsaved || item.uncertain || item.editDraft || queueDrags.has(threadId) ||
+        isBuiltinAgent(item.settings.agentId, state.customAgents) ||
         queueContextChanged(item, thread, state.projects.find((p) => p.projectId === thread.projectId)) ||
         queueNeedsReview(item.settings, queueSettings(thread)) ||
         queue.items.some((entry) => entry.steering) ||
@@ -2359,12 +2504,15 @@ export const storeActions = {
     // Opting into a new recipient must not also elevate a stricter queued
     // permission or silently share the request with a different reviewer.
     settings.executionMode = clampExecutionMode(head.settings.executionMode, settings.executionMode);
-    const input = {
+    const input = prepareMessage({
       ...head.input, ...settings,
       reasoningEffort: thread.reasoningEffort,
       inferenceSpeed: thread.inferenceSpeed ?? null,
       autoReview: head.settings.agentId === settings.agentId && !!head.input.autoReview,
-    };
+      // A new recipient or workspace needs fresh consent for reading files.
+      allowProjectRead: false,
+    }, thread);
+    if (!input) return;
     const project = state.projects.find((p) => p.projectId === thread.projectId);
     const updated = { ...head, ...queueContext(thread, project), input, settings };
     updateQueuedMessage(threadId, updated);
@@ -2398,9 +2546,8 @@ export const storeActions = {
       pushToast(createTranslator(state.settings.locale)("computerScopeBusy"), "warn");
       return false;
     }
-    const projectId = isDraftThreadId(input.threadId)
-      ? draftConfigsByKey.get(input.threadId)?.projectId
-      : state.threads.find((th) => th.threadId === input.threadId)?.projectId;
+    const source = draftConfigsByKey.get(input.threadId) ?? state.threads.find((th) => th.threadId === input.threadId);
+    const projectId = source?.projectId;
     const ssh = state.projects.find((p) => p.projectId === projectId)?.ssh;
     if (ssh && !state.connectedSsh.has(ssh.identity)) {
       pushToast(createTranslator(state.settings.locale)("sshOfflineDraft"), "warn");
@@ -2409,14 +2556,18 @@ export const storeActions = {
     if (isDraftThreadId(input.threadId)) {
       return storeActions.sendDraftMessage(input, queued);
     }
+    const prepared = prepareMessage(input, source, !!queued);
+    if (!prepared) return false;
     return submitTurn(input.threadId, { kind: "message" }, () => {
-      if (!queued) return cmd.sendMessage(input);
+      const thread = state.threads.find((th) => th.threadId === input.threadId);
+      const checked = prepareMessage(prepared, thread, !!queued);
+      if (!checked) return;
+      if (!queued) return sendPreparedMessage(checked);
       // Re-read after pending preference writes, including on automatic
       // dispatch after a review, reorder or queue edit.
-      const thread = state.threads.find((th) => th.threadId === input.threadId);
       if (!thread || !item || queueNeedsReview(queued, queueSettings(thread)) ||
           queueContextChanged(item, thread, state.projects.find((p) => p.projectId === thread.projectId))) return;
-      return cmd.sendMessage({ ...input, ...queued }, item.requestId);
+      return sendPreparedMessage({ ...checked, ...queued }, item.requestId);
     }, item?.requestId);
   },
 
@@ -2431,6 +2582,7 @@ export const storeActions = {
   async steerTurn(threadId: string, note: string, requestId?: string) {
     try {
       const current = state.turnsByThread[threadId]?.at(-1);
+      if (isBuiltinAgent(current?.agentId, state.customAgents)) return false;
       await cmd.steerTurn(threadId, note, requestId, current?.turnId);
       // The native acknowledgement follows persistence. A final event may
       // already have arrived with the same note while awaiting the IPC call.
@@ -2544,6 +2696,7 @@ export const storeActions = {
           if (
             nextDraftThread &&
             !draftUserModifiedKeys.has(nextDraftThread.draftKey) &&
+            !isBuiltinAgent(nextDraftThread.activeAgentId, prev.customAgents) &&
             !isAgentInstalled(nextDraftThread.activeAgentId, items)
           ) {
             const proj = nextDraftThread.projectId
@@ -2553,14 +2706,14 @@ export const storeActions = {
               [proj?.defaultAgentId, prev.settings.defaultAgentId],
               items,
               prev.settings,
-              prev.customAgents
+              prev.customAgents, true
             );
             if (!proj?.ssh && resolved && resolved !== nextDraftThread.activeAgentId) {
               nextDraftThread = {
                 ...nextDraftThread,
                 activeAgentId: resolved,
-                activeModelId: null,
-                reasoningEffort: null,
+                activeModelId: isBuiltinAgent(resolved, prev.customAgents) ? builtinDefault(prev.llmConfig, proj) : null,
+                reasoningEffort: isBuiltinAgent(resolved, prev.customAgents) ? builtinDefaultEffort(prev.llmConfig, proj) : null,
                 inferenceSpeed: null,
               };
               draftConfigsByKey.set(nextDraftThread.draftKey, nextDraftThread);
@@ -2569,6 +2722,7 @@ export const storeActions = {
           return {
             ...prev,
             doctorItems: items,
+            doctorChecked: true,
             discoveredModels: nextDiscovered,
             modelsLiveByAgent: nextLive,
             doctorLoading: false,
@@ -2831,7 +2985,7 @@ export const storeActions = {
   },
 
   async refreshAgentModels(agentId: string, force = false): Promise<void> {
-    if (!agentId) return;
+    if (!agentId || isBuiltinAgent(agentId, state.customAgents)) return;
     if (
       isDoctorReady(state.doctorItems) &&
       !isAgentInstalled(agentId, state.doctorItems)

@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { useStoreSelector } from "../ipc/store";
 import type { AgentDoctorItem, CustomAgentConfig, SshBinding } from "../ipc/types";
-import { getSelectableAgents, isDoctorReady } from "../utils/agents";
+import { getSelectableAgents } from "../utils/agents";
 
 const noAgents: AgentDoctorItem[] = [];
 const noCustom: CustomAgentConfig[] = [];
@@ -15,10 +15,13 @@ export function useProjectAgents(ssh?: SshBinding | null, currentAgentId?: strin
   const agentOverrides = useStoreSelector((s) => ssh ? undefined : s.settings.agentOverrides);
   const customAgents = useStoreSelector((s) => ssh ? noCustom : s.customAgents);
   const selectableAgents = useMemo(
-    () => getSelectableAgents({ doctorItems, settings: { agentOverrides }, customAgents, currentAgentId }),
-    [doctorItems, agentOverrides, customAgents, currentAgentId]
+    () => getSelectableAgents({
+      doctorItems, settings: { agentOverrides }, customAgents, currentAgentId,
+      includeBuiltin: !ssh && !!currentAgentId,
+    }),
+    [doctorItems, agentOverrides, customAgents, currentAgentId, ssh]
   );
-  const doctorReady = !!ssh || isDoctorReady(doctorItems);
+  const doctorReady = useStoreSelector((s) => !!ssh || s.doctorChecked);
   const available = selectableAgents.filter((agent) => agent.installed && !agent.unavailableReason);
   return {
     doctorItems, agentOverrides, customAgents, selectableAgents, doctorReady,

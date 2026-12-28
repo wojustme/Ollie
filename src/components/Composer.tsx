@@ -31,6 +31,7 @@ import {
 import "./composer.css";
 import { Select } from "./Select";
 import { ComposerPopover } from "./ComposerPopover";
+import { ChatgptUsageButton } from "./ChatgptUsageButton";
 import { ComputerScopePill } from "./ComputerScopePill";
 import { ContextUsageRing } from "./ContextUsageRing";
 import { ConversationConfig, useModelChoices } from "./ConversationConfig";
@@ -49,12 +50,16 @@ import { SshOffline, useSshOnline } from "./SshStatus";
 import { useProjectAgents } from "./useProjectAgents";
 import { sshLabel, supportsSshSteering } from "../ipc/ssh";
 import { useI18n } from "../i18n";
+import { providerLabel } from "../ipc/llm";
 import * as cmd from "../ipc/commands";
 import { handoffFrom, reviewerFor } from "../ipc/collaboration";
+import { builtinInputIssue, findBuiltinModel, isBuiltinAgent, sharesHistoryWithNewProvider } from "../ipc/builtin";
 import { composerDrafts } from "../ipc/drafts";
 import {
   isDraftThreadId,
   pushToast,
+  queueContext,
+  queueContextChanged,
   storeActions,
   usePendingThreadUpdate,
   useStoreSelector,
@@ -123,7 +128,7 @@ interface ComposerProps {
 }
 
 export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, isTurnRunning }) => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const ssh = project?.ssh;
   const online = useSshOnline(ssh);
   const sendShortcut = useStoreSelector((s) => s.settings.sendShortcut);
@@ -160,7 +165,6 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const [expanded, setExpanded] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [activeFormats, setActiveFormats] = useState<ActiveFormats>(EMPTY_ACTIVE_FORMATS);
-  const fileInput = useComposerAttachments(draft, forking || pickingFolder);
   const editorRef = useRef<RichMarkdownInputHandle | null>(null);
   const doctorRequestedRef = useRef(false);
 
@@ -180,9 +184,36 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const { doctorItems, customAgents, selectableAgents, noInstalledAgents, unavailable } =
     useProjectAgents(ssh, agentId);
   const canSteerQueued = online && isTurnRunning && !reviewing && !preparing &&
+    !isBuiltinAgent(lastTurnAgentId ?? agentId, customAgents) &&
     !queue?.items.some((item) => item.steering) &&
     (!ssh || supportsSshSteering(lastTurnAgentId ?? agentId));
   const modelId = options.activeModelId ?? "";
+  const choices = useModelChoices(agentId, modelId, ssh ? doctorItems : undefined);
+  const { builtin, target } = choices;
+  const composingBuiltin = !ssh && isBuiltinAgent(queueEdit?.settings.agentId ?? agentId, customAgents);
+  const queuedTarget = useStoreSelector((s) => queueEdit && composingBuiltin ? s.llmConfig : undefined);
+  const readTarget = queuedTarget ? findBuiltinModel(queuedTarget, queueEdit?.settings.modelId) : target;
+  const usingChatgptPlan = composingBuiltin && readTarget?.provider.id === "chatgpt";
+  const plan = useStoreSelector(s => usingChatgptPlan ? s.llmConfig.chatgpt : undefined);
+  const planAccount = plan?.accounts.find(account => account.id === plan.activeId && account.signedIn);
+  const attachmentPolicy = !composingBuiltin ? "all" : readTarget?.model.vision ? "images" : "none";
+  const fileInput = useComposerAttachments(draft, forking || pickingFolder, attachmentPolicy);
+  const attachmentLabel = t(composingBuiltin ? "ollieAttach" : queueEdit ? "queueAttach" : "attachFiles");
+  const inputIssue = composingBuiltin && (readTarget || queueEdit)
+    ? builtinInputIssue(readTarget, attachments, queueEdit ? queueEdit.input.reasoningEffort : options.reasoningEffort)
+    : null;
+  const canRead = !!project && !ssh && composingBuiltin && !!readTarget?.model.tools &&
+    (!queueEdit || !queueContextChanged(queueEdit, thread, project));
+  const readScope = JSON.stringify([thread.threadId, queueContext(thread, project),
+    queueEdit?.id, queueEdit?.settings.modelId ?? modelId, reEdit?.turnSeq]);
+  const [grant, setGrant] = useState<string | null>(null);
+  const allowProjectRead = canRead && grant === readScope;
+  useEffect(() => {
+    setGrant(canRead && queueEdit?.input.allowProjectRead ? readScope : null);
+  }, [canRead, readScope, queueEdit?.input.allowProjectRead]);
+  const sharesHistory = useStoreSelector((s) => !!target && sharesHistoryWithNewProvider(
+    s.turnsByThread[thread.threadId], target.provider, reEdit?.turnSeq,
+  ));
   const effort = options.reasoningEffort ?? "";
   const speed = options.inferenceSpeed ?? "";
   const mode = clampExecutionMode(options.executionMode, project?.maxExecutionMode);
@@ -302,6 +333,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   }, [busy, draft, lastTurnSeq, pending, reEdit]);
   const readyToSend =
     online &&
+    (!builtin || (!!target && !inputIssue)) &&
     !pickingFolder &&
     !unavailable &&
     !submitting &&
@@ -309,12 +341,11 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     (!autoReview || reviewAvailable);
   const hasContent = !!prompt.trim() || attachments.length > 0;
   const canSubmit = hasContent && (queueEdit
-    ? !pending && !pickingFolder
+    ? !pending && !pickingFolder && !inputIssue
     : readyToSend && !forking && !(queueing && (reEdit || isDraft)));
 
   useEffect(() => setAutoReview(false), [agentId]);
 
-  const choices = useModelChoices(agentId, modelId, ssh ? doctorItems : undefined);
   const selected = useMemo(
     () => ({ agentId, modelId, effort, speed }),
     [agentId, modelId, effort, speed]
@@ -327,11 +358,11 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   };
 
   const slashItems = useMemo<SlashItem[]>(() => {
-    const items: SlashItem[] = [
+    const items: SlashItem[] = builtin ? [] : [
       { cmd: "/plan", desc: t("slashPlanDesc"), run: () => handleModeChange("plan") },
       { cmd: "/supervised", desc: t("slashSupervisedDesc"), run: () => handleModeChange("supervised") },
     ];
-    if (!ssh) {
+    if (!ssh && !builtin) {
       items.push(
         { cmd: "/auto-edit", desc: t("slashAutoEditDesc"), run: () => handleModeChange("accept_edits") },
         { cmd: "/full-access", desc: t("slashFullAccessDesc"), run: () => handleModeChange("auto") }
@@ -383,6 +414,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     );
   }, [
     activeSlashQuery,
+    builtin,
     draft,
     isDraft,
     lastTurnSeq,
@@ -487,7 +519,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
 
   const finishQueuedEdit = (save: boolean) => {
     if (!queueEdit) return;
-    storeActions.finishQueuedEdit(thread.threadId, queueEdit.id, save);
+    storeActions.finishQueuedEdit(thread.threadId, queueEdit.id, save, composingBuiltin ? allowProjectRead : undefined);
     setExpanded(false);
     editorRef.current?.focus("end");
   };
@@ -519,9 +551,13 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
         executionMode: mode,
         attachments: attachments.length > 0 ? attachments : undefined,
         autoReview,
+        ...(builtin && { allowProjectRead }),
         ...(current.reEdit ? { editFromSeq: current.reEdit.turnSeq } : {}),
       });
-      if (accepted) setAutoReview(false);
+      if (accepted) {
+        setAutoReview(false);
+        setGrant(null);
+      }
     } finally {
       finish(accepted);
     }
@@ -647,7 +683,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
             queue={queue}
             current={queueSettings}
             canSteer={canSteerQueued}
-            canResume={!busy && online && !pendingChoice}
+            canResume={!busy && online && !pendingChoice && (!builtin || !!target)}
             canEdit={!forking && !pending && !pickingFolder && !reEdit}
           />
         )}
@@ -676,13 +712,51 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           </div>
         )}
 
-        {handoff && (
+        {handoff && !builtin && (
           <div className="collaboration-note" role="status">
             <ArrowRightLeft size={13} />
             {t("handoffPending", {
               from: getAgentMeta(previousAgent, customAgents).name,
               to: getAgentMeta(agentId, customAgents).name,
             })}
+          </div>
+        )}
+
+        {builtin && !queueEdit && !target && (
+          <div className="collaboration-note ollie-model-warning" role="status">
+            <AlertTriangle size={14} />
+            <span>{t("ollieModelMissing")}</span>
+            <button type="button" className="config-link-btn" onClick={() => storeActions.openSettings("llm")}>
+              {t(choices.available.length ? "llmSettings" : "ollieConnect")}
+            </button>
+          </div>
+        )}
+        {usingChatgptPlan && (
+          <div className="collaboration-note chatgpt-plan-note">
+            <strong>{t("chatgptUsingPlan")}</strong>
+            {planAccount && <span title={planAccount.label}>{planAccount.label}</span>}
+            <ChatgptUsageButton />
+          </div>
+        )}
+        {target && sharesHistory && !queueEdit && (
+          <div className="collaboration-note" role="status">
+            <ArrowRightLeft size={13} />
+            <span>{t("ollieHistory", { provider: providerLabel(target.provider, locale === "zh-CN") })}</span>
+          </div>
+        )}
+        {inputIssue ? (
+          <div className="collaboration-note ollie-model-warning" role="status">
+            <AlertTriangle size={14} />{t(inputIssue)}
+            {!queueEdit && inputIssue === "ollieEffortUnavailable" && (
+              <button className="config-link-btn" type="button" disabled={!!pending || !!pendingChoice}
+                onClick={() => void storeActions.updateThread({
+                  threadId: thread.threadId, activeAgentId: agentId, activeModelId: modelId, reasoningEffort: null,
+                })}>{t("ollieAuto")}</button>
+            )}
+          </div>
+        ) : composingBuiltin && readTarget && !!attachments.length && (
+          <div className="collaboration-note" role="status">
+            <Paperclip size={14} />{t("ollieImageScope", { provider: providerLabel(readTarget.provider, locale === "zh-CN") })}
           </div>
         )}
 
@@ -714,6 +788,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               : queue?.paused ? t("queuePausedPlaceholder")
               : reviewing || preparing?.kind === "review" ? t("reviewDraft")
               : queueing ? t("queuePlaceholder")
+              : composingBuiltin ? t("olliePlaceholder")
               : t(ssh ? "sshPrompt" : "composerPlaceholder")
           }
         />
@@ -740,22 +815,30 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           </div>
         )}
 
+        {canRead && readTarget && (
+          <label className="ollie-project-read">
+            <input type="checkbox" checked={allowProjectRead} disabled={!!pending || forking}
+              onChange={(event) => setGrant(event.target.checked ? readScope : null)} />
+            <span>{t("ollieRead")}</span>
+            <span className="field-hint">{t("ollieReadScope", { provider: providerLabel(readTarget.provider, locale === "zh-CN") })}</span>
+          </label>
+        )}
         <div className="composer-toolbar">
           <div className="composer-controls">
-            <button
+            {attachmentPolicy !== "none" && <button
               type="button"
               className={queueEdit ? "btn btn-sm compose-queue-attach" : "icon-btn"}
-              title={`${t(queueEdit ? "queueAttach" : "attachFiles")} (${t("attachmentsLimit")})`}
-              aria-label={t(queueEdit ? "queueAttach" : "attachFiles")}
+              title={`${attachmentLabel} (${t("attachmentsLimit")})`}
+              aria-label={attachmentLabel}
               disabled={forking || !!pending || attachments.length >= MAX_ATTACHMENTS}
               onClick={() => void fileInput.pickFiles()}
             >
               <Paperclip size={15} />
-              {queueEdit && <span>{t("queueAttach")}</span>}
-            </button>
+              {queueEdit && <span>{attachmentLabel}</span>}
+            </button>}
 
             {queueEdit ? (
-              <span className="compose-queue-attach-hint">{t("queueAttachHint")}</span>
+              <span className="compose-queue-attach-hint">{t(attachmentPolicy === "images" ? "ollieImages" : composingBuiltin ? "ollieTextOnly" : "queueAttachHint")}</span>
             ) : (
               <>
                 {canMentionWorkspace && (
@@ -771,7 +854,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                   </button>
                 )}
 
-                {!ssh && (
+                {!ssh && !composingBuiltin && (
                   <button
                     type="button"
                     className="icon-btn"
@@ -832,7 +915,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           <div className="composer-actions">
             {!queueEdit && (
               <>
-                {computerUseEnabled && !ssh && (
+                {computerUseEnabled && !ssh && !builtin && (
                   <ComputerScopePill threadId={thread.threadId} />
                 )}
 
@@ -846,7 +929,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                   />
                 )}
 
-                <Select
+                {!builtin && <Select
                   className={`compose-permissions mode-${mode}`}
                   size="compact"
                   prefix={modeIcon}
@@ -869,7 +952,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                       {t(permissionScope)}
                     </div>
                   }
-                />
+                />}
               </>
             )}
 

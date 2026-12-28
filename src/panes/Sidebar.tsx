@@ -806,7 +806,7 @@ export const Sidebar: React.FC = () => {
               type="button"
               className={`icon-btn${
                 activeTab === "settings" &&
-                (settingsSection === "general" || settingsSection === "shortcuts")
+                (settingsSection === "general" || settingsSection === "shortcuts" || settingsSection === "llm")
                   ? " active"
                   : ""
               }`}

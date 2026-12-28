@@ -1,8 +1,9 @@
 import React, { useEffect, useRef } from "react";
 import { Compass, GripVertical, ListOrdered, Loader2, Paperclip, Pencil, Play, X } from "lucide-react";
 import { useI18n } from "../i18n";
+import { builtinInputIssue, builtinModelName, findBuiltinModel, isBuiltinAgent } from "../ipc/builtin";
 import { queueContextChanged, queueNeedsReview, storeActions, useStoreSelector, type MessageQueue, type QueueSettings } from "../ipc/store";
-import { formatModeLabel, getAgentMeta } from "../utils/agents";
+import { formatEffortLabel, formatModeLabel, getAgentMeta } from "../utils/agents";
 
 interface QueuedMessagesProps {
   threadId: string;
@@ -114,6 +115,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
 }: QueuedMessagesProps) {
   const { t } = useI18n();
   const agents = useStoreSelector((s) => s.customAgents);
+  const config = useStoreSelector((s) => s.llmConfig);
   const runningAgent = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.agentId);
   const runningModel = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.modelId);
   const runningMode = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.executionMode);
@@ -125,7 +127,12 @@ export const QueuedMessages = React.memo(function QueuedMessages({
     ? s.draftThread : s.threads.find((th) => th.threadId === threadId));
   const project = useStoreSelector((s) => s.projects.find((p) => p.projectId === thread?.projectId));
   const contextChanged = first && thread && queueContextChanged(first, thread, project);
-  const settingsChanged = first && queueNeedsReview(first.settings, current);
+  const savedTarget = first && isBuiltinAgent(first.settings.agentId, agents)
+    ? findBuiltinModel(config, first.settings.modelId) : undefined;
+  const lostCapability = savedTarget && first &&
+    ((first.input.allowProjectRead && !savedTarget.model.tools) ||
+      builtinInputIssue(savedTarget, [], first.input.reasoningEffort));
+  const settingsChanged = first && (lostCapability || queueNeedsReview(first.settings, current));
   const conflict = first && queue.paused && !first.uncertain && !first.unsaved && (contextChanged || settingsChanged);
   const startDrag = useQueueDrag(threadId);
   const editingIndex = queue.items.findIndex((item) => item.editDraft);
@@ -183,8 +190,12 @@ export const QueuedMessages = React.memo(function QueuedMessages({
           const canSteerItem = running && thread && !item.unsaved && !uncertain && !queueContextChanged(item, thread, project)
             && !queueNeedsReview(settings, current) && !queueNeedsReview(running, settings);
           const agent = getAgentMeta(settings.agentId, agents).name;
-          const mode = formatModeLabel(settings.executionMode, t);
-          const details = [agent, settings.modelId ?? t("modelDefault"), mode,
+          const builtin = isBuiltinAgent(settings.agentId, agents);
+          const model = builtin ? builtinModelName(config, settings.modelId) : settings.modelId;
+          const mode = builtin ? t(input.allowProjectRead ? "ollieRead" : files.length ? "ollieImages" : "ollieTextOnly")
+            : formatModeLabel(settings.executionMode, t);
+          const details = [agent, model || t("modelDefault"), mode,
+            builtin && input.reasoningEffort && formatEffortLabel(input.reasoningEffort, t),
             input.autoReview && t("reviewOnce")].filter(Boolean).join(" · ");
           return (
             <li key={id} data-queue-id={id} aria-current={editDraft ? "true" : undefined}>
@@ -201,7 +212,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
               <span className="compose-queue-index">{index + 1}</span>
               <bdi title={uncertain ? t("queueUncertain") : preview}>{uncertain && "⚠ "}{preview}</bdi>
               <span className="compose-queue-config" title={details} aria-label={details}>
-                <span>{agent}{settings.modelId && " · " + settings.modelId}</span>
+                <span>{agent}{model && " · " + model}</span>
                 <span>{mode}{input.autoReview && " · " + t("reviewOnce")}</span>
               </span>
               {files.length > 0 && (
@@ -210,7 +221,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
                 </span>
               )}
               <div className="compose-queue-actions">
-                <button
+                {!builtin && <button
                   type="button"
                   className="icon-btn compose-queue-steer"
                   aria-label={t("queueSteer", position)}
@@ -219,7 +230,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
                   onClick={() => void storeActions.steerQueuedMessage(threadId, id)}
                 >
                   {steering ? <Loader2 size={14} className="spin" /> : <Compass size={14} />}
-                </button>
+                </button>}
                 <button
                   type="button"
                   className="icon-btn"

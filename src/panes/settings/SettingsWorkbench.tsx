@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Bot, Keyboard, Plug, SlidersHorizontal } from "lucide-react";
+import { Bot, Boxes, Keyboard, Plug, SlidersHorizontal } from "lucide-react";
 import { useI18n } from "../../i18n";
-import { useStoreSelector } from "../../ipc/store";
+import { type SettingsSection, useStoreSelector } from "../../ipc/store";
 import { BUILTIN_AGENT_IDS } from "../../ipc/types";
 import { isDoctorReady } from "../../utils/agents";
 import { AgentsPane } from "../AgentsPane";
@@ -10,7 +10,9 @@ import { GeneralSettingsSection } from "./GeneralSettingsSection";
 import { ShortcutsSection } from "./ShortcutsSection";
 import "./settings-workbench.css";
 
-export type SettingsSection = "general" | "agents" | "mcp" | "shortcuts";
+export type { SettingsSection };
+
+const LlmSection = React.lazy(() => import("./llm/LlmSection"));
 
 export interface SettingsWorkbenchProps {
   initialSection?: SettingsSection;
@@ -103,6 +105,11 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
           ? `${installedAgentsCount}/${totalAgentsCount}`
           : undefined,
         badgeWarn: doctorReady && installedAgentsCount === 0,
+      },
+      {
+        id: "llm" as const,
+        label: t("llmSettings"),
+        icon: <Boxes size={15} />,
       },
       {
         id: "mcp",
@@ -228,6 +235,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
             <AgentsPane key="embedded-cli" embeddedMode="cli" />
           </div>
         )}
+        {activeSection === "llm" && <LlmSection />}
         {activeSection === "mcp" && (
           <div className="sw-embedded-host">
             <AgentsPane key="embedded-mcp" embeddedMode="mcp" />

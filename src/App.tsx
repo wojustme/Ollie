@@ -93,6 +93,9 @@ export const App: React.FC = () => {
   // Bootstrap state & engine event stream once on mount
   useEffect(() => {
     void storeActions.init();
+    if (import.meta.env.DEV && !isTauriRuntime() && new URLSearchParams(location.search).get("settings") === "llm") {
+      storeActions.openSettings("llm");
+    }
   }, []);
 
   useEffect(() => {

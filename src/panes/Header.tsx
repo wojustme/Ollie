@@ -145,16 +145,13 @@ export const Header: React.FC = () => {
         ? t("keepAwakeOff")
         : t("keepAwakeAuto");
 
-  const settingsSectionLabel =
-    settingsSection === "agents"
-      ? t("agentsModeCli")
-      : settingsSection === "mcp"
-        ? t("agentsModeMcp")
-        : settingsSection === "shortcuts"
-          ? locale === "zh-CN"
-            ? "快捷键"
-            : "Shortcuts"
-          : null;
+  const settingsSectionLabel = {
+    general: null,
+    llm: t("llmSettings"),
+    agents: t("agentsModeCli"),
+    mcp: t("agentsModeMcp"),
+    shortcuts: locale === "zh-CN" ? "快捷键" : "Shortcuts",
+  }[settingsSection];
 
   const globalViewMeta =
     activeTab === "approvals"

@@ -352,6 +352,10 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
       .replace(/[^a-z0-9_-]/g, "-");
     const cmdParts = customCommandStr.trim().split(/\s+/).filter(Boolean);
     if (!cleanId || !customDisplayName.trim() || cmdParts.length === 0) return;
+    if (cleanId === "ollie" && editingCustomMode !== "ollie") {
+      pushToast(t("ollieReserved"), "warn");
+      return;
+    }
 
     const existing = customAgents.find((c) => c.agentId === cleanId);
     const envAllowlist = customEnvStr

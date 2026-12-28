@@ -70,6 +70,36 @@
   overflow-y: auto;
   padding-inline: 7px;
 }
+.composer-box .chatgpt-plan-note {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 9px;
+}
+.chatgpt-plan-note span {
+  color: var(--ink-muted);
+  max-width: 55%;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.ollie-model-warning, .ollie-project-read {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding-inline: 7px;
+}
+.ollie-project-read {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+.ollie-project-read input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.ollie-project-read .field-hint { overflow-wrap: anywhere; }
 .composer-box .reedit-banner {
   align-items: center;
   padding: 5px 8px;
@@ -534,8 +564,7 @@
 .composer-config-trigger[aria-expanded="true"] { border-color: var(--accent-border); }
 .composer-config-trigger > strong,
 .config-pill-model,
-.config-pill-detail,
-.config-model-name > * {
+.config-pill-detail {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -821,39 +850,8 @@
 .config-link-btn:hover {
   text-decoration: underline;
 }
-.config-agent-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.config-agent-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 9px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-default);
-  background: var(--bg-elevated);
-  color: var(--ink-primary);
-  font-size: 12px;
-  font-weight: 550;
-  transition: border-color 110ms ease, background 110ms ease;
-}
-.config-agent-chip:hover:not(:disabled) {
-  border-color: var(--border-strong);
-  background: var(--bg-elevated-hover);
-}
-.config-agent-chip.is-selected {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-.config-agent-chip.is-unavailable {
-  opacity: 0.45;
-}
-.config-agent-chip-check {
-  color: var(--accent);
-  flex-shrink: 0;
+.config-model-group {
+  min-height: 0;
 }
 .config-model-search {
   position: relative;
@@ -881,6 +879,9 @@
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
+}
+.config-model-list:empty {
+  display: none;
 }
 .config-model-row {
   display: flex;
@@ -1052,6 +1053,8 @@
   --panel-width: 504px;
   left: clamp(0px, 100% - var(--panel-width), 3 * (28px + var(--tool-gap)));
   width: min(var(--panel-width), 100%);
+  /* Leave room for the app header and the composer toolbar at minimum window height. */
+  max-height: calc(100vh - 120px);
   padding: 0;
   background: var(--bg-surface);
   border-radius: var(--radius-lg);
@@ -1074,26 +1077,6 @@
   color: var(--ink-secondary);
 }
 
-/* Only the two-line model picker needs more space than a standard Select. */
-.config-model-select { height: 52px; }
-.config-model-select .ui-select-value { gap: 10px; }
-.config-model-mark {
-  width: 30px;
-  height: 30px;
-  border-radius: var(--radius-sm);
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-.config-model-name {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-.config-model-name > strong { font-weight: 600; }
-.config-model-name > .mono { color: var(--ink-muted); font-size: 11px; }
-
 @container (max-width: 790px) {
   .config-pill-detail { display: none; }
   .composer-config-trigger > strong { max-width: 104px; }
@@ -1115,7 +1098,7 @@
   .composer-config-panel .modal-footer { padding-inline: 14px; }
 }
 @container (max-width: 490px) {
-  .config-pill-model { display: none; }
+  .config-pill-model:not(.is-builtin) { display: none; }
 }
 @container (max-width: 460px) {
   .compose-queue-attach span { display: none; }

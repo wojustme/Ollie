@@ -1,6 +1,8 @@
 import type { RecoveryPreview, RecoveryStamp, RecoveryTarget, Rescue } from "./recovery";
 import manifest from "../../package.json" with { type: "json" };
 import { approvalChoices } from "./approvals.ts";
+import { builtinDefault, builtinDefaultEffort, builtinInputIssue, findBuiltinModel, isBuiltinAgent } from "./builtin.ts";
+import { getLlmConfig } from "./llmPreview.ts";
 import { handoffFrom, reviewerFor, reviewerForTurn } from "./collaboration.ts";
 import { supportsSshSteering, validPort } from "./ssh.ts";
 import type {
@@ -1446,6 +1448,9 @@ export const previewBackend = {
 
   async mutateMessageQueue(threadId: string, change: QueueMutation): Promise<void> {
     const items = pendingMessages.get(threadId) ?? [];
+    if ("entry" in change && isBuiltinAgent(change.entry.input.agentId, db.customAgents) && !change.entry.input.modelId) {
+      throw new Error("Choose a specific model before queuing.");
+    }
     switch (change.kind) {
       case "add":
         if (change.front) items.unshift(clone(change.entry));
@@ -1715,6 +1720,11 @@ export const previewBackend = {
     const proj = normalizedProjectId
       ? db.projects.find((p) => p.projectId === normalizedProjectId)
       : undefined;
+    const activeAgentId = input.agentId ?? proj?.defaultAgentId ?? db.settings.defaultAgentId;
+    const builtin = isBuiltinAgent(activeAgentId, db.customAgents);
+    if (builtin && proj?.ssh) throw new Error("Ollie is available for local projects only.");
+    const defaultModel = builtin ? builtinDefault(getLlmConfig(), proj)
+      : proj?.defaultAgentId === activeAgentId ? proj.defaultModelId : null;
     const threadId = uid("thr");
     const defaultTitle = normalizedProjectId
       ? "New Thread"
@@ -1726,10 +1736,12 @@ export const previewBackend = {
       projectId: normalizedProjectId,
       title: input.title?.trim() || defaultTitle,
       status: "idle",
-      activeAgentId: input.agentId ?? proj?.defaultAgentId ?? db.settings.defaultAgentId,
-      activeModelId: input.modelId ?? proj?.defaultModelId ?? null,
-      reasoningEffort: input.reasoningEffort ?? (proj?.ssh ? null : "medium"),
-      inferenceSpeed: input.inferenceSpeed ?? null,
+      activeAgentId,
+      activeModelId: input.modelId ?? defaultModel,
+      reasoningEffort: builtin
+        ? input.reasoningEffort ?? (input.modelId ? null : builtinDefaultEffort(getLlmConfig(), proj))
+        : input.reasoningEffort ?? (proj?.ssh ? null : "medium"),
+      inferenceSpeed: builtin ? null : input.inferenceSpeed ?? null,
       executionMode: input.executionMode ?? proj?.defaultExecutionMode ?? "supervised",
       nativeSessionId: null,
       nativeSessionAgentId: null,
@@ -1755,6 +1767,12 @@ export const previewBackend = {
       const key = "__draft__:" + (normalizedProjectId ?? "direct");
       const pending = pendingMessages.get(key)?.[0];
       if (!pending || pending.requestId !== requestId) throw new Error("Missing first submission");
+      if (builtin) {
+        if (!pending.input.modelId || (input.modelId && input.modelId !== pending.input.modelId)) {
+          throw new Error("The queued model does not match this chat.");
+        }
+        thread.activeModelId = pending.input.modelId;
+      }
       pendingMessages.delete(key);
       pendingMessages.set(threadId, [{
         ...pending, input: { ...pending.input, threadId }, historyEpoch: thread.historyEpoch,
@@ -1771,11 +1789,24 @@ export const previewBackend = {
   async updateThread(input: UpdateThreadInput): Promise<ThreadRecord> {
     const thread = db.threads.find((t) => t.threadId === input.threadId);
     if (!thread) throw new Error("Thread not found");
+    const builtin = isBuiltinAgent(input.activeAgentId ?? thread.activeAgentId, db.customAgents);
+    if (builtin && previewSsh(thread)) throw new Error("Ollie is available for local projects only.");
     if (input.title !== undefined) thread.title = input.title;
+    if (builtin) {
+      const project = db.projects.find(p => p.projectId === thread.projectId);
+      const existing = thread.activeAgentId === "ollie" && thread.activeModelId;
+      thread.activeModelId = input.activeModelId ?? (existing || builtinDefault(getLlmConfig(), project));
+      thread.reasoningEffort = input.reasoningEffort !== undefined ? input.reasoningEffort :
+        existing === thread.activeModelId ? thread.reasoningEffort :
+          input.activeModelId ? null : builtinDefaultEffort(getLlmConfig(), project);
+      thread.inferenceSpeed = null;
+    } else {
+      if (input.activeModelId !== undefined) thread.activeModelId = input.activeModelId;
+      else if (input.activeAgentId && input.activeAgentId !== thread.activeAgentId) thread.activeModelId = null;
+      if (input.reasoningEffort !== undefined) thread.reasoningEffort = input.reasoningEffort;
+      if (input.inferenceSpeed !== undefined) thread.inferenceSpeed = input.inferenceSpeed;
+    }
     if (input.activeAgentId !== undefined) thread.activeAgentId = input.activeAgentId;
-    if (input.activeModelId !== undefined) thread.activeModelId = input.activeModelId;
-    if (input.reasoningEffort !== undefined) thread.reasoningEffort = input.reasoningEffort;
-    if (input.inferenceSpeed !== undefined) thread.inferenceSpeed = input.inferenceSpeed;
     if (input.executionMode !== undefined) thread.executionMode = input.executionMode;
     if (input.pinned !== undefined) thread.pinned = input.pinned;
     if (input.archived !== undefined) {
@@ -1939,14 +1970,31 @@ export const previewBackend = {
         throw new Error("Cannot re-edit a peer review turn");
       }
     }
+    const agentId = input.agentId ?? thread.activeAgentId;
+    const builtin = isBuiltinAgent(agentId, db.customAgents);
+    if (builtin) {
+      const project = db.projects.find(p => p.projectId === thread.projectId);
+      const config = getLlmConfig();
+      const selected = thread.activeAgentId === agentId ? thread.activeModelId : null;
+      const modelId = input.modelId ?? selected ?? builtinDefault(config, project);
+      const target = findBuiltinModel(config, modelId);
+      if (!target) throw new Error("Select an available model before sending.");
+      const reasoningEffort = input.reasoningEffort !== undefined ? input.reasoningEffort :
+        selected === modelId ? thread.reasoningEffort : !input.modelId ? builtinDefaultEffort(config, project) : null;
+      if (project?.ssh || input.inferenceSpeed || input.autoReview ||
+          builtinInputIssue(target, input.attachments, reasoningEffort) ||
+          (input.allowProjectRead && (!project || !target.model.tools))) {
+        throw new Error("Unsupported Ollie operation.");
+      }
+      input = { ...input, modelId, reasoningEffort, inferenceSpeed: null };
+    }
     const remote = requireSshOnline(thread);
     if (remote) {
-      const agent = input.agentId ?? thread.activeAgentId;
-      if (!previewRemoteAgents.some((a) => a.agentId === agent) ||
+      if (!previewRemoteAgents.some((a) => a.agentId === agentId) ||
           !["plan", "supervised"].includes(input.executionMode ?? thread.executionMode)) {
         throw new Error("Remote projects require a remote agent in Plan or Supervised mode");
       }
-      if (input.autoReview && !reviewerFor(agent)) throw new Error("No peer reviewer");
+      if (input.autoReview && !reviewerFor(agentId)) throw new Error("No peer reviewer");
       thread.worktreePath = "/home/lin/.ollie/worktrees/" + thread.threadId;
       thread.worktreeBranch = "ollie/" + thread.threadId;
     }
@@ -1959,8 +2007,7 @@ export const previewBackend = {
       updateTokenTotals(thread, existing);
     }
     const nextSeq = editTarget ? editTarget.seq : existing.length + 1;
-    const agentId = input.agentId ?? thread.activeAgentId;
-    const contextMode = !source && thread.nativeSessionId && thread.nativeSessionAgentId === agentId
+    const contextMode = !source && !builtin && thread.nativeSessionId && thread.nativeSessionAgentId === agentId
       ? "native_resume" : "replay_folded";
 
     const isDirect = thread.projectId === null;
@@ -1971,9 +2018,10 @@ export const previewBackend = {
         thread.title === "新对话" ||
         (editTarget && thread.title === editTarget.prompt.slice(0, 48)))
     ) {
-      thread.title = input.prompt.slice(0, 48);
+      thread.title = input.prompt.slice(0, 48) || input.attachments?.[0]?.name || thread.title;
     }
     if (!source) {
+      if (agentId !== thread.activeAgentId) thread.activeModelId = null;
       thread.activeAgentId = agentId;
       if (input.modelId !== undefined) thread.activeModelId = input.modelId;
       if (input.reasoningEffort !== undefined) thread.reasoningEffort = input.reasoningEffort;
@@ -2005,7 +2053,7 @@ export const previewBackend = {
       status: "running",
       errorMessage: null,
       preSnapshotRef:
-        source || isDirect
+        source || isDirect || builtin
           ? null
           : `refs/ollie/snapshots/t${nextSeq}-pre-${Math.random().toString(16).slice(2, 6)}`,
       postSnapshotRef: null,
@@ -2040,7 +2088,7 @@ export const previewBackend = {
       return clone(turn);
     }
 
-    const reasoningChunks = source
+    const reasoningChunks = builtin ? [] : source
       ? [
           "Reviewing the provided response and patch without tools or workspace access.",
         ]
@@ -2055,7 +2103,11 @@ export const previewBackend = {
             "Planning minimal, well-typed edits with snapshot protection.",
           ];
 
-    const responseText = source
+    const responseText = builtin
+      ? db.settings.locale === "zh-CN"
+        ? "这是 Ollie Agent 的浏览器预览。消息已绑定所选模型。此回复为模拟生成，未联系服务商，也未读取项目。"
+        : "This is the Ollie Agent browser preview. Your message is bound to the selected model. This reply is simulated. No provider was contacted and no project files were read."
+      : source
       ? `**Preview review of #${source.seq}**\n\nCheck error propagation and add a cancellation regression test. No files were modified.`
       : isDirect
         ? `Direct chat reply for **"${input.prompt.slice(0, 80)}"** using \`${agentId}\`.\n\n` +
@@ -2123,13 +2175,13 @@ export const previewBackend = {
       }
 
       if (streamToken.cancelled) return;
-      if (!source && !isDirect) {
+      if (!source && !isDirect && (!builtin || input.allowProjectRead)) {
         const toolCall: TurnRecord["toolCalls"][number] = {
           callId: uid("tc"),
-          name: "search_workspace",
-          kind: "search",
-          inputSummary: `rg --files "${input.prompt.slice(0, 28)}"`,
-          outputPreview: "Found 4 relevant files in src/ and crates/.",
+          name: builtin ? "read_file" : "search_workspace",
+          kind: builtin ? "read" : "search",
+          inputSummary: builtin ? "README.md · 1–8" : `rg --files "${input.prompt.slice(0, 28)}"`,
+          outputPreview: builtin ? "Preview only. No project files were read." : "Found 4 relevant files in src/ and crates/.",
           status: "running",
           startedAt: nowIso(),
           completedAt: null,
@@ -2141,7 +2193,7 @@ export const previewBackend = {
           turnId: turn.turnId,
           toolCall: clone(toolCall),
         });
-        emit({
+        if (!builtin) emit({
           type: "plan_updated",
           threadId: thread.threadId,
           turnId: turn.turnId,
@@ -2177,14 +2229,14 @@ export const previewBackend = {
       }
 
       if (streamToken.cancelled) return;
-      turn.planItems = source || isDirect ? [] : [
+      turn.planItems = source || isDirect || builtin ? [] : [
         { id: "s1", title: "Analyze prompt & workspace context", status: "completed" },
         { id: "s2", title: "Draft verified implementation response", status: "completed" },
       ];
       turn.status = "completed";
       turn.completedAt = nowIso();
       turn.postSnapshotRef =
-        source || isDirect
+        source || isDirect || builtin
           ? null
           : `refs/ollie/snapshots/t${nextSeq}-post-${Math.random().toString(16).slice(2, 6)}`;
       turn.usage = {
@@ -2195,7 +2247,10 @@ export const previewBackend = {
         totalCostUsd: 0.0046,
       };
       thread.status = "idle";
-      if (!source) {
+      if (builtin) {
+        thread.nativeSessionAgentId = thread.nativeSessionId = null;
+        boundModels.delete(thread.threadId);
+      } else if (!source) {
         thread.nativeSessionAgentId = agentId;
         thread.nativeSessionId = contextMode === "native_resume" ? thread.nativeSessionId : uid("sess");
         boundModels.set(thread.threadId, selectedModel);
@@ -2217,6 +2272,7 @@ export const previewBackend = {
     const turns = db.turnsByThread[threadId] ?? [];
     const active = turns[turns.length - 1];
     if (active?.reviewOfSeq != null) throw new Error("Review is read-only");
+    if (isBuiltinAgent(active?.agentId, db.customAgents)) throw new Error("Ollie does not support steering.");
     if (requireSshOnline(db.threads.find((t) => t.threadId === threadId)) &&
         (!active || !supportsSshSteering(active.agentId))) throw new Error("Agent cannot be steered");
     if (!active || active.status !== "running" || !note.trim()) throw new Error("No active turn or empty note");
@@ -2248,6 +2304,13 @@ export const previewBackend = {
     if (active && active.status === "running") {
       active.status = "cancelled";
       active.completedAt = nowIso();
+      for (const toolCall of active.toolCalls) {
+        if (toolCall.status !== "running") continue;
+        toolCall.status = "failed";
+        toolCall.completedAt = active.completedAt;
+        toolCall.outputPreview = db.settings.locale === "zh-CN" ? "已取消" : "Cancelled";
+        emit({ type: "tool_call_updated", threadId, turnId: active.turnId, toolCall: clone(toolCall) });
+      }
       emit({ type: "turn_finished", turn: clone(active) });
     }
     const thread = db.threads.find((t) => t.threadId === threadId);
@@ -2264,7 +2327,8 @@ export const previewBackend = {
     return {
       attachmentId: uid("att"),
       name,
-      mimeType: name.endsWith(".png") ? "image/png" : name.endsWith(".wav") ? "audio/wav" : "text/plain",
+      mimeType: /\.png$/i.test(name) ? "image/png" : /\.jpe?g$/i.test(name) ? "image/jpeg" :
+        /\.webp$/i.test(name) ? "image/webp" : name.endsWith(".wav") ? "audio/wav" : "text/plain",
       path: sourcePath,
       sizeBytes: 4096,
     };
@@ -2596,6 +2660,7 @@ export const previewBackend = {
 
   async upsertCustomAgent(config: CustomAgentConfig): Promise<CustomAgentConfig> {
     const idx = db.customAgents.findIndex((c) => c.agentId === config.agentId);
+    if (idx === -1 && config.agentId.trim() === "ollie") throw new Error("Reserved agent ID.");
     const saved = { ...clone(config), createdAt: config.createdAt || nowIso() };
     if (idx === -1) db.customAgents.push(saved);
     else db.customAgents[idx] = saved;

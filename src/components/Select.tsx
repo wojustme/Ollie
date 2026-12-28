@@ -8,11 +8,18 @@ export interface SelectOption<T extends string = string> {
   value: T;
   label: string;
   description?: string;
+  icon?: React.ReactNode;
   dotColor?: string;
   badge?: string;
   badgeTone?: SelectBadgeTone;
   disabled?: boolean;
   locked?: boolean;
+}
+
+function optionIcon(option: SelectOption | null) {
+  return option?.icon ?? (option?.dotColor && (
+    <span className="ui-select-dot" style={{ background: option.dotColor }} />
+  ));
 }
 
 interface SelectProps<T extends string = string> {
@@ -212,7 +219,8 @@ export function Select<T extends string = string>({
   }, [open, highlightIdx]);
 
   const handleTriggerKeyDown = (ev: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (isDisabled) return;
+    // The menu's document capture handler may have just committed this key.
+    if (ev.defaultPrevented || isDisabled) return;
     if (ev.key === "ArrowDown" || ev.key === "ArrowUp" || ev.key === "Enter" || ev.key === " ") {
       if (!open) {
         ev.preventDefault();
@@ -255,11 +263,7 @@ export function Select<T extends string = string>({
           {prefix && <span className="ui-select-prefix">{prefix}</span>}
           {loading ? (
             <Loader2 size={size === "compact" ? 12 : 13} className="ui-select-spinner spin" />
-          ) : (
-            selectedOption?.dotColor && (
-              <span className="ui-select-dot" style={{ background: selectedOption.dotColor }} />
-            )
-          )}
+          ) : optionIcon(selectedOption)}
           {renderValue && !loading ? (
             renderValue(selectedOption)
           ) : (
@@ -321,9 +325,7 @@ export function Select<T extends string = string>({
                       }}
                     >
                       <span className="ui-select-option-main">
-                        {opt.dotColor && (
-                          <span className="ui-select-dot" style={{ background: opt.dotColor }} />
-                        )}
+                        {optionIcon(opt)}
                         <span className="ui-select-option-texts">
                           <span className="ui-select-option-label">{opt.label}</span>
                           {opt.description && (

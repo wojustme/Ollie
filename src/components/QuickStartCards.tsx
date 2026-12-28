@@ -13,6 +13,7 @@ import {
 import "./quick-start.css";
 import { useI18n, type Locale } from "../i18n";
 import { composerDrafts } from "../ipc/drafts";
+import { builtinInputIssue } from "../ipc/builtin";
 import {
   isDraftThreadId,
   pushToast,
@@ -101,6 +102,39 @@ export function focusComposerTextarea() {
       focusEditor();
     }
   });
+}
+
+function readOnlyCards(zh: boolean): QuickStartCardItem[] {
+  return [
+    {
+      id: "startup", tone: "accent", icon: Terminal,
+      title: zh ? "查找启动命令" : "Find the start command",
+      description: zh ? "从项目说明和配置中找到启动方式" : "Check the README and project configuration",
+      prompt: zh ? "这个项目的启动命令定义在哪里？请引用文件路径和行号。"
+        : "Where is the start command defined? Cite file paths and line numbers.",
+    },
+    {
+      id: "modules", tone: "teal", icon: Layers,
+      title: zh ? "梳理模块结构" : "Map the project",
+      description: zh ? "了解入口文件和目录职责" : "Locate entry points and explain the directories",
+      prompt: zh ? "请根据项目文件说明核心模块和主要入口，给出对应路径和行号。"
+        : "Explain the main modules and entry points. Cite the paths and lines you used.",
+    },
+    {
+      id: "tests", tone: "amber", icon: FlaskConical,
+      title: zh ? "定位测试用例" : "Locate tests",
+      description: zh ? "找到测试文件并解释覆盖范围" : "Find test files and explain what they cover",
+      prompt: zh ? "请查找测试文件，选一个例子说明它验证的行为，并引用文件路径和行号。"
+        : "Find the tests and explain one example, with file and line references.",
+    },
+    {
+      id: "dependencies", tone: "violet", icon: Code2,
+      title: zh ? "了解项目依赖" : "Inspect dependencies",
+      description: zh ? "查看依赖清单和版本约束" : "Check manifests and version constraints",
+      prompt: zh ? "请查看依赖清单，说明主要依赖和版本约束，并标出对应文件和行号。"
+        : "Explain the main dependencies and version constraints. Cite the relevant files and lines.",
+    },
+  ];
 }
 
 function buildQuickStartCards(
@@ -307,12 +341,15 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
     const choices = useModelChoices(agentId, modelId, ssh ? doctorItems : undefined);
 
     const isBusy = Boolean(busy || preparing || forking || snapshot.pending);
-    const canSendNow =
-      online && !unavailable && !isBusy;
+    // Project prompts should go through the composer so the user can grant file access.
+    const readOnly = !isDirect && !!choices.target?.model.tools;
+    const canSendNow = online && !unavailable && !isBusy &&
+      (!choices.builtin || (!readOnly && !builtinInputIssue(choices.target, snapshot.attachments, effort)));
 
     const cards = useMemo(
-      () => buildQuickStartCards(locale, isDirect, project?.name ?? "", Boolean(ssh)),
-      [locale, isDirect, project?.name, ssh]
+      () => readOnly ? readOnlyCards(isZh)
+        : buildQuickStartCards(locale, isDirect || choices.builtin, project?.name ?? "", Boolean(ssh)),
+      [locale, isDirect, project?.name, ssh, readOnly, isZh, choices.builtin]
     );
 
     const knownPrompts = useMemo(() => new Set(cards.map((c) => c.prompt)), [cards]);
@@ -347,7 +384,7 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
     const sendImmediately = useCallback(
       async (card: QuickStartCardItem) => {
         if (isBusy) return;
-        if (!online) {
+        if (!online || (choices.builtin && !canSendNow)) {
           populateComposer(card.prompt);
           return;
         }
@@ -392,6 +429,7 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
         modelId,
         online,
         populateComposer,
+        canSendNow,
         speed,
         ssh,
         t,
@@ -416,6 +454,7 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
       ? isZh
         ? "点击填入 · Shift+点击直接发送"
         : "Click to fill · Shift+Click to send"
+      : readOnly ? (isZh ? "点击填入后，勾选「允许本轮读取项目文件」" : "Fill the composer, then allow project reads")
       : isZh
         ? "点击填入输入框"
         : "Click to fill composer";

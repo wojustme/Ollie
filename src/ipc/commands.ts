@@ -667,15 +667,16 @@ export async function pickDirectory(defaultPath?: string): Promise<string | null
   return typeof selected === "string" ? selected : null;
 }
 
-export async function pickFiles(): Promise<string[]> {
+export async function pickFiles(imagesOnly = false): Promise<string[]> {
   if (!isTauriRuntime()) {
-    return ["README.md", "layout.png", "feedback.wav"].map((name) =>
+    return (imagesOnly ? ["layout.png"] : ["README.md", "layout.png", "feedback.wav"]).map((name) =>
       `/Users/dev/workspace/ollie-desktop/${name}`
     );
   }
   const selected = await openNativeDialog({
     directory: false,
     multiple: true,
+    filters: imagesOnly ? [{ name: "PNG, JPEG, WebP", extensions: ["png", "jpeg", "jpg", "webp"] }] : undefined,
   });
   if (!selected) return [];
   return Array.isArray(selected) ? selected : [selected];

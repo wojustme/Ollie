@@ -51,8 +51,11 @@ import { extractScreenshotPath, getScreenshotFileName } from "../ipc/computer";
 import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import { approvalChoices } from "../ipc/approvals";
 import { composerDrafts } from "../ipc/drafts";
+import { builtinModelName, isBuiltinAgent, limitedChatgptVersion } from "../ipc/builtin";
+import { ChatgptUsageButton } from "../components/ChatgptUsageButton";
 import { historyActions, isThreadRunning, reviewerForTurn, shouldShowContextTag } from "../ipc/collaboration";
 import {
+  formatEffortLabel,
   getAgentMeta,
   isAgentEnabled,
   isAgentInstalled,
@@ -621,6 +624,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
   }) => {
     const { locale, t } = useI18n();
     const isRunning = turn.status === "running" || turn.status === "pending";
+    const planLimit = limitedChatgptVersion(turn, customAgents) !== null;
     const hasThinking = Boolean(turn.reasoningText) || turn.planItems.length > 0;
     const showThinking = isRunning && hasThinking && !turn.assistantText;
     const [reasoningOpen, setReasoningOpen] = useState(showThinking);
@@ -639,8 +643,13 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
       isAgentInstalled(reviewer, doctorItems) &&
       isAgentEnabled(reviewer, { agentOverrides });
     const reviewSeq = turn.reviewOfSeq;
+    const canRetry = !planLimit && (turn.status === "failed" || turn.status === "cancelled") &&
+      reviewSeq == null && (!!turn.prompt.trim() || turn.attachments.length > 0);
     const from = turn.handoffFromAgentId;
     const agentMeta = getAgentMeta(turn.agentId, customAgents);
+    const builtinModel = useStoreSelector((s) =>
+      isBuiltinAgent(turn.agentId, customAgents) ? builtinModelName(s.llmConfig, turn.modelId) : null
+    );
 
     useEffect(() => {
       return () => {
@@ -773,6 +782,11 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     const snapshotShortRef = (turn.postSnapshotRef ?? turn.preSnapshotRef ?? "").slice(-7);
     const headerMeta = useMemo(
       () => {
+        if (builtinModel !== null) {
+          const parts = [builtinModel || t("modelDefault")];
+          if (turn.reasoningEffort) parts.push(formatEffortLabel(turn.reasoningEffort, t));
+          return { parts, text: parts.join(" · ") };
+        }
         if (remote) {
           const parts = [turn.modelId || t("modelDefault"), turn.reasoningEffort, turn.inferenceSpeed].filter(Boolean);
           return { parts, text: parts.join(" · ") };
@@ -792,6 +806,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
         );
       },
       [
+        builtinModel,
         remote,
         turn.agentId,
         turn.modelId,
@@ -1147,8 +1162,10 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
 
             {turn.status === "failed" && turn.errorMessage && (
               <div className="turn-error-banner">
-                <span className="turn-error-text">{turn.errorMessage}</span>
-                {reviewSeq == null && (turn.prompt.trim() || turn.attachments.length > 0) && (
+                <span className="turn-error-text" title={planLimit ? turn.errorMessage : undefined}>
+                  {planLimit ? t("chatgptUsageLimit") : turn.errorMessage}
+                </span>
+                {planLimit ? <ChatgptUsageButton className="btn btn-xs btn-primary" /> : canRetry && (
                   <button
                     type="button"
                     className="btn btn-xs btn-danger turn-retry-btn"
@@ -1169,9 +1186,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                 className={`turn-meta-bar${confirmingReview ? " is-confirming" : ""}`}
               >
                 <div className="turn-meta-actions">
-                  {(turn.status === "failed" || turn.status === "cancelled") &&
-                    reviewSeq == null &&
-                    (turn.prompt.trim() || turn.attachments.length > 0) && (
+                  {canRetry && (
                       <button
                         type="button"
                         className="btn btn-xs turn-meta-retry-btn"
@@ -1383,7 +1398,7 @@ export const ConversationPane: React.FC = () => {
       executionMode: draftThread.executionMode,
       nativeSessionId: null,
       nativeSessionAgentId: null,
-      historyEpoch: 1,
+      historyEpoch: 0, // Matches the pre-creation queue context for this draft.
       pinned: false,
       archived: false,
       worktreePath: null,
@@ -1443,18 +1458,23 @@ export const ConversationPane: React.FC = () => {
   const handleRetry = useCallback(
     (turn: TurnRecord) => {
       if (!thread) return;
+      if ((isBuiltinAgent(turn.agentId, customAgents) || isBuiltinAgent(thread.activeAgentId, customAgents)) &&
+          (turn.agentId !== thread.activeAgentId || !turn.modelId || turn.modelId !== thread.activeModelId)) {
+        pushToast(t("ollieRetryChanged"), "warn");
+        return;
+      }
       void storeActions.sendMessage({
         threadId: thread.threadId,
         prompt: turn.prompt,
         agentId: thread.activeAgentId,
         modelId: thread.activeModelId ?? null,
-        reasoningEffort: thread.reasoningEffort ?? null,
+        reasoningEffort: isBuiltinAgent(turn.agentId, customAgents) ? turn.reasoningEffort : thread.reasoningEffort ?? null,
         inferenceSpeed: thread.inferenceSpeed ?? null,
         executionMode: thread.executionMode,
         attachments: turn.attachments.length > 0 ? turn.attachments : undefined,
       });
     },
-    [thread]
+    [thread, customAgents, t]
   );
 
   const workspaceRoot =
@@ -1656,6 +1676,8 @@ export const ConversationPane: React.FC = () => {
                 <p>
                   {draftProject?.ssh
                     ? t("sshEmpty", { host: draftProject.ssh.address })
+                    : isBuiltinAgent(draftThread.activeAgentId, customAgents)
+                    ? t(isDraftDirect ? "ollieDirectHint" : "ollieProjectHint")
                     : isDraftDirect
                     ? t("emptyDirectChatSubtitle")
                     : t("emptyChatSubtitle")}
@@ -1770,6 +1792,8 @@ export const ConversationPane: React.FC = () => {
                 <p>
                   {project?.ssh
                     ? t("sshEmpty", { host: project.ssh.address })
+                    : isBuiltinAgent(thread.activeAgentId, customAgents)
+                    ? t(isDirectChat ? "ollieDirectHint" : "ollieProjectHint")
                     : isDirectChat
                     ? t("emptyDirectChatSubtitle")
                     : t("emptyChatSubtitle")}

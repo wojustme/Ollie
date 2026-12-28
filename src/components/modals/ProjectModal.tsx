@@ -13,6 +13,7 @@ import {
 import { useI18n } from "../../i18n";
 import * as cmd from "../../ipc/commands";
 import { storeActions, useStoreSelector } from "../../ipc/store";
+import { builtinModelName, builtinModels, isBuiltinAgent } from "../../ipc/builtin";
 import type { AgentExecutionMode, WorktreePolicy } from "../../ipc/types";
 import {
   executionModeOptions,
@@ -23,7 +24,6 @@ import {
   getSelectableAgents,
   getSpeedsForModel,
   isAgentInstalled,
-  isDoctorReady,
   resolveDefaultSelectableAgent,
   toAgentSelectOption,
 } from "../../utils/agents";
@@ -40,6 +40,7 @@ export const ProjectModal: React.FC = () => {
   const projects = useStoreSelector((s) => s.projects);
   const customAgents = useStoreSelector((s) => s.customAgents);
   const doctorItems = useStoreSelector((s) => s.doctorItems);
+  const llmConfig = useStoreSelector((s) => s.llmConfig);
   const doctorLoading = useStoreSelector((s) => s.doctorLoading);
   const discoveredModels = useStoreSelector((s) => s.discoveredModels);
   const modelsLoadingByAgent = useStoreSelector((s) => s.modelsLoadingByAgent);
@@ -51,7 +52,7 @@ export const ProjectModal: React.FC = () => {
     [projects, editingProjectId]
   );
 
-  const doctorReady = isDoctorReady(doctorItems);
+  const doctorReady = useStoreSelector((s) => s.doctorChecked);
   const detectingAgents = !doctorReady && doctorLoading;
 
   const initialAgentId = existing
@@ -61,7 +62,7 @@ export const ProjectModal: React.FC = () => {
           [defaultAgentSetting],
           doctorItems,
           { agentOverrides },
-          customAgents
+          customAgents, true
         ) ?? ""
       : "";
   const initialModels = initialAgentId
@@ -74,11 +75,13 @@ export const ProjectModal: React.FC = () => {
     : [];
   const initialModelId = existing?.defaultModelId ?? "";
   const initialIsCustomModel =
-    Boolean(initialModelId) && !initialModels.some((m) => m.id === initialModelId);
+    !isBuiltinAgent(initialAgentId, customAgents) && Boolean(initialModelId) &&
+    !initialModels.some((m) => m.id === initialModelId);
 
   const [name, setName] = useState(existing?.name ?? "");
   const [repoRootPath, setRepoRootPath] = useState(existing?.repoRootPath ?? "");
   const [defaultAgentId, setDefaultAgentId] = useState(initialAgentId);
+  const builtin = isBuiltinAgent(defaultAgentId, customAgents);
   const [userPickedAgent, setUserPickedAgent] = useState(false);
   const [defaultModelId, setDefaultModelId] = useState(initialModelId);
   const [customModelMode, setCustomModelMode] = useState(initialIsCustomModel);
@@ -121,7 +124,7 @@ export const ProjectModal: React.FC = () => {
         [defaultAgentSetting],
         doctorItems,
         { agentOverrides },
-        customAgents
+        customAgents, true
       ) ?? "";
     if (resolved !== defaultAgentId) {
       setDefaultAgentId(resolved);
@@ -153,6 +156,7 @@ export const ProjectModal: React.FC = () => {
       getSelectableAgents({
         doctorItems,
         settings: { agentOverrides },
+        includeBuiltin: true,
         customAgents,
         currentAgentId: existing
           ? defaultAgentId
@@ -196,7 +200,7 @@ export const ProjectModal: React.FC = () => {
   };
 
   const models = useMemo(
-    () =>
+    () => builtin ? builtinModels(llmConfig) :
       defaultAgentId
         ? getModelsForAgent(
             defaultAgentId,
@@ -205,11 +209,12 @@ export const ProjectModal: React.FC = () => {
             agentOverrides
           )
         : [],
-    [defaultAgentId, doctorItems, discoveredModels, agentOverrides]
+    [builtin, llmConfig, defaultAgentId, doctorItems, discoveredModels, agentOverrides]
   );
 
   const effortProfile = useMemo(
     () =>
+      builtin ? { efforts: models.find(m => m.id === defaultModelId)?.supportedEfforts ?? [], defaultEffort: null } :
       defaultAgentId
         ? getEffortsForModel(
             defaultAgentId,
@@ -218,13 +223,13 @@ export const ProjectModal: React.FC = () => {
             discoveredModels
           )
         : { efforts: [], defaultEffort: null },
-    [defaultAgentId, defaultModelId, doctorItems, discoveredModels]
+    [builtin, defaultAgentId, defaultModelId, doctorItems, discoveredModels, models]
   );
   const efforts = effortProfile.efforts;
 
   const speeds = useMemo(
     () =>
-      defaultAgentId
+      defaultAgentId && !builtin
         ? getSpeedsForModel(
             defaultAgentId,
             defaultModelId || null,
@@ -232,7 +237,7 @@ export const ProjectModal: React.FC = () => {
             discoveredModels
           )
         : [],
-    [defaultAgentId, defaultModelId, doctorItems, discoveredModels]
+    [builtin, defaultAgentId, defaultModelId, doctorItems, discoveredModels]
   );
 
   // Reset invalid or legacy inference speed (e.g. legacy "flex") when supported speeds change
@@ -265,7 +270,7 @@ export const ProjectModal: React.FC = () => {
     setCustomModelMode(false);
     setDefaultModelId(val);
 
-    const nextEffortProfile = getEffortsForModel(
+    const nextEffortProfile = builtin ? { efforts: models.find(m => m.id === val)?.supportedEfforts ?? [] } : getEffortsForModel(
       defaultAgentId,
       val || null,
       doctorItems,
@@ -304,15 +309,22 @@ export const ProjectModal: React.FC = () => {
           ? `${Math.round(m.contextWindow / 1000)}k ctx`
           : undefined,
       })),
-      { value: CUSTOM_MODEL_SENTINEL, label: t("customModelOption") },
     ];
+    if (!builtin) {
+      opts.push({ value: CUSTOM_MODEL_SENTINEL, label: t("customModelOption") });
+    } else if (defaultModelId && !models.some((m) => m.id === defaultModelId)) {
+      opts.push({
+        value: defaultModelId, label: builtinModelName(llmConfig, defaultModelId) || t("ollieChoose"),
+        badge: t("chatConfigUnlisted"), badgeTone: "warn",
+      });
+    }
     return opts;
-  }, [models, t]);
+  }, [models, t, builtin, defaultModelId, llmConfig]);
 
   const effortOptions = useMemo<SelectOption[]>(() => {
     const defaultHint = effortProfile.defaultEffort
       ? `${t("effortDefault")} · ${formatEffortLabel(effortProfile.defaultEffort, t)}`
-      : t("effortDefault");
+      : t(builtin ? "ollieAuto" : "effortDefault");
     return [
       { value: "", label: defaultHint },
       ...efforts.map((ef) => ({
@@ -321,7 +333,7 @@ export const ProjectModal: React.FC = () => {
         badge: ef === effortProfile.defaultEffort ? "Default" : undefined,
       })),
     ];
-  }, [efforts, effortProfile.defaultEffort, t]);
+  }, [efforts, effortProfile.defaultEffort, t, builtin]);
 
   const speedOptions = useMemo<SelectOption[]>(
     () => [
@@ -406,7 +418,7 @@ export const ProjectModal: React.FC = () => {
     return <DeleteProjectModal project={existing} onCancel={() => setConfirmDelete(false)} />;
   }
 
-  const selectModelValue = customModelMode
+  const selectModelValue = builtin ? defaultModelId : customModelMode
     ? CUSTOM_MODEL_SENTINEL
     : models.some((m) => m.id === defaultModelId) || defaultModelId === ""
       ? defaultModelId
@@ -533,7 +545,7 @@ export const ProjectModal: React.FC = () => {
           <div className="field-group">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
               <label className="field-label" style={{ marginBottom: 0 }}>{t("defaultModel")}</label>
-              <button
+              {!builtin && <button
                 type="button"
                 className="btn btn-ghost btn-xs"
                 disabled={isLoadingModels || !selectedAgentInstalled}
@@ -543,7 +555,7 @@ export const ProjectModal: React.FC = () => {
               >
                 <RefreshCw size={11} className={isLoadingModels ? "spin" : ""} />
                 <span>{isLoadingModels ? t("checking") : t("refreshModels")}</span>
-              </button>
+              </button>}
             </div>
             <Select
               prefix={<Cpu size={13} />}
@@ -590,7 +602,7 @@ export const ProjectModal: React.FC = () => {
           </div>
         ) : null}
 
-        {customModelMode && (
+        {!builtin && customModelMode && (
           <div className="field-group">
             <input
               className="input mono"

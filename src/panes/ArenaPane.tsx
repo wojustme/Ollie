@@ -10,6 +10,7 @@ import {
   useI18n,
 } from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
+import { builtinModelName, isBuiltinAgent } from "../ipc/builtin";
 import type { AgentExecutionMode, TurnRecord } from "../ipc/types";
 import {
   clampExecutionMode,
@@ -33,6 +34,8 @@ const DIRECT_CHAT_SCOPE = "__direct__";
 
 const ArenaTurnView: React.FC<{ turn: TurnRecord }> = React.memo(({ turn }) => {
   const { locale, t } = useI18n();
+  const model = useStoreSelector((s) => isBuiltinAgent(turn.agentId, s.customAgents)
+    ? builtinModelName(s.llmConfig, turn.modelId) : turn.modelId);
   const isRunning = turn.status === "running" || turn.status === "pending";
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
 
@@ -97,8 +100,8 @@ const ArenaTurnView: React.FC<{ turn: TurnRecord }> = React.memo(({ turn }) => {
         <div className={`turn-meta-bar${isRunning ? " is-live" : ""}`}>
           <div className="turn-meta-left">
             <AgentBadge agentId={turn.agentId} />
-            {turn.modelId && (
-              <span className="badge badge-neutral mono">{turn.modelId}</span>
+            {model && (
+              <span className="badge badge-neutral mono">{model}</span>
             )}
           </div>
           {(durationText || tokenStatsText) && (

@@ -19,7 +19,6 @@ import { storeActions, useStoreSelector } from "../../ipc/store";
 import type { AppSettings, KeepAwakeMode } from "../../ipc/types";
 import {
   getSelectableAgents,
-  isDoctorReady,
   toAgentSelectOption,
 } from "../../utils/agents";
 import { Select } from "../../components/Select";
@@ -58,7 +57,7 @@ export const GeneralSettingsSection: React.FC<GeneralSettingsSectionProps> = ({
     }
   }, [doctorItems.length, doctorLoading]);
 
-  const doctorReady = isDoctorReady(doctorItems);
+  const doctorReady = useStoreSelector((s) => s.doctorChecked);
   const detectingAgents = !doctorReady && doctorLoading;
 
   const selectableAgents = useMemo(
@@ -67,6 +66,7 @@ export const GeneralSettingsSection: React.FC<GeneralSettingsSectionProps> = ({
         doctorItems,
         settings,
         customAgents,
+        includeBuiltin: true,
         currentAgentId: settings.defaultAgentId,
       }),
     [doctorItems, settings, customAgents]
@@ -320,8 +320,8 @@ export const GeneralSettingsSection: React.FC<GeneralSettingsSectionProps> = ({
                   <span className="sw-setting-label">{t("defaultAgent")}</span>
                   <span className="sw-setting-desc">
                     {isZh
-                      ? "新建直接对话或未单独配置的项目中默认选用的 CLI 智能体。"
-                      : "Default CLI agent for new direct chats and projects without a custom override."}
+                      ? "新建直接对话或未单独配置的本地项目中默认选用的智能体。"
+                      : "Default agent for new direct chats and local projects without an override."}
                   </span>
                 </div>
                 <div className="sw-setting-control">

@@ -1,7 +1,8 @@
 import { memo, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, ArrowRight, Check, ChevronDown, Loader2, Search, X } from "lucide-react";
 import { useI18n, type I18nContextValue } from "../i18n";
-import { storeActions, useStoreSelector } from "../ipc/store";
+import { isDraftThreadId, storeActions, useStoreSelector } from "../ipc/store";
+import { builtinModelName, builtinModels, findBuiltinModel, isBuiltinAgent } from "../ipc/builtin";
 import {
   formatEffortLabel,
   formatSpeedLabel,
@@ -10,11 +11,13 @@ import {
   getModelsForAgent,
   getSpeedsForModel,
   resolveModelTiers,
+  toAgentSelectOption,
   type SelectableAgentItem,
 } from "../utils/agents";
 import type { AgentDoctorItem, AgentModelDescriptor } from "../ipc/types";
 import { AgentIcon } from "./AgentBadge";
 import { ComposerPopover } from "./ComposerPopover";
+import { Select } from "./Select";
 
 interface Choice {
   agentId: string;
@@ -38,18 +41,36 @@ function tierLabel(id: string, format: typeof formatEffortLabel, t: I18nContextV
 const noLocalModels: Record<string, AgentModelDescriptor[]> = {};
 
 export function useModelChoices(agentId: string, modelId: string, remoteAgents?: AgentDoctorItem[]) {
+  const config = useStoreSelector((s) =>
+    !remoteAgents && isBuiltinAgent(agentId, s.customAgents) ? s.llmConfig : undefined
+  );
   const doctor = useStoreSelector((s) => remoteAgents ?? s.doctorItems);
   const models = useStoreSelector((s) => remoteAgents ? noLocalModels : s.discoveredModels);
   const live = useStoreSelector((s) => !remoteAgents && !!s.modelsLiveByAgent[agentId]);
   const overrides = useStoreSelector((s) => remoteAgents ? undefined : s.settings.agentOverrides);
   return useMemo(() => {
-    const available = getModelsForAgent(agentId, doctor, models, overrides);
-    const current = available.find((m) => (modelId ? m.id === modelId : live && m.isDefault));
-    const unlisted = !!modelId && live && available.length > 0 && !current;
-    const profile = getEffortsForModel(agentId, modelId, doctor, models, overrides);
-    const speeds = getSpeedsForModel(agentId, modelId, doctor, models, overrides);
-    return { available, current, ...profile, speeds, live, unlisted };
-  }, [agentId, modelId, doctor, models, overrides, live]);
+    const available = config ? builtinModels(config) : getModelsForAgent(agentId, doctor, models, overrides);
+    const tiersForModel = (id: string) => config ? {
+      efforts: available.find((m) => m.id === id)?.supportedEfforts ?? [],
+      defaultEffort: null,
+      speeds: [] as string[],
+    } : {
+      ...getEffortsForModel(agentId, id, doctor, models, overrides),
+      speeds: getSpeedsForModel(agentId, id, doctor, models, overrides),
+    };
+    const current = available.find((m) => modelId ? m.id === modelId : !config && live && m.isDefault);
+    return {
+      builtin: !!config,
+      available,
+      current,
+      target: config ? findBuiltinModel(config, modelId) : undefined,
+      missingName: config ? builtinModelName(config, modelId) : undefined,
+      live: !!config || live,
+      unlisted: !current && (!!config || (!!modelId && live && available.length > 0)),
+      ...tiersForModel(modelId),
+      tiersForModel,
+    };
+  }, [agentId, modelId, doctor, models, overrides, live, config]);
 }
 
 export const ConversationConfig = memo(function ConversationConfig(
@@ -60,8 +81,8 @@ export const ConversationConfig = memo(function ConversationConfig(
   const { agentId, modelId, effort, speed } = value;
   const agent = agents.find((item) => item.id === agentId);
   const meta = agent ?? getAgentMeta(agentId);
-  const { current, efforts, speeds, unlisted } = props.choices;
-  const model = current?.displayName || modelId || current?.id || t("modelDefault");
+  const { builtin, current, efforts, speeds, unlisted } = props.choices;
+  const model = current?.displayName || (builtin ? props.choices.missingName || t("ollieChoose") : modelId || t("modelDefault"));
   const detail = [
     efforts.length && efforts.includes(effort) && tierLabel(effort, formatEffortLabel, t),
     speeds.length && speeds.includes(speed) && tierLabel(speed, formatSpeedLabel, t),
@@ -79,7 +100,7 @@ export const ConversationConfig = memo(function ConversationConfig(
         agent?.unavailableReason
           ? t(props.remote ? "sshAgentMissing" : "savedAgentMissingHint")
           : unlisted
-            ? t("chatConfigMissing")
+            ? t(builtin ? "ollieModelMissing" : "chatConfigMissing")
             : label
       }
       buttonClass="btn composer-config-trigger"
@@ -95,7 +116,7 @@ export const ConversationConfig = memo(function ConversationConfig(
             <AgentIcon agentId={agentId} size="sm" />
           )}
           <strong>{meta.name}</strong>
-          <span className="config-pill-model">{model}</span>
+          <span className={builtin ? "config-pill-model is-builtin" : "config-pill-model"}>{model}</span>
           {detail && <span className="config-pill-detail">{detail}</span>}
           <ChevronDown size={13} className="compose-chevron" />
         </>
@@ -119,7 +140,9 @@ function InstantConfigPanel({
   const [saving, setSaving] = useState(false);
 
   const { agentId, modelId, effort, speed } = value;
-  const { available, current, efforts, defaultEffort, speeds, live, unlisted } = choices;
+  const { builtin, available, current, efforts, defaultEffort, speeds, live, unlisted } = choices;
+  const customAgents = useStoreSelector((s) => s.customAgents);
+  const config = useStoreSelector((s) => s.llmConfig);
   const availableAgent = agents.some(
     (a) => a.id === agentId && a.installed && !a.unavailableReason
   );
@@ -129,8 +152,8 @@ function InstantConfigPanel({
   const safeSpeed = tiers.inferenceSpeed ?? "";
 
   useEffect(() => {
-    if (availableAgent && !remote) void storeActions.refreshAgentModels(agentId);
-  }, [availableAgent, agentId, remote]);
+    if (availableAgent && !remote && !builtin) void storeActions.refreshAgentModels(agentId);
+  }, [availableAgent, agentId, remote, builtin]);
 
   const commit = async (next: {
     activeAgentId?: string;
@@ -162,7 +185,7 @@ function InstantConfigPanel({
     void commit({
       activeAgentId: agentId,
       activeModelId: nextModelId || null,
-      ...resolveModelTiers(choices, safeEffort, safeSpeed),
+      ...resolveModelTiers(choices.tiersForModel(nextModelId), safeEffort, safeSpeed),
     });
   };
 
@@ -214,7 +237,6 @@ function InstantConfigPanel({
       </div>
 
       <div className="modal-body config-instant-body">
-        {/* Agent Pills */}
         <div className="field-group">
           <div className="field-label">
             <span>Agent</span>
@@ -223,36 +245,35 @@ function InstantConfigPanel({
               className="config-link-btn"
               onClick={() => {
                 close();
-                storeActions.openSettings("agents");
+                storeActions.openSettings(builtin ? "llm" : "agents");
               }}
             >
-              <span>{t("manageAgentsLink")}</span>
+              <span>{t(builtin ? "llmSettings" : "manageAgentsLink")}</span>
               <ArrowRight size={11} />
             </button>}
           </div>
-          <div className="config-agent-grid">
-            {agents.map((a) => {
-              const selected = a.id === agentId;
-              const unavailable = Boolean(a.unavailableReason);
-              return (
-                <button
-                  key={a.id}
-                  type="button"
-                  disabled={unavailable}
-                  className={`config-agent-chip${selected ? " is-selected" : ""}${unavailable ? " is-unavailable" : ""}`}
-                  onClick={() => selectAgent(a.id)}
-                >
-                  <AgentIcon agentId={a.id} size="sm" />
-                  <span className="config-agent-chip-name">{a.name}</span>
-                  {selected && <Check size={12} className="config-agent-chip-check" />}
-                </button>
-              );
-            })}
-          </div>
+          <Select
+            ariaLabel="Agent"
+            value={agentId}
+            placeholder={getAgentMeta(agentId, customAgents).name}
+            options={agents.map((agent) => ({
+              ...toAgentSelectOption(agent, t),
+              label: !remote && isBuiltinAgent(agent.id, customAgents) ? t("ollieBuiltin") : agent.name,
+              icon: <AgentIcon agentId={agent.id} size="sm" />,
+              disabled: !!agent.unavailableReason,
+            }))}
+            onChange={selectAgent}
+          />
+          {!remote && !isBuiltinAgent("ollie", customAgents) && (
+            <span className="field-hint" role="status">{t("ollieConflict")}</span>
+          )}
+          {builtin && !isDraftThreadId(threadId) && (
+            <span className="field-hint">{t("ollieHistoryPicker")}</span>
+          )}
         </div>
 
         {/* Model Selector List */}
-        <div className="field-group">
+        <div className="field-group config-model-group">
           <div className="field-label">
             <span>{t("chatConfigModels")}</span>
             <span className="field-hint config-count" aria-live="polite">
@@ -282,8 +303,8 @@ function InstantConfigPanel({
             </div>
           )}
 
-          <div className="config-model-list" role="listbox" aria-label={t("chatConfigModels")}>
-            {!modelQuery.trim() && (
+          <div key={agentId} className="config-model-list" role="listbox" aria-label={t("chatConfigModels")}>
+            {!builtin && !modelQuery.trim() && (
               <button
                 type="button"
                 role="option"
@@ -305,13 +326,14 @@ function InstantConfigPanel({
             {modelId && !current && !modelQuery.trim() && (
               <button
                 type="button"
+                disabled={builtin}
                 role="option"
                 aria-selected="true"
                 className="config-model-row is-selected"
                 onClick={() => selectModel(modelId)}
               >
                 <span className="config-model-row-main">
-                  <strong className="mono">{modelId}</strong>
+                  <strong className="mono">{builtin ? choices.missingName || t("ollieModelMissing") : modelId}</strong>
                   {unlisted && (
                     <span className="badge badge-warn">{t("chatConfigUnlisted")}</span>
                   )}
@@ -322,6 +344,7 @@ function InstantConfigPanel({
 
             {filteredModels.map((m) => {
               const selected = modelId === m.id;
+              const modelCode = builtin ? findBuiltinModel(config, m.id)?.model.id : m.id;
               return (
                 <button
                   key={m.id}
@@ -340,9 +363,9 @@ function InstantConfigPanel({
                       )}
                     </span>
                     <span className="mono config-model-row-sub">
-                      {m.displayName && m.displayName !== m.id ? m.id : ""}
+                      {m.displayName && m.displayName !== modelCode ? modelCode : ""}
                       {m.contextWindow
-                        ? `${m.displayName && m.displayName !== m.id ? " · " : ""}${Math.round(m.contextWindow / 1000)}k ctx`
+                        ? `${m.displayName && m.displayName !== modelCode ? " · " : ""}${Math.round(m.contextWindow / 1000)}k ctx`
                         : ""}
                     </span>
                   </span>
@@ -351,9 +374,15 @@ function InstantConfigPanel({
               );
             })}
           </div>
+          {builtin && !available.length && (
+            <button type="button" className="btn btn-sm" onClick={() => {
+              close();
+              storeActions.openSettings("llm");
+            }}>{t("ollieConnect")} <ArrowRight size={13} /></button>
+          )}
           {unlisted && !loading && (
             <span className="field-hint" role="status">
-              {t("chatConfigMissing")}
+              {t(builtin ? "ollieModelMissing" : "chatConfigMissing")}
             </span>
           )}
         </div>
@@ -369,7 +398,7 @@ function InstantConfigPanel({
                 className={`config-pill-btn${safeEffort === "" ? " is-selected" : ""}`}
                 onClick={() => selectEffort("")}
               >
-                {t("chatConfigDefault")}
+                {t(builtin ? "ollieAuto" : "chatConfigDefault")}
               </button>
               {efforts.map((id) => (
                 <button

@@ -3516,3 +3516,325 @@ test("a lost native acknowledgement uses the receipt and never restores a delive
     await actions.deleteThread(threadId);
   }
 });
+
+test("Ollie identifies the exact enabled connection and preserves a legacy custom CLI", async () => {
+  const { builtinDefault, builtinModelName, builtinModels, findBuiltinModel, isBuiltinAgent } = await import("./ipc/builtin.ts");
+  const { getSelectableAgents, resolveDefaultSelectableAgent } = await import("./utils/agents.ts");
+  const { modelKey } = await import("./ipc/llm.ts");
+  const model = { id: 'gateway/a"b', name: "Shared", context: 32000, enabled: true, tools: true };
+  const first = { id: "one", name: "First", version: "v1", connected: true, models: [model] };
+  const second = { ...first, name: "Second", id: "two" };
+  const a = modelKey(first, model);
+  const b = modelKey(second, model);
+  const config = { providers: [first, second], primary: b };
+  assert.equal(builtinDefault(config), b);
+  assert.equal(builtinDefault(config, { defaultAgentId: "ollie", defaultModelId: a }), a);
+  assert.equal(builtinDefault(config, { defaultAgentId: "codex", defaultModelId: "cli-model" }), b);
+  assert.deepEqual(builtinModels(config).map((m) => [m.id, m.isDefault]), [[a, false], [b, true]]);
+  assert.equal(builtinModelName(config, a), "First · Shared");
+  assert.equal(builtinModelName({ providers: [second] }, a), `Ollie · ${model.id}`);
+  assert.equal(findBuiltinModel(config, b).provider.id, "two");
+  for (const key of [null, "missing", JSON.stringify(["one", "v2", model.id]), " " + a]) {
+    assert.equal(findBuiltinModel(config, key), undefined);
+  }
+  for (const patch of [{ version: "v2" }, { connected: false }, { models: [{ ...model, enabled: false }] }]) {
+    const changed = { ...config, providers: [{ ...first, ...patch }, second] };
+    assert.equal(findBuiltinModel(changed, a), undefined);
+    assert.equal(builtinModelName(changed, a), `First · ${model.id}`);
+    assert.deepEqual(builtinModels(changed).some((item) => item.id === a), false);
+  }
+  const params = { customAgents: [], doctorItems: [], settings: {} };
+  assert.deepEqual(getSelectableAgents(params), []); // CLI-only lists like SSH and Arena
+  assert.equal(resolveDefaultSelectableAgent(["codex"], [], {}, [], true), "ollie");
+  const legacy = [{ agentId: "ollie", displayName: "Existing CLI", enabled: true }];
+  assert.equal(isBuiltinAgent("ollie", legacy), false);
+  const agents = getSelectableAgents({ ...params, customAgents: legacy, includeBuiltin: true,
+    doctorItems: [{ agentId: "ollie", installed: true }] });
+  assert.deepEqual(agents.map((item) => item.name), ["Existing CLI"]);
+});
+
+test("Ollie warns when partial replies cross providers and scopes read access to the workspace", async () => {
+  ensureTsHooks();
+  const { sharesHistoryWithNewProvider } = await import("./ipc/builtin.ts");
+  const { queueContext, queueContextChanged } = await import("./ipc/store.ts");
+  const provider = { id: "one", version: "v1" };
+  const turn = {
+    agentId: "ollie", modelId: JSON.stringify(["one", "v1", "model"]), seq: 2,
+    prompt: "request", assistantText: "partial", steeringNotes: [],
+  };
+  const other = { id: "two", version: "v1" };
+  for (const status of ["completed", "cancelled", "failed"]) {
+    const visible = { ...turn, status };
+    assert.equal(sharesHistoryWithNewProvider([visible], other), true);
+    assert.equal(sharesHistoryWithNewProvider([visible], { ...provider, version: "v2" }), true);
+    assert.equal(sharesHistoryWithNewProvider([visible], provider), false);
+    assert.equal(sharesHistoryWithNewProvider([visible], other, 2), false);
+    assert.equal(sharesHistoryWithNewProvider([{ ...visible, assistantText: " " }], other), false);
+  }
+  const thread = { historyEpoch: 0, projectId: "local", worktreePath: "/tmp/root", worktreeBranch: "feature" };
+  const project = { repoRootPath: "/tmp/root", defaultBranch: "main", worktreePolicy: "shared_in_place" };
+  const context = queueContext(thread, project);
+  assert.equal(queueContextChanged(context, { ...thread, worktreeBranch: "other" }, project), true);
+  assert.equal(queueContextChanged(context, thread, { ...project, defaultBranch: "other" }), true);
+  assert.equal(queueContextChanged(context, thread, { ...project, worktreePolicy: "isolated_worktree" }), true);
+});
+
+test("Ollie works without CLIs, pins first send and queue, and requires new read consent on rerouting", async (t) => {
+  ensureTsHooks();
+  const { getState, storeActions: actions } = await import("./ipc/store.ts?builtin-agent");
+  const { getLlmConfig, testLlmConnection, saveLlmProvider, setLlmDefaults,
+    disconnectLlmProvider, deleteLlmProvider, modelKey } = await import("./ipc/llm.ts");
+  t.mock.method(previewBackend, "runAgentDoctor", async () => []);
+  const send = t.mock.method(previewBackend, "sendMessage");
+  const create = t.mock.method(previewBackend, "createThread");
+  const probe = t.mock.method(previewBackend, "refreshAgentModels");
+  await actions.init();
+  await actions.runDoctor();
+  const draft = actions.startDraftThread(null);
+  assert.equal(draft.activeAgentId, "ollie");
+  assert.equal(draft.activeModelId, null);
+  const editor = composerDrafts.forThread(draft.draftKey);
+  editor.setPrompt("Keep my prompt");
+  assert.equal(await actions.sendMessage({ threadId: draft.draftKey, prompt: "not configured" }), false);
+  assert.equal(create.mock.callCount(), 0);
+  actions.openSettings("llm");
+  const first = (await getLlmConfig()).providers[0];
+  const next = { ...first, id: crypto.randomUUID(), name: "Second", url: "https://example.org/v1" };
+  const connect = async (provider) => {
+    const ticket = await testLlmConnection(provider, "preview-test", provider.models[0].id);
+    const config = await saveLlmProvider(provider, "preview-test", ticket);
+    actions.setLlmConfig(config);
+    return config.providers.find((p) => p.id === provider.id);
+  };
+  let direct, projectId, threadId;
+  try {
+    const original = await connect(first);
+    const a = modelKey(original, first.models[0]);
+    const second = await connect(next);
+    const b = modelKey(second, next.models[0]);
+    actions.setActiveTab("chat");
+    assert.equal(editor.read().prompt, "Keep my prompt");
+    assert.equal(getState().draftThread.activeModelId, a);
+    await actions.refreshAgentModels("ollie", true);
+    assert.equal(probe.mock.callCount(), 0);
+    const ask = { threadId: draft.draftKey, prompt: editor.read().prompt };
+    for (const extra of [{ autoReview: true }, { attachments: [{ name: "x" }] }, { allowProjectRead: true }]) {
+      assert.equal(await actions.sendMessage({ ...ask, ...extra }), false);
+    }
+    assert.equal(create.mock.callCount(), 0);
+    assert.equal(await actions.sendOrQueueMessage(ask), true);
+    direct = getState().activeThreadId;
+    assert.equal(create.mock.calls.at(-1).arguments[0].modelId, a);
+    assert.equal(send.mock.calls.at(-1).arguments[0].modelId, a);
+    assert.equal(await actions.steerTurn(direct, "stop"), false);
+    await actions.cancelTurn(direct);
+    assert.equal(await actions.sendMessage({ threadId: direct, prompt: "again" }), true);
+    await actions.cancelTurn(direct);
+    assert.equal(send.mock.calls.at(-1).arguments[0].modelId, a);
+
+    actions.setLlmConfig(await setLlmDefaults(b));
+    const project = await actions.createProject({
+      name: "Pinned", repoRootPath: "/tmp/ollie-test-project", defaultAgentId: "ollie", defaultModelId: a,
+    });
+    projectId = project.projectId;
+    const local = actions.startDraftThread(projectId);
+    assert.equal(local.activeModelId, a);
+    assert.equal(await actions.sendOrQueueMessage({ threadId: local.draftKey, prompt: "first", allowProjectRead: true }), true);
+    threadId = getState().activeThreadId;
+    assert.equal(await actions.sendOrQueueMessage({ threadId, prompt: "later", allowProjectRead: true }), true);
+    const [saved] = await previewBackend.listPendingMessages(threadId);
+    assert.equal(saved.input.allowProjectRead, true);
+    assert.equal(saved.input.modelId, a);
+    const before = send.mock.callCount();
+    actions.setLlmConfig(await disconnectLlmProvider(first.id));
+    assert.equal(getState().messageQueues[threadId].paused, true);
+    await actions.cancelTurn(threadId);
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(getState().messageQueues[threadId]?.paused, true));
+    assert.equal(send.mock.callCount(), before);
+    assert.equal(await actions.sendMessage({ threadId: direct, prompt: "stale" }), false);
+    assert.equal(send.mock.callCount(), before);
+    await actions.updateThread({ threadId, activeAgentId: "ollie", activeModelId: b });
+    actions.applyCurrentQueueSettings(threadId, getState().messageQueues[threadId].items[0].id);
+    await actions.flushMessageQueue(threadId);
+    const [moved] = await previewBackend.listPendingMessages(threadId);
+    assert.equal(moved.input.modelId, b);
+    assert.equal(moved.input.allowProjectRead, false);
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(send.mock.callCount(), before + 1));
+    assert.equal(send.mock.calls.at(-1).arguments[0].modelId, b);
+  } finally {
+    for (const id of [direct, threadId].filter(Boolean)) await actions.cancelTurn(id);
+    if (direct) await actions.deleteThread(direct);
+    if (projectId) await actions.deleteProject(projectId, true, threadId ? [threadId] : []);
+    await disconnectLlmProvider(first.id);
+    await deleteLlmProvider(next.id).catch(() => {});
+    composerDrafts.discard(draft.draftKey);
+  }
+});
+
+test("rapid agent changes restore Ollie defaults instead of carrying over the previous selection", async () => {
+  ensureTsHooks();
+  const { getState, storeActions: actions } = await import("./ipc/store.ts?switch-agent");
+  const { modelKey } = await import("./ipc/llm.ts");
+  await actions.init();
+  const models = ["primary", "other"].map(id => ({ id, name: id, enabled: true, efforts: ["low", "high"] }));
+  const provider = { id: "anthropic", protocol: "anthropic-messages", name: "Anthropic", version: "1", connected: true, models };
+  const primary = modelKey(provider, models[0]);
+  const other = modelKey(provider, models[1]);
+  actions.setLlmConfig({ providers: [provider], primary, reasoningEffort: "high" });
+  const { threadId } = await actions.createThread({ agentId: "ollie", modelId: other, reasoningEffort: "low" });
+  try {
+    const cli = actions.updateThread({
+      threadId, activeAgentId: "codex", activeModelId: "custom", reasoningEffort: "medium", inferenceSpeed: "fast",
+    });
+    const back = actions.updateThread({
+      threadId, activeAgentId: "ollie", activeModelId: null, reasoningEffort: null, inferenceSpeed: null,
+    });
+    assert.deepEqual(await Promise.all([cli, back]), [true, true]);
+    const saved = getState().threads.find(thread => thread.threadId === threadId);
+    assert.equal(saved.activeAgentId, "ollie");
+    assert.equal(saved.activeModelId, primary);
+    assert.equal(saved.reasoningEffort, "high");
+    assert.equal(saved.inferenceSpeed, null);
+  } finally {
+    await actions.deleteThread(threadId);
+  }
+});
+
+test("Ollie applies effort only to the selected model and distinguishes omitted history from images being sent", async () => {
+  const { builtinDefaultEffort, builtinInputIssue, builtinModels, sharesHistoryWithNewProvider } = await import("./ipc/builtin.ts");
+  const { modelKey } = await import("./ipc/llm.ts");
+  const model = { id: "vision", name: "Vision", enabled: true, vision: true, efforts: ["low", "high"] };
+  const provider = { id: "anthropic", protocol: "anthropic-messages", name: "Anthropic", version: "1", connected: true, models: [model] };
+  const primary = modelKey(provider, model);
+  const config = { primary, providers: [provider], reasoningEffort: "high" };
+  const project = { defaultAgentId: "ollie", defaultModelId: primary, defaultReasoningEffort: "low" };
+  const file = { mimeType: "image/png", sizeBytes: 1024 };
+  assert.deepEqual(builtinModels(config)[0].supportedEfforts, ["low", "high"]);
+  assert.equal(builtinDefaultEffort(config), "high");
+  assert.equal(builtinDefaultEffort(config, project), "low");
+  assert.equal(builtinDefaultEffort(config, { ...project, defaultReasoningEffort: "medium" }), null);
+  assert.equal(builtinInputIssue({ provider, model }, [file], "high"), null);
+  assert.equal(builtinInputIssue({ provider, model }, [file], "medium"), "ollieEffortUnavailable");
+  assert.equal(builtinInputIssue({ provider, model }, [{ ...file, sizeBytes: 7_500_001 }]), "ollieImageSize");
+  for (const mimeType of ["image/svg+xml", "application/pdf", "audio/wav", "text/plain"]) {
+    assert.equal(builtinInputIssue({ provider, model }, [{ ...file, mimeType }]), "ollieImageTypes");
+  }
+  assert.equal(builtinInputIssue({ provider, model: { ...model, vision: false } }, [file]), "ollieNoAttachments");
+  const turns = [{ agentId: "ollie", modelId: primary, seq: 1, status: "completed", prompt: "", attachments: [file], assistantText: "Image reply." }];
+  assert.equal(sharesHistoryWithNewProvider(turns, provider), false);
+  assert.equal(sharesHistoryWithNewProvider(turns, { ...provider, version: "2" }), true);
+});
+
+test("Ollie pins image and effort on first send and freezes queued capabilities across edits", async (t) => {
+  ensureTsHooks();
+  const { getState, storeActions: actions } = await import("./ipc/store.ts?ollie-vision");
+  const api = await import("./ipc/llm.ts");
+  const preset = (await api.getLlmConfig()).providers.find(p => p.id === "google");
+  const ticket = await api.testLlmConnection(preset, "preview-only", preset.models[0].id);
+  const connected = await api.saveLlmProvider(preset, "preview-only", ticket);
+  const provider = connected.providers.find(p => p.id === "google");
+  const modelId = api.modelKey(provider, provider.models[0]);
+  await api.setLlmDefaults(modelId, "high");
+  const send = t.mock.method(previewBackend, "sendMessage");
+  const attachment = await previewBackend.stageAttachment("/sample/demo.webp");
+  let threadId;
+  try {
+    await actions.init();
+    const draft = actions.startDraftThread(null);
+    await actions.updateThread({ threadId: draft.draftKey, activeAgentId: "ollie", activeModelId: null });
+    assert.equal(getState().draftThread.reasoningEffort, "high");
+    assert.equal(await actions.sendOrQueueMessage({
+      threadId: draft.draftKey, prompt: "", attachments: [attachment],
+    }), true);
+    threadId = getState().activeThreadId;
+    const sent = send.mock.calls.at(-1).arguments[0];
+    assert.equal(sent.reasoningEffort, "high");
+    assert.equal(sent.modelId, modelId);
+    assert.equal(sent.attachments[0].attachmentId, attachment.attachmentId);
+    assert.equal(await actions.sendOrQueueMessage({
+      threadId, prompt: "second", reasoningEffort: "low", attachments: [attachment],
+    }), true);
+    await actions.flushMessageQueue(threadId);
+    const [entry] = await previewBackend.listPendingMessages(threadId);
+    assert.equal(entry.input.reasoningEffort, "low");
+    assert.equal(entry.input.attachments[0].attachmentId, attachment.attachmentId);
+    actions.setLlmConfig(await api.setLlmDefaults(modelId, null));
+    assert.equal(getState().messageQueues[threadId].paused, false);
+    actions.setLlmConfig(await api.saveLlmProvider({
+      ...provider, models: [{ ...provider.models[0], efforts: ["high"] }],
+    }));
+    assert.equal(getState().messageQueues[threadId].paused, true);
+    assert.equal(getState().messageQueues[threadId].items[0].input.reasoningEffort, "low");
+    await actions.cancelTurn(threadId);
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(getState().messageQueues[threadId]?.paused, true));
+    assert.equal(send.mock.callCount(), 1);
+    actions.applyCurrentQueueSettings(threadId, getState().messageQueues[threadId].items[0].id);
+    await actions.flushMessageQueue(threadId);
+    const [revised] = await previewBackend.listPendingMessages(threadId);
+    assert.equal(revised.input.reasoningEffort, "high");
+    actions.setLlmConfig(await api.saveLlmProvider(provider));
+    await actions.updateThread({ threadId, activeAgentId: "ollie", activeModelId: modelId, reasoningEffort: null });
+    assert.equal(getState().threads.find(th => th.threadId === threadId).reasoningEffort, null);
+  } finally {
+    if (threadId) {
+      await actions.cancelTurn(threadId);
+      await actions.deleteThread(threadId);
+    }
+    await api.saveLlmProvider(provider);
+    await api.disconnectLlmProvider(preset.id);
+  }
+});
+
+test("ChatGPT plan limits pause other queues on the same account and queued messages stay pinned", async (t) => {
+  ensureTsHooks();
+  const { getState, storeActions: actions, handleEngineEvent } = await import("./ipc/store.ts?chatgpt-queues");
+  const { chatgptSignIn, chatgptSignOut } = await import("./ipc/chatgpt.ts");
+  const { findBuiltinModel, builtinModels, isChatgptModel, limitedChatgptVersion } = await import("./ipc/builtin.ts");
+  const send = t.mock.method(previewBackend, "sendMessage");
+  await actions.init();
+  const { config } = await chatgptSignIn();
+  const original = config.chatgpt.activeId;
+  let other, threadId;
+  try {
+    actions.setLlmConfig(config);
+    const key = config.primary;
+    assert.equal(isChatgptModel(key), true);
+    const invalid = { ...config, chatgpt: { ...config.chatgpt, activeId: null } };
+    assert.equal(findBuiltinModel(invalid, key), undefined);
+    assert.ok(builtinModels(invalid).every(model => !isChatgptModel(model.id)));
+    const draft = actions.startDraftThread(null);
+    await actions.updateThread({ threadId: draft.draftKey, activeAgentId: "ollie", activeModelId: null });
+    assert.equal(getState().draftThread.activeModelId, key);
+    assert.ok(await actions.sendOrQueueMessage({ threadId: draft.draftKey, prompt: "plan" }));
+    threadId = getState().activeThreadId;
+    assert.ok(await actions.sendOrQueueMessage({ threadId, prompt: "later" }));
+    const turn = { ...getState().turnsByThread[threadId].at(-1), turnId: "quota", threadId: "another-chat",
+      reviewOfSeq: 1, status: "failed", errorMessage: "subscription_sharing_usage_limit_exceeded" };
+    assert.equal(limitedChatgptVersion(turn, [{agentId:"ollie"}]), null);
+    for (const patch of [{errorMessage: "HTTP 429 rate_limit_exceeded"},
+      {modelId: JSON.stringify(["chatgpt", "another-session", "gpt"])}, {agentId:"codex"}]) {
+      handleEngineEvent({ type: "turn_finished", turn: { ...turn, ...patch } });
+      assert.equal(getState().messageQueues[threadId].paused, false);
+    }
+    handleEngineEvent({ type: "turn_finished", turn });
+    assert.equal(getState().messageQueues[threadId].paused, true);
+    await actions.cancelTurn(threadId);
+    const second = await chatgptSignIn();
+    other = second.config.chatgpt.activeId;
+    actions.setLlmConfig(second.config);
+    assert.equal(getState().messageQueues[threadId].items[0].settings.modelId, key);
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(getState().messageQueues[threadId]?.paused, true));
+    assert.equal(send.mock.callCount(), 1);
+  } finally {
+    if (threadId) {
+      await actions.cancelTurn(threadId);
+      await actions.deleteThread(threadId);
+    }
+    if (other) await chatgptSignOut(other);
+    await chatgptSignOut(original);
+  }
+});
