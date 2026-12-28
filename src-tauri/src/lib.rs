@@ -230,9 +230,11 @@ pub fn run() {
             commands::projects::connect_ssh,
             commands::projects::list_remote_dirs,
             commands::projects::ssh_status,
+            commands::projects::ssh_agents,
             commands::projects::disconnect_ssh,
             commands::projects::create_project,
             commands::projects::update_project,
+            commands::projects::preview_deletion,
             commands::projects::delete_project,
             // Threads, Turns, Attachments & Search
             commands::threads::create_thread,
@@ -259,8 +261,11 @@ pub fn run() {
             commands::workspace::get_thread_file_diff,
             commands::workspace::get_thread_diff_count,
             commands::workspace::revert_thread_to_turn,
+            commands::workspace::preview_land_worktree,
+            commands::workspace::landing_file_patch,
             commands::workspace::land_worktree,
             commands::workspace::list_workspace_files,
+            commands::workspace::export_thread_patch,
             // Agents & Doctor
             commands::agents::run_agent_doctor,
             commands::agents::refresh_agent_models,
@@ -276,6 +281,7 @@ pub fn run() {
             commands::agents::prepare_chrome_extension_dir,
             commands::agents::check_chrome_extension,
             // Computer-Use Desktop Automation
+            commands::computer::list_computer_activity,
             commands::computer::probe_computer_doctor,
             commands::computer::request_computer_permission,
             commands::computer::list_desktop_windows,

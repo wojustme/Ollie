@@ -2,7 +2,7 @@
 use super::*;
 use crate::session_manager::{choose_account, MAX_HANDOFF_GAP};
 use ollie_core::WorktreePolicy;
-use ollie_workspace::{run_git, snapshot_ref_name, validate_worktree, WorkspaceError};
+use ollie_workspace::{snapshot_ref_name, validate_worktree, WorkspaceError};
 
 fn git_err(e: WorkspaceError) -> OllieError {
     OllieError::Git(e.to_string())
@@ -17,7 +17,6 @@ impl OllieEngine {
         self.refresh_power();
         let mut lease = self.scheduler.acquire(thread_id).await?;
         let parent = self.store.get_thread(thread_id)?;
-        self.require_local_thread(thread_id)?;
         let project = match parent.project_id.as_deref() {
             Some(pid) => Some(self.store.get_project(pid)?),
             None => None,
@@ -27,7 +26,14 @@ impl OllieEngine {
         if !(0..=tip).contains(&seq) {
             return Err(OllieError::InvalidInput("Invalid fork point".into()));
         }
-        let (source, seed) = if let Some(ref proj) = project {
+        let (source, seed) = if let Some(ssh) = project.as_ref().and_then(|p| p.ssh.as_ref()) {
+            self.ensure_ssh_writable(ssh, thread_id).await?;
+            if seq > 0 {
+                lease.lock_remote(&ssh.identity, workspace::isolated_path(&parent)?)?;
+            }
+            // No local path or native CLI binding may be used for an SSH fork.
+            (None, seq > 0)
+        } else if let Some(ref proj) = project {
             let source_path = PathBuf::from(
                 parent
                     .worktree_path
@@ -56,13 +62,14 @@ impl OllieEngine {
                     .await
                     .map_err(git_err)?
                     .is_some();
-            (source_path, seed)
+            (Some(source_path), seed)
         } else {
             let source_path = self.paths.chat_workspace_dir(&parent.thread_id);
             fs::create_dir_all(&source_path)?;
             lease.lock_workspace(&source_path)?;
-            (source_path, false)
+            (Some(source_path), false)
         };
+        lease.check()?;
         let store = self.store.clone();
         let id = thread_id.to_string();
         let mut child = tokio::task::spawn_blocking(move || store.fork_thread(&id, Some(seq)))
@@ -71,8 +78,8 @@ impl OllieEngine {
         let _child_lease = self.scheduler.exclusive(&child.thread_id)?;
         if let Some(ref proj) = project {
             if seed {
-                if let Err(err) = self.seed_fork(proj, thread_id, &mut child, seq).await {
-                    self.cleanup_thread_workspace(proj, &child).await;
+                if let Err(err) = self.seed_fork(proj, &parent, &mut child, seq).await {
+                    let _ = self.cleanup_thread_workspace(proj, &child).await;
                     self.store.delete_thread(&child.thread_id)?;
                     return Err(err);
                 }
@@ -86,10 +93,11 @@ impl OllieEngine {
         }
         // Native fork clones the entire remote conversation. Historical
         // selections and stale identities always replay the selected prefix.
-        if seq == tip
-            && seq > 0
-            && matches!(parent.active_agent_id.as_str(), "codex" | "antigravity")
-        {
+        if let Some(source) = source.filter(|_| {
+            seq == tip
+                && seq > 0
+                && matches!(parent.active_agent_id.as_str(), "codex" | "antigravity")
+        }) {
             match self
                 .bind_fork(project.as_ref(), &parent, &child, &source, seq)
                 .await
@@ -207,100 +215,70 @@ impl OllieEngine {
     async fn seed_fork(
         &self,
         project: &ProjectRecord,
-        parent: &str,
+        parent: &ThreadRecord,
         child: &mut ThreadRecord,
         seq: i64,
     ) -> OllieResult<()> {
-        let root = Path::new(&project.repo_root_path);
+        let parent_id = parent.thread_id.as_str();
         // Reviews do not modify files. Use the preceding writer's snapshot pair.
-        let Some(at) = self.store.writer_at_or_before(parent, seq)? else {
+        let Some(at) = self.store.writer_at_or_before(parent_id, seq)? else {
             return Ok(());
         };
         let (before, after) = self
             .store
-            .snapshot_refs(parent, at)?
+            .snapshot_refs(parent_id, at)?
             .ok_or_else(|| OllieError::Git("Missing fork point".into()))?;
         let (Some(pre), Some(post)) = (before, after) else {
             return Err(OllieError::Git(
                 "This turn has no complete Git snapshot pair for an isolated fork.".into(),
             ));
         };
-        if pre != snapshot_ref_name(parent, at, SnapshotPhase::Pre)
-            || post != snapshot_ref_name(parent, at, SnapshotPhase::Post)
+        if pre != snapshot_ref_name(parent_id, at, SnapshotPhase::Pre)
+            || post != snapshot_ref_name(parent_id, at, SnapshotPhase::Post)
         {
             return Err(OllieError::Git("Mismatched fork point".into()));
         }
-        // Branch from the original commit, not the internal snapshot commit.
-        // The child's working files then contain exactly the selected edits.
-        let rev = format!("{post}^1");
-        let base = run_git(root, &["rev-parse", "--verify", &rev])
-            .await
-            .map_err(git_err)?
-            .stdout
-            .trim()
-            .to_string();
-        let prepared = WorktreeEngine::ensure_thread_worktree(
-            root,
-            self.paths.worktrees_dir(),
-            &project.project_id,
-            &child.thread_id,
-            WorktreePolicy::IsolatedWorktree,
-            Some(&base),
-        )
-        .await
-        .map_err(git_err)?;
-        if !prepared.is_isolated {
-            return Err(OllieError::Git("Cannot create isolated fork".into()));
-        }
-        let path = prepared.workspace_path;
-        validate_worktree(
-            root,
-            &path,
-            &WorktreeEngine::thread_branch(&child.thread_id),
-        )
-        .await
-        .map_err(git_err)?;
-        if ollie_workspace::current_head_sha(&path)
-            .await
-            .map_err(git_err)?
-            .as_ref()
-            != Some(&base)
-            || !run_git(&path, &["status", "--porcelain"])
-                .await
-                .map_err(git_err)?
-                .stdout
-                .is_empty()
-        {
-            return Err(OllieError::Git(
-                "Unexpected state in the new worktree".into(),
-            ));
-        }
-        // Do not register an unexpected or dirty checkout for automatic cleanup.
-        child.worktree_path = Some(path.to_string_lossy().into_owned());
-        child.worktree_branch = prepared.branch;
-        let mut anchor = self.store.turn_at(&child.thread_id, at)?;
-        for (phase, original) in [(SnapshotPhase::Pre, pre), (SnapshotPhase::Post, post)] {
-            let target = snapshot_ref_name(&child.thread_id, at, phase);
-            let oid = run_git(
-                root,
-                &["rev-parse", "--verify", &format!("{original}^{{commit}}")],
-            )
-            .await
-            .map_err(git_err)?;
-            run_git(
-                root,
-                &["update-ref", "--no-deref", &target, oid.stdout.trim(), ""],
-            )
-            .await
-            .map_err(git_err)?;
-            match phase {
-                SnapshotPhase::Pre => anchor.pre_snapshot_ref = Some(target),
-                SnapshotPhase::Post => {
-                    revert_to_snapshot(&path, &target).await.map_err(git_err)?;
-                    anchor.post_snapshot_ref = Some(target);
+        if let Some(ssh) = &project.ssh {
+            let action = ollie_remote::WorktreeAction::Fork {
+                child_id: child.thread_id.clone(),
+                writer_seq: at,
+            };
+            let reply = self
+                .remote_worktree(ssh, remote::workspace(project, parent), action)
+                .await?;
+            match reply {
+                ollie_remote::WorktreeReply::Forked {
+                    child_id,
+                    worktree_path,
+                } if child_id == child.thread_id
+                    && worktree_path.starts_with('/')
+                    && !worktree_path.chars().any(char::is_control)
+                    && Some(&worktree_path) != parent.worktree_path.as_ref()
+                    && worktree_path != project.repo_root_path =>
+                {
+                    child.worktree_path = Some(worktree_path);
+                    child.worktree_branch = Some(WorktreeEngine::thread_branch(&child.thread_id));
                 }
+                _ => return Err(OllieError::Git("Unexpected SSH fork reply".into())),
             }
+        } else {
+            let prepared = ollie_workspace::snapshot::fork_snapshot_worktree(
+                Path::new(&project.repo_root_path),
+                &self.paths.worktrees_dir(),
+                &project.project_id,
+                parent_id,
+                &child.thread_id,
+                at,
+            )
+            .await
+            .map_err(git_err)?;
+            child.worktree_path = Some(prepared.workspace_path.to_string_lossy().into_owned());
+            child.worktree_branch = prepared.branch;
         }
+        let mut anchor = self.store.turn_at(&child.thread_id, at)?;
+        anchor.pre_snapshot_ref = Some(snapshot_ref_name(&child.thread_id, at, SnapshotPhase::Pre));
+        anchor.post_snapshot_ref =
+            Some(snapshot_ref_name(&child.thread_id, at, SnapshotPhase::Post));
         self.store.update_turn(&anchor)?;
         *child = self.store.update_thread_runtime_state(
             &child.thread_id,

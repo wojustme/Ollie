@@ -8,6 +8,8 @@ pub mod chrome_extension;
 mod codex_proxy;
 mod collaboration;
 mod computer;
+mod deletion;
+pub use deletion::{DeletionEntry, DeletionState};
 mod events;
 mod fork;
 mod mcp;
@@ -372,10 +374,14 @@ impl OllieEngine {
         mut input: CreateProjectInput,
     ) -> OllieResult<ProjectRecord> {
         if let Some(ssh) = &input.ssh {
+            self.check_ssh_agent(ssh, input.default_agent_id.as_deref())?;
+            self.check_remote_mcp(&ssh.mcp_servers)?;
+            if input.default_agent_id.is_none() {
+                input.default_agent_id = Some(self.default_ssh_agent(ssh)?);
+            }
             let (binding, repo) = self.inspect_remote(ssh, &input.repo_root_path).await?;
             input.ssh = Some(binding);
             input.repo_root_path = repo.path;
-            input.default_agent_id = Some("codex".into());
             input.worktree_policy = Some(ollie_core::WorktreePolicy::IsolatedWorktree);
             input.max_execution_mode = Some(
                 input
@@ -414,8 +420,11 @@ impl OllieEngine {
     }
 
     pub fn update_project(&self, mut input: UpdateProjectInput) -> OllieResult<ProjectRecord> {
-        if self.store.get_project(&input.project_id)?.ssh.is_some() {
-            input.default_agent_id = Some("codex".into());
+        if let Some(ssh) = self.store.get_project(&input.project_id)?.ssh {
+            self.check_ssh_agent(&ssh, input.default_agent_id.as_deref())?;
+            if let Some(servers) = &input.ssh_mcp_servers {
+                self.check_remote_mcp(servers)?;
+            }
             input.worktree_policy = Some(ollie_core::WorktreePolicy::IsolatedWorktree);
             if let Some(mode) = input.max_execution_mode.as_mut() {
                 *mode = Some(mode.unwrap_or_default().min(AgentExecutionMode::Supervised));
@@ -428,41 +437,39 @@ impl OllieEngine {
         Ok(project)
     }
 
-    pub async fn delete_project(&self, project_id: &str) -> OllieResult<()> {
-        let project = self.store.get_project(project_id)?;
-        let threads = self.store.list_threads(Some(project_id), true)?;
-
-        let _leases = threads
-            .iter()
-            .map(|thread| self.scheduler.exclusive(&thread.thread_id))
-            .collect::<OllieResult<Vec<_>>>()?;
-        for thread in &threads {
-            self.cleanup_thread_workspace(&project, thread).await;
-        }
-
-        self.store.delete_project(project_id)?;
-        self.emit(EngineEvent::ProjectDeleted {
-            project_id: project_id.to_string(),
-        });
-        Ok(())
-    }
-
     // =========================================================================
     // Threads & Turns
     // =========================================================================
 
     pub fn create_thread(&self, input: CreateThreadInput) -> OllieResult<ThreadRecord> {
+        self.create_thread_with_scope(input, ollie_core::ThreadComputerScope::FullDesktop)
+    }
+
+    pub fn create_thread_with_scope(
+        &self,
+        input: CreateThreadInput,
+        scope: ollie_core::ThreadComputerScope,
+    ) -> OllieResult<ThreadRecord> {
         if let Some(id) = input
             .project_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if self.store.get_project(id)?.ssh.is_some() {
-                remote::check_agent(input.agent_id.as_deref())?;
+            let project = self.store.get_project(id)?;
+            if let Some(ssh) = project.ssh {
+                // Offline drafts can use the saved project default. Sending a
+                // turn always rechecks availability on the verified endpoint.
+                if let Some(agent) = input.agent_id.as_deref() {
+                    if agent != project.default_agent_id || self.ssh_status(&ssh) {
+                        self.check_ssh_agent(&ssh, Some(agent))?;
+                    }
+                }
             }
         }
-        let thread = self.store.create_thread(input)?;
+        self.computer.validate_scope(&scope)?;
+        let thread = self.store.create_thread_with_scope(input, &scope)?;
+        self.computer.set_thread_scope(&thread.thread_id, scope);
         self.emit(EngineEvent::ThreadUpdated {
             thread: thread.clone(),
         });
@@ -470,8 +477,10 @@ impl OllieEngine {
     }
 
     pub fn update_thread(&self, input: UpdateThreadInput) -> OllieResult<ThreadRecord> {
-        if input.active_agent_id.is_some() && self.ssh_for_thread(&input.thread_id)?.is_some() {
-            remote::check_agent(input.active_agent_id.as_deref())?;
+        if input.active_agent_id.is_some() {
+            if let Some(ssh) = self.ssh_for_thread(&input.thread_id)? {
+                self.check_ssh_agent(&ssh, input.active_agent_id.as_deref())?;
+            }
         }
         let thread = self.store.update_thread(input)?;
         self.emit(EngineEvent::ThreadUpdated {
@@ -480,37 +489,12 @@ impl OllieEngine {
         Ok(thread)
     }
 
-    pub async fn delete_thread(&self, thread_id: &str) -> OllieResult<()> {
-        let thread = self.store.get_thread(thread_id)?;
-        let project = thread
-            .project_id
-            .as_deref()
-            .and_then(|pid| self.store.get_project(pid).ok());
-
-        let _lease = self.scheduler.exclusive(thread_id)?;
-
-        if let Some(ref proj) = project {
-            self.cleanup_thread_workspace(proj, &thread).await;
-        } else if thread.project_id.is_none() {
-            let chat_dir = self.paths.chat_workspace_dir(&thread.thread_id);
-            if chat_dir.starts_with(self.paths.chats_dir()) && chat_dir.exists() {
-                self.agents.release_workspace(&chat_dir).await;
-                if let Err(err) = fs::remove_dir_all(&chat_dir) {
-                    warn!(
-                        thread_id = %thread.thread_id,
-                        error = %err,
-                        "failed to remove standalone chat workspace during cleanup"
-                    );
-                }
-            }
-        }
-
-        self.store.delete_thread(thread_id)?;
-        self.computer.remove_thread_scope(thread_id);
-        self.emit(EngineEvent::ThreadDeleted {
-            thread_id: thread_id.to_string(),
-        });
-        Ok(())
+    pub fn computer_activity(
+        &self,
+        before: Option<(i64, i64)>,
+        limit: usize,
+    ) -> OllieResult<Vec<ollie_core::ComputerActivity>> {
+        self.store.computer_activity(before, limit)
     }
 
     pub fn list_snapshot_seqs(&self, thread_id: &str) -> OllieResult<Vec<i64>> {

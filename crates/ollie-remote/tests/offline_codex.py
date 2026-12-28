@@ -104,7 +104,7 @@ enabled = false
     cmd = ["/usr/bin/sandbox-exec", "-p", profile, str(helper), "stdio"]
 
     def send(proc, message):
-        proc.stdin.write(json.dumps({"version": 1, "message": message}).encode() + b"\n")
+        proc.stdin.write(json.dumps({"version": 2, "message": message}).encode() + b"\n")
 
     def read(proc):
         if not select.select([proc.stdout], [], [], 30)[0]:
@@ -153,7 +153,7 @@ enabled = false
     prepared = invoke({"Prepare": {"workspace": workspace, "seq": 1}})["Prepared"]
     workspace["worktree_path"] = prepared["worktree_path"]
     invoke({"Run": {
-        "workspace": workspace, "seq": 1, "turn_id": "turn_test",
+        "workspace": workspace, "seq": 1, "turn_id": "turn_test", "agent_id": "codex",
         "prompt": "Request permission to write proof.txt in this temporary worktree.",
         "context_blocks": [], "model_id": "gpt-5.4", "execution_mode": "supervised",
     }})

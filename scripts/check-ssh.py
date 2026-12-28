@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["asyncssh==2.25.0", "cryptography==50.0.2"]
 # ///
-"""Exercise system OpenSSH, the Rust helper, Git and an offline Codex fixture.
+"""Exercise system OpenSSH, the Rust helper, Git and offline agent fixtures.
 
 Run `uv run scripts/check-ssh.py` on macOS or Linux. The test has its own
 loopback server, ephemeral keys and temporary SSH, agent and Git settings.
@@ -38,6 +38,9 @@ def setup(temp):
     bins.mkdir(parents=True)
     shutil.copy(ROOT / "crates/ollie-remote/tests/fixtures/codex.py", bins / "codex")
     (bins / "codex").chmod(0o700)
+    for name in ("claude", "agy", "dsh"):
+        shutil.copy(ROOT / "crates/ollie-remote/tests/fixtures/agent.py", bins / name)
+        (bins / name).chmod(0o700)
     (bins / "python3").symlink_to(sys.executable)
     if not LINUX:
         # On a developer Mac we run the native binary and stub only uname.
@@ -63,6 +66,7 @@ esac""")
     git("add", "README")
     git("-c", "user.name=Ollie", "-c", "user.email=test@example.invalid",
         "commit", "-qm", "Initial commit")
+    git("branch", "integration", "main")
     return user, env, repo
 
 
@@ -188,6 +192,10 @@ async def run_ssh(temp, proxy_port):
             raise RuntimeError("The test never trusted the local SSH server")
         if (repo / "result.txt").exists():
             raise RuntimeError("The test modified the original checkout")
+        landed = subprocess.check_output(
+            ["git", "show", "refs/heads/integration:result.txt"], cwd=repo, env=env)
+        if landed.strip() != b"approved":
+            raise RuntimeError("Unexpected result on integration branch")
 
 
 if __name__ == "__main__":

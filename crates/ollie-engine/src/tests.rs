@@ -328,6 +328,7 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
                 default_execution_mode: Some(AgentExecutionMode::Supervised),
                 max_execution_mode: Some(AgentExecutionMode::Supervised),
                 ssh: Some(ollie_core::SshBinding {
+                    mcp_servers: Vec::new(),
                     target: ollie_core::SshTarget {
                         host: "devbox".into(),
                         user: Some("dev".into()),
@@ -1286,9 +1287,9 @@ async fn standalone_direct_chat_lifecycle_with_mock_agent() {
         .unwrap();
     assert!(empty_count.files.is_empty());
 
-    // land_worktree rejects standalone chats explicitly.
+    // A standalone chat cannot enter the landing workflow.
     let land_err = engine
-        .land_worktree(&chat.thread_id, None, None)
+        .preview_land_worktree(&chat.thread_id, "main")
         .await
         .unwrap_err();
     assert!(
@@ -1867,11 +1868,54 @@ fn ssh_proxy_updates_are_isolated_per_project() {
     assert_eq!(read(&a), ssh);
 }
 
+#[test]
+fn ssh_mcp_grants_require_exact_active_commands_and_omit_local_environment() {
+    let (_tmp, engine, _) = make_test_engine();
+    let mut settings = engine.store.get_settings().unwrap();
+    let config = ollie_core::McpServerConfig {
+        id: "docs".into(),
+        name: "Docs".into(),
+        command: "docs-cli".into(),
+        args: vec!["--stdio".into()],
+        enabled: true,
+        env: [("SECRET".into(), "private".into())].into(),
+    };
+    settings.mcp_servers = vec![config];
+    engine.store.save_settings(&settings).unwrap();
+    let mut grant = ollie_core::SshMcpServer {
+        id: "docs".into(),
+        command: "docs-cli".into(),
+        args: vec!["--stdio".into()],
+    };
+    let check = |g| engine.check_remote_mcp(std::slice::from_ref(g));
+    check(&grant).unwrap();
+    assert!(engine
+        .check_remote_mcp(&[grant.clone(), grant.clone()])
+        .is_err());
+    assert!(serde_json::from_str::<ollie_core::SshMcpServer>(
+        r#"{"id":"docs","command":"docs-cli","args":[],"env":{"SECRET":"private"}}"#
+    )
+    .is_err());
+    settings.mcp_servers[0].enabled = false;
+    engine.store.save_settings(&settings).unwrap();
+    assert!(check(&grant).is_err());
+    settings.mcp_servers[0].enabled = true;
+    settings.mcp_servers[0].args.clear();
+    engine.store.save_settings(&settings).unwrap();
+    assert!(check(&grant).is_err());
+    grant.command = "/absolute/path".into();
+    assert!(!grant.portable());
+    grant.command = "tool".into();
+    grant.id = "ollie_computer".into();
+    assert!(!grant.portable());
+}
+
 #[tokio::test]
 async fn offline_ssh_never_uses_local_paths_or_agent() {
     use ollie_core::{SshBinding, SshTarget};
     let (tmp, engine, _) = make_test_engine();
     let ssh = SshBinding {
+        mcp_servers: Vec::new(),
         proxy: None,
         identity: "test@invalid:22#test".into(),
         address: "test@invalid:22".into(),
@@ -1911,7 +1955,7 @@ async fn offline_ssh_never_uses_local_paths_or_agent() {
     assert!(engine.store.list_turns(id).unwrap().is_empty());
     assert!(engine.get_thread_diff(id, None).await.is_err());
     assert!(engine.revert_thread_to_turn(id, 0).await.is_err());
-    assert!(engine.land_worktree(id, None, None).await.is_err());
+    assert!(engine.preview_land_worktree(id, "main").await.is_err());
     assert!(engine.review_turn(id, 1).await.is_err());
     assert!(engine.fork_thread(id, None).await.is_err());
     assert!(engine
@@ -1975,7 +2019,20 @@ async fn remote_codex_over_ssh() {
             .unwrap();
     }
     assert_eq!(ready.state, "ready");
+    assert_eq!(
+        ready
+            .agents
+            .iter()
+            .map(|a| a.agent_id.as_str())
+            .collect::<Vec<_>>(),
+        ollie_core::BUILTIN_AGENT_IDS,
+    );
+    assert!(ready
+        .agents
+        .iter()
+        .all(|a| a.installed && a.binary_path.is_none() && !a.custom));
     let ssh = SshBinding {
+        mcp_servers: Vec::new(),
         proxy: std::env::var("OLLIE_SSH_TEST_PROXY_PORT")
             .ok()
             .map(|port| ollie_core::SshProxy {
@@ -1992,6 +2049,166 @@ async fn remote_codex_over_ssh() {
         .create_project(ssh_create_input(ssh.clone(), repo))
         .await
         .unwrap();
+    // Use a separate thread for streaming, steering, and switching adapters.
+    // A negative CLI acknowledgement must never appear in saved notes.
+    let sid = engine
+        .create_thread(CreateThreadInput {
+            project_id: Some(project.project_id.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .thread_id;
+    let mut steering = SendMessageInput {
+        thread_id: sid.clone(),
+        prompt: "wait for steering".into(),
+        agent_id: Some("local-custom".into()),
+        ..Default::default()
+    };
+    assert!(engine.send_message(steering.clone()).await.is_err());
+    steering.agent_id = Some("codex".into());
+    let turn = engine.send_message(steering).await.unwrap();
+    timeout(Duration::from_secs(45), async {
+        while !bridge.events.lock().iter().any(|ev| {
+            matches!(ev, EngineEvent::TurnDelta { turn_id, text_delta: Some(delta), .. }
+                if turn_id == &turn.turn_id && delta.contains("waiting"))
+        }) {
+            sleep(Duration::from_millis(30)).await;
+        }
+        assert!(engine.steer_turn(&sid, "reject".into()).await.is_err());
+        engine.steer_turn(&sid, "continue".into()).await.unwrap();
+        while engine.running_turns.lock().contains_key(&sid) {
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let result = engine.store.get_turn(&turn.turn_id).unwrap();
+    assert_eq!(result.assistant_text, "waiting continue");
+    assert_eq!(result.steering_notes, ["continue"]);
+    let switched = engine
+        .send_message(SendMessageInput {
+            thread_id: sid.clone(),
+            prompt: "Switch agent".into(),
+            agent_id: Some("claude".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(45), async {
+        while engine.running_turns.lock().contains_key(&sid) {
+            if let Some(approval) = engine
+                .store
+                .list_pending_approvals(Some(&sid))
+                .unwrap()
+                .pop()
+            {
+                assert_eq!(approval.agent_id, "claude");
+                engine
+                    .resolve_approval(&approval.approval_id, ApprovalDecision::Deny, None)
+                    .unwrap();
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let result = engine.store.get_turn(&switched.turn_id).unwrap();
+    assert_eq!(result.assistant_text, "claude remote", "{result:?}");
+    assert_eq!(result.handoff_from_agent_id.as_deref(), Some("codex"));
+    // Separate turn verifies attachment transport, per-project MCP grants and
+    // remote peer review with no local CLI, credentials or model access.
+    let media_id = engine
+        .create_thread(CreateThreadInput {
+            project_id: Some(project.project_id.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .thread_id;
+    let mut settings = engine.store.get_settings().unwrap();
+    let previous = settings.clone();
+    settings.mcp_servers.push(ollie_core::McpServerConfig {
+        name: "Portable".into(),
+        id: "portable".into(),
+        command: "example-mcp".into(),
+        args: vec!["--stdio".into()],
+        env: [("TOKEN".into(), "must-stay-local".into())].into(),
+        enabled: true,
+    });
+    engine.store.save_settings(&settings).unwrap();
+    let grant = ollie_core::SshMcpServer {
+        id: "portable".into(),
+        command: "example-mcp".into(),
+        args: vec!["--stdio".into()],
+    };
+    let configure = |servers| {
+        engine.update_project(UpdateProjectInput {
+            project_id: project.project_id.clone(),
+            ssh_mcp_servers: Some(servers),
+            ..Default::default()
+        })
+    };
+    configure(vec![grant]).unwrap();
+    let files = vec![
+        engine
+            .stage_attachment_bytes("input.md", b"fixture-ship-content")
+            .unwrap(),
+        engine
+            .stage_attachment_bytes("image.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
+            .unwrap(),
+    ];
+    let media = engine
+        .send_message(SendMessageInput {
+            thread_id: media_id.clone(),
+            prompt: "verify ssh payload".into(),
+            attachments: files.clone(),
+            auto_review: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(40), async {
+        loop {
+            let turns = engine.store.list_turns(&media_id).unwrap();
+            assert!(
+                !turns.iter().any(|t| t.status == TurnStatus::Failed),
+                "{turns:?}"
+            );
+            if !engine.running_turns.lock().contains_key(&media_id) && turns.len() == 2 {
+                assert_eq!(
+                    serde_json::to_value(&turns[0].attachments).unwrap(),
+                    serde_json::to_value(&files).unwrap()
+                );
+                assert_eq!(turns[0].assistant_text, "verified ssh payload");
+                assert_eq!(turns[1].review_of_seq, Some(media.seq));
+                assert_eq!(turns[1].status, TurnStatus::Completed, "{:?}", turns[1]);
+                assert_eq!(turns[1].assistant_text, "antigravity remote review");
+                assert!(turns[1].post_snapshot_ref.is_none());
+                break;
+            }
+            if let Some(reason) = bridge.events.lock().iter().find_map(|e| match e {
+                EngineEvent::ReviewSkipped {
+                    thread_id, reason, ..
+                } if *thread_id == media_id => Some(reason.clone()),
+                _ => None,
+            }) {
+                panic!("Remote review skipped: {reason}");
+            }
+            sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        engine
+            .store
+            .get_thread(&media_id)
+            .unwrap()
+            .native_session_id
+            .as_deref(),
+        Some("remote-native-id")
+    );
+    configure(Vec::new()).unwrap();
+    engine.store.save_settings(&previous).unwrap();
     let tid = engine
         .create_thread(CreateThreadInput {
             project_id: Some(project.project_id.clone()),
@@ -2126,6 +2343,9 @@ async fn remote_codex_over_ssh() {
     );
     assert_eq!(engine.store.pending_ssh_turns().unwrap().len(), 1);
     assert!(engine.send_message(input.clone()).await.is_err());
+    assert!(engine.fork_thread(&tid, Some(1)).await.is_err());
+    assert!(engine.revert_thread_to_turn(&tid, 0).await.is_err());
+    assert!(engine.preview_land_worktree(&tid, "main").await.is_err());
     assert_eq!(engine.list_turns(&tid).unwrap().len(), 3);
     engine
         .connect_ssh(ssh.target.clone(), None, false, Some(&ssh.identity))
@@ -2195,5 +2415,198 @@ async fn remote_codex_over_ssh() {
         .await
         .unwrap();
     }
+    // Exercise the complete desktop -> SSH -> helper path in the disposable
+    // repository. Never touch remote paths through the desktop filesystem.
+    let fork = engine.fork_thread(&tid, Some(1)).await.unwrap();
+    let child = &fork.thread_id;
+    assert!(fork.native_session_id.is_none());
+    assert_ne!(
+        fork.worktree_path,
+        engine.store.get_thread(&tid).unwrap().worktree_path
+    );
+    assert_eq!(
+        engine
+            .get_thread_diff(child, Some(1))
+            .await
+            .unwrap()
+            .files
+            .len(),
+        1
+    );
+    engine.revert_thread_to_turn(child, 0).await.unwrap();
+    assert!(engine.list_turns(child).unwrap().is_empty());
+    assert!(engine
+        .get_thread_diff(child, None)
+        .await
+        .unwrap()
+        .files
+        .is_empty());
+    let preview = engine
+        .preview_land_worktree(&tid, "integration")
+        .await
+        .unwrap();
+    let patch = engine
+        .landing_file_patch(
+            &tid,
+            &preview.diff.base_ref,
+            &preview.diff.head_ref,
+            "result.txt",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(patch.contains("+approved"));
+    let result = engine
+        .land_worktree(
+            &tid,
+            &ollie_core::LandingRequest {
+                target_branch: "integration".into(),
+                revision: preview.revision,
+                selected_paths: vec!["result.txt".into()],
+                commit_message: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.files_changed, 1);
+    assert!(engine
+        .preview_land_worktree(&tid, "integration")
+        .await
+        .unwrap()
+        .diff
+        .files
+        .is_empty());
     engine.delete_project(&project.project_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn deletion_rechecks_all_project_threads_and_protects_unmerged_files() {
+    use ollie_workspace::run_git;
+    let (tmp, engine, _) = make_test_engine();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    run_git(&root, &["init", "-b", "main"]).await.unwrap();
+    run_git(
+        &root,
+        &[
+            "-c",
+            "user.name=Ollie",
+            "-c",
+            "user.email=ollie@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    )
+    .await
+    .unwrap();
+    let project = engine
+        .create_project(CreateProjectInput {
+            name: "deletion".into(),
+            repo_root_path: root.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let pid = &project.project_id;
+    let mut ids = Vec::new();
+    let mut checkouts = Vec::new();
+    for _ in 0..2 {
+        let thread = engine
+            .create_thread(CreateThreadInput {
+                project_id: Some(pid.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let workspace = WorktreeEngine::ensure_thread_worktree(
+            &root,
+            engine.paths.worktrees_dir(),
+            pid,
+            &thread.thread_id,
+            ollie_core::WorktreePolicy::IsolatedWorktree,
+            Some("main"),
+        )
+        .await
+        .unwrap();
+        engine
+            .store
+            .update_thread_runtime_state(
+                &thread.thread_id,
+                ThreadRuntimeUpdate {
+                    worktree_path: Some(Some(workspace.workspace_path.display().to_string())),
+                    worktree_branch: Some(workspace.branch),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        ids.push(thread.thread_id);
+        checkouts.push(workspace.workspace_path);
+    }
+    let preview = engine.preview_deletion(Some(pid), None).await.unwrap();
+    assert_eq!(preview.len(), 2);
+    assert!(preview
+        .iter()
+        .all(|entry| entry.state == DeletionState::Clean));
+    assert!(engine
+        .delete_project_checked(pid, true, Some(&ids[..1]))
+        .await
+        .is_err());
+    assert!(engine
+        .store
+        .delete_project_checked(pid, Some(&HashSet::new()))
+        .is_err());
+    // Local changes after confirmation must invalidate the removal of the whole set.
+    let file = checkouts[1].join("draft.txt");
+    fs::write(&file, "do not lose").unwrap();
+    let snapshot = capture_snapshot(&checkouts[1], &ids[1], 1, SnapshotPhase::Post)
+        .await
+        .unwrap()
+        .unwrap();
+    let preview = engine.preview_deletion(None, Some(&ids[1])).await.unwrap();
+    assert_eq!(preview[0].state, DeletionState::Dirty);
+    assert!(engine.delete_thread(&ids[1]).await.is_err());
+    assert!(engine.delete_project(pid).await.is_err());
+    assert!(checkouts.iter().all(|path| path.exists()));
+    assert!(ids.iter().all(|id| engine.store.get_thread(id).is_ok()));
+    engine
+        .delete_project_checked(pid, true, Some(&ids))
+        .await
+        .unwrap();
+    assert!(engine.store.get_project(pid).is_err());
+    assert!(WorktreeEngine::gc_orphaned_worktrees(&root, &[])
+        .await
+        .unwrap()
+        .removed_worktrees
+        .is_empty());
+    assert!(checkouts.iter().all(|path| path.exists()));
+    assert_eq!(fs::read_to_string(file).unwrap(), "do not lose");
+    run_git(&root, &["rev-parse", "--verify", &snapshot])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deletion_recovers_nonempty_chat_and_never_overwrites_an_older_copy() {
+    let (_tmp, engine, _) = make_test_engine();
+    let chat = engine.create_thread(CreateThreadInput::default()).unwrap();
+    let id = &chat.thread_id;
+    let dir = engine.paths.chat_workspace_dir(id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("answer.md"), "result").unwrap();
+    let preview = engine.preview_deletion(None, Some(id)).await.unwrap();
+    assert_eq!(preview[0].state, DeletionState::ChatFiles);
+    let recovery = PathBuf::from(preview[0].recovery_path.as_ref().unwrap());
+    fs::create_dir_all(&recovery).unwrap();
+    assert!(engine.delete_thread(id).await.is_err());
+    assert!(engine.store.get_thread(id).is_ok());
+    fs::remove_dir(&recovery).unwrap();
+    engine.delete_thread(id).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(recovery.join("answer.md")).unwrap(),
+        "result"
+    );
+    assert!(!dir.exists());
 }

@@ -33,7 +33,10 @@ export interface SshProxy {
   port?: number | null;
 }
 
+export type SshMcpServer = Pick<McpServerConfig, "id" | "command" | "args">;
+
 export interface SshBinding {
+  mcpServers?: SshMcpServer[];
   target: SshTarget;
   identity: string;
   address: string;
@@ -41,6 +44,7 @@ export interface SshBinding {
 }
 
 export interface SshProbe extends SshBinding {
+  agents: AgentDoctorItem[];
   state: "untrusted" | "install_required" | "ready";
   fingerprint?: string | null;
   message: string;
@@ -96,6 +100,7 @@ export interface CreateProjectInput {
 export interface UpdateProjectInput {
   projectId: string;
   sshProxy?: SshProxy | null;
+  sshMcpServers?: SshMcpServer[];
   name?: string;
   defaultAgentId?: string;
   defaultModelId?: string | null;
@@ -138,6 +143,16 @@ export interface ThreadRecord {
   updatedAt: string;
 }
 
+export interface DeletionEntry {
+  threadId: string;
+  title: string;
+  path: string | null;
+  branch: string | null;
+  recoveryPath: string | null;
+  state: "clean" | "dirty" | "unmerged" | "dirty_unmerged" | "unknown"
+    | "remote" | "shared" | "chat_files" | "chat_empty";
+}
+
 export interface CreateThreadInput {
   projectId?: string | null;
   title?: string;
@@ -164,6 +179,18 @@ export type TurnStatus = "pending" | "running" | "completed" | "cancelled" | "fa
 export type ContextExecutionMode = "native_resume" | "replay_folded";
 export type ToolCallKind = "read" | "edit" | "shell" | "search" | "web" | "mcp" | "other";
 export type ToolCallStatus = "running" | "completed" | "failed" | "denied";
+
+export interface ComputerActivity {
+  cursor: [number, number];
+  threadId: string;
+  title: string;
+  turnSeq: number;
+  agentId: string;
+  toolName: string;
+  turnStatus: TurnStatus;
+  status: ToolCallStatus;
+  startedAt: string;
+}
 
 export interface ToolCallRecord {
   callId: string;
@@ -357,6 +384,7 @@ export interface RefreshAgentModelsResponse {
 export type DiffFileStatus = "added" | "modified" | "deleted" | "renamed";
 
 export interface DiffFileEntry {
+  reviewKey?: string;
   path: string;
   oldPath: string | null;
   status: DiffFileStatus;
@@ -373,6 +401,21 @@ export interface WorktreeDiffResponse {
   rawDiff: string;
   totalAdditions: number;
   totalDeletions: number;
+}
+
+export interface LandingPreview {
+  targetBranch: string;
+  revision: string;
+  hasUncommitted: boolean;
+  preserveSource: boolean;
+  diff: WorktreeDiffResponse;
+}
+
+export interface LandingRequest {
+  targetBranch: string;
+  revision: string;
+  selectedPaths: string[];
+  commitMessage: string | null;
 }
 
 export interface LandWorktreeResult {
@@ -547,7 +590,7 @@ export interface ComputerDoctorStatus {
 
 export type ThreadComputerScope =
   | { mode: "full_desktop" }
-  | { mode: "locked_window"; windowId: number; appName: string; title: string }
+  | { mode: "locked_window"; windowId: number; pid: number; appName: string; title: string }
   | { mode: "locked_app"; appName: string }
   | { mode: "paused" };
 
@@ -609,7 +652,7 @@ export interface BootstrapState {
 }
 
 export type EngineEvent =
-  | { type: "ssh_status_changed"; identity: string; connected: boolean }
+  | { type: "ssh_status_changed"; identity: string; connected: boolean; agents: AgentDoctorItem[] }
   | { type: "project_updated"; project: ProjectRecord }
   | { type: "project_deleted"; projectId: string }
   | { type: "thread_updated"; thread: ThreadRecord }

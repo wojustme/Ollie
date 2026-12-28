@@ -6,6 +6,8 @@ import { clearPreparing, reviewerForTurn, type PendingTurn } from "./collaborati
 import {
   createDefaultComputerUseSettings,
   DEFAULT_THREAD_COMPUTER_SCOPE,
+  loadDraftComputerScope,
+  saveDraftComputerScope,
 } from "./computer";
 import { composerDrafts } from "./drafts";
 import { createThreadUpdates, shouldApplyThreadUpdate } from "./threadUpdates";
@@ -119,6 +121,7 @@ export interface OllieState {
   settings: AppSettings;
   projects: ProjectRecord[];
   connectedSsh: ReadonlySet<string>;
+  sshAgents: ReadonlyMap<string, AgentDoctorItem[]>;
   threads: ThreadRecord[];
   turnsByThread: Record<string, TurnRecord[]>;
   loadedTurnThreads: Record<string, boolean>;
@@ -224,6 +227,7 @@ let state: OllieState = {
   settings: DEFAULT_SETTINGS,
   projects: [],
   connectedSsh: new Set(),
+  sshAgents: new Map(),
   threads: [],
   turnsByThread: {},
   loadedTurnThreads: {},
@@ -280,7 +284,9 @@ const recentlyViewed = new Set<string>();
 const pageRequests = new Map<string, Map<number, Promise<boolean>>>();
 const diffRequests = new Map<string, symbol>();
 const draftConfigsByKey = new Map<string, DraftThread>();
+const savingComputerScopes = new Set<string>();
 const draftUserModifiedKeys = new Set<string>();
+const pendingSshRestore = new Set<string>();
 
 function touchThread(threadId: string) {
   recentlyViewed.delete(threadId);
@@ -522,6 +528,7 @@ export function usePendingThreadUpdate(threadId: string) {
 // The native host emits a single project_deleted event for a cascading delete.
 function forgetProjectDraft(projectId: string) {
   const key = draftKeyForProject(projectId);
+  try { saveDraftComputerScope(key); } catch { /* Retain restriction if storage is unavailable. */ }
   draftConfigsByKey.delete(key);
   draftUserModifiedKeys.delete(key);
   composerDrafts.discard(key);
@@ -549,13 +556,19 @@ function forgetProjectDraft(projectId: string) {
   });
 }
 
-function syncProjectDraftCeiling(proj: ProjectRecord) {
+function syncProjectDraftSettings(proj: ProjectRecord) {
   const key = draftKeyForProject(proj.projectId);
   const cached = draftConfigsByKey.get(key);
   if (!cached) return;
   const clamped = clampExecutionMode(cached.executionMode, proj.maxExecutionMode);
-  if (clamped === cached.executionMode) return;
-  const updated: DraftThread = { ...cached, executionMode: clamped };
+  const changedAgent = proj.ssh && !draftUserModifiedKeys.has(key) && cached.activeAgentId !== proj.defaultAgentId;
+  if (clamped === cached.executionMode && !changedAgent) return;
+  const updated: DraftThread = {
+    ...cached, executionMode: clamped,
+    ...(changedAgent && {
+      activeAgentId: proj.defaultAgentId, activeModelId: null, reasoningEffort: null, inferenceSpeed: null,
+    }),
+  };
   draftConfigsByKey.set(key, updated);
   setState((prev) =>
     prev.draftThread?.draftKey === key ? { ...prev, draftThread: updated } : prev
@@ -575,6 +588,8 @@ function buildFreshDraft(projectId: string | null): DraftThread {
   let reasoningEffort = proj?.defaultReasoningEffort ?? null;
   let inferenceSpeed = proj?.defaultInferenceSpeed ?? null;
 
+  // A saved SSH agent can disappear between logins. Keep the selected agent
+  // visible and require a new explicit choice before sending any draft.
   if (!proj?.ssh && isDoctorReady(state.doctorItems)) {
     const resolved = resolveDefaultSelectableAgent(
       [proj?.defaultAgentId, state.settings.defaultAgentId],
@@ -651,14 +666,14 @@ function forgetThreads(ids: Set<string>) {
 export function handleEngineEvent(event: EngineEvent) {
   switch (event.type) {
     case "ssh_status_changed":
-      storeActions.setSshConnected(event.identity, event.connected);
+      storeActions.setSshConnected(event.identity, event.connected, event.agents);
       break;
     case "project_updated":
       setState((prev) => ({
         ...prev,
         projects: upsertById(prev.projects, event.project, (p) => p.projectId),
       }));
-      syncProjectDraftCeiling(event.project);
+      syncProjectDraftSettings(event.project);
       break;
 
     case "project_deleted":
@@ -977,6 +992,11 @@ export function handleEngineEvent(event: EngineEvent) {
       break;
 
     case "thread_computer_scope_changed":
+      if (event.scope.mode === "paused" &&
+          state.threadComputerScopes[event.threadId]?.mode === "locked_window" &&
+          !savingComputerScopes.has(event.threadId)) {
+        pushToast(createTranslator(state.settings.locale)("computerScopeWindowLost"), "warn");
+      }
       setState((prev) => ({
         ...prev,
         threadComputerScopes: {
@@ -1063,10 +1083,7 @@ async function bootstrap() {
     await cmd.subscribeEngineEvents(handleEngineEvent);
     const boot = await cmd.bootstrapState();
     const firstThread = boot.threads.find((t) => !t.archived) ?? null;
-    const remoteProjects = new Set(boot.projects.filter((p) => p.ssh).map((p) => p.projectId));
-    const arenaThreads = boot.threads.filter((th) =>
-      !th.archived && (!th.projectId || !remoteProjects.has(th.projectId))
-    );
+    const arenaThreads = boot.threads.filter((th) => !th.archived);
 
     setState((prev) => ({
       ...prev,
@@ -1097,12 +1114,15 @@ async function bootstrap() {
     // the engine's in-memory status and never initiates SSH during startup.
     const targets = new Map(boot.projects.flatMap(({ ssh }) => ssh ? [[ssh.identity, ssh] as const] : []));
     for (const [identity, ssh] of targets) {
-      const before = state.connectedSsh;
-      void cmd.sshStatus(ssh).then((connected) => {
-        if (connected && state.connectedSsh.has(identity) === before.has(identity)) {
-          storeActions.setSshConnected(identity, true);
+      if (state.connectedSsh.has(identity)) continue;
+      pendingSshRestore.add(identity);
+      void cmd.sshAgents(ssh).then((agents) => {
+        // Disconnected hosts return no agents. A newer connection event
+        // invalidates this in-flight lookup for that identity only.
+        if (pendingSshRestore.has(identity) && agents.length) {
+          storeActions.setSshConnected(identity, true, agents);
         }
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => pendingSshRestore.delete(identity));
     }
     // The mounted chat/arena pane requests its own history. Doctor only
     // checks executable availability; model probing follows the UI policy.
@@ -1257,9 +1277,6 @@ export const storeActions = {
         nextTab = "settings";
         nextSettingsSection = "agents";
       }
-      if (nextTab === "arena" && prev.projects.find((p) => p.projectId === target?.projectId)?.ssh) {
-        nextTab = "chat";
-      }
       const isDirect = !!target && target.projectId === null;
       if (isDirect && nextTab === "diff") {
         nextTab = "chat";
@@ -1302,8 +1319,12 @@ export const storeActions = {
           }
         : buildFreshDraft(normalizedProjectId);
     draftConfigsByKey.set(draftKey, draft);
+    const scope = state.threadComputerScopes[draftKey] ?? loadDraftComputerScope(draftKey);
     setState((prev) => ({
       ...prev,
+      threadComputerScopes: scope
+        ? { ...prev.threadComputerScopes, [draftKey]: scope }
+        : prev.threadComputerScopes,
       activeThreadId: null,
       draftThread: draft,
       activeTab: "chat",
@@ -1550,13 +1571,19 @@ export const storeActions = {
     }
   },
 
-  setSshConnected(identity: string, connected: boolean) {
+  setSshConnected(identity: string, connected: boolean, agents: AgentDoctorItem[] = []) {
+    pendingSshRestore.delete(identity);
     setState((prev) => {
-      if (connected === prev.connectedSsh.has(identity)) return prev;
       const connectedSsh = new Set(prev.connectedSsh);
-      if (connected) connectedSsh.add(identity);
-      else connectedSsh.delete(identity);
-      return { ...prev, connectedSsh };
+      const sshAgents = new Map(prev.sshAgents);
+      if (connected) {
+        connectedSsh.add(identity);
+        sshAgents.set(identity, agents);
+      } else {
+        connectedSsh.delete(identity);
+        sshAgents.delete(identity);
+      }
+      return { ...prev, connectedSsh, sshAgents };
     });
   },
 
@@ -1581,7 +1608,7 @@ export const storeActions = {
         ...prev,
         projects: upsertById(prev.projects, proj, (p) => p.projectId),
       }));
-      syncProjectDraftCeiling(proj);
+      syncProjectDraftSettings(proj);
       return proj;
     } catch (err) {
       pushToast(`Update project failed: ${errorMessage(err)}`, "error");
@@ -1589,9 +1616,13 @@ export const storeActions = {
     }
   },
 
-  async deleteProject(projectId: string) {
+  async deleteProject(
+    projectId: string,
+    keepWorkspaces = true,
+    expectedThreadIds = state.threads.filter((th) => th.projectId === projectId).map((th) => th.threadId),
+  ) {
     try {
-      await cmd.deleteProject(projectId);
+      await cmd.deleteProject(projectId, keepWorkspaces, expectedThreadIds);
       forgetProjectDraft(projectId);
       forgetThreads(
         new Set(
@@ -1604,8 +1635,10 @@ export const storeActions = {
         ...prev,
         projects: prev.projects.filter((p) => p.projectId !== projectId),
       }));
+      return true;
     } catch (err) {
       pushToast(`Delete project failed: ${errorMessage(err)}`, "error");
+      return false;
     }
   },
 
@@ -1672,13 +1705,15 @@ export const storeActions = {
     return threadUpdates.enqueue(input, agent);
   },
 
-  async deleteThread(threadId: string) {
+  async deleteThread(threadId: string, keepWorkspaces = true) {
     try {
       const settings = threadUpdates.pending(threadId);
       if (settings) await settings;
-      await cmd.deleteThread(threadId);
+      await cmd.deleteThread(threadId, keepWorkspaces);
+      return true;
     } catch (err) {
       pushToast(`Delete thread failed: ${errorMessage(err)}`, "error");
+      return false;
     }
   },
 
@@ -1744,6 +1779,10 @@ export const storeActions = {
       project?.maxExecutionMode
     );
 
+    const requestedScope = state.threadComputerScopes[draftKey];
+    const pendingDraftScope = requestedScope?.mode === "locked_window" && !state.settings.computerUse?.enabled
+      ? { mode: "paused" as const }
+      : requestedScope;
     let created: ThreadRecord;
     try {
       created = await cmd.createThread({
@@ -1759,7 +1798,7 @@ export const storeActions = {
             ? input.inferenceSpeed
             : draft.inferenceSpeed,
         executionMode: effectiveMode,
-      });
+      }, pendingDraftScope);
     } catch (err) {
       setState((prev) => {
         const preparingThreads = clearPreparing(prev.preparingThreads, draftKey, job);
@@ -1773,7 +1812,7 @@ export const storeActions = {
     }
 
     touchThread(created.threadId);
-    const pendingDraftScope = state.threadComputerScopes[draftKey];
+    try { saveDraftComputerScope(draftKey); } catch { /* Keep the safer restriction on the next draft. */ }
     draftConfigsByKey.delete(draftKey);
     draftUserModifiedKeys.delete(draftKey);
     setState((prev) => {
@@ -1782,10 +1821,9 @@ export const storeActions = {
       let threadComputerScopes = prev.threadComputerScopes;
       if (draftKey in prev.threadComputerScopes) {
         threadComputerScopes = { ...prev.threadComputerScopes };
-        const carried = threadComputerScopes[draftKey];
         delete threadComputerScopes[draftKey];
-        if (carried) {
-          threadComputerScopes[created.threadId] = carried;
+        if (pendingDraftScope) {
+          threadComputerScopes[created.threadId] = pendingDraftScope;
         }
       }
       return {
@@ -1805,14 +1843,6 @@ export const storeActions = {
         diffTurnSeq: stillOnDraft ? null : prev.diffTurnSeq,
       };
     });
-
-    if (pendingDraftScope && pendingDraftScope.mode !== "full_desktop") {
-      try {
-        await cmd.setThreadComputerScope(created.threadId, pendingDraftScope);
-      } catch {
-        // Non-fatal: continue sending the turn even if scope sync fails
-      }
-    }
 
     const sent = await submitTurn(
       created.threadId,
@@ -1851,6 +1881,10 @@ export const storeActions = {
   },
 
   async sendMessage(input: SendMessageInput) {
+    if (savingComputerScopes.has(input.threadId)) {
+      pushToast(createTranslator(state.settings.locale)("computerScopeBusy"), "warn");
+      return false;
+    }
     const projectId = isDraftThreadId(input.threadId)
       ? draftConfigsByKey.get(input.threadId)?.projectId
       : state.threads.find((th) => th.threadId === input.threadId)?.projectId;
@@ -1875,7 +1909,21 @@ export const storeActions = {
 
   async steerTurn(threadId: string, note: string) {
     try {
+      const current = state.turnsByThread[threadId]?.at(-1);
       await cmd.steerTurn(threadId, note);
+      // The native acknowledgement follows persistence. A final event may
+      // already have arrived with the same note while awaiting the IPC call.
+      setState((prev) => {
+        const turns = prev.turnsByThread[threadId];
+        const last = turns?.at(-1);
+        if (!current || !turns || !last || last.turnId !== current.turnId ||
+            last.status !== "running" || last.steeringNotes.length !== current.steeringNotes.length) return prev;
+        const updated = { ...last, steeringNotes: [...last.steeringNotes, note.trim()] };
+        return {
+          ...prev,
+          turnsByThread: { ...prev.turnsByThread, [threadId]: [...turns.slice(0, -1), updated] },
+        };
+      });
       return true;
     } catch (err) {
       pushToast(`Steer failed: ${errorMessage(err)}`, "error");
@@ -2111,26 +2159,30 @@ export const storeActions = {
 
   async fetchThreadComputerScope(
     threadId: string
-  ): Promise<ThreadComputerScope> {
+  ): Promise<ThreadComputerScope | null> {
     if (!threadId || isDraftThreadId(threadId)) {
       return (
         state.threadComputerScopes[threadId] ?? DEFAULT_THREAD_COMPUTER_SCOPE
       );
     }
+    const before = state.threadComputerScopes[threadId];
     try {
       const scope = await cmd.getThreadComputerScope(threadId);
-      setState((prev) => ({
-        ...prev,
-        threadComputerScopes: {
-          ...prev.threadComputerScopes,
-          [threadId]: scope,
-        },
-      }));
-      return scope;
-    } catch {
-      return (
-        state.threadComputerScopes[threadId] ?? DEFAULT_THREAD_COMPUTER_SCOPE
-      );
+      if (!savingComputerScopes.has(threadId) && state.threadComputerScopes[threadId] === before) {
+        setState((prev) => ({
+          ...prev,
+          threadComputerScopes: {
+            ...prev.threadComputerScopes,
+            [threadId]: scope,
+          },
+        }));
+      }
+      return state.threadComputerScopes[threadId] ?? null;
+    } catch (err) {
+      pushToast(createTranslator(state.settings.locale)("computerScopeUpdateFailed", {
+        reason: errorMessage(err),
+      }), "error");
+      return null;
     }
   },
 
@@ -2138,8 +2190,17 @@ export const storeActions = {
     threadId: string,
     scope: ThreadComputerScope
   ): Promise<ThreadComputerScope | null> {
-    if (!threadId) return null;
+    if (!threadId || savingComputerScopes.has(threadId)) return null;
     if (isDraftThreadId(threadId)) {
+      if (state.preparingThreads[threadId]) return null;
+      try {
+        saveDraftComputerScope(threadId, scope);
+      } catch (err) {
+        pushToast(createTranslator(state.settings.locale)("computerScopeUpdateFailed", {
+          reason: errorMessage(err),
+        }), "error");
+        return null;
+      }
       setState((prev) => ({
         ...prev,
         threadComputerScopes: {
@@ -2149,8 +2210,15 @@ export const storeActions = {
       }));
       return scope;
     }
+    const before = state.threadComputerScopes[threadId];
+    savingComputerScopes.add(threadId);
     try {
       const saved = await cmd.setThreadComputerScope(threadId, scope);
+      // A window can disappear between the host saving its lock and this
+      // reply. Preserve any newer scope event (including a forced pause).
+      if (state.threadComputerScopes[threadId] !== before) {
+        return state.threadComputerScopes[threadId] ?? null;
+      }
       setState((prev) => ({
         ...prev,
         threadComputerScopes: {
@@ -2166,6 +2234,8 @@ export const storeActions = {
         "error"
       );
       return null;
+    } finally {
+      savingComputerScopes.delete(threadId);
     }
   },
 

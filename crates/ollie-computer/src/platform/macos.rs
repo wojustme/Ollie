@@ -1401,12 +1401,10 @@ mod tests {
         pid: u32,
         owner_name: &str,
         title: &str,
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
+        bounds: (i32, i32, u32, u32),
         layer: i32,
     ) -> RawCgWindow {
+        let (x, y, width, height) = bounds;
         RawCgWindow {
             window_id,
             pid,
@@ -1438,11 +1436,11 @@ mod tests {
     fn frontmost_window_skips_ollie_high_layer_tray_and_hud_overlays() {
         let self_pid = 78068;
         let raw = vec![
-            raw_win(1069, self_pid, "Ollie", "Item-0", 846, 0, 38, 24, 25),
-            raw_win(1077, self_pid, "Ollie", "Ollie Computer Control", 540, 44, 360, 44, 3),
-            raw_win(1078, self_pid, "Ollie", OLLIE_CLICK_RIPPLE_TITLE, 657, 623, 72, 72, 4),
-            raw_win(893, 24816, "微信", "微信", 280, 130, 880, 640, 0),
-            raw_win(1068, self_pid, "Ollie", "Ollie", 30, 25, 1380, 875, 0),
+            raw_win(1069, self_pid, "Ollie", "Item-0", (846, 0, 38, 24), 25),
+            raw_win(1077, self_pid, "Ollie", "Ollie Computer Control", (540, 44, 360, 44), 3),
+            raw_win(1078, self_pid, "Ollie", OLLIE_CLICK_RIPPLE_TITLE, (657, 623, 72, 72), 4),
+            raw_win(893, 24816, "微信", "微信", (280, 130, 880, 640), 0),
+            raw_win(1068, self_pid, "Ollie", "Ollie", (30, 25, 1380, 875), 0),
         ];
 
         // Even when NSWorkspace.frontmostApplication() transiently misses a layer-0 match,
@@ -1468,9 +1466,9 @@ mod tests {
     fn frontmost_window_still_fails_closed_for_ollie_main_window_and_security_modals() {
         let self_pid = 78068;
         let raw_ollie_top = vec![
-            raw_win(1069, self_pid, "Ollie", "Item-0", 846, 0, 38, 24, 25),
-            raw_win(1068, self_pid, "Ollie", "Ollie", 30, 25, 1380, 875, 0),
-            raw_win(893, 24816, "微信", "微信", 280, 130, 880, 640, 0),
+            raw_win(1069, self_pid, "Ollie", "Item-0", (846, 0, 38, 24), 25),
+            raw_win(1068, self_pid, "Ollie", "Ollie", (30, 25, 1380, 875), 0),
+            raw_win(893, 24816, "微信", "微信", (280, 130, 880, 640), 0),
         ];
         let windows = build_window_infos_from_raw(
             raw_ollie_top,
@@ -1485,8 +1483,8 @@ mod tests {
         assert!(frontmost.is_focused);
 
         let raw_sec = vec![
-            raw_win(55, 900, "SecurityAgent", "Auth", 500, 300, 420, 240, 1000),
-            raw_win(893, 24816, "微信", "微信", 280, 130, 880, 640, 0),
+            raw_win(55, 900, "SecurityAgent", "Auth", (500, 300, 420, 240), 1000),
+            raw_win(893, 24816, "微信", "微信", (280, 130, 880, 640), 0),
         ];
         let sec_windows = build_window_infos_from_raw(
             raw_sec,
@@ -1505,10 +1503,10 @@ mod tests {
     fn hit_test_guards_ollie_hud_and_tray_but_skips_click_through_ripple() {
         let self_pid = 78068;
         let raw = vec![
-            raw_win(1069, self_pid, "Ollie", "Item-0", 846, 0, 38, 24, 25),
-            raw_win(1077, self_pid, "Ollie", "Ollie Computer Control", 540, 44, 360, 44, 3),
-            raw_win(1078, self_pid, "Ollie", OLLIE_CLICK_RIPPLE_TITLE, 657, 623, 72, 72, 4),
-            raw_win(893, 24816, "微信", "微信", 280, 130, 880, 640, 0),
+            raw_win(1069, self_pid, "Ollie", "Item-0", (846, 0, 38, 24), 25),
+            raw_win(1077, self_pid, "Ollie", "Ollie Computer Control", (540, 44, 360, 44), 3),
+            raw_win(1078, self_pid, "Ollie", OLLIE_CLICK_RIPPLE_TITLE, (657, 623, 72, 72), 4),
+            raw_win(893, 24816, "微信", "微信", (280, 130, 880, 640), 0),
         ];
 
         let hit_windows = build_window_infos_from_raw(

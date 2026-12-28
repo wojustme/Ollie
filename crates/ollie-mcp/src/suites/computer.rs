@@ -981,6 +981,11 @@ impl McpTool for ComputerCursorTool {
             Ok(c) => c,
             Err(err) => return ToolCallOutput::error(err),
         };
+        if matches!(ctx.scope, ComputerScope::Paused) {
+            return ToolCallOutput::error(
+                "Computer-Use is paused for this conversation. Resume or select a target window before reading the cursor position.",
+            );
+        }
         let mgr = Arc::clone(&self.manager);
         match tokio::task::spawn_blocking(move || mgr.cursor(&ctx.session_id)).await {
             Ok(Ok(pos)) => serialize_json_output(&pos),
@@ -2618,7 +2623,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paused_scope_refuses_screenshots_snapshots_and_interactive_tools() {
+    async fn paused_scope_refuses_cursor_screenshots_snapshots_and_interactive_tools() {
         let (_tmp, manager) = make_mock_manager();
         let provider = Arc::new(DefaultComputerLeaseProvider::new(
             "paused-session",
@@ -2638,6 +2643,14 @@ mod tests {
             .await
             .unwrap();
         assert!(snap.is_error);
+
+        for mode in [AgentExecutionMode::Plan, AgentExecutionMode::Auto] {
+            let cursor = registry.call_tool("computer_cursor", json!({}), mode).await.unwrap();
+            assert!(cursor.is_error);
+            assert!(matches!(
+                &cursor.content[0], ContentBlock::Text { text } if text.contains("paused")
+            ));
+        }
 
         let click = registry
             .call_tool(

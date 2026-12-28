@@ -3,6 +3,7 @@
 mod diff;
 pub mod git;
 mod index;
+mod landing;
 pub mod snapshot;
 pub mod worktree;
 
@@ -47,6 +48,7 @@ pub use git::{
 };
 pub use snapshot::{
     capture_snapshot, compute_diff, compute_diff_view, delete_thread_snapshots, land_worktree,
+    landing_file_patch, preview_land_worktree,
     revert_to_snapshot, snapshot_ref_name, DiffView, SnapshotPhase, MAX_FILE_PATCH_BYTES,
     MAX_FILE_PATCH_LINES, MAX_PATCH_LINE_BYTES, MAX_RAW_DIFF_BYTES,
 };

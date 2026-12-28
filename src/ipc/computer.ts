@@ -6,6 +6,34 @@ export const DEFAULT_THREAD_COMPUTER_SCOPE: ThreadComputerScope = {
   mode: "full_desktop",
 };
 
+// Unsent drafts have no SQLite row yet. Keep their restriction alongside
+// the local draft cache. Never restore an OS window handle after a reload.
+export function loadDraftComputerScope(draftKey: string): ThreadComputerScope | undefined {
+  try {
+    if (typeof window === "undefined") return;
+    const raw = window.localStorage.getItem(`ollie:scope:${draftKey}`);
+    if (!raw) return;
+    const scope = JSON.parse(raw);
+    if (scope?.mode === "locked_app" && typeof scope.appName === "string" && scope.appName.trim()) {
+      return { mode: "locked_app", appName: scope.appName };
+    }
+  } catch {
+    // An unreadable restriction must not silently grant access.
+  }
+  return { mode: "paused" };
+}
+
+export function saveDraftComputerScope(draftKey: string, scope?: ThreadComputerScope) {
+  if (typeof window === "undefined") return;
+  const key = `ollie:scope:${draftKey}`;
+  if (scope && scope.mode !== "full_desktop") {
+    const saved = scope.mode === "locked_window" ? { mode: "paused" } : scope;
+    window.localStorage.setItem(key, JSON.stringify(saved));
+  } else {
+    window.localStorage.removeItem(key);
+  }
+}
+
 export function isMacPlatform(platform?: string | null): boolean {
   if (platform) {
     return platform === "macos" || platform === "darwin";

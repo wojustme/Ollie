@@ -59,3 +59,8 @@ export function remoteChild(path: string, name: string) {
 export function remoteParent(path: string) {
   return path.slice(0, path.lastIndexOf("/")) || "/";
 }
+
+// Claude's stream-json protocol does not accept in-flight user messages.
+export function supportsSshSteering(agentId: string) {
+  return agentId === "codex" || agentId === "antigravity" || agentId === "dsh";
+}

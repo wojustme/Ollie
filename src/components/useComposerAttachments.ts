@@ -9,15 +9,11 @@ import type { AttachmentRef } from "../ipc/types";
 
 type ThreadDraft = ReturnType<typeof composerDrafts.forThread>;
 
-export function useComposerAttachments(draft: ThreadDraft, busy: boolean, remote = false) {
+export function useComposerAttachments(draft: ThreadDraft, busy: boolean) {
   const { t } = useI18n();
   const box = useRef<HTMLDivElement>(null);
 
   async function attach(sources?: AttachmentSource[]) {
-    if (remote) {
-      pushToast(t("sshNoFiles"), "warn");
-      return;
-    }
     const snapshot = draft.read();
     const finish = !busy && draft.begin(snapshot, "stage");
     if (!finish) {
@@ -61,7 +57,7 @@ export function useComposerAttachments(draft: ThreadDraft, busy: boolean, remote
     const target = event.type === "leave" ? null :
       document.elementFromPoint(event.position.x / scale, event.position.y / scale);
     const inside = root.contains(target) && !target?.closest(".composer-popover");
-    const hover = inside && !remote && !busy && !draft.read().pending && event.type !== "drop";
+    const hover = inside && !busy && !draft.read().pending && event.type !== "drop";
     root.classList.toggle("is-dropping", hover);
     if (inside && event.type === "drop" && event.paths.length) void attach(event.paths);
   });

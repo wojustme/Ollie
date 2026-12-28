@@ -10,7 +10,7 @@ use ollie_core::{
     ContextCheckpoint, ContextExecutionMode, CreateAccountInput, CreateProjectInput,
     CreateThreadInput, CustomAgentConfig, OllieError, OllieResult, PlanItem, ProjectRecord,
     QuestionOption, QuestionRequest, QuestionStatus, RiskLevel, SearchHit, ThreadRecord,
-    ThreadStatus, TokenUsage, ToolCallRecord, TurnArtifactFootprint, TurnRecord, TurnStatus,
+    ThreadComputerScope, ThreadStatus, TokenUsage, ToolCallRecord, TurnArtifactFootprint, TurnRecord, TurnStatus,
     UpdateProjectInput, UpdateThreadInput, WorktreePolicy,
 };
 use parking_lot::{Mutex, MutexGuard};
@@ -249,6 +249,12 @@ impl OllieStore {
         let conn = self.conn.lock();
         let mut project = get_project_tx(&conn, &input.project_id)?;
 
+        if let Some(servers) = input.ssh_mcp_servers {
+            let ssh = project.ssh.as_mut().ok_or_else(|| {
+                OllieError::InvalidInput("Remote MCP settings require an SSH project".into())
+            })?;
+            ssh.mcp_servers = servers;
+        }
         if let Some(proxy) = input.ssh_proxy {
             let ssh = project.ssh.as_mut().ok_or_else(|| {
                 OllieError::InvalidInput("Proxy settings require an SSH project".into())
@@ -331,11 +337,36 @@ impl OllieStore {
     }
 
     pub fn delete_project(&self, project_id: &str) -> OllieResult<()> {
+        self.delete_project_checked(project_id, None)
+    }
+
+    /// Ensure the cascading delete cannot remove a conversation created during
+    /// filesystem checks, even through another connection to the database.
+    pub fn delete_project_checked(
+        &self,
+        project_id: &str,
+        expected_threads: Option<&HashSet<String>>,
+    ) -> OllieResult<()> {
         if project_id.trim().is_empty() {
             return Err(OllieError::NotFound(format!("project {project_id}")));
         }
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
+        if let Some(expected) = expected_threads {
+            let mut stmt = tx
+                .prepare("SELECT thread_id FROM threads WHERE project_id = ?1")
+                .map_err(storage_err)?;
+            let current = stmt
+                .query_map([project_id], |row| row.get::<_, String>(0))
+                .map_err(storage_err)?
+                .collect::<Result<HashSet<_>, _>>()
+                .map_err(storage_err)?;
+            if &current != expected {
+                return Err(OllieError::InvalidInput(
+                    "Project conversations changed. Review the deletion again.".into(),
+                ));
+            }
+        }
         tx.execute(
             "DELETE FROM search_index WHERE project_id = ?1 AND project_id != ''",
             params![project_id],
@@ -359,6 +390,15 @@ impl OllieStore {
     // -------------------------------------------------------------------------
 
     pub fn create_thread(&self, input: CreateThreadInput) -> OllieResult<ThreadRecord> {
+        self.create_thread_with_scope(input, &ThreadComputerScope::FullDesktop)
+    }
+
+    /// Materialize the draft and its desktop restriction in one transaction.
+    pub fn create_thread_with_scope(
+        &self,
+        input: CreateThreadInput,
+        scope: &ThreadComputerScope,
+    ) -> OllieResult<ThreadRecord> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
         let normalized_project_id = clean_opt_string(input.project_id);
@@ -454,9 +494,33 @@ impl OllieStore {
         };
 
         insert_thread_tx(&tx, &record)?;
+        if *scope != ThreadComputerScope::FullDesktop {
+            save_computer_scope_tx(&tx, &record.thread_id, scope)?;
+        }
         upsert_thread_search_index(&tx, &record)?;
         tx.commit().map_err(storage_err)?;
         Ok(record)
+    }
+
+    pub fn thread_computer_scope(&self, thread_id: &str) -> OllieResult<ThreadComputerScope> {
+        let raw: String = self.read_conn().query_row(
+            "SELECT computer_scope_json FROM threads WHERE thread_id = ?1",
+            [thread_id],
+            |r| r.get(0),
+        ).map_err(storage_err)?;
+        let scope = serde_json::from_str(&raw)?;
+        Ok(match scope {
+            ThreadComputerScope::LockedWindow { .. } => ThreadComputerScope::Paused,
+            other => other,
+        })
+    }
+
+    pub fn save_thread_computer_scope(
+        &self,
+        thread_id: &str,
+        scope: &ThreadComputerScope,
+    ) -> OllieResult<()> {
+        save_computer_scope_tx(&self.conn.lock(), thread_id, scope)
     }
 
     pub fn get_thread(&self, thread_id: &str) -> OllieResult<ThreadRecord> {
@@ -745,6 +809,12 @@ impl OllieStore {
         };
 
         insert_thread_tx(&tx, &forked)?;
+        tx.execute(
+            "UPDATE threads SET computer_scope_json =
+                (SELECT computer_scope_json FROM threads WHERE thread_id = ?2)
+             WHERE thread_id = ?1",
+            params![forked.thread_id, thread_id],
+        ).map_err(storage_err)?;
         upsert_thread_search_index(&tx, &forked)?;
 
         // Snapshot refs are owned by the source thread. The engine can pin a
@@ -1774,6 +1844,27 @@ impl OllieStore {
 // Internal DB helpers & row mappers
 // =============================================================================
 
+fn save_computer_scope_tx(
+    conn: &Connection,
+    thread_id: &str,
+    scope: &ThreadComputerScope,
+) -> OllieResult<()> {
+    // Native window handles and process IDs are reusable. Keep the active
+    // lock in this process only and never save window titles to the database.
+    let durable = match scope {
+        ThreadComputerScope::LockedWindow { .. } => &ThreadComputerScope::Paused,
+        other => other,
+    };
+    let updated = conn.execute(
+        "UPDATE threads SET computer_scope_json = ?2 WHERE thread_id = ?1",
+        params![thread_id, serde_json::to_string(durable)?],
+    ).map_err(storage_err)?;
+    if updated != 1 {
+        return Err(OllieError::InvalidInput("Conversation no longer exists".into()));
+    }
+    Ok(())
+}
+
 fn get_settings_tx(conn: &Connection) -> OllieResult<AppSettings> {
     let raw: Option<String> = conn
         .query_row(
@@ -2582,6 +2673,34 @@ mod tests {
     }
 
     #[test]
+    fn computer_scope_migration_pauses_legacy_enabled_threads_and_saves_atomically() {
+        for enabled in [false, true] {
+            let store = OllieStore::open_in_memory().unwrap();
+            let old = store.create_thread(Default::default()).unwrap();
+            let mut settings = store.get_settings().unwrap();
+            settings.computer_use.enabled = enabled;
+            store.save_settings(&settings).unwrap();
+            {
+                let mut conn = store.conn.lock();
+                conn.execute_batch(
+                    "ALTER TABLE threads DROP COLUMN computer_scope_json;
+                     DELETE FROM schema_migrations WHERE version = 8;",
+                ).unwrap();
+                run_migrations(&mut conn).unwrap();
+                run_migrations(&mut conn).unwrap();
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_scope_save BEFORE UPDATE OF computer_scope_json ON threads
+                     BEGIN SELECT RAISE(ABORT, 'scope unavailable'); END;",
+                ).unwrap();
+            }
+            let expected = if enabled { ThreadComputerScope::Paused } else { ThreadComputerScope::FullDesktop };
+            assert_eq!(store.thread_computer_scope(&old.thread_id).unwrap(), expected);
+            assert!(store.create_thread_with_scope(Default::default(), &ThreadComputerScope::Paused).is_err());
+            assert_eq!(store.list_threads(None, true).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
     fn ssh_migration_preserves_local_projects_and_pending_turns_survive_reopen() {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("ollie.db");
@@ -2628,6 +2747,46 @@ mod tests {
             store.get_turn(&turn.turn_id).unwrap().status,
             TurnStatus::Completed
         );
+    }
+
+    #[test]
+    fn computer_activity_pages_calls_without_exporting_arguments_or_output() {
+        use ollie_core::{ToolCallKind, ToolCallStatus};
+        let store = OllieStore::open_in_memory().unwrap();
+        let thread = store.create_thread(CreateThreadInput::default()).unwrap();
+        let mut turn = sample_turn(&thread.thread_id, 1, "prompt", "answer");
+        for name in [
+            "ollie_computer.computer_click",
+            "mcp__ollie_computer__computer_type",
+            "browser_click",
+            "computer_unrelated",
+            "external.computer_click",
+        ] {
+            turn.tool_calls.push(ToolCallRecord {
+                call_id: new_id("tool"),
+                name: name.into(),
+                kind: ToolCallKind::Mcp,
+                input_summary: "do not expose typed text".into(),
+                output_preview: "do not expose tool output".into(),
+                status: ToolCallStatus::Completed,
+                started_at: now_rfc3339(),
+                completed_at: Some(now_rfc3339()),
+            });
+        }
+        store.create_turn(&turn).unwrap();
+        let copy = store.fork_thread(&thread.thread_id, None).unwrap();
+        store.conn.lock().execute(
+            "UPDATE threads SET created_at='2099-01-01T00:00:00.000Z' WHERE thread_id=?1",
+            [&copy.thread_id],
+        ).unwrap();
+        let first = store.computer_activity(None, 1).unwrap();
+        assert_eq!(first[0].tool_name, "computer_type");
+        assert!(!serde_json::to_string(&first).unwrap().contains("do not expose"));
+        let second = store.computer_activity(Some(first[0].cursor), 10).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].tool_name, "computer_click");
+        store.delete_thread(&thread.thread_id).unwrap();
+        assert!(store.computer_activity(None, 10).unwrap().is_empty());
     }
 
     #[test]

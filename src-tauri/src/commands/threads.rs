@@ -11,11 +11,18 @@ use tauri::ipc::{InvokeBody, Request};
 use tauri::State;
 
 #[tauri::command]
-pub fn create_thread(
+pub async fn create_thread(
     engine: State<'_, Arc<OllieEngine>>,
     input: CreateThreadInput,
+    computer_scope: Option<ollie_core::ThreadComputerScope>,
 ) -> Result<ThreadRecord, String> {
-    engine.create_thread(input).map_err(err_to_string)
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || {
+        engine.create_thread_with_scope(input, computer_scope.unwrap_or_default())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(err_to_string)
 }
 
 #[tauri::command]
@@ -34,9 +41,10 @@ pub async fn update_thread(
 pub async fn delete_thread(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
+    keep_workspaces: bool,
 ) -> Result<(), String> {
     engine
-        .delete_thread(&thread_id)
+        .delete_thread_checked(&thread_id, keep_workspaces)
         .await
         .map_err(err_to_string)
 }

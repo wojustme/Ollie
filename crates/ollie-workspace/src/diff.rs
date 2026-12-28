@@ -394,6 +394,8 @@ pub async fn compute_diff_view(
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--ignore-submodules=none",
+        "--no-abbrev",
         "-M",
         "-z",
     ];
@@ -559,6 +561,7 @@ fn parse_status_porcelain_z(
         }
         index_by_path.insert(path.clone(), files.len());
         files.push(DiffFileEntry {
+            review_key: None,
             path,
             old_path,
             status,
@@ -605,6 +608,8 @@ fn parse_changes(bytes: &[u8], format: ChangeFormat) -> WorkspaceResult<Vec<Diff
         };
         let path = String::from_utf8_lossy(fields.next().ok_or_else(malformed)?).into_owned();
         files.push(DiffFileEntry {
+            review_key: (format != ChangeFormat::NameStatus)
+                .then(|| String::from_utf8_lossy(first).into_owned()),
             path,
             old_path,
             status,

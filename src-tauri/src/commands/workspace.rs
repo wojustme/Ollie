@@ -2,7 +2,9 @@
 
 use crate::commands::err_to_string;
 use crate::engine::OllieEngine;
-use ollie_core::{LandWorktreeResult, ThreadRecord, WorktreeDiffResponse};
+use ollie_core::{
+    LandWorktreeResult, LandingPreview, LandingRequest, ThreadRecord, WorktreeDiffResponse,
+};
 use ollie_workspace::DiffView;
 use std::sync::Arc;
 use tauri::State;
@@ -109,6 +111,17 @@ pub async fn revert_thread_to_turn(
 }
 
 #[tauri::command]
+pub async fn export_thread_patch(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+) -> Result<Option<std::path::PathBuf>, String> {
+    engine
+        .export_thread_patch(&thread_id)
+        .await
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
 pub async fn list_workspace_files(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: Option<String>,
@@ -128,18 +141,40 @@ pub async fn list_workspace_files(
 }
 
 #[tauri::command]
+pub async fn preview_land_worktree(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    target_branch: String,
+) -> Result<LandingPreview, String> {
+    engine
+        .preview_land_worktree(&thread_id, &target_branch)
+        .await
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn landing_file_patch(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    base_ref: String,
+    head_ref: String,
+    path: String,
+    old_path: Option<String>,
+) -> Result<String, String> {
+    engine
+        .landing_file_patch(&thread_id, &base_ref, &head_ref, &path, old_path.as_deref())
+        .await
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
 pub async fn land_worktree(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
-    target_branch: Option<String>,
-    commit_message: Option<String>,
+    request: LandingRequest,
 ) -> Result<LandWorktreeResult, String> {
     engine
-        .land_worktree(
-            &thread_id,
-            target_branch.as_deref(),
-            commit_message.as_deref(),
-        )
+        .land_worktree(&thread_id, &request)
         .await
         .map_err(err_to_string)
 }

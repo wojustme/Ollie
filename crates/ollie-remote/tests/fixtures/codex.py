@@ -18,7 +18,9 @@ if sys.argv[1:] == ["login", "status"]:
 assert "app-server" in sys.argv
 assert "SSH_AUTH_SOCK" not in os.environ
 assert ".ollie/worktrees/" in Path.cwd().as_posix()
-assert not any("mcp_servers." in arg for arg in sys.argv)
+servers = [arg for arg in sys.argv if "mcp_servers." in arg]
+assert not any("must-stay-local" in arg for arg in sys.argv)
+assert "TOKEN" not in os.environ
 
 
 def check_proxy(url):
@@ -61,9 +63,31 @@ for line in sys.stdin:
         emit(id=key, result={"thread": {"id": thread}})
     elif method == "turn/start":
         emit(id=key, result={"turnId": "native-turn"})
+        if "verify ssh payload" in str(msg["params"]):
+            assert servers == ['mcp_servers.portable.command="example-mcp"', 'mcp_servers.portable.args=["--stdio"]'], servers
+            assert "fixture-ship-content" in str(msg["params"])
+            images = [Path(item["path"]) for item in msg["params"]["input"] if item["type"] == "localImage"]
+            assert len(images) == 1 and "ollie-input-" in str(images[0])
+            assert images[0].read_bytes().startswith(b"\x89PNG")
+            emit(method="item/agentMessage/delta", params={"threadId": thread, "delta": "verified ssh payload"})
+            emit(method="turn/completed", params={"threadId": thread, "turn": {"status": "completed"}})
+            continue
+        assert not servers
+        if "wait for steering" in str(msg["params"]):
+            emit(method="item/agentMessage/delta", params={"threadId": thread, "delta": "waiting"})
+            continue
         emit(id=77, method="item/commandExecution/requestApproval",
              params={"threadId": thread, "command": "echo approved >> result.txt",
                      "cwd": os.getcwd()})
+    elif method == "turn/steer":
+        assert msg["params"]["expectedTurnId"] == "native-turn"
+        note = msg["params"]["input"][0]["text"]
+        if note == "reject":
+            emit(id=key, error={"code": -32001, "message": "mock reject"})
+        else:
+            emit(id=key, result={"turnId": "native-turn"})
+            emit(method="item/agentMessage/delta", params={"threadId": thread, "delta": " " + note})
+            emit(method="turn/completed", params={"threadId": thread, "turn": {"status": "completed"}})
     elif method == "turn/interrupt":
         emit(id=key, result={})
         emit(method="turn/completed", params={"threadId": thread, "turn": {"status": "interrupted"}})

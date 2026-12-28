@@ -1,4 +1,4 @@
-//! Run one Codex turn and relay gates over its private SSH stream.
+//! Run one builtin agent turn and relay gates over its private SSH stream.
 use crate::{workspace, Input, Output, Result, GIT_TIMEOUT};
 use async_trait::async_trait;
 use ollie_agents::{
@@ -25,6 +25,8 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
 // The CLI asks one question at a time. Each response must match the pending
 // request ID and type on this turn's channel; unrequested replies cancel it.
 struct Gate {
+    review: bool,
+    read_only: bool,
     next_id: AtomicU64,
     sender: mpsc::Sender<(Response, oneshot::Sender<Control>)>,
     cancel: CancellationToken,
@@ -32,6 +34,9 @@ struct Gate {
 
 impl Gate {
     async fn ask(&self, message: Response) -> Option<Control> {
+        if self.review {
+            return None;
+        }
         let (tx, rx) = oneshot::channel();
         let wait = async {
             self.sender.send((message, tx)).await.ok()?;
@@ -45,6 +50,15 @@ impl Gate {
     }
 
     async fn approve(&self, prompt: ApprovalPrompt, permissions: bool) -> ApprovalDecision {
+        if self.read_only
+            || (!prompt.options.is_empty()
+                && !prompt
+                    .options
+                    .iter()
+                    .any(|o| o.kind == ollie_agents::ApprovalOptionKind::AllowOnce))
+        {
+            return ApprovalDecision::Deny;
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         match self
             .ask(Response::Approval {
@@ -100,12 +114,21 @@ async fn drive(
     input: &mut Input,
     output: &mut Output,
 ) -> std::result::Result<AgentTurnOutcome, AgentError> {
-    let runtime = AgentRuntime::new();
+    let runtime = Arc::new(AgentRuntime::new());
     let cancel = CancellationToken::new();
     let (events, mut stream) = mpsc::channel(64);
     let (sender, mut prompts) = mpsc::channel(1);
-    let (replies, mut decisions) = mpsc::channel(1);
+    // One prompt answer and one independent steering note may cross on the wire.
+    let (replies, mut decisions) = mpsc::channel(2);
+    let review = request
+        .context_blocks
+        .iter()
+        .any(|c| c.kind == "peer_review");
+    let can_steer = !review
+        && ollie_agents::builtin_manifest(&request.agent_id).is_some_and(|m| m.capabilities.steer);
     let gate = Arc::new(Gate {
+        review,
+        read_only: request.execution_mode == AgentExecutionMode::Plan,
         next_id: AtomicU64::new(1),
         sender,
         cancel: cancel.clone(),
@@ -114,20 +137,50 @@ async fn drive(
     let reader = controls(input, replies);
     let writer = async {
         let mut pending: Option<oneshot::Sender<Control>> = None;
+        let mut steering = tokio::task::JoinSet::new();
+        let mut last_steer = 0;
+        let mut drained = false;
         loop {
             tokio::select! {
                 Some((prompt,tx)) = prompts.recv(), if pending.is_none() => {
                     if output.send(prompt).await.is_err() {break;}
                     pending = Some(tx);
                 }
-                Some(control) = decisions.recv() => {
-                    let Some(tx) = pending.take() else {break;};
-                    if tx.send(control).is_err() {break;}
+                Some(control) = decisions.recv(), if !drained => {
+                    if let Control::Steer { id, note } = control {
+                        if id <= last_steer || !steering.is_empty() {break;}
+                        last_steer = id;
+                        let runtime = Arc::clone(&runtime);
+                        let thread = request.thread_id.clone();
+                        // A CLI may be waiting on a question. Keep relaying its
+                        // gates and events while waiting for the actual CLI ack.
+                        steering.spawn(async move {
+                            let error = if !can_steer || note.trim().is_empty()
+                                || note.len() > ollie_remote::MAX_STEERING_BYTES
+                            {
+                                Some("Invalid or unsupported remote steering note".into())
+                            } else {
+                                runtime.steer_confirmed(&thread, note).await.err()
+                                    .map(|e| e.to_string().chars().take(1024).collect())
+                            };
+                            Response::Steered { id, error }
+                        });
+                    } else {
+                        let Some(tx) = pending.take() else {break;};
+                        if tx.send(control).is_err() {break;}
+                    }
                 }
-                event = stream.recv() => match event {
+                Some(result) = steering.join_next(), if !steering.is_empty() => {
+                    let Ok(ack) = result else {break;};
+                    if output.send(ack).await.is_err() {break;}
+                }
+                event = stream.recv(), if !drained => match event {
                     Some(ev) => if output.send(Response::Event(ev)).await.is_err() {break;},
-                    None => return,
+                    None => drained = true,
                 }
+            }
+            if drained && steering.is_empty() {
+                return;
             }
         }
         cancel.cancel();
@@ -196,7 +249,7 @@ fn save_result(path: &Path, finished: &mut Finished) -> Result<()> {
     if bytes.len() > MAX_FRAME_BYTES - 1024 {
         finished.outcome = None;
         finished.error = Some(
-            "Codex result exceeded the SSH frame limit. Inspect the worktree before continuing."
+            "Agent result exceeded the SSH frame limit. Inspect the worktree before continuing."
                 .into(),
         );
         bytes = serde_json::to_vec(finished)?;
@@ -213,12 +266,19 @@ pub async fn execute(
     input: &mut Input,
     output: &mut Output,
     proxy: Option<ollie_remote::ForwardedProxy>,
+    mut uploads: crate::uploads::Uploads,
 ) -> Result<Box<Finished>> {
+    if !ollie_core::BUILTIN_AGENT_IDS.contains(&run.agent_id.as_str()) {
+        return Err("Unknown remote agent".into());
+    }
+    if proxy.is_some() && run.agent_id != "codex" {
+        return Err("The SSH Codex proxy cannot be shared with other agents".into());
+    }
     if !matches!(
         run.execution_mode,
         AgentExecutionMode::Plan | AgentExecutionMode::Supervised
     ) {
-        return Err("Remote Codex allows only Plan and Supervised execution".into());
+        return Err("Remote agents allow only Plan and Supervised execution".into());
     }
     let path = marker(&run.turn_id)?;
     if let Status::Finished(result) = status(&run.turn_id)? {
@@ -226,33 +286,72 @@ pub async fn execute(
     }
     let _lease = workspace::lock_workspace(&run.workspace)?;
     let thread_id = &run.workspace.thread_id;
-    let root = timeout(GIT_TIMEOUT, async {
-        let root = workspace::bound(&run.workspace).await?;
-        workspace::check_pre(&root, thread_id, run.seq).await?;
-        Result::Ok(root)
-    })
-    .await??;
+    let attachments = uploads.take_files(&run.attachments)?;
+    workspace::check_seq(run.seq)?;
+    if run.mcp_servers.len() > 32 || run.mcp_servers.iter().any(|s| !s.portable()) {
+        return Err("Invalid remote MCP command".into());
+    }
+    if run.review != run.context_blocks.iter().any(|c| c.kind == "peer_review") {
+        return Err("Invalid peer review context".into());
+    }
+    let review_dir = if run.review {
+        if run.execution_mode != AgentExecutionMode::Plan
+            || run.native_session_id.is_some()
+            || !attachments.is_empty()
+            || !run.mcp_servers.is_empty()
+        {
+            return Err("A review requires an isolated Plan session".into());
+        }
+        Some(tempfile::Builder::new().prefix("ollie-review-").tempdir()?)
+    } else {
+        None
+    };
+    let root = if let Some(dir) = &review_dir {
+        dir.path().canonicalize()?
+    } else {
+        timeout(GIT_TIMEOUT, async {
+            let root = workspace::bound(&run.workspace).await?;
+            workspace::check_pre(&root, thread_id, run.seq).await?;
+            Result::Ok(root)
+        })
+        .await??
+    };
     // create_new is the idempotency barrier. A stale or running marker also
     // blocks a duplicate, including an attempt from another client process.
     let _running = claim(&path)?;
-    let mut req = AgentTurnRequest::new(thread_id, run.turn_id, "codex", &root, run.prompt);
+    let mut req = AgentTurnRequest::new(thread_id, run.turn_id, run.agent_id, &root, run.prompt);
     req.context_blocks = run.context_blocks;
     req.model_id = run.model_id;
     req.reasoning_effort = run.reasoning_effort;
     req.inference_speed = run.inference_speed;
     req.execution_mode = run.execution_mode;
     req.native_session_id = run.native_session_id;
+    req.attachments = attachments;
+    req.mcp_servers = run
+        .mcp_servers
+        .into_iter()
+        .map(|server| ollie_agents::ResolvedMcpServer {
+            id: server.id,
+            command: server.command,
+            args: server.args,
+            env: Default::default(),
+        })
+        .collect();
     output.redactor = proxy.map(|p| crate::proxy::apply(p, &mut req.extra_env));
     let result = drive(&req, input, output).await;
-    let post_snapshot_ref = timeout(GIT_TIMEOUT, async {
-        let dir = workspace::bound(&run.workspace).await.ok()?;
-        capture_snapshot(dir, thread_id, run.seq, SnapshotPhase::Post)
-            .await
-            .ok()
-            .flatten()
-    })
-    .await
-    .unwrap_or(None);
+    let post_snapshot_ref = if run.review {
+        None
+    } else {
+        timeout(GIT_TIMEOUT, async {
+            let dir = workspace::bound(&run.workspace).await.ok()?;
+            capture_snapshot(dir, thread_id, run.seq, SnapshotPhase::Post)
+                .await
+                .ok()
+                .flatten()
+        })
+        .await
+        .unwrap_or(None)
+    };
     let mut finished = Box::new(Finished {
         cancelled: matches!(&result, Err(AgentError::Cancelled))
             || result

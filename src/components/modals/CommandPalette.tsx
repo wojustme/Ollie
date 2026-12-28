@@ -187,9 +187,7 @@ export const CommandPalette: React.FC = () => {
       });
     }
 
-    return activeScopeProjectId && activeProject?.ssh
-      ? base.filter((action) => action.id !== "tab-arena")
-      : base;
+    return base;
   }, [threads, projects, activeThreadId, draftThread, t, locale]);
 
   const filtered = useMemo(() => {

@@ -1,11 +1,11 @@
 //! One invocation handles one SSH request. Only the framed protocol goes to stdout.
 mod proxy;
 mod turns;
+mod uploads;
 mod workspace;
 
 use ollie_agents::{
-    build_sanitized_env, builtin_manifest, current_host_env, resolve_executable,
-    spawn_probe_process,
+    build_sanitized_env, builtin_manifest, current_host_env, run_doctor, spawn_probe_process,
 };
 use ollie_remote::{read_frame, write_frame, Probe, Request, Response};
 use std::{env, io, time::Duration};
@@ -44,46 +44,45 @@ impl Output {
     }
 }
 
-async fn codex_probe() -> Option<(String, bool)> {
-    let manifest = builtin_manifest("codex")?;
+async fn codex_logged_in(binary: &str) -> bool {
+    let Some(manifest) = builtin_manifest("codex") else {
+        return false;
+    };
     let env = build_sanitized_env(&manifest, &current_host_env(), None, None, None);
-    let binary = resolve_executable("codex", &env, None).ok()?;
-    let child = spawn_probe_process(&binary, &["--version"], &env).ok()?;
-    let out = timeout(Duration::from_secs(5), child.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let version = String::from_utf8(out.stdout)
-        .ok()?
-        .lines()
-        .next()?
-        .trim()
-        .chars()
-        .take(100)
-        .collect();
     // Status output may identify the user's account. Only forward the exit status.
-    let logged_in = match spawn_probe_process(&binary, &["login", "status"], &env) {
+    match spawn_probe_process(binary.as_ref(), &["login", "status"], &env) {
         Ok(child) => {
             matches!(timeout(Duration::from_secs(8), child.wait_with_output()).await, Ok(Ok(out)) if out.status.success())
         }
         Err(_) => false,
-    };
-    Some((version, logged_in))
+    }
 }
 
 async fn probe() -> Result<Probe> {
-    let (git, codex) = tokio::join!(ollie_workspace::git_version(), codex_probe());
+    // Run the builtin Doctor on this host only. Never forward executable paths,
+    // diagnostic output, account details or a desktop binary override.
+    let (git, installed) = tokio::join!(ollie_workspace::git_version(), run_doctor(&[]));
+    let codex = installed
+        .iter()
+        .find(|a| a.agent_id == "codex" && a.installed);
+    let codex_logged_in = match codex.and_then(|a| a.binary_path.as_deref()) {
+        Some(path) => codex_logged_in(path).await,
+        None => false,
+    };
+    let agent_ids = installed
+        .iter()
+        .filter(|a| a.installed && (a.agent_id != "codex" || codex_logged_in))
+        .map(|a| a.agent_id.clone())
+        .collect();
     Ok(Probe {
+        agent_ids,
         home: workspace::home()?
             .to_str()
             .ok_or("Non-UTF8 home directory")?
             .to_owned(),
         git_version: git.ok(),
-        codex_logged_in: matches!(codex, Some((_, true))),
-        codex_version: codex.map(|(version, _)| version),
+        codex_logged_in,
+        codex_version: codex.and_then(|a| a.version.clone()),
         os: env::consts::OS.to_owned(),
         arch: env::consts::ARCH.to_owned(),
     })
@@ -100,11 +99,18 @@ async fn dispatch(input: &mut Input, output: &mut Output) -> Result<Response> {
                 None
             };
             output.send(Response::Ready).await?;
-            let Request::Run(run) = timeout(Duration::from_secs(60), read_frame(input)).await??
-            else {
-                return Err("Expected a Codex run after opening the stream".into());
+            let mut uploads = uploads::Uploads::default();
+            let run = loop {
+                match timeout(Duration::from_secs(60), read_frame(input)).await?? {
+                    Request::Upload { name, digest, data } => {
+                        uploads.stage(name, digest, data)?;
+                        output.send(Response::Ready).await?;
+                    }
+                    Request::Run(run) => break run,
+                    _ => return Err("Expected an attachment or agent run".into()),
+                }
             };
-            Response::Finished(turns::execute(*run, input, output, proxy).await?)
+            Response::Finished(turns::execute(*run, input, output, proxy, uploads).await?)
         }
         Request::Probe => Response::Probe(probe().await?),
         Request::List { path } => Response::Directories(workspace::list(&path)?),
@@ -114,13 +120,19 @@ async fn dispatch(input: &mut Input, output: &mut Output) -> Result<Response> {
         Request::Prepare { workspace, seq } => {
             Response::Prepared(timeout(GIT_TIMEOUT, workspace::prepare(workspace, seq)).await??)
         }
-        Request::Run(run) => Response::Finished(turns::execute(*run, input, output, None).await?),
+        Request::Upload { .. } => return Err("Upload requires a private turn stream".into()),
+        Request::Run(run) => Response::Finished(
+            turns::execute(*run, input, output, None, uploads::Uploads::default()).await?,
+        ),
         Request::Diff {
             workspace,
             turn_seq,
             view,
         } => {
             Response::Diff(timeout(GIT_TIMEOUT, workspace::diff(workspace, turn_seq, view)).await??)
+        }
+        Request::Worktree { workspace, action } => {
+            Response::Worktree(timeout(GIT_TIMEOUT, workspace::operate(workspace, action)).await??)
         }
         Request::Status { turn_id } => Response::Status(turns::status(&turn_id)?),
     })
@@ -153,7 +165,7 @@ fn main() -> io::Result<()> {
         eprintln!("usage: ollie-remote stdio");
         std::process::exit(2);
     }
-    // Don't expose a forwarded agent socket to the Codex subprocess.
+    // Don't expose a forwarded agent socket to agent subprocesses.
     env::remove_var("SSH_AUTH_SOCK");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

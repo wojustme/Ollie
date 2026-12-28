@@ -133,6 +133,46 @@ pub(crate) async fn read_patch(
     Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
 
+/// Export the net worktree changes since branching off the target. Write directly
+/// to a private temporary file so the UI patch limits and UTF-8 conversion do not
+/// affect recovery of large or binary files.
+pub async fn write_worktree_patch(
+    root: &Path,
+    base_branch: &str,
+    file: std::fs::File,
+) -> WorkspaceResult<()> {
+    let base_ref = format!("refs/heads/{base_branch}");
+    let base = run_git_readonly(root, &["merge-base", &base_ref, "HEAD"]).await?;
+    let (_, tree) = crate::landing::staged_worktree_tree(root).await?;
+    let args = [
+        "diff",
+        "--ignore-submodules=none",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--binary",
+        "--full-index",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        base.stdout.trim(),
+        &tree,
+        "--",
+    ];
+    let output = build_git_command(Some(root), &args, &GitRunOptions::default())
+        .stdout(Stdio::from(file))
+        .spawn()?
+        .wait_with_output()
+        .await?;
+    if !output.status.success() {
+        return Err(WorkspaceError::GitCommandFailed {
+            args: args.join(" "),
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().into(),
+        });
+    }
+    Ok(())
+}
+
 /// Execute `git` with explicit arguments and custom options.
 pub async fn run_git_with_options(
     cwd: Option<&Path>,

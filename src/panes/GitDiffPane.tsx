@@ -26,6 +26,7 @@ import {
   FoldVertical,
 } from "lucide-react";
 import "./diff-pro.css";
+import { LandingModal } from "../components/modals/LandingModal";
 import { useI18n } from "../i18n";
 import { Select } from "../components/Select";
 import { SshLocation, SshOffline, useSshOnline } from "../components/SshStatus";
@@ -41,6 +42,7 @@ import {
   parseUnifiedPatch,
   patchWindow,
   ROW_HEIGHT,
+  reviewKey,
   type DiffSegment,
   type DiffTreeNode,
   type FlatDiffTreeRow,
@@ -55,7 +57,6 @@ import { detectLanguageFromPath, highlightCodeHtml } from "../utils/syntax";
 import type {
   DiffFileEntry,
   DiffFileStatus,
-  LandWorktreeResult,
   WorktreeDiffResponse,
 } from "../ipc/types";
 
@@ -66,7 +67,7 @@ const EMPTY_GAP_SET: ReadonlySet<number> = new Set();
 const EMPTY_STR_SET: ReadonlySet<string> = new Set();
 
 // Persist reviewed checkboxes per thread across drawer/full switches and thread navigation.
-const reviewedByThread = new Map<string, Set<string>>();
+const reviewedByThread = new Map<string, Map<string, string>>();
 let persistedFileViewMode: DiffFileViewMode = "tree";
 
 function collectFullyReviewedDirs(
@@ -537,7 +538,10 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
   const online = useSshOnline(project?.ssh);
   const isSsh = Boolean(project?.ssh);
   const hasProject = !!project && online;
-  const remoteSnapshot = project?.ssh ? lastSnapshot : null;
+  const pending = useStoreSelector((s) => !!activeThreadId &&
+    !!(s.preparingThreads[activeThreadId] || s.forkingThreads[activeThreadId]));
+  const busy = pending || !!thread && ["running", "awaiting_approval", "awaiting_question"].includes(thread.status);
+
 
   const [snapshotSeqs, setSnapshotSeqs] = useState<number[]>([]);
   const [refresh, setRefresh] = useState(0);
@@ -627,16 +631,15 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     }
   }, [diffSelectedFile]);
 
-  // Land Worktree Modal State
-  const [landOpen, setLandOpen] = useState(false);
-  const [targetBranch, setTargetBranch] = useState(project?.defaultBranch ?? "main");
-  const [commitMessage, setCommitMessage] = useState("");
-  const [landing, setLanding] = useState(false);
-  const [landResult, setLandResult] = useState<LandWorktreeResult | null>(null);
-
+  const [landingThread, setLandingThread] = useState<string | null>(null);
+  const landOpen = !!landingThread && landingThread === activeThreadId;
   useEffect(() => {
-    setTargetBranch(project?.defaultBranch ?? "main");
-  }, [project?.defaultBranch]);
+    if (!online || busy) {
+      setLandingThread(null);
+      setConfirmRevert(false);
+    }
+  }, [online, busy]);
+  useEffect(() => setLandingThread(null), [activeThreadId]);
 
   useEffect(() => {
     if (!activeThreadId || !hasProject) {
@@ -713,7 +716,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     return () => {
       live = false;
     };
-  }, [activeThreadId, hasProject, isSsh, diffTurnSeq, refresh, remoteSnapshot]);
+  }, [activeThreadId, hasProject, isSsh, diffTurnSeq, refresh, lastSnapshot]);
 
   const selectedFile = useMemo(
     () => diff?.files.find((f) => f.path === selectedPath) ?? diff?.files[0] ?? null,
@@ -836,37 +839,32 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     });
   }, [currentFilePath, patchText, allGapIds]);
 
-  // Reviewed state persisted per thread
+  // Keep only matching revisions in this view. Replacing a file at the
+  // same path or switching to an earlier turn cannot inherit a newer mark.
   const reviewedSet: ReadonlySet<string> = useMemo(() => {
     void reviewedRevision;
-    if (!activeThreadId) return EMPTY_STR_SET;
-    return reviewedByThread.get(activeThreadId) ?? EMPTY_STR_SET;
-  }, [activeThreadId, reviewedRevision]);
+    const marks = activeThreadId && reviewedByThread.get(activeThreadId);
+    if (!marks || !diff) return EMPTY_STR_SET;
+    return new Set(diff.files
+      .filter((file) => marks.get(file.path) === reviewKey(file, diff.baseRef, diff.headRef))
+      .map((file) => file.path));
+  }, [activeThreadId, diff, reviewedRevision]);
 
   const toggleReviewed = useCallback(
-    (filePath: string) => {
-      if (!activeThreadId) return;
-      let set = reviewedByThread.get(activeThreadId);
-      if (!set) {
-        set = new Set<string>();
-        reviewedByThread.set(activeThreadId, set);
-      }
-      if (set.has(filePath)) set.delete(filePath);
-      else set.add(filePath);
+    (file: DiffFileEntry) => {
+      if (!activeThreadId || !diff) return;
+      const marks = reviewedByThread.get(activeThreadId) ?? new Map<string, string>();
+      const key = reviewKey(file, diff.baseRef, diff.headRef);
+      if (marks.get(file.path) === key) marks.delete(file.path);
+      else marks.set(file.path, key);
+      reviewedByThread.set(activeThreadId, marks);
       setReviewedRevision((v) => v + 1);
     },
-    [activeThreadId]
+    [activeThreadId, diff]
   );
 
   const totalFilesCount = diff?.files.length ?? 0;
-  const reviewedCount = useMemo(() => {
-    if (!diff) return 0;
-    let count = 0;
-    for (const file of diff.files) {
-      if (reviewedSet.has(file.path)) count++;
-    }
-    return count;
-  }, [diff, reviewedSet]);
+  const reviewedCount = reviewedSet.size;
 
   const normalizedFilter = filterQuery.trim().toLowerCase();
   const filteredFiles = useMemo(() => {
@@ -953,7 +951,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
         hunkJumpRef.current?.(-1);
       } else if (ev.key === "r" && selectedFile) {
         ev.preventDefault();
-        toggleReviewed(selectedFile.path);
+        toggleReviewed(selectedFile);
       } else if (ev.key === "j" || ev.key === "k") {
         ev.preventDefault();
         if (navFiles.length === 0) return;
@@ -1029,28 +1027,6 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     setConfirmRevert(false);
     if (await storeActions.revertToTurn(activeThreadId, diffTurnSeq)) {
       storeActions.setDiffTurnSeq(null);
-    }
-  };
-
-  const handleLand = async (ev: React.FormEvent) => {
-    ev.preventDefault();
-    if (!activeThreadId) return;
-    setLanding(true);
-    try {
-      const res = await cmd.landWorktree(
-        activeThreadId,
-        targetBranch.trim() || null,
-        commitMessage.trim() || null
-      );
-      setLandResult(res);
-      setRefresh((n) => n + 1);
-    } catch (err) {
-      pushToast(
-        err instanceof Error ? err.message : "Failed to land worktree",
-        "error"
-      );
-    } finally {
-      setLanding(false);
     }
   };
 
@@ -1183,17 +1159,17 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
             <RefreshCw size={13.5} />
           </button>
 
-          {!project?.ssh &&
-            diffTurnSeq != null &&
+          {diffTurnSeq != null &&
             diff &&
             (confirmRevert ? (
               <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                 <span style={{ fontSize: 12, color: "var(--status-danger)" }}>
-                  {t("confirmRevert")}
+                  {isSsh ? t("sshRevert", { seq: diffTurnSeq }) : t("confirmRevert")}
                 </span>
                 <button
                   type="button"
                   className="btn btn-danger btn-sm"
+                  disabled={busy}
                   onClick={() => void handleRevert()}
                 >
                   {t("confirm")}
@@ -1210,6 +1186,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
               <button
                 type="button"
                 className="btn btn-danger btn-sm"
+                disabled={busy}
                 onClick={() => setConfirmRevert(true)}
               >
                 <RotateCcw size={13} />
@@ -1219,15 +1196,12 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
               </button>
             ))}
 
-          {!project?.ssh && thread.worktreePath && (
+          {thread.worktreePath && (
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              onClick={() => {
-                setLandResult(null);
-                setCommitMessage(`ollie: ${thread.title}`);
-                setLandOpen(true);
-              }}
+              disabled={busy}
+              onClick={() => setLandingThread(thread.threadId)}
             >
               <GitMerge size={13} />
               <span>{t("landWorktree")}</span>
@@ -1461,7 +1435,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                                 aria-label={`${reviewLabel}: ${file.path}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  toggleReviewed(file.path);
+                                  toggleReviewed(file);
                                 }}
                               >
                                 {reviewed && <Check size={10.5} strokeWidth={3} />}
@@ -1526,7 +1500,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                                 aria-label={`${reviewLabel}: ${file.path}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  toggleReviewed(file.path);
+                                  toggleReviewed(file);
                                 }}
                               >
                                 {reviewed && <Check size={10.5} strokeWidth={3} />}
@@ -1621,7 +1595,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                     className={`diff-header-pill${
                       reviewedSet.has(selectedFile.path) ? " is-reviewed" : ""
                     }`}
-                    onClick={() => toggleReviewed(selectedFile.path)}
+                    onClick={() => toggleReviewed(selectedFile)}
                     title={
                       reviewedSet.has(selectedFile.path)
                         ? isZh
@@ -1666,110 +1640,17 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
         </div>
       )}
 
-      {/* Land Worktree Modal */}
       {landOpen && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setLandOpen(false);
+        <LandingModal
+          thread={thread}
+          ssh={project?.ssh}
+          defaultBranch={project?.defaultBranch ?? "main"}
+          onClose={() => setLandingThread(null)}
+          onLanded={() => {
+            storeActions.setDiffTurnSeq(null);
+            setRefresh((n) => n + 1);
           }}
-        >
-          <div className="modal-dialog" style={{ maxWidth: 480 }}>
-            <div className="modal-header">
-              <h3 className="modal-title">
-                <GitMerge size={16} />
-                <span>{t("landWorktreeTitle")}</span>
-              </h3>
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => setLandOpen(false)}
-              >
-                <X size={15} />
-              </button>
-            </div>
-
-            <form onSubmit={(e) => void handleLand(e)}>
-              <div className="modal-body">
-                {landResult ? (
-                  <div className="card-item">
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        color: "var(--status-ok)",
-                        fontWeight: 600,
-                      }}
-                    >
-                      <CheckCircle2 size={16} />
-                      <span>
-                        {t("landMergedInto", { branch: landResult.targetBranch })}
-                      </span>
-                    </div>
-                    <div
-                      className="mono"
-                      style={{ fontSize: 12, color: "var(--ink-secondary)" }}
-                    >
-                      {t("landCommitSummary", {
-                        commit: landResult.mergedCommit.slice(0, 10),
-                        count: landResult.filesChanged,
-                      })}
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <div className="field-group">
-                      <label className="field-label">{t("targetBranch")}</label>
-                      <input
-                        className="input mono"
-                        value={targetBranch}
-                        onChange={(e) => setTargetBranch(e.target.value)}
-                        required
-                      />
-                    </div>
-                    <div className="field-group">
-                      <label className="field-label">{t("commitMessage")}</label>
-                      <textarea
-                        className="textarea"
-                        rows={3}
-                        value={commitMessage}
-                        onChange={(e) => setCommitMessage(e.target.value)}
-                      />
-                    </div>
-                  </>
-                )}
-              </div>
-
-              <div className="modal-footer">
-                <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                  {thread.worktreeBranch}
-                </span>
-                <div style={{ display: "flex", gap: 8 }}>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setLandOpen(false)}
-                  >
-                    {landResult ? t("done") : t("cancel")}
-                  </button>
-                  {!landResult && (
-                    <button
-                      type="submit"
-                      className="btn btn-primary"
-                      disabled={landing}
-                    >
-                      <GitMerge size={13} />
-                      <span>{t("landAction")}</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            </form>
-          </div>
-        </div>
+        />
       )}
     </div>
   );

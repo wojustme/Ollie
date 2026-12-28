@@ -38,7 +38,10 @@ Enabled MCP servers are injected automatically into Codex (`-c mcp_servers.*`), 
 ### Projects
 - `create_project(input: CreateProjectInput) -> ProjectRecord`
 - `update_project(input: UpdateProjectInput) -> ProjectRecord`
-- `delete_project(projectId: string) -> void`
+- `preview_deletion(projectId?: string, threadId?: string) -> DeletionEntry[]`
+- `delete_project(projectId: string, keepWorkspaces: boolean, expectedThreadIds: string[]) -> void`
+
+Supply exactly one ID to preview. A project preview includes archived conversations. Each entry has `threadId`, `title`, nullable `path`, `branch` and `recoveryPath`, and a `state` of `clean`, `dirty`, `unmerged`, `dirty_unmerged`, `unknown`, `remote`, `shared`, `chat_files` or `chat_empty`. Confirm with the exact set of previewed IDs. The UI defaults to keeping local worktrees and requires retention if any are dirty, unmerged or unverifiable. Git cleanup never targets the main repository or a remote checkout.
 
 ### Remote SSH projects
 
@@ -46,18 +49,21 @@ Enabled MCP servers are injected automatically into Codex (`-c mcp_servers.*`), 
 - `connect_ssh(target: SshTarget, fingerprint?: string, install?: boolean, expectedIdentity?: string) -> SshProbe`
 - `list_remote_dirs(ssh: SshBinding, path: string) -> { path: string, entries: { name: string, isGit: boolean }[], truncated: boolean }`
 - `ssh_status(ssh: SshBinding) -> boolean` reads the in-memory session state.
+- `ssh_agents(ssh: SshBinding) -> AgentDoctorItem[]` returns the verified session’s available built-in agents and their fallback model lists.
 - `disconnect_ssh(ssh: SshBinding) -> void` affects all projects on the same identity and rejects busy sessions.
 
-`SshTarget` contains `host` and optional `user` and `port`. A probe returns the target, resolved `address`, opaque `identity`, `state`, `message` and optional `fingerprint` and `home`. On `untrusted`, confirm the fingerprint and repeat with both `fingerprint` and `expectedIdentity`. On `install_required`, obtain installation consent and repeat with `install: true` and `expectedIdentity`. Only `ready` allows project creation. Reconnect with the saved identity.
+`SshTarget` contains `host` and optional `user` and `port`. A probe returns the target, resolved `address`, opaque `identity`, `state`, `message` and optional `fingerprint` and `home`. A ready probe includes `agents`. On `untrusted`, confirm the fingerprint and repeat with both `fingerprint` and `expectedIdentity`. On `install_required`, obtain installation consent and repeat with `install: true` and `expectedIdentity`. Only `ready` allows project creation. Reconnect with the saved identity.
 
-`CreateProjectInput.ssh` and `ProjectRecord.ssh` are optional `SshBinding` values containing immutable `target`, `address`, `identity` and an optional per-project `proxy`. Omitted or null `ssh` means local. Existing turn, approval and diff commands resolve the endpoint from the stored thread. Remote projects support Codex text prompts, Plan and Supervised only. The engine rejects persistent approval grants and offline execution. A reconnect can deliver a corrected `turn_finished` for the original turn ID.
+`CreateProjectInput.ssh` and `ProjectRecord.ssh` are optional `SshBinding` values containing immutable `target`, `address`, `identity` and an optional per-project `proxy`. Omitted or null `ssh` means local. Existing turn, approval and diff commands resolve the endpoint from the stored thread. Remote projects support available built-in agents in Plan and Supervised modes. Attachment staging, review, fork, revert, preview and landing use the existing thread APIs. Steering is supported for Codex, Antigravity and DeepSeek writers. The engine rejects persistent approval grants and offline execution. A reconnect can deliver a corrected `turn_finished` for the original turn ID.
+
+Optional `ssh.mcpServers` holds the exact approved commands as `{ id, command, args }[]`. Use `UpdateProjectInput.sshMcpServers` to replace these grants and an empty list to clear them. Omission preserves existing grants. The engine rejects local paths as executable names, built-in servers and stale grants. No desktop environment or local account is forwarded.
 
 An absent or null `ssh.proxy` disables forwarding. `{ "port": null }` uses the built-in desktop relay. A number from 1 through 65535 selects an HTTP CONNECT upstream on desktop loopback. In `UpdateProjectInput`, omit `sshProxy` to preserve the current value, send null to disable it, or send a proxy object to enable it for subsequent turns. Local projects reject this field. SSH connection state is shared by identity, while proxy selection and credentials are scoped to the project and turn respectively.
 
 ### Threads & Turns
-- `create_thread(input: CreateThreadInput) -> ThreadRecord`
+- `create_thread(input: CreateThreadInput, computerScope?: ThreadComputerScope | null) -> ThreadRecord`
 - `update_thread(input: UpdateThreadInput) -> ThreadRecord`
-- `delete_thread(threadId: string) -> void`
+- `delete_thread(threadId: string, keepWorkspaces: boolean) -> void`
 - `fork_thread(threadId: string, throughSeq?: number | null) -> ThreadRecord`
 - `list_turns(threadId: string) -> TurnRecord[]` (compatibility)
 - `list_turns_page(threadId: string, beforeSeq?: number | null, limit?: number) -> TurnRecord[]`
@@ -70,7 +76,7 @@ An absent or null `ssh.proxy` disables forwarding. `{ "port": null }` uses the b
 
 `CreateThreadInput.projectId?: string | null` and `ThreadRecord.projectId: string | null` support both project-scoped threads and **standalone project-less Direct Chats**:
 - When `projectId` is omitted, `null`, or blank, `create_thread` creates a standalone chat (`ThreadRecord.projectId = null`) inheriting `AppSettings.defaultAgentId` (fallback `"codex"`), default execution mode `supervised`, and default title `"New Chat"`.
-- Standalone chats execute inside an isolated per-thread scratch workspace (`~/.ollie/chats/<threadId>`) with no project `maxExecutionMode` ceiling, no Git worktree, and no Git snapshots. Deleting a standalone thread removes its scratch workspace directory.
+- Standalone chats execute inside an isolated per-thread scratch workspace (`~/.ollie/chats/<threadId>`) with no project `maxExecutionMode` ceiling, no Git worktree, and no Git snapshots. Deleting a standalone thread removes empty scratch directories and moves nonempty ones to `<OLLIE_HOME>/recovered/<threadId>`. Existing recovery directories are never overwritten.
 - Deleting a project cascades only threads belonging to that project; standalone chats (`projectId: null`) and their search index entries are never affected.
 
 A page contains the last 40 turns by default, in ascending sequence order. The navigator uses a 12-turn neighbourhood for explicit jumps. Pass the first sequence as the exclusive `beforeSeq` cursor. Limits are clamped to 1–200. On project and thread edits or message submission, omitting a model, reasoning or speed override preserves the previous selection for the same agent. Explicit `null` clears it.
@@ -98,7 +104,14 @@ A page contains the last 40 turns by default, in ascending sequence order. The n
 - `get_thread_diff_summary(threadId: string, turnSeq?: number | null, previewPath?: string) -> WorktreeDiffResponse`
 - `get_thread_file_diff(threadId: string, turnSeq: number | null, path: string, oldPath?: string | null, headRef?: string | null, omitRawDiff?: boolean) -> WorktreeDiffResponse`
 - `revert_thread_to_turn(threadId: string, turnSeq: number) -> ThreadRecord`
-- `land_worktree(threadId: string, targetBranch?: string | null, commitMessage?: string | null) -> LandWorktreeResult`
+- `export_thread_patch(threadId: string) -> string | null` saves a binary-capable patch under `<OLLIE_HOME>/recovered/patches/` and returns its path, or null for an empty diff.
+- `preview_land_worktree(threadId: string, targetBranch: string) -> LandingPreview`
+- `landing_file_patch(threadId: string, baseRef: string, headRef: string, path: string, oldPath?: string | null) -> string`
+- `land_worktree(threadId: string, request: LandingRequest) -> LandWorktreeResult`
+
+A landing preview always considers the current local worktree across all turns. It returns `{ targetBranch, revision, hasUncommitted, preserveSource, diff }`. The diff compares the destination commit with the proposed merged tree and includes a bounded preview of the first patch. Use its immutable `baseRef` and `headRef` to inspect other files. Per-file review marks use `reviewKey` (both blob IDs, modes and status) and the before/after paths. Older helper versions may omit the key.
+
+Confirm with `{ targetBranch, revision, selectedPaths, commitMessage }` from the preview. Paths start unchecked. The engine checks both branches, the index, the working tree and the resulting merged tree again under the workspace leases. Missing, empty, duplicate, unknown and stale selections are rejected. Selecting all files normally commits pending edits and merges the source history. A subset or a staged version that differs from both HEAD and the working file produces a separate commit on the target, preserving the source branch, files and index. A rename includes both paths. Merge conflicts require resolution and a fresh preview.
 
 The badge uses the file count. `afterTurnSeq` allows reuse of the completed turn's post snapshot for the cumulative count. The file list uses the summary, then passes its `headRef` and any rename's `oldPath` when expanding a file. For a per-turn diff, use the same `turnSeq` in both calls. Reverting to sequence 0 restores the first pre snapshot. Reverting to a positive sequence preserves that turn and restores its post snapshot.
 
@@ -149,6 +162,7 @@ Connecting waits for Chrome approval and a successful target query. Disconnectin
 - `probe_computer_doctor() -> ComputerDoctorStatus`
 - `request_computer_permission(kind: "screen_recording" | "accessibility") -> ComputerDoctorStatus`
 - `list_desktop_windows() -> DesktopWindowInfo[]`
+- `list_computer_activity(before: [number, number] | null, limit: number) -> ComputerActivity[]` pages through desktop calls in saved turns. Use the last cursor for older calls. Results only contain tool names, status, time, agent and conversation references.
 - `get_thread_computer_scope(threadId: string) -> ThreadComputerScope`
 - `set_thread_computer_scope(threadId: string, scope: ThreadComputerScope) -> ThreadComputerScope`
 - `get_computer_control_status() -> ComputerControlStatus`
@@ -157,7 +171,9 @@ Connecting waits for Chrome approval and a successful target query. Disconnectin
 
 `probe_computer_doctor` performs a silent, non-prompting OS permission check (macOS Screen Recording & Accessibility, displays, screenshot cache stats, and global shortcut registration state). `request_computer_permission` triggers the OS permission prompt only on explicit user action.
 
-`ThreadComputerScope` is stored in host memory per `threadId` (`full_desktop`, `locked_window`, `locked_app`, or `paused`) so switching scopes never changes CLI MCP arguments or invalidates warm CLI sessions. `ollie_computer` is injected only into local non-review turns when `AppSettings.computerUse.enabled` is `true`, exposing 13 built-in tools (5 read-only tools allowed in `Plan` mode without acquiring a desktop-control lease, including `computer_snapshot` for structured macOS AXTree / Windows UIAutomation trees with `[uN]` refs; and 8 interactive tools gated by an exclusive lease, including `computer_batch` for multi-step action sequences and silent `[uN]` AX/UIA actions in `computer_click`, `computer_type`, and `computer_scroll`). Interactive tools support window-centric `capture_after` (`"none" | "screenshot" | "snapshot" | "both"`, `capture_scope: "window" | "display"` defaulting to `"window"`, `settle_ms`), preferring single-window capture with graceful display fallback when allowed by scope.
+`ThreadComputerScope` is saved with each thread, including at first send. SQLite v8 stores `full_desktop`, `locked_app` with `appName`, or `paused`. The active `locked_window` scope carries `windowId`, `pid`, `appName` and `title` in memory and persists as `paused`. Reopening Ollie, losing the window, or receiving an inconsistent window identity requires a new selection. Existing threads start paused on upgrade if Computer-Use was enabled. Changing scope preserves warm CLI sessions.
+
+`ollie_computer` is injected only into local non-review turns when `AppSettings.computerUse.enabled` is `true`, exposing 13 built-in tools (5 read-only tools allowed in `Plan` mode without acquiring a desktop-control lease, including `computer_snapshot` for structured macOS AXTree / Windows UIAutomation trees with `[uN]` refs; and 8 interactive tools gated by an exclusive lease, including `computer_batch` for multi-step action sequences and silent `[uN]` AX/UIA actions in `computer_click`, `computer_type`, and `computer_scroll`). Interactive tools support window-centric `capture_after` (`"none" | "screenshot" | "snapshot" | "both"`, `capture_scope: "window" | "display"` defaulting to `"window"`, `settle_ms`), preferring single-window capture with graceful display fallback when allowed by scope.
 
 While a local turn holds an interactive desktop-control lease, the host lazily displays a borderless, non-focusable always-on-top HUD window (`computer-hud`, loading `index.html?hud=computer`) that hides automatically during screenshot capture and exposes a clickable Stop button invoking `emergency_stop_computer`. Mouse clicks also trigger a transient, non-activating click-through ripple overlay (`computer-ripple`, loading `index.html?hud=click-ripple`) centered at the clicked logical coordinates via targeted `"ollie://click-ripple"` (`{ button, clicks, seq }`) events; it auto-hides after ~420ms and hides synchronously alongside `computer-hud` during screenshot capture. Pressing the configured global `emergencyStopShortcut` also invokes `emergency_stop_computer`, releasing held inputs, revoking active/queued leases, hiding the HUD, and cancelling affected turns.
 
@@ -174,8 +190,8 @@ While a local turn holds an interactive desktop-control lease, the host lazily d
 
 ## Events
 
-`ssh_status_changed { identity, connected }` updates every project sharing that verified login and host. A disconnected session requires explicit reconnection.
+`ssh_status_changed { identity, connected, agents }` updates every project sharing that verified login and host. A disconnected session requires explicit reconnection.
 
-`computer_control_changed { status: ComputerControlStatus }` reports live desktop-control lease ownership, target app/window, queued turns, and active emergency shortcut to both the main window and the floating `computer-hud` window. `thread_computer_scope_changed { threadId, scope: ThreadComputerScope }` notifies UI components whenever a thread's in-memory desktop target scope changes. In addition to `"ollie://event"`, the host emits targeted `"ollie://click-ripple"` (`{ button, clicks, seq }`) events exclusively to the `computer-ripple` overlay window.
+`computer_control_changed { status: ComputerControlStatus }` reports live desktop-control lease ownership, target app/window, queued turns, and active emergency shortcut to both the main window and the floating `computer-hud` window. `thread_computer_scope_changed { threadId, scope: ThreadComputerScope }` notifies UI components whenever a thread's desktop target scope changes. In addition to `"ollie://event"`, the host emits targeted `"ollie://click-ripple"` (`{ button, clicks, seq }`) events exclusively to the `computer-ripple` overlay window.
 
 The [TypeScript union](../src/ipc/types.ts) and [Rust enum](../crates/ollie-core/src/types.rs) describe the `type`-tagged messages. Match streaming updates on both `threadId` and `turnId`. Append `turn_delta` text and reasoning, merge `tool_call_updated` by tool ID, and replace the plan on `plan_updated`. Deliver `turn_metadata_updated { threadId, turnId, modelId, reasoningEffort, inferenceSpeed }` immediately once a runner resolves the turn's effective model, reasoning effort, or inference speed (including CLI defaults when thread settings are `null`); merge non-null fields onto the active turn. The `turn_finished` record supersedes buffered updates and includes any backfilled `modelId`, `reasoningEffort`, and `inferenceSpeed` persisted on completion. Deliver approval and question events immediately.

@@ -388,3 +388,261 @@ async fn diff_includes_committed_changes_without_a_default_branch() {
     assert_eq!(diff.files.len(), 1);
     assert_eq!(diff.files[0].path, "added.txt");
 }
+
+#[tokio::test]
+async fn worktree_fork_and_guarded_revert_use_remote_snapshots_only() {
+    use ollie_remote::{WorktreeAction as Action, WorktreeReply as Reply};
+    use ollie_workspace::{capture_snapshot, SnapshotPhase};
+
+    let (home, mut ws) = fixture().await;
+    prepare(&home, &mut ws, 1).await;
+    let root = Path::new(ws.worktree_path.as_ref().unwrap());
+    let edited = root.join("untouched.txt");
+    fs::write(&edited, "selected writer\n").unwrap();
+    capture_snapshot(root, &ws.thread_id, 1, SnapshotPhase::Post)
+        .await
+        .unwrap()
+        .unwrap();
+    fs::write(&edited, "external edit\n").unwrap();
+    let req = |action| Request::Worktree {
+        workspace: ws.clone(),
+        action,
+    };
+    let revert = req(Action::Revert {
+        turn_seq: 0,
+        latest_writer: 1,
+        latest_phase: SnapshotPhase::Post,
+    });
+    let error = rpc(&home, revert.clone()).await;
+    assert!(
+        matches!(error, Response::Error(ref reason) if reason.contains("outside the latest snapshot")),
+        "{error:?}"
+    );
+    let fork = req(Action::Fork {
+        child_id: "fork_01".into(),
+        writer_seq: 1,
+    });
+    let response = rpc(&home, fork.clone()).await;
+    let Response::Worktree(Reply::Forked {
+        child_id,
+        worktree_path,
+    }) = response
+    else {
+        panic!("{response:?}");
+    };
+    assert_eq!(child_id, "fork_01");
+    let child = Path::new(&worktree_path);
+    assert_ne!(child, root);
+    assert_eq!(
+        fs::read_to_string(child.join("untouched.txt")).unwrap(),
+        "selected writer\n"
+    );
+    assert!(matches!(rpc(&home, fork).await, Response::Error(_)));
+    assert_eq!(fs::read_to_string(&edited).unwrap(), "external edit\n");
+    fs::write(&edited, "selected writer\n").unwrap();
+    let lock = fs::File::open(home.path().join(".ollie/remote/locks/thread_01.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(matches!(
+        rpc(&home, revert.clone()).await,
+        Response::Error(_)
+    ));
+    assert!(edited.exists());
+    drop(lock);
+    for _ in 0..2 {
+        assert!(matches!(
+            rpc(&home, revert.clone()).await,
+            Response::Worktree(Reply::Reverted { turn_seq: 0 })
+        ));
+    }
+    assert!(!edited.exists());
+    assert!(child.join("untouched.txt").exists());
+    let fork_ws = Workspace {
+        thread_id: child_id,
+        worktree_path: Some(worktree_path),
+        ..ws
+    };
+    let Response::Diff(diff) = rpc(
+        &home,
+        Request::Diff {
+            workspace: fork_ws,
+            turn_seq: Some(1),
+            view: View::Full,
+        },
+    )
+    .await
+    else {
+        panic!("missing independent snapshot pair on child")
+    };
+    assert_eq!(diff.files[0].path, "untouched.txt");
+}
+
+#[tokio::test]
+async fn worktree_landing_requires_fresh_remote_preview_and_applies_selection() {
+    use ollie_remote::{WorktreeAction as Action, WorktreeReply as Reply};
+    let (home, mut ws) = fixture().await;
+    prepare(&home, &mut ws, 1).await;
+    let root = Path::new(ws.worktree_path.as_ref().unwrap());
+    let dest = Path::new(&ws.repo_root);
+    fs::write(root.join("a.txt"), "include me\n").unwrap();
+    fs::write(root.join("b.txt"), "exclude me\n").unwrap();
+    let req = |action| Request::Worktree {
+        workspace: ws.clone(),
+        action,
+    };
+    let preview = req(Action::PreviewLanding {
+        target_branch: "main".to_owned(),
+    });
+    let Response::Worktree(Reply::Preview(plan)) = rpc(&home, preview.clone()).await else {
+        panic!("missing preview")
+    };
+    assert_eq!(plan.diff.files.len(), 2);
+    let patch = req(Action::LandingPatch {
+        base_ref: plan.diff.base_ref,
+        head_ref: plan.diff.head_ref,
+        path: "a.txt".into(),
+        old_path: None,
+    });
+    assert!(
+        matches!(rpc(&home, patch).await, Response::Worktree(Reply::Patch(p)) if p.contains("+include me"))
+    );
+    let land = |revision| {
+        req(Action::Land(ollie_core::LandingRequest {
+            revision,
+            target_branch: "main".into(),
+            selected_paths: vec!["a.txt".into()],
+            commit_message: None,
+        }))
+    };
+    fs::write(root.join("b.txt"), "changed externally\n").unwrap();
+    let stale = rpc(&home, land(plan.revision)).await;
+    assert!(
+        matches!(stale, Response::Error(ref reason) if reason.contains("stale")),
+        "{stale:?}"
+    );
+    assert!(!dest.join("a.txt").exists());
+    let Response::Worktree(Reply::Preview(plan)) = rpc(&home, preview).await else {
+        panic!("missing refreshed preview")
+    };
+    let landed = rpc(&home, land(plan.revision)).await;
+    assert!(
+        matches!(landed, Response::Worktree(Reply::Landed(ref result)) if result.files_changed == 1),
+        "{landed:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(dest.join("a.txt")).unwrap(),
+        "include me\n"
+    );
+    assert!(!dest.join("b.txt").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("b.txt")).unwrap(),
+        "changed externally\n"
+    );
+}
+
+#[tokio::test]
+async fn remote_non_codex_discovery_and_supervised_agents() {
+    let (home, mut workspace) = fixture().await;
+    // Override any other CLIs on the test host's PATH. This remote user has
+    // three working agents and a Codex without a valid login.
+    fs::write(
+        home.path().join("codex"),
+        "#!/bin/sh\n[ \"$1\" = --version ]\n",
+    )
+    .unwrap();
+    for name in ["claude", "agy", "dsh"] {
+        let path = home.path().join(name);
+        fs::write(&path, include_str!("fixtures/agent.py")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let Response::Probe(probe) = rpc(&home, Request::Probe).await else {
+        panic!("expected helper probe")
+    };
+    assert!(!probe.codex_logged_in);
+    assert_eq!(probe.agent_ids, ["claude", "antigravity", "dsh"]);
+    for (index, agent) in probe.agent_ids.iter().enumerate() {
+        let Request::Run(mut run) = prepare(&home, &mut workspace, index as i64 + 1).await else {
+            panic!("expected run")
+        };
+        run.native_session_id = None;
+        run.agent_id = "custom-agent".into();
+        assert!(matches!(
+            rpc(&home, Request::Run(run.clone())).await,
+            Response::Error(_)
+        ));
+        run.agent_id = agent.clone();
+        run.execution_mode = AgentExecutionMode::AcceptEdits;
+        assert!(matches!(
+            rpc(&home, Request::Run(run.clone())).await,
+            Response::Error(_)
+        ));
+        run.execution_mode = AgentExecutionMode::Supervised;
+        let mut call = Call::start(&home, &Request::Run(run)).await;
+        let mut approved = false;
+        loop {
+            match call.next().await {
+                Response::Approval { id, prompt, .. } => {
+                    assert_eq!(prompt.agent_id, *agent);
+                    approved = true;
+                    call.control(Control::Approve {
+                        id,
+                        decision: ApprovalDecision::Deny,
+                    })
+                    .await;
+                }
+                Response::Event(_) => (),
+                Response::Finished(done) => {
+                    assert!(approved, "{agent} {done:?}");
+                    let outcome = done.outcome.unwrap();
+                    assert_eq!(outcome.status, TurnOutcomeStatus::Completed, "{outcome:?}");
+                    assert_eq!(outcome.answer_text, format!("{agent} remote"));
+                    assert!(done.post_snapshot_ref.is_some());
+                    break;
+                }
+                other => panic!("{agent} {other:?}"),
+            }
+        }
+        call.wait().await;
+    }
+}
+
+#[tokio::test]
+async fn remote_steering_reports_actual_cli_acknowledgement() {
+    let (home, mut workspace) = fixture().await;
+    let Request::Run(mut run) = prepare(&home, &mut workspace, 1).await else {
+        panic!("expected run")
+    };
+    run.prompt = "wait for steering".into();
+    let mut call = Call::start(&home, &Request::Run(run)).await;
+    let mut acked = false;
+    loop {
+        match call.next().await {
+            Response::Event(AgentRuntimeEvent::TextDelta { delta }) if delta == "waiting" => {
+                call.control(Control::Steer {
+                    id: 1,
+                    note: "reject".into(),
+                })
+                .await;
+            }
+            Response::Steered {
+                id: 1,
+                error: Some(reason),
+            } => {
+                assert!(reason.contains("mock reject"));
+                call.control(Control::Steer {
+                    id: 2,
+                    note: "continue".into(),
+                })
+                .await;
+            }
+            Response::Steered { id: 2, error: None } => acked = true,
+            Response::Event(_) => (),
+            Response::Finished(done) => {
+                assert!(acked, "{done:?}");
+                assert_eq!(done.outcome.unwrap().answer_text, "waiting continue");
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    call.wait().await;
+}

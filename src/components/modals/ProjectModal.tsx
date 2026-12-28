@@ -28,6 +28,7 @@ import {
   toAgentSelectOption,
 } from "../../utils/agents";
 import { ModalShell } from "./ModalShell";
+import { DeleteProjectModal } from "./DeleteThreadModal";
 import { ProjectLocation } from "./SshModal";
 import { Select, type SelectOption } from "../Select";
 
@@ -97,6 +98,7 @@ export const ProjectModal: React.FC = () => {
   );
   const [systemPrompt, setSystemPrompt] = useState(existing?.systemPrompt ?? "");
   const [saving, setSaving] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const doctorRequestedRef = useRef(false);
 
   const isLoadingModels = Boolean(defaultAgentId && modelsLoadingByAgent[defaultAgentId]);
@@ -400,11 +402,9 @@ export const ProjectModal: React.FC = () => {
     }
   };
 
-  const handleDelete = async () => {
-    if (!existing) return;
-    await storeActions.deleteProject(existing.projectId);
-    storeActions.closeModal();
-  };
+  if (existing && confirmDelete) {
+    return <DeleteProjectModal project={existing} onCancel={() => setConfirmDelete(false)} />;
+  }
 
   const selectModelValue = customModelMode
     ? CUSTOM_MODEL_SENTINEL
@@ -429,7 +429,8 @@ export const ProjectModal: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-danger btn-sm"
-                  onClick={() => void handleDelete()}
+                  disabled={saving}
+                  onClick={() => setConfirmDelete(true)}
                 >
                   <Trash2 size={13} />
                   <span>{t("deleteProject")}</span>

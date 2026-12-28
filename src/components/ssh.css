@@ -151,3 +151,9 @@
 .ssh-status .ssh-stack { padding: 8px; font-size: 12.5px; color: var(--ink-secondary); overflow-wrap: anywhere; }
 .ssh-status .ssh-path { margin-top: 3px; color: var(--ink-primary); }
 .composer-controls .ssh-tag { max-width: 210px; }
+
+.ssh-mcp { flex: none; font-size: 13px; }
+.ssh-mcp summary { cursor: pointer; font-weight: 500; }
+.ssh-mcp[open] > * + * { margin-top: 8px; }
+.ssh-mcp .ui-switch-desc { overflow-wrap: anywhere; white-space: pre-wrap; }
+.ssh-mcp [role="alert"] { color: var(--status-danger); }

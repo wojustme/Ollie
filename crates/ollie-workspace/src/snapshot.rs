@@ -10,14 +10,13 @@ pub use crate::diff::{
     MAX_PATCH_LINE_BYTES, MAX_RAW_DIFF_BYTES,
 };
 use crate::git::{
-    current_branch, current_head_sha, detect_default_branch, fallback_identity_envs, is_git_repo,
-    local_branch_exists, probe_worktree, run_git, run_git_allow_failure, run_git_with_env,
+    is_git_repo, probe_worktree, run_git, run_git_allow_failure, run_git_with_env,
     run_git_with_options, GitRunOptions,
 };
 use crate::index::SnapshotIndex;
-use crate::worktree::{safe_slug, validate_worktree};
+pub use crate::landing::{land_worktree, landing_file_patch, preview_land_worktree};
+use crate::worktree::safe_slug;
 use crate::{WorkspaceError, WorkspaceResult};
-use ollie_core::LandWorktreeResult;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::Path;
@@ -91,7 +90,7 @@ pub async fn capture_snapshot(
     Ok(Some(ref_name))
 }
 
-async fn commit_tree_with_parent(
+pub(crate) async fn commit_tree_with_parent(
     workspace_dir: &Path,
     tree_sha: &str,
     parent_sha: Option<&str>,
@@ -152,6 +151,16 @@ pub async fn revert_to_snapshot(
     workspace_dir: impl AsRef<Path>,
     snapshot_ref: &str,
 ) -> WorkspaceResult<()> {
+    revert_to_snapshot_checked(workspace_dir, snapshot_ref, None).await
+}
+
+/// On SSH, require a known starting tree as well as a known destination.
+/// Verify the snapshot under the same index guard as the two-tree checkout.
+pub async fn revert_to_snapshot_checked(
+    workspace_dir: impl AsRef<Path>,
+    snapshot_ref: &str,
+    expected_current: Option<&str>,
+) -> WorkspaceResult<()> {
     let root = workspace_dir.as_ref();
     let info = probe_worktree(root, true)
         .await?
@@ -182,6 +191,25 @@ pub async fn revert_to_snapshot(
     let before = index.write_tree().await?;
     if before == target {
         return Ok(());
+    }
+    if let Some(expected) = expected_current {
+        if !expected.starts_with("refs/ollie/threads/")
+            || !run_git_allow_failure(root, &["check-ref-format", expected])
+                .await?
+                .success
+        {
+            return Err(WorkspaceError::InvalidReference(expected.into()));
+        }
+        let current = run_git(
+            root,
+            &["rev-parse", "--verify", &format!("{expected}^{{tree}}")],
+        )
+        .await?;
+        if current.stdout.trim() != before {
+            return Err(WorkspaceError::Other(
+                "The remote worktree has edits outside the latest snapshot. Save them before reverting.".into(),
+            ));
+        }
     }
 
     // read-tree may silently replace an ignored path with a tracked one.
@@ -279,251 +307,76 @@ pub async fn revert_to_snapshot(
         .map_err(|err| WorkspaceError::Other(format!("{err}. Pre-revert files saved at {rescue}")))
 }
 
-/// Commit pending worktree changes (if any) and land them cleanly into `target_branch` in `repo_root`.
-///
-/// - Fast-forwards when possible; otherwise performs a clean merge.
-/// - On conflict, aborts the merge cleanly and returns `WorkspaceError::MergeConflict`.
-pub async fn land_worktree(
-    repo_root: impl AsRef<Path>,
-    worktree_dir: impl AsRef<Path>,
-    thread_id: &str,
-    target_branch: Option<&str>,
-    commit_message: Option<&str>,
-) -> WorkspaceResult<LandWorktreeResult> {
-    let repo_root = repo_root.as_ref();
-    let worktree_dir = worktree_dir.as_ref();
+/// Pin a fork's own snapshot pair. Both local and SSH checkouts start at the
+/// original commit and restore the writer's files as uncommitted changes.
+pub async fn fork_snapshot_worktree(
+    root: &Path,
+    worktrees_dir: &Path,
+    project_id: &str,
+    parent: &str,
+    child: &str,
+    seq: i64,
+) -> WorkspaceResult<crate::PreparedWorkspace> {
+    use crate::{current_head_sha, validate_worktree, WorktreeEngine};
 
-    if !is_git_repo(repo_root).await {
-        return Err(WorkspaceError::NotAGitRepo(repo_root.to_path_buf()));
+    let branch = WorktreeEngine::thread_branch(child);
+    if seq < 1 || crate::git::local_branch_exists(root, &branch).await? {
+        return Err(WorkspaceError::Other(
+            "Invalid or existing fork target".into(),
+        ));
     }
-    if !is_git_repo(worktree_dir).await {
-        return Err(WorkspaceError::NotAGitRepo(worktree_dir.to_path_buf()));
-    }
-
-    let expected = crate::WorktreeEngine::thread_branch(thread_id);
-    validate_worktree(repo_root, worktree_dir, &expected).await?;
-    let resolved_target = match target_branch.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(b) => b.to_string(),
-        None => detect_default_branch(repo_root)
-            .await?
-            .or(current_branch(repo_root).await?)
-            .ok_or_else(|| {
-                WorkspaceError::InvalidReference(
-                    "unable to determine target branch for landing".to_string(),
-                )
-            })?,
+    let pre = snapshot_ref_name(parent, seq, SnapshotPhase::Pre);
+    let post = snapshot_ref_name(parent, seq, SnapshotPhase::Post);
+    let resolve = |rev: String| async move {
+        run_git(root, &["rev-parse", "--verify", &rev])
+            .await
+            .map(|out| out.stdout.trim().to_string())
     };
-
-    if !local_branch_exists(repo_root, &resolved_target).await? {
-        return Err(WorkspaceError::InvalidReference(format!(
-            "target branch '{resolved_target}' does not exist"
-        )));
-    }
-
-    let target_ref = format!("refs/heads/{resolved_target}");
-    let target_before_sha = run_git(repo_root, &["rev-parse", "--verify", &target_ref])
-        .await?
-        .stdout
-        .trim()
-        .to_string();
-
-    let message = commit_message
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("Ollie: land thread {thread_id}"));
-
-    // Step 1: Commit any pending changes in the worktree.
-    let status_out = run_git(worktree_dir, &["status", "--porcelain"]).await?;
-    if !status_out.stdout.trim().is_empty() {
-        run_git(worktree_dir, &["add", "-A"]).await?;
-        let has_staged = !run_git_allow_failure(worktree_dir, &["diff", "--cached", "--quiet"])
-            .await?
-            .success;
-        if has_staged {
-            let id_envs = fallback_identity_envs(worktree_dir).await;
-            run_git_with_env(
-                worktree_dir,
-                &["-c", "commit.gpgsign=false", "commit", "-m", &message],
-                &id_envs,
-                false,
-                false,
-            )
-            .await?;
-        }
-    }
-
-    let source_sha = current_head_sha(worktree_dir).await?.ok_or_else(|| {
-        WorkspaceError::InvalidReference("worktree has no commits to land".to_string())
-    })?;
-
-    let root_branch = current_branch(repo_root).await?;
-    // Already up-to-date?
-    if source_sha == target_before_sha {
-        return Ok(LandWorktreeResult {
-            thread_id: thread_id.to_string(),
-            target_branch: resolved_target,
-            merged_commit: target_before_sha,
-            files_changed: 0,
-        });
-    }
-
-    let is_ff = run_git_allow_failure(
-        repo_root,
-        &[
-            "merge-base",
-            "--is-ancestor",
-            &target_before_sha,
-            &source_sha,
-        ],
+    let pre_id = resolve(format!("{pre}^{{commit}}")).await?;
+    let post_id = resolve(format!("{post}^{{commit}}")).await?;
+    let base = resolve(format!("{post_id}^1")).await?;
+    let prepared = WorktreeEngine::ensure_thread_worktree(
+        root,
+        worktrees_dir,
+        project_id,
+        child,
+        ollie_core::WorktreePolicy::IsolatedWorktree,
+        Some(&base),
     )
-    .await?
-    .success;
-
-    let merged_commit = if root_branch.as_deref() == Some(resolved_target.as_str()) {
-        // Target branch is checked out in repo_root: merge directly in repo_root so its working tree stays in sync.
-        if is_ff {
-            run_git(
-                repo_root,
-                &[
-                    "-c",
-                    "commit.gpgsign=false",
-                    "merge",
-                    "--ff-only",
-                    &source_sha,
-                ],
-            )
-            .await?;
-        } else {
-            let id_envs = fallback_identity_envs(repo_root).await;
-            let merge_out = run_git_with_env(
-                repo_root,
-                &[
-                    "-c",
-                    "commit.gpgsign=false",
-                    "merge",
-                    "--no-edit",
-                    "-m",
-                    &message,
-                    &source_sha,
-                ],
-                &id_envs,
-                false,
-                true,
-            )
-            .await?;
-
-            if !merge_out.success {
-                let conflict_files =
-                    run_git_allow_failure(repo_root, &["diff", "--name-only", "--diff-filter=U"])
-                        .await
-                        .map(|o| o.stdout.trim().to_string())
-                        .unwrap_or_default();
-
-                // Always abort the failed merge so repo_root is never left in a conflicted state.
-                let _ = run_git_allow_failure(repo_root, &["merge", "--abort"]).await;
-
-                let details = if !conflict_files.is_empty() {
-                    format!("conflicting files:\n{conflict_files}")
-                } else {
-                    let combined =
-                        format!("{}\n{}", merge_out.stdout.trim(), merge_out.stderr.trim());
-                    combined.trim().to_string()
-                };
-
-                return Err(WorkspaceError::MergeConflict {
-                    target_branch: resolved_target,
-                    details,
-                });
-            }
-        }
-
-        run_git(repo_root, &["rev-parse", "--verify", &target_ref])
+    .await?;
+    let path = &prepared.workspace_path;
+    if !prepared.is_isolated
+        || !path
+            .canonicalize()?
+            .starts_with(worktrees_dir.canonicalize()?)
+    {
+        return Err(WorkspaceError::Other("Cannot create isolated fork".into()));
+    }
+    validate_worktree(root, path, &branch).await?;
+    if current_head_sha(path).await?.as_ref() != Some(&base)
+        || !run_git(path, &["status", "--porcelain"])
             .await?
             .stdout
-            .trim()
-            .to_string()
-    } else if is_ff {
-        // Target branch is NOT checked out in repo_root and can fast-forward cleanly via update-ref.
-        run_git(
-            repo_root,
-            &["update-ref", &target_ref, &source_sha, &target_before_sha],
-        )
-        .await?;
-        source_sha.clone()
-    } else {
-        // Target branch is NOT checked out in repo_root and has diverged:
-        // perform an in-memory 3-way merge using `git merge-tree --write-tree`.
-        let mt_out = run_git_allow_failure(
-            repo_root,
-            &[
-                "merge-tree",
-                "--write-tree",
-                &target_before_sha,
-                &source_sha,
-            ],
-        )
-        .await?;
-
-        if !mt_out.success {
-            let details = format!("{}\n{}", mt_out.stdout.trim(), mt_out.stderr.trim())
-                .trim()
-                .to_string();
-            return Err(WorkspaceError::MergeConflict {
-                target_branch: resolved_target,
-                details,
-            });
-        }
-
-        let merged_tree = mt_out
-            .stdout
-            .lines()
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                WorkspaceError::Other("git merge-tree returned no tree OID".to_string())
-            })?
-            .to_string();
-
-        let id_envs = fallback_identity_envs(repo_root).await;
-        let commit_out = run_git_with_env(
-            repo_root,
-            &[
-                "-c",
-                "commit.gpgsign=false",
-                "commit-tree",
-                &merged_tree,
-                "-p",
-                &target_before_sha,
-                "-p",
-                &source_sha,
-                "-m",
-                &message,
-            ],
-            &id_envs,
-            false,
-            false,
-        )
-        .await?;
-        let new_commit = commit_out.stdout.trim().to_string();
-
-        run_git(
-            repo_root,
-            &["update-ref", &target_ref, &new_commit, &target_before_sha],
-        )
-        .await?;
-        new_commit
-    };
-
-    let files_changed = count_changed_files(repo_root, &target_before_sha, &merged_commit).await?;
-
-    Ok(LandWorktreeResult {
-        thread_id: thread_id.to_string(),
-        target_branch: resolved_target,
-        merged_commit,
-        files_changed,
-    })
+            .is_empty()
+    {
+        return Err(WorkspaceError::Other(
+            "Unexpected state in the new worktree".into(),
+        ));
+    }
+    let child_pre = snapshot_ref_name(child, seq, SnapshotPhase::Pre);
+    let child_post = snapshot_ref_name(child, seq, SnapshotPhase::Post);
+    let script = format!("create {child_pre} {pre_id}\ncreate {child_post} {post_id}\n");
+    run_git_with_options(
+        Some(root),
+        &["update-ref", "--no-deref", "--stdin"],
+        GitRunOptions {
+            stdin_bytes: Some(script.as_bytes()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    revert_to_snapshot(path, &child_post).await?;
+    Ok(prepared)
 }
 
 /// Delete all hidden snapshot references under `refs/ollie/threads/<thread_id>/*`.
@@ -575,40 +428,4 @@ pub async fn delete_thread_snapshots(
     .await?;
 
     Ok(refs.len())
-}
-
-async fn count_changed_files(
-    repo_root: &Path,
-    from_sha: &str,
-    to_sha: &str,
-) -> WorkspaceResult<u32> {
-    if from_sha == to_sha {
-        return Ok(0);
-    }
-    let out = run_git_allow_failure(
-        repo_root,
-        &[
-            "-c",
-            "core.quotepath=false",
-            "diff",
-            "--name-only",
-            "-z",
-            from_sha,
-            to_sha,
-        ],
-    )
-    .await?;
-    if !out.success {
-        return Ok(0);
-    }
-    let count = parse_nul_paths(&out.stdout_bytes).len();
-    Ok(u32::try_from(count).unwrap_or(u32::MAX))
-}
-
-fn parse_nul_paths(bytes: &[u8]) -> Vec<String> {
-    bytes
-        .split(|&b| b == 0)
-        .filter(|chunk| !chunk.is_empty())
-        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-        .collect()
 }

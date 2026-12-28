@@ -26,6 +26,13 @@ pub(super) const UNCONFIRMED: &str =
 pub(super) struct Session {
     binding: SshBinding,
     revoked: CancellationToken,
+    agents: Mutex<Vec<AgentDoctorItem>>,
+    steering: Mutex<HashMap<String, mpsc::Sender<Steering>>>,
+}
+
+struct Steering {
+    note: String,
+    ack: oneshot::Sender<OllieResult<()>>,
 }
 
 impl std::ops::Deref for Session {
@@ -40,7 +47,8 @@ pub(super) struct RemoteTurn {
     session: Arc<Session>,
     proxy: Option<SshProxy>,
     workspace: Workspace,
-    pub prepared: Prepared,
+    review: bool,
+    mcp_servers: Vec<ollie_core::SshMcpServer>,
     seq: i64,
 }
 
@@ -48,16 +56,30 @@ fn protocol_error() -> OllieError {
     OllieError::Agent("Unexpected response from the Ollie SSH helper".into())
 }
 
-pub(super) fn check_agent(id: Option<&str>) -> OllieResult<()> {
-    if id.is_some_and(|s| s.trim() != "codex") {
-        return Err(OllieError::InvalidInput(
-            "SSH projects support Codex only".into(),
-        ));
-    }
-    Ok(())
+fn available_agents(ids: &[String]) -> Vec<AgentDoctorItem> {
+    // A helper can attest availability, never prescribe a local executable,
+    // display name, model override or command line.
+    ollie_agents::builtin_manifests()
+        .into_iter()
+        .filter(|m| ids.contains(&m.id))
+        .map(|m| AgentDoctorItem {
+            agent_id: m.id,
+            display_name: m.display_name,
+            protocol: m.protocol,
+            custom: false,
+            installed: true,
+            binary_path: None,
+            version: None,
+            models: m.fallback_models,
+            models_live: false,
+            supported_efforts: m.supported_efforts,
+            supported_speeds: m.supported_speeds,
+            error: None,
+        })
+        .collect()
 }
 
-fn workspace(project: &ProjectRecord, thread: &ThreadRecord) -> Workspace {
+pub(super) fn workspace(project: &ProjectRecord, thread: &ThreadRecord) -> Workspace {
     Workspace {
         repo_root: project.repo_root_path.clone(),
         project_id: project.project_id.clone(),
@@ -69,7 +91,7 @@ fn workspace(project: &ProjectRecord, thread: &ThreadRecord) -> Workspace {
 
 pub(super) fn outcome(done: Finished) -> Result<AgentTurnOutcome, AgentError> {
     done.outcome.ok_or_else(|| {
-        let message = done.error.unwrap_or_else(|| "Remote Codex failed".into());
+        let message = done.error.unwrap_or_else(|| "Remote agent failed".into());
         if done.cancelled {
             AgentError::Cancelled
         } else if done.resume_unavailable {
@@ -138,6 +160,37 @@ impl Channel {
         .map_err(|_| OllieError::Agent("SSH helper handshake timed out".into()))?
     }
 
+    // Validate each blob again at send time. No local path or attachment
+    // receipt is serialized. A failed upload cannot start a remote turn.
+    async fn upload(&mut self, attachment: &ollie_core::AttachmentRef) -> OllieResult<String> {
+        use base64::Engine as _;
+        let file = attachment.clone();
+        let (digest, data) = tokio::task::spawn_blocking(move || {
+            let bytes = ollie_core::attachments::read_blob(&file)?;
+            Ok::<_, OllieError>((
+                ollie_core::sha256_hex(&bytes),
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+            ))
+        })
+        .await
+        .map_err(|err| OllieError::Storage(err.to_string()))??;
+        let upload = Request::Upload {
+            name: attachment.name.clone(),
+            digest: digest.clone(),
+            data,
+        };
+        timeout(REQUEST_TIMEOUT, async {
+            write_frame(&mut self.input, &upload).await?;
+            match read_frame(&mut self.output).await? {
+                Response::Ready => Ok(digest),
+                Response::Error(e) => Err(OllieError::InvalidInput(e)),
+                _ => Err(protocol_error()),
+            }
+        })
+        .await
+        .map_err(|_| OllieError::Agent("SSH attachment timed out".into()))?
+    }
+
     async fn finish(mut self) {
         drop(self.input);
         if timeout(Duration::from_secs(2), self.child.wait())
@@ -183,12 +236,15 @@ impl OllieEngine {
         }
         let ssh = Arc::new(Session {
             binding: SshBinding {
+                mcp_servers: Vec::new(),
                 proxy: None,
                 target: probe.target.clone(),
                 address: probe.address.clone(),
                 identity: probe.identity.clone(),
             },
             revoked: CancellationToken::new(),
+            agents: Mutex::default(),
+            steering: Mutex::default(),
         });
         let info = match rpc(&ssh, Request::Probe).await? {
             Response::Probe(info) => info,
@@ -200,9 +256,10 @@ impl OllieEngine {
                 "Git is unavailable on the remote PATH".into(),
             ));
         }
-        if info.codex_version.is_none() || !info.codex_logged_in {
+        probe.agents = available_agents(&info.agent_ids);
+        if probe.agents.is_empty() {
             return Err(OllieError::Agent(
-                "Install Codex on the remote PATH and run 'codex login' on the SSH host first"
+                "Install and sign into Codex, Claude Code, Antigravity (agy) or DeepSeek Harness (dsh) on the remote PATH first"
                     .into(),
             ));
         }
@@ -213,6 +270,7 @@ impl OllieEngine {
             .entry(ssh.identity.clone())
             .or_insert(ssh)
             .clone();
+        *session.agents.lock() = probe.agents.clone();
         // A previous crash may have interrupted the desktop between dispatch
         // and the final receipt. Never retry a write while reconciling.
         for (thread_id, _) in self.store.pending_ssh_turns()? {
@@ -243,12 +301,46 @@ impl OllieEngine {
         self.emit(EngineEvent::SshStatusChanged {
             identity: probe.identity.clone(),
             connected: true,
+            agents: probe.agents.clone(),
         });
         Ok(probe)
     }
 
     pub fn ssh_status(&self, ssh: &SshBinding) -> bool {
         self.session(ssh).is_ok()
+    }
+
+    pub fn ssh_agents(&self, ssh: &SshBinding) -> Vec<AgentDoctorItem> {
+        self.session(ssh)
+            .map(|s| s.agents.lock().clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn default_ssh_agent(&self, ssh: &SshBinding) -> OllieResult<String> {
+        self.session(ssh)?
+            .agents
+            .lock()
+            .first()
+            .map(|agent| agent.agent_id.clone())
+            .ok_or_else(|| OllieError::Agent("No available SSH agent".into()))
+    }
+
+    pub(super) fn check_ssh_agent(&self, ssh: &SshBinding, id: Option<&str>) -> OllieResult<()> {
+        if let Some(id) = id {
+            if !self
+                .session(ssh)?
+                .agents
+                .lock()
+                .iter()
+                .any(|item| item.agent_id == id.trim())
+            {
+                return Err(OllieError::InvalidInput(format!(
+                    "'{id}' is unavailable on {}. Install and sign in on the remote host, then reconnect.",
+                    ssh.address
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn session(&self, ssh: &SshBinding) -> OllieResult<Arc<Session>> {
@@ -277,6 +369,7 @@ impl OllieEngine {
         self.emit(EngineEvent::SshStatusChanged {
             identity: ssh.identity.clone(),
             connected: false,
+            agents: vec![],
         });
         Ok(())
     }
@@ -293,6 +386,7 @@ impl OllieEngine {
             self.emit(EngineEvent::SshStatusChanged {
                 identity: ssh.identity.clone(),
                 connected: false,
+                agents: vec![],
             });
         }
     }
@@ -356,11 +450,28 @@ impl OllieEngine {
         {
             Response::Repository(r) if r.path.starts_with('/') && r.path.trim() == r.path => Ok((
                 SshBinding {
+                    mcp_servers: ssh.mcp_servers.clone(),
                     proxy: ssh.proxy.clone(),
                     ..session.binding.clone()
                 },
                 r,
             )),
+            _ => Err(protocol_error()),
+        }
+    }
+
+    /// The caller holds the thread lease and checks pending receipts before
+    /// any write. Preserve a lost reply as an error, never resend a mutation.
+    pub(super) async fn remote_worktree(
+        &self,
+        ssh: &SshBinding,
+        workspace: Workspace,
+        action: ollie_remote::WorktreeAction,
+    ) -> OllieResult<ollie_remote::WorktreeReply> {
+        let session = self.session(ssh)?;
+        let request = Request::Worktree { workspace, action };
+        match self.remote_request(&session, request).await? {
+            Response::Worktree(reply) => Ok(reply),
             _ => Err(protocol_error()),
         }
     }
@@ -413,8 +524,9 @@ impl OllieEngine {
         thread: &ThreadRecord,
         seq: i64,
         cancel: &CancellationToken,
-    ) -> OllieResult<RemoteTurn> {
+    ) -> OllieResult<(RemoteTurn, Prepared)> {
         let session = self.session(ssh)?;
+        self.check_remote_mcp(&ssh.mcp_servers)?;
         let mut workspace = workspace(project, thread);
         let req = Request::Prepare {
             workspace: workspace.clone(),
@@ -439,11 +551,32 @@ impl OllieEngine {
             return Err(protocol_error());
         }
         workspace.worktree_path = Some(prepared.worktree_path.clone());
-        Ok(RemoteTurn {
-            session,
-            proxy: ssh.proxy.clone(),
-            workspace,
+        Ok((
+            RemoteTurn {
+                session,
+                proxy: ssh.proxy.clone(),
+                workspace,
+                review: false,
+                mcp_servers: ssh.mcp_servers.clone(),
+                seq,
+            },
             prepared,
+        ))
+    }
+
+    pub(super) fn remote_review(
+        &self,
+        ssh: &SshBinding,
+        project: &ProjectRecord,
+        thread: &ThreadRecord,
+        seq: i64,
+    ) -> OllieResult<RemoteTurn> {
+        Ok(RemoteTurn {
+            session: self.session(ssh)?,
+            proxy: ssh.proxy.clone(),
+            workspace: workspace(project, thread),
+            review: true,
+            mcp_servers: Vec::new(),
             seq,
         })
     }
@@ -483,8 +616,8 @@ impl OllieEngine {
         // Do not reuse a native cursor from before the disconnect. Rebuild
         // context from the reconciled transcript on the next explicit send.
         let mut update = ThreadRuntimeUpdate {
-            native_session_id: Some(None),
-            native_session_agent_id: Some(None),
+            native_session_id: turn.review_of_seq.is_none().then_some(None),
+            native_session_agent_id: turn.review_of_seq.is_none().then_some(None),
             ..Default::default()
         };
         match outcome(*done) {
@@ -530,6 +663,46 @@ impl OllieEngine {
         Ok(())
     }
 
+    pub(super) async fn steer_remote(
+        &self,
+        ssh: &SshBinding,
+        turn: &TurnRecord,
+        note: &str,
+    ) -> OllieResult<()> {
+        if !ollie_agents::builtin_manifest(&turn.agent_id).is_some_and(|m| m.capabilities.steer) {
+            return Err(OllieError::InvalidInput(
+                "This remote agent does not support steering".into(),
+            ));
+        }
+        if note.len() > ollie_remote::MAX_STEERING_BYTES {
+            return Err(OllieError::InvalidInput(
+                "SSH steering note exceeds 64 KiB".into(),
+            ));
+        }
+        let session = self.session(ssh)?;
+        let channel = session
+            .steering
+            .lock()
+            .get(&turn.turn_id)
+            .cloned()
+            .ok_or_else(|| OllieError::Agent("Remote turn is not ready for steering".into()))?;
+        let (ack, wait) = oneshot::channel();
+        channel
+            .try_send(Steering {
+                note: note.into(),
+                ack,
+            })
+            .map_err(|_| OllieError::Agent("Remote steering queue busy or closed".into()))?;
+        timeout(Duration::from_secs(35), wait)
+            .await
+            .map_err(|_| {
+                OllieError::Agent("Remote steering unconfirmed. Check the active turn.".into())
+            })?
+            .map_err(|_| {
+                OllieError::Agent("Remote turn ended before steering was confirmed".into())
+            })?
+    }
+
     pub(super) async fn drive_remote(
         self: &Arc<Self>,
         run: &RemoteTurn,
@@ -546,7 +719,7 @@ impl OllieEngine {
         }
         // Each turn owns its listener. Sessions shared by projects never
         // retain a proxy or inherit another project's networking settings.
-        let proxy = match &run.proxy {
+        let proxy = match run.proxy.as_ref().filter(|_| request.agent_id == "codex") {
             None => None,
             Some(settings) => Some(CodexProxy::start(settings.port.map(|p| p.get())).await?),
         };
@@ -568,7 +741,22 @@ impl OllieEngine {
         if cancel.is_cancelled() {
             return Ok(cancelled());
         }
-        let req = Request::Run(Box::new(Run::new(run.workspace.clone(), run.seq, request)));
+        let mut wire = Run::new(run.workspace.clone(), run.seq, request);
+        wire.review = run.review;
+        wire.mcp_servers.clone_from(&run.mcp_servers);
+        for file in &request.attachments {
+            let digest = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(cancelled()),
+                _ = session.revoked.cancelled() => return Err(OllieError::Agent("SSH connection lost during upload".into())),
+                result = channel.upload(file) => result?,
+            };
+            wire.attachments.push(digest);
+        }
+        if cancel.is_cancelled() {
+            return Ok(cancelled());
+        }
+        let req = Request::Run(Box::new(wire));
         // Check the complete frame before reserving a durable dispatch. An
         // oversized prompt never reaches SSH and should not lock the thread.
         let mut payload = Vec::new();
@@ -578,12 +766,17 @@ impl OllieEngine {
             return Err(OllieError::Agent("SSH disconnected before dispatch".into()));
         }
         self.store.begin_ssh_dispatch(&request.turn_id)?;
+        let (steer_tx, steering) = mpsc::channel(1);
         let dispatch = async {
             timeout(Duration::from_secs(30), channel.input.write_all(&payload))
                 .await
                 .map_err(|_| OllieError::Agent("SSH write timed out".into()))??;
             drop(payload);
-            self.stream_ssh_turn(&mut channel, request, events, cancel, &mut gates)
+            session
+                .steering
+                .lock()
+                .insert(request.turn_id.clone(), steer_tx);
+            self.stream_ssh_turn(&mut channel, request, events, cancel, &mut gates, steering)
                 .await
         };
         let result = tokio::select! {
@@ -591,6 +784,7 @@ impl OllieEngine {
             _ = session.revoked.cancelled() => Err(OllieError::Agent(UNCONFIRMED.into())),
             result = dispatch => result,
         };
+        session.steering.lock().remove(&request.turn_id);
         gates.shutdown().await;
         drop(proxy);
         let done = match result {
@@ -611,6 +805,7 @@ impl OllieEngine {
         events: mpsc::Sender<AgentRuntimeEvent>,
         cancel: CancellationToken,
         gates: &mut JoinSet<Control>,
+        mut steering: mpsc::Receiver<Steering>,
     ) -> OllieResult<Finished> {
         let mut pulse = tokio::time::interval(Duration::from_secs(15));
         pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -618,6 +813,8 @@ impl OllieEngine {
         let mut stopping = false;
         let mut stop_at = Instant::now();
         let mut last_gate = 0;
+        let mut steering_id = 0;
+        let mut pending_steer = None;
         loop {
             // Keep a partially read frame alive while writing heartbeats or
             // answers. This also lets EOF revoke pending interactive gates.
@@ -635,6 +832,13 @@ impl OllieEngine {
                         return Err(OllieError::Cancelled("No remote cancellation receipt".into()))
                     }
                     _ = pulse.tick() => send(&mut channel.input, &Control::Ping).await?,
+                    Some(item) = steering.recv(), if !stopping && pending_steer.is_none() => {
+                        if !item.ack.is_closed() {
+                            steering_id += 1;
+                            send(&mut channel.input, &Control::Steer { id: steering_id, note: item.note.clone() }).await?;
+                            pending_steer = Some(item);
+                        }
+                    }
                     Some(answer) = gates.join_next(), if !gates.is_empty() => {
                         if !stopping {
                             send(&mut channel.input, &answer.map_err(|_| protocol_error())?).await?;
@@ -644,6 +848,15 @@ impl OllieEngine {
                 }
             };
             match message {
+                Response::Steered { id, error } if id == steering_id => {
+                    let Steering { note, ack } = pending_steer.take().ok_or_else(protocol_error)?;
+                    // Persist in frame order. Finished may follow immediately,
+                    // before the IPC caller wakes up to process its acknowledgement.
+                    let _ = ack.send(match error {
+                        None => self.store.append_steering(&request.turn_id, &note),
+                        Some(reason) => Err(OllieError::Agent(reason)),
+                    });
+                }
                 Response::Finished(done) => return Ok(*done),
                 Response::Error(e) => {
                     return Ok(Finished {
@@ -664,7 +877,7 @@ impl OllieEngine {
                 } => {
                     if prompt.thread_id != request.thread_id
                         || prompt.turn_id != request.turn_id
-                        || prompt.agent_id != "codex"
+                        || prompt.agent_id != request.agent_id
                         || !gates.is_empty()
                         || id <= last_gate
                     {
@@ -687,7 +900,7 @@ impl OllieEngine {
                 Response::Question { id, prompt } => {
                     if prompt.thread_id != request.thread_id
                         || prompt.turn_id != request.turn_id
-                        || prompt.agent_id != "codex"
+                        || prompt.agent_id != request.agent_id
                         || !gates.is_empty()
                         || id <= last_gate
                     {

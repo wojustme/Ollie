@@ -11,10 +11,14 @@ import {
 } from "../../ipc/ssh";
 import { storeActions, useStoreSelector } from "../../ipc/store";
 import type { ConnectSshInput, ProjectRecord, RemoteDirs, SshBinding, SshProbe } from "../../ipc/types";
-import { formatModeLabel } from "../../utils/agents";
+import { Select } from "../Select";
+import { useProjectAgents } from "../useProjectAgents";
+import { formatModeLabel, toAgentSelectOption } from "../../utils/agents";
 import { SshLocation, useThreadDestination } from "../SshStatus";
 import { Switch } from "../Switch";
+import { useSshMcp } from "./SshMcpFields";
 import { ModalShell } from "./ModalShell";
+import { DeleteProjectModal } from "./DeleteThreadModal";
 
 const close = () => storeActions.closeModal();
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
@@ -72,7 +76,7 @@ export function SshModal({ project }: { project?: ProjectRecord }) {
         return;
       }
       if (result.state === "ready") {
-        storeActions.setSshConnected(result.identity, true);
+        storeActions.setSshConnected(result.identity, true, result.agents);
         if (binding) {
           close();
           return;
@@ -267,6 +271,22 @@ function SshProxyFields({ draft, onChange, disabled }: {
   );
 }
 
+function RemoteAgentField({ ssh, value, onChange, disabled }: {
+  ssh: SshBinding; value: string; onChange: (id: string) => void; disabled: boolean;
+}) {
+  const { t } = useI18n();
+  const { selectableAgents, unavailable } = useProjectAgents(ssh, value);
+  return (
+    <div className="field-group">
+      <span className="field-label">{t("defaultAgent")}</span>
+      <Select value={value} ariaLabel={t("defaultAgent")} disabled={disabled} onChange={onChange}
+        placeholder={t("noInstalledAgents")}
+        options={selectableAgents.map((item) => ({ ...toAgentSelectOption(item, t), disabled: !item.installed }))} />
+      {!disabled && (unavailable || !value) && <span className="field-hint">{t("sshAgentMissing")}</span>}
+    </div>
+  );
+}
+
 function RemoteRepository({ ssh, onBack }: { ssh: SshBinding; onBack: () => void }) {
   const { t } = useI18n();
   const [listing, setListing] = useState<RemoteDirs | null>(null);
@@ -274,10 +294,14 @@ function RemoteRepository({ ssh, onBack }: { ssh: SshBinding; onBack: () => void
   const [name, setName] = useState("");
   const [proxyDraft, setProxyDraft] = useState(() => sshProxyDraft(ssh.proxy));
   const proxy = parseSshProxy(proxyDraft);
+  const mcp = useSshMcp();
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const connected = useStoreSelector((s) => s.connectedSsh.has(ssh.identity));
+  const { selectableAgents } = useProjectAgents(ssh);
+  const [selection, setSelection] = useState("");
+  const agentId = selectableAgents.find((a) => a.id === selection)?.id ?? selectableAgents[0]?.id ?? "";
   const mounted = useRef(false);
   const selected = listing?.entries.find((entry) => remoteChild(listing.path, entry.name) === path);
 
@@ -308,13 +332,13 @@ function RemoteRepository({ ssh, onBack }: { ssh: SshBinding; onBack: () => void
   }, []);
 
   async function openProject() {
-    if (proxy === undefined) return;
+    if (proxy === undefined || !agentId) return;
     setSaving(true);
     const created = await storeActions.createProject({
       name: name.trim(),
       repoRootPath: path,
-      ssh: { ...ssh, proxy },
-      defaultAgentId: "codex",
+      ssh: { ...ssh, proxy, mcpServers: mcp.servers },
+      defaultAgentId: agentId,
       defaultExecutionMode: "supervised",
       maxExecutionMode: "supervised",
       worktreePolicy: "isolated_worktree",
@@ -336,7 +360,7 @@ function RemoteRepository({ ssh, onBack }: { ssh: SshBinding; onBack: () => void
           <div className="ssh-row">
             <button className="btn" onClick={close}>{t("cancel")}</button>
             <button className="btn btn-primary" onClick={() => void openProject()}
-              disabled={disabled || !path.startsWith("/") || !name.trim() || selected?.isGit === false || proxy === undefined}>
+              disabled={disabled || !agentId || !path.startsWith("/") || !name.trim() || selected?.isGit === false || proxy === undefined}>
               {saving ? <Loader2 size={14} className="spin" /> : <ArrowRight size={14} />}
               {t("sshOpen")}
             </button>
@@ -386,10 +410,12 @@ function RemoteRepository({ ssh, onBack }: { ssh: SshBinding; onBack: () => void
         <span className="field-label">{t("projectName")}</span>
         <input className="input" value={name} disabled={disabled} onChange={(ev) => setName(ev.target.value)} />
       </label>
+      <RemoteAgentField ssh={ssh} value={agentId} onChange={setSelection} disabled={disabled} />
       <SshProxyFields draft={proxyDraft} onChange={setProxyDraft} disabled={disabled} />
+      {mcp.fields(disabled)}
       <div className="ssh-row ssh-subtle">
         <span className={connected ? "badge badge-ok" : "badge badge-warn"}>{t(connected ? "sshReady" : "sshOffline")}</span>
-        Codex · {formatModeLabel("supervised", t)} · {t("sshIsolated")}
+        {formatModeLabel("supervised", t)} · {t("sshIsolated")}
       </div>
       <SshError error={error} />
     </ModalShell>
@@ -419,15 +445,21 @@ export function DeleteSshThread({ threadId }: { threadId: string }) {
 export function EditSshProject({ project }: { project: ProjectRecord }) {
   const { t } = useI18n();
   const [name, setName] = useState(project.name);
+  const [agentId, setAgentId] = useState(project.defaultAgentId);
+  const connected = useStoreSelector((s) => !!project.ssh && s.connectedSsh.has(project.ssh.identity));
   const [proxyDraft, setProxyDraft] = useState(() => sshProxyDraft(project.ssh?.proxy));
   const sshProxy = parseSshProxy(proxyDraft);
+  const mcp = useSshMcp(project.ssh?.mcpServers);
   const [confirm, setConfirm] = useState(false);
   const [saving, setSaving] = useState(false);
-  const threads = useStoreSelector((s) => s.threads);
+  if (confirm) return <DeleteProjectModal project={project} onCancel={() => setConfirm(false)} />;
   const save = async () => {
     if (sshProxy === undefined) return;
     setSaving(true);
-    const saved = await storeActions.updateProject({ projectId: project.projectId, name: name.trim(), sshProxy });
+    const saved = await storeActions.updateProject({
+      projectId: project.projectId, name: name.trim(), sshProxy, sshMcpServers: mcp.servers,
+      ...(connected && agentId !== project.defaultAgentId ? { defaultAgentId: agentId } : {}),
+    });
     if (saved) close();
     else setSaving(false);
   };
@@ -435,31 +467,26 @@ export function EditSshProject({ project }: { project: ProjectRecord }) {
     <ModalShell onClose={close} title={<><Server size={16} />{t("editProject")}</>}
       footer={
         <>
-          <button className="btn btn-danger btn-sm" disabled={saving} onClick={() => {
-            if (!confirm) return setConfirm(true);
-            void storeActions.deleteProject(project.projectId);
-            close();
-          }}><Trash2 size={14} />{t(confirm ? "confirm" : "deleteProject")}</button>
+          <button className="btn btn-danger btn-sm" disabled={saving} onClick={() => setConfirm(true)}>
+            <Trash2 size={14} />{t("deleteProject")}
+          </button>
           <div className="ssh-row">
             <button className="btn" onClick={close}>{t("cancel")}</button>
-            {!confirm && <button className="btn btn-primary" disabled={!name.trim() || saving || sshProxy === undefined}
-              onClick={() => void save()}>{t("saveChanges")}</button>}
+            <button className="btn btn-primary" disabled={!name.trim() || saving || sshProxy === undefined}
+              onClick={() => void save()}>{t("saveChanges")}</button>
           </div>
         </>
       }>
       <Destination ssh={project.ssh!} />
       <bdi className="mono ssh-path" dir="ltr">{project.repoRootPath}</bdi>
-      {confirm
-        ? <div className="ssh-error"><AlertTriangle size={15} />{t("sshDeleteConfirm")}</div>
-        : <label className="field-group">
-            <span className="field-label">{t("projectName")}</span>
-            <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
-          </label>}
-      {!confirm && <SshProxyFields draft={proxyDraft} onChange={setProxyDraft} disabled={saving} />}
+      <label className="field-group">
+        <span className="field-label">{t("projectName")}</span>
+        <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
+      </label>
+      {connected && <RemoteAgentField ssh={project.ssh!} value={agentId} onChange={setAgentId} disabled={saving} />}
+      <SshProxyFields draft={proxyDraft} onChange={setProxyDraft} disabled={saving} />
+      {mcp.fields(saving)}
       <div className="ssh-subtle">{t("sshDeleteHint")}</div>
-      {confirm && threads.filter((th) => th.projectId === project.projectId && th.worktreePath).map((th) =>
-        <SshLocation key={th.threadId} ssh={project.ssh!} path={th.worktreePath} branch={th.worktreeBranch} />
-      )}
     </ModalShell>
   );
 }

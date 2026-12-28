@@ -366,7 +366,12 @@ impl SafetyGuard {
         match scope {
             ComputerScope::FullDesktop => true,
             ComputerScope::Paused => false,
-            ComputerScope::LockedWindow { window_id, .. } => window.window_id == *window_id,
+            ComputerScope::LockedWindow { window_id, pid, app_name, .. } => {
+                *window_id != 0 && *pid != 0 && !app_name.trim().is_empty()
+                    && window.window_id == *window_id
+                    && window.pid == *pid
+                    && window.app_name == *app_name
+            }
             ComputerScope::LockedApp { app_name } => {
                 let target = normalize_app_identifier(app_name);
                 if target.is_empty() {
@@ -395,8 +400,9 @@ impl SafetyGuard {
                 window_id,
                 app_name,
                 title,
+                ..
             } => match window {
-                Some(w) if w.window_id == *window_id => Ok(()),
+                Some(w) if self.window_matches_scope(w, scope) => Ok(()),
                 Some(w) => Err(ComputerError::ScopeViolation {
                     detail: format!(
                         "Session is locked to window #{window_id} ('{app_name}' - '{title}'), cannot target window #{} ('{}' - '{}').",
@@ -740,10 +746,16 @@ mod tests {
         // LockedWindow
         let locked_win = ComputerScope::LockedWindow {
             window_id: 101,
+            pid: 10,
             app_name: "Safari".into(),
             title: "Home".into(),
         };
         assert!(guard.check_scope(Some(&safari), &locked_win).is_ok());
+        let reused = make_window(101, 11, "Safari", "com.apple.Safari", "Home");
+        assert!(!guard.window_matches_scope(&reused, &locked_win));
+        assert!(guard.check_scope(Some(&reused), &locked_win).is_err());
+        let renamed = make_window(101, 10, "Finder", "com.apple.finder", "Home");
+        assert!(guard.check_scope(Some(&renamed), &locked_win).is_err());
         assert!(matches!(
             guard.check_scope(Some(&finder), &locked_win),
             Err(ComputerError::ScopeViolation { .. })

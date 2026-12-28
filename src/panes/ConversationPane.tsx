@@ -80,6 +80,7 @@ import { QuestionCard } from "../components/QuestionCard";
 import { TurnList } from "../components/TurnList";
 import { Composer } from "../components/Composer";
 import { QuickStartCards } from "../components/QuickStartCards";
+import { useProjectAgents } from "../components/useProjectAgents";
 import { useSshOnline } from "../components/SshStatus";
 
 const EMPTY_TURNS: TurnRecord[] = [];
@@ -609,7 +610,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     const [confirmingRevert, setConfirmingRevert] = useState(false);
     const [confirmingReview, setConfirmingReview] = useState(false);
     const reviewPanel = useRef<HTMLDivElement>(null);
-    const reviewer = remote ? null : reviewerForTurn(turn);
+    const reviewer = reviewerForTurn(turn);
     const reviewerName = reviewer ? getAgentMeta(reviewer, customAgents).name : "";
     const reviewAvailable =
       !!reviewer &&
@@ -1227,25 +1228,24 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                       </button>
                     )}
 
-                    {!remote && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-xs turn-meta-action-btn"
-                        onClick={() => onFork(turn.seq)}
-                        disabled={busy || isRunning || !canFork}
-                        title={t(canFork ? "forkDetail" : "snapshotUnavailable")}
-                      >
-                        <GitFork size={12.5} />
-                        <span>{t("forkFromTurn")}</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-xs turn-meta-action-btn"
+                      onClick={() => onFork(turn.seq)}
+                      disabled={busy || isRunning || !canFork}
+                      title={t(canFork ? remote ? "sshForkDetail" : "forkDetail" : "snapshotUnavailable")}
+                    >
+                      <GitFork size={12.5} />
+                      <span>{t("forkFromTurn")}</span>
+                    </button>
 
-                    {!remote &&
-                      reviewSeq == null &&
+                    {reviewSeq == null &&
                       (confirmingRevert && canRevert ? (
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          {remote && <span>{t("sshRevert", { seq: turn.seq })}</span>}
                           <button
                             type="button"
+                            disabled={busy}
                             className="btn btn-danger btn-xs"
                             onClick={() => {
                               setConfirmingRevert(false);
@@ -1368,16 +1368,14 @@ export const ConversationPane: React.FC = () => {
   const loaded = useStoreSelector((s) =>
     s.activeThreadId ? s.loadedTurnThreads[s.activeThreadId] : undefined
   );
-  const customAgents = useStoreSelector((s) => s.customAgents);
-  const doctorItems = useStoreSelector((s) => s.doctorItems);
   const discoveredModels = useStoreSelector((s) => s.discoveredModels);
-  const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
 
   const isDirectChat = !!thread && thread.projectId === null;
   const project =
     thread && thread.projectId
       ? projects.find((p) => p.projectId === thread.projectId)
       : undefined;
+  const { customAgents, doctorItems, agentOverrides } = useProjectAgents(project?.ssh);
   const draftProject =
     draftThread && draftThread.projectId
       ? projects.find((p) => p.projectId === draftThread.projectId)
@@ -1618,7 +1616,7 @@ export const ConversationPane: React.FC = () => {
             key={turn.turnId}
             turn={turn}
             remote={!!project?.ssh}
-            busy={busy}
+            busy={busy || !online}
             allowDiff={allowDiff}
             {...historyActions(turn, turns, project, worktreePath)}
             reEditState={reEditState}
@@ -1638,7 +1636,7 @@ export const ConversationPane: React.FC = () => {
       footer={historyFooter}
     />
   ) : null, [
-    activeThreadId, turns, scrollToTurnSeq, scrollBottomSignal, busy, allowDiff, project, worktreePath,
+    activeThreadId, turns, scrollToTurnSeq, scrollBottomSignal, busy, online, allowDiff, project, worktreePath,
     reEditSeq, customAgents, doctorItems, discoveredModels, agentOverrides, threadActiveAgentId, threadActiveModelId,
     handleFork, handleRevert, handleViewDiff, handleRetry, handleOpenFile, historyFooter,
   ]);

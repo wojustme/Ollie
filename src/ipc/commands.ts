@@ -14,6 +14,7 @@ import type {
   ByosAccount,
   ChromeExtensionCheckReport,
   ClearComputerScreenshotsResult,
+  ComputerActivity,
   ComputerControlStatus,
   ComputerDoctorStatus,
   ComputerPermissionKind,
@@ -23,10 +24,13 @@ import type {
   CreateThreadInput,
   CurrentChromeStatus,
   CustomAgentConfig,
+  DeletionEntry,
   DesktopWindowInfo,
   EmergencyStopComputerResult,
   EngineEvent,
   KeepAwakeMode,
+  LandingPreview,
+  LandingRequest,
   LandWorktreeResult,
   ProjectRecord,
   QuestionRequest,
@@ -104,6 +108,11 @@ export async function sshStatus(ssh: SshBinding): Promise<boolean> {
   return invoke<boolean>("ssh_status", { ssh });
 }
 
+export async function sshAgents(ssh: SshBinding): Promise<AgentDoctorItem[]> {
+  if (!isTauriRuntime()) return previewBackend.sshAgents(ssh);
+  return invoke<AgentDoctorItem[]>("ssh_agents", { ssh });
+}
+
 export async function disconnectSsh(ssh: SshBinding): Promise<void> {
   if (!isTauriRuntime()) return previewBackend.disconnectSsh(ssh);
   return invoke<void>("disconnect_ssh", { ssh });
@@ -124,17 +133,29 @@ export async function updateProject(
   return invoke<ProjectRecord>("update_project", { input });
 }
 
-export async function deleteProject(projectId: string): Promise<void> {
-  if (!isTauriRuntime()) return previewBackend.deleteProject(projectId);
-  return invoke<void>("delete_project", { projectId });
+export async function previewDeletion(
+  target: { projectId: string } | { threadId: string },
+): Promise<DeletionEntry[]> {
+  if (!isTauriRuntime()) return previewBackend.previewDeletion(target);
+  return invoke<DeletionEntry[]>("preview_deletion", target);
+}
+
+export async function deleteProject(
+  projectId: string,
+  keepWorkspaces: boolean,
+  expectedThreadIds: string[],
+): Promise<void> {
+  if (!isTauriRuntime()) return previewBackend.deleteProject(projectId, expectedThreadIds);
+  return invoke<void>("delete_project", { projectId, keepWorkspaces, expectedThreadIds });
 }
 
 // Threads & Turns
 export async function createThread(
-  input: CreateThreadInput
+  input: CreateThreadInput,
+  computerScope?: ThreadComputerScope
 ): Promise<ThreadRecord> {
-  if (!isTauriRuntime()) return previewBackend.createThread(input);
-  return invoke<ThreadRecord>("create_thread", { input });
+  if (!isTauriRuntime()) return previewBackend.createThread(input, computerScope);
+  return invoke<ThreadRecord>("create_thread", { input, computerScope: computerScope ?? null });
 }
 
 export async function updateThread(
@@ -144,9 +165,9 @@ export async function updateThread(
   return invoke<ThreadRecord>("update_thread", { input });
 }
 
-export async function deleteThread(threadId: string): Promise<void> {
+export async function deleteThread(threadId: string, keepWorkspaces: boolean): Promise<void> {
   if (!isTauriRuntime()) return previewBackend.deleteThread(threadId);
-  return invoke<void>("delete_thread", { threadId });
+  return invoke<void>("delete_thread", { threadId, keepWorkspaces });
 }
 
 export async function forkThread(
@@ -327,19 +348,34 @@ export async function revertThreadToTurn(
   return invoke<ThreadRecord>("revert_thread_to_turn", { threadId, turnSeq });
 }
 
+export async function previewLandWorktree(
+  threadId: string,
+  targetBranch: string
+): Promise<LandingPreview> {
+  if (!isTauriRuntime()) {
+    const diff = await previewBackend.getThreadDiff(threadId, null);
+    return { targetBranch, revision: diff.headRef, hasUncommitted: true, preserveSource: false, diff };
+  }
+  return invoke<LandingPreview>("preview_land_worktree", { threadId, targetBranch });
+}
+
+export async function landingFilePatch(
+  diff: WorktreeDiffResponse, path: string, oldPath: string | null
+): Promise<string> {
+  if (!isTauriRuntime()) return diff.files.find((f) => f.path === path)?.patch ?? "";
+  const { threadId, baseRef, headRef } = diff;
+  return invoke<string>("landing_file_patch", { threadId, baseRef, headRef, path, oldPath });
+}
+
 export async function landWorktree(
   threadId: string,
-  targetBranch?: string | null,
-  commitMessage?: string | null
+  request: LandingRequest
 ): Promise<LandWorktreeResult> {
   if (!isTauriRuntime()) {
-    return previewBackend.landWorktree(threadId, targetBranch, commitMessage);
+    const result = await previewBackend.landWorktree(threadId, request.targetBranch, request.commitMessage);
+    return { ...result, filesChanged: request.selectedPaths.length };
   }
-  return invoke<LandWorktreeResult>("land_worktree", {
-    threadId,
-    targetBranch: targetBranch ?? null,
-    commitMessage: commitMessage ?? null,
-  });
+  return invoke<LandWorktreeResult>("land_worktree", { threadId, request });
 }
 
 export async function listWorkspaceFiles(params: {
@@ -551,6 +587,17 @@ export async function openInIde(
 ): Promise<void> {
   if (!isTauriRuntime()) return previewBackend.openInIde(path, ideId);
   return invoke<void>("open_in_ide", { path, ideId: ideId ?? null });
+}
+
+export async function listComputerActivity(
+  before: ComputerActivity["cursor"] | null, limit: number
+): Promise<ComputerActivity[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ComputerActivity[]>("list_computer_activity", { before, limit });
+}
+
+export async function exportThreadPatch(threadId: string): Promise<string | null> {
+  return invoke<string | null>("export_thread_patch", { threadId });
 }
 
 export async function revealInFileManager(path: string): Promise<void> {

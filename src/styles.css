@@ -7026,3 +7026,45 @@ html[data-hud="click-ripple"] #root {
     animation: computer-ripple-reduced-fade 360ms ease-out forwards;
   }
 }
+
+.computer-activity-list {
+  display: grid;
+  min-width: 0;
+  max-height: 300px;
+  overflow: auto;
+  gap: 3px;
+}
+
+.computer-activity-item {
+  display: grid;
+  grid-template-columns: minmax(65px, 0.75fr) minmax(65px, 1.25fr) auto auto auto;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 8px;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  color: var(--ink-secondary);
+  font: inherit;
+  text-align: left;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.computer-activity-item > span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.computer-activity-item:hover {
+  background: var(--bg-hover);
+}
+
+@media (max-width: 1150px) {
+  .computer-activity-item {
+    grid-template-columns: auto minmax(60px, 1fr) auto;
+  }
+  .computer-activity-item time { grid-column: span 2; }
+}

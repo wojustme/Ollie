@@ -1,0 +1,80 @@
+.landing-fields {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(200px, 2fr) auto;
+  gap: 12px;
+  align-items: end;
+}
+
+.landing-fields .field-group { margin: 0; min-width: 0; }
+.landing-fields .btn { height: 34px; }
+.landing-fields .input { width: 100%; }
+
+.landing-summary,
+.landing-actions,
+.landing-entry,
+.landing-entry button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.landing-summary { justify-content: space-between; }
+.landing-note { color: var(--ink-secondary); line-height: 1.5; font-size: 13px; }
+.landing-note.warning { color: var(--status-warn); }
+.landing-error {
+  color: var(--status-danger);
+  background: var(--status-danger-bg);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.landing-review {
+  display: grid;
+  grid-template-columns: 33% minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  height: clamp(160px, 38vh, 410px);
+  flex: none;
+}
+
+.landing-files { border-right: 1px solid var(--border-default); }
+.landing-entry { gap: 4px; padding-left: 8px; }
+.landing-entry.current { background: var(--accent-soft); }
+.landing-entry:not(.current):hover { background: var(--bg-hover); }
+.landing-entry button {
+  min-width: 0;
+  flex: 1;
+  color: var(--ink-primary);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  padding: 9px 6px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.landing-entry input, .landing-summary input { cursor: pointer; accent-color: var(--accent); }
+.landing-status { color: var(--ink-muted); }
+.landing-source { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+.landing-patch { display: flex; flex-direction: column; min-width: 0; background: var(--bg-canvas); }
+.landing-path { padding: 8px 10px; font-size: 12px; overflow-wrap: anywhere; border-bottom: 1px solid var(--border-default); }
+.landing-patch pre {
+  flex: 1;
+  margin: 0;
+  overflow: auto;
+  white-space: pre;
+  font-size: 12px;
+  line-height: 1.6;
+  user-select: text;
+}
+.landing-line { display: block; min-width: 100%; width: max-content; padding: 0 10px; }
+.landing-line.add { background: var(--status-ok-bg); }
+.landing-line.del { background: var(--status-danger-bg); }
+.landing-line.hunk { background: var(--accent-soft); color: var(--accent); }
+.landing-add { color: var(--status-ok); }
+.landing-del { color: var(--status-danger); }

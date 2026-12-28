@@ -15,10 +15,13 @@ import {
   clampExecutionMode,
   executionModeOptions,
   getAgentMeta,
-  getSelectableAgents,
-  isDoctorReady,
   toAgentSelectOption,
 } from "../utils/agents";
+import { sshLabel } from "../ipc/ssh";
+import { SshOffline, useSshOnline } from "../components/SshStatus";
+import { useProjectAgents } from "../components/useProjectAgents";
+import { ApprovalCard } from "../components/ApprovalCard";
+import { QuestionCard } from "../components/QuestionCard";
 import { AgentBadge } from "../components/AgentBadge";
 import { AttachmentList } from "../components/AttachmentList";
 import { TurnList } from "../components/TurnList";
@@ -139,13 +142,23 @@ const ArenaThreadColumn: React.FC<{
 
   const projectNameById = useMemo(() => {
     const map: Record<string, string> = {};
-    for (const p of projects) map[p.projectId] = p.name;
+    for (const p of projects) map[p.projectId] = p.ssh ? p.name + " · " + sshLabel(p.ssh.target) : p.name;
     return map;
   }, [projects]);
 
   const thread = threads.find((th) => th.threadId === threadId) ?? null;
   const preparing = useStoreSelector((s) => threadId ? s.preparingThreads[threadId] : undefined);
   const running = turns.at(-1)?.status === "running";
+  const approvals = useStoreSelector((s) => s.pendingApprovals);
+  const questions = useStoreSelector((s) => s.pendingQuestions);
+  const gates = useMemo(() => {
+    const mine = approvals.filter((a) => a.threadId === threadId);
+    const prompts = questions.filter((q) => q.threadId === threadId);
+    return (mine.length || prompts.length) ? <>
+      {mine.map((a) => <ApprovalCard key={a.approvalId} approval={a} />)}
+      {prompts.map((q) => <QuestionCard key={q.questionId} question={q} />)}
+    </> : undefined;
+  }, [threadId, approvals, questions]);
 
   useEffect(() => {
     if (threadId) void storeActions.loadTurns(threadId);
@@ -179,7 +192,7 @@ const ArenaThreadColumn: React.FC<{
             options={[
               { value: "", label: t("selectThread") },
               ...threads
-                .filter((th) => !th.archived && !projects.find((p) => p.projectId === th.projectId)?.ssh)
+                .filter((th) => !th.archived)
                 .map((th) => ({
                   value: th.threadId,
                   label: th.title,
@@ -253,6 +266,7 @@ const ArenaThreadColumn: React.FC<{
             key={thread.threadId}
             threadId={thread.threadId}
             turns={turns}
+            footer={gates}
             renderTurn={(turn) => <ArenaTurnView key={turn.turnId} turn={turn} />}
           />
         )}
@@ -263,37 +277,24 @@ const ArenaThreadColumn: React.FC<{
 
 export const ArenaPane: React.FC = () => {
   const { t } = useI18n();
-  const allProjects = useStoreSelector((s) => s.projects);
-  const projects = useMemo(() => allProjects.filter((project) => !project.ssh), [allProjects]);
+  const projects = useStoreSelector((s) => s.projects);
   const activeThreadProjectId = useStoreSelector((s) => {
     const active = s.threads.find((th) => th.threadId === s.activeThreadId);
-    return active ? active.projectId : undefined;
+    return active ? active.projectId : s.draftThread?.projectId;
   });
   const leftId = useStoreSelector((s) => s.arenaLeftThreadId);
   const rightId = useStoreSelector((s) => s.arenaRightThreadId);
-  const doctorItems = useStoreSelector((s) => s.doctorItems);
-  const doctorLoading = useStoreSelector((s) => s.doctorLoading);
-  const customAgents = useStoreSelector((s) => s.customAgents);
-  const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
-
-  const doctorReady = isDoctorReady(doctorItems);
-  const detectingAgents = !doctorReady && doctorLoading;
-
-  const selectableAgents = useMemo(
-    () =>
-      getSelectableAgents({
-        doctorItems,
-        settings: { agentOverrides },
-        customAgents,
-      }),
-    [doctorItems, agentOverrides, customAgents]
-  );
-
   const [scopeId, setScopeId] = useState<string>(() => {
     if (activeThreadProjectId === null) return DIRECT_CHAT_SCOPE;
     if (activeThreadProjectId) return activeThreadProjectId;
     return projects[0]?.projectId ?? DIRECT_CHAT_SCOPE;
   });
+  const project = projects.find((p) => p.projectId === scopeId);
+  const ssh = project?.ssh;
+  const online = useSshOnline(ssh);
+  const doctorLoading = useStoreSelector((s) => s.doctorLoading);
+  const { doctorReady, doctorItems, selectableAgents, noInstalledAgents } = useProjectAgents(ssh);
+  const detectingAgents = !doctorReady && doctorLoading;
   const [agentA, setAgentA] = useState(
     () => (doctorReady ? selectableAgents[0]?.id ?? "" : "")
   );
@@ -304,27 +305,18 @@ export const ArenaPane: React.FC = () => {
         : ""
   );
   const [selectedMode, setMode] = useState<AgentExecutionMode>("supervised");
-  const ceiling = projects.find((project) => project.projectId === scopeId)?.maxExecutionMode;
+  const ceiling = ssh ? (project?.maxExecutionMode === "plan" ? "plan" : "supervised") : project?.maxExecutionMode;
   const mode = clampExecutionMode(selectedMode, ceiling);
   const [prompt, setPrompt] = useState("");
   const [launching, setLaunching] = useState(false);
   const doctorRequestedRef = useRef(false);
 
   useEffect(() => {
-    if (doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
+    if (!ssh && doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
       doctorRequestedRef.current = true;
       void storeActions.runDoctor();
     }
-  }, [doctorItems.length, doctorLoading]);
-
-  useEffect(() => {
-    if (
-      scopeId !== DIRECT_CHAT_SCOPE &&
-      !projects.some((p) => p.projectId === scopeId)
-    ) {
-      setScopeId(projects[0]?.projectId ?? DIRECT_CHAT_SCOPE);
-    }
-  }, [scopeId, projects]);
+  }, [ssh, doctorItems.length, doctorLoading]);
 
   useEffect(() => {
     if (!doctorReady) return;
@@ -338,18 +330,21 @@ export const ArenaPane: React.FC = () => {
     if (nextA !== agentA) {
       setAgentA(nextA);
     }
-    if (!validIds.includes(agentB)) {
+    if (!validIds.includes(agentB) || (ssh && nextA === agentB)) {
       const nextB = validIds.find((id) => id !== nextA) ?? nextA;
       setAgentB(nextB);
     }
-  }, [doctorReady, selectableAgents, agentA, agentB]);
+  }, [doctorReady, selectableAgents, agentA, agentB, ssh]);
 
-  const noInstalledAgents = doctorReady && selectableAgents.length === 0;
+  const canLaunch = !!prompt.trim() && !launching && online && doctorReady &&
+    (scopeId === DIRECT_CHAT_SCOPE || !!project) &&
+    (!ssh || agentA !== agentB) &&
+    [agentA, agentB].every((id) => selectableAgents.some((a) => a.id === id && a.installed));
 
   const handleLaunchParallel = async (ev: React.FormEvent) => {
     ev.preventDefault();
     const text = prompt.trim();
-    if (!text || launching || !agentA || !agentB) return;
+    if (!canLaunch) return;
     const targetProjectId =
       scopeId === DIRECT_CHAT_SCOPE ? null : scopeId || null;
 
@@ -419,12 +414,14 @@ export const ArenaPane: React.FC = () => {
               size="compact"
               value={scopeId}
               onChange={setScopeId}
+              disabled={launching}
+              placeholder={t("projectName")}
               menuMinWidth={184}
               options={[
                 { value: DIRECT_CHAT_SCOPE, label: t("arenaDirectChat") },
                 ...projects.map((p) => ({
                   value: p.projectId,
-                  label: p.name,
+                  label: p.ssh ? p.name + " · SSH · " + sshLabel(p.ssh.target) : p.name,
                 })),
               ]}
             />
@@ -434,7 +431,7 @@ export const ArenaPane: React.FC = () => {
               value={agentA}
               onChange={setAgentA}
               loading={detectingAgents}
-              disabled={detectingAgents || noInstalledAgents}
+              disabled={launching || !online || detectingAgents || noInstalledAgents}
               placeholder={
                 detectingAgents ? t("detectingAgents") : t("noInstalledAgents")
               }
@@ -446,7 +443,7 @@ export const ArenaPane: React.FC = () => {
                       toAgentSelectOption(item, t, "A: ")
                     )
               }
-              footer={(close) => (
+              footer={ssh ? undefined : (close) => (
                 <button
                   type="button"
                   className="ui-select-footer-btn"
@@ -468,7 +465,7 @@ export const ArenaPane: React.FC = () => {
               value={agentB}
               onChange={setAgentB}
               loading={detectingAgents}
-              disabled={detectingAgents || noInstalledAgents}
+              disabled={launching || !online || detectingAgents || noInstalledAgents}
               placeholder={
                 detectingAgents ? t("detectingAgents") : t("noInstalledAgents")
               }
@@ -476,11 +473,11 @@ export const ArenaPane: React.FC = () => {
               options={
                 detectingAgents
                   ? []
-                  : selectableAgents.map((item) =>
-                      toAgentSelectOption(item, t, "B: ")
-                    )
+                  : selectableAgents.map((item) => ({
+                      ...toAgentSelectOption(item, t, "B: "), disabled: !!ssh && item.id === agentA,
+                    }))
               }
-              footer={(close) => (
+              footer={ssh ? undefined : (close) => (
                 <button
                   type="button"
                   className="ui-select-footer-btn"
@@ -501,12 +498,19 @@ export const ArenaPane: React.FC = () => {
               onChange={setMode}
               ariaLabel={t("composePermissions")}
               menuMinWidth={296}
-              options={executionModeOptions(t, ceiling)}
+              disabled={launching}
+              options={executionModeOptions(t, ceiling, { remote: !!ssh })}
             />
           </div>
         </div>
 
-        {noInstalledAgents && (
+        {project && !online && <SshOffline projectId={project.projectId} />}
+        {ssh && online && selectableAgents.length < 2 && (
+          <div className="agent-inline-alert danger" role="status">
+            <AlertTriangle size={14} /> {t("sshArenaAgents")}
+          </div>
+        )}
+        {!ssh && noInstalledAgents && (
           <div className="agent-inline-alert danger">
             <div className="agent-inline-alert-body">
               <AlertTriangle size={14} />
@@ -539,13 +543,7 @@ export const ArenaPane: React.FC = () => {
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={
-              !prompt.trim() ||
-              launching ||
-              detectingAgents ||
-              !agentA ||
-              !agentB
-            }
+            disabled={!canLaunch}
           >
             <Play size={13} />
             <span>{t("arenaStartRun")}</span>

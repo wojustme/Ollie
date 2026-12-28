@@ -7,7 +7,7 @@
 //!   threads and turns so `compute_mcp_signature` stays 100% invariant when Composer scope changes.
 //! - Tracks active local running turns (`thread_id`, `turn_id`, canonicalized `cwd`, `CancelFlag`)
 //!   and maps incoming bridge `cwd` dynamically at call time.
-//! - Tracks per-thread [`ThreadComputerScope`] in host memory (default `FullDesktop`).
+//! - Caches per-thread SQLite scopes and checks live window ownership before each desktop call.
 //! - Serializes interactive tool calls across concurrent turns via a strict FIFO turn-level
 //!   exclusive `ComputerLease` queue while allowing read-only observation calls concurrently.
 //! - Coordinates global emergency stop (releasing held inputs, revoking leases/waiters,
@@ -31,7 +31,7 @@ use ollie_mcp::{
     ComputerBridge, ComputerLeaseGuard, ComputerLeaseProvider, ComputerToolContext,
     ComputerToolSuite,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -66,10 +66,12 @@ fn to_computer_scope(scope: &ThreadComputerScope) -> ComputerScope {
         ThreadComputerScope::FullDesktop => ComputerScope::FullDesktop,
         ThreadComputerScope::LockedWindow {
             window_id,
+            pid,
             app_name,
             title,
         } => ComputerScope::LockedWindow {
             window_id: *window_id,
+            pid: *pid,
             app_name: app_name.clone(),
             title: title.clone(),
         },
@@ -291,12 +293,93 @@ impl CoordinatorInner {
         }
     }
 
+    fn window_lock_valid(&self, scope: &ThreadComputerScope) -> bool {
+        !matches!(scope, ThreadComputerScope::LockedWindow { .. })
+            || self.manager.list_windows(&to_computer_scope(scope), None, false)
+                .is_ok_and(|windows| !windows.is_empty())
+    }
+
     fn thread_scope(&self, thread_id: &str) -> ThreadComputerScope {
-        self.scopes
-            .read()
-            .get(thread_id)
-            .cloned()
-            .unwrap_or(ThreadComputerScope::FullDesktop)
+        let scope = self.scopes.read().get(thread_id).cloned().unwrap_or(ThreadComputerScope::Paused);
+        if !matches!(scope, ThreadComputerScope::LockedWindow { .. }) {
+            return scope;
+        }
+        self.checked_window_scope(thread_id, scope)
+    }
+
+    fn checked_window_scope(
+        &self,
+        thread_id: &str,
+        scope: ThreadComputerScope,
+    ) -> ThreadComputerScope {
+        // Enumerate without holding a lock. A successful OS check is stale too
+        // if the user paused control or switched targets in the meantime.
+        if self.window_lock_valid(&scope) {
+            return if self.scopes.read().get(thread_id) == Some(&scope) {
+                scope
+            } else {
+                ThreadComputerScope::Paused
+            };
+        }
+        // Window scope is already stored as paused on disk. Do not clobber a
+        // newer selection while the OS was enumerating windows.
+        {
+            let mut scopes = self.scopes.write();
+            if scopes.get(thread_id) != Some(&scope) {
+                return ThreadComputerScope::Paused;
+            }
+            scopes.insert(thread_id.to_owned(), ThreadComputerScope::Paused);
+        }
+        self.release_paused_thread(thread_id);
+        self.bridge.emit_event(&EngineEvent::ThreadComputerScopeChanged {
+            thread_id: thread_id.to_owned(),
+            scope: ThreadComputerScope::Paused,
+        });
+        ThreadComputerScope::Paused
+    }
+
+    fn lock_lease_for_scope(
+        &self,
+        thread_id: &str,
+        checked: &ThreadComputerScope,
+    ) -> Result<MutexGuard<'_, LeaseState>, String> {
+        // Use the same lock order as finish_in_flight_call. Recheck before
+        // reserving a call, both on the fast path and after waiting in FIFO.
+        let state = self.lease_state.lock();
+        if self.scopes.read().get(thread_id) != Some(checked) {
+            return Err("Desktop scope changed. Check the selected target before retrying.".into());
+        }
+        Ok(state)
+    }
+
+    fn release_paused_thread(&self, thread_id: &str) {
+        let (released_holder, has_waiter) = {
+            let mut state = self.lease_state.lock();
+            // Only clear the active holder immediately when no interactive tool call is
+            // currently executing; otherwise `finish_in_flight_call` defers release until the
+            // active OS call finishes so the next waiter cannot synthesize input concurrently.
+            let released = if state
+                .holder
+                .as_ref()
+                .is_some_and(|h| h.thread_id == thread_id && h.in_flight_calls == 0)
+            {
+                state.holder = None;
+                true
+            } else {
+                false
+            };
+            let queued = state.queue.iter().any(|w| w.thread_id == thread_id);
+            (released, queued)
+        };
+        if released_holder {
+            if let Err(err) = self.manager.emergency_release_all() {
+                warn!(error = %err, "failed to release desktop inputs when pausing thread");
+            }
+        }
+        if released_holder || has_waiter {
+            self.lease_notify.notify_waiters();
+            self.publish_control_status(false);
+        }
     }
 
     /// Dynamically resolve the currently running local turn owning `cwd` (canonicalized).
@@ -596,15 +679,6 @@ struct CoordinatorLeaseProvider {
     cwd: Option<PathBuf>,
 }
 
-impl CoordinatorLeaseProvider {
-    fn fallback_session_id(&self) -> String {
-        match &self.cwd {
-            Some(path) => format!("cwd:{}", canonicalize_lossy(path).display()),
-            None => "bridge-unscoped".to_string(),
-        }
-    }
-}
-
 #[async_trait]
 impl ComputerLeaseProvider for CoordinatorLeaseProvider {
     async fn resolve_context(&self) -> Result<ComputerToolContext, String> {
@@ -616,11 +690,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                 cancel: Some(turn.cancel_flag),
             })
         } else {
-            Ok(ComputerToolContext {
-                session_id: self.fallback_session_id(),
-                scope: ComputerScope::FullDesktop,
-                cancel: None,
-            })
+            Err("No active Ollie turn found for this workspace. Desktop observation is unavailable.".into())
         }
     }
 
@@ -636,7 +706,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                     .to_string()
             })?;
 
-        let check_eligible = || -> Result<ComputerScope, String> {
+        let check_eligible = || -> Result<ThreadComputerScope, String> {
             if !self.inner.is_turn_active(&turn.thread_id, &turn.turn_id) {
                 return Err("Turn ended before acquiring desktop control lease.".to_string());
             }
@@ -650,7 +720,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                         .to_string(),
                 );
             }
-            Ok(to_computer_scope(&scope))
+            Ok(scope)
         };
 
         let initial_scope = check_eligible()?;
@@ -659,7 +729,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
         // or the lease is completely free and the FIFO queue is empty.
         let mut enqueued_waiter_id: Option<u64> = None;
         let fast_acquired = {
-            let mut state = self.inner.lease_state.lock();
+            let mut state = self.inner.lock_lease_for_scope(&turn.thread_id, &initial_scope)?;
             if let Some(holder) = state.holder.as_mut() {
                 if holder.thread_id == turn.thread_id && holder.turn_id == turn.turn_id {
                     if holder.in_flight_calls == 0 {
@@ -694,7 +764,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
             return Ok((
                 ComputerToolContext {
                     session_id: turn.thread_id.clone(),
-                    scope: initial_scope,
+                    scope: to_computer_scope(&initial_scope),
                     cancel: Some(turn.cancel_flag.clone()),
                 },
                 Box::new(ActiveCallLeaseGuard {
@@ -725,7 +795,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
 
             let mut newly_enqueued = false;
             let acquired_now = {
-                let mut state = self.inner.lease_state.lock();
+                let mut state = self.inner.lock_lease_for_scope(&turn.thread_id, &live_scope)?;
                 match enqueued_waiter_id {
                     None => {
                         // Waiting for our own turn's previous in-flight call to complete.
@@ -805,7 +875,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                 return Ok((
                     ComputerToolContext {
                         session_id: turn.thread_id.clone(),
-                        scope: live_scope,
+                        scope: to_computer_scope(&live_scope),
                         cancel: Some(turn.cancel_flag.clone()),
                     },
                     Box::new(ActiveCallLeaseGuard {
@@ -1047,55 +1117,40 @@ impl ComputerCoordinator {
         self.inner.cancel_thread(thread_id);
     }
 
-    pub(crate) fn get_thread_scope(&self, thread_id: &str) -> ThreadComputerScope {
-        self.inner.thread_scope(thread_id)
+    /// Load before registering an active local turn, including turns that
+    /// never opened the scope picker (Arena, background sends and forks).
+    pub(crate) fn restore_thread_scope(&self, store: &ollie_storage::OllieStore, thread_id: &str) {
+        if self.inner.scopes.read().contains_key(thread_id) {
+            return;
+        }
+        let scope = store.thread_computer_scope(thread_id).unwrap_or_else(|error| {
+            warn!(%thread_id, %error, "Desktop scope unavailable, pausing control");
+            ThreadComputerScope::Paused
+        });
+        self.inner.scopes.write().entry(thread_id.to_owned()).or_insert(scope);
+    }
+
+    pub(crate) fn validate_scope(&self, scope: &ThreadComputerScope) -> OllieResult<()> {
+        if matches!(scope, ThreadComputerScope::LockedApp { app_name } if app_name.trim().is_empty()) {
+            return Err(OllieError::InvalidInput("Select an application first".into()));
+        }
+        if !self.inner.window_lock_valid(scope) {
+            return Err(OllieError::InvalidInput(
+                "Window is no longer available. Select a window again.".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn set_thread_scope(
         &self,
         thread_id: &str,
         scope: ThreadComputerScope,
-    ) -> ThreadComputerScope {
-        {
-            let mut scopes = self.inner.scopes.write();
-            if matches!(scope, ThreadComputerScope::FullDesktop) {
-                scopes.remove(thread_id);
-            } else {
-                scopes.insert(thread_id.to_string(), scope.clone());
-            }
-        }
-
+    ) {
+        self.inner.scopes.write().insert(thread_id.to_owned(), scope.clone());
         if matches!(scope, ThreadComputerScope::Paused) {
-            let (released_holder, has_waiter) = {
-                let mut state = self.inner.lease_state.lock();
-                // Only clear the active holder immediately when no interactive tool call is
-                // currently executing; otherwise `finish_in_flight_call` defers release until the
-                // active OS call finishes so the next waiter cannot synthesize input concurrently.
-                let released = if state
-                    .holder
-                    .as_ref()
-                    .is_some_and(|h| h.thread_id == thread_id && h.in_flight_calls == 0)
-                {
-                    state.holder = None;
-                    true
-                } else {
-                    false
-                };
-                let queued = state.queue.iter().any(|w| w.thread_id == thread_id);
-                (released, queued)
-            };
-            if released_holder {
-                if let Err(err) = self.inner.manager.emergency_release_all() {
-                    warn!(error = %err, "failed to release desktop inputs when pausing thread");
-                }
-            }
-            if released_holder || has_waiter {
-                self.inner.lease_notify.notify_waiters();
-                self.inner.publish_control_status(false);
-            }
+            self.inner.release_paused_thread(thread_id);
         }
-
-        scope
     }
 
     pub(crate) fn remove_thread_scope(&self, thread_id: &str) {
@@ -1215,12 +1270,13 @@ impl OllieEngine {
         Ok(windows.into_iter().map(to_desktop_window_info).collect())
     }
 
-    /// Read the active in-memory Computer-Use scope for `thread_id` (defaults to `FullDesktop`).
+    /// Load the durable restriction even if no desktop tool was used this session.
     pub fn get_thread_computer_scope(&self, thread_id: &str) -> ThreadComputerScope {
-        self.computer.get_thread_scope(thread_id)
+        self.computer.restore_thread_scope(&self.store, thread_id);
+        self.computer.inner.thread_scope(thread_id)
     }
 
-    /// Update the in-memory Computer-Use scope for `thread_id` and emit
+    /// Update the persistent Computer-Use scope for `thread_id` and emit
     /// [`EngineEvent::ThreadComputerScopeChanged`] without altering CLI MCP signatures.
     pub fn set_thread_computer_scope(
         &self,
@@ -1233,12 +1289,22 @@ impl OllieEngine {
                 "thread_id cannot be empty".to_string(),
             ));
         }
-        let saved = self.computer.set_thread_scope(tid, scope);
+        self.computer.validate_scope(&scope)?;
+        {
+            // Keep durable and active policy in the same order for racing
+            // IPC requests. A failed write must never grant a wider scope.
+            let mut scopes = self.computer.inner.scopes.write();
+            self.store.save_thread_computer_scope(tid, &scope)?;
+            scopes.insert(tid.to_owned(), scope.clone());
+        }
+        if matches!(scope, ThreadComputerScope::Paused) {
+            self.computer.inner.release_paused_thread(tid);
+        }
         self.emit(EngineEvent::ThreadComputerScopeChanged {
             thread_id: tid.to_string(),
-            scope: saved.clone(),
+            scope: scope.clone(),
         });
-        Ok(saved)
+        Ok(scope)
     }
 
     /// Return the live exclusive lease and queue status for HUD pill / UI indicators.
@@ -1392,7 +1458,111 @@ mod tests {
             backend.clone(),
             Duration::from_millis(0),
         ));
+        // These coordinator-only tests use synthetic thread IDs without SQLite.
+        for id in ["thr_a", "thr_b", "thr_c", "thr_p", "thr_r"] {
+            coord.set_thread_scope(id, ThreadComputerScope::FullDesktop);
+        }
         (tmp, paths, backend, bridge, coord)
+    }
+
+    #[test]
+    fn stale_window_checks_cannot_restore_access_after_pause_or_target_switch() {
+        let (_tmp, _paths, _backend, _bridge, coord) = make_mock_coordinator();
+        let locked = ThreadComputerScope::LockedWindow {
+            window_id: 10,
+            pid: 1010,
+            app_name: "Safari".into(),
+            title: "Ollie Docs".into(),
+        };
+        for replacement in [
+            ThreadComputerScope::Paused,
+            ThreadComputerScope::LockedApp { app_name: "Notes".into() },
+        ] {
+            coord.set_thread_scope("thr_a", locked.clone());
+            let observed = coord.inner.thread_scope("thr_a");
+            assert_eq!(observed, locked);
+            // Deterministically interleave a scope change after the initial
+            // read. The old window still exists and passes OS validation.
+            coord.set_thread_scope("thr_a", replacement.clone());
+            assert!(coord.inner.window_lock_valid(&observed));
+            assert_eq!(
+                coord.inner.checked_window_scope("thr_a", observed.clone()),
+                ThreadComputerScope::Paused
+            );
+            assert!(coord.inner.lock_lease_for_scope("thr_a", &observed).is_err());
+            assert_eq!(coord.inner.thread_scope("thr_a"), replacement);
+            assert!(!coord.get_control_status().active);
+        }
+    }
+
+    #[tokio::test]
+    async fn scopes_survive_restart_and_window_locks_fail_closed_when_reused() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("scope.sqlite");
+        let backend = Arc::new(MockPlatformBackend::with_state(MockPlatformState {
+            windows: vec![sample_window(10, "Safari", "Docs")],
+            ..Default::default()
+        }));
+        let bridge = RecordingBridge::new();
+        let reopen = || OllieEngine::new_with_computer_backend(
+            OlliePaths::new(tmp.path()),
+            Arc::new(OllieStore::open(&db_path).unwrap()),
+            Arc::new(AgentRuntime::new()),
+            Arc::new(KeepAwakeController::new_simulated(KeepAwakeMode::Auto)),
+            bridge.clone(),
+            backend.clone(),
+        );
+        let locked_app = ThreadComputerScope::LockedApp { app_name: "Safari".into() };
+        let locked_window = ThreadComputerScope::LockedWindow {
+            window_id: 10,
+            pid: 1010,
+            app_name: "Safari".into(),
+            title: "Docs".into(),
+        };
+        let engine = reopen();
+        let app = engine.create_thread_with_scope(Default::default(), locked_app.clone()).unwrap();
+        let paused = engine.create_thread(Default::default()).unwrap();
+        engine.set_thread_computer_scope(&paused.thread_id, ThreadComputerScope::Paused).unwrap();
+        let window = engine.create_thread_with_scope(Default::default(), locked_window.clone()).unwrap();
+        assert_eq!(engine.get_thread_computer_scope(&window.thread_id), locked_window);
+        let child = engine.store.fork_thread(&app.thread_id, None).unwrap();
+        drop(engine);
+
+        let engine = reopen();
+        assert_eq!(engine.get_thread_computer_scope(&app.thread_id), locked_app);
+        assert_eq!(engine.get_thread_computer_scope(&child.thread_id), locked_app);
+        assert_eq!(engine.get_thread_computer_scope(&paused.thread_id), ThreadComputerScope::Paused);
+        assert_eq!(engine.get_thread_computer_scope(&window.thread_id), ThreadComputerScope::Paused);
+        assert_eq!(engine.get_thread_computer_scope("missing"), ThreadComputerScope::Paused);
+        assert!(engine.set_thread_computer_scope("missing", ThreadComputerScope::FullDesktop).is_err());
+        assert_eq!(engine.get_thread_computer_scope("missing"), ThreadComputerScope::Paused);
+
+        engine.set_thread_computer_scope(&window.thread_id, locked_window.clone()).unwrap();
+        let _turn = engine.computer.register_active_turn(
+            &window.thread_id, "turn", tmp.path(), CancellationToken::new(),
+        );
+        let provider = CoordinatorLeaseProvider {
+            inner: Arc::clone(&engine.computer.inner),
+            cwd: Some(tmp.path().to_owned()),
+        };
+        assert_eq!(provider.resolve_context().await.unwrap().scope, to_computer_scope(&locked_window));
+        backend.state.lock().windows[0].pid += 1;
+        assert_eq!(provider.resolve_context().await.unwrap().scope, ComputerScope::Paused);
+        assert!(provider.acquire_interactive("computer_click").await.is_err());
+        assert!(bridge.events.lock().iter().any(|ev| matches!(ev,
+            EngineEvent::ThreadComputerScopeChanged {thread_id, scope: ThreadComputerScope::Paused}
+                if thread_id == &window.thread_id
+        )));
+        let total = engine.store.list_threads(None, true).unwrap().len();
+        assert!(engine.create_thread_with_scope(Default::default(), locked_window.clone()).is_err());
+        assert_eq!(engine.store.list_threads(None, true).unwrap().len(), total);
+        backend.state.lock().windows[0].pid = 1010;
+        assert_eq!(engine.get_thread_computer_scope(&window.thread_id), ThreadComputerScope::Paused);
+        engine.set_thread_computer_scope(&window.thread_id, locked_window).unwrap();
+        backend.state.lock().windows.clear();
+        assert_eq!(engine.get_thread_computer_scope(&window.thread_id), ThreadComputerScope::Paused);
+        drop(_turn);
+        assert!(provider.resolve_context().await.is_err());
     }
 
     #[tokio::test]
@@ -1404,7 +1574,12 @@ mod tests {
         let agents = Arc::new(AgentRuntime::new());
         let keep_awake = Arc::new(KeepAwakeController::new_simulated(KeepAwakeMode::Auto));
         let bridge = RecordingBridge::new();
-        let engine = OllieEngine::new(paths, store, agents, keep_awake, bridge.clone());
+        let backend = Arc::new(MockPlatformBackend::with_state(MockPlatformState {
+            windows: vec![sample_window(10, "Safari", "Docs")],
+            ..Default::default()
+        }));
+        let engine = OllieEngine::new_with_computer_backend(paths, store, agents, keep_awake, bridge.clone(), backend);
+        let tid = engine.create_thread(Default::default()).unwrap().thread_id;
 
         let mut settings = engine.store.get_settings().unwrap();
         settings.browser_use.enabled = false;
@@ -1425,6 +1600,7 @@ mod tests {
         for scope in [
             ThreadComputerScope::LockedWindow {
                 window_id: 10,
+                pid: 1010,
                 app_name: "Safari".into(),
                 title: "Docs".into(),
             },
@@ -1435,10 +1611,10 @@ mod tests {
             ThreadComputerScope::FullDesktop,
         ] {
             let returned = engine
-                .set_thread_computer_scope("thr_demo", scope.clone())
+                .set_thread_computer_scope(&tid, scope.clone())
                 .unwrap();
             assert_eq!(returned, scope);
-            assert_eq!(engine.get_thread_computer_scope("thr_demo"), scope);
+            assert_eq!(engine.get_thread_computer_scope(&tid), scope);
 
             let servers_after = engine.resolve_turn_mcp_servers(AgentExecutionMode::Auto);
             assert_eq!(servers_after, servers_initial);
@@ -1806,9 +1982,10 @@ mod tests {
         // 6. emergency_stop_computer cancels an active scheduled turn & releases inputs
         let ws = tmp.path().join("active-thread-ws");
         std::fs::create_dir_all(&ws).unwrap();
-        let sched_lease = engine.scheduler.acquire("thr_live").await.unwrap();
+        let tid = engine.create_thread(Default::default()).unwrap().thread_id;
+        let sched_lease = engine.scheduler.acquire(&tid).await.unwrap();
         let _turn_guard = engine.computer.register_active_turn(
-            "thr_live",
+            &tid,
             "turn_live",
             &ws,
             sched_lease.cancel.clone(),
@@ -1827,11 +2004,11 @@ mod tests {
         assert!(engine.get_computer_control_status().active);
         assert_eq!(
             engine.get_computer_control_status().thread_id.as_deref(),
-            Some("thr_live")
+            Some(tid.as_str())
         );
 
         let stopped = engine.emergency_stop_computer();
-        assert_eq!(stopped, vec!["thr_live".to_string()]);
+        assert_eq!(stopped, vec![tid.clone()]);
         assert!(
             sched_lease.cancel.is_cancelled(),
             "emergency_stop_computer must cancel the scheduler lease of the controlling turn"

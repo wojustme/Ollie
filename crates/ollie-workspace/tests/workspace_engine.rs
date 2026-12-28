@@ -1,9 +1,9 @@
-use ollie_core::{DiffFileStatus, WorktreePolicy};
+use ollie_core::{DiffFileStatus, LandingPreview, LandingRequest, WorktreePolicy};
 use ollie_workspace::{
     capture_snapshot, compute_diff, current_branch, current_head_sha, delete_thread_snapshots,
-    detect_default_branch, git_version, is_git_repo, land_worktree, revert_to_snapshot, run_git,
-    run_git_allow_failure, snapshot_ref_name, SnapshotPhase, WorkspaceError, WorktreeEngine,
-    MAX_PATCH_LINE_BYTES,
+    detect_default_branch, git_version, is_git_repo, landing_file_patch, preview_land_worktree,
+    revert_to_snapshot, run_git, run_git_allow_failure, snapshot_ref_name, SnapshotPhase,
+    WorkspaceError, WorktreeEngine, MAX_PATCH_LINE_BYTES,
 };
 use std::path::Path;
 use tempfile::TempDir;
@@ -187,7 +187,16 @@ async fn worktree_lifecycle_isolation_idempotency_cleanup_and_gc() {
     assert!(!ws2.workspace_path.exists());
     assert!(ws1.workspace_path.exists());
 
-    // Explicitly remove ws1 and verify both directory and `ollie/*` branch are cleaned up.
+    // Even an explicit cleanup must not discard the untracked marker.
+    assert!(
+        WorktreeEngine::remove_thread_worktree(repo.path(), &ws1.workspace_path, ws1.branch.as_deref())
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "persisted");
+    std::fs::remove_file(&marker).unwrap();
+
+    // Explicitly remove a clean ws1 and verify the directory and branch are cleaned up.
     WorktreeEngine::remove_thread_worktree(repo.path(), &ws1.workspace_path, ws1.branch.as_deref())
         .await
         .unwrap();
@@ -529,6 +538,144 @@ async fn revert_to_snapshot_restores_deleted_files_and_removes_added_files() {
     );
     assert!(repo.path().join(".git").exists());
     assert_eq!(current_head_sha(repo.path()).await.unwrap(), head_before);
+}
+
+fn approve(preview: &LandingPreview, message: Option<&str>) -> LandingRequest {
+    LandingRequest {
+        target_branch: preview.target_branch.clone(),
+        revision: preview.revision.clone(),
+        selected_paths: preview.diff.files.iter().map(|f| f.path.clone()).collect(),
+        commit_message: message.map(str::to_owned),
+    }
+}
+
+async fn land_worktree(
+    repo: &Path,
+    wt: &Path,
+    thread: &str,
+    branch: Option<&str>,
+    message: Option<&str>,
+) -> ollie_workspace::WorkspaceResult<ollie_core::LandWorktreeResult> {
+    let preview = preview_land_worktree(repo, wt, thread, branch.unwrap_or("main")).await?;
+    ollie_workspace::land_worktree(repo, wt, thread, &approve(&preview, message)).await
+}
+
+#[tokio::test]
+async fn landing_preview_rejects_stale_edits_and_can_land_only_selected_files() {
+    let dir = TempDir::new().unwrap();
+    let base = TempDir::new().unwrap();
+    let repo = dir.path();
+    init_test_repo(repo).await;
+    commit_file(repo, "old.txt", "base\n", "initial").await;
+    let ws = WorktreeEngine::ensure_thread_worktree(
+        repo,
+        base.path(),
+        "proj",
+        "pick",
+        WorktreePolicy::IsolatedWorktree,
+        Some("main"),
+    )
+    .await
+    .unwrap();
+    let wt = ws.workspace_path.as_path();
+    let head = commit_file(wt, "keep.txt", "other commit\n", "already committed").await;
+    run_git(wt, &["mv", "old.txt", "new [x].txt"])
+        .await
+        .unwrap();
+    tokio::fs::write(wt.join("pending.txt"), "pending\n")
+        .await
+        .unwrap();
+    let target = commit_file(repo, "upstream.txt", "upstream\n", "advance").await;
+    let index = run_git(wt, &["write-tree"]).await.unwrap().stdout;
+    let preview = preview_land_worktree(repo, wt, "pick", "main")
+        .await
+        .unwrap();
+    assert_eq!(preview.diff.files.len(), 3);
+    assert!(preview.has_uncommitted);
+    assert_eq!(preview.diff.base_ref, target);
+    assert!(preview.diff.files.iter().all(|f| f.path != "upstream.txt"));
+    let patch = landing_file_patch(
+        repo,
+        "pick",
+        &target,
+        &preview.diff.head_ref,
+        "pending.txt",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(patch.contains("+pending"));
+    assert_eq!(run_git(wt, &["write-tree"]).await.unwrap().stdout, index);
+    let pending_key = |p: &LandingPreview| {
+        p.diff
+            .files
+            .iter()
+            .find(|f| f.path == "pending.txt")
+            .unwrap()
+            .review_key
+            .clone()
+            .unwrap()
+    };
+    tokio::fs::write(wt.join("pending.txt"), "changed\n")
+        .await
+        .unwrap();
+    assert!(
+        ollie_workspace::land_worktree(repo, wt, "pick", &approve(&preview, None))
+            .await
+            .is_err()
+    );
+    let changed = preview_land_worktree(repo, wt, "pick", "main")
+        .await
+        .unwrap();
+    assert_ne!(pending_key(&changed), pending_key(&preview));
+    assert_eq!(current_head_sha(repo).await.unwrap().unwrap(), target);
+    let target = commit_file(repo, "upstream.txt", "new upstream\n", "advance again").await;
+    assert!(
+        ollie_workspace::land_worktree(repo, wt, "pick", &approve(&changed, None))
+            .await
+            .is_err()
+    );
+    let refreshed = preview_land_worktree(repo, wt, "pick", "main")
+        .await
+        .unwrap();
+    let mut selected = approve(&refreshed, Some("Selected files"));
+    selected.selected_paths = vec!["unknown".into()];
+    assert!(ollie_workspace::land_worktree(repo, wt, "pick", &selected)
+        .await
+        .is_err());
+    selected.selected_paths = vec!["new [x].txt".into(), "pending.txt".into()];
+    let result = ollie_workspace::land_worktree(repo, wt, "pick", &selected)
+        .await
+        .unwrap();
+    assert_eq!(result.files_changed, 2);
+    assert_eq!(
+        run_git(repo, &["log", "-1", "--format=%P"])
+            .await
+            .unwrap()
+            .stdout
+            .trim(),
+        target
+    );
+    assert!(repo.join("new [x].txt").exists());
+    assert!(!repo.join("old.txt").exists());
+    assert!(!repo.join("keep.txt").exists());
+    assert_eq!(
+        tokio::fs::read_to_string(repo.join("pending.txt"))
+            .await
+            .unwrap(),
+        "changed\n"
+    );
+    assert_eq!(current_head_sha(wt).await.unwrap().unwrap(), head);
+    assert_eq!(run_git(wt, &["write-tree"]).await.unwrap().stdout, index);
+    let remaining = preview_land_worktree(repo, wt, "pick", "main")
+        .await
+        .unwrap();
+    assert_eq!(remaining.diff.files.len(), 1);
+    assert_eq!(remaining.diff.files[0].path, "keep.txt");
+    ollie_workspace::land_worktree(repo, wt, "pick", &approve(&remaining, None))
+        .await
+        .unwrap();
+    assert!(repo.join("keep.txt").exists());
 }
 
 #[tokio::test]
@@ -1580,4 +1727,261 @@ async fn snapshot_benchmark() {
         samples.sort();
         eprintln!("{key} median {:?}", samples[3]);
     }
+}
+
+#[tokio::test]
+async fn exported_patch_restores_binary_and_unmerged_work_without_touching_index() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    commit_file(root, ".gitignore", "local-only\n", "base").await;
+    run_git(root, &["switch", "-c", "feature"]).await.unwrap();
+    commit_file(root, "source", "committed\n", "feature change").await;
+    run_git(root, &["switch", "main"]).await.unwrap();
+    commit_file(root, "independent", "on target\n", "target change").await;
+    run_git(root, &["switch", "feature"]).await.unwrap();
+    std::fs::write(root.join("source"), "staged\n").unwrap();
+    run_git(root, &["add", "source"]).await.unwrap();
+    std::fs::write(root.join("source"), "final\n").unwrap();
+    std::fs::write(root.join("new file.bin"), [0, 255, 0, 64]).unwrap();
+    std::fs::write(root.join("local-only"), "private").unwrap();
+
+    let patch = tempfile::NamedTempFile::new().unwrap();
+    ollie_workspace::git::write_worktree_patch(root, "main", patch.reopen().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        run_git(root, &["show", ":source"]).await.unwrap().stdout,
+        "staged\n"
+    );
+    let restored = TempDir::new().unwrap();
+    run_git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            restored.path().to_str().unwrap(),
+            "main",
+        ],
+    )
+    .await
+    .unwrap();
+    run_git(restored.path(), &["apply", patch.path().to_str().unwrap()])
+        .await
+        .unwrap();
+    let read = |name| std::fs::read(restored.path().join(name)).unwrap();
+    assert_eq!(read("source"), b"final\n");
+    assert_eq!(read("new file.bin"), [0, 255, 0, 64]);
+    assert_eq!(read("independent"), b"on target\n");
+    assert!(!restored.path().join("local-only").exists());
+}
+
+#[tokio::test]
+async fn landing_all_preserves_an_intermediate_staged_version() {
+    let dir = TempDir::new().unwrap();
+    let base = TempDir::new().unwrap();
+    let repo = dir.path();
+    init_test_repo(repo).await;
+    let original = commit_file(repo, "file", "base\n", "initial").await;
+    let ws = WorktreeEngine::ensure_thread_worktree(
+        repo,
+        base.path(),
+        "proj",
+        "staging",
+        WorktreePolicy::IsolatedWorktree,
+        Some("main"),
+    )
+    .await
+    .unwrap();
+    let wt = ws.workspace_path.as_path();
+    tokio::fs::write(wt.join("file"), "index only\n")
+        .await
+        .unwrap();
+    run_git(wt, &["add", "file"]).await.unwrap();
+    tokio::fs::write(wt.join("file"), "disk\n").await.unwrap();
+    let preview = preview_land_worktree(repo, wt, "staging", "main")
+        .await
+        .unwrap();
+    assert!(preview.preserve_source);
+    ollie_workspace::land_worktree(repo, wt, "staging", &approve(&preview, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        run_git(wt, &["show", ":file"]).await.unwrap().stdout,
+        "index only\n"
+    );
+    assert_eq!(current_head_sha(wt).await.unwrap().unwrap(), original);
+    assert_eq!(
+        tokio::fs::read_to_string(repo.join("file")).await.unwrap(),
+        "disk\n"
+    );
+}
+
+#[tokio::test]
+async fn deletion_protects_staged_ignored_unmerged_and_retained_worktrees() {
+    let repo = TempDir::new().unwrap();
+    let base = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    commit_file(root, ".gitignore", "local.ini\n", "init").await;
+    let ws = WorktreeEngine::ensure_thread_worktree(
+        root,
+        base.path(),
+        "project",
+        "thread",
+        WorktreePolicy::IsolatedWorktree,
+        Some("main"),
+    )
+    .await
+    .unwrap();
+    let path = ws.workspace_path.as_path();
+    let branch = ws.branch.as_deref().unwrap();
+    let check = || WorktreeEngine::inspect_thread_worktree(root, path, branch, Some("main"));
+    let remove = || WorktreeEngine::remove_thread_worktree(root, path, Some(branch));
+    assert!(!check().await.unwrap().dirty);
+    run_git(root, &["worktree", "lock", path.to_str().unwrap()])
+        .await
+        .unwrap();
+    assert!(check().await.is_err());
+    run_git(root, &["worktree", "unlock", path.to_str().unwrap()])
+        .await
+        .unwrap();
+    std::fs::write(path.join("local.ini"), "settings").unwrap();
+    assert!(check().await.unwrap().dirty);
+    assert!(remove().await.is_err());
+    std::fs::remove_file(path.join("local.ini")).unwrap();
+    std::fs::write(path.join("draft.txt"), "one").unwrap();
+    run_git(path, &["add", "draft.txt"]).await.unwrap();
+    assert!(check().await.unwrap().dirty);
+    assert!(remove().await.is_err());
+    run_git(path, &["commit", "-m", "unmerged"]).await.unwrap();
+    assert!(check().await.unwrap().unmerged);
+    assert!(remove().await.is_err());
+    let gc = || WorktreeEngine::gc_orphaned_worktrees(root, &[]);
+    assert!(gc().await.unwrap().removed_worktrees.is_empty());
+    run_git(root, &["merge", "--ff-only", branch])
+        .await
+        .unwrap();
+    assert!(!check().await.unwrap().unmerged);
+    WorktreeEngine::retain_thread_worktree(base.path(), "project", "thread").unwrap();
+    run_git(root, &["branch", "ollie/orphan"]).await.unwrap();
+    let report = gc().await.unwrap();
+    assert!(report.removed_worktrees.is_empty());
+    assert!(report.deleted_branches.is_empty());
+    assert!(remove().await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(path.join("draft.txt")).unwrap(),
+        "one"
+    );
+    assert!(
+        WorktreeEngine::inspect_thread_worktree(root, path, branch, Some("missing"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn deletion_and_gc_keep_edits_hidden_by_git_index_flags() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    let base = TempDir::new().unwrap();
+    init_test_repo(root).await;
+    commit_file(root, "settings", "initial\n", "base").await;
+    for (id, flag) in [("assume", "--assume-unchanged"), ("skip", "--skip-worktree")] {
+        let ws = WorktreeEngine::ensure_thread_worktree(
+            root,
+            base.path(),
+            "project",
+            id,
+            WorktreePolicy::IsolatedWorktree,
+            Some("main"),
+        )
+        .await
+        .unwrap();
+        let wt = ws.workspace_path.as_path();
+        let branch = ws.branch.as_deref().unwrap();
+        run_git(wt, &["update-index", flag, "settings"]).await.unwrap();
+        std::fs::write(wt.join("settings"), "private edit\n").unwrap();
+        assert!(WorktreeEngine::inspect_thread_worktree(root, wt, branch, Some("main"))
+            .await
+            .is_err());
+        assert!(WorktreeEngine::remove_thread_worktree(root, wt, Some(branch))
+            .await
+            .is_err());
+        let report = WorktreeEngine::gc_orphaned_worktrees(root, &[]).await.unwrap();
+        assert!(report.removed_worktrees.is_empty());
+        assert_eq!(std::fs::read_to_string(wt.join("settings")).unwrap(), "private edit\n");
+    }
+}
+
+#[tokio::test]
+async fn cleanup_rechecks_the_project_branch_even_when_main_exists() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    let base = TempDir::new().unwrap();
+    init_test_repo(root).await;
+    commit_file(root, "file", "base\n", "base").await;
+    run_git(root, &["switch", "-c", "develop"]).await.unwrap();
+    commit_file(root, "file", "new\n", "develop only").await;
+    let ws = WorktreeEngine::ensure_thread_worktree(
+        root,
+        base.path(),
+        "project",
+        "branch",
+        WorktreePolicy::IsolatedWorktree,
+        Some("develop"),
+    )
+    .await
+    .unwrap();
+    let wt = ws.workspace_path.as_path();
+    let branch = ws.branch.as_deref().unwrap();
+    let check = |target| WorktreeEngine::inspect_thread_worktree(root, wt, branch, Some(target));
+    assert!(check("main").await.unwrap().unmerged);
+    assert!(!check("develop").await.unwrap().unmerged);
+    WorktreeEngine::remove_thread_worktree_against(root, wt, Some(branch), Some("develop"))
+        .await
+        .unwrap();
+    assert!(!wt.exists());
+}
+
+#[tokio::test]
+async fn landing_and_export_include_gitlinks_despite_ignore_submodules_config() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    let base = TempDir::new().unwrap();
+    init_test_repo(root).await;
+    commit_file(root, "file", "base\n", "base").await;
+    let ws = WorktreeEngine::ensure_thread_worktree(
+        root,
+        base.path(),
+        "project",
+        "gitlink",
+        WorktreePolicy::IsolatedWorktree,
+        Some("main"),
+    )
+    .await
+    .unwrap();
+    let wt = ws.workspace_path.as_path();
+    let nested = wt.join("vendor");
+    std::fs::create_dir(&nested).unwrap();
+    init_test_repo(&nested).await;
+    let oid = commit_file(&nested, "lib", "vendor\n", "library").await;
+    run_git(wt, &["update-index", "--add", "--cacheinfo", "160000", &oid, "vendor"])
+        .await
+        .unwrap();
+    commit_file(wt, "file", "changed\n", "new library and plain file").await;
+    run_git(root, &["config", "diff.ignoreSubmodules", "all"]).await.unwrap();
+    let preview = preview_land_worktree(root, wt, "gitlink", "main").await.unwrap();
+    assert_eq!(preview.diff.files.len(), 2);
+    let patch = tempfile::NamedTempFile::new().unwrap();
+    ollie_workspace::git::write_worktree_patch(wt, "main", patch.reopen().unwrap())
+        .await
+        .unwrap();
+    assert!(std::fs::read_to_string(patch.path()).unwrap().contains(&oid));
+    let mut request = approve(&preview, None);
+    request.selected_paths = vec!["file".into()];
+    ollie_workspace::land_worktree(root, wt, "gitlink", &request).await.unwrap();
+    assert!(run_git(root, &["ls-tree", "HEAD", "vendor"]).await.unwrap().stdout.is_empty());
+    assert_eq!(std::fs::read_to_string(root.join("file")).unwrap(), "changed\n");
 }

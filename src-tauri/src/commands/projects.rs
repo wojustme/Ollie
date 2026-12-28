@@ -5,7 +5,7 @@ use crate::engine::OllieEngine;
 use ollie_core::{
     CreateProjectInput, ProjectRecord, SshBinding, SshProbe, SshTarget, UpdateProjectInput,
 };
-use ollie_engine::RemoteDirectories;
+use ollie_engine::{DeletionEntry, RemoteDirectories};
 use std::sync::Arc;
 use tauri::State;
 
@@ -26,12 +26,26 @@ pub fn update_project(
 }
 
 #[tauri::command]
+pub async fn preview_deletion(
+    engine: State<'_, Arc<OllieEngine>>,
+    project_id: Option<String>,
+    thread_id: Option<String>,
+) -> Result<Vec<DeletionEntry>, String> {
+    engine
+        .preview_deletion(project_id.as_deref(), thread_id.as_deref())
+        .await
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
 pub async fn delete_project(
     engine: State<'_, Arc<OllieEngine>>,
     project_id: String,
+    keep_workspaces: bool,
+    expected_thread_ids: Vec<String>,
 ) -> Result<(), String> {
     engine
-        .delete_project(&project_id)
+        .delete_project_checked(&project_id, keep_workspaces, Some(&expected_thread_ids))
         .await
         .map_err(err_to_string)
 }
@@ -75,6 +89,14 @@ pub async fn list_remote_dirs(
 #[tauri::command]
 pub fn ssh_status(engine: State<'_, Arc<OllieEngine>>, ssh: SshBinding) -> bool {
     engine.ssh_status(&ssh)
+}
+
+#[tauri::command]
+pub fn ssh_agents(
+    engine: State<'_, Arc<OllieEngine>>,
+    ssh: SshBinding,
+) -> Vec<ollie_core::AgentDoctorItem> {
+    engine.ssh_agents(&ssh)
 }
 
 #[tauri::command]

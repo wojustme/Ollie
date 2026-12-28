@@ -26,8 +26,11 @@ interface ComputerScopePillProps {
 export const ComputerScopePill: React.FC<ComputerScopePillProps> = React.memo(
   ({ threadId }) => {
     const { t } = useI18n();
-    const scope = useStoreSelector(
-      (s) => s.threadComputerScopes[threadId] ?? DEFAULT_THREAD_COMPUTER_SCOPE
+    const savedScope = useStoreSelector((s) => s.threadComputerScopes[threadId]);
+    const scope = savedScope ?? DEFAULT_THREAD_COMPUTER_SCOPE;
+    const loadingScope = !savedScope && !isDraftThreadId(threadId);
+    const materializing = useStoreSelector((s) =>
+      isDraftThreadId(threadId) && Boolean(s.preparingThreads[threadId])
     );
     const controlStatus = useStoreSelector((s) => s.computerControlStatus);
 
@@ -36,6 +39,8 @@ export const ComputerScopePill: React.FC<ComputerScopePillProps> = React.memo(
     const [loadingWindows, setLoadingWindows] = useState(false);
     const [windowsError, setWindowsError] = useState<string | null>(null);
     const [stopping, setStopping] = useState(false);
+    const [saving, setSaving] = useState(false);
+    const [failedLookup, setFailedLookup] = useState<string | null>(null);
 
     const rootRef = useRef<HTMLDivElement>(null);
     const buttonRef = useRef<HTMLButtonElement>(null);
@@ -47,10 +52,12 @@ export const ComputerScopePill: React.FC<ComputerScopePillProps> = React.memo(
     );
 
     // Fetch saved scope when mounting/switching to a real persisted thread
-    useEffect(() => {
+    const lookupScope = useCallback(async () => {
       if (!threadId || isDraftThreadId(threadId)) return;
-      void storeActions.fetchThreadComputerScope(threadId);
+      setFailedLookup(null);
+      if (!(await storeActions.fetchThreadComputerScope(threadId))) setFailedLookup(threadId);
     }, [threadId]);
+    useEffect(() => { void lookupScope(); }, [lookupScope]);
 
     const refreshWindows = useCallback(async () => {
       const seq = ++fetchSeqRef.current;
@@ -107,8 +114,17 @@ export const ComputerScopePill: React.FC<ComputerScopePillProps> = React.memo(
     }, [open, dismiss]);
 
     const handleSelectScope = async (next: ThreadComputerScope) => {
-      await storeActions.setThreadComputerScope(threadId, next);
-      setOpen(false);
+      if (saving || materializing) return;
+      setSaving(true);
+      try {
+        if (await storeActions.setThreadComputerScope(threadId, next)) {
+          setOpen(false);
+        } else {
+          void refreshWindows();
+        }
+      } finally {
+        setSaving(false);
+      }
     };
 
     const handleEmergencyStop = async (ev: React.MouseEvent) => {
@@ -137,6 +153,7 @@ export const ComputerScopePill: React.FC<ComputerScopePillProps> = React.memo(
     }, [windows]);
 
     const pillLabel = useMemo(() => {
+      if (loadingScope) return t(failedLookup === threadId ? "computerScopeRetry" : "computerScopeChecking");
       if (isControllingThisThread) {
         const target =
           controlStatus?.targetApp ||
@@ -154,7 +171,7 @@ export const ComputerScopePill: React.FC<ComputerScopePillProps> = React.memo(
         default:
           return t("computerScopeFullDesktop");
       }
-    }, [isControllingThisThread, controlStatus, scope, t]);
+    }, [isControllingThisThread, controlStatus, scope, t, loadingScope, failedLookup, threadId]);
 
     const pillTitle = useMemo(() => {
       if (isControllingThisThread && controlStatus?.targetWindowTitle) {
@@ -196,7 +213,8 @@ export const ComputerScopePill: React.FC<ComputerScopePillProps> = React.memo(
             aria-haspopup="dialog"
             aria-expanded={open}
             aria-controls={open ? popoverId : undefined}
-            onClick={() => setOpen((v) => !v)}
+            disabled={(loadingScope && failedLookup !== threadId) || saving || materializing}
+            onClick={() => loadingScope ? void lookupScope() : setOpen((v) => !v)}
           >
             <span className="computer-scope-icon" aria-hidden="true">
               {pillIcon}
@@ -322,7 +340,7 @@ export const ComputerScopePill: React.FC<ComputerScopePillProps> = React.memo(
                 visibleWindows.map((win) => {
                   const isWindowLocked =
                     scope.mode === "locked_window" &&
-                    scope.windowId === win.windowId;
+                    scope.windowId === win.windowId && scope.pid === win.pid;
                   const isAppLocked =
                     scope.mode === "locked_app" &&
                     scope.appName.toLowerCase() === win.appName.toLowerCase();
@@ -340,6 +358,7 @@ export const ComputerScopePill: React.FC<ComputerScopePillProps> = React.memo(
                           void handleSelectScope({
                             mode: "locked_window",
                             windowId: win.windowId,
+                            pid: win.pid,
                             appName: win.appName,
                             title: win.title,
                           })

@@ -116,6 +116,9 @@ pub struct SshProxy {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct SshBinding {
+    /// Only explicit project grants. The host environment never crosses SSH.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<SshMcpServer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<SshProxy>,
     pub target: SshTarget,
@@ -126,6 +129,9 @@ pub struct SshBinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshProbe {
+    /// Installed builtins reported by the verified helper, never the desktop Doctor.
+    #[serde(default)]
+    pub agents: Vec<AgentDoctorItem>,
     pub target: SshTarget,
     pub identity: String,
     pub address: String,
@@ -185,6 +191,8 @@ pub struct UpdateProjectInput {
     pub project_id: String,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
     pub ssh_proxy: Option<Option<SshProxy>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_mcp_servers: Option<Vec<SshMcpServer>>,
     pub name: Option<String>,
     pub default_agent_id: Option<String>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
@@ -593,6 +601,9 @@ pub enum DiffFileStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffFileEntry {
+    /// Git modes, before/after blob IDs and status, used for revision-aware review marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_key: Option<String>,
     pub path: String,
     pub old_path: Option<String>,
     pub status: DiffFileStatus,
@@ -611,6 +622,25 @@ pub struct WorktreeDiffResponse {
     pub raw_diff: String,
     pub total_additions: u32,
     pub total_deletions: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandingPreview {
+    pub target_branch: String,
+    pub revision: String,
+    pub has_uncommitted: bool,
+    pub preserve_source: bool,
+    pub diff: WorktreeDiffResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandingRequest {
+    pub target_branch: String,
+    pub revision: String,
+    pub selected_paths: Vec<String>,
+    pub commit_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -699,6 +729,21 @@ impl Default for ComputerUseSettings {
     }
 }
 
+/// Metadata-only view of a desktop tool call saved in conversation history.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerActivity {
+    pub cursor: (i64, i64),
+    pub thread_id: String,
+    pub title: String,
+    pub turn_seq: i64,
+    pub agent_id: String,
+    pub tool_name: String,
+    pub turn_status: TurnStatus,
+    pub status: ToolCallStatus,
+    pub started_at: String,
+}
+
 /// Physical/logical display descriptor returned by Computer-Use diagnostics and tools.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -749,7 +794,7 @@ pub struct ComputerDoctorStatus {
     pub error: Option<String>,
 }
 
-/// Per-thread dynamic Computer-Use target scope kept in host memory.
+/// Per-thread Computer-Use target. Window handles are valid only in this process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ThreadComputerScope {
@@ -758,6 +803,7 @@ pub enum ThreadComputerScope {
     #[serde(rename_all = "camelCase")]
     LockedWindow {
         window_id: u32,
+        pid: u32,
         app_name: String,
         title: String,
     },
@@ -833,6 +879,50 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+/// An exact, user-approved command for execution on a specific SSH project.
+/// No environment, local executable paths or implicit built-in servers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SshMcpServer {
+    pub id: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+impl SshMcpServer {
+    pub fn portable(&self) -> bool {
+        let id = self.id.to_ascii_lowercase();
+        !matches!(id.as_str(), "ollie_browser" | "ollie_computer")
+            && !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            && self
+                .command
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && self.command.len() <= 128
+            && self
+                .command
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+            && self.args.len() <= 64
+            && self
+                .args
+                .iter()
+                .all(|a| a.len() <= 4096 && !a.chars().any(char::is_control))
+    }
+
+    pub fn matches(&self, server: &McpServerConfig) -> bool {
+        server.enabled
+            && self.id == server.id
+            && self.command == server.command
+            && self.args == server.args
+    }
 }
 
 /// Diagnostic status for local browser discovery and managed CDP runtime.
@@ -1055,7 +1145,12 @@ pub struct ContextCheckpoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineEvent {
-    SshStatusChanged { identity: String, connected: bool },
+    SshStatusChanged {
+        identity: String,
+        connected: bool,
+        #[serde(default)]
+        agents: Vec<AgentDoctorItem>,
+    },
     #[serde(rename_all = "camelCase")]
     ProjectUpdated { project: ProjectRecord },
     #[serde(rename_all = "camelCase")]
@@ -1666,6 +1761,7 @@ fn thread_computer_scope_control_status_and_events_ipc_contract() {
 
     let locked_window = ThreadComputerScope::LockedWindow {
         window_id: 77,
+        pid: 1234,
         app_name: "Figma".into(),
         title: "Design System".into(),
     };
@@ -1675,6 +1771,7 @@ fn thread_computer_scope_control_status_and_events_ipc_contract() {
         serde_json::json!({
             "mode": "locked_window",
             "windowId": 77,
+            "pid": 1234,
             "appName": "Figma",
             "title": "Design System",
         })
@@ -1778,6 +1875,7 @@ fn thread_computer_scope_control_status_and_events_ipc_contract() {
             "scope": {
                 "mode": "locked_window",
                 "windowId": 77,
+                "pid": 1234,
                 "appName": "Figma",
                 "title": "Design System",
             },

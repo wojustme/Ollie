@@ -275,3 +275,98 @@ pub async fn diff(
         other => Ok(other?),
     }
 }
+
+/// Keep endpoint-side locks across all Git steps of a mutation, even if the
+/// desktop drops its connection and immediately opens another channel.
+pub async fn operate(
+    workspace: Workspace,
+    action: ollie_remote::WorktreeAction,
+) -> Result<ollie_remote::WorktreeReply> {
+    use ollie_remote::{WorktreeAction as Action, WorktreeReply as Reply};
+    use ollie_workspace::snapshot::{fork_snapshot_worktree, revert_to_snapshot_checked};
+
+    let _lease = match &action {
+        Action::PreviewLanding { .. } | Action::LandingPatch { .. } => None,
+        _ => Some(lock_workspace(&workspace)?),
+    };
+    let worktree = bound(&workspace).await?;
+    let repo = repository(&workspace.repo_root).await?;
+    let thread = &workspace.thread_id;
+    Ok(match action {
+        Action::Revert {
+            turn_seq,
+            latest_writer,
+            latest_phase,
+        } => {
+            check_seq(latest_writer)?;
+            if turn_seq < 0 || turn_seq > latest_writer {
+                return Err("Invalid remote revert point".into());
+            }
+            let phase = if turn_seq == 0 {
+                SnapshotPhase::Pre
+            } else {
+                SnapshotPhase::Post
+            };
+            let target = snapshot_ref_name(thread, turn_seq.max(1), phase);
+            let current = snapshot_ref_name(thread, latest_writer, latest_phase);
+            revert_to_snapshot_checked(&worktree, &target, Some(&current)).await?;
+            Reply::Reverted { turn_seq }
+        }
+        Action::Fork {
+            child_id,
+            writer_seq,
+        } => {
+            check_seq(writer_seq)?;
+            valid_id(&child_id)?;
+            let mut child = Workspace {
+                thread_id: child_id.clone(),
+                worktree_path: None,
+                ..workspace.clone()
+            };
+            let _child_lease = lock_workspace(&child)?;
+            let prepared = fork_snapshot_worktree(
+                &repo,
+                &private_dir("worktrees")?,
+                &workspace.project_id,
+                thread,
+                &child_id,
+                writer_seq,
+            )
+            .await?;
+            child.worktree_path = Some(path_text(&prepared.workspace_path)?);
+            Reply::Forked {
+                child_id,
+                worktree_path: path_text(&bound(&child).await?)?,
+            }
+        }
+        Action::PreviewLanding { target_branch } => Reply::Preview(
+            ollie_workspace::preview_land_worktree(&repo, &worktree, thread, &target_branch)
+                .await?,
+        ),
+        Action::LandingPatch {
+            base_ref,
+            head_ref,
+            path,
+            old_path,
+        } => Reply::Patch(
+            ollie_workspace::landing_file_patch(
+                &repo,
+                thread,
+                &base_ref,
+                &head_ref,
+                &path,
+                old_path.as_deref(),
+            )
+            .await?,
+        ),
+        Action::Land(request) => {
+            // A second project or desktop can point at the same destination.
+            // The directory lock covers all helpers targeting this repository.
+            let destination = File::open(&repo)?;
+            destination
+                .try_lock()
+                .map_err(|_| "Another operation is using the destination repository")?;
+            Reply::Landed(ollie_workspace::land_worktree(&repo, &worktree, thread, &request).await?)
+        }
+    })
+}

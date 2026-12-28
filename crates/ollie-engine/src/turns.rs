@@ -16,7 +16,8 @@ pub(super) enum TurnRole {
     },
     // Keep the isolated working directory alive until the CLI exits.
     Reviewer {
-        _workspace: tempfile::TempDir,
+        _workspace: Option<tempfile::TempDir>,
+        remote: Option<Box<remote::RemoteTurn>>,
     },
 }
 
@@ -78,15 +79,12 @@ impl OllieEngine {
 
         let ssh = project.as_ref().and_then(|p| p.ssh.as_ref());
         if let Some(ssh) = ssh {
-            remote::check_agent(Some(&agent_id))?;
-            if input.auto_review
-                || !input.attachments.is_empty()
-                || input
-                    .execution_mode
-                    .is_some_and(|m| m > AgentExecutionMode::Supervised)
+            self.check_ssh_agent(ssh, Some(&agent_id))?;
+            if input.execution_mode.unwrap_or(thread.execution_mode)
+                > AgentExecutionMode::Supervised
             {
                 return Err(OllieError::PermissionDenied(
-                    "SSH supports text-only Codex in Plan or Supervised mode".into(),
+                    "SSH supports Plan or Supervised mode only".into(),
                 ));
             }
             self.ensure_ssh_writable(ssh, &thread.thread_id).await?;
@@ -97,7 +95,11 @@ impl OllieEngine {
         }
 
         let reviewer = if input.auto_review {
-            Some(peer(&agent_id)?)
+            let peer = peer(&agent_id)?;
+            if let Some(ssh) = ssh {
+                self.check_ssh_agent(ssh, Some(peer))?;
+            }
+            Some(peer)
         } else {
             None
         };
@@ -127,14 +129,16 @@ impl OllieEngine {
             self.store.next_turn_seq(&thread.thread_id)?
         };
         let mut remote = None;
+        let mut remote_pre = None;
         let (workspace_dir, wt_path_update, wt_branch_update) =
             if let (Some(ssh), Some(proj)) = (ssh, project.as_ref()) {
-                let run = self
+                let (run, prepared) = self
                     .prepare_remote(ssh, proj, &thread, seq, &lease.cancel)
                     .await?;
-                lease.lock_remote(&ssh.identity, &run.prepared.worktree_path)?;
-                let path = run.prepared.worktree_path.clone();
-                let branch = run.prepared.worktree_branch.clone();
+                lease.lock_remote(&ssh.identity, &prepared.worktree_path)?;
+                let path = prepared.worktree_path;
+                let branch = prepared.worktree_branch;
+                remote_pre = Some(prepared.pre_snapshot_ref);
                 remote = Some(Box::new(run));
                 (PathBuf::from(&path), Some(Some(path)), Some(Some(branch)))
             } else if let Some(ref proj) = project {
@@ -183,8 +187,8 @@ impl OllieEngine {
         // A known Git workspace must remain recoverable before we let a CLI edit it.
         // Standalone (project-less) direct chats do not track Git snapshots.
         let capture_snapshots = project.is_some();
-        let pre_snapshot_ref = if let Some(run) = &remote {
-            Some(run.prepared.pre_snapshot_ref.clone())
+        let pre_snapshot_ref = if remote.is_some() {
+            remote_pre
         } else if let Some(ref proj) = project {
             let snapshot =
                 capture_snapshot(&workspace_dir, &thread.thread_id, seq, SnapshotPhase::Pre)
@@ -403,10 +407,11 @@ impl OllieEngine {
                 *capture_snapshots,
                 remote.as_deref(),
             ),
-            TurnRole::Reviewer { .. } => (None, None, false, None),
+            TurnRole::Reviewer { remote, .. } => (None, None, false, remote.as_deref()),
         };
         let is_review = binding.is_none();
         let computer_turn_guard = if remote.is_none() && !is_review {
+            self.computer.restore_thread_scope(&self.store, &thread_id);
             Some(self.computer.register_active_turn(
                 &thread_id,
                 &turn_id,
@@ -716,7 +721,6 @@ impl OllieEngine {
     }
 
     pub async fn steer_turn(&self, thread_id: &str, note: String) -> OllieResult<()> {
-        self.require_local_thread(thread_id)?;
         let trimmed = note.trim();
         if trimmed.is_empty() {
             return Err(OllieError::InvalidInput(
@@ -731,10 +735,14 @@ impl OllieEngine {
             ));
         };
 
-        if self.store.get_turn(&turn_id)?.review_of_seq.is_some() {
+        let turn = self.store.get_turn(&turn_id)?;
+        if turn.review_of_seq.is_some() {
             return Err(OllieError::PermissionDenied(
                 "Cannot steer a read-only review".into(),
             ));
+        }
+        if let Some(ssh) = self.ssh_for_thread(thread_id)? {
+            return self.steer_remote(&ssh, &turn, trimmed).await;
         }
         self.agents
             .steer_confirmed(thread_id, trimmed.into())

@@ -559,6 +559,7 @@ pub async fn probe(
         ));
     }
     let mut probe = SshProbe {
+        agents: vec![],
         target: target.clone(),
         address: address.into(),
         identity: id.into(),

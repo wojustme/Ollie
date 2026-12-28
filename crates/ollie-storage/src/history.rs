@@ -17,6 +17,88 @@ pub struct SessionBinding {
 }
 
 impl OllieStore {
+    /// Page the desktop actions retained with their original turns. Project
+    /// only metadata, never the typed text, tool output, or screenshots.
+    pub fn computer_activity(
+        &self,
+        before: Option<(i64, i64)>,
+        limit: usize,
+    ) -> OllieResult<Vec<ollie_core::ComputerActivity>> {
+        // A fork inherits the original timestamps of the parent's turns.
+        // Exclude activity that predates the conversation it appears in.
+        let (row_id, call_index) = before.unwrap_or((i64::MAX, i64::MAX));
+        let conn = self.read_conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT t.rowid, t.thread_id, h.title, t.seq, t.agent_id, t.status, t.tool_calls_json
+                 FROM turns t JOIN threads h ON h.thread_id = t.thread_id
+                 WHERE t.rowid <= ?1 AND instr(t.tool_calls_json, 'computer_') > 0
+                   AND t.started_at >= h.created_at
+                 ORDER BY t.rowid DESC",
+            )
+            .map_err(storage_err)?;
+        let mut rows = stmt.query([row_id]).map_err(storage_err)?;
+        let mut page = Vec::new();
+        let limit = limit.clamp(1, 100);
+        while let Some(row) = rows.next().map_err(storage_err)? {
+            let id = row.get::<_, i64>(0).map_err(storage_err)?;
+            let status: String = row.get(5).map_err(storage_err)?;
+            let raw: String = row.get(6).map_err(storage_err)?;
+            let Ok(calls) = serde_json::from_str::<Vec<ToolCallRecord>>(&raw) else {
+                continue;
+            };
+            for (index, call) in calls.into_iter().enumerate().rev() {
+                if id == row_id && index as i64 >= call_index {
+                    continue;
+                }
+                // CLI adapters prefix MCP tools with a server and a separator.
+                let name = [
+                    "mcp__ollie_computer__",
+                    "ollie_computer__",
+                    "ollie_computer.",
+                    "ollie_computer:",
+                    "ollie_computer/",
+                ]
+                .iter()
+                .find_map(|prefix| call.name.strip_prefix(prefix))
+                .unwrap_or(&call.name);
+                if !matches!(
+                    name,
+                    "computer_status"
+                        | "computer_windows"
+                        | "computer_screenshot"
+                        | "computer_cursor"
+                        | "computer_snapshot"
+                        | "computer_focus_window"
+                        | "computer_click"
+                        | "computer_move_drag"
+                        | "computer_scroll"
+                        | "computer_type"
+                        | "computer_key"
+                        | "computer_wait"
+                        | "computer_batch"
+                ) {
+                    continue;
+                }
+                page.push(ollie_core::ComputerActivity {
+                    cursor: (id, index as i64),
+                    thread_id: row.get(1).map_err(storage_err)?,
+                    title: row.get(2).map_err(storage_err)?,
+                    turn_seq: row.get(3).map_err(storage_err)?,
+                    agent_id: row.get(4).map_err(storage_err)?,
+                    tool_name: name.to_owned(),
+                    turn_status: turn_status_from_str(&status),
+                    status: call.status,
+                    started_at: call.started_at,
+                });
+                if page.len() == limit {
+                    return Ok(page);
+                }
+            }
+        }
+        Ok(page)
+    }
+
     pub fn bind_session(&self, b: &SessionBinding) -> OllieResult<()> {
         self.conn.lock().execute(
             "INSERT OR REPLACE INTO session_bindings

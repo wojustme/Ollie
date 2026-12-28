@@ -354,6 +354,17 @@ ALTER TABLE turns ADD COLUMN ssh_pending INTEGER NOT NULL DEFAULT 0;
 CREATE UNIQUE INDEX one_unconfirmed_ssh_turn ON turns(thread_id) WHERE ssh_pending = 1;
 "#;
 
+// Previous builds kept scope only in memory. Existing enabled users must
+// explicitly choose a target again, since their old locks cannot be recovered.
+const SCHEMA_V8_SQL: &str = r#"
+ALTER TABLE threads ADD COLUMN computer_scope_json TEXT NOT NULL DEFAULT '{"mode":"full_desktop"}';
+UPDATE threads SET computer_scope_json = '{"mode":"paused"}'
+WHERE EXISTS (
+    SELECT 1 FROM settings WHERE key = 'app_settings'
+      AND CASE WHEN json_valid(value_json) THEN json_extract(value_json,'$.computerUse.enabled') ELSE 1 END
+);
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -375,6 +386,7 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         (5, "nullable_thread_project_id", SCHEMA_V5_SQL, true),
         (6, "session_binding_override_flags", SCHEMA_V6_SQL, false),
         (7, "ssh_project_and_pending_turn", SCHEMA_V7_SQL, false),
+        (8, "thread_computer_scope", SCHEMA_V8_SQL, false),
     ];
 
     for &(version, name, sql, disable_foreign_keys) in migrations {

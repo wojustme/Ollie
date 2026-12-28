@@ -176,6 +176,30 @@ fn to_doctor_status(status: ollie_browser::BrowserRuntimeStatus) -> BrowserDocto
 }
 
 impl OllieEngine {
+    /// An existing project grant cannot silently pick up a newly edited command.
+    /// Re-check current settings both when granting and at turn preparation.
+    pub(super) fn check_remote_mcp(&self, grants: &[ollie_core::SshMcpServer]) -> OllieResult<()> {
+        if grants.is_empty() {
+            return Ok(());
+        }
+        let settings = self.store.get_settings()?;
+        let mut ids = HashSet::new();
+        if grants.len() > 32
+            || grants.iter().any(|g| {
+                !g.portable()
+                    || !ids.insert(g.id.to_ascii_lowercase())
+                    || !settings.mcp_servers.iter().any(|server| g.matches(server))
+            })
+        {
+            return Err(OllieError::InvalidInput(if settings.locale == "zh-CN" {
+                "远端 MCP 配置已变化或不可用，请在项目设置中重新确认命令。".into()
+            } else {
+                "Remote MCP configuration changed or unavailable. Confirm commands in project settings.".into()
+            }));
+        }
+        Ok(())
+    }
+
     /// Resolve active MCP servers for a non-review agent turn or session fork.
     pub(crate) fn resolve_turn_mcp_servers(
         &self,

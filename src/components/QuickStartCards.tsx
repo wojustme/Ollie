@@ -23,11 +23,10 @@ import {
 import type { ProjectRecord, ThreadRecord } from "../ipc/types";
 import {
   clampExecutionMode,
-  getSelectableAgents,
-  isDoctorReady,
   resolveModelTiers,
 } from "../utils/agents";
 import { useModelChoices } from "./ConversationConfig";
+import { useProjectAgents } from "./useProjectAgents";
 import { useSshOnline } from "./SshStatus";
 
 type CardTone = "accent" | "teal" | "amber" | "violet";
@@ -290,9 +289,6 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
 
     const preparing = useStoreSelector((s) => !!s.preparingThreads[thread.threadId]);
     const forking = useStoreSelector((s) => !!s.forkingThreads[thread.threadId]);
-    const doctorItems = useStoreSelector((s) => s.doctorItems);
-    const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
-    const customAgents = useStoreSelector((s) => s.customAgents);
 
     const draft = useMemo(
       () => composerDrafts.forThread(thread.threadId),
@@ -307,26 +303,12 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
     const effort = options.reasoningEffort ?? "";
     const speed = options.inferenceSpeed ?? "";
     const mode = clampExecutionMode(options.executionMode, project?.maxExecutionMode);
-    const choices = useModelChoices(agentId, modelId);
-
-    const doctorReady = !ssh && isDoctorReady(doctorItems);
-    const selectableAgents = useMemo(
-      () =>
-        getSelectableAgents({
-          doctorItems,
-          settings: { agentOverrides },
-          customAgents,
-          currentAgentId: agentId,
-        }),
-      [doctorItems, agentOverrides, customAgents, agentId]
-    );
-    const unavailable =
-      doctorReady &&
-      !selectableAgents.some((a) => a.id === agentId && a.unavailableReason === null);
+    const { doctorItems, unavailable } = useProjectAgents(ssh, agentId);
+    const choices = useModelChoices(agentId, modelId, ssh ? doctorItems : undefined);
 
     const isBusy = Boolean(busy || preparing || forking || snapshot.pending);
     const canSendNow =
-      online && (!ssh || snapshot.attachments.length === 0) && !unavailable && !isBusy;
+      online && !unavailable && !isBusy;
 
     const cards = useMemo(
       () => buildQuickStartCards(locale, isDirect, project?.name ?? "", Boolean(ssh)),
@@ -370,11 +352,7 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
           return;
         }
         if (unavailable) {
-          pushToast(t("savedAgentMissingHint"), "warn");
-          populateComposer(card.prompt);
-          return;
-        }
-        if (ssh && snapshot.attachments.length > 0) {
+          pushToast(t(ssh ? "sshAgentMissing" : "savedAgentMissingHint"), "warn");
           populateComposer(card.prompt);
           return;
         }
@@ -392,9 +370,7 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
             prompt: promptText,
             agentId,
             modelId: modelId || null,
-            ...(ssh
-              ? { reasoningEffort: null, inferenceSpeed: null }
-              : resolveModelTiers(choices, effort, speed)),
+            ...resolveModelTiers(choices, effort, speed),
             executionMode: mode,
             attachments: current.attachments.length > 0 ? current.attachments : undefined,
           });
@@ -416,7 +392,6 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
         modelId,
         online,
         populateComposer,
-        snapshot.attachments.length,
         speed,
         ssh,
         t,

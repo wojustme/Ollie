@@ -140,6 +140,7 @@ pub enum ComputerScope {
     #[serde(rename_all = "camelCase")]
     LockedWindow {
         window_id: u32,
+        pid: u32,
         app_name: String,
         title: String,
     },
@@ -444,6 +445,7 @@ mod tests {
 
         let locked = serde_json::to_value(ComputerScope::LockedWindow {
             window_id: 42,
+            pid: 1234,
             app_name: "Safari".into(),
             title: "Docs".into(),
         })
@@ -453,6 +455,7 @@ mod tests {
             serde_json::json!({
                 "mode": "locked_window",
                 "windowId": 42,
+                "pid": 1234,
                 "appName": "Safari",
                 "title": "Docs"
             })

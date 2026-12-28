@@ -2,7 +2,7 @@
 
 use crate::git::{
     current_branch, current_head_sha, detect_default_branch, is_git_repo, local_branch_exists,
-    rev_exists, run_git, run_git_allow_failure,
+    rev_exists, run_git, run_git_allow_failure, run_git_readonly,
 };
 use crate::{WorkspaceError, WorkspaceResult};
 use ollie_core::WorktreePolicy;
@@ -95,6 +95,21 @@ pub struct WorktreeGcReport {
     pub removed_worktrees: Vec<PathBuf>,
     pub deleted_branches: Vec<String>,
     pub pruned: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorktreeStatus {
+    pub dirty: bool,
+    pub unmerged: bool,
+}
+
+// A retained checkout outlives its SQLite row. Keep this marker outside the
+// worktree so it never appears in diffs, commits or the user's Git configuration.
+fn retained_marker(path: &Path) -> WorkspaceResult<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| WorkspaceError::Other("Missing worktree name".into()))?;
+    Ok(path.with_file_name(format!(".retained-{}", name.to_string_lossy())))
 }
 
 /// Stateless cross-platform Git worktree engine.
@@ -227,56 +242,137 @@ impl WorktreeEngine {
         })
     }
 
-    /// Cleanly remove a thread's isolated worktree, prune worktree metadata,
-    /// and delete its temporary `ollie/*` branch if safe.
+    /// Save an explicit keep decision for GC. Only write under Ollie's own
+    /// worktrees directory, even if the stored path has since been replaced.
+    pub fn retain_thread_worktree(
+        worktrees_base_dir: &Path,
+        project_id: &str,
+        thread_id: &str,
+    ) -> WorkspaceResult<()> {
+        let project_dir = worktrees_base_dir.join(safe_slug(project_id, 32, "project"));
+        if !project_dir.try_exists()? {
+            return Ok(());
+        }
+        if normalize_path(&project_dir).parent()
+            != Some(normalize_path(worktrees_base_dir).as_path())
+        {
+            return Err(WorkspaceError::Other(
+                "Unexpected worktree directory".into(),
+            ));
+        }
+        let marker = retained_marker(&project_dir.join(safe_slug(thread_id, 16, "thread")))?;
+        match std::fs::File::create_new(marker) {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Include ignored files (e.g. local configuration) and submodule changes.
+    /// A missing target branch or inaccessible checkout is never treated as safe.
+    pub async fn inspect_thread_worktree(
+        repo_root: &Path,
+        worktree_path: &Path,
+        branch: &str,
+        default_branch: Option<&str>,
+    ) -> WorkspaceResult<WorktreeStatus> {
+        validate_worktree(repo_root, worktree_path, branch).await?;
+        let lock_path =
+            run_git_readonly(worktree_path, &["rev-parse", "--git-path", "locked"]).await?;
+        if retained_marker(worktree_path)?.try_exists()?
+            || worktree_path
+                .join(lock_path.stdout.trim_end_matches(['\r', '\n']))
+                .try_exists()?
+        {
+            return Err(WorkspaceError::Other(
+                "Worktree is locked or retained".into(),
+            ));
+        }
+        let target = match default_branch {
+            Some(branch) => branch.to_owned(),
+            None => detect_default_branch(repo_root).await?.ok_or_else(|| {
+                WorkspaceError::InvalidReference("Cannot determine default branch".into())
+            })?,
+        };
+        if target.starts_with(OLLIE_BRANCH_PREFIX) {
+            return Err(WorkspaceError::InvalidReference(target));
+        }
+        // Both status and non-force worktree removal can miss local edits
+        // hidden by assume-unchanged (lowercase tags) or skip-worktree (S).
+        // Do not clear these user-owned flags to inspect the checkout.
+        let tracked = run_git_readonly(worktree_path, &["ls-files", "-v", "-z"]).await?;
+        if tracked.stdout_bytes.split(|b| *b == 0).any(|entry| {
+            entry
+                .first()
+                .is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase())
+        }) {
+            return Err(WorkspaceError::Other(
+                "Cannot verify local edits hidden by Git index flags".into(),
+            ));
+        }
+        let status = run_git_readonly(
+            worktree_path,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--ignored",
+                "--ignore-submodules=none",
+            ],
+        )
+        .await?;
+        let base = format!("refs/heads/{target}");
+        let head = format!("refs/heads/{branch}");
+        let merged =
+            run_git_allow_failure(repo_root, &["merge-base", "--is-ancestor", &head, &base])
+                .await?;
+        if !matches!(merged.status_code, Some(0 | 1)) {
+            return Err(WorkspaceError::InvalidReference(base));
+        }
+        Ok(WorktreeStatus {
+            dirty: !status.stdout_bytes.is_empty() || !status.stderr.is_empty(),
+            unmerged: !merged.success,
+        })
+    }
+
+    /// Never force removal, even when a prior preview showed a clean worktree.
     pub async fn remove_thread_worktree(
         repo_root: impl AsRef<Path>,
         worktree_path: impl AsRef<Path>,
         worktree_branch: Option<&str>,
     ) -> WorkspaceResult<()> {
+        Self::remove_thread_worktree_against(repo_root, worktree_path, worktree_branch, None).await
+    }
+
+    /// Recheck against the same project branch used by the deletion preview.
+    /// Orphan cleanup has no project record and uses repository detection.
+    pub async fn remove_thread_worktree_against(
+        repo_root: impl AsRef<Path>,
+        worktree_path: impl AsRef<Path>,
+        worktree_branch: Option<&str>,
+        default_branch: Option<&str>,
+    ) -> WorkspaceResult<()> {
         let repo_root = repo_root.as_ref();
         let worktree_path = worktree_path.as_ref();
-
-        if !is_git_repo(repo_root).await {
-            return Ok(());
+        let branch = worktree_branch.unwrap_or_default();
+        let status =
+            Self::inspect_thread_worktree(repo_root, worktree_path, branch, default_branch).await?;
+        if status.dirty || status.unmerged {
+            return Err(WorkspaceError::Other(format!(
+                "Worktree has local files or unmerged commits. Keep {}.",
+                worktree_path.display()
+            )));
         }
-
-        // Never delete the main repository root itself.
-        if normalize_path(repo_root) == normalize_path(worktree_path) {
-            warn!(
-                repo = %repo_root.display(),
-                "refusing to remove main repository root as a thread worktree"
-            );
-            return Ok(());
+        run_git(
+            repo_root,
+            &["worktree", "remove", &worktree_path.to_string_lossy()],
+        )
+        .await?;
+        // Git does a final merged check and protects branches in other worktrees.
+        let result = run_git_allow_failure(repo_root, &["branch", "-d", branch]).await?;
+        if !result.success {
+            warn!(branch, "Keeping branch because Git declined safe deletion");
         }
-
-        if worktree_path.exists() {
-            validate_worktree(
-                repo_root,
-                worktree_path,
-                worktree_branch.unwrap_or_default(),
-            )
-            .await?;
-            let wt_str = worktree_path.to_string_lossy().into_owned();
-            run_git(repo_root, &["worktree", "remove", "--force", &wt_str]).await?;
-        }
-
-        let _ = run_git_allow_failure(repo_root, &["worktree", "prune"]).await;
-
-        if let Some(branch) = worktree_branch {
-            if branch.starts_with(OLLIE_BRANCH_PREFIX)
-                && local_branch_exists(repo_root, branch).await?
-            {
-                let active_wt = Self::list_worktrees(repo_root).await?;
-                let still_checked_out = active_wt
-                    .iter()
-                    .any(|w| w.branch.as_deref() == Some(branch));
-                if !still_checked_out {
-                    let _ = run_git_allow_failure(repo_root, &["branch", "-D", branch]).await;
-                }
-            }
-        }
-
         Ok(())
     }
 
@@ -316,44 +412,22 @@ impl WorktreeEngine {
                 continue;
             }
 
-            Self::remove_thread_worktree(repo_root, &wt.path, wt.branch.as_deref()).await?;
+            if let Err(err) =
+                Self::remove_thread_worktree(repo_root, &wt.path, wt.branch.as_deref()).await
+            {
+                debug!(error = %err, "Keeping protected or unverifiable worktree");
+                continue;
+            }
             report.removed_worktrees.push(wt.path);
             if let Some(branch) = wt.branch {
-                report.deleted_branches.push(branch);
-            }
-        }
-
-        // Also delete any dangling `refs/heads/ollie/*` branches not attached to any remaining worktree.
-        let remaining = Self::list_worktrees(repo_root).await?;
-        let checked_out_branches: HashSet<String> =
-            remaining.into_iter().filter_map(|w| w.branch).collect();
-
-        let refs_out = run_git_allow_failure(
-            repo_root,
-            &[
-                "for-each-ref",
-                "--format=%(refname:short)",
-                "refs/heads/ollie",
-            ],
-        )
-        .await?;
-
-        if refs_out.success {
-            for line in refs_out.stdout.lines() {
-                let branch = line.trim();
-                if branch.is_empty()
-                    || !branch.starts_with(OLLIE_BRANCH_PREFIX)
-                    || checked_out_branches.contains(branch)
-                {
-                    continue;
-                }
-                let del = run_git_allow_failure(repo_root, &["branch", "-D", branch]).await?;
-                if del.success && !report.deleted_branches.iter().any(|b| b == branch) {
-                    report.deleted_branches.push(branch.to_string());
+                if !local_branch_exists(repo_root, &branch).await? {
+                    report.deleted_branches.push(branch);
                 }
             }
         }
 
+        // An unattached branch has no checkout to inspect or retention marker
+        // to consult. Never infer that it can be deleted from its prefix alone.
         let _ = run_git_allow_failure(repo_root, &["worktree", "prune"]).await;
         Ok(report)
     }

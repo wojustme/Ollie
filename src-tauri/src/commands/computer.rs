@@ -22,6 +22,19 @@ pub struct ClearScreenshotsResult {
 }
 
 #[tauri::command]
+pub async fn list_computer_activity(
+    engine: State<'_, Arc<OllieEngine>>,
+    before: Option<(i64, i64)>,
+    limit: usize,
+) -> Result<Vec<ollie_core::ComputerActivity>, String> {
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.computer_activity(before, limit))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
 pub async fn probe_computer_doctor(
     engine: State<'_, Arc<OllieEngine>>,
 ) -> Result<ComputerDoctorStatus, String> {
@@ -47,21 +60,26 @@ pub async fn list_desktop_windows(
 }
 
 #[tauri::command]
-pub fn get_thread_computer_scope(
+pub async fn get_thread_computer_scope(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
-) -> ThreadComputerScope {
-    engine.get_thread_computer_scope(&thread_id)
+) -> Result<ThreadComputerScope, String> {
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.get_thread_computer_scope(&thread_id))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn set_thread_computer_scope(
+pub async fn set_thread_computer_scope(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
     scope: ThreadComputerScope,
 ) -> Result<ThreadComputerScope, String> {
-    engine
-        .set_thread_computer_scope(&thread_id, scope)
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.set_thread_computer_scope(&thread_id, scope))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(err_to_string)
 }
 

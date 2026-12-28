@@ -65,6 +65,7 @@ async fn live_ssh_codex_approval_and_diff() {
             },
         });
     let ssh = SshBinding {
+        mcp_servers: Vec::new(),
         proxy,
         target,
         address: probe.address,

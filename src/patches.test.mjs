@@ -11,7 +11,18 @@ import {
   parseUnifiedPatch,
   patchWindow,
   ROW_HEIGHT,
+  reviewKey,
 } from "./ipc/patches.ts";
+
+test("review marks follow both file revisions, independent of unrelated edits", () => {
+  const file = { path: "name", oldPath: null, status: "modified", reviewKey: "before after" };
+  const key = reviewKey(file, "main", "tree1");
+  assert.equal(reviewKey(file, "main", "tree2"), key);
+  assert.notEqual(reviewKey({ ...file, reviewKey: "before changed" }, "main", "tree2"), key);
+  assert.notEqual(reviewKey({ ...file, oldPath: "old" }, "main", "tree1"), key);
+  const legacy = { ...file, reviewKey: undefined };
+  assert.notEqual(reviewKey(legacy, "main", "tree1"), reviewKey(legacy, "main", "tree2"));
+});
 
 test("patch rows keep line numbers across headers, marker lines and multiple hunks", () => {
   const { rows } = parseUnifiedPatch([

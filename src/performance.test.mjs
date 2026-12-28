@@ -1366,11 +1366,15 @@ test("lazy draft send preserves prompt and attachments on createThread or sendMe
   const direct = storeActions.startDraftThread(null);
   const directDraft = composerDrafts.forThread(direct.draftKey);
   directDraft.setPrompt("Must survive create failure");
+  const scope = { mode: "locked_app", appName: "Safari" };
+  await storeActions.setThreadComputerScope(direct.draftKey, scope);
   directDraft.begin(directDraft.read(), "stage")(true, [sampleAttachment]);
 
   const origCreateThread = previewBackend.createThread;
   const beforeCount = getState().threads.length;
-  previewBackend.createThread = async () => {
+  let receivedScope;
+  previewBackend.createThread = async (_input, computerScope) => {
+    receivedScope = computerScope;
     throw new Error("disk full");
   };
   try {
@@ -1384,6 +1388,8 @@ test("lazy draft send preserves prompt and attachments on createThread or sendMe
     assert.equal(getState().activeThreadId, null);
     assert.equal(getState().threads.length, beforeCount);
     assert.equal(directDraft.read().prompt, "Must survive create failure");
+    assert.deepEqual(receivedScope, scope);
+    assert.deepEqual(getState().threadComputerScopes[direct.draftKey], scope);
     assert.deepEqual(directDraft.read().attachments, [sampleAttachment]);
   } finally {
     previewBackend.createThread = origCreateThread;
@@ -1409,6 +1415,7 @@ test("lazy draft send preserves prompt and attachments on createThread or sendMe
     assert.equal(directDraft.read().prompt, "");
     assert.deepEqual(directDraft.read().attachments, []);
     const migrated = composerDrafts.forThread(createdId).read();
+    assert.deepEqual(await previewBackend.getThreadComputerScope(createdId), scope);
     assert.equal(migrated.prompt, "Must migrate on send failure");
     assert.deepEqual(migrated.attachments, [sampleAttachment]);
   } finally {
@@ -1738,6 +1745,105 @@ test("remote Codex preview isolates SSH identity, approvals, snapshots and offli
     previewBackend.runAgentDoctor = doctor;
     await storeActions.runDoctor();
     await storeActions.deleteProject(project.projectId);
+  }
+});
+
+test("SSH agent choices follow the verified host, never the desktop doctor or another host", async () => {
+  const { sshBinding, supportsSshSteering } = await import("./ipc/ssh.ts");
+  const { getState, storeActions } = await loadStoreModule();
+  await storeActions.init();
+  const probe = await previewBackend.connectSsh({ target: { host: "gpu-lab" } });
+  const ssh = sshBinding(probe);
+  const agents = await previewBackend.sshAgents(ssh);
+  assert.deepEqual(agents.map((a) => a.agentId), ["codex", "claude", "antigravity", "dsh"]);
+  assert.deepEqual(agents.map((a) => supportsSshSteering(a.agentId)), [true, false, true, true]);
+  assert.equal(agents.every((a) => a.installed && !a.binaryPath && !a.custom), true);
+  assert.equal(Object.hasOwn(ssh, "agents"), false);
+  const project = await storeActions.createProject({
+    ssh, name: "atlas", repoRootPath: "/home/lin/code/atlas-api", defaultAgentId: "dsh",
+  });
+  try {
+    const { projectId } = project;
+    assert.equal(storeActions.startDraftThread(projectId).activeAgentId, "dsh");
+    await storeActions.runDoctor();
+    assert.equal(getState().draftThread.activeAgentId, "dsh");
+    await storeActions.updateProject({ projectId, defaultAgentId: "claude" });
+    assert.equal(getState().draftThread.activeAgentId, "claude");
+    storeActions.updateDraftThread({ activeAgentId: "antigravity" });
+    await storeActions.updateProject({ projectId, defaultAgentId: "dsh" });
+    assert.equal(getState().draftThread.activeAgentId, "antigravity");
+    storeActions.setSshConnected("other", true, agents.slice(0, 1));
+    assert.deepEqual(getState().sshAgents.get(ssh.identity), agents);
+    await previewBackend.disconnectSsh(ssh);
+    assert.deepEqual(await previewBackend.sshAgents(ssh), []);
+    assert.equal(getState().sshAgents.has(ssh.identity), false);
+    assert.equal(getState().sshAgents.get("other").length, 1);
+  } finally {
+    storeActions.setSshConnected("other", false);
+    await storeActions.deleteProject(project.projectId);
+  }
+});
+
+test("remote Arena conversations isolate approvals, attachments, steering, review and history operations", async () => {
+  const { sshBinding } = await import("./ipc/ssh.ts");
+  const { getState, storeActions } = await loadStoreModule();
+  await storeActions.init();
+  const ssh = sshBinding(await previewBackend.connectSsh({ target: { host: "gpu-lab" } }));
+  const project = await storeActions.createProject({
+    ssh, name: "compare", repoRootPath: "/home/lin/code/web-console",
+  });
+  const projectId = project.projectId;
+  const [a, b] = await Promise.all(["antigravity", "claude"].map((agentId) =>
+    storeActions.createThread({ projectId, agentId, executionMode: "supervised" }, false)
+  ));
+  const left = a.threadId, right = b.threadId;
+  try {
+    storeActions.setArenaThreads(left, right);
+    storeActions.selectThread(left, { tab: "arena" });
+    assert.equal(getState().activeTab, "arena");
+    for (const options of [{ executionMode: "auto" }, { executionMode: "accept_edits" }, { agentId: "custom" }]) {
+      await assert.rejects(previewBackend.sendMessage({ threadId: left, prompt: "invalid", ...options }));
+    }
+    const attachments = [await previewBackend.stageAttachment("screenshot.png")];
+    assert.deepEqual(await Promise.all([
+      storeActions.sendMessage({ threadId: left, prompt: "check", autoReview: true, attachments }),
+      storeActions.sendMessage({ threadId: right, prompt: "check" }),
+    ]), [true, true]);
+    const gate = (id) => getState().pendingApprovals.find((a) => a.threadId === id);
+    assert.notEqual(gate(left).detail.cwd, gate(right).detail.cwd);
+    assert.equal(await storeActions.steerTurn(left, "include logs"), true);
+    assert.deepEqual(getState().turnsByThread[left].at(-1).steeringNotes, ["include logs"]);
+    assert.deepEqual(getState().turnsByThread[right].at(-1).steeringNotes, []);
+    await assert.rejects(previewBackend.steerTurn(right, "unsupported"));
+    await storeActions.resolveApproval(gate(left).approvalId, "allow");
+    await storeActions.resolveApproval(gate(right).approvalId, "deny");
+    const source = (await previewBackend.listTurns(left))[0];
+    assert.deepEqual(source.attachments, attachments);
+    assert.deepEqual(source.steeringNotes, ["include logs"]);
+    assert.deepEqual(getState().preparingThreads[left], { kind: "review", turnSeq: 1, agentId: "codex" });
+    await storeActions.cancelTurn(left);
+    const review = await previewBackend.reviewTurn(left, 1);
+    assert.equal(review.agentId, "codex");
+    assert.equal(review.reviewOfSeq, 1);
+    assert.deepEqual(review.attachments, []);
+    await assert.rejects(previewBackend.steerTurn(left, "unsupported"));
+    await storeActions.cancelTurn(left);
+    const fork = await previewBackend.forkThread(left, 1);
+    assert.match(fork.worktreePath, /^\/home\/lin\//);
+    assert.notEqual(fork.worktreePath, getState().threads.find((th) => th.threadId === left).worktreePath);
+    assert.equal(fork.nativeSessionId, null);
+    assert.deepEqual(await previewBackend.listSnapshotSeqs(fork.threadId), [1]);
+    assert.equal(await storeActions.revertToTurn(left, 1), true);
+    assert.equal((await previewBackend.listTurns(left)).length, 1);
+    assert.equal((await previewBackend.getThreadDiff(left)).files.length, 1);
+    assert.equal((await previewBackend.getThreadDiff(right)).files.length, 0);
+    await previewBackend.disconnectSsh(ssh);
+    await assert.rejects(previewBackend.forkThread(left, 1), /disconnected/);
+    await assert.rejects(previewBackend.revertThreadToTurn(left, 1), /disconnected/);
+    await assert.rejects(previewBackend.landWorktree(left, "main"), /disconnected/);
+    await assert.rejects(previewBackend.reviewTurn(left, 1), /disconnected/);
+  } finally {
+    await storeActions.deleteProject(projectId);
   }
 });
 
@@ -2124,6 +2230,37 @@ test("Computer-Use pure helpers parse blocked apps, shortcuts, byte sizes, and s
   );
 });
 
+test("draft desktop restrictions survive reload without reusing native window handles", async () => {
+  const { loadDraftComputerScope, saveDraftComputerScope } = await import("./ipc/computer.ts");
+  const before = globalThis.window;
+  const values = new Map();
+  globalThis.window = {
+    localStorage: {
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, value),
+      removeItem: (key) => values.delete(key),
+    },
+  };
+  try {
+    const key = "__draft__:scope";
+    const app = { mode: "locked_app", appName: "Safari" };
+    saveDraftComputerScope(key, app);
+    assert.deepEqual(loadDraftComputerScope(key), app);
+    saveDraftComputerScope(key, { mode: "locked_window", windowId: 10, pid: 44, appName: "Safari", title: "Private" });
+    assert.deepEqual(loadDraftComputerScope(key), { mode: "paused" });
+    assert.ok(![...values.values()].join("").includes("Private"));
+    saveDraftComputerScope(key, { mode: "paused" });
+    assert.deepEqual(loadDraftComputerScope(key), { mode: "paused" });
+    values.set([...values.keys()][0], "{");
+    assert.deepEqual(loadDraftComputerScope(key), { mode: "paused" });
+    saveDraftComputerScope(key, { mode: "full_desktop" });
+    assert.equal(loadDraftComputerScope(key), undefined);
+  } finally {
+    if (before === undefined) delete globalThis.window;
+    else globalThis.window = before;
+  }
+});
+
 test("Computer-Use store & preview backend handle Doctor, permissions, windows denylist, scope locking, draft transfer, and emergency stop", async () => {
   const {
     DEFAULT_COMPUTER_USE_SETTINGS,
@@ -2188,6 +2325,7 @@ test("Computer-Use store & preview backend handle Doctor, permissions, windows d
     const lockedScope = {
       mode: "locked_window",
       windowId: 1042,
+      pid: 1234,
       appName: "Figma",
       title: "Ollie Design System — Figma",
     };
@@ -2197,6 +2335,30 @@ test("Computer-Use store & preview backend handle Doctor, permissions, windows d
 
     await storeActions.setThreadComputerScope(threadId, { mode: "paused" });
     assert.deepEqual(getState().threadComputerScopes[threadId], { mode: "paused" });
+
+    // An invalidation can reach the UI after the write but before its reply.
+    // The stale lock must not replace the newer pause, even on a successful IPC.
+    const originalSave = previewBackend.setThreadComputerScope;
+    try {
+      previewBackend.setThreadComputerScope = async (id, scope) => {
+        handleEngineEvent({ type: "thread_computer_scope_changed", threadId: id, scope });
+        handleEngineEvent({ type: "thread_computer_scope_changed", threadId: id, scope: { mode: "paused" } });
+        return scope;
+      };
+      assert.deepEqual(await storeActions.setThreadComputerScope(threadId, lockedScope), { mode: "paused" });
+      assert.deepEqual(getState().threadComputerScopes[threadId], { mode: "paused" });
+
+      // A read started before a save must not count as a newer scope event.
+      previewBackend.setThreadComputerScope = async (id, scope) => {
+        await storeActions.fetchThreadComputerScope(id);
+        return scope;
+      };
+      assert.deepEqual(await storeActions.setThreadComputerScope(threadId, lockedScope), lockedScope);
+      assert.deepEqual(getState().threadComputerScopes[threadId], lockedScope);
+    } finally {
+      previewBackend.setThreadComputerScope = originalSave;
+      await storeActions.setThreadComputerScope(threadId, { mode: "paused" });
+    }
 
     // 4. Draft thread scope carries over to newly materialized thread
     const draft = storeActions.startDraftThread(null);
@@ -2464,4 +2626,17 @@ test("summarizeTurnToolCalls hides stale running tools and softens recovered err
   assert.equal(failedSummary.failedTools.length, 1);
   assert.equal(failedSummary.recoveredErrors, false);
   assert.equal(failedSummary.activePreviewTool?.callId, "c1");
+});
+
+test("project deletion preview includes archived conversations and rejects a stale confirmation", async () => {
+  const project = await previewBackend.createProject({ name: "Delete preview", repoRootPath: "/tmp/review-deletion" });
+  const projectId = project.projectId;
+  const first = await previewBackend.createThread({ projectId });
+  await previewBackend.updateThread({ threadId: first.threadId, archived: true });
+  const preview = await previewBackend.previewDeletion({ projectId });
+  assert.deepEqual(preview.map((entry) => entry.threadId), [first.threadId]);
+  const next = await previewBackend.createThread({ projectId });
+  await assert.rejects(previewBackend.deleteProject(projectId, [first.threadId]), /changed/);
+  assert.equal((await previewBackend.previewDeletion({ projectId })).length, 2);
+  await previewBackend.deleteProject(projectId, [first.threadId, next.threadId]);
 });

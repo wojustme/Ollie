@@ -1,7 +1,7 @@
 import manifest from "../../package.json" with { type: "json" };
 import { approvalChoices } from "./approvals.ts";
 import { handoffFrom, reviewerFor, reviewerForTurn } from "./collaboration.ts";
-import { validPort } from "./ssh.ts";
+import { supportsSshSteering, validPort } from "./ssh.ts";
 import type {
   AgentDoctorItem,
   AppSettings,
@@ -25,6 +25,7 @@ import type {
   CreateThreadInput,
   CurrentChromeStatus,
   CustomAgentConfig,
+  DeletionEntry,
   DesktopWindowInfo,
   EmergencyStopComputerResult,
   EngineEvent,
@@ -49,7 +50,7 @@ import type {
 type EventListener = (event: EngineEvent) => void;
 
 const listeners = new Set<EventListener>();
-const activeStreams = new Map<string, { cancelled: boolean; turnId: string }>();
+const activeStreams = new Map<string, { cancelled: boolean; turnId: string; autoReview?: boolean }>();
 const queuedReviews = new Map<string, number>();
 
 function emit(event: EngineEvent) {
@@ -1358,6 +1359,31 @@ function createInitialDb(): PreviewDb {
 
 const db = createInitialDb();
 const sshConnections = new Set<string>();
+const previewRemoteAgents = db.doctorItems.filter((a) => !a.custom).map((a) => ({
+  ...clone(a), installed: true, error: null, binaryPath: null,
+  displayName: a.agentId === "dsh" ? "DeepSeek Harness" : a.displayName,
+}));
+
+function requireSshOnline(thread: ThreadRecord | undefined) {
+  const ssh = previewSsh(thread);
+  if (ssh && !sshConnections.has(ssh.identity)) throw new Error("SSH disconnected");
+  return ssh;
+}
+
+function queuePeerReview(threadId: string, turnSeq: number, author: string) {
+  const agentId = reviewerFor(author);
+  if (!agentId) return;
+  queuedReviews.set(threadId, turnSeq);
+  emit({ type: "review_queued", threadId, turnSeq, agentId });
+  setTimeout(() => {
+    if (queuedReviews.get(threadId) !== turnSeq) return;
+    queuedReviews.delete(threadId);
+    void previewBackend.reviewTurn(threadId, turnSeq).catch((err) => {
+      emit({ type: "review_skipped", threadId, turnSeq, reason: String(err) });
+    });
+  }, 450);
+}
+
 const sshTrusted = new Set<string>();
 const sshInstalled = new Set<string>();
 const demoFingerprint = "SHA256:W6NdBQ8X2EZYhG95Loq9szNp3aUVp4ifnVwpByRCe9c";
@@ -1486,7 +1512,7 @@ export const previewBackend = {
     if (host === "staging" || (expectedIdentity && expectedIdentity !== identity)) {
       throw new Error("SSH host key changed. Verify the remote host before reconnecting.");
     }
-    const binding = { target, identity, address };
+    const binding = { target, identity, address, agents: [] };
     if (host !== "gpu-lab" && !sshTrusted.has(identity)) {
       if (fingerprint !== demoFingerprint || expectedIdentity !== identity) {
         return { ...binding, state: "untrusted", fingerprint: demoFingerprint, message: "ED25519" };
@@ -1500,8 +1526,13 @@ export const previewBackend = {
       sshInstalled.add(identity);
     }
     sshConnections.add(identity);
-    emit({ type: "ssh_status_changed", identity, connected: true });
-    return { ...binding, state: "ready", message: "", home: "/home/lin" };
+    const agents = clone(previewRemoteAgents);
+    emit({ type: "ssh_status_changed", identity, connected: true, agents });
+    return { ...binding, state: "ready", message: "", home: "/home/lin", agents };
+  },
+
+  async sshAgents(ssh: SshBinding): Promise<AgentDoctorItem[]> {
+    return sshConnections.has(ssh.identity) ? clone(previewRemoteAgents) : [];
   },
 
   async sshStatus(ssh: SshBinding): Promise<boolean> {
@@ -1522,11 +1553,11 @@ export const previewBackend = {
   },
 
   async disconnectSsh({ identity }: SshBinding) {
-    if (db.threads.some((th) => previewSsh(th)?.identity === identity && activeStreams.has(th.threadId))) {
+    if (db.threads.some((th) => previewSsh(th)?.identity === identity && (activeStreams.has(th.threadId) || queuedReviews.has(th.threadId)))) {
       throw new Error("Stop running tasks first");
     }
     sshConnections.delete(identity);
-    emit({ type: "ssh_status_changed", identity, connected: false });
+    emit({ type: "ssh_status_changed", identity, connected: false, agents: [] });
   },
 
   async createProject(input: CreateProjectInput): Promise<ProjectRecord> {
@@ -1544,10 +1575,10 @@ export const previewBackend = {
       repoRootPath: input.repoRootPath,
       isGitRepo: true,
       defaultBranch: "main",
-      defaultAgentId: input.defaultAgentId ?? db.settings.defaultAgentId,
+      defaultAgentId: input.defaultAgentId ?? (input.ssh ? "codex" : db.settings.defaultAgentId),
       defaultModelId: input.defaultModelId ?? null,
       defaultExecutionMode: input.defaultExecutionMode ?? "supervised",
-      maxExecutionMode: input.maxExecutionMode ?? null,
+      maxExecutionMode: input.ssh ? "supervised" : input.maxExecutionMode ?? null,
       worktreePolicy: input.worktreePolicy ?? "isolated_worktree",
       systemPrompt: input.systemPrompt ?? null,
       createdAt: nowIso(),
@@ -1561,6 +1592,10 @@ export const previewBackend = {
   async updateProject(input: UpdateProjectInput): Promise<ProjectRecord> {
     const found = db.projects.find((p) => p.projectId === input.projectId);
     if (!found) throw new Error("Project not found");
+    if (input.sshMcpServers !== undefined) {
+      if (!found.ssh) throw new Error("Remote MCP requires an SSH project");
+      found.ssh = { ...found.ssh, mcpServers: clone(input.sshMcpServers) };
+    }
     if (input.sshProxy !== undefined) {
       if (!found.ssh) throw new Error("Codex forwarding requires an SSH project");
       if (input.sshProxy?.port != null && !validPort(input.sshProxy.port)) {
@@ -1584,7 +1619,24 @@ export const previewBackend = {
     return clone(found);
   },
 
-  async deleteProject(projectId: string): Promise<void> {
+  async previewDeletion(target: { projectId: string } | { threadId: string }): Promise<DeletionEntry[]> {
+    return db.threads
+      .filter((th) => "projectId" in target ? th.projectId === target.projectId : th.threadId === target.threadId)
+      .map((th) => ({
+        threadId: th.threadId, title: th.title, path: th.worktreePath, branch: th.worktreeBranch,
+        recoveryPath: null,
+        state: !th.projectId ? "chat_empty" : db.projects.find((p) => p.projectId === th.projectId)?.ssh
+          ? "remote" : th.worktreePath ? "clean" : "shared",
+      }));
+  },
+
+  async deleteProject(projectId: string, expectedThreadIds?: string[]): Promise<void> {
+    if (expectedThreadIds) {
+      const actual = db.threads.filter((th) => th.projectId === projectId);
+      if (actual.length !== expectedThreadIds.length || actual.some((th) => !expectedThreadIds.includes(th.threadId))) {
+        throw new Error("Project conversations changed. Review the deletion again.");
+      }
+    }
     db.projects = db.projects.filter((p) => p.projectId !== projectId);
     const removedThreads = db.threads
       .filter((t) => t.projectId !== null && t.projectId === projectId)
@@ -1594,12 +1646,13 @@ export const previewBackend = {
     );
     for (const tid of removedThreads) {
       delete db.turnsByThread[tid];
+      delete db.threadComputerScopes[tid];
       emit({ type: "thread_deleted", threadId: tid });
     }
     emit({ type: "project_deleted", projectId });
   },
 
-  async createThread(input: CreateThreadInput): Promise<ThreadRecord> {
+  async createThread(input: CreateThreadInput, computerScope?: ThreadComputerScope): Promise<ThreadRecord> {
     const normalizedProjectId = input.projectId?.trim() || null;
     const proj = normalizedProjectId
       ? db.projects.find((p) => p.projectId === normalizedProjectId)
@@ -1617,7 +1670,7 @@ export const previewBackend = {
       status: "idle",
       activeAgentId: input.agentId ?? proj?.defaultAgentId ?? db.settings.defaultAgentId,
       activeModelId: input.modelId ?? proj?.defaultModelId ?? null,
-      reasoningEffort: proj?.ssh ? null : input.reasoningEffort ?? "medium",
+      reasoningEffort: input.reasoningEffort ?? (proj?.ssh ? null : "medium"),
       inferenceSpeed: input.inferenceSpeed ?? null,
       executionMode: input.executionMode ?? proj?.defaultExecutionMode ?? "supervised",
       nativeSessionId: null,
@@ -1640,6 +1693,7 @@ export const previewBackend = {
       createdAt: nowIso(),
       updatedAt: nowIso(),
     };
+    if (computerScope) db.threadComputerScopes[threadId] = clone(computerScope);
     db.threads.unshift(thread);
     db.turnsByThread[threadId] = [];
     emit({ type: "thread_updated", thread: clone(thread) });
@@ -1673,6 +1727,7 @@ export const previewBackend = {
     }
     queuedReviews.delete(threadId);
     db.threads = db.threads.filter((t) => t.threadId !== threadId);
+    delete db.threadComputerScopes[threadId];
     delete db.turnsByThread[threadId];
     db.pendingApprovals = db.pendingApprovals.filter((a) => a.threadId !== threadId);
     db.pendingQuestions = db.pendingQuestions.filter((q) => q.threadId !== threadId);
@@ -1682,16 +1737,24 @@ export const previewBackend = {
   async forkThread(threadId: string, throughSeq?: number | null): Promise<ThreadRecord> {
     const src = db.threads.find((t) => t.threadId === threadId);
     if (!src) throw new Error("Thread not found");
+    const ssh = requireSshOnline(src);
     const newId = uid("thr");
     const srcTurns = db.turnsByThread[threadId] ?? [];
-    const copiedTurns = srcTurns
+    const copiedTurns: TurnRecord[] = srcTurns
       .filter((t) => (throughSeq != null ? t.seq <= throughSeq : true))
       .map((t) => ({
         ...clone(t), turnId: uid("turn"), threadId: newId,
         preSnapshotRef: null, postSnapshotRef: null,
       }));
     const latest = copiedTurns.at(-1);
-    const native = latest && latest.seq === srcTurns.length &&
+    if (ssh) {
+      const writer = [...copiedTurns].reverse().find((turn) => turn.reviewOfSeq == null);
+      if (writer) {
+        writer.preSnapshotRef = "refs/ollie/snapshots/" + newId + "/pre";
+        writer.postSnapshotRef = "refs/ollie/snapshots/" + newId + "/post";
+      }
+    }
+    const native = !ssh && latest && latest.seq === srcTurns.length &&
       reviewerForTurn(latest) && src.nativeSessionId &&
       src.nativeSessionAgentId === latest.agentId && src.activeAgentId === latest.agentId;
     const base = `${src.title} (Fork #${latest?.seq ?? 0})`;
@@ -1708,10 +1771,15 @@ export const previewBackend = {
       nativeSessionId: native ? uid("sess") : null,
       nativeSessionAgentId: native ? src.activeAgentId : null,
       worktreeBranch: hasProject ? `ollie/fork-${newId.slice(-5)}` : null,
-      worktreePath: hasProject ? `/Users/dev/.ollie/worktrees/${newId}` : null,
+      worktreePath: ssh ? `/home/lin/.ollie/worktrees/${newId}` : hasProject ? `/Users/dev/.ollie/worktrees/${newId}` : null,
       createdAt: nowIso(),
       updatedAt: nowIso(),
     };
+    const sourceScope = db.threadComputerScopes[threadId];
+    if (sourceScope) {
+      db.threadComputerScopes[newId] =
+        sourceScope.mode === "locked_window" ? { mode: "paused" } : clone(sourceScope);
+    }
     db.threads.unshift(forked);
     db.turnsByThread[newId] = copiedTurns;
     emit({ type: "thread_updated", thread: clone(forked) });
@@ -1770,13 +1838,14 @@ export const previewBackend = {
         throw new Error("Cannot re-edit a peer review turn");
       }
     }
-    const remote = previewSsh(thread);
+    const remote = requireSshOnline(thread);
     if (remote) {
-      if (!sshConnections.has(remote.identity)) throw new Error("SSH disconnected");
-      if ((input.agentId ?? thread.activeAgentId) !== "codex" || source || input.autoReview ||
-          input.attachments?.length || !["plan", "supervised"].includes(input.executionMode ?? thread.executionMode)) {
-        throw new Error("Remote projects support Codex in Plan or Supervised mode only");
+      const agent = input.agentId ?? thread.activeAgentId;
+      if (!previewRemoteAgents.some((a) => a.agentId === agent) ||
+          !["plan", "supervised"].includes(input.executionMode ?? thread.executionMode)) {
+        throw new Error("Remote projects require a remote agent in Plan or Supervised mode");
       }
+      if (input.autoReview && !reviewerFor(agent)) throw new Error("No peer reviewer");
       thread.worktreePath = "/home/lin/.ollie/worktrees/" + thread.threadId;
       thread.worktreeBranch = "ollie/" + thread.threadId;
     }
@@ -1852,7 +1921,7 @@ export const previewBackend = {
     emit({ type: "turn_started", turn: clone(turn) });
 
     // Simulate realistic streaming with reasoning + tool call + plan + markdown tokens
-    const streamToken = { cancelled: false, turnId: turn.turnId };
+    const streamToken = { cancelled: false, turnId: turn.turnId, autoReview: input.autoReview };
     activeStreams.set(thread.threadId, streamToken);
 
     if (remote && turn.executionMode === "supervised") {
@@ -2032,19 +2101,7 @@ export const previewBackend = {
       thread.updatedAt = nowIso();
 
       activeStreams.delete(thread.threadId);
-      const reviewer = input.autoReview && reviewerFor(agentId);
-      if (reviewer && !source) {
-        const { threadId } = thread;
-        queuedReviews.set(threadId, nextSeq);
-        emit({ type: "review_queued", threadId, turnSeq: nextSeq, agentId: reviewer });
-        setTimeout(() => {
-          if (queuedReviews.get(threadId) !== nextSeq) return;
-          queuedReviews.delete(threadId);
-          void previewBackend.reviewTurn(threadId, nextSeq).catch((err) => {
-            emit({ type: "review_skipped", threadId, turnSeq: nextSeq, reason: String(err) });
-          });
-        }, 450);
-      }
+      if (input.autoReview && !source) queuePeerReview(thread.threadId, nextSeq, agentId);
       emit({ type: "turn_finished", turn: clone(turn) });
       emit({ type: "thread_updated", thread: clone(thread) });
     })();
@@ -2056,15 +2113,10 @@ export const previewBackend = {
     const turns = db.turnsByThread[threadId] ?? [];
     const active = turns[turns.length - 1];
     if (active?.reviewOfSeq != null) throw new Error("Review is read-only");
-    if (active && active.status === "running") {
-      active.steeringNotes.push(note);
-      emit({ type: "turn_started", turn: clone(active) });
-      emit({
-        type: "system_notice",
-        level: "info",
-        message: `Steering note injected: "${note}"`,
-      });
-    }
+    if (requireSshOnline(db.threads.find((t) => t.threadId === threadId)) &&
+        (!active || !supportsSshSteering(active.agentId))) throw new Error("Agent cannot be steered");
+    if (!active || active.status !== "running" || !note.trim()) throw new Error("No active turn or empty note");
+    active.steeringNotes.push(note.trim());
   },
 
   async cancelTurn(threadId: string): Promise<void> {
@@ -2172,6 +2224,7 @@ export const previewBackend = {
       turn.completedAt = nowIso();
       turn.postSnapshotRef = `refs/ollie/snapshots/t${turn.seq}-post-9e12`;
       if (ssh) {
+        if (activeStreams.get(target.threadId)?.autoReview) queuePeerReview(target.threadId, turn.seq, turn.agentId);
         activeStreams.delete(target.threadId);
         turn.footprint = {
           filesRead: [], filesModified: decision === "allow" ? ["tests/health.test.ts"] : [],
@@ -2296,6 +2349,7 @@ export const previewBackend = {
     const thread = db.threads.find((t) => t.threadId === threadId);
     if (!thread) throw new Error("Thread not found");
     const turns = db.turnsByThread[threadId] ?? [];
+    requireSshOnline(thread);
     db.turnsByThread[threadId] = turns.filter((t) => t.seq <= turnSeq);
     thread.historyEpoch += 1;
     thread.updatedAt = nowIso();
@@ -2319,6 +2373,7 @@ export const previewBackend = {
     if (thread && thread.projectId === null) {
       throw new Error("Standalone chat does not use a Git worktree");
     }
+    requireSshOnline(thread);
     const branch = targetBranch?.trim() || "main";
     emit({
       type: "system_notice",

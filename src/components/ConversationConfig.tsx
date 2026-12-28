@@ -12,6 +12,7 @@ import {
   resolveModelTiers,
   type SelectableAgentItem,
 } from "../utils/agents";
+import type { AgentDoctorItem, AgentModelDescriptor } from "../ipc/types";
 import { AgentIcon } from "./AgentBadge";
 import { ComposerPopover } from "./ComposerPopover";
 
@@ -26,6 +27,7 @@ interface ConfigProps {
   threadId: string;
   value: Choice;
   agents: SelectableAgentItem[];
+  remote?: boolean;
   disabled: boolean;
 }
 
@@ -33,11 +35,13 @@ function tierLabel(id: string, format: typeof formatEffortLabel, t: I18nContextV
   return format(id, t).replace(/\s+\([^()]+\)$/, "");
 }
 
-export function useModelChoices(agentId: string, modelId: string) {
-  const doctor = useStoreSelector((s) => s.doctorItems);
-  const models = useStoreSelector((s) => s.discoveredModels);
-  const live = useStoreSelector((s) => !!s.modelsLiveByAgent[agentId]);
-  const overrides = useStoreSelector((s) => s.settings.agentOverrides);
+const noLocalModels: Record<string, AgentModelDescriptor[]> = {};
+
+export function useModelChoices(agentId: string, modelId: string, remoteAgents?: AgentDoctorItem[]) {
+  const doctor = useStoreSelector((s) => remoteAgents ?? s.doctorItems);
+  const models = useStoreSelector((s) => remoteAgents ? noLocalModels : s.discoveredModels);
+  const live = useStoreSelector((s) => !remoteAgents && !!s.modelsLiveByAgent[agentId]);
+  const overrides = useStoreSelector((s) => remoteAgents ? undefined : s.settings.agentOverrides);
   return useMemo(() => {
     const available = getModelsForAgent(agentId, doctor, models, overrides);
     const current = available.find((m) => (modelId ? m.id === modelId : live && m.isDefault));
@@ -73,7 +77,7 @@ export const ConversationConfig = memo(function ConversationConfig(
       label={label}
       title={
         agent?.unavailableReason
-          ? t("savedAgentMissingHint")
+          ? t(props.remote ? "sshAgentMissing" : "savedAgentMissingHint")
           : unlisted
             ? t("chatConfigMissing")
             : label
@@ -106,26 +110,27 @@ function InstantConfigPanel({
   threadId,
   agents,
   value,
+  remote,
+  choices,
   close,
-}: ConfigProps & { close: () => void }) {
+}: ConfigProps & { choices: ReturnType<typeof useModelChoices>; close: () => void }) {
   const { t } = useI18n();
   const [modelQuery, setModelQuery] = useState("");
   const [saving, setSaving] = useState(false);
 
   const { agentId, modelId, effort, speed } = value;
-  const choices = useModelChoices(agentId, modelId);
   const { available, current, efforts, defaultEffort, speeds, live, unlisted } = choices;
   const availableAgent = agents.some(
     (a) => a.id === agentId && a.installed && !a.unavailableReason
   );
-  const loading = useStoreSelector((s) => s.modelsLoadingByAgent[agentId]);
+  const loading = useStoreSelector((s) => !remote && s.modelsLoadingByAgent[agentId]);
   const tiers = resolveModelTiers(choices, effort, speed);
   const safeEffort = tiers.reasoningEffort ?? "";
   const safeSpeed = tiers.inferenceSpeed ?? "";
 
   useEffect(() => {
-    if (availableAgent) void storeActions.refreshAgentModels(agentId);
-  }, [availableAgent, agentId]);
+    if (availableAgent && !remote) void storeActions.refreshAgentModels(agentId);
+  }, [availableAgent, agentId, remote]);
 
   const commit = async (next: {
     activeAgentId?: string;
@@ -213,7 +218,7 @@ function InstantConfigPanel({
         <div className="field-group">
           <div className="field-label">
             <span>Agent</span>
-            <button
+            {remote ? <span className="field-hint">{t("sshRemote")}</span> : <button
               type="button"
               className="config-link-btn"
               onClick={() => {
@@ -223,7 +228,7 @@ function InstantConfigPanel({
             >
               <span>{t("manageAgentsLink")}</span>
               <ArrowRight size={11} />
-            </button>
+            </button>}
           </div>
           <div className="config-agent-grid">
             {agents.map((a) => {

@@ -1,5 +1,5 @@
 //! Versioned NDJSON shared by the desktop and the one-shot SSH helper.
-//! Frames deliberately omit local credentials, custom binaries, MCP and attachments.
+//! Frames omit local credentials and paths. Only approved MCP commands and staged blobs are portable.
 
 use ollie_agents::{
     AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest, ApprovalPrompt, ContextBlock,
@@ -11,8 +11,9 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_STEERING_BYTES: usize = 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Frame<T> {
@@ -107,15 +108,64 @@ pub enum Request {
         workspace: Workspace,
         seq: i64,
     },
+    /// One file per bounded frame, only after a successful stream handshake.
+    Upload {
+        name: String,
+        digest: String,
+        data: String,
+    },
     Run(Box<Run>),
     Diff {
         workspace: Workspace,
         turn_seq: Option<i64>,
         view: View,
     },
+    Worktree {
+        workspace: Workspace,
+        action: WorktreeAction,
+    },
     Status {
         turn_id: String,
     },
+}
+
+/// Mutations and their previews are scoped to the bound checkout. The caller
+/// supplies turn numbers and thread IDs rather than arbitrary refs or paths.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WorktreeAction {
+    Revert {
+        turn_seq: i64,
+        latest_writer: i64,
+        latest_phase: ollie_workspace::SnapshotPhase,
+    },
+    Fork {
+        child_id: String,
+        writer_seq: i64,
+    },
+    PreviewLanding {
+        target_branch: String,
+    },
+    LandingPatch {
+        base_ref: String,
+        head_ref: String,
+        path: String,
+        old_path: Option<String>,
+    },
+    Land(ollie_core::LandingRequest),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WorktreeReply {
+    Reverted {
+        turn_seq: i64,
+    },
+    Forked {
+        child_id: String,
+        worktree_path: String,
+    },
+    Preview(ollie_core::LandingPreview),
+    Patch(String),
+    Landed(ollie_core::LandWorktreeResult),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +179,14 @@ pub struct Workspace {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
+    #[serde(default)]
+    pub review: bool,
+    #[serde(default)]
+    pub mcp_servers: Vec<ollie_core::SshMcpServer>,
+    /// Digests, in the exact order the blobs were sent on this stream.
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    pub agent_id: String,
     pub workspace: Workspace,
     pub seq: i64,
     pub turn_id: String,
@@ -144,9 +202,13 @@ pub struct Run {
 impl Run {
     pub fn new(workspace: Workspace, seq: i64, req: &AgentTurnRequest) -> Self {
         Self {
+            agent_id: req.agent_id.clone(),
             workspace,
             seq,
             turn_id: req.turn_id.clone(),
+            review: false,
+            mcp_servers: Vec::new(),
+            attachments: Vec::new(),
             prompt: req.prompt.clone(),
             context_blocks: req.context_blocks.clone(),
             model_id: req.model_id.clone(),
@@ -205,6 +267,7 @@ impl From<DiffView<'_>> for View {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Control {
+    Steer { id: u64, note: String },
     Approve { id: u64, decision: ApprovalDecision },
     Answer { id: u64, answer: Option<String> },
     Cancel,
@@ -213,12 +276,17 @@ pub enum Control {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Response {
+    Steered {
+        id: u64,
+        error: Option<String>,
+    },
     Ready,
     Probe(Probe),
     Directories(Directories),
     Repository(Repository),
     Prepared(Prepared),
     Diff(WorktreeDiffResponse),
+    Worktree(WorktreeReply),
     Status(Status),
     Finished(Box<Finished>),
     Event(AgentRuntimeEvent),
@@ -237,6 +305,7 @@ pub enum Response {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Probe {
+    pub agent_ids: Vec<String>,
     pub home: String,
     pub git_version: Option<String>,
     pub codex_version: Option<String>,

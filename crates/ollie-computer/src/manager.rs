@@ -2640,6 +2640,7 @@ mod tests {
 
         let locked = ComputerScope::LockedWindow {
             window_id: 10,
+            pid: 100,
             app_name: "Safari".into(),
             title: "Docs".into(),
         };

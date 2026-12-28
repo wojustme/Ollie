@@ -30,6 +30,7 @@ import {
 } from "../ipc/computer";
 import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import type { ComputerPermissionKind } from "../ipc/types";
+import { ComputerActivityHistory } from "./ComputerActivityHistory";
 import { Switch } from "../components/Switch";
 
 export const ComputerUseSection: React.FC = () => {
@@ -847,6 +848,7 @@ export const ComputerUseSection: React.FC = () => {
           </div>
         </>
       )}
+      <ComputerActivityHistory />
     </div>
   );
 };
