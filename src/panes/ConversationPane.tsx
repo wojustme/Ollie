@@ -51,7 +51,7 @@ import { extractScreenshotPath, getScreenshotFileName } from "../ipc/computer";
 import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import { approvalChoices } from "../ipc/approvals";
 import { composerDrafts } from "../ipc/drafts";
-import { builtinModelName, isBuiltinAgent, limitedChatgptVersion } from "../ipc/builtin";
+import { builtinModelName, isBuiltinAgent, isBuiltinContextFull, limitedChatgptVersion } from "../ipc/builtin";
 import { ChatgptUsageButton } from "../components/ChatgptUsageButton";
 import { historyActions, isThreadRunning, reviewerForTurn, shouldShowContextTag } from "../ipc/collaboration";
 import {
@@ -65,6 +65,7 @@ import { extractFileRefFromSummary, joinWorkspacePath } from "../utils/filePaths
 import {
   resolveEffectiveToolCallStatus,
   summarizeTurnToolCalls,
+  toolDisplayName,
 } from "../utils/toolSummary";
 import type {
   AgentDoctorItem,
@@ -391,10 +392,11 @@ const ToolCallDetails: React.FC<{
 
 const ToolCallItem: React.FC<{
   call: ToolCallRecord;
+  builtin: boolean;
   turnStatus: TurnRecord["status"];
   isTurnRunning: boolean;
   onOpenFile?: (click: MarkdownFileClick) => void;
-}> = React.memo(({ call, turnStatus, isTurnRunning, onOpenFile }) => {
+}> = React.memo(({ call, builtin, turnStatus, isTurnRunning, onOpenFile }) => {
   const { t } = useI18n();
   const effectiveStatus = resolveEffectiveToolCallStatus(
     call.status,
@@ -406,7 +408,7 @@ const ToolCallItem: React.FC<{
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const activity = call.name === "subAgentActivity";
   const collaboration = call.name === "collabAgentToolCall";
-  const label = activity ? t("subAgentActivity") : collaboration ? t("subAgentCollaboration") : call.name;
+  const label = toolDisplayName(call.name, builtin, t);
   const timestamp = open && formatTurnTimestamp(call.startedAt);
   const fileRef = useMemo(
     () => (onOpenFile ? extractFileRefFromSummary(call.inputSummary) : null),
@@ -1063,11 +1065,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                     {!toolsOpen && activePreviewTool && (
                       <span className="tool-ops-live-preview mono">
                         <span className="tool-ops-preview-name">
-                          {activePreviewTool.name === "subAgentActivity"
-                            ? t("subAgentActivity")
-                            : activePreviewTool.name === "collabAgentToolCall"
-                              ? t("subAgentCollaboration")
-                              : activePreviewTool.name}
+                          {toolDisplayName(activePreviewTool.name, builtinModel !== null, t)}
                         </span>
                         {activePreviewTool.inputSummary && (
                           <span className="tool-ops-preview-arg">
@@ -1112,6 +1110,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                         <ToolCallItem
                           key={call.callId}
                           call={call}
+                          builtin={builtinModel !== null}
                           turnStatus={turn.status}
                           isTurnRunning={isRunning}
                           onOpenFile={onOpenFile}
@@ -1163,7 +1162,9 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
             {turn.status === "failed" && turn.errorMessage && (
               <div className="turn-error-banner">
                 <span className="turn-error-text" title={planLimit ? turn.errorMessage : undefined}>
-                  {planLimit ? t("chatgptUsageLimit") : turn.errorMessage}
+                  {planLimit ? t("chatgptUsageLimit")
+                    : builtinModel !== null && isBuiltinContextFull(turn.errorMessage) ? t("ollieContextFull")
+                    : turn.errorMessage}
                 </span>
                 {planLimit ? <ChatgptUsageButton className="btn btn-xs btn-primary" /> : canRetry && (
                   <button

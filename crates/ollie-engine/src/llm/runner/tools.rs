@@ -1,8 +1,12 @@
 //! One-turn project reads. Only the model receives file contents; the durable
 //! tool card contains an access receipt, not a second copy of the file.
+mod git;
 use ollie_agents::{AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, CancellationToken};
 use ollie_core::{now_rfc3339, ToolCallKind, ToolCallRecord, ToolCallStatus};
-use ollie_workspace::files::{check_path, list_filtered, preview_filtered};
+use ollie_workspace::files::{
+    check_path, generated_directory, list_filtered, read_lines_filtered, search_text_filtered,
+    MAX_QUERY_BYTES,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -13,7 +17,7 @@ const INVALID: &str = "Invalid tool name or arguments.";
 const UNAVAILABLE: &str = "Path unavailable or not permitted.";
 
 pub(super) fn definitions() -> Value {
-    json!([
+    let mut definitions = json!([
         {"type":"function","function":{
             "name":"list_files",
             "description":"List one directory. Provide a non-empty query to recursively search file paths. Use an empty path for the project root.",
@@ -23,12 +27,24 @@ pub(super) fn definitions() -> Value {
         }},
         {"type":"function","function":{
             "name":"read_file",
-            "description":"Read numbered UTF-8 lines from a project-relative path. Optional one-based line numbers are inclusive.",
+            "description":"Read numbered UTF-8 lines from a project-relative path. Optional one-based line numbers are inclusive. Use startLine to continue a truncated result. Scans up to 32 MiB.",
             "parameters":{"type":"object","properties":{
                 "path":{"type":"string"},"startLine":{"type":"integer","minimum":1},"endLine":{"type":"integer","minimum":1}
             },"required":["path"],"additionalProperties":false}
+        }},
+        {"type":"function","function":{
+            "name":"search_text",
+            "description":"Find a case-sensitive literal in project text. Optional path is a file or recursive directory (default root). Returns path:line: snippet. Narrow the path if truncated. Query up to 256 UTF-8 bytes.",
+            "parameters":{"type":"object","properties":{
+                "path":{"type":"string"},"query":{"type":"string","minLength":1,"maxLength":MAX_QUERY_BYTES}
+            },"required":["query"],"additionalProperties":false}
         }}
-    ])
+    ]);
+    definitions
+        .as_array_mut()
+        .unwrap()
+        .append(git::definitions().as_array_mut().unwrap());
+    definitions
 }
 
 #[derive(Default)]
@@ -64,12 +80,21 @@ struct Read {
 enum Operation {
     List(List),
     Read(Read),
+    Search(List),
+    Git(git::Git),
+}
+
+struct Output {
+    content: String,
+    receipt: String,
+    files_read: Vec<String>,
 }
 
 fn allowed(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let name = lower.as_str();
-    !name.starts_with(".env")
+    !generated_directory(name)
+        && !name.starts_with(".env")
         && !name.starts_with("id_rsa")
         && !name.starts_with("id_ed25519")
         && !name.starts_with("id_ecdsa")
@@ -108,14 +133,28 @@ fn allowed(name: &str) -> bool {
 
 impl Operation {
     fn parse(call: &Call) -> Result<Self, &'static str> {
+        // Serde also accepts positional arrays for structs. Tool arguments
+        // must be the named object advertised in the model schema.
+        if !call.arguments.trim_start().starts_with('{') {
+            return Err(INVALID);
+        }
         match call.name.as_str() {
-            "list_files" => {
+            "list_files" | "search_text" => {
                 let mut args: List = serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;
                 if args.path == "." {
                     args.path.clear();
                 }
                 check_path(&args.path, true).map_err(|_| UNAVAILABLE)?;
-                Ok(Self::List(args))
+                if call.name == "list_files" {
+                    Ok(Self::List(args))
+                } else if args.query.trim().is_empty()
+                    || args.query.len() > MAX_QUERY_BYTES
+                    || args.query.contains(['\r', '\n', '\0'])
+                {
+                    Err(INVALID)
+                } else {
+                    Ok(Self::Search(args))
+                }
             }
             "read_file" => {
                 let args: Read = serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;
@@ -126,14 +165,15 @@ impl Operation {
                 }
                 Ok(Self::Read(args))
             }
-            _ => Err(INVALID),
+            _ => git::Git::parse(call).map(Self::Git),
         }
     }
 
     fn summary(&self) -> String {
         match self {
-            Self::List(args) if args.path.is_empty() => ".".into(),
-            Self::List(args) => args.path.clone(),
+            Self::List(args) | Self::Search(args) if args.path.is_empty() => ".".into(),
+            Self::List(args) | Self::Search(args) => args.path.clone(),
+            Self::Git(git) => git.summary(),
             Self::Read(args) => format!(
                 "{}:{}-{}",
                 args.path,
@@ -144,18 +184,50 @@ impl Operation {
         }
     }
 
-    fn execute(
-        self,
-        root: &Path,
-        cancel: &CancellationToken,
-    ) -> Result<(String, String), &'static str> {
+    fn execute(self, root: &Path, cancel: &CancellationToken) -> Result<Output, &'static str> {
         if cancel.is_cancelled() {
             return Err("Cancelled");
         }
         let mut content = String::new();
+        let mut files_read = Vec::new();
         let mut truncated;
         let mut receipt;
         match self {
+            Self::Git(git) => {
+                let (content, receipt) = git.execute(root, cancel)?;
+                return Ok(Output {
+                    content,
+                    receipt,
+                    files_read,
+                });
+            }
+            Self::Search(args) => {
+                let result = search_text_filtered(root, &args.path, &args.query, allowed, || {
+                    cancel.is_cancelled()
+                })
+                .map_err(|_| UNAVAILABLE)?;
+                truncated = result.truncated;
+                let mut count = 0;
+                for hit in result.hits {
+                    let line = format!("{}:{}: {}\n", hit.path, hit.line, hit.snippet);
+                    if content.len() + line.len() > MAX_RESULT - TRUNCATED.len() {
+                        truncated = true;
+                        break;
+                    }
+                    content.push_str(&line);
+                    count += 1;
+                    if files_read.last() != Some(&hit.path) {
+                        files_read.push(hit.path);
+                    }
+                }
+                let lines = if count == 1 { "line" } else { "lines" };
+                let files = if files_read.len() == 1 {
+                    "file"
+                } else {
+                    "files"
+                };
+                receipt = format!("{count} matching {lines} in {} {files}", files_read.len());
+            }
             Self::List(args) => {
                 let result = list_filtered(root, &args.path, &args.query, allowed, || {
                     cancel.is_cancelled()
@@ -176,33 +248,36 @@ impl Operation {
                 receipt = format!("{} entries", content.lines().count());
             }
             Self::Read(args) => {
-                let file = preview_filtered(root, &args.path, allowed).map_err(|_| UNAVAILABLE)?;
+                let start = args.start_line.unwrap_or(1);
+                let end = args.end_line.unwrap_or(usize::MAX);
+                let file = read_lines_filtered(root, &args.path, start, end, allowed, || {
+                    cancel.is_cancelled()
+                })
+                .map_err(|_| UNAVAILABLE)?;
                 let text = file
                     .text
                     .ok_or("Only plain UTF-8 text files are supported.")?;
-                let start = args.start_line.unwrap_or(1);
-                let end = args.end_line.unwrap_or(usize::MAX);
                 truncated = file.truncated;
                 let mut last = 0;
-                for (index, line) in text.lines().enumerate().skip(start - 1) {
-                    let number = index + 1;
-                    if number > end {
-                        truncated = false;
-                        break;
-                    }
-                    last = number;
+                for (index, line) in text.lines().enumerate() {
+                    let number = start + index;
                     let numbered = format!("{number}: {line}\n");
                     let available = MAX_RESULT - TRUNCATED.len() - content.len();
                     if numbered.len() > available {
-                        content.push_str(&numbered[..numbered.floor_char_boundary(available)]);
+                        if last == 0 {
+                            content.push_str(&numbered[..numbered.floor_char_boundary(available)]);
+                            last = number;
+                        }
                         truncated = true;
                         break;
                     }
+                    last = number;
                     content.push_str(&numbered);
                 }
                 if last == 0 && (start > 1 || file.truncated) {
-                    return Err("Line range outside the available preview.");
+                    return Err("Line range outside the file or 32 MiB scan limit.");
                 }
+                files_read.push(args.path);
                 receipt = if last == 0 {
                     "Empty file".into()
                 } else {
@@ -217,7 +292,11 @@ impl Operation {
             content.push_str(TRUNCATED);
             receipt.push_str(" [truncated]");
         }
-        Ok((content, receipt))
+        Ok(Output {
+            content,
+            receipt,
+            files_read,
+        })
     }
 }
 
@@ -230,8 +309,8 @@ pub(super) async fn execute(
 ) -> Value {
     let operation = Operation::parse(call);
     let kind = match operation {
-        Ok(Operation::List(_)) => ToolCallKind::Search,
-        Ok(Operation::Read(_)) => ToolCallKind::Read,
+        Ok(Operation::List(_) | Operation::Search(_)) => ToolCallKind::Search,
+        Ok(Operation::Read(_) | Operation::Git(_)) => ToolCallKind::Read,
         Err(_) => ToolCallKind::Other,
     };
     let mut tool = ToolCallRecord {
@@ -261,28 +340,23 @@ pub(super) async fn execute(
         Err(error) => Err(error),
         Ok(op) => {
             let root = root.to_owned();
-            let file = match &op {
-                Operation::Read(args) => Some(args.path.clone()),
-                _ => None,
-            };
             let cancel = cancel.clone();
-            let result = tokio::task::spawn_blocking(move || op.execute(&root, &cancel))
+            tokio::task::spawn_blocking(move || op.execute(&root, &cancel))
                 .await
-                .unwrap_or(Err(UNAVAILABLE));
-            if let (Ok(_), Some(path)) = (&result, file) {
-                if !outcome.footprint.files_read.contains(&path) {
-                    outcome.footprint.files_read.push(path.clone());
-                }
-                files_read.push(path);
-            }
-            result
+                .unwrap_or(Err(UNAVAILABLE))
         }
     };
     let content = match result {
-        Ok((text, receipt)) => {
+        Ok(output) => {
+            files_read = output.files_read;
+            for path in &files_read {
+                if !outcome.footprint.files_read.contains(path) {
+                    outcome.footprint.files_read.push(path.clone());
+                }
+            }
             tool.status = ToolCallStatus::Completed;
-            tool.output_preview = receipt;
-            text
+            tool.output_preview = output.receipt;
+            output.content
         }
         Err(error) => {
             tool.status = if error == UNAVAILABLE || error == INVALID {
@@ -321,6 +395,7 @@ mod tests {
             arguments: arguments.to_string(),
         })?
         .execute(root, &CancellationToken::new())
+        .map(|out| (out.content, out.receipt))
     }
 
     #[test]
@@ -342,15 +417,76 @@ mod tests {
                 invoke(root, "read_file", json!({"path":name})).unwrap_err(),
                 UNAVAILABLE
             );
+            assert_eq!(
+                invoke(root, "search_text", json!({"path":name, "query":"send"})).unwrap_err(),
+                UNAVAILABLE
+            );
         }
         fs::create_dir(root.join(".ssh")).unwrap();
         fs::write(root.join(".ssh/note.txt"), "private").unwrap();
+        for folder in [".git", "target", "node_modules", "DIST"] {
+            fs::create_dir(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join("note.txt"), "private").unwrap();
+            assert!(invoke(
+                root,
+                "search_text",
+                json!({"path":folder,"query":"private"})
+            )
+            .is_err());
+            assert!(invoke(
+                root,
+                "read_file",
+                json!({"path":format!("{folder}/note.txt")})
+            )
+            .is_err());
+        }
         fs::write(root.join("note.txt"), "visible").unwrap();
         for args in [json!({}), json!({"path":".","query":"note"})] {
             assert_eq!(invoke(root, "list_files", args).unwrap().0, "note.txt\n");
         }
         assert!(invoke(root, "list_files", json!({"path":".ssh"})).is_err());
         assert!(invoke(root, "read_file", json!({"path":".ssh/note.txt"})).is_err());
+        for query in ["private", "send"] {
+            assert_eq!(
+                invoke(root, "search_text", json!({"query":query}))
+                    .unwrap()
+                    .0,
+                "[empty]"
+            );
+        }
+    }
+
+    #[test]
+    fn searches_validate_arguments_and_only_return_whole_bounded_snippets() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let input = format!("{}Definition{}\n", "文".repeat(100), "🕊".repeat(100));
+        fs::write(root.join("source.rs"), input.repeat(100)).unwrap();
+        for args in [
+            json!({}),
+            json!({"query":" "}),
+            json!({"query":"a\nb"}),
+            json!({"query":"x".repeat(257)}),
+            json!({"path":"../x","query":"Name"}),
+            json!({"query":"Name","regex":true}),
+            json!(["source.rs", "Name"]),
+        ] {
+            assert!(invoke(root, "search_text", args).is_err());
+        }
+        let (text, receipt) = invoke(
+            root,
+            "search_text",
+            json!({"path":".","query":"Definition"}),
+        )
+        .unwrap();
+        assert!(text.starts_with("source.rs:1: …"));
+        assert!(text.len() <= MAX_RESULT && text.ends_with(TRUNCATED));
+        assert!(text
+            .strip_suffix(TRUNCATED)
+            .unwrap()
+            .lines()
+            .all(|line| line.contains("Definition") && line.ends_with('…')));
+        assert!(receipt.contains("truncated") && !receipt.contains("Definition"));
     }
 
     #[test]

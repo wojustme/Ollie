@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Plus } from "lucide-react";
+import { Plus, Scissors } from "lucide-react";
 import { formatCost, formatTokenMetric, useI18n } from "../i18n";
 import { threadUsage } from "../ipc/commands";
 import type { AgentModelDescriptor, ThreadRecord, ThreadUsage } from "../ipc/types";
@@ -23,21 +23,28 @@ export function computeContextUsageStats(
   const totalTokens = thread.totalInputTokens + thread.totalOutputTokens;
   if (!totalTokens && !usage?.finishedTurns) return null;
 
-  const context = models && usage?.context &&
-    (!selectedModelId || usage.context.modelId === selectedModelId) ? usage.context : null;
+  const snapshot = usage?.context;
+  // An Ollie model ID pins the provider and connection version. A disabled
+  // connection is no longer eligible, even if a model has the same name.
+  const available = snapshot?.modelId ? models?.find((model) => model.id === snapshot.modelId) : undefined;
+  const context = models && snapshot && (!selectedModelId || snapshot.modelId === selectedModelId)
+    && (!snapshot.builtin || available) ? snapshot : null;
   const effectivePromptTokens = context ? Math.max(context.inputTokens, context.cacheReadTokens) : null;
   const cacheHitPct = context && context.cacheReadTokens > 0 && effectivePromptTokens
     ? Math.round((context.cacheReadTokens / effectivePromptTokens) * 100)
     : null;
   // Never borrow a context window from the first model in a provider's list.
-  const capacity = context?.modelId ? models?.find((model) => model.id === context.modelId)?.contextWindow : null;
+  const capacity = context ? available?.contextWindow : null;
   const limit = capacity && capacity > 0 ? capacity : null;
   const ratio = limit && effectivePromptTokens !== null ? Math.min(1, effectivePromptTokens / limit) : null;
   const pct = ratio === null ? null : Math.round(ratio * 100);
   const tone = pct == null ? "neutral" : pct >= 85 ? "danger" : pct >= 65 ? "warn" : "normal";
 
   return {
-    effectivePromptTokens, limit, ratio, pct, tone, cacheHitPct, totalTokens,
+    effectivePromptTokens, limit, ratio, pct, tone, cacheHitPct,
+    // The request estimate says nothing about the provider's billed total.
+    totalTokens: totalTokens === 0 && snapshot?.builtin?.estimated ? null : totalTokens,
+    builtin: context?.builtin ?? null,
     totalCostText: formatCost(usage?.totalCostUsd),
     partialCost: usage && usage.pricedTurns > 0 && usage.pricedTurns < usage.finishedTurns
       ? { priced: usage.pricedTurns, total: usage.finishedTurns } : null,
@@ -76,21 +83,31 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(
 
     const dashOffset = stats.ratio != null
       ? CIRCUMFERENCE * (1 - Math.max(0.03, stats.ratio)) : CIRCUMFERENCE;
-    const badge = stats.pct != null ? `${stats.pct}%`
+    const pct = stats.pct === 0 && stats.ratio ? "<1" : stats.pct;
+    const badge = pct != null ? `${pct}%`
       : stats.effectivePromptTokens != null ? formatTokenMetric(stats.effectivePromptTokens) : "—";
+    const history = stats.builtin;
+    const shortened = history && (history.compactedTurns > 0 || history.omittedTurns > 0);
+    const usageLabel = !history ? "contextUsageUsed"
+      : history.estimated ? "contextUsageEstimate" : "contextUsageRequest";
     const summaryLabel = stats.effectivePromptTokens == null ? t("contextUsageUnknown")
-      : stats.pct != null
-        ? t("contextUsageUsed", {
+      : pct != null
+        ? t(usageLabel, {
             used: formatTokenMetric(stats.effectivePromptTokens),
             limit: formatTokenMetric(stats.limit!),
-            pct: stats.pct,
+            pct,
           })
         : t("contextUsageNoLimit", { used: formatTokenMetric(stats.effectivePromptTokens) });
+    const historyRows = history ? [
+      [t("contextFullTurns"), history.historyTurns],
+      [t("contextCompactedTurns"), history.compactedTurns],
+      [t("contextOmittedTurns"), history.omittedTurns],
+    ] as const : [];
+    const label = [t("contextUsageTitle"), summaryLabel, ...historyRows.map(([name, count]) => `${name} ${count}`)].join(" · ");
 
     return (
       <ComposerPopover
-        label={`${t("contextUsageTitle")} · ${summaryLabel}`}
-        title={`${t("contextUsageTitle")} · ${summaryLabel}`}
+        label={label}
         buttonClass={`context-ring-btn tone-${stats.tone}`}
         panelClass="context-ring-popover"
         alignRight
@@ -121,6 +138,7 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(
             <span className="context-ring-pct mono">
               {badge}
             </span>
+            {shortened && <Scissors size={12} aria-hidden />}
           </>
         }
       >
@@ -144,6 +162,19 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(
 
             <div className="context-ring-meta-text">{summaryLabel}</div>
 
+            {history && (
+              <div className="context-ring-rows">
+                <div className="context-ring-meta-text">{t("contextHistory")}</div>
+                {historyRows.map(([name, count]) => (
+                  <div className="context-ring-row" key={name}>
+                    <span>{name}</span>
+                    <span className="mono">{count}</span>
+                  </div>
+                ))}
+                {shortened && <div className="context-ring-meta-text">{t("contextHistoryHint")}</div>}
+              </div>
+            )}
+
             <div className="context-ring-rows">
               {stats.cacheHitPct != null && (
                 <div className="context-ring-row">
@@ -153,7 +184,8 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(
               )}
               <div className="context-ring-row">
                 <span>{t("contextUsageTotalTokens")}</span>
-                <span className="mono">{formatTokenMetric(stats.totalTokens)} tok</span>
+                <span className="mono">{stats.totalTokens === null
+                  ? t("contextUsageNotReported") : `${formatTokenMetric(stats.totalTokens)} tok`}</span>
               </div>
               <div className="context-ring-row">
                 <span>{t("contextUsageTotalCost")}</span>

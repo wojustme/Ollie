@@ -11,7 +11,7 @@ use ollie_workspace::snapshot::capture_snapshot_for;
 pub(super) enum TurnRole {
     Writer {
         binding: SessionBinding,
-        llm: Option<Box<llm::Target>>,
+        llm: Option<Box<llm::runner::Prepared>>,
         remote: Option<Box<remote::RemoteTurn>>,
         reviewer: Option<&'static str>,
         capture_snapshots: bool,
@@ -238,7 +238,30 @@ impl OllieEngine {
                 target
                     .prepare_input(reasoning_effort.as_deref(), &input.attachments)
                     .await?;
-                Ok::<_, OllieError>(target)
+                target.extended_read =
+                    input.allow_project_read && input.project_read_version == Some(2);
+                // Prepare exactly the body we will send. A deterministic input
+                // failure must not create a workspace, replace history, or
+                // acknowledge an outbox item.
+                let store = Arc::clone(&self.store);
+                let id = input.thread_id.clone();
+                let prompt = input.prompt.clone();
+                let instructions = project.as_ref().and_then(|p| p.system_prompt.clone());
+                let effort = reasoning_effort.clone();
+                let before = input.edit_from_seq;
+                tokio::task::spawn_blocking(move || {
+                    llm::runner::prepare(
+                        target,
+                        &store,
+                        &id,
+                        before,
+                        &prompt,
+                        instructions.as_deref(),
+                        effort.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|_| OllieError::Storage("Cannot prepare model context.".into()))?
             };
             Some(Box::new(tokio::select! {
                 _ = lease.cancel.cancelled() => return Err(OllieError::Cancelled("Turn cancelled.".into())),
@@ -411,7 +434,8 @@ impl OllieEngine {
                     "Active agent changed. Review the conversation.".into(),
                 ));
             }
-            if let Some(target) = &llm {
+            if let Some(prepared) = &llm {
+                let target = &prepared.target;
                 let config = self.get_llm_config()?;
                 let active = config.resolve(model_id.as_deref().unwrap_or_default());
                 if !active.is_some_and(|(p, m)| {
@@ -633,11 +657,12 @@ impl OllieEngine {
                 *reviewer,
                 *capture_snapshots,
                 remote.as_deref(),
-                llm.as_deref(),
+                llm.take(),
             ),
             TurnRole::Reviewer { remote, .. } => (None, None, false, remote.as_deref(), None),
         };
         let is_review = binding.is_none();
+        let builtin = llm.is_some();
         let computer_turn_guard = if remote.is_none() && !is_review && llm.is_none() {
             self.computer.restore_thread_scope(&self.store, &thread_id);
             Some(self.computer.register_active_turn(
@@ -671,9 +696,13 @@ impl OllieEngine {
         let mut remote_post = None;
         let drive = async {
             if let Some(target) = llm {
-                return Ok(
-                    llm::runner::run(target, &request, event_tx, lease.cancel.clone()).await,
-                );
+                return Ok(llm::runner::run_prepared(
+                    *target,
+                    &request,
+                    event_tx,
+                    lease.cancel.clone(),
+                )
+                .await);
             }
             if let Some(run) = remote {
                 let result = self
@@ -820,7 +849,7 @@ impl OllieEngine {
 
                 // Merge protocol-reported artifact footprint with rule-based extraction.
                 let extracted = extract_footprint(&turn.tool_calls, &turn.assistant_text);
-                turn.footprint = Some(if llm.is_some() {
+                turn.footprint = Some(if builtin {
                     // A denied read or a mention in prose is not an actual file access.
                     TurnArtifactFootprint {
                         summary: extracted.summary,

@@ -370,10 +370,23 @@ pub struct TokenUsage {
     pub total_cost_usd: Option<f64>,
 }
 
-/// Approximate context occupancy from the last prompt in the bound writing session.
+/// Counts refer to earlier visible exchanges in the last model request, not
+/// the accumulated cost of a whole tool loop.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinContext {
+    pub estimated: bool,
+    pub history_turns: u64,
+    pub compacted_turns: u64,
+    pub omitted_turns: u64,
+}
+
+/// Approximate context occupancy from the last prompt in the writing session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriterContextUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<BuiltinContext>,
     pub model_id: Option<String>,
     pub input_tokens: u64,
     pub cache_read_tokens: u64,
@@ -392,6 +405,8 @@ pub struct ThreadUsage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnArtifactFootprint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_context: Option<WriterContextUsage>,
     pub files_read: Vec<String>,
     pub files_modified: Vec<String>,
     pub commands_run: Vec<String>,
@@ -440,6 +455,9 @@ pub struct SendMessageInput {
     /// Applies only to this message. Keep legacy outbox payloads byte-identical.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_project_read: bool,
+    /// Only v2 grants content search and Git reads. Absent on legacy queued messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_read_version: Option<u8>,
     pub thread_id: String,
     pub prompt: String,
     pub agent_id: Option<String>,

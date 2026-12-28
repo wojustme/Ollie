@@ -235,6 +235,7 @@ impl SystemVault {
 struct Vault {
     entries: Mutex<std::collections::HashMap<String, String>>,
     fail_write: std::sync::atomic::AtomicBool,
+    fail_remove: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -254,6 +255,9 @@ impl Vault {
         Ok(())
     }
     fn remove(&self, p: &LlmProvider) -> OllieResult<()> {
+        if self.fail_remove.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(invalid(KEYCHAIN));
+        }
         self.entries.lock().remove(&credential_id(p));
         Ok(())
     }
@@ -361,6 +365,7 @@ impl OllieEngine {
                         api_key,
                         model,
                         allow_read: false,
+                        extended_read: false,
                     },
                     fingerprint,
                 ))
@@ -445,7 +450,8 @@ impl OllieEngine {
     ) -> OllieResult<LlmConfig> {
         self.llm_blocking(move |engine| {
             let mut verified = engine.llm.verified.lock();
-            let mut config = engine.get_llm_config()?;
+            let original = engine.get_llm_config()?;
+            let mut config = original.clone();
             if id == CHATGPT_PROVIDER_ID {
                 return Err(invalid("请通过 ChatGPT 退出登录。 / Use ChatGPT sign out."));
             }
@@ -457,16 +463,23 @@ impl OllieEngine {
                 .iter_mut()
                 .find(|p| p.id == id)
                 .ok_or_else(|| invalid(STALE))?;
-            if p.connected {
-                engine.llm.vault.remove(p)?;
-            }
+            let previous = p.connected.then(|| p.clone());
             p.connected = false;
             p.version.clear();
             if delete {
                 config.providers.retain(|p| p.id != id);
             }
             clear_stale_defaults(&mut config);
+            // Never delete the only credential while the persisted connection
+            // still depends on it. Callers share the configuration lock.
             engine.store.save_llm_config(&config)?;
+            if let Some(previous) = previous {
+                if let Err(err) = engine.llm.vault.remove(&previous) {
+                    // Keep the original generation available for a retry.
+                    engine.store.save_llm_config(&original)?;
+                    return Err(err);
+                }
+            }
             *verified = None;
             Ok(config)
         })
@@ -535,6 +548,7 @@ impl OllieEngine {
             api_key,
             model,
             allow_read,
+            extended_read: false,
         })
     }
 }

@@ -681,6 +681,7 @@ pub fn extract_footprint(
     let summary = extract_one_line_summary(assistant_text, &files_modified, &commands_run);
 
     TurnArtifactFootprint {
+        builtin_context: None,
         files_read,
         files_modified,
         commands_run,

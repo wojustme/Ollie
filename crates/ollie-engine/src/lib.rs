@@ -1012,6 +1012,7 @@ fn merge_footprints(
     };
 
     TurnArtifactFootprint {
+        builtin_context: None,
         files_read: files_read.into_iter().collect(),
         files_modified: files_modified.into_iter().collect(),
         commands_run,

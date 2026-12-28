@@ -171,6 +171,34 @@ async fn private_tool_continuations_usage_and_multimodal_input_are_protocol_spec
         let bodies = server.await.unwrap();
         let first = &bodies[0];
         let next = &bodies[1];
+        let tools = if protocol == GoogleGenerativeAi {
+            &first["tools"][0]["functionDeclarations"]
+        } else {
+            &first["tools"]
+        };
+        let names: Vec<_> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| {
+                let definition = if protocol == OpenaiCompletions {
+                    &tool["function"]
+                } else {
+                    tool
+                };
+                definition["name"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "list_files",
+                "read_file",
+                "search_text",
+                "git_status",
+                "git_diff"
+            ]
+        );
         assert!(!first.to_string().contains(SIGNATURE));
         assert!(next.to_string().contains(SIGNATURE));
         assert!(next.to_string().contains("fixture.rs"));
@@ -527,6 +555,9 @@ async fn chatgpt_uses_stateless_responses_and_replays_only_authorized_project_fu
         assert_eq!(body["tools"][0]["name"], "ollie_project");
         assert_eq!(body["tools"][0]["tools"][0]["name"], "list_files");
         assert_eq!(body["tools"][0]["tools"][1]["name"], "read_file");
+        assert_eq!(body["tools"][0]["tools"][2]["name"], "search_text");
+        assert_eq!(body["tools"][0]["tools"][3]["name"], "git_status");
+        assert_eq!(body["tools"][0]["tools"][4]["name"], "git_diff");
     }
     assert_eq!(bodies[1]["input"][3]["encrypted_content"], SIGNATURE);
     assert_eq!(bodies[1]["input"][4]["namespace"], "ollie_project");

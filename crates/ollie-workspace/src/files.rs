@@ -1,4 +1,7 @@
 //! Shared, bounded, descriptor-relative access to local checkout files.
+mod text;
+pub use text::{read_lines_filtered, search_text_filtered, SearchHit, TextSearch, MAX_QUERY_BYTES};
+
 use serde::Serialize;
 use std::{
     collections::VecDeque,
@@ -154,6 +157,22 @@ mod local {
         pin(root, path, directory)?.pop().ok_or_else(invalid)
     }
 
+    pub fn single_link(file: &File) -> io::Result<bool> {
+        use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        // SAFETY: the borrowed File keeps the handle live and the API fills
+        // the entire output structure on success. Do not reopen by path here.
+        unsafe {
+            if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.assume_init().nNumberOfLinks == 1)
+        }
+    }
+
     pub fn visit(
         root: &Path,
         path: &str,
@@ -182,6 +201,24 @@ pub fn list(root: &Path, path: &str, query: &str) -> io::Result<Listing> {
     list_filtered(root, path, query, |_| true, || false)
 }
 
+/// Shared with the private Git view so generated trees can be skipped before
+/// their untracked entries count against the status output budget.
+pub const GENERATED_DIRECTORIES: &[&str] = &[
+    "node_modules",
+    "target",
+    ".venv",
+    ".next",
+    "dist",
+    "build",
+    "__pycache__",
+];
+
+pub fn generated_directory(name: &str) -> bool {
+    GENERATED_DIRECTORIES
+        .iter()
+        .any(|dir| name.eq_ignore_ascii_case(dir))
+}
+
 /// Apply an additional component policy before traversal as well as before listing a name.
 pub fn list_filtered(
     root: &Path,
@@ -190,21 +227,50 @@ pub fn list_filtered(
     allow: impl Fn(&str) -> bool,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<Listing> {
-    if !path.is_empty() && !path.split('/').all(&allow) {
-        return Err(invalid());
-    }
-    check_path(path, true)?;
     if query.len() > MAX_PATH_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "File search is too long",
         ));
     }
-    let mut result = Listing::default();
     let query = query.trim().to_lowercase();
     let search = !query.is_empty();
-    let mut queue = VecDeque::from([path.to_owned()]);
     let limit = if search { MAX_MATCHES } else { MAX_ENTRIES };
+    let mut entries = Vec::new();
+    let truncated = walk_filtered(root, path, search, allow, cancelled, |child, directory| {
+        if search && !child.to_lowercase().contains(&query) {
+            return true;
+        }
+        if entries.len() >= limit {
+            return false;
+        }
+        entries.push(Entry {
+            path: child,
+            directory,
+        });
+        true
+    })?;
+    entries.sort_by_cached_key(|e| (!e.directory, e.path.to_lowercase()));
+    Ok(Listing { entries, truncated })
+}
+
+/// Recursive consumers receive only files. Returning false stops the walk,
+/// including any pending sibling directories, and marks results incomplete.
+fn walk_filtered(
+    root: &Path,
+    path: &str,
+    recursive: bool,
+    allow: impl Fn(&str) -> bool,
+    cancelled: impl Fn() -> bool,
+    mut visit: impl FnMut(String, bool) -> bool,
+) -> io::Result<bool> {
+    check_path(path, true)?;
+    if !path.is_empty() && !path.split('/').all(&allow) {
+        return Err(invalid());
+    }
+    let mut queue = VecDeque::from([path.to_owned()]);
+    let mut truncated = false;
+    let mut stopped = false;
     let mut scanned = 0;
     let mut visited = 0;
     while let Some(dir) = queue.pop_front() {
@@ -221,7 +287,7 @@ pub fn list_filtered(
             }
             scanned += 1;
             if scanned > MAX_SEARCH {
-                result.truncated = true;
+                stopped = true;
                 return false;
             }
             if !allow(name) {
@@ -233,64 +299,37 @@ pub fn list_filtered(
                 format!("{dir}/{name}")
             };
             if child.len() > MAX_PATH_BYTES {
-                result.truncated = true;
+                truncated = true;
                 return true;
             }
-            if search {
-                if directory {
-                    if !matches!(
-                        name,
-                        "node_modules"
-                            | "target"
-                            | ".venv"
-                            | ".next"
-                            | "dist"
-                            | "build"
-                            | "__pycache__"
-                    ) {
-                        if visited + queue.len() < MAX_DIRECTORIES {
-                            queue.push_back(child);
-                        } else {
-                            result.truncated = true;
-                        }
+            if recursive && directory {
+                if !generated_directory(name) {
+                    if visited + queue.len() < MAX_DIRECTORIES {
+                        queue.push_back(child);
+                    } else {
+                        truncated = true;
                     }
-                    return true;
                 }
-                if !child.to_lowercase().contains(&query) {
-                    return true;
-                }
+                return true;
             }
-            if result.entries.len() >= limit {
-                result.truncated = true;
-                return false;
-            }
-            result.entries.push(Entry {
-                path: child,
-                directory,
-            });
-            true
+            stopped = !visit(child, directory);
+            !stopped
         });
         if let Err(error) = read {
             if dir == path {
                 return Err(error);
             }
             // A subdirectory might have disappeared during a search.
-            result.truncated = true;
+            truncated = true;
         }
-        if scanned > MAX_SEARCH || result.entries.len() >= limit {
-            if !queue.is_empty() {
-                result.truncated = true;
-            }
+        if stopped {
             break;
         }
     }
     if cancelled() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    result
-        .entries
-        .sort_by_cached_key(|e| (!e.directory, e.path.to_lowercase()));
-    Ok(result)
+    Ok(truncated || stopped)
 }
 
 pub fn preview(root: &Path, path: &str) -> io::Result<Preview> {
@@ -302,16 +341,30 @@ pub fn preview_filtered(
     path: &str,
     allow: impl Fn(&str) -> bool,
 ) -> io::Result<Preview> {
+    preview_file(open_filtered(root, path, allow)?)
+}
+
+/// Return the very handle checked for type and link count. Model-facing
+/// consumers apply their own content and size limits to this handle.
+pub fn open_filtered(root: &Path, path: &str, allow: impl Fn(&str) -> bool) -> io::Result<File> {
+    check_path(path, false)?;
     if !path.split('/').all(allow) {
         return Err(invalid());
     }
     let file = local::open_path(root, path, false)?;
-    // A second directory entry can hide the name of a blocked credential.
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) != 1 {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(invalid());
     }
-    preview_file(file)
+    // A second directory entry can hide the name of a blocked credential.
+    #[cfg(unix)]
+    let single_link = std::os::unix::fs::MetadataExt::nlink(&metadata) == 1;
+    #[cfg(windows)]
+    let single_link = local::single_link(&file)?;
+    if !single_link {
+        return Err(invalid());
+    }
+    Ok(file)
 }
 
 fn preview_file(file: File) -> io::Result<Preview> {

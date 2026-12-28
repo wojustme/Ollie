@@ -468,6 +468,7 @@ impl OllieEngine {
                 api_key: tokens.access_token.clone(),
                 model,
                 allow_read,
+                extended_read: false,
             })
         })
         .await

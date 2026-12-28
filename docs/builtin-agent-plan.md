@@ -1,6 +1,6 @@
 # Ollie 内置 Agent 与 LLM 接入开发计划
 
-**进度**　P0、P1 和 P2 已接入桌面端，见[使用步骤](../README.md#ollie-内置-agent)。四种协议、DeepSeek 预设和 ChatGPT 套餐请求已使用本机模拟服务验证。macOS 系统钥匙串已单独测试。浏览器预览仅模拟配置、登录和请求。真实 ChatGPT 套餐、各服务商 API Key 和 Windows 桌面仍待实测。
+**进度**　P0 至 P3 已接入桌面端，见[使用步骤](../README.md#ollie-内置-agent)。四种协议、DeepSeek 预设和 ChatGPT 套餐请求已使用本机模拟服务验证。macOS 系统钥匙串已单独测试。浏览器预览仅模拟配置、登录和请求。DeepSeek Flash 的 OpenAI 格式已通过真实 API 验证。DeepSeek Anthropic 格式、ChatGPT 套餐、其他服务商和 Windows 桌面仍待实测。
 
 **首版目标**　在没有安装任何智能体 CLI 的电脑上，用户可以配置一个模型，选择 **Ollie** 开始多轮对话。在本地项目里，用户还可以允许 Ollie 查找、读取文件，得到带文件路径和行号的回答。
 
@@ -9,7 +9,7 @@
 1. 打开「模型与服务商」，选择 OpenAI 并填写 API Key。也可以添加兼容 Chat Completions 的自定义网关，填写服务地址、API Key 和模型 ID。
 2. 点击「测试连接」。界面明确提示会发送一条固定的短请求，可能产生费用。测试不带会话或项目内容。成功后保存，首个可用模型成为默认模型。
 3. 新建直聊，选择「Ollie · 内置」。输入框显示实际的服务商和模型。发送问题，观察流式回复，点击停止，再发送一条追问。重启后可继续对话。
-4. 打开本地项目，勾选「允许本轮读取项目文件」，提问「这个项目的启动命令定义在哪里？」工具卡显示查找、读取过程。回答引用实际读过的文件和行号，工作区没有被修改。
+4. 打开本地项目，勾选「允许本轮只读访问项目」，提问「这个项目的启动命令定义在哪里？」工具卡显示查找、读取过程。回答引用实际读过的文件和行号，工作区没有被修改。
 
 第 3 步完成即可内部试用。第 4 步把对话能力扩展为一个能自主调用工具的简单 Agent，是首版发布的验收条件。
 
@@ -20,6 +20,8 @@
 | P0 首版 | 先实现一种协议 `openai-completions`。支持通过 API Key 连接 OpenAI API 或自定义兼容网关。预设仅开放通过实测的组合 | 文本多轮、流式回复、停止、历史、用量、模型切换、待发队列、本地项目只读工具 |
 | P1 扩展模型 | 依次增加 OpenAI Responses、Anthropic Messages（Claude API Key）、Google Generative AI。DeepSeek、Kimi、OpenRouter 按实际兼容性逐项验证 | 按模型开放推理强度、图片输入和远端模型列表。各项能力单独验收 |
 | P2 ChatGPT 套餐 | 通过 [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) 在系统浏览器授权。支持多档案、续期、取消登录和退出 | 账户专属模型目录、流式 Responses、用量提示和逐条授权的项目只读工具 |
+| P2.1 可靠性 | 真实服务冒烟测试按已保存的协议和凭据执行 | 超窗预检先于编辑替换、待发回执和工作区准备。失败后保留草稿、历史和待发消息 |
+| P3 项目理解 | 使用现有服务商的工具协议 | 代码正文搜索、大文件按行读取、Git 状态与差异、长对话摘录、上下文用量、文件引用提示 |
 | 后续独立评估 | Claude 继续使用 API Key。内置 Agent 不读取 CLI 凭据 | 文件编辑、命令执行分别设计审批和隔离。MCP、电脑控制、SSH、Arena、互审和运行中追加指令另行排期 |
 
 ### P1 验收记录
@@ -44,7 +46,7 @@
 - 设置页将 DeepSeek 置顶并默认选中，保持原有默认模型。通信协议可选 [OpenAI 格式](https://api-docs.deepseek.com/api/create-chat-completion/)或 [Anthropic 格式](https://api-docs.deepseek.com/guides/anthropic_api/)，均使用 DeepSeek API Key，自动匹配固定地址。切换已保存的协议需重新输入密钥并测试，旧会话和待发消息不能自动改投。原有同名自定义网关保留自己的连接版本、模型和凭据。
 - 按[模型目录](https://api-docs.deepseek.com/api/list-models/)预置 `deepseek-flash` 和 `deepseek-v4-pro`，上下文均为 1,048,576 token，支持工具调用。仅 Flash 开放图片。自动档使用服务端默认，其他选项对应 `none`、`low`、`high`、`max`。
 - 连接测试关闭思考，最多输出 16 个 token。对话通过 `max_tokens` 设置输出上限，分别统计输入、输出和缓存命中。在[思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)下启用项目工具时，OpenAI 格式引用旧对话的可见内容，Anthropic 格式保留原始对话角色。两种格式都只在本轮工具续接时回传私有推理字段，不写入会话历史。
-- 本机模拟已验证模型导入、默认模型选择、余额不足提示、流式图片请求和连续工具调用。真实 API Key 验证待完成。
+- 本机模拟已验证模型导入、默认模型选择、余额不足提示、流式图片请求和连续工具调用。真实 DeepSeek Flash 的 OpenAI 格式已验证短请求、流式输出、搜索正文、工具续接和无授权追问。Anthropic 格式仍待实测。
 
 ### 兼容网关
 
@@ -102,7 +104,7 @@
 | --- | --- |
 | [useProjectAgents](../src/components/useProjectAgents.ts)、[ConversationConfig](../src/components/ConversationConfig.tsx)、[store](../src/ipc/store.ts) | 本地增加独立的 Ollie 候选，模型取自 LLM 配置。绕开 CLI 安装检查和探测缓存。沿用用户原有默认 Agent。检查内置 ID 与既有自定义 Agent 的冲突，禁止静默覆盖 |
 | [turns.rs](../crates/ollie-engine/src/turns.rs) 的 `send_inner` | 在创建工作区快照、改写历史或消费队列前检查目标、密钥和能力。内置路径不启动 CLI，不注入 MCP，不注册电脑控制。按模型验证图片和推理档位。SSH、非图片附件、自动审查和实时插话由前后端共同拦截 |
-| [session_manager.rs](../crates/ollie-engine/src/session_manager.rs) | 使用 `ReplayFolded`，跳过 CLI 账号选择和原生会话恢复。纳入项目指令、可见历史和当前问题，按上下文预算裁剪，预留输出空间。编辑重发只使用被编辑轮之前的历史，排除私有推理和原始工具输出 |
+| [session_manager.rs](../crates/ollie-engine/src/session_manager.rs) | 使用 `ReplayFolded`，跳过 CLI 账号选择和原生会话恢复。[内置上下文构造](../crates/ollie-engine/src/llm/runner/context.rs)纳入项目指令、可见历史和当前问题，按上下文预算裁剪，预留输出空间。编辑重发只使用被编辑轮之前的历史，排除私有推理和原始工具输出 |
 | [turns.rs](../crates/ollie-engine/src/turns.rs) 的 `execute_turn_task`、[events.rs](../crates/ollie-engine/src/events.rs) | 增加进程内执行分支，复用调度、取消令牌、有界事件通道和统一收尾。通过 `AgentRuntimeEvent` 发增量，用 `AgentTurnOutcome` 保存答案、工具记录、用量与终态。取消和中途断流保留已显示的文本，终态只写一次 |
 | [queue.rs](../crates/ollie-storage/src/queue.rs) | 首发和入队前按会话选择、项目默认、全局默认的顺序解析具体目标，线程与消息保存相同引用。已指定但失效的目标不得回退。地址、协议或认证身份变化使原连接版本失效，暂停相关队列。重启后沿用现有手动恢复和回执去重 |
 
@@ -110,8 +112,8 @@
 
 - **传输**　默认只允许 HTTPS。仅在开发环境中允许通过 HTTP 访问回环地址。拒绝带凭据、查询参数或片段的地址，禁止跨地址转发认证信息。连接测试与实际发送共用请求构造器。处理 SSE 拆包、多字节文本、工具参数分片和结束标记，区分认证、模型不可用、限流、超时和断流。收到内容后禁止自动重发。
 - **循环**　模型返回文本时持续展示。收到完整的工具调用后校验名称、参数和权限，按模型返回的索引顺序执行，按调用 ID 关联结果，再请求模型生成回答。每一步都能取消。上限为每轮 6 次模型请求、8 次工具调用、单次结果 16 KiB，超限明确提示。按实际返回累计用量，缺失时显示未知。
-- **工具边界**　从 [工作台文件命令](../src-tauri/src/commands/files.rs) 抽取可复用的跨平台文件访问逻辑到 `ollie-workspace`。仅提供 `list_files(path, query)` 和 `read_file(path, startLine, endLine)`。根目录固定为本轮实际工作树。拒绝绝对路径、目录穿越、链接逃逸、二进制、`.git`、`.env*` 和已知凭据文件。列表与读取使用同一过滤规则。
-- **用户控制**　直聊不提供文件工具。本地项目每轮默认关闭，启用时标明读取结果将发送给当前服务商。在 `SendMessageInput` 增加可选的 `allowProjectRead`，旧消息缺省为关闭。权限随该条消息保存，切换服务商或工作区后重新确认。工具卡展示相对路径、行范围、成功或失败和截断提示。所有执行模式都只开放这两项读取能力。
+- **工具边界**　从 [工作台文件命令](../src-tauri/src/commands/files.rs) 抽取可复用的跨平台文件访问逻辑到 `ollie-workspace`。本轮授权后提供 `list_files`、`read_file`、`search_text`、`git_status` 和 `git_diff`，具体参数和限制见[权限说明](permissions.md#ollie-内置-agent)。根目录固定为本轮实际工作树。拒绝绝对路径、目录穿越、链接逃逸、二进制、`.git`、`.env*` 和已知凭据文件。列表与读取使用同一过滤规则。
+- **用户控制**　直聊不提供文件工具。本地项目每轮默认关闭，启用时标明读取结果将发送给当前服务商。在 `SendMessageInput` 增加可选的 `allowProjectRead`，旧消息缺省为关闭。权限随该条消息保存，切换服务商或工作区后重新确认。工具卡展示相对路径、行范围、成功或失败和截断提示。当前授权需同时携带 `projectReadVersion: 2`。只有旧版授权的队列条目仍只能列目录和读文件。
 
 ## 六、P0 发布验收清单
 
@@ -121,10 +123,33 @@
 - [x] **路由与历史**　配置两个含同名模型的服务商，入队后修改默认值、禁用旧模型或更换地址。验证消息不会发往另一目标。重启不自动重发，编辑历史后旧后缀不进入新请求。
 - [x] **文件工具**　在隔离工作树和共享目录分别验证路径、行号和结果上限。未授权、越界、敏感路径、无效参数、模型反复调用时均能安全结束，工作区内容保持不变。
 - [x] **兼容性**　原有 CLI 发现、登录、发送、审批、停止不受影响。SSH 不展示内置 Agent。未支持的能力不会被静默执行或丢弃。中英文、窄窗口及亮暗模式可用。
-- [ ] **发布前外部验证**　在获授权的实际服务上测试首次连接和多轮问答。在 Windows 桌面验证系统凭据、工作区路径、流式输出和停止。
+- [x] **真实服务验证**　DeepSeek Flash 在 macOS 上通过 OpenAI 格式完成短连接测试、工具续接和后续问答。
+- [ ] **Windows 桌面**　验证系统凭据、工作区路径、链接过滤、流式输出和停止。
+
+## 七、P2.1 与 P3 回归范围
+
+| 场景 | 验收标准 |
+| --- | --- |
+| 编辑重发与队列 | 1024 token 窗口下发送 1500 个汉字，本地拒绝，不创建新轮次或回执。重新编辑第 2 轮时保留原来的 3 轮和草稿，待发消息可修改后手动恢复 |
+| 长对话 | 1M 窗口连续 12 轮短对话，最后一次请求仍包含首轮。窗口紧张时优先保留最近完整问答，在原角色中保留较早问答的首尾摘录，最后才省略。只读入最多 4096 轮，正文预算按窗口估算且最多 8 MiB，边界轮可再保留一组短摘录。原始对话不变 |
+| 用量 | 工具循环按最后一次模型请求展示上下文，整轮仍累计各步用量。服务商缺少输入统计时标为估算，估值不计入累计消耗 |
+| 代码定位 | 文件名不含目标符号，定义在 256 KiB 之后。按正文搜索取得相对路径和行号，定向读取能命中对应行。越界路径、凭据和链接无法读取 |
+| 变更检查 | 分开查看暂存与未暂存的差异，保留索引和工作区原状。Git 工具不可接收任意命令参数。无仓库时返回明确错误 |
+| 授权 | `@文件` 只插入相对路径。授权随单条消息保存，旧授权不会自动扩大。下一轮关闭授权时不允许继续调用工具 |
+
 
 ### 复验命令
 
 - `pnpm run check` 覆盖应用与扩展类型检查、测试、构建和 Rust 工作区。
 - `cargo test --locked -p ollie-engine llm::` 使用回环模拟服务，测试不需要外部密钥。
 - `cargo test --locked -p ollie-engine desktop_credential_roundtrip -- --ignored` 在已解锁的 macOS 或 Windows 桌面上使用随机凭据标识写入临时测试值并删除。
+
+### 真实服务复验
+
+[原生引擎冒烟测试](../crates/ollie-engine/tests/builtin_live.rs)默认跳过。使用桌面端已验证的连接，调用实际服务，会消耗少量额度。使用独立临时目录、合成文件和内存数据库，不读取现有会话或项目。ChatGPT 通过生产凭据库按需续期。每次只运行与当前配置匹配的一种。DeepSeek 需要启用 Flash 和工具调用，切换协议需在设置页重新提供密钥并验证。
+
+```bash
+OLLIE_LIVE_BUILTIN=deepseek-openai cargo test --locked -p ollie-engine --test builtin_live -- --ignored
+OLLIE_LIVE_BUILTIN=deepseek-anthropic cargo test --locked -p ollie-engine --test builtin_live -- --ignored
+OLLIE_LIVE_BUILTIN=chatgpt cargo test --locked -p ollie-engine --test builtin_live -- --ignored
+```

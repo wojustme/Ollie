@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from "react";
 import { Compass, GripVertical, ListOrdered, Loader2, Paperclip, Pencil, Play, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { builtinInputIssue, builtinModelName, findBuiltinModel, isBuiltinAgent } from "../ipc/builtin";
+import { builtinInputIssue, builtinModelName, findBuiltinModel, isBuiltinAgent, PROJECT_READ_VERSION } from "../ipc/builtin";
 import { queueContextChanged, queueNeedsReview, storeActions, useStoreSelector, type MessageQueue, type QueueSettings } from "../ipc/store";
 import { formatEffortLabel, formatModeLabel, getAgentMeta } from "../utils/agents";
 
@@ -192,7 +192,8 @@ export const QueuedMessages = React.memo(function QueuedMessages({
           const agent = getAgentMeta(settings.agentId, agents).name;
           const builtin = isBuiltinAgent(settings.agentId, agents);
           const model = builtin ? builtinModelName(config, settings.modelId) : settings.modelId;
-          const mode = builtin ? t(input.allowProjectRead ? "ollieRead" : files.length ? "ollieImages" : "ollieTextOnly")
+          const readLabel = input.projectReadVersion === PROJECT_READ_VERSION ? "ollieRead" : "ollieReadLegacy";
+          const mode = builtin ? t(input.allowProjectRead ? readLabel : files.length ? "ollieImages" : "ollieTextOnly")
             : formatModeLabel(settings.executionMode, t);
           const details = [agent, model || t("modelDefault"), mode,
             builtin && input.reasoningEffort && formatEffortLabel(input.reasoningEffort, t),

@@ -11,7 +11,7 @@ Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebVi
 
 ## 核心特性 / Key Features
 
-- **[Ollie 内置 Agent](#ollie-内置-agent)**。无需安装智能体 CLI。可授权使用 ChatGPT 套餐，或通过 API Key 连接 OpenAI、Anthropic、Google、DeepSeek 和兼容网关。支持流式对话、推理强度、图片输入和按消息授权的项目文件读取。
+- **[Ollie 内置 Agent](#ollie-内置-agent)**。无需安装智能体 CLI。可授权使用 ChatGPT 套餐，或通过 API Key 连接 OpenAI、Anthropic、Google、DeepSeek 和兼容网关。支持流式对话、推理强度、图片输入、长对话上下文管理，以及按消息授权的代码搜索、文件读取和 Git 变更检查。
 - **纯 Rust 零 Sidecar 架构 / Pure-Rust Zero-Sidecar Architecture**  
   前端通过 Tauri IPC 和 `ollie://event` 连接独立的 `ollie-engine` 模块。聊天与 Arena 每次读取 40 轮，采用虚拟滚动和增量 Markdown 渲染。
 - **MacBook 性能设置 / Performance modes**
@@ -47,7 +47,11 @@ Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebVi
 
 新建直聊或本地项目会话，在「对话配置」的 Agent 下拉框中选择「Ollie · 内置」，再选择模型。切换 Agent 时，模型列表、推理强度和推理速度会同步更新，只显示当前选择支持的选项。默认模型和推理强度只影响尚未选择模型的新会话。切换 ChatGPT 账户或退出当前账户会中断该账户的请求并保留历史。受影响的会话和待发消息需重新选择模型。
 
-模型支持时，可选择推理强度，或用「添加图片」、粘贴和拖放发送 PNG、JPEG、WebP。原图仅随本轮请求发送。追问若需要再次查看原图，请重新添加。在本地项目中，选择支持工具的模型并勾选「允许本轮读取项目文件」，例如询问“启动命令定义在哪个文件、哪一行？”文件列表或文本片段会发送给所选服务商。详见[访问范围](docs/permissions.md#ollie-内置-agent)。
+模型支持时，可选择推理强度，或用「添加图片」、粘贴和拖放发送 PNG、JPEG、WebP。原图仅随本轮请求发送。追问若需要再次查看原图，请重新添加。
+
+在本地项目中，选择支持工具的模型并勾选「允许本轮只读访问项目」。可以问“消息队列在哪里入库？请给出文件和行号”或“比较已暂存和未暂存的改动，列出还缺哪些测试”。Ollie 能搜索正文、按行读取文件、检查 Git 状态和差异。这些工具的结果会发送给所选服务商。单独使用 `@文件` 只插入路径。详见[访问范围](docs/permissions.md#ollie-内置-agent)。
+
+输入框旁的上下文圆环显示最近一次模型请求的输入用量，以及历史问答中完整保留、仅含摘录和已省略的轮数。窗口不足时在本机截取较早问答的首尾片段，完整记录仍可在会话内查看。首个请求若在本地预检时已超出窗口，编辑重发会保留原记录和草稿，待发消息会暂停并等待手动恢复。
 
 | 连接协议 | Base URL 示例 | Ollie 追加的请求路径 |
 | --- | --- | --- |

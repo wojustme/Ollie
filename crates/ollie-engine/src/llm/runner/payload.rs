@@ -15,8 +15,14 @@ pub(super) struct Prompt<'a> {
     pub effort: Option<&'a str>,
 }
 
-fn definitions(target: &Target) -> Value {
+pub(super) fn definitions(target: &Target) -> Value {
     let mut tools = tools::definitions();
+    if !target.extended_read {
+        tools
+            .as_array_mut()
+            .unwrap()
+            .retain(|t| super::legacy_tool(t["function"]["name"].as_str().unwrap_or_default()));
+    }
     if target.protocol == OpenaiCompletions {
         return tools;
     }

@@ -658,9 +658,10 @@
   font-variant-numeric: tabular-nums;
 }
 
-.context-ring-popover {
-  min-width: 248px;
-  max-width: 288px;
+.composer-popover.context-ring-popover {
+  width: min(288px, 100cqi);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
   padding: 11px 12px;
 }
 
@@ -1090,6 +1091,7 @@
   .composer-actions { gap: var(--tool-gap); }
 }
 @container (max-width: 540px) {
+  .composer-anchor:has(.context-ring-btn) { position: static; }
   .composer-config-trigger { font-size: 12px; gap: 4px; padding-inline: 5px; }
   .composer-config-trigger > svg { margin-left: 0; }
   .config-pill-model { padding-left: 4px; }

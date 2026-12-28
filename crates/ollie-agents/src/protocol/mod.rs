@@ -830,6 +830,7 @@ impl TurnAccumulator {
             plan_items: self.plan_items,
             usage,
             footprint: TurnArtifactFootprint {
+                builtin_context: None,
                 files_read,
                 files_modified,
                 commands_run,

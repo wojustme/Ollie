@@ -33,8 +33,8 @@ export function parseWorkspacePathRef(raw: string): FilePathRef | null {
   if (/[\s"'<>|*?`$;]/.test(trimmed)) return null;
   if (/^[a-zA-Z]+:\/\//.test(trimmed)) return null;
 
-  // Optional trailing :L42, :42, :42-60, :42:10
-  const lineMatch = /^(.*?):L?(\d+)(?:[-:]\d+)?$/.exec(trimmed);
+  // Optional trailing :L42, :42, :42-60, :42:10 or an open-ended Ollie read (:42-EOF).
+  const lineMatch = /^(.*?):L?(\d+)(?:[-:]\d+|-EOF)?$/.exec(trimmed);
   const rawPath = (lineMatch ? lineMatch[1]! : trimmed).replace(/^\.\//, "");
   const line = lineMatch ? Number(lineMatch[2]) : undefined;
 

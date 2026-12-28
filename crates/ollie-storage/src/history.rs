@@ -24,7 +24,8 @@ pub struct SnapshotRecord {
 
 impl OllieStore {
     /// Include completed, cancelled and failed turns in cost coverage, including
-    /// reviews. Only the active writer's bound session can estimate its context.
+    /// reviews. Native sessions require a current binding. Ollie is stateless:
+    /// its last completed request carries a separate, model-specific measurement.
     /// Read both from one snapshot without fetching paged turn bodies.
     pub fn thread_usage(&self, thread_id: &str) -> OllieResult<ollie_core::ThreadUsage> {
         let conn = self.read_conn();
@@ -35,7 +36,15 @@ impl OllieStore {
                                 THEN json_extract(usage_json, '$.totalCostUsd') END AS usd
                     FROM turns WHERE thread_id=?1 AND status NOT IN ('running','pending')
                  )
-                 SELECT c.finished,c.priced,c.total,w.model_id,w.usage_json
+                 SELECT c.finished,c.priced,c.total,w.model_id,w.usage_json,
+                        CASE WHEN h.active_agent_id='ollie' THEN (
+                            SELECT CASE WHEN t.status='completed' AND t.agent_id=h.active_agent_id
+                                                AND t.model_id=h.active_model_id AND json_valid(t.footprint_json)
+                                        THEN json_extract(t.footprint_json,'$.builtinContext') END
+                            FROM turns t WHERE t.thread_id=h.thread_id AND t.review_of_seq IS NULL
+                                AND t.status NOT IN ('running','pending')
+                            ORDER BY t.seq DESC LIMIT 1
+                        ) END
                  FROM threads h
                  CROSS JOIN (
                     SELECT count(*) AS finished,count(usd) AS priced,sum(usd) AS total FROM costs
@@ -61,14 +70,17 @@ impl OllieStore {
         stmt.query_row([thread_id], |row| {
             let model_id = row.get(3)?;
             let raw: Option<String> = row.get(4)?;
+            let builtin: Option<String> = row.get(5)?;
             let context = raw
                 .and_then(|s| serde_json::from_str::<TokenUsage>(&s).ok())
                 .filter(|u| u.input_tokens > 0 || u.cache_read_tokens > 0)
                 .map(|u| ollie_core::WriterContextUsage {
+                    builtin: None,
                     model_id,
                     input_tokens: u.input_tokens,
                     cache_read_tokens: u.cache_read_tokens,
-                });
+                })
+                .or_else(|| serde_json::from_str(builtin.as_deref()?).ok());
             Ok(ollie_core::ThreadUsage {
                 finished_turns: row.get(0)?,
                 priced_turns: row.get(1)?,
@@ -357,6 +369,70 @@ impl OllieStore {
         })
         .optional()
         .map_err(storage_err)
+    }
+
+    /// Read text in descending sequence order, without decoding tool logs,
+    /// reasoning, images or attachment paths. Borrow large cells directly so
+    /// that the caller can reduce an oversized exchange before allocating.
+    pub fn visit_visible_exchanges(
+        &self,
+        thread_id: &str,
+        before: Option<i64>,
+        mut visit: impl FnMut(&str, &str) -> bool,
+    ) -> OllieResult<u64> {
+        fn cell<'a>(row: &'a Row<'_>, i: usize) -> OllieResult<&'a str> {
+            row.get_ref(i)
+                .map_err(storage_err)?
+                .as_str()
+                .map_err(|_| OllieError::Storage("Invalid conversation text".into()))
+        }
+        let conn = self.read_conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT prompt,steering_notes_json,attachments_json!='[]',assistant_text
+             FROM turns WHERE thread_id=?1 AND seq<?2 AND status NOT IN ('running','pending')
+                 AND assistant_text!='' ORDER BY seq DESC",
+            )
+            .map_err(storage_err)?;
+        let mut rows = stmt
+            .query(params![thread_id, before.unwrap_or(i64::MAX)])
+            .map_err(storage_err)?;
+        let mut collecting = true;
+        let mut omitted = 0;
+        while let Some(row) = rows.next().map_err(storage_err)? {
+            let answer = cell(row, 3)?;
+            if answer.trim().is_empty() {
+                continue;
+            }
+            let mut question = std::borrow::Cow::Borrowed(cell(row, 0)?);
+            let attached = row.get::<_, bool>(2).map_err(storage_err)?;
+            // Apply the same eligibility rule after the cap; a blank or
+            // interrupted exchange must not inflate the omitted count.
+            if !collecting && (attached || !question.trim().is_empty()) {
+                omitted += 1;
+                continue;
+            }
+            let notes = cell(row, 1)?;
+            if notes != "[]" {
+                for note in serde_json::from_str::<Vec<String>>(notes)? {
+                    question.to_mut().push('\n');
+                    question.to_mut().push_str(&note);
+                }
+            }
+            if attached {
+                question
+                    .to_mut()
+                    .push_str("\n[Earlier attachments omitted]");
+            }
+            if !question.trim().is_empty() {
+                if collecting {
+                    collecting = visit(&question, answer);
+                } else {
+                    omitted += 1;
+                }
+            }
+        }
+        Ok(omitted)
     }
 
     /// No tool payloads, reasoning or large assistant bodies are decoded for cold history.

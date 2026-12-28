@@ -33,6 +33,7 @@ fn target(url: String) -> Target {
             efforts: vec!["low".into(), "medium".into(), "high".into()],
         },
         allow_read: true,
+        extended_read: true,
     }
 }
 
@@ -335,12 +336,92 @@ async fn fragmented_parallel_calls_run_in_index_order_then_feed_the_followup() {
         .contains("private fixture value"));
     assert_eq!(out.usage.unwrap().input_tokens, 24);
     let bodies = server.await.unwrap();
-    assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 2);
+    let declared = bodies[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["function"]["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        declared,
+        [
+            "list_files",
+            "read_file",
+            "search_text",
+            "git_status",
+            "git_diff"
+        ]
+    );
     let msgs = bodies[1]["messages"].as_array().unwrap();
     assert_eq!(msgs[2]["tool_calls"][0]["id"], "list");
     assert_eq!(msgs[3]["tool_call_id"], "list");
     assert_eq!(msgs[4]["tool_call_id"], "read");
     assert_eq!(msgs[4]["content"], "2: private fixture value\n");
+}
+
+#[tokio::test]
+async fn search_then_read_late_lines_exposes_content_only_in_current_tool_results() {
+    let root = tempfile::tempdir().unwrap();
+    let prefix = "filler\n".repeat(50_000);
+    std::fs::write(
+        root.path().join("app.ts"),
+        format!("{prefix}function lateFixture() {{\n  privateLine();\n}}\n"),
+    )
+    .unwrap();
+    std::fs::write(root.path().join(".env.local"), "lateFixture=secret").unwrap();
+    let call = |name: &str, args: Value| {
+        let reply = choice(
+            json!({"tool_calls":[{"index":0, "id":name,
+            "function":{"name":name, "arguments":args.to_string()}}]}),
+            Some("tool_calls"),
+        );
+        sse(&format!("{reply}{DONE}"))
+    };
+    let (t, server) = mock(vec![
+        call("search_text", json!({"query":"lateFixture"})),
+        call(
+            "read_file",
+            json!({"path":"app.ts","startLine":50001,"endLine":50002}),
+        ),
+        sse(&format!("{}{DONE}", text("app.ts:50001"))),
+    ])
+    .await;
+    let out = execute(&t, root.path()).await;
+    assert_eq!(out.status, TurnOutcomeStatus::Completed);
+    assert_eq!(out.footprint.files_read, ["app.ts"]);
+    assert_eq!(out.tool_calls[0].kind, ollie_core::ToolCallKind::Search);
+    assert!(out.tool_calls[0].output_preview.contains("1 matching line"));
+    assert_eq!(out.tool_calls[1].output_preview, "Lines 50001–50002");
+    for private in ["lateFixture", "privateLine", ".env.local"] {
+        assert!(!serde_json::to_string(&out).unwrap().contains(private));
+    }
+    let bodies = server.await.unwrap();
+    assert_eq!(
+        bodies[1]["messages"][3]["content"],
+        "app.ts:50001: function lateFixture() {\n"
+    );
+    assert_eq!(
+        bodies[2]["messages"][5]["content"],
+        "50001: function lateFixture() {\n50002:   privateLine();\n"
+    );
+}
+
+#[tokio::test]
+async fn legacy_file_grants_never_advertise_or_execute_expanded_tools() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["search_text", "git_status", "git_diff"] {
+        let unsolicited = tool("forbidden").replace("list_files", name);
+        let (mut t, server) = mock(vec![sse(&unsolicited)]).await;
+        t.extended_read = false;
+        let out = execute(&t, root.path()).await;
+        assert_eq!(out.status, TurnOutcomeStatus::Failed);
+        assert_eq!(out.error_message.as_deref(), Some(NO_TOOLS));
+        assert!(out.tool_calls.is_empty());
+        let body = &server.await.unwrap()[0];
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(body["tools"][0]["function"]["name"], "list_files");
+        assert_eq!(body["tools"][1]["function"]["name"], "read_file");
+    }
 }
 
 #[tokio::test]
@@ -369,7 +450,7 @@ async fn repeated_tools_cannot_loop_forever() {
 }
 
 #[test]
-fn context_preserves_prompt_and_instructions_and_drops_old_complete_exchanges() {
+fn context_preserves_prompt_and_instructions_and_compacts_old_exchanges() {
     let mut t = target(String::new());
     t.model.context = 1024;
     let mut request = input(Path::new("."));
@@ -388,11 +469,13 @@ fn context_preserves_prompt_and_instructions_and_drops_old_complete_exchanges() 
     ];
     let body = Conversation::new(&request, false).body(&t, false).unwrap();
     let msgs = body["messages"].as_array().unwrap();
-    assert_eq!(msgs.len(), 5);
+    assert_eq!(msgs.len(), 7);
     assert_eq!(msgs[1]["content"], "project");
-    assert_eq!(msgs[2]["content"], "recent");
-    assert_eq!(msgs[3]["content"], "visible");
-    assert_eq!(msgs[4]["content"], "current prompt");
+    assert!(msgs[2]["content"].as_str().unwrap().contains("excerpt"));
+    assert_eq!(msgs[3]["content"], "discard");
+    assert_eq!(msgs[4]["content"], "recent");
+    assert_eq!(msgs[5]["content"], "visible");
+    assert_eq!(msgs[6]["content"], "current prompt");
     request.prompt = "大".repeat(1500);
     assert_eq!(
         Conversation::new(&request, false)

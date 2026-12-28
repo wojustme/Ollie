@@ -1913,11 +1913,19 @@ export const previewBackend = {
         totalCostUsd += cost;
       }
     }
-    const context = thread.nativeSessionId && thread.nativeSessionAgentId === thread.activeAgentId &&
+    const native = thread.nativeSessionId && thread.nativeSessionAgentId === thread.activeAgentId;
+    const builtin = isBuiltinAgent(thread.activeAgentId, db.customAgents);
+    const context = (builtin || native) &&
       writer?.agentId === thread.activeAgentId && writer.status === "completed" &&
       (thread.activeModelId ? thread.activeModelId === writer.modelId : boundModels.get(threadId) === null) &&
       writer.usage && (writer.usage.inputTokens > 0 || writer.usage.cacheReadTokens > 0)
-      ? { modelId: writer.modelId, inputTokens: writer.usage.inputTokens, cacheReadTokens: writer.usage.cacheReadTokens }
+      ? {
+        modelId: writer.modelId, inputTokens: writer.usage.inputTokens, cacheReadTokens: writer.usage.cacheReadTokens,
+        // Preview sends no network requests and simulates an unabridged exchange.
+        ...(builtin && { builtin: {
+          estimated: true, historyTurns: finishedTurns - 1, compactedTurns: 0, omittedTurns: 0,
+        } }),
+      }
       : null;
     return { finishedTurns, pricedTurns, totalCostUsd: pricedTurns ? totalCostUsd : null, context };
   },

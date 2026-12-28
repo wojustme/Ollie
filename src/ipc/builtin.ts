@@ -1,6 +1,12 @@
 import { availableEfforts, modelKey, modelProviderLabel, providerLabel, type LlmConfig, type LlmModel, type LlmProvider } from "./llm.ts";
 import type { AgentModelDescriptor, AttachmentRef, CustomAgentConfig, ProjectRecord, TurnRecord } from "./types";
 
+export const PROJECT_READ_VERSION = 2;
+
+export function isBuiltinContextFull(message?: string | null) {
+  return !!message && /^(?:invalid input:\s*)?\[ollie_context_full\]/i.test(message);
+}
+
 // A custom CLI created before the built-in agent shipped keeps its original identity.
 export function isBuiltinAgent(agentId: string | undefined, customAgents: CustomAgentConfig[]) {
   return agentId === "ollie" && !customAgents.some((agent) => agent.agentId === "ollie");

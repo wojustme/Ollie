@@ -33,6 +33,7 @@ import { updateMarkdownStream, clearMarkdownCache, renderMarkdownCached } from "
 import {
   resolveEffectiveToolCallStatus,
   summarizeTurnToolCalls,
+  toolDisplayName,
 } from "./utils/toolSummary.ts";
 
 const page = (end) => Array.from({ length: PAGE_SIZE }, (_, i) => ({
@@ -2585,6 +2586,56 @@ test("context estimates use the bound model and disclose partial price coverage"
   }
 });
 
+test("Ollie identifies project tools and distinguishes a path mention from the current read permission", async () => {
+  const { isBuiltinContextFull } = await import("./ipc/builtin.ts");
+  const { extractFileRefFromSummary } = await import("./utils/filePaths.ts");
+  assert.deepEqual(extractFileRefFromSummary("src/App.tsx:9-EOF"), { path: "src/App.tsx", line: 9 });
+  assert.equal(extractFileRefFromSummary("../src/App.tsx:9-EOF"), null);
+  assert.equal(isBuiltinContextFull("[ollie_context_full] shorten this"), true);
+  assert.equal(isBuiltinContextFull("invalid input: [ollie_context_full] shorten this"), true);
+  assert.equal(isBuiltinContextFull("unknown provider"), false);
+  for (const locale of ["en-US", "zh-CN"]) {
+    const t = createTranslator(locale);
+    assert.match(t("ollieReadScope", { provider: "Example" }), /Git.*Example/);
+    assert.notEqual(t("ollieMentionGrant"), t("ollieMentionRead"));
+    assert.notEqual(t("ollieRead"), t("ollieReadLegacy"));
+    for (const name of ["search_text", "list_files", "read_file", "git_diff", "git_status"]) {
+      assert.notEqual(toolDisplayName(name, true, t), name);
+      assert.equal(toolDisplayName(name, false, t), name);
+    }
+    assert.equal(toolDisplayName("other", true, t), "other");
+  }
+});
+
+test("Ollie context shows the latest request and history counts only for the selected connection", async () => {
+  ensureTsHooks();
+  const { computeContextUsageStats } = await import("./components/ContextUsageRing.tsx");
+  const modelId = JSON.stringify(["deepseek", "v2", "deepseek-flash"]);
+  const stale = JSON.stringify(["deepseek", "v1", "deepseek-flash"]);
+  const thread = { activeAgentId: "ollie", activeModelId: modelId, totalInputTokens: 91_000, totalOutputTokens: 9_000 };
+  const models = [{ id: modelId, contextWindow: 20_000 }];
+  const builtin = { estimated: false, historyTurns: 4, compactedTurns: 7, omittedTurns: 2 };
+  const usage = { finishedTurns: 14, pricedTurns: 0, totalCostUsd: null,
+    context: { modelId, inputTokens: 6_000, cacheReadTokens: 3_000, builtin } };
+  const stats = computeContextUsageStats(thread, usage, models, modelId);
+  assert.equal(stats.totalTokens, 100_000);
+  assert.equal(stats.pct, 30);
+  assert.equal(stats.cacheHitPct, 50);
+  assert.deepEqual(stats.builtin, builtin);
+  for (const available of [[], null, [{ id: stale, contextWindow: 20_000 }]]) {
+    assert.equal(computeContextUsageStats(thread, usage, available, modelId).builtin, null);
+  }
+  assert.equal(computeContextUsageStats(thread, usage, models, stale).pct, null);
+  const estimate = { ...usage, context: { ...usage.context, cacheReadTokens: 0, builtin: { ...builtin, estimated: true } } };
+  const unknownCost = computeContextUsageStats({ ...thread, totalInputTokens: 0, totalOutputTokens: 0 }, estimate, models, modelId);
+  assert.equal(unknownCost.builtin.estimated, true);
+  assert.equal(unknownCost.cacheHitPct, null);
+  assert.equal(unknownCost.totalTokens, null);
+  assert.equal(computeContextUsageStats(thread, estimate, models, modelId).totalTokens, 100_000);
+  assert.equal(unknownCost.totalCostText, null);
+  assert.equal(unknownCost.pct, 30);
+});
+
 test("preview usage counts peer reviews separately from the writer and trims fork and revert totals", async (t) => {
   ensureTsHooks();
   const { threadUsage } = await import("./ipc/commands.ts");
@@ -3644,7 +3695,19 @@ test("Ollie works without CLIs, pins first send and queue, and requires new read
     assert.equal(await actions.sendOrQueueMessage({ threadId, prompt: "later", allowProjectRead: true }), true);
     const [saved] = await previewBackend.listPendingMessages(threadId);
     assert.equal(saved.input.allowProjectRead, true);
+    assert.equal(saved.input.projectReadVersion, undefined);
     assert.equal(saved.input.modelId, a);
+    // Text edits preserve a pre-upgrade grant. Only an explicit recheck adds
+    // search and Git, and the grant cannot follow a new provider.
+    const headId = getState().messageQueues[threadId].items[0].id;
+    actions.beginQueuedEdit(threadId, headId).setPrompt("later, edited");
+    actions.finishQueuedEdit(threadId, headId, true, { allowProjectRead: true });
+    await actions.flushMessageQueue(threadId);
+    assert.equal((await previewBackend.listPendingMessages(threadId))[0].input.projectReadVersion, undefined);
+    actions.beginQueuedEdit(threadId, headId);
+    actions.finishQueuedEdit(threadId, headId, true, { allowProjectRead: true, projectReadVersion: 2 });
+    await actions.flushMessageQueue(threadId);
+    assert.equal((await previewBackend.listPendingMessages(threadId))[0].input.projectReadVersion, 2);
     const before = send.mock.callCount();
     actions.setLlmConfig(await disconnectLlmProvider(first.id));
     assert.equal(getState().messageQueues[threadId].paused, true);
@@ -3660,6 +3723,7 @@ test("Ollie works without CLIs, pins first send and queue, and requires new read
     const [moved] = await previewBackend.listPendingMessages(threadId);
     assert.equal(moved.input.modelId, b);
     assert.equal(moved.input.allowProjectRead, false);
+    assert.equal(moved.input.projectReadVersion, undefined);
     actions.resumeMessageQueue(threadId);
     await t.waitFor(() => assert.equal(send.mock.callCount(), before + 1));
     assert.equal(send.mock.calls.at(-1).arguments[0].modelId, b);
@@ -3670,6 +3734,77 @@ test("Ollie works without CLIs, pins first send and queue, and requires new read
     await disconnectLlmProvider(first.id);
     await deleteLlmProvider(next.id).catch(() => {});
     composerDrafts.discard(draft.draftKey);
+  }
+});
+
+test("Ollie preflight rejection preserves re-edits, the original history and the durable queue until manual retry", async (t) => {
+  ensureTsHooks();
+  const { getState, storeActions: actions } = await import("./ipc/store.ts?ollie-preflight");
+  const api = await import("./ipc/llm.ts");
+  await actions.init();
+  const preset = (await api.getLlmConfig()).providers.find(p => p.id === "deepseek");
+  const ticket = await api.testLlmConnection(preset, "preview-only", preset.models[0].id);
+  const config = await api.saveLlmProvider(preset, "preview-only", ticket);
+  actions.setLlmConfig(config);
+  const { threadId } = await actions.createThread({ agentId: "ollie", modelId: config.primary });
+  const draft = composerDrafts.forThread(threadId);
+  const queue = () => getState().messageQueues[threadId];
+  const turns = () => getState().turnsByThread[threadId];
+  const epoch = () => getState().threads.find(th => th.threadId === threadId).historyEpoch;
+  try {
+    for (const prompt of ["original", "keep this reply"]) {
+      assert.equal(await actions.sendMessage({ threadId, prompt }), true);
+      await t.waitFor(() => assert.equal(turns().at(-1).status, "completed"));
+    }
+    const usage = await previewBackend.threadUsage(threadId);
+    assert.equal(usage.context.modelId, config.primary);
+    assert.deepEqual(usage.context.builtin, { estimated: true, historyTurns: 1, compactedTurns: 0, omittedTurns: 0 });
+    const original = structuredClone(turns());
+    const before = epoch();
+    const image = { attachmentId: "one", name: "one.png", mimeType: "image/png", sizeBytes: 42, path: "/tmp/one.png" };
+    draft.setPrompt("saved draft");
+    draft.beginReEdit(1, "edited question", [image]);
+    const reject = () => { throw new Error("invalid input: [ollie_context_full] too long"); };
+    const tMessage = createTranslator(getState().settings.locale);
+    const failEdit = t.mock.method(previewBackend, "sendMessage", reject, { times: 1 });
+    const { prompt, attachments, reEdit } = draft.read();
+    const finish = draft.begin(draft.read(), "send");
+    const accepted = await actions.sendOrQueueMessage({ threadId, prompt, attachments, editFromSeq: reEdit.turnSeq });
+    finish(accepted);
+    assert.equal(accepted, false);
+    assert.equal(failEdit.mock.callCount(), 1);
+    assert.equal(getState().toasts.at(-1).message, tMessage("sendFailed", { reason: tMessage("ollieContextFull") }));
+    assert.deepEqual(turns(), original);
+    assert.equal(epoch(), before);
+    assert.deepEqual(draft.read().attachments, [image]);
+    assert.equal(draft.read().prompt, "edited question");
+    assert.equal(draft.read().reEdit.turnSeq, 1);
+    draft.cancelReEdit();
+    assert.equal(draft.read().prompt, "saved draft");
+
+    assert.equal(await actions.sendOrQueueMessage({ threadId, prompt: "start" }), true);
+    assert.equal(await actions.sendOrQueueMessage({ threadId, prompt: "queued", attachments }), true);
+    assert.equal(await actions.sendOrQueueMessage({ threadId, prompt: "next" }), true);
+    await actions.flushMessageQueue(threadId);
+    const pending = await previewBackend.listPendingMessages(threadId);
+    const failQueue = t.mock.method(previewBackend, "sendMessage", reject, { times: 1 });
+    await t.waitFor(() => assert.equal(queue()?.paused, true));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(failQueue.mock.callCount(), 1);
+    assert.equal(getState().toasts.at(-1).message, tMessage("sendFailed", { reason: tMessage("ollieQueueContextFull") }));
+    assert.equal(turns().length, 3);
+    assert.equal(getState().preparingThreads[threadId], undefined);
+    assert.deepEqual(queue().items.map(item => item.requestId), pending.map(item => item.requestId));
+    assert.deepEqual(await previewBackend.listPendingMessages(threadId), pending);
+    assert.equal(await previewBackend.queueReceipt(threadId, pending[0].requestId), null);
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(turns().at(-1).prompt, "queued"));
+    assert.equal(queue().items[0].input.prompt, "next");
+    assert.ok(await previewBackend.queueReceipt(threadId, pending[0].requestId));
+  } finally {
+    await actions.cancelTurn(threadId);
+    await actions.deleteThread(threadId);
+    await api.disconnectLlmProvider(preset.id);
   }
 });
 

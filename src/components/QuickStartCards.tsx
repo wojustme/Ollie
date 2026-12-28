@@ -128,11 +128,11 @@ function readOnlyCards(zh: boolean): QuickStartCardItem[] {
         : "Find the tests and explain one example, with file and line references.",
     },
     {
-      id: "dependencies", tone: "violet", icon: Code2,
-      title: zh ? "了解项目依赖" : "Inspect dependencies",
-      description: zh ? "查看依赖清单和版本约束" : "Check manifests and version constraints",
-      prompt: zh ? "请查看依赖清单，说明主要依赖和版本约束，并标出对应文件和行号。"
-        : "Explain the main dependencies and version constraints. Cite the relevant files and lines.",
+      id: "changes", tone: "violet", icon: GitCompareArrows,
+      title: zh ? "检查当前改动" : "Review changes",
+      description: zh ? "查看 Git 状态和差异，找出潜在风险" : "Check Git status and diffs for risks",
+      prompt: zh ? "请查看 Git 状态和差异，概括当前工作区的改动，指出潜在风险并引用具体文件和行号。"
+        : "Check Git status and diffs in this workspace. Summarize the changes and flag risks with file and line references.",
     },
   ];
 }
@@ -454,7 +454,7 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
       ? isZh
         ? "点击填入 · Shift+点击直接发送"
         : "Click to fill · Shift+Click to send"
-      : readOnly ? (isZh ? "点击填入后，勾选「允许本轮读取项目文件」" : "Fill the composer, then allow project reads")
+      : readOnly ? (isZh ? `点击填入后，勾选「${t("ollieRead")}」` : "Fill the composer, then allow read-only project access")
       : isZh
         ? "点击填入输入框"
         : "Click to fill composer";

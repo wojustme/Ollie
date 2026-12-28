@@ -42,4 +42,5 @@ windows-sys = { version = "0.59", features = ["Win32_System_Power", "Win32_Found
 core-foundation = "0.10"
 
 [dev-dependencies]
+rusqlite.workspace = true
 rsa = "0.10"

@@ -53,7 +53,7 @@ import { useI18n } from "../i18n";
 import { providerLabel } from "../ipc/llm";
 import * as cmd from "../ipc/commands";
 import { handoffFrom, reviewerFor } from "../ipc/collaboration";
-import { builtinInputIssue, findBuiltinModel, isBuiltinAgent, sharesHistoryWithNewProvider } from "../ipc/builtin";
+import { builtinInputIssue, findBuiltinModel, isBuiltinAgent, PROJECT_READ_VERSION, sharesHistoryWithNewProvider } from "../ipc/builtin";
 import { composerDrafts } from "../ipc/drafts";
 import {
   isDraftThreadId,
@@ -177,6 +177,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const [suggestIdx, setSuggestIdx] = useState(0);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
+  const [mention, setMention] = useState<{ draft: typeof draft; reference: string } | null>(null);
 
   const pendingChoice = usePendingThreadUpdate(thread.threadId);
   const options = pendingChoice ? { ...thread, ...pendingChoice } : thread;
@@ -206,11 +207,15 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     (!queueEdit || !queueContextChanged(queueEdit, thread, project));
   const readScope = JSON.stringify([thread.threadId, queueContext(thread, project),
     queueEdit?.id, queueEdit?.settings.modelId ?? modelId, reEdit?.turnSeq]);
-  const [grant, setGrant] = useState<string | null>(null);
-  const allowProjectRead = canRead && grant === readScope;
+  const [grant, setGrant] = useState<{ scope: string; version?: number } | null>(null);
+  const allowProjectRead = canRead && grant?.scope === readScope;
+  const projectReadVersion = allowProjectRead ? grant.version : undefined;
+  const legacyRead = allowProjectRead && projectReadVersion !== PROJECT_READ_VERSION;
   useEffect(() => {
-    setGrant(canRead && queueEdit?.input.allowProjectRead ? readScope : null);
-  }, [canRead, readScope, queueEdit?.input.allowProjectRead]);
+    // Editing or resuming an older queued prompt cannot expand its permission.
+    setGrant(canRead && queueEdit?.input.allowProjectRead
+      ? { scope: readScope, version: queueEdit.input.projectReadVersion } : null);
+  }, [canRead, readScope, queueEdit?.input.allowProjectRead, queueEdit?.input.projectReadVersion]);
   const sharesHistory = useStoreSelector((s) => !!target && sharesHistoryWithNewProvider(
     s.turnsByThread[thread.threadId], target.provider, reEdit?.turnSeq,
   ));
@@ -222,6 +227,9 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   }), [agentId, modelId, mode]);
 
   const canMentionWorkspace = Boolean(!ssh && project);
+  const mentionHint = composingBuiltin && canMentionWorkspace
+    ? t(allowProjectRead ? "ollieMentionRead" : canRead ? "ollieMentionGrant" : "ollieMentionPath")
+    : null;
   const activeSlashQuery = useMemo(() => detectLeadingSlash(prompt), [prompt]);
   const activeMention = useMemo(
     () => (canMentionWorkspace && activeSlashQuery === null ? detectTrailingMention(prompt) : null),
@@ -438,8 +446,10 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const applyMention = (filePath: string) => {
     if (!activeMention) return;
     const before = prompt.slice(0, activeMention.startIndex);
-    const nextPrompt = `${before}\`${filePath}\` `;
-    draft.setPrompt(nextPrompt);
+    const reference = `\`${filePath}\``;
+    draft.setPrompt(`${before}${reference} `);
+    // A file reference is plain text. Only the separate checkbox grants access.
+    setMention({ draft, reference });
     requestAnimationFrame(() => editorRef.current?.focus("end"));
   };
 
@@ -519,7 +529,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
 
   const finishQueuedEdit = (save: boolean) => {
     if (!queueEdit) return;
-    storeActions.finishQueuedEdit(thread.threadId, queueEdit.id, save, composingBuiltin ? allowProjectRead : undefined);
+    storeActions.finishQueuedEdit(thread.threadId, queueEdit.id, save,
+      composingBuiltin ? { allowProjectRead, projectReadVersion } : undefined);
     setExpanded(false);
     editorRef.current?.focus("end");
   };
@@ -551,12 +562,13 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
         executionMode: mode,
         attachments: attachments.length > 0 ? attachments : undefined,
         autoReview,
-        ...(builtin && { allowProjectRead }),
+        ...(builtin && { allowProjectRead, projectReadVersion }),
         ...(current.reEdit ? { editFromSeq: current.reEdit.turnSeq } : {}),
       });
       if (accepted) {
         setAutoReview(false);
         setGrant(null);
+        setMention(null);
       }
     } finally {
       finish(accepted);
@@ -642,7 +654,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
             <div className="composer-suggest-header">
               <AtSign size={11.5} />
               <span>
-                {mentionLoading ? t("mentionFilesLoading") : t("mentionFilesPlaceholder")}
+                {mentionHint ?? (mentionLoading ? t("mentionFilesLoading") : t("mentionFilesPlaceholder"))}
               </span>
             </div>
             <div className="composer-suggest-list">
@@ -815,12 +827,17 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           </div>
         )}
 
+        {mentionHint && !showMentionMenu && mention?.draft === draft && prompt.includes(mention.reference) && (
+          <div className="collaboration-note" role="status"><AtSign size={13} />{mentionHint}</div>
+        )}
         {canRead && readTarget && (
           <label className="ollie-project-read">
             <input type="checkbox" checked={allowProjectRead} disabled={!!pending || forking}
-              onChange={(event) => setGrant(event.target.checked ? readScope : null)} />
-            <span>{t("ollieRead")}</span>
-            <span className="field-hint">{t("ollieReadScope", { provider: providerLabel(readTarget.provider, locale === "zh-CN") })}</span>
+              onChange={(event) => setGrant(event.target.checked ? { scope: readScope, version: PROJECT_READ_VERSION } : null)} />
+            <span>{t(legacyRead ? "ollieReadLegacy" : "ollieRead")}</span>
+            <span className="field-hint">{t(legacyRead ? "ollieReadLegacyScope" : "ollieReadScope", {
+              provider: providerLabel(readTarget.provider, locale === "zh-CN"),
+            })}</span>
           </label>
         )}
         <div className="composer-toolbar">
@@ -845,7 +862,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                   <button
                     type="button"
                     className="icon-btn"
-                    title={t("mentionButtonHint")}
+                    title={mentionHint ?? t("mentionButtonHint")}
                     aria-label={t("mentionButtonHint")}
                     disabled={busy || !!pending}
                     onClick={triggerMentionInsert}

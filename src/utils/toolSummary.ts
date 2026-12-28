@@ -1,4 +1,20 @@
 import type { ToolCallRecord, ToolCallStatus, TurnStatus } from "../ipc/types";
+import type { I18nContextValue } from "../i18n";
+
+export function toolDisplayName(name: string, builtin: boolean, t: I18nContextValue["t"]) {
+  if (name === "subAgentActivity") return t("subAgentActivity");
+  if (name === "collabAgentToolCall") return t("subAgentCollaboration");
+  if (builtin) {
+    switch (name) {
+      case "list_files": return t("ollieListFiles");
+      case "read_file": return t("ollieReadFile");
+      case "search_text": return t("ollieSearchText");
+      case "git_status": return t("ollieGitStatus");
+      case "git_diff": return t("ollieGitDiff");
+    }
+  }
+  return name;
+}
 
 export type DisplayToolCallStatus = ToolCallStatus | "cancelled";
 

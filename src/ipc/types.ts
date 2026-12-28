@@ -227,15 +227,24 @@ export interface TokenUsage {
   totalCostUsd: number | null;
 }
 
+export interface WriterContextUsage {
+  modelId: string | null;
+  inputTokens: number;
+  cacheReadTokens: number;
+  /** Last model request, not the sum of all requests in a tool loop. */
+  builtin?: {
+    estimated: boolean;
+    historyTurns: number;
+    compactedTurns: number;
+    omittedTurns: number;
+  } | null;
+}
+
 export interface ThreadUsage {
   finishedTurns: number;
   pricedTurns: number;
   totalCostUsd: number | null;
-  context: {
-    modelId: string | null;
-    inputTokens: number;
-    cacheReadTokens: number;
-  } | null;
+  context: WriterContextUsage | null;
 }
 
 export interface TurnArtifactFootprint {
@@ -243,6 +252,7 @@ export interface TurnArtifactFootprint {
   filesModified: string[];
   commandsRun: string[];
   summary: string;
+  builtinContext?: WriterContextUsage | null;
 }
 
 export interface TurnRecord {
@@ -286,6 +296,8 @@ export interface SendMessageInput {
   autoReview?: boolean;
   /** One request only. Absent means the built-in agent cannot read the project. */
   allowProjectRead?: boolean;
+  /** Version 2 adds content search and Git. Older grants allow listing and reading files only. */
+  projectReadVersion?: number;
   editFromSeq?: number | null;
 }
 

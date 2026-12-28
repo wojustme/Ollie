@@ -527,6 +527,94 @@ fn enqueue(engine: &OllieEngine, t: &ThreadRecord) {
 }
 
 #[tokio::test]
+async fn oversized_prompt_edit_keeps_original_turn_and_later_history() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let (mut target, server) = mock(vec![
+        response("OK"),
+        response("one"),
+        response("two"),
+        response("three"),
+    ])
+    .await;
+    target.model.context = 1024;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+    for question in ["first", "second", "third"] {
+        let turn = engine.send_message(message(&t, question)).await.unwrap();
+        assert_eq!(finish(&bridge, &turn).await.status, TurnStatus::Completed);
+    }
+    assert_eq!(server.await.unwrap().len(), 4);
+    let history = || {
+        engine
+            .store
+            .list_turns_page(&t.thread_id, None, 10)
+            .unwrap()
+    };
+    let before = history();
+    assert_eq!(before.len(), 3);
+    let mut edit = message(&t, &"大".repeat(1500));
+    edit.edit_from_seq = Some(2);
+    let result = engine.send_message(edit).await;
+    if let Ok(turn) = &result {
+        finish(&bridge, turn).await;
+    }
+
+    let after = history();
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "a rejected edit truncated history"
+    );
+    assert_eq!(json!(after), json!(before));
+    assert_eq!(
+        engine.store.get_thread(&t.thread_id).unwrap().history_epoch,
+        t.history_epoch
+    );
+    assert!(
+        result.is_err(),
+        "reject oversized edits before starting a turn"
+    );
+}
+
+#[tokio::test]
+async fn oversized_prompt_stays_queued_without_a_receipt() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let (mut target, server) = mock(vec![response("OK")]).await;
+    target.model.context = 1024;
+    connect(&engine, target).await;
+    assert_eq!(server.await.unwrap().len(), 1);
+    let t = direct(&engine);
+    enqueue(&engine, &t);
+    // Seed an already persisted entry independently of checks in the composer.
+    let pending = || engine.list_pending_messages(Some(&t.thread_id)).unwrap();
+    let mut entry = pending().pop().unwrap();
+    entry.input.prompt = "大".repeat(1500);
+    engine
+        .store
+        .mutate_message_queue(&t.thread_id, QueueMutation::Replace { entry })
+        .unwrap();
+    let before = pending();
+    assert_eq!(before.len(), 1);
+    let result = engine.send_queued_message(&t.thread_id, "queued").await;
+    if let Ok(turn) = &result {
+        finish(&bridge, turn).await;
+    }
+
+    let after = pending();
+    assert_eq!(after.len(), 1, "a rejected send consumed the pending entry");
+    assert_eq!(json!(after), json!(before));
+    assert!(engine
+        .queue_receipt(&t.thread_id, "queued")
+        .unwrap()
+        .is_none());
+    assert_eq!(engine.store.next_turn_seq(&t.thread_id).unwrap(), 1);
+    assert!(
+        result.is_err(),
+        "reject oversized sends before starting a turn"
+    );
+}
+
+#[tokio::test]
 async fn restart_keeps_the_pinned_target_and_queued_sends_are_idempotent() {
     let (tmp, _unused, bridge) = make_test_engine();
     let open = || {
@@ -802,4 +890,248 @@ async fn deepseek_preset_pins_credentials_and_validates_its_own_model_capabiliti
         .unwrap();
     assert!(cleared.primary.is_empty() && cleared.reasoning_effort.is_none());
     assert!(engine.llm_target(key, false).await.is_err());
+}
+
+#[tokio::test]
+async fn builtin_fills_large_context_past_ten_turns_and_reports_last_input() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let (mut target, server) = mock(vec![response("OK"); 13]).await;
+    target.model.context = 1_048_576;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+    for n in 1..=12 {
+        let prompt = format!("question{n:02}");
+        let turn = engine.send_message(message(&t, &prompt)).await.unwrap();
+        assert_eq!(finish(&bridge, &turn).await.status, TurnStatus::Completed);
+    }
+    let bodies = server.await.unwrap();
+    let input = bodies[12]["messages"].as_array().unwrap();
+    assert_eq!(input.len(), 24);
+    assert_eq!(input[1]["content"], "question01");
+    assert_eq!(input[23]["content"], "question12");
+    let stats = engine.thread_usage(&t.thread_id).unwrap().context.unwrap();
+    assert_eq!(stats.model_id, t.active_model_id);
+    assert_eq!(stats.input_tokens, 12);
+    assert_eq!(stats.cache_read_tokens, 4);
+    let usage = stats.builtin.unwrap();
+    assert!(!usage.estimated);
+    assert_eq!(usage.history_turns, 11);
+    assert_eq!(usage.compacted_turns + usage.omitted_turns, 0);
+    let other = engine
+        .store
+        .update_thread(ollie_core::UpdateThreadInput {
+            thread_id: t.thread_id.clone(),
+            active_model_id: Some(Some("other".into())),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(engine
+        .thread_usage(&other.thread_id)
+        .unwrap()
+        .context
+        .is_none());
+}
+
+#[tokio::test]
+async fn builtin_compacts_in_roles_and_marks_missing_meter_without_modifying_history() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let long = format!("first line{}final decision", "问".repeat(1300));
+    let (mut target, server) = mock(vec![
+        response("OK"),
+        response(&long),
+        response(&long),
+        response("last"),
+        sse(&format!("{}{DONE}", text("new answer"))),
+    ])
+    .await;
+    target.model.context = 1024;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+    for question in ["q1", "q2", "q3", "q4"] {
+        let turn = engine.send_message(message(&t, question)).await.unwrap();
+        let mut done = finish(&bridge, &turn).await;
+        assert_eq!(done.status, TurnStatus::Completed);
+        if done.seq < 4 {
+            done.reasoning_text = "private-reasoning".into();
+            engine.store.update_turn(&done).unwrap();
+        }
+    }
+    let bodies = server.await.unwrap();
+    let sent = &bodies[4]["messages"];
+    assert!(!sent.to_string().contains("private-reasoning"));
+    assert!(sent.to_string().contains("excerpt"));
+    assert!(sent.to_string().contains("final decision"));
+    assert_eq!(sent[1]["role"], "user");
+    assert_eq!(sent[2]["role"], "assistant");
+    assert_eq!(
+        engine
+            .store
+            .turn_at(&t.thread_id, 1)
+            .unwrap()
+            .assistant_text,
+        long
+    );
+    let context = engine.thread_usage(&t.thread_id).unwrap().context.unwrap();
+    assert!((1..=768).contains(&context.input_tokens));
+    let stats = context.builtin.unwrap();
+    assert!(stats.estimated);
+    assert_eq!(stats.history_turns, 1);
+    assert!(stats.compacted_turns > 0);
+    assert_eq!(stats.compacted_turns + stats.omitted_turns, 2);
+    assert!(engine
+        .store
+        .turn_at(&t.thread_id, 4)
+        .unwrap()
+        .usage
+        .is_none());
+}
+
+#[tokio::test]
+async fn builtin_v2_git_tool_context_is_per_request_not_cumulative() {
+    let (tmp, engine, bridge) = make_test_engine();
+    let root = tmp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    ollie_workspace::run_git(&root, &["init", "-b", "main"])
+        .await
+        .unwrap();
+    std::fs::write(root.join("changed.txt"), "sample").unwrap();
+    std::fs::write(root.join(".env.local"), "do not send").unwrap();
+    let tool = json!({"choices":[{"index":0, "delta":{"tool_calls":[{
+        "id":"git1","index":0,"type":"function","function":{"name":"git_status","arguments":"{}"}
+    }]},"finish_reason":"tool_calls"}]});
+    let (target, server) = mock(vec![
+        response("OK"),
+        sse(&format!("data: {tool}\n\n{USAGE}{DONE}")),
+        response("done"),
+        response("follow-up"),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let project = engine
+        .create_project(CreateProjectInput {
+            name: "Tools".into(),
+            repo_root_path: root.to_string_lossy().into(),
+            default_agent_id: Some("ollie".into()),
+            worktree_policy: Some(WorktreePolicy::SharedInPlace),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let t = engine
+        .create_thread(CreateThreadInput {
+            project_id: Some(project.project_id),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut ask = message(&t, "Inspect changes");
+    ask.allow_project_read = true;
+    ask.project_read_version = Some(2);
+    let first = engine.send_message(ask).await.unwrap();
+    let done = finish(&bridge, &first).await;
+    assert_eq!(done.status, TurnStatus::Completed);
+    assert_eq!(
+        done.tool_calls[0].status,
+        ollie_core::ToolCallStatus::Completed
+    );
+    assert_eq!(done.usage.unwrap().input_tokens, 24);
+    let context = engine.thread_usage(&t.thread_id).unwrap().context.unwrap();
+    assert_eq!(context.input_tokens, 12);
+    assert_eq!(context.cache_read_tokens, 4);
+    let next = engine.send_message(message(&t, "next")).await.unwrap();
+    finish(&bridge, &next).await;
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies[1]["tools"].as_array().unwrap().len(), 5);
+    assert!(bodies[2].to_string().contains("changed.txt"));
+    assert!(!bodies[2].to_string().contains(".env.local"));
+    assert!(bodies[3].get("tools").is_none());
+    assert!(!bodies[3].to_string().contains("changed.txt"));
+}
+
+#[tokio::test]
+async fn builtin_bounds_a_large_single_exchange_and_skips_blank_replies_in_omitted_count() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let (mut target, server) = mock(vec![response("OK"); 5]).await;
+    target.model.context = 1024;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+    for question in ["omit me", "blank", "large", "next"] {
+        let turn = engine.send_message(message(&t, question)).await.unwrap();
+        let mut done = finish(&bridge, &turn).await;
+        assert_eq!(done.status, TurnStatus::Completed);
+        if question == "blank" {
+            done.assistant_text = " \t\n".into();
+        } else if question == "large" {
+            done.assistant_text = format!("prefix{}suffix", "借".repeat(70_000));
+        } else {
+            continue;
+        }
+        engine.store.update_turn(&done).unwrap();
+    }
+    let bodies = server.await.unwrap();
+    let sent = bodies[4]["messages"].to_string();
+    assert!(sent.len() < 2048 && sent.contains("prefix") && sent.contains("suffix"));
+    assert!(!sent.contains("omit me") && !sent.contains("blank"));
+    let stats = engine
+        .thread_usage(&t.thread_id)
+        .unwrap()
+        .context
+        .unwrap()
+        .builtin
+        .unwrap();
+    assert_eq!(
+        (
+            stats.history_turns,
+            stats.compacted_turns,
+            stats.omitted_turns
+        ),
+        (0, 1, 1)
+    );
+}
+
+#[tokio::test]
+async fn failed_disconnect_keeps_the_saved_connection_and_allows_retry() {
+    let (tmp, _unused, bridge) = make_test_engine();
+    let paths = ollie_core::OlliePaths::new(tmp.path());
+    let db = paths.db_path();
+    let engine = OllieEngine::new(
+        paths,
+        Arc::new(ollie_storage::OllieStore::open(&db).unwrap()),
+        Arc::new(ollie_agents::AgentRuntime::new()),
+        Arc::new(crate::KeepAwakeController::new_simulated(
+            ollie_core::KeepAwakeMode::Off,
+        )),
+        bridge,
+    );
+    let (target, server) = mock(vec![response("OK")]).await;
+    let original = connect(&engine, target).await;
+    server.await.unwrap();
+    let saved = original.providers.last().unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_disconnect BEFORE UPDATE ON settings
+         WHEN NEW.key='llm_config_v1' BEGIN SELECT RAISE(ABORT,'write failed'); END;",
+    )
+    .unwrap();
+    assert!(engine
+        .remove_llm_connection(saved.id.clone(), false)
+        .await
+        .is_err());
+    assert_eq!(engine.get_llm_config().unwrap(), original);
+    assert_eq!(engine.llm.vault.read(saved).unwrap(), KEY);
+    conn.execute_batch("DROP TRIGGER reject_disconnect")
+        .unwrap();
+    let fail = &engine.llm.vault.fail_remove;
+    fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(engine
+        .remove_llm_connection(saved.id.clone(), true)
+        .await
+        .is_err());
+    assert_eq!(engine.get_llm_config().unwrap(), original);
+    assert_eq!(engine.llm.vault.read(saved).unwrap(), KEY);
+    fail.store(false, std::sync::atomic::Ordering::Relaxed);
+    engine
+        .remove_llm_connection(saved.id.clone(), true)
+        .await
+        .unwrap();
+    assert!(engine.llm.vault.read(saved).is_err());
 }

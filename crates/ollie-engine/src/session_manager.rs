@@ -66,10 +66,9 @@ impl SessionPlan {
         let previous = previous.filter(|(b, _)| b.account_id == account_id);
         let handoff = store.handoff_before(&thread.thread_id, agent, edit_from)?;
         let (native_id, context) = if in_process {
-            (
-                None,
-                llm_history(store, &thread.thread_id, instructions.as_deref(), edit_from)?,
-            )
+            // Ollie has already prepared the first request and its visible
+            // history before any workspace or transcript mutations.
+            (None, Vec::new())
         } else if let Some((binding, gap)) = previous {
             let mut blocks = Vec::new();
             if gap > 0 {
@@ -115,57 +114,6 @@ impl SessionPlan {
             },
         })
     }
-}
-
-/// Preserve message roles for every model API. Never turn earlier file contents,
-/// tool transcripts or assistant responses into system instructions.
-fn llm_history(
-    store: &OllieStore,
-    thread_id: &str,
-    instructions: Option<&str>,
-    before: Option<i64>,
-) -> OllieResult<Vec<ContextBlock>> {
-    let mut messages = vec![];
-    if let Some(prompt) = instructions.filter(|s| !s.trim().is_empty()) {
-        messages.push(ContextBlock {
-            id: "project".into(),
-            kind: "system".into(),
-            content: prompt.into(),
-        });
-    }
-    let opts = ContextCompileOptions::default();
-    for turn in store.list_turns_page(
-        thread_id,
-        before,
-        opts.hot_turn_window + opts.warm_turn_window,
-    )? {
-        if turn.assistant_text.trim().is_empty() || turn.status == TurnStatus::Running {
-            continue;
-        }
-        let mut prompt = turn.prompt;
-        for note in turn.steering_notes {
-            prompt.push('\n');
-            prompt.push_str(&note);
-        }
-        if !turn.attachments.is_empty() {
-            // Keep image-only exchanges coherent without replaying files, names or paths.
-            prompt.push_str("\n[Earlier attachments omitted]");
-        }
-        if prompt.trim().is_empty() {
-            continue;
-        }
-        messages.push(ContextBlock {
-            id: format!("{}:user", turn.turn_id),
-            kind: "user".into(),
-            content: prompt,
-        });
-        messages.push(ContextBlock {
-            id: turn.turn_id,
-            kind: "assistant".into(),
-            content: turn.assistant_text,
-        });
-    }
-    Ok(messages)
 }
 
 pub(super) fn choose_account(

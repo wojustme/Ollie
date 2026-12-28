@@ -22,6 +22,7 @@ pub(super) struct Target {
     pub(super) api_key: String,
     pub(super) model: LlmModel,
     pub(super) allow_read: bool,
+    pub(super) extended_read: bool,
 }
 
 pub(super) fn validate_input(

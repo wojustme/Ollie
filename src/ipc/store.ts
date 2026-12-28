@@ -5,7 +5,7 @@ import type { Scope, TaskKind } from "../workbench/model";
 import { createTranslator } from "../i18n";
 import * as cmd from "./commands";
 import { getLlmConfig, type LlmConfig } from "./llm";
-import { builtinDefault, builtinDefaultEffort, builtinInputIssue, findBuiltinModel, isBuiltinAgent, isChatgptModel, limitedChatgptVersion } from "./builtin";
+import { builtinDefault, builtinDefaultEffort, builtinInputIssue, findBuiltinModel, isBuiltinAgent, isBuiltinContextFull, isChatgptModel, limitedChatgptVersion } from "./builtin";
 import { clearPreparing, isThreadRunning, reviewerForTurn, type PendingTurn } from "./collaboration";
 import {
   createDefaultComputerUseSettings,
@@ -1540,10 +1540,11 @@ async function submitTurn(
       if (state.threads.some((th) => th.threadId === threadId)) await requestPage(threadId, null, true);
       return true;
     }
-    if (!/cancelled/i.test(errorMessage(err))) {
+    const reason = errorMessage(err);
+    if (!/cancelled/i.test(reason)) {
       const t = createTranslator(state.settings.locale);
       pushToast(t(job.kind === "review" ? "reviewFailed" : "sendFailed", {
-        reason: errorMessage(err),
+        reason: isBuiltinContextFull(reason) ? t(requestId ? "ollieQueueContextFull" : "ollieContextFull") : reason,
       }), "error");
     }
     return false;
@@ -2435,7 +2436,8 @@ export const storeActions = {
     return editDraft;
   },
 
-  finishQueuedEdit(threadId: string, id: number, save: boolean, allowProjectRead?: boolean) {
+  finishQueuedEdit(threadId: string, id: number, save: boolean,
+    read?: Pick<SendMessageInput, "allowProjectRead" | "projectReadVersion">) {
     const item = state.messageQueues[threadId]?.items.find((entry) => entry.id === id);
     if (!item?.editDraft) return;
     const { prompt, attachments, pending } = item.editDraft.read();
@@ -2450,7 +2452,10 @@ export const storeActions = {
     }
     const input = save ? {
       ...item.input,
-      ...(allowProjectRead !== undefined && { allowProjectRead }),
+      ...(read && {
+        allowProjectRead: read.allowProjectRead,
+        projectReadVersion: read.allowProjectRead ? read.projectReadVersion : undefined,
+      }),
       prompt: prompt.trim() ? prompt : "",
       attachments: attachments.length ? attachments : undefined,
     } : item.input;
@@ -2511,6 +2516,7 @@ export const storeActions = {
       autoReview: head.settings.agentId === settings.agentId && !!head.input.autoReview,
       // A new recipient or workspace needs fresh consent for reading files.
       allowProjectRead: false,
+      projectReadVersion: undefined,
     }, thread);
     if (!input) return;
     const project = state.projects.find((p) => p.projectId === thread.projectId);
