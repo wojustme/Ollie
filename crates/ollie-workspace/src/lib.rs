@@ -1,6 +1,7 @@
 //! Cross-platform Git worktree and hidden-ref snapshot engine for Ollie Desktop.
 
 mod diff;
+pub mod files;
 pub mod git;
 mod index;
 mod landing;

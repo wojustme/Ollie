@@ -1,8 +1,8 @@
 use super::*;
 use ollie_core::{QuestionOption, RiskLevel};
 
-struct MockHostBridge {
-    events: Mutex<Vec<EngineEvent>>,
+pub(crate) struct MockHostBridge {
+    pub(crate) events: Mutex<Vec<EngineEvent>>,
     notifications: Mutex<Vec<(String, String)>>,
 }
 
@@ -36,7 +36,7 @@ impl HostBridge for MockHostBridge {
     }
 }
 
-fn make_test_engine() -> (tempfile::TempDir, Arc<OllieEngine>, Arc<MockHostBridge>) {
+pub(crate) fn make_test_engine() -> (tempfile::TempDir, Arc<OllieEngine>, Arc<MockHostBridge>) {
     let tmp = tempfile::tempdir().unwrap();
     let paths = OlliePaths::new(tmp.path());
     paths.ensure_dirs().unwrap();

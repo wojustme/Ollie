@@ -12,6 +12,7 @@ mod deletion;
 pub use deletion::{DeletionEntry, DeletionState};
 mod events;
 mod fork;
+mod llm;
 mod mcp;
 mod permissions;
 pub mod platform;
@@ -59,8 +60,8 @@ use ollie_storage::{OllieStore, ThreadRuntimeUpdate};
 #[cfg(test)]
 use ollie_workspace::capture_snapshot;
 use ollie_workspace::{
-    delete_thread_snapshots, detect_default_branch, is_git_repo,
-    land_worktree as ws_land_worktree, SnapshotPhase, WorktreeEngine,
+    delete_thread_snapshots, detect_default_branch, is_git_repo, land_worktree as ws_land_worktree,
+    SnapshotPhase, WorktreeEngine,
 };
 use parking_lot::Mutex;
 use permissions::{EnginePermissionGate, EngineQuestionGate};
@@ -88,7 +89,14 @@ pub trait HostBridge: Send + Sync {
     );
     fn set_computer_hud(&self, _status: &ollie_core::ComputerControlStatus) {}
     fn set_computer_hud_hidden_for_capture(&self, _hidden: bool) {}
-    fn show_computer_click_ripple(&self, _logical_x: i32, _logical_y: i32, _button: &str, _clicks: u8) {}
+    fn show_computer_click_ripple(
+        &self,
+        _logical_x: i32,
+        _logical_y: i32,
+        _button: &str,
+        _clicks: u8,
+    ) {
+    }
     fn sync_computer_emergency_shortcut(&self, _shortcut: &str, _enabled: bool) -> bool {
         false
     }
@@ -115,6 +123,7 @@ pub struct OllieEngine {
     paths: OlliePaths,
     store: Arc<OllieStore>,
     agents: Arc<AgentRuntime>,
+    llm: llm::State,
     chrome: Mutex<chrome::ChromeSession>,
     chrome_ext: chrome_extension::ChromeExtensionRuntime,
     computer: Arc<computer::ComputerCoordinator>,
@@ -153,6 +162,7 @@ impl OllieEngine {
             paths,
             store,
             agents,
+            llm: llm::State::default(),
             chrome: Mutex::default(),
             chrome_ext: chrome_extension::ChromeExtensionRuntime::default(),
             computer,
@@ -197,6 +207,7 @@ impl OllieEngine {
             paths,
             store,
             agents,
+            llm: llm::State::default(),
             chrome: Mutex::default(),
             chrome_ext: chrome_extension::ChromeExtensionRuntime::default(),
             computer,
@@ -424,10 +435,11 @@ impl OllieEngine {
 
     pub fn create_thread_with_pending(
         &self,
-        input: CreateThreadInput,
+        mut input: CreateThreadInput,
         scope: ollie_core::ThreadComputerScope,
         request_id: Option<&str>,
     ) -> OllieResult<ThreadRecord> {
+        let mut project_default = None;
         if let Some(id) = input
             .project_id
             .as_deref()
@@ -435,6 +447,10 @@ impl OllieEngine {
             .filter(|s| !s.is_empty())
         {
             let project = self.store.get_project(id)?;
+            project_default = Some((
+                project.default_agent_id.clone(),
+                project.default_model_id.clone(),
+            ));
             if let Some(ssh) = project.ssh {
                 // Offline drafts can use the saved project default. Sending a
                 // turn always rechecks availability on the verified endpoint.
@@ -445,8 +461,38 @@ impl OllieEngine {
                 }
             }
         }
+        if input
+            .model_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            let selected = input
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .or_else(|| project_default.as_ref().map(|p| p.0.as_str()));
+            let use_builtin = match selected {
+                Some(id) => self.is_llm_agent(id)?,
+                None => self.is_llm_agent(&self.store.get_settings()?.default_agent_id)?,
+            };
+            if use_builtin {
+                input.model_id = project_default
+                    .filter(|(agent, _)| agent == ollie_core::OLLIE_AGENT_ID)
+                    .and_then(|(_, model)| model);
+                if input.model_id.is_none() {
+                    let config = self.get_llm_config()?;
+                    input.model_id = (!config.primary.is_empty()).then_some(config.primary);
+                    if input.reasoning_effort.is_none() {
+                        input.reasoning_effort = config.reasoning_effort;
+                    }
+                }
+            }
+        }
         self.computer.validate_scope(&scope)?;
-        let thread = self.store.create_thread_with_pending(input, &scope, request_id)?;
+        let thread = self
+            .store
+            .create_thread_with_pending(input, &scope, request_id)?;
         self.computer.set_thread_scope(&thread.thread_id, scope);
         self.emit(EngineEvent::ThreadUpdated {
             thread: thread.clone(),
@@ -726,8 +772,13 @@ impl OllieEngine {
         agent_id: Option<&str>,
         archived: Option<bool>,
     ) -> OllieResult<Vec<SearchHit>> {
-        self.store
-            .search_threads_filtered(query, limit.unwrap_or(20), project_id, agent_id, archived)
+        self.store.search_threads_filtered(
+            query,
+            limit.unwrap_or(20),
+            project_id,
+            agent_id,
+            archived,
+        )
     }
 
     // =========================================================================
@@ -758,6 +809,14 @@ impl OllieEngine {
     }
 
     pub fn upsert_custom_agent(&self, config: CustomAgentConfig) -> OllieResult<CustomAgentConfig> {
+        if config.agent_id.trim() == ollie_core::OLLIE_AGENT_ID
+            && (config.agent_id != ollie_core::OLLIE_AGENT_ID
+                || self.is_llm_agent(&config.agent_id)?)
+        {
+            return Err(OllieError::InvalidInput(
+                "The ID 'ollie' is reserved for the built-in agent.".into(),
+            ));
+        }
         let saved = self.store.upsert_custom_agent(&config)?;
         self.agents.upsert_custom_agent(saved.clone());
         Ok(saved)
@@ -879,6 +938,7 @@ impl OllieEngine {
     pub async fn shutdown(&self) {
         info!("shutting down OllieEngine");
         self.mark_quitting();
+        self.chatgpt_cancel_sign_in();
         self.computer.shutdown();
         self.stop_chrome_extension_bridge();
         self.disconnect_current_chrome();

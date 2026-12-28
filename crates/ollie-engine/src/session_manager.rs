@@ -30,11 +30,12 @@ impl SessionPlan {
         store: &OllieStore,
         thread: &ThreadRecord,
         project: Option<&ProjectRecord>,
-        agent: &str,
+        in_process: bool,
         workspace: &Path,
         turn_id: &str,
         edit_from: Option<i64>,
     ) -> OllieResult<Self> {
+        let agent = thread.active_agent_id.as_str();
         let ssh = project.and_then(|p| p.ssh.as_ref());
         let root = if let Some(ssh) = ssh {
             // A Linux path is opaque on this desktop, particularly on Windows.
@@ -49,14 +50,14 @@ impl SessionPlan {
             0
         };
         // A replacement must never resume a CLI session containing its discarded suffix.
-        let previous = if edit_from.is_some() {
+        let previous = if in_process || edit_from.is_some() {
             None
         } else {
             store
                 .session_cursor(&thread.thread_id, Some(agent), gap_limit)?
                 .filter(|(b, _)| b.workspace_root == root && b.instructions == instructions)
         };
-        let account = if ssh.is_some() {
+        let account = if in_process || ssh.is_some() {
             None
         } else {
             choose_account(store, agent, previous.as_ref().map(|(b, _)| b))?
@@ -64,7 +65,12 @@ impl SessionPlan {
         let account_id = account.as_ref().map(|a| a.account_id.clone());
         let previous = previous.filter(|(b, _)| b.account_id == account_id);
         let handoff = store.handoff_before(&thread.thread_id, agent, edit_from)?;
-        let (native_id, context) = if let Some((binding, gap)) = previous {
+        let (native_id, context) = if in_process {
+            (
+                None,
+                llm_history(store, &thread.thread_id, instructions.as_deref(), edit_from)?,
+            )
+        } else if let Some((binding, gap)) = previous {
             let mut blocks = Vec::new();
             if gap > 0 {
                 let mut missed = store.list_turns_page(&thread.thread_id, None, gap as usize)?;
@@ -109,6 +115,57 @@ impl SessionPlan {
             },
         })
     }
+}
+
+/// Preserve message roles for every model API. Never turn earlier file contents,
+/// tool transcripts or assistant responses into system instructions.
+fn llm_history(
+    store: &OllieStore,
+    thread_id: &str,
+    instructions: Option<&str>,
+    before: Option<i64>,
+) -> OllieResult<Vec<ContextBlock>> {
+    let mut messages = vec![];
+    if let Some(prompt) = instructions.filter(|s| !s.trim().is_empty()) {
+        messages.push(ContextBlock {
+            id: "project".into(),
+            kind: "system".into(),
+            content: prompt.into(),
+        });
+    }
+    let opts = ContextCompileOptions::default();
+    for turn in store.list_turns_page(
+        thread_id,
+        before,
+        opts.hot_turn_window + opts.warm_turn_window,
+    )? {
+        if turn.assistant_text.trim().is_empty() || turn.status == TurnStatus::Running {
+            continue;
+        }
+        let mut prompt = turn.prompt;
+        for note in turn.steering_notes {
+            prompt.push('\n');
+            prompt.push_str(&note);
+        }
+        if !turn.attachments.is_empty() {
+            // Keep image-only exchanges coherent without replaying files, names or paths.
+            prompt.push_str("\n[Earlier attachments omitted]");
+        }
+        if prompt.trim().is_empty() {
+            continue;
+        }
+        messages.push(ContextBlock {
+            id: format!("{}:user", turn.turn_id),
+            kind: "user".into(),
+            content: prompt,
+        });
+        messages.push(ContextBlock {
+            id: turn.turn_id,
+            kind: "assistant".into(),
+            content: turn.assistant_text,
+        });
+    }
+    Ok(messages)
 }
 
 pub(super) fn choose_account(

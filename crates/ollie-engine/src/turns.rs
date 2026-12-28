@@ -11,6 +11,7 @@ use ollie_workspace::snapshot::capture_snapshot_for;
 pub(super) enum TurnRole {
     Writer {
         binding: SessionBinding,
+        llm: Option<Box<llm::Target>>,
         remote: Option<Box<remote::RemoteTurn>>,
         reviewer: Option<&'static str>,
         capture_snapshots: bool,
@@ -40,6 +41,26 @@ impl OllieEngine {
     }
 
     pub fn mutate_message_queue(&self, thread_id: &str, change: QueueMutation) -> OllieResult<()> {
+        if let QueueMutation::Add { entry, .. } | QueueMutation::Replace { entry } = &change {
+            let input = &entry.input;
+            if self.is_llm_agent(input.agent_id.as_deref().unwrap_or_default())? {
+                let key = input
+                    .model_id
+                    .as_ref()
+                    .and_then(Option::as_deref)
+                    .unwrap_or_default();
+                let config = self.get_llm_config()?;
+                let (p, m) = config.resolve(key).ok_or_else(|| {
+                    OllieError::InvalidInput("Choose an available model before queuing.".into())
+                })?;
+                llm::validate_input(
+                    p.protocol,
+                    m,
+                    input.reasoning_effort.as_ref().and_then(Option::as_deref),
+                    &input.attachments,
+                )?;
+            }
+        }
         self.store.mutate_message_queue(thread_id, change)
     }
 
@@ -81,7 +102,9 @@ impl OllieEngine {
         self.refresh_power();
         let mut lease = self.scheduler.acquire(&input.thread_id).await?;
         if let Some(ref entry) = queued {
-            let latest = self.store.queued_message(&input.thread_id, &entry.request_id)?;
+            let latest = self
+                .store
+                .queued_message(&input.thread_id, &entry.request_id)?;
             if serde_json::to_string(&latest)? != serde_json::to_string(entry)? {
                 return Err(OllieError::InvalidInput("Pending message changed".into()));
             }
@@ -118,7 +141,18 @@ impl OllieEngine {
             .map(ToString::to_string)
             .unwrap_or_else(|| thread.active_agent_id.clone());
 
+        let in_process = self.is_llm_agent(&agent_id)?;
         let ssh = project.as_ref().and_then(|p| p.ssh.as_ref());
+        if input.allow_project_read && (!in_process || project.is_none() || ssh.is_some()) {
+            return Err(OllieError::PermissionDenied(
+                "File access requires Ollie in a local project.".into(),
+            ));
+        }
+        if in_process && (ssh.is_some() || input.auto_review) {
+            return Err(OllieError::InvalidInput(
+                "Ollie supports local conversations without automatic reviews.".into(),
+            ));
+        }
         if let Some(ssh) = ssh {
             self.check_ssh_agent(ssh, Some(&agent_id))?;
             if input.execution_mode.unwrap_or(thread.execution_mode)
@@ -129,7 +163,7 @@ impl OllieEngine {
                 ));
             }
             self.ensure_ssh_writable(ssh, &thread.thread_id).await?;
-        } else if self.agents.resolve_manifest(&agent_id).is_none() {
+        } else if !in_process && self.agents.resolve_manifest(&agent_id).is_none() {
             return Err(OllieError::InvalidInput(format!(
                 "unknown or disabled agent '{agent_id}'"
             )));
@@ -148,11 +182,71 @@ impl OllieEngine {
             .await?;
         lease.check()?;
         let same_agent = agent_id == thread.active_agent_id;
-        let model_id = preference(input.model_id, &thread.active_model_id, same_agent);
-        let reasoning_effort =
-            preference(input.reasoning_effort, &thread.reasoning_effort, same_agent);
+        let mut model_id = preference(input.model_id, &thread.active_model_id, same_agent);
+        let use_default_effort = input.reasoning_effort.is_none() && queued.is_none();
+        let mut reasoning_effort = preference(
+            input.reasoning_effort,
+            &thread.reasoning_effort,
+            same_agent && (!in_process || (queued.is_none() && model_id == thread.active_model_id)),
+        );
         let inference_speed =
             preference(input.inference_speed, &thread.inference_speed, same_agent);
+
+        // Resolve and authorize before creating a turn, replacing history or consuming
+        // the outbox. An expired explicit key must never fall through to the default.
+        let llm = if in_process {
+            if inference_speed.is_some() {
+                return Err(OllieError::InvalidInput(
+                    "Ollie does not support speed overrides.".into(),
+                ));
+            }
+            if model_id.is_none() {
+                if queued.is_some() || (same_agent && thread.active_model_id.is_some()) {
+                    return Err(OllieError::InvalidInput(
+                        "Choose an available model for this conversation.".into(),
+                    ));
+                }
+                let defaults = project
+                    .as_ref()
+                    .filter(|p| p.default_agent_id == agent_id)
+                    .filter(|p| p.default_model_id.is_some());
+                if let Some(project) = defaults {
+                    model_id.clone_from(&project.default_model_id);
+                    if use_default_effort {
+                        reasoning_effort.clone_from(&project.default_reasoning_effort);
+                    }
+                } else {
+                    let config = self.get_llm_config()?;
+                    model_id = Some(config.primary);
+                    if use_default_effort {
+                        reasoning_effort = config.reasoning_effort;
+                    }
+                }
+            }
+            let key = model_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    OllieError::InvalidInput(
+                        "请先连接模型。 / Connect a model in Settings first.".into(),
+                    )
+                })?;
+            let resolved = async {
+                let mut target = self
+                    .llm_target(key.into(), input.allow_project_read)
+                    .await?;
+                target
+                    .prepare_input(reasoning_effort.as_deref(), &input.attachments)
+                    .await?;
+                Ok::<_, OllieError>(target)
+            };
+            Some(Box::new(tokio::select! {
+                _ = lease.cancel.cancelled() => return Err(OllieError::Cancelled("Turn cancelled.".into())),
+                result = resolved => result?,
+            }))
+        } else {
+            None
+        };
 
         let execution_mode = input
             .execution_mode
@@ -312,11 +406,29 @@ impl OllieEngine {
         }
 
         let plan = lease.check().and_then(|_| {
+            if thread.active_agent_id != agent_id {
+                return Err(OllieError::InvalidInput(
+                    "Active agent changed. Review the conversation.".into(),
+                ));
+            }
+            if let Some(target) = &llm {
+                let config = self.get_llm_config()?;
+                let active = config.resolve(model_id.as_deref().unwrap_or_default());
+                if !active.is_some_and(|(p, m)| {
+                    p.url.trim_end_matches('/') == target.url
+                        && p.protocol == target.protocol
+                        && *m == target.model
+                }) {
+                    return Err(OllieError::InvalidInput(
+                        "Connection changed. Select the model again.".into(),
+                    ));
+                }
+            }
             SessionPlan::prepare(
                 &self.store,
                 &thread,
                 project.as_ref(),
-                &agent_id,
+                in_process,
                 &workspace_dir,
                 &turn_id,
                 input.edit_from_seq,
@@ -410,10 +522,12 @@ impl OllieEngine {
                 ..Default::default()
             };
             if let Some(ref entry) = queued {
-                self.store.create_queued_turn(entry, &persisted_turn, update)?
+                self.store
+                    .create_queued_turn(entry, &persisted_turn, update)?
             } else {
                 self.store.create_turn(&persisted_turn)?;
-                self.store.update_thread_runtime_state(&thread.thread_id, update)?
+                self.store
+                    .update_thread_runtime_state(&thread.thread_id, update)?
             }
         };
         if let Some(ref acc) = selected_account {
@@ -428,7 +542,7 @@ impl OllieEngine {
 
         // Spawn asynchronous turn runner task.
         let engine = Arc::clone(self);
-        let mcp_servers = if remote.is_some() {
+        let mcp_servers = if remote.is_some() || in_process {
             Vec::new()
         } else {
             self.resolve_turn_mcp_servers(execution_mode)
@@ -461,6 +575,7 @@ impl OllieEngine {
                     request,
                     TurnRole::Writer {
                         binding,
+                        llm,
                         remote,
                         reviewer,
                         capture_snapshots,
@@ -505,9 +620,10 @@ impl OllieEngine {
 
         let edit =
             matches!(&role, TurnRole::Writer { edited: true, .. }).then_some(turn_id.as_str());
-        let (binding, reviewer, capture_snapshots, remote) = match &mut role {
+        let (binding, reviewer, capture_snapshots, remote, llm) = match &mut role {
             TurnRole::Writer {
                 binding,
+                llm,
                 remote,
                 reviewer,
                 capture_snapshots,
@@ -517,11 +633,12 @@ impl OllieEngine {
                 *reviewer,
                 *capture_snapshots,
                 remote.as_deref(),
+                llm.as_deref(),
             ),
-            TurnRole::Reviewer { remote, .. } => (None, None, false, remote.as_deref()),
+            TurnRole::Reviewer { remote, .. } => (None, None, false, remote.as_deref(), None),
         };
         let is_review = binding.is_none();
-        let computer_turn_guard = if remote.is_none() && !is_review {
+        let computer_turn_guard = if remote.is_none() && !is_review && llm.is_none() {
             self.computer.restore_thread_scope(&self.store, &thread_id);
             Some(self.computer.register_active_turn(
                 &thread_id,
@@ -533,7 +650,7 @@ impl OllieEngine {
             None
         };
         let (permission_gate, question_gate): (Arc<dyn PermissionGate>, Arc<dyn QuestionGate>) =
-            if is_review {
+            if is_review || llm.is_some() {
                 (
                     Arc::new(FailClosedPermissionGate),
                     Arc::new(CancelQuestionGate),
@@ -553,6 +670,11 @@ impl OllieEngine {
         let mut remote_confirmed = false;
         let mut remote_post = None;
         let drive = async {
+            if let Some(target) = llm {
+                return Ok(
+                    llm::runner::run(target, &request, event_tx, lease.cancel.clone()).await,
+                );
+            }
             if let Some(run) = remote {
                 let result = self
                     .drive_remote(run, &request, event_tx.clone(), lease.cancel.clone())
@@ -698,7 +820,15 @@ impl OllieEngine {
 
                 // Merge protocol-reported artifact footprint with rule-based extraction.
                 let extracted = extract_footprint(&turn.tool_calls, &turn.assistant_text);
-                turn.footprint = Some(merge_footprints(outcome.footprint, extracted));
+                turn.footprint = Some(if llm.is_some() {
+                    // A denied read or a mention in prose is not an actual file access.
+                    TurnArtifactFootprint {
+                        summary: extracted.summary,
+                        ..outcome.footprint
+                    }
+                } else {
+                    merge_footprints(outcome.footprint, extracted)
+                });
 
                 if let (Some(binding), Some(sid)) = (
                     binding,
@@ -847,15 +977,28 @@ impl OllieEngine {
             return Ok(());
         }
         let turn = self.store.get_turn(turn_id)?;
-        if turn.thread_id != thread_id || self.running_turns.lock().get(thread_id).map(String::as_str) != Some(turn_id) {
+        if turn.thread_id != thread_id
+            || self.running_turns.lock().get(thread_id).map(String::as_str) != Some(turn_id)
+        {
             return Err(OllieError::InvalidInput("Active turn changed".into()));
         }
+        if self.is_llm_agent(&turn.agent_id)? {
+            return Err(OllieError::InvalidInput(
+                "Ollie only accepts follow-up messages after the current turn.".into(),
+            ));
+        }
         let entry = self.store.begin_queued_steer(&turn, id)?;
-        self.steer_inner(thread_id, entry.input.prompt.clone(), Some(turn_id)).await?;
+        self.steer_inner(thread_id, entry.input.prompt.clone(), Some(turn_id))
+            .await?;
         self.store.finish_queued_steer(&entry, turn_id)
     }
 
-    async fn steer_inner(&self, thread_id: &str, note: String, expected: Option<&str>) -> OllieResult<()> {
+    async fn steer_inner(
+        &self,
+        thread_id: &str,
+        note: String,
+        expected: Option<&str>,
+    ) -> OllieResult<()> {
         let trimmed = note.trim();
         if trimmed.is_empty() {
             return Err(OllieError::InvalidInput(
@@ -874,6 +1017,11 @@ impl OllieEngine {
             return Err(OllieError::InvalidInput("Active turn changed".into()));
         }
         let turn = self.store.get_turn(&turn_id)?;
+        if self.is_llm_agent(&turn.agent_id)? {
+            return Err(OllieError::InvalidInput(
+                "Ollie only accepts follow-up messages after the current turn.".into(),
+            ));
+        }
         if turn.review_of_seq.is_some() {
             return Err(OllieError::PermissionDenied(
                 "Cannot steer a read-only review".into(),

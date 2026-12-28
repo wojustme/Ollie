@@ -28,6 +28,8 @@ mod recovery;
 pub use recovery::RecoveryState;
 #[path = "history.rs"]
 mod history;
+#[path = "llm.rs"]
+mod llm;
 #[path = "queue.rs"]
 mod queue;
 pub use history::{SessionBinding, SnapshotRecord};

@@ -1,0 +1,805 @@
+#[path = "input_tests.rs"]
+mod input_tests;
+
+use super::*;
+use crate::{
+    llm::runner::tests::{mock, sse, text, DONE, KEY, USAGE},
+    tests::{make_test_engine, MockHostBridge},
+};
+use ollie_core::{
+    ContextExecutionMode, CreateProjectInput, CreateThreadInput, EngineEvent, QueueEntry,
+    QueueMutation, SendMessageInput, ThreadRecord, TurnRecord, TurnStatus, WorktreePolicy,
+};
+use serde_json::json;
+
+fn response(answer: &str) -> String {
+    sse(&format!("{}{USAGE}{DONE}", text(answer)))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+#[ignore = "requires an unlocked desktop credential store"]
+fn desktop_credential_roundtrip() {
+    let mut p = LlmConfig::default().providers.remove(0);
+    p.version = Uuid::new_v4().to_string();
+    SystemVault.write(&p, KEY).unwrap();
+    let result = SystemVault.read(&p);
+    let mut changed = p.clone();
+    changed.url = "https://other.invalid/v1".into();
+    let wrong_address = SystemVault.read(&changed);
+    SystemVault.remove(&p).unwrap();
+    assert_eq!(result.unwrap(), KEY);
+    assert!(wrong_address.is_err());
+    assert!(SystemVault.read(&p).is_err());
+}
+
+fn provider(target: Target) -> LlmProvider {
+    LlmProvider {
+        id: Uuid::new_v4().to_string(),
+        name: "Test Gateway".into(),
+        url: target.url,
+        protocol: target.protocol,
+        version: String::new(),
+        connected: false,
+        models: vec![target.model],
+    }
+}
+
+async fn verify(engine: &Arc<OllieEngine>, p: &LlmProvider) -> String {
+    engine
+        .test_llm_connection(p.clone(), Some(KEY.into()), p.models[0].id.clone())
+        .await
+        .unwrap()
+}
+
+async fn connect(engine: &Arc<OllieEngine>, target: Target) -> LlmConfig {
+    let p = provider(target);
+    let ticket = verify(engine, &p).await;
+    engine
+        .save_llm_provider(p, Some(KEY.into()), Some(ticket))
+        .await
+        .unwrap()
+}
+
+fn direct(engine: &OllieEngine) -> ThreadRecord {
+    engine
+        .create_thread(CreateThreadInput {
+            agent_id: Some("ollie".into()),
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+fn message(t: &ThreadRecord, prompt: &str) -> SendMessageInput {
+    SendMessageInput {
+        thread_id: t.thread_id.clone(),
+        prompt: prompt.into(),
+        ..Default::default()
+    }
+}
+
+async fn finish(bridge: &MockHostBridge, turn: &TurnRecord) -> TurnRecord {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let found = bridge.events.lock().iter().find_map(|event| match event {
+                EngineEvent::TurnFinished { turn: done } if done.turn_id == turn.turn_id => {
+                    Some(done.clone())
+                }
+                _ => None,
+            });
+            if let Some(done) = found {
+                return done;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[test]
+fn non_local_urls_require_https_and_never_embed_credentials() {
+    for value in [
+        "https://company.example/v1/",
+        "http://127.0.0.1:8001/api",
+        "http://[::1]:8080",
+        "http://localhost:9988",
+    ] {
+        validate_url(value).unwrap();
+    }
+    for value in [
+        "http://service.example",
+        "https://name@host",
+        "https://key:pw@host/v1",
+        "https://@host",
+        "https://host?k=a",
+        "https://host#",
+        "https:///host",
+        "https://ho st",
+        "http://localhost.example",
+        "file:///tmp",
+    ] {
+        assert!(validate_url(value).is_err(), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn preset_endpoints_are_fixed_and_legacy_gateway_names_remain_editable() {
+    let (_tmp, engine, _) = make_test_engine();
+    let mut config = LlmConfig::default();
+    for preset in &config.providers {
+        validate(preset).unwrap();
+        assert!(engine
+            .remove_llm_connection(preset.id.clone(), true)
+            .await
+            .is_err());
+        let mut moved = preset.clone();
+        moved.url.push_str("/changed");
+        assert!(validate(&moved).is_err());
+        for protocol in [
+            LlmProtocol::OpenaiCompletions,
+            LlmProtocol::OpenaiResponses,
+            LlmProtocol::AnthropicMessages,
+            LlmProtocol::GoogleGenerativeAi,
+        ] {
+            let mut switched = preset.clone();
+            switched.protocol = protocol;
+            let allowed = protocol == preset.protocol
+                || (preset.id == "openai" && protocol == LlmProtocol::OpenaiCompletions);
+            assert_eq!(
+                validate(&switched).is_ok(),
+                allowed,
+                "{} {protocol:?}",
+                preset.id
+            );
+        }
+    }
+    let mut gateway = config
+        .providers
+        .iter()
+        .find(|p| p.id == "google")
+        .unwrap()
+        .clone();
+    gateway.id = Uuid::new_v4().to_string();
+    gateway.url = "https://gateway.example".into();
+    assert!(existing(&config, &gateway).is_err());
+    config.providers.push(gateway.clone());
+    gateway.models[0].name = "Mine".into();
+    existing(&config, &gateway).unwrap();
+    for id in ["models/abc", "..", "abc:streamGenerateContent", "a%2Fb"] {
+        gateway.models[0].id = id.into();
+        assert!(validate(&gateway).is_err());
+    }
+}
+
+#[tokio::test]
+async fn switching_protocol_requires_a_new_verified_key_and_invalidates_old_targets() {
+    let (_tmp, engine, _) = make_test_engine();
+    let (target, server) = mock(vec![response("OK")]).await;
+    let mut saved = provider(target);
+    saved.connected = true;
+    saved.version = Uuid::new_v4().to_string();
+    saved.protocol = LlmProtocol::OpenaiResponses;
+    let primary = saved.model_key(&saved.models[0]);
+    let mut config = LlmConfig {
+        primary: primary.clone(),
+        ..Default::default()
+    };
+    config.providers.push(saved.clone());
+    engine.store.save_llm_config(&config).unwrap();
+    engine.llm.vault.write(&saved, "old-key").unwrap();
+    let mut draft = saved.clone();
+    draft.protocol = LlmProtocol::OpenaiCompletions;
+    let p0_id = format!("{}\0{}\0{}", draft.version, draft.id, draft.url);
+    assert_eq!(
+        credential_id(&draft),
+        hex::encode(Sha256::digest(p0_id.as_bytes()))
+    );
+    assert_ne!(credential_id(&saved), credential_id(&draft));
+    assert!(engine.list_llm_models(draft.clone(), None).await.is_err());
+    assert!(engine
+        .test_llm_connection(draft.clone(), None, draft.models[0].id.clone())
+        .await
+        .is_err());
+    assert!(engine
+        .save_llm_provider(draft.clone(), None, None)
+        .await
+        .is_err());
+    assert!(engine
+        .save_llm_provider(draft.clone(), Some(KEY.into()), None)
+        .await
+        .is_err());
+    let ticket = verify(&engine, &draft).await;
+    assert!(engine
+        .save_llm_provider(saved.clone(), Some(KEY.into()), Some(ticket.clone()))
+        .await
+        .is_err());
+    let updated = engine
+        .save_llm_provider(draft, Some(KEY.into()), Some(ticket))
+        .await
+        .unwrap();
+    let current = updated.providers.last().unwrap();
+    assert_ne!(current.version, saved.version);
+    assert!(engine.llm.vault.read(&saved).is_err());
+    assert_eq!(engine.llm.vault.read(current).unwrap(), KEY);
+    assert!(updated.primary.is_empty());
+    assert!(engine.llm_target(primary, false).await.is_err());
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn default_effort_tracks_the_selected_models_capabilities() {
+    let (_tmp, engine, _) = make_test_engine();
+    let (mut target, server) = mock(vec![response("OK")]).await;
+    target.model.efforts = vec!["low".into(), "high".into()];
+    let config = connect(&engine, target).await;
+    for level in ["medium", "invalid"] {
+        assert!(engine
+            .set_llm_defaults(config.primary.clone(), Some(level.into()))
+            .await
+            .is_err());
+    }
+    assert!(engine
+        .set_llm_defaults(String::new(), Some("low".into()))
+        .await
+        .is_err());
+    let updated = engine
+        .set_llm_defaults(config.primary.clone(), Some("high".into()))
+        .await
+        .unwrap();
+    assert_eq!(updated.reasoning_effort.as_deref(), Some("high"));
+    let mut p = updated.providers.last().unwrap().clone();
+    for level in ["invalid", "low"] {
+        p.models[0].efforts = vec!["low".into(), level.into()];
+        assert!(engine
+            .save_llm_provider(p.clone(), None, None)
+            .await
+            .is_err());
+    }
+    p.models[0].efforts = vec!["low".into()];
+    let updated = engine
+        .save_llm_provider(p.clone(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(updated.primary, config.primary);
+    assert_eq!(updated.reasoning_effort, None);
+    engine
+        .set_llm_defaults(config.primary, Some("low".into()))
+        .await
+        .unwrap();
+    p.models[0].enabled = false;
+    let disabled = engine.save_llm_provider(p, None, None).await.unwrap();
+    assert!(disabled.primary.is_empty());
+    assert_eq!(disabled.reasoning_effort, None);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn verification_binds_configuration_and_credential_and_rotation_is_fail_closed() {
+    let (_tmp, engine, _) = make_test_engine();
+    let (target, server) = mock(vec![response("OK"), response("OK")]).await;
+    let p = provider(target);
+    let ticket = verify(&engine, &p).await;
+    let mut changed = p.clone();
+    changed.url.push_str("/elsewhere");
+    for (candidate, key) in [(&changed, KEY), (&p, "different")] {
+        assert!(engine
+            .save_llm_provider(candidate.clone(), Some(key.into()), Some(ticket.clone()))
+            .await
+            .is_err());
+    }
+    assert_eq!(engine.store.llm_config().unwrap(), LlmConfig::default());
+    let config = engine
+        .save_llm_provider(p, Some(KEY.into()), Some(ticket))
+        .await
+        .unwrap();
+    let p = config.providers.last().unwrap().clone();
+    assert!(p.connected);
+    assert!(!config.primary.is_empty());
+    assert!(!serde_json::to_string(&config).unwrap().contains(KEY));
+    let mut moved = p.clone();
+    moved.url.push_str("/different");
+    assert!(engine.list_llm_models(moved.clone(), None).await.is_err());
+    assert!(engine
+        .test_llm_connection(moved.clone(), None, moved.models[0].id.clone())
+        .await
+        .is_err());
+    assert!(engine.save_llm_provider(moved, None, None).await.is_err());
+    let ticket = verify(&engine, &p).await;
+    engine
+        .llm
+        .vault
+        .fail_write
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(engine
+        .save_llm_provider(p.clone(), Some(KEY.into()), Some(ticket.clone()))
+        .await
+        .is_err());
+    assert_eq!(engine.get_llm_config().unwrap(), config);
+    assert_eq!(engine.llm.vault.read(&p).unwrap(), KEY);
+    engine
+        .llm
+        .vault
+        .fail_write
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let updated = engine
+        .save_llm_provider(p.clone(), Some(KEY.into()), Some(ticket))
+        .await
+        .unwrap();
+    assert!(updated.primary.is_empty());
+    assert_ne!(p.version, updated.providers.last().unwrap().version);
+    assert!(engine.llm.vault.read(&p).is_err());
+    assert!(engine.llm_target(config.primary, false).await.is_err());
+    let disconnected = engine
+        .remove_llm_connection(p.id.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(disconnected.providers.last().unwrap().models, p.models);
+    assert!(!disconnected.providers.last().unwrap().connected);
+    assert!(engine.llm.vault.entries.lock().is_empty());
+    assert_eq!(
+        engine.remove_llm_connection(p.id, true).await.unwrap(),
+        LlmConfig::default()
+    );
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn direct_chat_replays_only_visible_prefix_and_does_not_require_a_cli() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let (target, server) = mock(vec![
+        response("OK"),
+        response("一"),
+        response("旧回答"),
+        response("新回答"),
+    ])
+    .await;
+    let config = connect(&engine, target).await;
+    let t = direct(&engine);
+    assert_eq!(t.active_model_id.as_ref(), Some(&config.primary));
+    let mut read = message(&t, "No project");
+    read.allow_project_read = true;
+    assert!(engine.send_message(read).await.is_err());
+    let mut review = message(&t, "No review");
+    review.auto_review = true;
+    assert!(engine.send_message(review).await.is_err());
+    let first = engine.send_message(message(&t, "第一问")).await.unwrap();
+    assert_eq!(first.seq, 1);
+    let mut done = finish(&bridge, &first).await;
+    assert_eq!(done.status, TurnStatus::Completed);
+    assert_eq!(done.assistant_text, "一");
+    assert_eq!(done.context_mode, ContextExecutionMode::ReplayFolded);
+    assert_eq!(done.usage.as_ref().unwrap().output_tokens, 3);
+    done.reasoning_text = "private deliberation".into();
+    engine.store.update_turn(&done).unwrap();
+    let next = engine.send_message(message(&t, "旧问题")).await.unwrap();
+    finish(&bridge, &next).await;
+    let mut edit = message(&t, "新问题");
+    edit.edit_from_seq = Some(2);
+    let edited = engine.send_message(edit).await.unwrap();
+    assert_eq!(finish(&bridge, &edited).await.assistant_text, "新回答");
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies[0]["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        bodies[2]["messages"][2],
+        json!({"role":"assistant","content":"一"})
+    );
+    assert_eq!(bodies[3]["messages"][3]["content"], "新问题");
+    for s in ["旧问题", "旧回答", "private deliberation"] {
+        assert!(!bodies[3].to_string().contains(s));
+    }
+    assert!(bodies.iter().all(|v| v.get("tools").is_none()));
+    assert!(engine
+        .store
+        .get_thread(&t.thread_id)
+        .unwrap()
+        .native_session_id
+        .is_none());
+    let events = bridge.events.lock();
+    assert!(!serde_json::to_string(&*events).unwrap().contains(KEY));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, EngineEvent::TurnFinished { .. }))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn project_reads_are_per_message_and_tool_results_are_not_in_future_history() {
+    check_project_reads(WorktreePolicy::SharedInPlace).await;
+}
+
+#[tokio::test]
+async fn isolated_project_never_sends_uncommitted_files_from_the_main_checkout() {
+    check_project_reads(WorktreePolicy::IsolatedWorktree).await;
+}
+
+async fn check_project_reads(policy: WorktreePolicy) {
+    let (tmp, engine, bridge) = make_test_engine();
+    let tool = json!({"choices":[{
+        "index": 0,
+        "delta": {"tool_calls":[{
+            "id": "r1", "index": 0, "type": "function",
+            "function": {"name": "read_file", "arguments": json!({"path": "demo.txt"}).to_string()}
+        }]},
+        "finish_reason": "tool_calls"
+    }]});
+    let (target, server) = mock(vec![
+        response("OK"),
+        sse(&format!("data: {tool}\n\n{DONE}")),
+        response("demo.txt:1"),
+        response("Done"),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let root = tmp.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("demo.txt"), "unique-tool-result").unwrap();
+    if policy == WorktreePolicy::IsolatedWorktree {
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "test"],
+            vec!["config", "user.email", "test@example.invalid"],
+            vec!["config", "commit.gpgsign", "false"],
+            vec!["add", "demo.txt"],
+            vec!["commit", "-m", "base"],
+        ] {
+            ollie_workspace::run_git(&root, &args).await.unwrap();
+        }
+        std::fs::write(root.join("demo.txt"), "private-working-copy").unwrap();
+    }
+    let before = std::fs::read(root.join("demo.txt")).unwrap();
+    let project = engine
+        .create_project(CreateProjectInput {
+            name: "Test".into(),
+            repo_root_path: root.to_string_lossy().into(),
+            default_agent_id: Some("ollie".into()),
+            worktree_policy: Some(policy),
+            system_prompt: Some("Project guidelines".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let t = engine
+        .create_thread(CreateThreadInput {
+            project_id: Some(project.project_id),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut input = message(&t, "Show me the file");
+    input.allow_project_read = true;
+    let first = engine.send_message(input).await.unwrap();
+    let done = finish(&bridge, &first).await;
+    assert_eq!(
+        done.status,
+        TurnStatus::Completed,
+        "{:?}",
+        done.error_message
+    );
+    assert_eq!(done.footprint.as_ref().unwrap().files_read, ["demo.txt"]);
+    assert!(!serde_json::to_string(&done)
+        .unwrap()
+        .contains("unique-tool-result"));
+    let second = engine.send_message(message(&t, "Next")).await.unwrap();
+    finish(&bridge, &second).await;
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies[1]["tools"].as_array().unwrap().len(), 2);
+    assert!(bodies[1].to_string().contains("Project guidelines"));
+    assert!(bodies[2].to_string().contains("unique-tool-result"));
+    assert!(!bodies[3].to_string().contains("unique-tool-result"));
+    assert!(bodies[3].get("tools").is_none());
+    assert!(bodies
+        .iter()
+        .all(|body| !body.to_string().contains("private-working-copy")));
+    assert_eq!(std::fs::read(root.join("demo.txt")).unwrap(), before);
+}
+
+fn enqueue(engine: &OllieEngine, t: &ThreadRecord) {
+    let entry = QueueEntry {
+        request_id: "queued".into(),
+        input: SendMessageInput {
+            agent_id: Some("ollie".into()),
+            model_id: Some(t.active_model_id.clone()),
+            execution_mode: Some(t.execution_mode),
+            ..message(t, "queued")
+        },
+        history_epoch: t.history_epoch,
+        project_id: None,
+        worktree_path: None,
+        worktree_branch: None,
+        repo_root_path: None,
+        worktree_policy: None,
+        default_branch: None,
+        ssh_identity: None,
+        uncertain: false,
+    };
+    engine
+        .mutate_message_queue(
+            &t.thread_id,
+            QueueMutation::Add {
+                entry,
+                front: false,
+            },
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn restart_keeps_the_pinned_target_and_queued_sends_are_idempotent() {
+    let (tmp, _unused, bridge) = make_test_engine();
+    let open = || {
+        let paths = ollie_core::OlliePaths::new(tmp.path());
+        let db = ollie_storage::OllieStore::open(&paths.db_path()).unwrap();
+        OllieEngine::new(
+            paths,
+            Arc::new(db),
+            Arc::new(ollie_agents::AgentRuntime::new()),
+            Arc::new(crate::KeepAwakeController::new_simulated(
+                ollie_core::KeepAwakeMode::Off,
+            )),
+            bridge.clone(),
+        )
+    };
+    let (target, server) = mock(vec![
+        response("OK"),
+        response("remember"),
+        response("continued"),
+    ])
+    .await;
+    let engine = open();
+    let config = connect(&engine, target).await;
+    let t = direct(&engine);
+    let first = engine.send_message(message(&t, "start")).await.unwrap();
+    finish(&bridge, &first).await;
+    enqueue(&engine, &t);
+    engine.set_llm_defaults(String::new(), None).await.unwrap();
+    drop(engine);
+    let engine = open();
+    // The test vault is per-engine. Restore its one test entry explicitly.
+    engine
+        .llm
+        .vault
+        .write(config.providers.last().unwrap(), KEY)
+        .unwrap();
+    assert!(engine.get_llm_config().unwrap().primary.is_empty());
+    assert_eq!(engine.list_pending_messages(None).unwrap().len(), 1);
+    let next = engine
+        .send_queued_message(&t.thread_id, "queued")
+        .await
+        .unwrap();
+    assert_eq!(finish(&bridge, &next).await.assistant_text, "continued");
+    assert_eq!(next.model_id, t.active_model_id);
+    let receipt = engine
+        .send_queued_message(&t.thread_id, "queued")
+        .await
+        .unwrap();
+    assert_eq!(receipt.turn_id, next.turn_id);
+    assert!(engine.list_pending_messages(None).unwrap().is_empty());
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies[2]["messages"][2]["content"], "remember");
+    assert_eq!(bodies[2]["messages"][3]["content"], "queued");
+}
+
+#[tokio::test]
+async fn stale_provider_does_not_consume_or_redirect_outbox() {
+    let (_tmp, engine, _) = make_test_engine();
+    let (target, server) = mock(vec![response("OK")]).await;
+    let config = connect(&engine, target).await;
+    let t = direct(&engine);
+    enqueue(&engine, &t);
+    engine
+        .remove_llm_connection(config.providers.last().unwrap().id.clone(), false)
+        .await
+        .unwrap();
+    let err = engine
+        .send_queued_message(&t.thread_id, "queued")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(STALE));
+    assert!(engine
+        .queue_receipt(&t.thread_id, "queued")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        engine
+            .list_pending_messages(Some(&t.thread_id))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(engine.store.next_turn_seq(&t.thread_id).unwrap(), 1);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_preserves_partial_answer_and_releases_the_slot() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let partial = sse(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n: waiting\n\n",
+    );
+    let (target, server) = mock(vec![response("OK"), partial, response("next")]).await;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+    let first = engine.send_message(message(&t, "Start")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !bridge
+            .events
+            .lock()
+            .iter()
+            .any(|e| matches!(e, EngineEvent::TurnDelta{text_delta:Some(s),..} if s=="partial"))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(engine
+        .steer_turn(&t.thread_id, "stop".into())
+        .await
+        .is_err());
+    engine.cancel_turn(&t.thread_id).unwrap();
+    assert_eq!(finish(&bridge, &first).await.status, TurnStatus::Cancelled);
+    assert_eq!(
+        engine
+            .store
+            .get_turn(&first.turn_id)
+            .unwrap()
+            .assistant_text,
+        "partial"
+    );
+    let next = engine.send_message(message(&t, "Next")).await.unwrap();
+    assert_eq!(finish(&bridge, &next).await.status, TurnStatus::Completed);
+    server.await.unwrap();
+}
+
+// Issue the same receipt as the probe, without calling a live API in tests.
+fn probe_receipt(engine: &OllieEngine, draft: &LlmProvider) -> String {
+    let ticket = Uuid::new_v4().to_string();
+    *engine.llm.verified.lock() = Some(Verification {
+        ticket: ticket.clone(),
+        fingerprint: fingerprint(draft, KEY).unwrap(),
+        created: Instant::now(),
+    });
+    ticket
+}
+
+#[tokio::test]
+async fn deepseek_protocol_switch_binds_endpoint_ticket_and_new_delivery_target() {
+    use ollie_core::LlmProtocol::{AnthropicMessages, OpenaiCompletions};
+    let (_tmp, engine, _) = make_test_engine();
+    let mut draft = engine
+        .get_llm_config()
+        .unwrap()
+        .providers
+        .into_iter()
+        .find(|p| p.id == DEEPSEEK_PROVIDER_ID)
+        .unwrap();
+    let mut previous = None;
+    for (format, base) in [
+        (OpenaiCompletions, "https://api.deepseek.com"),
+        (AnthropicMessages, "https://api.deepseek.com/anthropic/v1"),
+        (OpenaiCompletions, "https://api.deepseek.com"),
+    ] {
+        let prior = draft.clone();
+        draft.protocol = format;
+        if prior.connected {
+            // Changing the wire format alone must never redirect a credential.
+            assert!(validate(&draft).is_err());
+        }
+        draft.url = base.into();
+        validate(&draft).unwrap();
+        if prior.connected {
+            assert!(engine.draft_key(&draft, None).is_err());
+            let old_ticket = probe_receipt(&engine, &prior);
+            assert!(engine
+                .save_llm_provider(draft.clone(), Some(KEY.into()), Some(old_ticket))
+                .await
+                .is_err());
+            assert_eq!(engine.llm.vault.read(&prior).unwrap(), KEY);
+        }
+        let ticket = probe_receipt(&engine, &draft);
+        let config = engine
+            .save_llm_provider(draft.clone(), Some(KEY.into()), Some(ticket))
+            .await
+            .unwrap();
+        if let Some(old) = previous {
+            assert!(engine.llm_target(old, false).await.is_err());
+            assert!(engine.llm.vault.read(&prior).is_err());
+        }
+        draft = config
+            .providers
+            .into_iter()
+            .find(|p| p.id == DEEPSEEK_PROVIDER_ID)
+            .unwrap();
+        assert_ne!(prior.version, draft.version);
+        assert_eq!(prior.models, draft.models);
+        let key = draft.model_key(&draft.models[0]);
+        let mut target = engine.llm_target(key.clone(), true).await.unwrap();
+        assert!(target.deepseek && target.allow_read && !target.chatgpt);
+        assert_eq!(target.protocol, format);
+        assert_eq!(target.url, base);
+        for effort in ["none", "low", "high", "max"] {
+            target.prepare_input(Some(effort), &[]).await.unwrap();
+        }
+        assert!(target.prepare_input(Some("medium"), &[]).await.is_err());
+        previous = Some(key);
+    }
+}
+
+#[tokio::test]
+async fn deepseek_preset_pins_credentials_and_validates_its_own_model_capabilities() {
+    let (_tmp, engine, _) = make_test_engine();
+    let preset = engine
+        .get_llm_config()
+        .unwrap()
+        .providers
+        .into_iter()
+        .find(|p| p.id == DEEPSEEK_PROVIDER_ID)
+        .unwrap();
+    validate(&preset).unwrap();
+    let mut bad = preset.clone();
+    bad.url = "https://api.deepseek.com.example.org".into();
+    assert!(validate(&bad).is_err());
+    bad = preset.clone();
+    bad.protocol = LlmProtocol::OpenaiResponses;
+    assert!(validate(&bad).is_err());
+    bad = preset.clone();
+    bad.models[1].vision = true;
+    assert!(validate(&bad).is_err());
+    bad = preset.clone();
+    bad.models[0].context += 1;
+    assert!(validate(&bad).is_err());
+    bad = preset.clone();
+    bad.models[1].efforts = vec!["medium".into()];
+    assert!(validate(&bad).is_err());
+    let mut custom = preset.clone();
+    custom.id = Uuid::new_v4().to_string();
+    custom.name = "Legacy gateway".into();
+    assert!(validate(&custom).is_err());
+    custom
+        .models
+        .iter_mut()
+        .for_each(|m| m.efforts = vec!["medium".into()]);
+    validate(&custom).unwrap();
+
+    // Supply a probe receipt for exactly this draft, with no external API call.
+    assert!(engine
+        .save_llm_provider(preset.clone(), Some(KEY.into()), None)
+        .await
+        .is_err());
+    let ticket = probe_receipt(&engine, &preset);
+    let config = engine
+        .save_llm_provider(preset, Some(KEY.into()), Some(ticket))
+        .await
+        .unwrap();
+    let key = config.primary.clone();
+    let (p, m) = config.resolve(&key).unwrap();
+    assert_eq!(m.id, "deepseek-flash");
+    assert!(!serde_json::to_string(&config).unwrap().contains(KEY));
+    let target = engine.llm_target(key.clone(), true).await.unwrap();
+    assert!(target.deepseek && !target.chatgpt && target.allow_read);
+    assert_eq!(target.url, ollie_core::DEEPSEEK_BASE_URL);
+    assert_eq!(target.api_key, KEY);
+    for level in ["none", "low", "high", "max"] {
+        engine
+            .set_llm_defaults(key.clone(), Some(level.to_owned()))
+            .await
+            .unwrap();
+    }
+    assert!(engine
+        .set_llm_defaults(key.clone(), Some("medium".into()))
+        .await
+        .is_err());
+    assert!(engine
+        .remove_llm_connection(p.id.clone(), true)
+        .await
+        .is_err());
+    let cleared = engine
+        .remove_llm_connection(p.id.clone(), false)
+        .await
+        .unwrap();
+    assert!(cleared.primary.is_empty() && cleared.reasoning_effort.is_none());
+    assert!(engine.llm_target(key, false).await.is_err());
+}

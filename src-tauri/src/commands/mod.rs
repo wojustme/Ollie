@@ -7,6 +7,7 @@ pub mod approvals;
 pub mod bootstrap;
 pub mod computer;
 pub mod files;
+pub mod llm;
 pub mod native;
 pub mod projects;
 pub mod tasks;

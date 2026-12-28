@@ -19,6 +19,11 @@ ollie-browser.workspace = true
 ollie-computer.workspace = true
 ollie-mcp.workspace = true
 url = "2"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+getrandom = "0.4"
+aes-gcm = "0.10"
+httparse = "1"
 tokio.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
@@ -31,7 +36,10 @@ tempfile.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Power", "Win32_Foundation"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Power", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
+
+[dev-dependencies]
+rsa = "0.10"

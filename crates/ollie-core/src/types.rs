@@ -437,6 +437,9 @@ pub struct TurnRecord {
 pub struct SendMessageInput {
     #[serde(default)]
     pub auto_review: bool,
+    /// Applies only to this message. Keep legacy outbox payloads byte-identical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_project_read: bool,
     pub thread_id: String,
     pub prompt: String,
     pub agent_id: Option<String>,

@@ -5,12 +5,14 @@ pub mod attachments;
 pub mod byos;
 pub mod context;
 pub mod error;
+pub mod llm;
 pub mod paths;
 pub mod types;
 
 pub use byos::*;
 pub use context::*;
 pub use error::*;
+pub use llm::*;
 pub use paths::*;
 pub use types::*;
 
