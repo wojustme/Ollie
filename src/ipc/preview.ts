@@ -909,6 +909,7 @@ function createInitialDb(): PreviewDb {
         totalCostUsd: 0.0318,
       },
       contextMode: "replay_folded",
+      handoffFromAgentId: "codex",
       startedAt: isoAt(-160_000),
       completedAt: null,
     },
@@ -2130,11 +2131,14 @@ export const previewBackend = {
     if (stream) {
       stream.cancelled = true;
       activeStreams.delete(threadId);
-      const approval = db.pendingApprovals.find((item) => item.turnId === stream.turnId);
-      if (approval) {
-        db.pendingApprovals = db.pendingApprovals.filter((item) => item !== approval);
-        emit({ type: "approval_resolved", approval: { ...approval, status: "expired" } });
-      }
+    }
+    for (const approval of db.pendingApprovals.filter((item) => item.threadId === threadId)) {
+      db.pendingApprovals = db.pendingApprovals.filter((item) => item !== approval);
+      emit({ type: "approval_resolved", approval: { ...approval, status: "expired", decidedAt: nowIso() } });
+    }
+    for (const question of db.pendingQuestions.filter((item) => item.threadId === threadId)) {
+      db.pendingQuestions = db.pendingQuestions.filter((item) => item !== question);
+      emit({ type: "question_resolved", question: { ...question, status: "cancelled", answeredAt: nowIso() } });
     }
     const turns = db.turnsByThread[threadId] ?? [];
     const active = turns[turns.length - 1];

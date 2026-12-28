@@ -14,6 +14,7 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  Square,
   Copy,
   Loader2,
   GitFork,
@@ -50,7 +51,7 @@ import { extractScreenshotPath, getScreenshotFileName } from "../ipc/computer";
 import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import { approvalChoices } from "../ipc/approvals";
 import { composerDrafts } from "../ipc/drafts";
-import { historyActions, reviewerForTurn } from "../ipc/collaboration";
+import { historyActions, isThreadRunning, reviewerForTurn, shouldShowContextTag } from "../ipc/collaboration";
 import {
   getAgentMeta,
   isAgentEnabled,
@@ -500,14 +501,8 @@ const ToolCallItem: React.FC<{
   );
 });
 
-interface LiveTurnElapsedProps {
-  startedAt: string;
-  className?: string;
-  ariaLive?: "off" | "polite" | "assertive";
-}
-
-const LiveTurnElapsed: React.FC<LiveTurnElapsedProps> = React.memo(
-  ({ startedAt, className, ariaLive }) => {
+const LiveTurnElapsed = React.memo(
+  ({ startedAt }: { startedAt: string }) => {
     const { locale, t } = useI18n();
     const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -549,15 +544,40 @@ const LiveTurnElapsed: React.FC<LiveTurnElapsedProps> = React.memo(
     if (!duration) return null;
 
     return (
-      <span className={className} aria-live={ariaLive}>
+      <span className="turn-meta-stat turn-meta-duration" aria-live="off">
         {t("turnElapsed", { duration })}
       </span>
     );
   }
 );
 
+function StopTurnButton({ threadId }: { threadId: string }) {
+  const { t } = useI18n();
+  const [stopping, setStopping] = useState(false);
+
+  return (
+    <button
+      type="button"
+      className="btn btn-danger btn-sm turn-stop-btn"
+      disabled={stopping}
+      onClick={async () => {
+        setStopping(true);
+        try {
+          await storeActions.cancelTurn(threadId);
+        } finally {
+          setStopping(false);
+        }
+      }}
+    >
+      {stopping ? <Loader2 size={12} className="spin" /> : <Square size={12} fill="currentColor" />}
+      <span>{t("stop")}</span>
+    </button>
+  );
+}
+
 interface TurnViewProps {
   turn: TurnRecord;
+  canStop: boolean;
   remote: boolean;
   busy: boolean;
   allowDiff: boolean;
@@ -579,6 +599,7 @@ interface TurnViewProps {
 const TurnView: React.FC<TurnViewProps> = React.memo(
   ({
     turn,
+    canStop,
     remote,
     busy,
     allowDiff,
@@ -729,7 +750,6 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     }, [busy, isRunning, turn.attachments, turn.prompt, turn.seq, turn.threadId]);
 
     const timestampText = formatTurnTimestamp(turn.startedAt);
-    const hasValidStart = Boolean(turn.startedAt) && !Number.isNaN(Date.parse(turn.startedAt));
     const durationText = isRunning
       ? null
       : formatTurnDuration(turn.startedAt, turn.completedAt, locale);
@@ -1087,49 +1107,31 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
               </div>
             )}
 
-            {/* Running Indicator or Assistant Markdown Output */}
-            {isRunning && !turn.assistantText ? (
-              <div className="turn-working-indicator" role="status" aria-live="polite">
-                <span className="turn-working-label">
-                  <span className="working-dots" aria-hidden="true">
-                    <span />
-                    <span />
-                    <span />
-                  </span>
-                  <span>{t("workingOnTask")}</span>
-                </span>
-                <LiveTurnElapsed
-                  startedAt={turn.startedAt}
-                  className="turn-live-elapsed"
-                  ariaLive="off"
-                />
-              </div>
-            ) : turn.assistantText ? (
+            {turn.assistantText && (
               <MarkdownView
                 content={turn.assistantText}
                 streaming={isRunning}
                 onOpenFile={onOpenFile}
               />
-            ) : null}
+            )}
 
-            {isRunning && turn.assistantText && (hasValidStart || tokenStatsText) && (
-              <div className="turn-meta-bar is-live" role="status" aria-live="off">
-                <span className="turn-working-inline">
+            {isRunning && (
+              <div className={turn.assistantText ? "turn-meta-bar is-live" : "turn-working-indicator"}>
+                <span className={turn.assistantText ? "turn-working-inline" : "turn-working-label"} role="status">
                   <span className="working-dots" aria-hidden="true">
                     <span />
                     <span />
                     <span />
                   </span>
-                  <span>{t("runningLabel")}</span>
+                  <span>
+                    {reviewSeq != null
+                      ? t("reviewing", { agent: agentMeta.name, seq: reviewSeq })
+                      : t(turn.assistantText ? "runningLabel" : "workingOnTask")}
+                  </span>
                 </span>
-                <div className="turn-meta-stats">
-                  {hasValidStart && (
-                    <LiveTurnElapsed
-                      startedAt={turn.startedAt}
-                      className="turn-meta-stat turn-meta-duration"
-                    />
-                  )}
-                  {tokenStatsText && (
+                <div className="turn-meta-stats turn-live-stats">
+                  <LiveTurnElapsed startedAt={turn.startedAt} />
+                  {turn.assistantText && tokenStatsText && (
                     <span
                       className="turn-meta-stat turn-meta-tokens"
                       title={tokenStatsTooltip}
@@ -1137,6 +1139,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                       {tokenStatsText}
                     </span>
                   )}
+                  {canStop && <StopTurnButton threadId={turn.threadId} />}
                 </div>
               </div>
             )}
@@ -1278,7 +1281,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                         </button>
                       ))}
 
-                    {reviewSeq == null && (
+                    {shouldShowContextTag(turn) && (
                       <span
                         className={`turn-context-tag ${turn.contextMode === "native_resume" ? "is-native" : "is-replay"}`}
                       >
@@ -1363,8 +1366,9 @@ export const ConversationPane: React.FC = () => {
   const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
   const scrollToTurnSeq = useStoreSelector((s) => s.scrollToTurnSeq);
   const preparing = useStoreSelector((s) =>
-    !!s.activeThreadId && !!(s.preparingThreads[s.activeThreadId] || s.forkingThreads[s.activeThreadId])
+    s.activeThreadId ? s.preparingThreads[s.activeThreadId] : undefined
   );
+  const forking = useStoreSelector((s) => !!s.activeThreadId && !!s.forkingThreads[s.activeThreadId]);
   const loaded = useStoreSelector((s) =>
     s.activeThreadId ? s.loadedTurnThreads[s.activeThreadId] : undefined
   );
@@ -1425,14 +1429,9 @@ export const ConversationPane: React.FC = () => {
     [pendingQuestions, activeThreadId]
   );
 
-  const isTurnRunning = useMemo(() => {
-    if (!thread) return false;
-    if (["running", "awaiting_approval", "awaiting_question"].includes(thread.status)) {
-      return true;
-    }
-    const last = turns[turns.length - 1];
-    return !!last && (last.status === "running" || last.status === "pending");
-  }, [thread, turns]);
+  const lastTurn = turns.at(-1);
+  const runningTurn = lastTurn?.status === "running" || lastTurn?.status === "pending" ? lastTurn : null;
+  const isTurnRunning = !!thread && isThreadRunning(thread, lastTurn);
 
   const handleFork = useCallback(
     (seq: number) => {
@@ -1567,7 +1566,7 @@ export const ConversationPane: React.FC = () => {
 
   // Switching a CLI or model should not re-render the two virtualized lists
   // or re-run their scroll effects. No thread settings affect history here.
-  const busy = preparing || isTurnRunning;
+  const busy = !!preparing || forking || isTurnRunning;
   const worktreePath = thread?.worktreePath ?? null;
   const threadActiveAgentId = thread?.activeAgentId ?? null;
   const threadActiveModelId = thread?.activeModelId?.trim() || null;
@@ -1615,6 +1614,7 @@ export const ConversationPane: React.FC = () => {
           <TurnView
             key={turn.turnId}
             turn={turn}
+            canStop={turn === runningTurn}
             remote={!!project?.ssh}
             busy={busy || !online}
             allowDiff={allowDiff}
@@ -1636,7 +1636,7 @@ export const ConversationPane: React.FC = () => {
       footer={historyFooter}
     />
   ) : null, [
-    activeThreadId, turns, scrollToTurnSeq, scrollBottomSignal, busy, online, allowDiff, project, worktreePath,
+    activeThreadId, turns, runningTurn, scrollToTurnSeq, scrollBottomSignal, busy, online, allowDiff, project, worktreePath,
     reEditSeq, customAgents, doctorItems, discoveredModels, agentOverrides, threadActiveAgentId, threadActiveModelId,
     handleFork, handleRevert, handleViewDiff, handleRetry, handleOpenFile, historyFooter,
   ]);
@@ -1794,6 +1794,23 @@ export const ConversationPane: React.FC = () => {
           </div>
         ) : history}
       </div>
+
+      {!runningTurn && (preparing || (isTurnRunning && !loaded)) && (
+        <div className="conversation-column">
+          <div className="turn-working-indicator">
+            <span className="turn-working-label" role="status">
+              <Loader2 size={14} className="spin" />
+              {preparing?.kind === "review"
+                ? t("reviewQueued", {
+                    agent: getAgentMeta(preparing.agentId, customAgents).name,
+                    seq: preparing.turnSeq,
+                  })
+                : t("preparingTurn")}
+            </span>
+            <StopTurnButton threadId={thread.threadId} />
+          </div>
+        </div>
+      )}
 
       {!atBottom && (threadApprovals.length > 0 || threadQuestions.length > 0) && (
         <div className="pending-gate-banner" role="alert">

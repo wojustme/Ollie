@@ -1,8 +1,13 @@
-import type { ProjectRecord, TurnRecord } from "./types";
+import type { ProjectRecord, ThreadRecord, TurnRecord } from "./types";
 
 export type PendingTurn =
   | { kind: "message" }
   | { kind: "review"; turnSeq: number; agentId: string };
+
+export function isThreadRunning(thread: ThreadRecord, last: TurnRecord | undefined) {
+  return thread.status === "running" || thread.status === "awaiting_approval" ||
+    thread.status === "awaiting_question" || last?.status === "running" || last?.status === "pending";
+}
 
 export function reviewerFor(author: string) {
   if (author === "codex") return "antigravity";
@@ -13,6 +18,13 @@ export function reviewerFor(author: string) {
 export function reviewerForTurn(turn: TurnRecord) {
   if (turn.status !== "completed" || turn.reviewOfSeq != null) return null;
   return reviewerFor(turn.agentId);
+}
+
+export function shouldShowContextTag(turn: TurnRecord) {
+  if (turn.reviewOfSeq != null) return false;
+  if (turn.contextMode === "native_resume") return true;
+  // Fresh sessions also use replay internally, even with no history to pass on.
+  return !!turn.handoffFromAgentId && turn.handoffFromAgentId !== turn.agentId;
 }
 
 // Match OllieStore::handoff_from_agent. A read-only review runs outside the

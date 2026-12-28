@@ -549,7 +549,8 @@ export function TurnList({
         totalCount={count}
         defaultItemHeight={280}
         increaseViewportBy={300}
-        initialTopMostItemIndex={initial}
+        /* Seeking to LAST hides the list while a streaming first row changes height. */
+        initialTopMostItemIndex={count === 1 && runningSeqs.has(1) ? 0 : initial}
         followOutput="auto"
         atBottomThreshold={64}
         atBottomStateChange={setAtBottom}

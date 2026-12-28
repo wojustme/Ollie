@@ -2,7 +2,7 @@ import manifest from "../../package.json" with { type: "json" };
 import { useSyncExternalStore } from "react";
 import { createTranslator } from "../i18n";
 import * as cmd from "./commands";
-import { clearPreparing, reviewerForTurn, type PendingTurn } from "./collaboration";
+import { clearPreparing, isThreadRunning, reviewerForTurn, type PendingTurn } from "./collaboration";
 import {
   createDefaultComputerUseSettings,
   DEFAULT_THREAD_COMPUTER_SCOPE,
@@ -113,6 +113,11 @@ export interface ToastItem {
   action?: ToastAction;
 }
 
+interface MessageQueue {
+  items: { id: number; input: SendMessageInput }[];
+  paused: boolean;
+}
+
 export interface OllieState {
   bootstrapped: boolean;
   isPreviewMode: boolean;
@@ -127,6 +132,7 @@ export interface OllieState {
   turnsByThread: Record<string, TurnRecord[]>;
   loadedTurnThreads: Record<string, boolean>;
   preparingThreads: Record<string, PendingTurn>;
+  messageQueues: Record<string, MessageQueue>;
   forkingThreads: Record<string, boolean>;
   pendingApprovals: ApprovalRequest[];
   pendingQuestions: QuestionRequest[];
@@ -234,6 +240,7 @@ let state: OllieState = {
   turnsByThread: {},
   loadedTurnThreads: {},
   preparingThreads: {},
+  messageQueues: {},
   forkingThreads: {},
   pendingApprovals: [],
   pendingQuestions: [],
@@ -310,7 +317,7 @@ function trimTurnCache(next: OllieState, limit = MAX_CACHED_THREADS): OllieState
   for (const id of new Set([...recentlyViewed, ...ids])) {
     if (count <= limit) break;
     const turns = turnsByThread[id];
-    if (!turns || keep.has(id)) continue;
+    if (!turns || keep.has(id) || next.messageQueues[id]?.paused === false) continue;
     const latest = turns.at(-1);
     if (latest?.status === "running" || latest?.status === "pending") continue;
     delete turnsByThread[id];
@@ -636,12 +643,14 @@ function forgetThreads(ids: Set<string>) {
     const threads = prev.threads.filter((thread) => !ids.has(thread.threadId));
     const turnsByThread = { ...prev.turnsByThread };
     const preparingThreads = { ...prev.preparingThreads };
+    const messageQueues = { ...prev.messageQueues };
     const loadedTurnThreads = { ...prev.loadedTurnThreads };
     const diffCountByThread = { ...prev.diffCountByThread };
     const threadComputerScopes = { ...prev.threadComputerScopes };
     for (const id of ids) {
       delete turnsByThread[id];
       delete preparingThreads[id];
+      delete messageQueues[id];
       delete loadedTurnThreads[id];
       delete diffCountByThread[id];
       delete threadComputerScopes[id];
@@ -658,7 +667,7 @@ function forgetThreads(ids: Set<string>) {
         ? "chat"
         : prev.activeTab;
     return {
-      ...prev, threads, turnsByThread, preparingThreads, loadedTurnThreads, diffCountByThread,
+      ...prev, threads, turnsByThread, preparingThreads, messageQueues, loadedTurnThreads, diffCountByThread,
       threadComputerScopes,
       activeThreadId: nextActiveId,
       activeTab: nextTab,
@@ -690,9 +699,14 @@ export function handleEngineEvent(event: EngineEvent) {
       }));
       break;
 
-    case "thread_updated":
+    case "thread_updated": {
+      const { threadId, status } = event.thread;
+      const wasBusy = state.messageQueues[threadId] && status === "idle" &&
+        state.threads.some((thread) => thread.threadId === threadId && isThreadRunning(thread, undefined));
       applyThreadUpdate(event.thread);
+      if (wasBusy) scheduleNextMessage(threadId);
       break;
+    }
 
     case "thread_deleted":
       forgetThreads(new Set([event.threadId]));
@@ -715,6 +729,8 @@ export function handleEngineEvent(event: EngineEvent) {
           ...prev,
           preparingThreads: clearPreparing(prev.preparingThreads, event.threadId, job),
         }));
+        if (/cancelled/i.test(event.reason)) pauseMessageQueue(event.threadId);
+        else scheduleNextMessage(event.threadId);
       }
       pushToast(createTranslator(state.settings.locale)("reviewSkipped", {
         seq: event.turnSeq, reason: event.reason,
@@ -856,6 +872,10 @@ export function handleEngineEvent(event: EngineEvent) {
       // Refresh diff file count badge for this thread
       if (event.turn.reviewOfSeq == null) {
         void storeActions.refreshDiffCount(event.turn.threadId, event.turn.seq);
+      }
+      if (state.turnsByThread[event.turn.threadId]?.at(-1)?.turnId === event.turn.turnId) {
+        if (event.turn.status === "completed") scheduleNextMessage(event.turn.threadId);
+        else pauseMessageQueue(event.turn.threadId);
       }
       break;
 
@@ -1201,6 +1221,44 @@ function requestPage(threadId: string, beforeSeq: number | null, force = false, 
   return task;
 }
 
+let nextMessageId = 0;
+
+function setMessageQueue(threadId: string, items: MessageQueue["items"], paused: boolean) {
+  setState((prev) => {
+    const messageQueues = { ...prev.messageQueues };
+    if (items.length) messageQueues[threadId] = { items, paused };
+    else delete messageQueues[threadId];
+    return { ...prev, messageQueues };
+  });
+}
+
+function pauseMessageQueue(threadId: string) {
+  const queue = state.messageQueues[threadId];
+  if (queue && !queue.paused) setMessageQueue(threadId, queue.items, true);
+}
+
+// The turn and the thread can become idle in separate events. Wait for both
+// and for any automatic review. A send acknowledgement alone is not enough.
+function scheduleNextMessage(threadId: string) {
+  if (!state.messageQueues[threadId] || state.preparingThreads[threadId]) return;
+  const thread = state.threads.find((th) => th.threadId === threadId);
+  if (!thread || isThreadRunning(thread, state.turnsByThread[threadId]?.at(-1))) return;
+  queueMicrotask(async () => {
+    const queue = state.messageQueues[threadId];
+    if (!queue || queue.paused || state.preparingThreads[threadId] || state.forkingThreads[threadId]) return;
+    const last = state.turnsByThread[threadId]?.at(-1);
+    if (last?.status === "running" || last?.status === "pending") return;
+    const [head, ...rest] = queue.items;
+    if (!head) return;
+    setMessageQueue(threadId, rest, false);
+    const sent = await storeActions.sendMessage(head.input);
+    if (!sent && state.threads.some((th) => th.threadId === threadId)) {
+      // Preserve follow-ups added while the native scheduler was preparing this turn.
+      setMessageQueue(threadId, [head, ...(state.messageQueues[threadId]?.items ?? [])], true);
+    }
+  });
+}
+
 async function submitTurn(
   threadId: string,
   job: PendingTurn,
@@ -1211,10 +1269,11 @@ async function submitTurn(
     ...prev,
     preparingThreads: { ...prev.preparingThreads, [threadId]: job },
   }));
+  let started: TurnRecord | undefined;
   try {
     const settings = threadUpdates.pending(threadId);
     if (settings && !(await settings)) return false;
-    await invoke();
+    started = await invoke();
     return true;
   } catch (err) {
     if (!/cancelled/i.test(errorMessage(err))) {
@@ -1229,6 +1288,10 @@ async function submitTurn(
       const preparingThreads = clearPreparing(prev.preparingThreads, threadId, job);
       return preparingThreads === prev.preparingThreads ? prev : { ...prev, preparingThreads };
     });
+    // A very short turn can finish before its start acknowledgement arrives.
+    const last = state.turnsByThread[threadId]?.at(-1);
+    if (!started) pauseMessageQueue(threadId);
+    else if (last?.turnId === started.turnId && last.status === "completed") scheduleNextMessage(threadId);
   }
 }
 
@@ -1932,6 +1995,35 @@ export const storeActions = {
     return false;
   },
 
+  async sendOrQueueMessage(input: SendMessageInput): Promise<boolean> {
+    const { threadId } = input;
+    if (isDraftThreadId(threadId)) return storeActions.sendMessage(input);
+    const thread = state.threads.find((th) => th.threadId === threadId);
+    if (!thread || state.forkingThreads[threadId]) return false;
+    const queue = state.messageQueues[threadId];
+    const busy = state.preparingThreads[threadId] || isThreadRunning(thread, state.turnsByThread[threadId]?.at(-1));
+    if (!busy && !queue) return storeActions.sendMessage(input);
+    // Replacing history must always be an explicit, immediate action.
+    if (input.editFromSeq != null) return false;
+    const item = { id: ++nextMessageId, input };
+    setMessageQueue(threadId, [...(queue?.items ?? []), item], queue?.paused ?? false);
+    return true;
+  },
+
+  removeQueuedMessage(threadId: string, id: number) {
+    const queue = state.messageQueues[threadId];
+    if (queue) setMessageQueue(threadId, queue.items.filter((item) => item.id !== id), queue.paused);
+  },
+
+  resumeMessageQueue(threadId: string) {
+    const queue = state.messageQueues[threadId];
+    if (!queue?.paused || state.preparingThreads[threadId] || state.forkingThreads[threadId]) return;
+    const thread = state.threads.find((th) => th.threadId === threadId);
+    if (!thread || isThreadRunning(thread, state.turnsByThread[threadId]?.at(-1))) return;
+    setMessageQueue(threadId, queue.items, false);
+    scheduleNextMessage(threadId);
+  },
+
   async sendMessage(input: SendMessageInput) {
     if (savingComputerScopes.has(input.threadId)) {
       pushToast(createTranslator(state.settings.locale)("computerScopeBusy"), "warn");
@@ -1985,6 +2077,7 @@ export const storeActions = {
 
   async cancelTurn(threadId: string) {
     if (isDraftThreadId(threadId)) return;
+    pauseMessageQueue(threadId);
     try {
       await cmd.cancelTurn(threadId);
     } catch (err) {

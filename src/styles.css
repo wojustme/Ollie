@@ -3318,15 +3318,8 @@ pre,
   color: var(--turn-working-ink);
 }
 
-.turn-live-elapsed {
-  margin-left: auto;
-  font-size: 12.5px;
-  font-weight: 450;
-  line-height: 1.4;
-  color: var(--turn-inset-muted, var(--ink-muted));
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.005em;
-  white-space: nowrap;
+.turn-live-stats {
+  min-height: 28px;
 }
 
 .working-dots {

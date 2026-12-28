@@ -94,6 +94,55 @@
   height: 22px;
 }
 
+.compose-queue {
+  flex: none;
+  padding: 0 6px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+}
+.compose-queue-header,
+.compose-queue li,
+.compose-queue-files {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.compose-queue-header {
+  min-height: 22px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+.compose-queue-header:has(button) { color: var(--status-warn); }
+.compose-queue-header button { margin-left: auto; }
+.compose-queue ol {
+  margin: 3px 0 0;
+  padding: 0;
+  max-height: min(112px, 16vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.compose-queue li {
+  min-height: 28px;
+  color: var(--ink-secondary);
+}
+.compose-queue-index,
+.compose-queue-files {
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.compose-queue-index { min-width: 14px; text-align: center; }
+.compose-queue-files { gap: 3px; }
+.compose-queue bdi {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compose-queue li .icon-btn { width: 23px; height: 23px; }
+.compose-queue li .icon-btn:hover { color: var(--status-danger); }
+
 .composer-textarea {
   width: 100%;
   field-sizing: content;
@@ -404,6 +453,7 @@
 .config-pill-detail { font-size: 11.5px; font-weight: 500; margin-left: 4px; color: var(--ink-muted); }
 .composer-config-trigger > svg { flex: none; margin-left: 2px; }
 
+.compose-steer,
 .compose-send-single {
   height: 29px;
   padding: 0 11px;
@@ -939,11 +989,13 @@
 }
 @container (max-width: 680px) {
   .composer-toolbar { --tool-gap: 3px; }
-  .compose-fold span, .compose-send-main kbd { display: none; }
+  .compose-fold span, .compose-send-main kbd, .compose-send-kbd { display: none; }
+  .compose-steer, .compose-send-single { padding-inline: 8px; }
   .composer-config-trigger > strong { max-width: 88px; }
   .composer-actions { gap: var(--tool-gap); }
 }
 @container (max-width: 540px) {
+  .composer-toolbar:has(.compose-steer) { flex-wrap: wrap; }
   .composer-config-trigger { font-size: 12px; gap: 4px; padding-inline: 5px; }
   .composer-config-trigger > svg { margin-left: 0; }
   .config-pill-model { padding-left: 4px; }
@@ -956,6 +1008,7 @@
 }
 @container (max-width: 460px) {
   .composer-toolbar { flex-wrap: wrap; }
+  .composer-actions { max-width: 100%; flex-wrap: wrap; }
 }
 
 /* Computer-Use Thread Scope Pill & Popover */

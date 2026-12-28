@@ -16,7 +16,7 @@ import {
   formatTurnUsageTooltip,
 } from "./i18n/index.ts";
 import { PAGE_SIZE, seekPage, mergeLatestPage, mergeTurnPage } from "./ipc/history.ts";
-import { reviewerFor, reviewerForTurn, clearPreparing, handoffFrom, historyActions } from "./ipc/collaboration.ts";
+import { reviewerFor, reviewerForTurn, clearPreparing, handoffFrom, historyActions, shouldShowContextTag } from "./ipc/collaboration.ts";
 import { previewBackend } from "./ipc/preview.ts";
 import { approvalChoices, TURN_PERMISSIONS } from "./ipc/approvals.ts";
 import { createThreadUpdates, shouldApplyThreadUpdate } from "./ipc/threadUpdates.ts";
@@ -213,6 +213,18 @@ test("only completed Codex and Antigravity writer turns offer peer review", () =
   for (const status of ["cancelled", "failed", "pending", "running"]) {
     assert.equal(reviewerForTurn({ ...turn, status }), null);
   }
+});
+
+test("the replay tag only appears on a handoff between agents outside reviews", () => {
+  const first = { seq: 1, agentId: "codex", contextMode: "replay_folded" };
+  const continued = { ...first, seq: 2, handoffFromAgentId: null };
+  const switched = { ...continued, agentId: "claude", handoffFromAgentId: "codex" };
+  assert.equal(shouldShowContextTag(first), false);
+  assert.equal(shouldShowContextTag(continued), false);
+  assert.equal(shouldShowContextTag({ ...continued, handoffFromAgentId: "codex" }), false);
+  assert.equal(shouldShowContextTag(switched), true);
+  assert.equal(shouldShowContextTag({ ...switched, reviewOfSeq: 1 }), false);
+  assert.equal(shouldShowContextTag({ ...continued, contextMode: "native_resume" }), true);
 });
 
 test("an isolated review does not hide handoff when its reviewer becomes the writer", () => {
@@ -1424,6 +1436,85 @@ test("lazy draft send preserves prompt and attachments on createThread or sendMe
       await storeActions.deleteThread(createdId);
     }
   }
+});
+
+test("queued sends wait for approval and auto-review, then run in order in the original chat", async (t) => {
+  const { getState, storeActions } = await loadStoreModule();
+  const { sshBinding } = await import("./ipc/ssh.ts");
+  await storeActions.init();
+  // Supervised preview turns wait at an approval, so each writer can be released separately.
+  const ssh = sshBinding(await previewBackend.connectSsh({ target: { host: "gpu-lab", user: "queue" } }));
+  const { projectId } = await storeActions.createProject({ ssh, name: "queue", repoRootPath: "/home/lin/code/atlas-api" });
+  const { threadId } = await storeActions.createThread({ projectId, agentId: "codex", executionMode: "supervised" });
+  const turns = () => getState().turnsByThread[threadId];
+  const queue = () => getState().messageQueues[threadId];
+  const approve = () => storeActions.resolveApproval(
+    getState().pendingApprovals.find((a) => a.threadId === threadId).approvalId, "allow"
+  );
+  try {
+    const attachments = [await previewBackend.stageAttachment("notes.md")];
+    assert.equal(await storeActions.sendOrQueueMessage({ threadId, prompt: "first", autoReview: true }), true);
+    await storeActions.sendOrQueueMessage({ threadId, prompt: "second", attachments });
+    await storeActions.sendOrQueueMessage({ threadId, prompt: "remove me" });
+    await storeActions.sendOrQueueMessage({ threadId, prompt: "third" });
+    storeActions.removeQueuedMessage(threadId, queue().items[1].id);
+    assert.equal(await storeActions.steerTurn(threadId, "focus on tests"), true);
+    assert.deepEqual(turns()[0].steeringNotes, ["focus on tests"]);
+    assert.deepEqual(queue().items.map(({ input }) => input.prompt), ["second", "third"]);
+    assert.equal(turns().length, 1);
+
+    const other = await storeActions.createThread({ projectId });
+    await approve();
+    assert.equal(getState().preparingThreads[threadId]?.kind, "review");
+    assert.equal(queue().items.length, 2);
+    await t.waitFor(() => assert.equal(turns().at(-1).prompt, "second"), { timeout: 3000 });
+    assert.equal(turns()[1].reviewOfSeq, 1);
+    assert.equal(turns()[1].status, "completed");
+    assert.deepEqual(turns()[2].attachments, attachments);
+    await approve();
+    await t.waitFor(() => assert.equal(queue(), undefined));
+    assert.deepEqual(turns().filter((turn) => turn.reviewOfSeq == null).map((turn) => turn.prompt),
+      ["first", "second", "third"]);
+    assert.equal(getState().activeThreadId, other.threadId);
+    assert.deepEqual(getState().turnsByThread[other.threadId], []);
+  } finally {
+    await storeActions.cancelTurn(threadId);
+    await storeActions.deleteProject(projectId);
+    await previewBackend.disconnectSsh(ssh);
+  }
+});
+
+test("stop and send failure pause the queue without losing messages, deletion clears it", async (t) => {
+  const { getState, storeActions } = await loadStoreModule();
+  await storeActions.init();
+  const { threadId } = await storeActions.createThread({ projectId: null, agentId: "codex" });
+  const queue = () => getState().messageQueues[threadId];
+  try {
+    for (const prompt of ["running", "next", "last"]) {
+      assert.equal(await storeActions.sendOrQueueMessage({ threadId, prompt }), true);
+    }
+    await storeActions.cancelTurn(threadId);
+    assert.equal(queue().paused, true);
+    assert.equal(getState().turnsByThread[threadId].length, 1);
+
+    const send = t.mock.method(previewBackend, "sendMessage", async () => {
+      throw new Error("agent offline");
+    }, { times: 1 });
+    storeActions.resumeMessageQueue(threadId);
+    await t.waitFor(() => {
+      assert.equal(send.mock.callCount(), 1);
+      assert.equal(queue().paused, true);
+    });
+    assert.deepEqual(queue().items.map(({ input }) => input.prompt), ["next", "last"]);
+    storeActions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(queue().items.length, 1));
+    assert.equal(getState().turnsByThread[threadId].at(-1).prompt, "next");
+    assert.equal(queue().items[0].input.prompt, "last");
+    await storeActions.cancelTurn(threadId);
+  } finally {
+    await storeActions.deleteThread(threadId);
+  }
+  assert.equal(queue(), undefined);
 });
 
 test("MCP editors retain their server on failed rename and later toggles preserve a successful rename", async () => {

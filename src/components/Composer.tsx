@@ -18,6 +18,7 @@ import {
   Minimize,
   Paperclip,
   Pencil,
+  Play,
   Quote,
   ScanSearch,
   Send,
@@ -26,7 +27,6 @@ import {
   ShieldAlert,
   ShieldCheck,
   Slash,
-  Square,
   SquareCode,
   X,
 } from "lucide-react";
@@ -133,6 +133,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   );
   const doctorLoading = useStoreSelector((s) => s.doctorLoading);
   const preparing = useStoreSelector((s) => s.preparingThreads[thread.threadId]);
+  const queue = useStoreSelector((s) => s.messageQueues[thread.threadId]);
   const forking = useStoreSelector((s) => !!s.forkingThreads[thread.threadId]);
   const lastTurnSeq = useStoreSelector(
     (s) => s.turnsByThread[thread.threadId]?.at(-1)?.seq ?? null
@@ -147,6 +148,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const isDraft = isDraftThreadId(thread.threadId);
   const busy = !!preparing || isTurnRunning || forking;
   const reviewing = isTurnRunning && lastTurnReviewOfSeq != null;
+  const queueing = !!queue || !!preparing || isTurnRunning;
 
   const draft = useMemo(() => composerDrafts.forThread(thread.threadId), [thread.threadId]);
   const snapshot = useSyncExternalStore(draft.subscribe, draft.read);
@@ -157,7 +159,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const [expanded, setExpanded] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [activeFormats, setActiveFormats] = useState<ActiveFormats>(EMPTY_ACTIVE_FORMATS);
-  const fileInput = useComposerAttachments(draft, busy || pickingFolder);
+  const fileInput = useComposerAttachments(draft, forking || pickingFolder);
   const editorRef = useRef<RichMarkdownInputHandle | null>(null);
   const doctorRequestedRef = useRef(false);
 
@@ -172,7 +174,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const agentId = options.activeAgentId;
   const { doctorItems, customAgents, selectableAgents, noInstalledAgents, unavailable } =
     useProjectAgents(ssh, agentId);
-  const canSteer = !ssh || supportsSshSteering(lastTurnAgentId ?? agentId);
+  const showSteer = online && isTurnRunning && !reviewing && !preparing &&
+    (!ssh || supportsSshSteering(lastTurnAgentId ?? agentId));
   const modelId = options.activeModelId ?? "";
   const effort = options.reasoningEffort ?? "";
   const speed = options.inferenceSpeed ?? "";
@@ -295,7 +298,9 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     !submitting &&
     !staging &&
     (!autoReview || reviewAvailable);
-  const canSubmit = readyToSend && (!!prompt.trim() || attachments.length > 0);
+  const canSubmit = readyToSend && !forking && !(queueing && (reEdit || isDraft)) &&
+    (!!prompt.trim() || attachments.length > 0);
+  const canSteer = showSteer && !!prompt.trim() && !attachments.length && !pending && !pickingFolder;
 
   useEffect(() => setAutoReview(false), [agentId]);
 
@@ -470,27 +475,24 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     return false;
   };
 
-  const handleSubmit = async () => {
-    if (!online || (!canSteer && isTurnRunning)) return;
+  const handleSubmit = async (action: "send" | "steer" = "send") => {
     const current = draft.read();
     if (current.attachments !== attachments || current.prompt !== editorRef.current?.getMarkdown()) return;
     const text = current.prompt.trim();
     if (!text && attachments.length === 0) return;
-    if (unavailable && !isTurnRunning) {
+    if (action === "send" && unavailable) {
       pushToast(t(ssh ? "sshAgentMissing" : "savedAgentMissingHint"), "warn");
       return;
     }
-    if (submitting || preparing || forking || reviewing || staging || pickingFolder) return;
-    if (!isTurnRunning && !readyToSend) return;
-    if (isTurnRunning && !text) return;
-    const finish = draft.begin(current, isTurnRunning ? "steer" : "send");
+    if (action === "steer" ? !canSteer : !canSubmit) return;
+    const finish = draft.begin(current, action);
     if (!finish) return;
     let accepted = false;
     try {
-      if (isTurnRunning) {
+      if (action === "steer") {
         accepted = await storeActions.steerTurn(thread.threadId, text);
       } else {
-        accepted = await storeActions.sendMessage({
+        accepted = await storeActions.sendOrQueueMessage({
           threadId: thread.threadId,
           prompt: text ? current.prompt : "",
           agentId,
@@ -614,6 +616,56 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           </div>
         )}
 
+        {queue && (
+          <section className="compose-queue" aria-label={t("messageQueue")}>
+            <div className="compose-queue-header">
+              <ListOrdered size={14} />
+              <span role="status">
+                {t(queue.paused ? "queuePaused" : "queuePending", { count: queue.items.length })}
+              </span>
+              {queue.paused && (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  disabled={busy || !online}
+                  onClick={() => storeActions.resumeMessageQueue(thread.threadId)}
+                >
+                  <Play size={11} />
+                  {t("queueResume")}
+                </button>
+              )}
+            </div>
+            <ol>
+              {queue.items.map(({ id, input }, index) => {
+                const files = input.attachments ?? [];
+                const names = files.map((file) => file.name).join(", ");
+                const preview = input.prompt.trim() || names;
+                const removeLabel = t("queueRemove", { index: index + 1 });
+                return (
+                  <li key={id}>
+                    <span className="compose-queue-index">{index + 1}</span>
+                    <bdi title={preview}>{preview}</bdi>
+                    {files.length > 0 && (
+                      <span className="compose-queue-files" title={names}>
+                        <Paperclip size={12} />{files.length}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label={removeLabel}
+                      title={removeLabel}
+                      onClick={() => storeActions.removeQueuedMessage(thread.threadId, id)}
+                    >
+                      <X size={13} />
+                    </button>
+                  </li>
+                );
+              })}
+            </ol>
+          </section>
+        )}
+
         {reEdit && !isTurnRunning && (
           <div className="collaboration-note reedit-banner" role="status">
             <Pencil size={13} />
@@ -657,7 +709,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
         <AttachmentList
           files={attachments}
           agentId={agentId}
-          onRemove={!busy && !pending ? draft.remove : undefined}
+          onRemove={!forking && !pending ? draft.remove : undefined}
         />
 
         <RichMarkdownInput
@@ -671,11 +723,11 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           onEscape={handleEscape}
           sendShortcut={sendShortcut}
           placeholder={
-            reviewing || preparing?.kind === "review"
-              ? t("reviewDraft")
-              : isTurnRunning
-                ? t(canSteer ? "composerSteerPlaceholder" : "sshNext")
-                : t(ssh ? "sshPrompt" : "composerPlaceholder")
+            queue?.paused ? t("queuePausedPlaceholder")
+              : reviewing || preparing?.kind === "review" ? t("reviewDraft")
+              : showSteer && !attachments.length ? t("composerSteerPlaceholder")
+              : queueing ? t("queuePlaceholder")
+              : t(ssh ? "sshPrompt" : "composerPlaceholder")
           }
         />
 
@@ -708,7 +760,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               className="icon-btn"
               title={`${t("attachFiles")} (${t("attachmentsLimit")})`}
               aria-label={t("attachFiles")}
-              disabled={busy || !!pending || attachments.length >= MAX_ATTACHMENTS}
+              disabled={forking || !!pending || attachments.length >= MAX_ATTACHMENTS}
               onClick={() => void fileInput.pickFiles()}
             >
               <Paperclip size={15} />
@@ -861,52 +913,23 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               </button>
             )}
 
-            {forking || (staging && !busy) ? (
+            {showSteer && (
+              <button
+                type="button"
+                className="btn btn-sm compose-steer"
+                disabled={!canSteer}
+                title={t(attachments.length ? "steerTextOnly" : "steerHint")}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => void handleSubmit("steer")}
+              >
+                <Compass size={13} />
+                <span>{t("steer")}</span>
+              </button>
+            )}
+            {forking || staging || (isDraft && preparing) ? (
               <span role="status" className="badge badge-neutral">
-                {t(forking ? "forking" : "stagingFiles")}
+                {t(forking ? "forking" : staging ? "stagingFiles" : "preparingTurn")}
               </span>
-            ) : busy ? (
-              <>
-                {preparing?.kind === "review" ? (
-                  <span role="status" className="badge badge-info">
-                    {t("reviewQueued", {
-                      agent: getAgentMeta(preparing.agentId).name,
-                      seq: preparing.turnSeq,
-                    })}
-                  </span>
-                ) : reviewing && lastTurnAgentId ? (
-                  <span role="status" className="badge badge-info">
-                    {t("reviewing", {
-                      agent: getAgentMeta(lastTurnAgentId).name,
-                      seq: lastTurnReviewOfSeq!,
-                    })}
-                  </span>
-                ) : preparing && !isTurnRunning ? (
-                  <span role="status" className="badge badge-neutral">
-                    {t("preparingTurn")}
-                  </span>
-                ) : online && canSteer ? (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!prompt.trim() || submitting}
-                    onClick={() => void handleSubmit()}
-                  >
-                    <Compass size={13} />
-                    <span>{t("steer")}</span>
-                  </button>
-                ) : null}
-                {!isDraft && (
-                  <button
-                    type="button"
-                    className="btn btn-danger btn-sm"
-                    onClick={() => void storeActions.cancelTurn(thread.threadId)}
-                  >
-                    <Square size={12} fill="currentColor" />
-                    <span>{t("stop")}</span>
-                  </button>
-                )}
-              </>
             ) : (
               <button
                 type="button"
@@ -915,9 +938,11 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                 title={
                   unavailable
                     ? t(ssh ? "sshAgentMissing" : "savedAgentMissingHint")
+                    : queueing ? t("queueSendHint")
                     : t(sendShortcut === "enter" ? "shortcutEnter" : "shortcutModEnter")
                 }
                 aria-label={t("send")}
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={() => void handleSubmit()}
               >
                 <Send size={13} />
