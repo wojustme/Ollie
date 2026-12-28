@@ -6,6 +6,7 @@ use ollie_agents::protocol::{CancelQuestionGate, FailClosedPermissionGate};
 use ollie_agents::AgentError;
 use ollie_core::ContextExecutionMode;
 use ollie_storage::SessionBinding;
+use ollie_workspace::snapshot::capture_snapshot_for;
 
 pub(super) enum TurnRole {
     Writer {
@@ -13,6 +14,7 @@ pub(super) enum TurnRole {
         remote: Option<Box<remote::RemoteTurn>>,
         reviewer: Option<&'static str>,
         capture_snapshots: bool,
+        edited: bool,
     },
     // Keep the isolated working directory alive until the CLI exits.
     Reviewer {
@@ -52,6 +54,7 @@ impl OllieEngine {
             None => None,
         };
 
+        let next_seq = self.store.next_turn_seq(&thread.thread_id)?;
         let edit_target = if let Some(edit_seq) = input.edit_from_seq {
             if edit_seq < 1 {
                 return Err(OllieError::InvalidInput(
@@ -118,24 +121,17 @@ impl OllieEngine {
             .unwrap_or(thread.execution_mode)
             .clamp_to_ceiling(project.as_ref().and_then(|p| p.max_execution_mode));
 
-        if edit_target.is_some() && ssh.is_none() {
-            crate::session_manager::choose_account(&self.store, &agent_id, None)?;
-        }
-
         lease.check()?;
-        let seq = if let Some(ref target) = edit_target {
-            target.seq
-        } else {
-            self.store.next_turn_seq(&thread.thread_id)?
-        };
+        let turn_id = new_id("turn");
+        let edit = edit_target.as_ref().map(|_| turn_id.as_str());
+        let seq = input.edit_from_seq.unwrap_or(next_seq);
         let mut remote = None;
         let mut remote_pre = None;
         let (workspace_dir, wt_path_update, wt_branch_update) =
             if let (Some(ssh), Some(proj)) = (ssh, project.as_ref()) {
                 let (run, prepared) = self
-                    .prepare_remote(ssh, proj, &thread, seq, &lease.cancel)
+                    .prepare_remote(ssh, proj, &thread, seq, edit, &lease.cancel)
                     .await?;
-                lease.lock_remote(&ssh.identity, &prepared.worktree_path)?;
                 let path = prepared.worktree_path;
                 let branch = prepared.worktree_branch;
                 remote_pre = Some(prepared.pre_snapshot_ref);
@@ -190,12 +186,15 @@ impl OllieEngine {
         let pre_snapshot_ref = if remote.is_some() {
             remote_pre
         } else if let Some(ref proj) = project {
-            let snapshot =
-                capture_snapshot(&workspace_dir, &thread.thread_id, seq, SnapshotPhase::Pre)
-                    .await
-                    .map_err(|err| {
-                        OllieError::Git(format!("Cannot create pre-turn snapshot: {err}"))
-                    })?;
+            let snapshot = capture_snapshot_for(
+                &workspace_dir,
+                &thread.thread_id,
+                seq,
+                SnapshotPhase::Pre,
+                edit,
+            )
+            .await
+            .map_err(|err| OllieError::Git(format!("Cannot create pre-turn snapshot: {err}")))?;
             if proj.is_git_repo && snapshot.is_none() {
                 return Err(OllieError::Git(
                     "Git workspace unavailable. Restore the repository before starting a turn."
@@ -207,15 +206,55 @@ impl OllieEngine {
             None
         };
 
-        lease.check()?;
+        // An unconfirmed database outcome must never cause deletion of a live
+        // ref. Only remove this fresh candidate if the database rules it out.
+        let candidate = edit.filter(|_| pre_snapshot_ref.is_some());
+        let discard = || async {
+            if let Some(id) = candidate {
+                if !matches!(self.store.snapshot_record(&input.thread_id, seq), Ok(record)
+                    if record.as_ref().is_none_or(|r| r.turn_id != id))
+                {
+                    return;
+                }
+                if let Some(run) = &remote {
+                    self.discard_remote_edit(run).await;
+                } else {
+                    let _ = ollie_workspace::snapshot::discard_edit_pre(
+                        &workspace_dir,
+                        &input.thread_id,
+                        seq,
+                        id,
+                    )
+                    .await;
+                }
+            }
+        };
 
-        // Persist updated active agent/model/effort/speed/mode selection on the thread.
-        if agent_id != thread.active_agent_id
+        if let (Some(ssh), Some(Some(path))) = (ssh, &wt_path_update) {
+            if let Err(err) = lease.lock_remote(&ssh.identity, path) {
+                discard().await;
+                return Err(err);
+            }
+        }
+
+        // Prepare an edit against a projected prefix. Its original turns,
+        // native bindings and preferences stay live until replace_turn commits.
+        if edit_target.is_some() {
+            thread.active_agent_id.clone_from(&agent_id);
+            thread.active_model_id.clone_from(&model_id);
+            thread.reasoning_effort.clone_from(&reasoning_effort);
+            thread.inference_speed.clone_from(&inference_speed);
+            thread.execution_mode = execution_mode;
+            thread.history_epoch += 1;
+            thread.native_session_id = None;
+            thread.native_session_agent_id = None;
+        } else if agent_id != thread.active_agent_id
             || model_id != thread.active_model_id
             || reasoning_effort != thread.reasoning_effort
             || inference_speed != thread.inference_speed
             || execution_mode != thread.execution_mode
         {
+            lease.check()?;
             thread = self.store.update_thread(UpdateThreadInput {
                 thread_id: thread.thread_id.clone(),
                 title: None,
@@ -229,23 +268,24 @@ impl OllieEngine {
             })?;
         }
 
-        // When re-editing from `target.seq`, discard the edited turn and all subsequent
-        // turns/checkpoints/session bindings before preparing the new turn's context.
-        if let Some(ref target) = edit_target {
-            self.store
-                .delete_turns_after_seq(&thread.thread_id, target.seq - 1)?;
-            thread = self.store.get_thread(&thread.thread_id)?;
-        }
-
-        let turn_id = new_id("turn");
-        let plan = SessionPlan::prepare(
-            &self.store,
-            &thread,
-            project.as_ref(),
-            &agent_id,
-            &workspace_dir,
-            &turn_id,
-        )?;
+        let plan = lease.check().and_then(|_| {
+            SessionPlan::prepare(
+                &self.store,
+                &thread,
+                project.as_ref(),
+                &agent_id,
+                &workspace_dir,
+                &turn_id,
+                input.edit_from_seq,
+            )
+        });
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(err) => {
+                discard().await;
+                return Err(err);
+            }
+        };
         let context_mode = plan.mode();
         let SessionPlan {
             account: selected_account,
@@ -257,18 +297,10 @@ impl OllieEngine {
         let api_key_secret = selected_account
             .as_ref()
             .and_then(|acc| keychain::load_account_secret(&acc.account_id));
-        if let Some(ref acc) = selected_account {
-            if let Ok(updated_acc) = self.store.mark_account_used(&acc.account_id, None) {
-                self.emit(EngineEvent::AccountUpdated {
-                    account: updated_acc,
-                });
-            }
-        }
-
-        let turn = TurnRecord {
+        let persisted_turn = TurnRecord {
             review_of_seq: None,
             handoff_from_agent_id: handoff,
-            turn_id,
+            turn_id: turn_id.clone(),
             thread_id: thread.thread_id.clone(),
             seq,
             agent_id: agent_id.clone(),
@@ -293,8 +325,6 @@ impl OllieEngine {
             started_at: now_rfc3339(),
             completed_at: None,
         };
-        let persisted_turn = self.store.create_turn(&turn)?;
-
         let auto_title = if seq == 1
             && (is_default_thread_title(&thread.title)
                 || edit_target
@@ -306,16 +336,48 @@ impl OllieEngine {
             None
         };
 
-        let updated_thread = self.store.update_thread_runtime_state(
-            &thread.thread_id,
-            ThreadRuntimeUpdate {
-                status: Some(ThreadStatus::Running),
-                worktree_path: wt_path_update,
-                worktree_branch: wt_branch_update,
-                title: auto_title,
-                ..Default::default()
-            },
-        )?;
+        let updated_thread = if let Some(original) = &edit_target {
+            if let Some(path) = wt_path_update {
+                thread.worktree_path = path;
+            }
+            if let Some(branch) = wt_branch_update {
+                thread.worktree_branch = branch;
+            }
+            match self.store.replace_turn(
+                original,
+                next_seq,
+                &persisted_turn,
+                &thread,
+                auto_title,
+                || lease.check(),
+            ) {
+                Ok(updated) => updated,
+                Err(err) => {
+                    discard().await;
+                    return Err(err);
+                }
+            }
+        } else {
+            lease.check()?;
+            self.store.create_turn(&persisted_turn)?;
+            self.store.update_thread_runtime_state(
+                &thread.thread_id,
+                ThreadRuntimeUpdate {
+                    status: Some(ThreadStatus::Running),
+                    worktree_path: wt_path_update,
+                    worktree_branch: wt_branch_update,
+                    title: auto_title,
+                    ..Default::default()
+                },
+            )?
+        };
+        if let Some(ref acc) = selected_account {
+            if let Ok(updated_acc) = self.store.mark_account_used(&acc.account_id, None) {
+                self.emit(EngineEvent::AccountUpdated {
+                    account: updated_acc,
+                });
+            }
+        }
 
         self.announce_turn(&persisted_turn, updated_thread);
 
@@ -357,6 +419,7 @@ impl OllieEngine {
                         remote,
                         reviewer,
                         capture_snapshots,
+                        edited: input.edit_from_seq.is_some(),
                     },
                     lease,
                 )
@@ -395,12 +458,15 @@ impl OllieEngine {
         let turn_id = turn.turn_id.clone();
         let agent_id = turn.agent_id.clone();
 
+        let edit =
+            matches!(&role, TurnRole::Writer { edited: true, .. }).then_some(turn_id.as_str());
         let (binding, reviewer, capture_snapshots, remote) = match &mut role {
             TurnRole::Writer {
                 binding,
                 remote,
                 reviewer,
                 capture_snapshots,
+                ..
             } => (
                 Some(binding),
                 *reviewer,
@@ -527,7 +593,14 @@ impl OllieEngine {
         } else if is_review || !capture_snapshots {
             None
         } else {
-            match capture_snapshot(&workspace_dir, &thread_id, turn.seq, SnapshotPhase::Post).await
+            match capture_snapshot_for(
+                &workspace_dir,
+                &thread_id,
+                turn.seq,
+                SnapshotPhase::Post,
+                edit,
+            )
+            .await
             {
                 Ok(r) => r,
                 Err(err) => {

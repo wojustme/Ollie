@@ -89,7 +89,7 @@ python3 crates/ollie-remote/tests/offline_codex.py
 
 - [系统 SSH](../crates/ollie-engine/src/ssh_transport.rs) 负责指纹确认、每次连接的身份校验、环境筛选和安装。禁用密码登录、SSH agent 转发、X11 和本地命令。默认禁用端口转发，启用 Codex 代理时通过 `ssh -G` 检查只包含本轮所需的反向转发。
 - [桌面端路由](../crates/ollie-engine/src/remote.rs) 管理连接、审批、心跳及重连核对。[SQLite v7](../crates/ollie-storage/src/schema.rs) 用 `projects.ssh_json` 保存目标，空值代表本机项目。`turns.ssh_pending` 在收到助手握手后、写出任务前置位，仅在获得明确结果后清除。
-- [助手协议](../crates/ollie-remote/src/lib.rs) 使用协议 v2、每帧上限 16 MiB 的 NDJSON。旧版助手需要升级，版本号相同时仍会检查嵌入助手的内容摘要。路径、提示词和审批答复作为数据传递。[远端工作区](../crates/ollie-remote/src/workspace.rs) 负责仓库校验、隔离工作树、快照和 Diff。[执行器](../crates/ollie-remote/src/turns.rs) 用独占标记防止同一任务重复执行。
+- [助手协议](../crates/ollie-remote/src/lib.rs) 使用协议 v3、每帧上限 16 MiB 的 NDJSON。旧版助手需要升级，版本号相同时仍会检查嵌入助手的内容摘要。路径、提示词和审批答复作为数据传递。[远端工作区](../crates/ollie-remote/src/workspace.rs) 负责仓库校验、隔离工作树、快照和 Diff。[执行器](../crates/ollie-remote/src/turns.rs) 用独占标记防止同一任务重复执行。
 
 ## 可选的在线实机测试
 

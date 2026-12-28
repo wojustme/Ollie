@@ -815,7 +815,7 @@ async fn fork_revert_account_and_recovery_flows() {
         .unwrap();
 
     // Recovery resets crashed Running thread back to Idle.
-    engine.recover_interrupted_state();
+    engine.recover_interrupted_state().unwrap();
     let recovered = engine.store.get_thread(&thread.thread_id).unwrap();
     assert_eq!(recovered.status, ThreadStatus::Idle);
 
@@ -2338,7 +2338,7 @@ async fn remote_codex_over_ssh() {
             },
         )
         .unwrap();
-    engine.recover_interrupted_state();
+    engine.recover_interrupted_state().unwrap();
     assert_eq!(
         engine.store.get_thread(&tid).unwrap().status,
         ThreadStatus::Error
@@ -2659,6 +2659,24 @@ async fn workbench_root_requires_a_valid_checkout_and_matching_scope() {
     let tid = &thread.thread_id;
     let resolve = || engine.workbench_root(Some(tid), Some(pid));
     assert!(resolve().await.is_err());
+    let binding = || engine.workbench_binding(Some(tid), pid);
+    let set_policy = |policy| {
+        engine
+            .update_project(UpdateProjectInput {
+                project_id: pid.clone(),
+                worktree_policy: Some(policy),
+                ..Default::default()
+            })
+            .unwrap();
+    };
+    set_policy(ollie_core::WorktreePolicy::SharedInPlace);
+    assert_eq!(binding().unwrap(), root.canonicalize().unwrap());
+    set_policy(ollie_core::WorktreePolicy::IsolatedWorktree);
+    assert!(binding().is_err());
+    assert_eq!(
+        engine.workbench_binding(None, pid).unwrap(),
+        root.canonicalize().unwrap()
+    );
     assert!(engine.workbench_root(Some(tid), None).await.is_err());
     assert!(engine
         .workbench_root(Some("stale"), Some(pid))
@@ -2694,6 +2712,7 @@ async fn workbench_root_requires_a_valid_checkout_and_matching_scope() {
         resolve().await.unwrap(),
         wt.workspace_path.canonicalize().unwrap()
     );
+    assert_eq!(binding().unwrap(), wt.workspace_path.canonicalize().unwrap());
     run_git(&wt.workspace_path, &["checkout", "--detach"])
         .await
         .unwrap();

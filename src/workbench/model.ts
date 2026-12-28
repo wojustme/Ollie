@@ -2,6 +2,15 @@ export type TaskKind = "test" | "lint" | "build" | "setup" | "server";
 export type Commands = Partial<Record<TaskKind, string>>;
 export type TaskStatus = "running" | "stopping" | "passed" | "failed" | "cancelled";
 export type Scope = { projectId: string; threadId?: string };
+export type TerminalTab = { id: string; shell: string; cwd: string; exitCode: number | null; stale: boolean };
+
+// A remembered selection and the fallback after closing a tab both need to
+// exclude terminals bound to a different checkout of the same conversation.
+export function activeTerminal(tabs: TerminalTab[], selectedId?: string) {
+  const current = tabs.filter((tab) => !tab.stale);
+  return current.find((tab) => tab.id === selectedId) ?? current.at(-1);
+}
+
 export interface WorkbenchTask {
   taskId: string;
   kind: TaskKind;
@@ -15,6 +24,7 @@ export interface WorkbenchTask {
   truncated: boolean;
   ports: number[];
   revision: string | null;
+  stale: boolean;
 }
 
 export const kinds: TaskKind[] = ["test", "lint", "build", "setup", "server"];

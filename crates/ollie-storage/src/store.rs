@@ -25,7 +25,7 @@ use tracing::{debug, warn};
 mod attachments;
 #[path = "history.rs"]
 mod history;
-pub use history::SessionBinding;
+pub use history::{SessionBinding, SnapshotRecord};
 
 const SETTINGS_KEY: &str = "app_settings";
 
@@ -634,10 +634,9 @@ impl OllieStore {
             thread.pinned = pinned;
         }
         if let Some(archived) = input.archived {
+            // Archiving changes visibility only. Preserve live gates and errors.
             thread.archived = archived;
-            if archived {
-                thread.status = ThreadStatus::Archived;
-            } else if thread.status == ThreadStatus::Archived {
+            if thread.status == ThreadStatus::Archived {
                 thread.status = ThreadStatus::Idle;
             }
         }
@@ -1054,7 +1053,89 @@ impl OllieStore {
     pub fn delete_turns_after_seq(&self, thread_id: &str, after_seq: i64) -> OllieResult<usize> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
+        let deleted = Self::delete_after_tx(&tx, thread_id, after_seq)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(deleted)
+    }
 
+    /// Publish a replacement only after the caller has prepared the entire
+    /// replay and its independent Git snapshot. A late cancellation, failed
+    /// insert or failed FTS write rolls back the original history as a unit.
+    pub fn replace_turn(
+        &self,
+        original: &TurnRecord,
+        expected_next_seq: i64,
+        replacement: &TurnRecord,
+        prepared: &ThreadRecord,
+        auto_title: Option<String>,
+        check_cancel: impl Fn() -> OllieResult<()>,
+    ) -> OllieResult<ThreadRecord> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(storage_err)?;
+        let id = &original.thread_id;
+        check_cancel()?;
+        let live = get_thread_tx(&tx, id)?;
+        if replacement.thread_id != *id
+            || prepared.thread_id != *id
+            || replacement.seq != original.seq
+            || prepared.history_epoch != live.history_epoch + 1
+            || !tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM turns WHERE thread_id=?1 AND seq=?2 AND turn_id=?3
+                    AND review_of_seq IS NULL)
+                    AND (SELECT MAX(seq)+1 FROM turns WHERE thread_id=?1)=?4
+                    AND NOT EXISTS(SELECT 1 FROM turns WHERE thread_id=?1 AND ssh_pending=1)",
+                    params![id, original.seq, original.turn_id, expected_next_seq],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(storage_err)?
+        {
+            return Err(OllieError::InvalidInput(
+                "The selected turn has changed".into(),
+            ));
+        }
+        if let Some(project_id) = &live.project_id {
+            let ceiling = get_project_tx(&tx, project_id)?.max_execution_mode;
+            if replacement.execution_mode.clamp_to_ceiling(ceiling) != replacement.execution_mode {
+                return Err(OllieError::PermissionDenied(
+                    "Project permissions changed".into(),
+                ));
+            }
+        }
+        Self::delete_after_tx(&tx, id, original.seq - 1)?;
+        // Keep unrelated changes (e.g. pin/archive) and the recalculated totals.
+        let mut thread = get_thread_tx(&tx, id)?;
+        thread.active_agent_id.clone_from(&replacement.agent_id);
+        thread.active_model_id.clone_from(&replacement.model_id);
+        thread
+            .reasoning_effort
+            .clone_from(&replacement.reasoning_effort);
+        thread
+            .inference_speed
+            .clone_from(&replacement.inference_speed);
+        thread.execution_mode = replacement.execution_mode;
+        thread.worktree_path.clone_from(&prepared.worktree_path);
+        thread.worktree_branch.clone_from(&prepared.worktree_branch);
+        thread.status = ThreadStatus::Running;
+        if let Some(title) =
+            auto_title.filter(|_| original.seq == 1 && thread.title == prepared.title)
+        {
+            thread.title = title;
+            upsert_thread_search_index(&tx, &thread)?;
+        }
+        save_thread_tx(&tx, &thread)?;
+        insert_turn_tx(&tx, replacement)?;
+        upsert_turn_search_index(&tx, &thread, replacement)?;
+        check_cancel()?;
+        tx.commit().map_err(storage_err)?;
+        Ok(thread)
+    }
+
+    fn delete_after_tx(
+        tx: &Transaction<'_>,
+        thread_id: &str,
+        after_seq: i64,
+    ) -> OllieResult<usize> {
         let mut id_stmt = tx
             .prepare("SELECT turn_id FROM turns WHERE thread_id = ?1 AND seq > ?2")
             .map_err(storage_err)?;
@@ -1087,7 +1168,7 @@ impl OllieStore {
         .map_err(storage_err)?;
 
         if deleted > 0 {
-            let remaining = list_turns_tx(&tx, thread_id)?;
+            let remaining = list_turns_tx(tx, thread_id)?;
             let (total_in, total_out) = remaining.iter().fold((0i64, 0i64), |acc, t| {
                 let (i, o) = t
                     .usage
@@ -1111,7 +1192,6 @@ impl OllieStore {
             .map_err(storage_err)?;
         }
 
-        tx.commit().map_err(storage_err)?;
         Ok(deleted)
     }
 
@@ -2670,6 +2750,198 @@ mod tests {
             started_at: now_rfc3339(),
             completed_at: Some(now_rfc3339()),
         }
+    }
+
+    #[test]
+    fn archive_preserves_runtime_and_restart_recovers_legacy_turns_and_gates() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("ollie.db");
+        let store = OllieStore::open(&path).unwrap();
+        let mut cases = Vec::new();
+        for (status, legacy, ssh) in [
+            (ThreadStatus::Running, false, false),
+            (ThreadStatus::AwaitingApproval, true, false),
+            (ThreadStatus::AwaitingQuestion, true, false),
+            (ThreadStatus::Running, true, true),
+        ] {
+            let id = store.create_thread(Default::default()).unwrap().thread_id;
+            store
+                .create_turn(&sample_turn(&id, 1, "first", "done"))
+                .unwrap();
+            let mut turn = sample_turn(&id, 2, "next", "");
+            turn.status = TurnStatus::Running;
+            turn.completed_at = None;
+            store.create_turn(&turn).unwrap();
+            if ssh {
+                store.begin_ssh_dispatch(&turn.turn_id).unwrap();
+            }
+            if status == ThreadStatus::AwaitingApproval {
+                store.conn.lock().execute(
+                    "INSERT INTO approvals(approval_id,short_code,thread_id,turn_id,agent_id,tool_name,
+                     risk_level,target_summary,detail_json,status,created_at)
+                     VALUES('a','code',?1,?2,'codex','shell','high','run','{}','pending','now')",
+                    params![id, turn.turn_id],
+                ).unwrap();
+            } else if status == ThreadStatus::AwaitingQuestion {
+                store.conn.lock().execute(
+                    "INSERT INTO questions(question_id,thread_id,turn_id,agent_id,prompt,status,created_at)
+                     VALUES('q',?1,?2,'codex','continue?','pending','now')",
+                    params![id, turn.turn_id],
+                ).unwrap();
+            }
+            store
+                .update_thread_runtime_state(
+                    &id,
+                    ThreadRuntimeUpdate {
+                        status: Some(status),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            for archived in [true, false, true] {
+                let updated = store
+                    .update_thread(UpdateThreadInput {
+                        thread_id: id.clone(),
+                        archived: Some(archived),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert_eq!(updated.status, status);
+                assert_eq!(updated.archived, archived);
+            }
+            if legacy {
+                store
+                    .conn
+                    .lock()
+                    .execute(
+                        "UPDATE threads SET status='archived' WHERE thread_id=?1",
+                        [&id],
+                    )
+                    .unwrap();
+            }
+            cases.push((id, turn.turn_id, ssh));
+        }
+        drop(store);
+        let store = OllieStore::open(&path).unwrap();
+        assert_eq!(store.list_pending_approvals(None).unwrap().len(), 1);
+        assert_eq!(store.list_pending_questions(None).unwrap().len(), 1);
+        for _ in 0..2 {
+            store.recover_interrupted_state("unconfirmed").unwrap();
+        }
+        assert!(store.list_pending_approvals(None).unwrap().is_empty());
+        assert!(store.list_pending_questions(None).unwrap().is_empty());
+        assert!(store
+            .resolve_approval("a", ApprovalDecision::Allow, None)
+            .is_err());
+        assert!(store.answer_question("q", "yes").is_err());
+        assert!(store.list_threads(None, false).unwrap().is_empty());
+        for (id, turn_id, ssh) in cases {
+            let thread = store.get_thread(&id).unwrap();
+            let turn = store.get_turn(&turn_id).unwrap();
+            assert!(thread.archived);
+            assert_eq!(store.turn_at(&id, 1).unwrap().status, TurnStatus::Completed);
+            assert!(turn.completed_at.is_some());
+            if ssh {
+                assert_eq!(thread.status, ThreadStatus::Error);
+                assert_eq!(turn.status, TurnStatus::Failed);
+                assert_eq!(turn.error_message.as_deref(), Some("unconfirmed"));
+                assert_eq!(store.pending_ssh_turns().unwrap(), vec![(id, turn_id)]);
+            } else {
+                assert_eq!(thread.status, ThreadStatus::Idle);
+                assert_eq!(turn.status, TurnStatus::Cancelled);
+                let restored = store
+                    .update_thread(UpdateThreadInput {
+                        thread_id: id.clone(),
+                        archived: Some(false),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                assert!(!restored.archived);
+                assert_eq!(restored.status, ThreadStatus::Idle);
+                store
+                    .create_turn(&sample_turn(&id, 3, "try again", "done"))
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn re_edit_rolls_back_history_on_late_cancel_or_insert_failure() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let id = store.create_thread(Default::default()).unwrap().thread_id;
+        let first = sample_turn(&id, 1, "original", "done");
+        let tail = sample_turn(&id, 2, "retainedtail", "done");
+        for turn in [&first, &tail] {
+            store.create_turn(turn).unwrap();
+        }
+        store
+            .save_checkpoint(&ContextCheckpoint {
+                checkpoint_id: new_id("cp"),
+                thread_id: id.clone(),
+                through_seq: 2,
+                summary_markdown: "old history".into(),
+                token_estimate: 10,
+                created_at: now_rfc3339(),
+            })
+            .unwrap();
+        let before = store
+            .update_thread_runtime_state(
+                &id,
+                ThreadRuntimeUpdate {
+                    native_session_id: Some(Some("sid".into())),
+                    native_session_agent_id: Some(Some("codex".into())),
+                    add_input_tokens: 200,
+                    add_output_tokens: 100,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut prepared = before.clone();
+        prepared.history_epoch += 1;
+        let mut replacement = sample_turn(&id, 1, "replacement", "");
+        replacement.status = TurnStatus::Running;
+        let unchanged = || {
+            let live = store.get_thread(&id).unwrap();
+            assert_eq!(live.title, before.title);
+            assert_eq!(live.history_epoch, before.history_epoch);
+            assert_eq!(live.native_session_id, before.native_session_id);
+            assert_eq!(live.total_input_tokens, 200);
+            assert_eq!(live.total_output_tokens, 100);
+            assert_eq!(store.turn_at(&id, 1).unwrap().turn_id, first.turn_id);
+            assert_eq!(store.turn_at(&id, 2).unwrap().turn_id, tail.turn_id);
+            assert_eq!(store.latest_checkpoint(&id).unwrap().unwrap().through_seq, 2);
+            assert_eq!(store.search_threads("retainedtail", 5).unwrap().len(), 1);
+            assert!(store.search_threads("replacement", 5).unwrap().is_empty());
+        };
+        let started = std::cell::Cell::new(false);
+        // A concurrent append does not increase the epoch. It must still be preserved.
+        assert!(matches!(
+            store.replace_turn(&first, 2, &replacement, &prepared, None, || Ok(())),
+            Err(OllieError::InvalidInput(_))
+        ));
+        unchanged();
+        let result = store.replace_turn(&first, 3, &replacement, &prepared, Some("new".into()), || {
+            if started.replace(true) {
+                return Err(OllieError::Cancelled("cancel before commit".into()));
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(OllieError::Cancelled(_))));
+        unchanged();
+
+        store
+            .conn
+            .lock()
+            .execute_batch(
+                "CREATE TRIGGER reject_replacement BEFORE INSERT ON turns
+                 BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+            )
+            .unwrap();
+        let err = store
+            .replace_turn(&first, 3, &replacement, &prepared, Some("new".into()), || Ok(()))
+            .unwrap_err();
+        assert!(err.to_string().contains("injected write failure"), "{err}");
+        unchanged();
     }
 
     #[test]

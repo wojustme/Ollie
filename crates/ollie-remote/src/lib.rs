@@ -11,7 +11,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+// A v2 helper would ignore snapshot_edits and overwrite the original reference.
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_STEERING_BYTES: usize = 64 * 1024;
 
@@ -133,6 +134,9 @@ pub enum Request {
 /// supplies turn numbers and thread IDs rather than arbitrary refs or paths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorktreeAction {
+    DiscardEditPre {
+        seq: i64,
+    },
     Revert {
         turn_seq: i64,
         latest_writer: i64,
@@ -156,6 +160,7 @@ pub enum WorktreeAction {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorktreeReply {
+    DiscardedEditPre,
     Reverted {
         turn_seq: i64,
     },
@@ -175,6 +180,21 @@ pub struct Workspace {
     pub thread_id: String,
     pub default_branch: Option<String>,
     pub worktree_path: Option<String>,
+    /// Only the versions needed for this operation (e.g. target and latest
+    /// writer during a guarded revert). The helper reconstructs all ref names.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub snapshot_edits: std::collections::BTreeMap<i64, String>,
+}
+
+impl Workspace {
+    pub fn snapshot_ref(&self, seq: i64, phase: ollie_workspace::SnapshotPhase) -> String {
+        ollie_workspace::snapshot::snapshot_ref_for(
+            &self.thread_id,
+            seq,
+            phase,
+            self.snapshot_edits.get(&seq).map(String::as_str),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

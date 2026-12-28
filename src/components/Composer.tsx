@@ -186,6 +186,9 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const effort = options.reasoningEffort ?? "";
   const speed = options.inferenceSpeed ?? "";
   const mode = clampExecutionMode(options.executionMode, project?.maxExecutionMode);
+  const queueSettings = useMemo(() => ({
+    agentId, modelId: modelId || null, executionMode: mode,
+  }), [agentId, modelId, mode]);
 
   const canMentionWorkspace = Boolean(!ssh && project);
   const activeSlashQuery = useMemo(() => detectLeadingSlash(prompt), [prompt]);
@@ -642,8 +645,9 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           <QueuedMessages
             threadId={thread.threadId}
             queue={queue}
+            current={queueSettings}
             canSteer={canSteerQueued}
-            canResume={!busy && online}
+            canResume={!busy && online && !pendingChoice}
             canEdit={!forking && !pending && !pickingFolder && !reEdit}
           />
         )}

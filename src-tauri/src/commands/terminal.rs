@@ -7,7 +7,8 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{State, WebviewWindow};
@@ -36,9 +37,10 @@ fn size(cols: u16, rows: u16) -> PtySize {
 #[serde(rename_all = "camelCase")]
 pub struct TerminalInfo {
     id: String,
-    cwd: String,
+    cwd: PathBuf,
     shell: String,
     exit_code: Option<u32>,
+    stale: bool,
 }
 
 #[derive(Serialize)]
@@ -95,6 +97,7 @@ struct Session {
     project: String,
     thread: Option<String>,
     info: TerminalInfo,
+    checked_binding: AtomicUsize,
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
@@ -134,8 +137,9 @@ impl Session {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            cwd: root.to_string_lossy().into_owned(),
+            cwd: root.to_path_buf(),
             exit_code: None,
+            stale: false,
         };
         let pair = native_pty_system()
             .openpty(dimensions)
@@ -152,6 +156,7 @@ impl Session {
             project,
             thread,
             info,
+            checked_binding: AtomicUsize::new(usize::MAX),
             master: Mutex::new(pair.master),
             child: Mutex::new(child),
             writer: Mutex::new(writer),
@@ -272,11 +277,43 @@ struct Registry {
 }
 
 #[derive(Default, Clone)]
-pub struct TerminalState(Arc<Mutex<Registry>>);
+pub struct TerminalState {
+    registry: Arc<Mutex<Registry>>,
+    binding_revision: Arc<AtomicUsize>,
+}
 
 impl TerminalState {
+    // The host invalidates cached comparisons before publishing project or
+    // thread changes. The common path needs no DB, filesystem, or Git access.
+    pub(crate) fn invalidate_bindings(&self) {
+        self.binding_revision.fetch_add(1, Ordering::Release);
+    }
+
+    fn write(
+        &self,
+        tab: &Session,
+        data: &[u8],
+        root: impl Fn() -> Option<PathBuf>,
+    ) -> Result<(), String> {
+        loop {
+            let revision = self.binding_revision.load(Ordering::Acquire);
+            if tab.checked_binding.load(Ordering::Acquire) == revision {
+                break;
+            }
+            if root().as_deref() != Some(tab.info.cwd.as_path()) {
+                return Err(
+                    "工作目录已变化，请新建终端。 / Workspace changed. Open a new terminal.".into(),
+                );
+            }
+            // If the binding changed during resolution the next iteration
+            // will recheck before allowing this input through.
+            tab.checked_binding.store(revision, Ordering::Release);
+        }
+        tab.write(data)
+    }
+
     pub fn busy(&self, project_id: Option<&str>, thread_id: Option<&str>) -> bool {
-        self.0
+        self.registry
             .lock()
             .tabs
             .iter()
@@ -284,7 +321,7 @@ impl TerminalState {
     }
 
     pub fn forget_scope(&self, project_id: Option<&str>, thread_id: Option<&str>) {
-        self.0
+        self.registry
             .lock()
             .tabs
             .retain(|tab| !tab.removed_by(project_id, thread_id) || !tab.finished());
@@ -292,7 +329,7 @@ impl TerminalState {
 
     pub fn shutdown(&self) {
         let tabs = {
-            let mut registry = self.0.lock();
+            let mut registry = self.registry.lock();
             registry.closed = true;
             std::mem::take(&mut registry.tabs)
         };
@@ -302,7 +339,7 @@ impl TerminalState {
     }
 
     fn get(&self, project: &str, thread: Option<&str>, id: &str) -> Result<Arc<Session>, String> {
-        self.0
+        self.registry
             .lock()
             .tabs
             .iter()
@@ -311,13 +348,16 @@ impl TerminalState {
             .ok_or_else(|| "Unknown terminal".into())
     }
 
-    fn list(&self, project: &str, thread: Option<&str>) -> Vec<TerminalInfo> {
-        self.0
+    fn list(&self, project: &str, thread: Option<&str>, root: Option<&Path>) -> Vec<TerminalInfo> {
+        self.registry
             .lock()
             .tabs
             .iter()
             .filter(|t| t.matches(project, thread))
-            .map(|t| t.info())
+            .map(|t| TerminalInfo {
+                stale: Some(t.info.cwd.as_path()) != root,
+                ..t.info()
+            })
             .collect()
     }
 
@@ -329,7 +369,7 @@ impl TerminalState {
         dimensions: PtySize,
         command: CommandBuilder,
     ) -> Result<TerminalInfo, String> {
-        let mut registry = self.0.lock();
+        let mut registry = self.registry.lock();
         if registry.closed {
             return Err("Application shutting down".into());
         }
@@ -351,20 +391,28 @@ impl TerminalState {
         // deletion must not see an idle workspace while a shell is shutting down.
         let session = self.get(project, thread, id)?;
         session.stop();
-        self.0.lock().tabs.retain(|t| !Arc::ptr_eq(t, &session));
+        self.registry
+            .lock()
+            .tabs
+            .retain(|t| !Arc::ptr_eq(t, &session));
         Ok(())
     }
 }
 
 #[tauri::command]
-pub fn list_terminals(
+pub async fn list_terminals(
     window: WebviewWindow,
     state: State<'_, TerminalState>,
+    engine: State<'_, Arc<OllieEngine>>,
     project_id: String,
     thread_id: Option<String>,
 ) -> Result<Vec<TerminalInfo>, String> {
     check_window(&window)?;
-    Ok(state.list(&project_id, thread_id.as_deref()))
+    // Keep old tabs visible and closable even while the new checkout is unavailable.
+    let root = engine
+        .workbench_binding(thread_id.as_deref(), &project_id)
+        .ok();
+    Ok(state.list(&project_id, thread_id.as_deref(), root.as_deref()))
 }
 
 #[tauri::command]
@@ -425,6 +473,7 @@ pub async fn read_terminal(
 pub async fn write_terminal(
     window: WebviewWindow,
     state: State<'_, TerminalState>,
+    engine: State<'_, Arc<OllieEngine>>,
     project_id: String,
     thread_id: Option<String>,
     id: String,
@@ -439,9 +488,17 @@ pub async fn write_terminal(
     let bytes = STANDARD
         .decode(data)
         .map_err(|_| "Invalid terminal input")?;
-    tokio::task::spawn_blocking(move || tab.write(&bytes))
-        .await
-        .map_err(|e| e.to_string())?
+    let engine = Arc::clone(engine.inner());
+    let registry = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        registry.write(&tab, &bytes, || {
+            engine
+                .workbench_binding(thread_id.as_deref(), &project_id)
+                .ok()
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -535,7 +592,7 @@ mod tests {
                 CommandBuilder::new_default_prog()
             )
             .is_err());
-        assert!(state.list("p", None).is_empty());
+        assert!(state.list("p", None, None).is_empty());
         assert!(!state.busy(Some("p"), None));
     }
 
@@ -571,7 +628,7 @@ mod tests {
 
         state.forget_scope(None, Some("a"));
         assert!(state.get("p", Some("a"), &first).is_err());
-        assert!(state.list("p", Some("a")).is_empty());
+        assert!(state.list("p", Some("a"), None).is_empty());
         assert!(state.get("p", Some("b"), &second).is_ok());
         assert!(state.get("p", None, &folder).is_ok());
 
@@ -579,6 +636,67 @@ mod tests {
         assert!(state.get("p", Some("b"), &second).is_err());
         assert!(state.get("p", None, &folder).is_err());
         assert!(state.get("other", None, &other).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_rebinding_rejects_stale_input_and_keeps_the_old_tab_closable() {
+        let state = TerminalState::default();
+        let shared = tempfile::tempdir().unwrap();
+        let linked = tempfile::tempdir().unwrap();
+        let shared = shared.path().canonicalize().unwrap();
+        let linked = linked.path().canonicalize().unwrap();
+        let start = |root: &Path| {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.env_remove("ENV");
+            state
+                .start("p".into(), Some("t".into()), root, size(80, 32), cmd)
+                .unwrap()
+        };
+        let old = start(&shared);
+        let original = state.get("p", Some("t"), &old.id).unwrap();
+        assert!(!state.list("p", Some("t"), Some(&shared))[0].stale);
+        state
+            .write(&original, b" ", || Some(shared.clone()))
+            .unwrap();
+        state
+            .write(&original, b" ", || panic!("cached keystroke"))
+            .unwrap();
+        // The isolated worktree initially has no binding, then becomes available.
+        for root in [None, Some(linked.as_path())] {
+            state.invalidate_bindings();
+            let tabs = state.list("p", Some("t"), root);
+            assert_eq!(tabs.len(), 1);
+            assert_eq!(tabs[0].cwd, shared);
+            assert!(tabs[0].stale);
+            assert!(state
+                .write(&original, b"exit 1\r", || root.map(Path::to_path_buf))
+                .is_err());
+        }
+        let current = start(&linked);
+        let tabs = state.list("p", Some("t"), Some(&linked));
+        assert_eq!(tabs.len(), 2);
+        assert!(tabs[0].stale);
+        assert!(!tabs[1].stale);
+        assert_eq!(tabs[1].cwd, linked);
+        state.close("p", Some("t"), &old.id).unwrap();
+        assert!(original.finished());
+        assert_eq!(state.list("p", Some("t"), Some(&linked))[0].id, current.id);
+        let session = state.get("p", Some("t"), &current.id).unwrap();
+        state
+            .write(&session, b"pwd; exit 0\r", || Some(linked.clone()))
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "PTY did not exit");
+            let read = session.stream.buffer.lock().read(0);
+            if read.exit_code.is_some() {
+                let output = STANDARD.decode(read.data).unwrap();
+                assert!(String::from_utf8_lossy(&output).contains(linked.to_str().unwrap()));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[cfg(unix)]
@@ -599,9 +717,9 @@ mod tests {
         assert!(!state.busy(Some("other"), None));
         assert!(state.busy(None, Some("a")));
         assert!(!state.busy(None, None));
-        assert_eq!(state.list("p", Some("a"))[0].id, first.id);
-        assert_eq!(state.list("p", Some("b"))[0].id, second.id);
-        assert!(state.list("p", None).is_empty());
+        assert_eq!(state.list("p", Some("a"), Some(&root))[0].id, first.id);
+        assert_eq!(state.list("p", Some("b"), Some(&root))[0].id, second.id);
+        assert!(state.list("p", None, None).is_empty());
         assert!(state.get("p", Some("b"), &first.id).is_err());
         assert!(state.get("p", None, &first.id).is_err());
         assert!(state.close("other", Some("b"), &second.id).is_err());
@@ -629,12 +747,12 @@ mod tests {
         state.close("p", Some("a"), &first.id).unwrap();
         assert!(state.get("p", Some("a"), &first.id).is_err());
         let extra = start("b").unwrap();
-        assert_eq!(state.list("p", Some("b")).len(), 2);
+        assert_eq!(state.list("p", Some("b"), Some(&root)).len(), 2);
         let closed = state.get("p", Some("b"), &extra.id).unwrap();
         state.close("p", Some("b"), &extra.id).unwrap();
         assert!(closed.finished());
         assert!(closed.write(b"stale").is_err());
-        assert_eq!(state.list("p", Some("b")).len(), 1);
+        assert_eq!(state.list("p", Some("b"), Some(&root)).len(), 1);
         let remaining = state.get("p", Some("b"), &second.id).unwrap();
         state.shutdown();
         assert!(remaining.finished());

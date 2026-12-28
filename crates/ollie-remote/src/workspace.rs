@@ -3,9 +3,8 @@ use crate::Result;
 use ollie_core::{WorktreeDiffResponse, WorktreePolicy};
 use ollie_remote::{Directories, Directory, Prepared, Repository, View, Workspace};
 use ollie_workspace::{
-    capture_snapshot, compute_diff_view, current_head_sha, detect_default_branch, repo_top_level,
-    run_git_readonly, snapshot_ref_name, validate_worktree, DiffView, SnapshotPhase,
-    WorkspaceError, WorktreeEngine,
+    compute_diff_view, current_head_sha, detect_default_branch, repo_top_level, run_git_readonly,
+    validate_worktree, DiffView, SnapshotPhase, WorkspaceError, WorktreeEngine,
 };
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -144,6 +143,16 @@ pub fn lock_workspace(workspace: &Workspace) -> Result<File> {
 fn validate(workspace: &Workspace) -> Result<()> {
     valid_id(&workspace.thread_id)?;
     valid_id(&workspace.project_id)?;
+    if workspace.snapshot_edits.len() > 2 {
+        return Err("Too many snapshot versions".into());
+    }
+    for (&seq, edit) in &workspace.snapshot_edits {
+        check_seq(seq)?;
+        valid_id(edit)?;
+        if edit.len() > 48 || edit.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err("Invalid edit identifier".into());
+        }
+    }
     if workspace
         .default_branch
         .as_deref()
@@ -206,9 +215,16 @@ pub async fn prepare(mut workspace: Workspace, seq: i64) -> Result<Prepared> {
     }
     let root = bound(&workspace).await?;
     let thread = &workspace.thread_id;
-    let pre_snapshot_ref = capture_snapshot(&root, thread, seq, SnapshotPhase::Pre)
-        .await?
-        .ok_or("Cannot save pre-turn Git snapshot")?;
+    let edit = workspace.snapshot_edits.get(&seq).map(String::as_str);
+    let pre_snapshot_ref = ollie_workspace::snapshot::capture_snapshot_for(
+        &root,
+        thread,
+        seq,
+        SnapshotPhase::Pre,
+        edit,
+    )
+    .await?
+    .ok_or("Cannot save pre-turn Git snapshot")?;
     Ok(Prepared {
         worktree_path: path_text(&root)?,
         worktree_branch: WorktreeEngine::thread_branch(thread),
@@ -216,9 +232,9 @@ pub async fn prepare(mut workspace: Workspace, seq: i64) -> Result<Prepared> {
     })
 }
 
-pub async fn check_pre(root: &Path, thread_id: &str, seq: i64) -> Result<()> {
+pub async fn check_pre(root: &Path, workspace: &Workspace, seq: i64) -> Result<()> {
     check_seq(seq)?;
-    let pre = snapshot_ref_name(thread_id, seq, SnapshotPhase::Pre);
+    let pre = workspace.snapshot_ref(seq, SnapshotPhase::Pre);
     run_git_readonly(root, &["rev-parse", "--verify", "--end-of-options", &pre]).await?;
     Ok(())
 }
@@ -251,8 +267,8 @@ pub async fn diff(
     };
     if let Some(seq) = seq {
         check_seq(seq)?;
-        let before = snapshot_ref_name(thread, seq, SnapshotPhase::Pre);
-        let after = snapshot_ref_name(thread, seq, SnapshotPhase::Post);
+        let before = workspace.snapshot_ref(seq, SnapshotPhase::Pre);
+        let after = workspace.snapshot_ref(seq, SnapshotPhase::Post);
         return Ok(compute_diff_view(&root, thread, Some(&before), Some(&after), view).await?);
     }
     let head = match view {
@@ -260,13 +276,13 @@ pub async fn diff(
             after_turn_seq: Some(seq),
         } => {
             check_seq(seq)?;
-            Some(snapshot_ref_name(thread, seq, SnapshotPhase::Post))
+            Some(workspace.snapshot_ref(seq, SnapshotPhase::Post))
         }
         _ => None,
     };
     // A missing branch (e.g. a detached HEAD checkout) uses the first
     // immutable pre-turn snapshot, never an empty or unrelated tree.
-    let first = snapshot_ref_name(thread, 1, SnapshotPhase::Pre);
+    let first = workspace.snapshot_ref(1, SnapshotPhase::Pre);
     let base = workspace.default_branch.as_deref().unwrap_or(&first);
     match compute_diff_view(&root, thread, Some(base), head.as_deref(), view).await {
         Err(WorkspaceError::InvalidReference(missing)) if missing == base && base != first => {
@@ -283,7 +299,7 @@ pub async fn operate(
     action: ollie_remote::WorktreeAction,
 ) -> Result<ollie_remote::WorktreeReply> {
     use ollie_remote::{WorktreeAction as Action, WorktreeReply as Reply};
-    use ollie_workspace::snapshot::{fork_snapshot_worktree, revert_to_snapshot_checked};
+    use ollie_workspace::snapshot::{fork_snapshot_worktree_for, revert_to_snapshot_checked};
 
     let _lease = match &action {
         Action::PreviewLanding { .. } | Action::LandingPatch { .. } => None,
@@ -293,6 +309,17 @@ pub async fn operate(
     let repo = repository(&workspace.repo_root).await?;
     let thread = &workspace.thread_id;
     Ok(match action {
+        Action::DiscardEditPre { seq } => {
+            let id = workspace
+                .snapshot_edits
+                .get(&seq)
+                .ok_or("Missing edit ID")?;
+            if crate::turns::marker(id)?.try_exists()? {
+                return Err("Cannot discard a dispatched edit".into());
+            }
+            ollie_workspace::snapshot::discard_edit_pre(&worktree, thread, seq, id).await?;
+            Reply::DiscardedEditPre
+        }
         Action::Revert {
             turn_seq,
             latest_writer,
@@ -307,8 +334,8 @@ pub async fn operate(
             } else {
                 SnapshotPhase::Post
             };
-            let target = snapshot_ref_name(thread, turn_seq.max(1), phase);
-            let current = snapshot_ref_name(thread, latest_writer, latest_phase);
+            let target = workspace.snapshot_ref(turn_seq.max(1), phase);
+            let current = workspace.snapshot_ref(latest_writer, latest_phase);
             revert_to_snapshot_checked(&worktree, &target, Some(&current)).await?;
             Reply::Reverted { turn_seq }
         }
@@ -321,16 +348,21 @@ pub async fn operate(
             let mut child = Workspace {
                 thread_id: child_id.clone(),
                 worktree_path: None,
+                snapshot_edits: Default::default(),
                 ..workspace.clone()
             };
             let _child_lease = lock_workspace(&child)?;
-            let prepared = fork_snapshot_worktree(
+            let prepared = fork_snapshot_worktree_for(
                 &repo,
                 &private_dir("worktrees")?,
                 &workspace.project_id,
                 thread,
                 &child_id,
                 writer_seq,
+                workspace
+                    .snapshot_edits
+                    .get(&writer_seq)
+                    .map(String::as_str),
             )
             .await?;
             child.worktree_path = Some(path_text(&prepared.workspace_path)?);

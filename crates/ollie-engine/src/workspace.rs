@@ -2,7 +2,7 @@ use super::*;
 use ollie_core::{LandingPreview, LandingRequest, SshBinding, WorktreePolicy};
 use ollie_remote::{Workspace, WorktreeAction as Action, WorktreeReply as Reply};
 use ollie_workspace::{
-    compute_diff_view, snapshot_ref_name, validate_worktree, DiffView, WorkspaceError,
+    compute_diff_view, snapshot::snapshot_ref_for, validate_worktree, DiffView, WorkspaceError,
 };
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -43,6 +43,20 @@ fn missing_checkout() -> OllieError {
 
 fn invalid_reply() -> OllieError {
     OllieError::Git("Unexpected worktree reply from the SSH helper".into())
+}
+
+pub(super) struct TurnSnapshots {
+    pub pre: Option<String>,
+    pub post: Option<String>,
+    pub edit: Option<String>,
+}
+
+impl TurnSnapshots {
+    pub fn bind(&self, ws: &mut Workspace, seq: i64) {
+        if let Some(id) = &self.edit {
+            ws.snapshot_edits.insert(seq, id.clone());
+        }
+    }
 }
 
 pub(super) fn isolated_path(thread: &ThreadRecord) -> OllieResult<&str> {
@@ -126,8 +140,8 @@ impl OllieEngine {
             });
         };
         if let Some(seq) = turn_seq {
-            let (before, after) = self.turn_snapshots(thread_id, seq)?;
-            let (Some(before), Some(after)) = (before, after) else {
+            let snapshots = self.turn_snapshots(thread_id, seq)?;
+            let (Some(before), Some(after)) = (snapshots.pre, snapshots.post) else {
                 return Err(OllieError::Git(format!(
                     "No complete snapshot pair for turn {seq}"
                 )));
@@ -171,14 +185,35 @@ impl OllieEngine {
         }
     }
 
-    fn turn_snapshots(
-        &self,
-        thread_id: &str,
-        seq: i64,
-    ) -> OllieResult<(Option<String>, Option<String>)> {
-        self.store
-            .snapshot_refs(thread_id, seq)?
-            .ok_or_else(|| OllieError::NotFound(format!("turn seq {seq} on {thread_id}")))
+    pub(super) fn turn_snapshots(&self, thread_id: &str, seq: i64) -> OllieResult<TurnSnapshots> {
+        let record = self
+            .store
+            .snapshot_record(thread_id, seq)?
+            .ok_or_else(|| OllieError::NotFound(format!("turn seq {seq} on {thread_id}")))?;
+        // Reconstruct only the two legal namespaces for this exact turn.
+        // Never forward an arbitrary database ref to a workspace or SSH helper.
+        let matches =
+            |edit| {
+                record.pre.as_ref().is_none_or(|r| {
+                    r == &snapshot_ref_for(thread_id, seq, SnapshotPhase::Pre, edit)
+                }) && record.post.as_ref().is_none_or(|r| {
+                    r == &snapshot_ref_for(thread_id, seq, SnapshotPhase::Post, edit)
+                })
+            };
+        let edit = if matches(None) {
+            None
+        } else if matches(Some(&record.turn_id)) {
+            Some(record.turn_id)
+        } else {
+            return Err(OllieError::Git(format!(
+                "Mismatched Git snapshot for turn {seq}"
+            )));
+        };
+        Ok(TurnSnapshots {
+            pre: record.pre,
+            post: record.post,
+            edit,
+        })
     }
 
     pub async fn revert_thread_to_turn(
@@ -208,15 +243,14 @@ impl OllieEngine {
                     .ok_or_else(|| OllieError::Git("No writing turn to restore".into()))?
             };
             let seq = writer.max(1);
-            let (before, after) = self.turn_snapshots(thread_id, seq)?;
-            let (target, phase) = if writer == 0 {
-                (before, SnapshotPhase::Pre)
+            let snapshots = self.turn_snapshots(thread_id, seq)?;
+            let target = if writer == 0 {
+                &snapshots.pre
             } else {
-                (after, SnapshotPhase::Post)
+                &snapshots.post
             };
-            let expected = snapshot_ref_name(thread_id, seq, phase);
             if let Some(ssh) = &project.ssh {
-                if target.as_deref() != Some(&expected) {
+                if target.is_none() {
                     return Err(OllieError::Git(format!(
                         "No matching snapshot for turn {turn_seq}"
                     )));
@@ -225,25 +259,26 @@ impl OllieEngine {
                     .store
                     .writer_at_or_before(thread_id, i64::MAX)?
                     .ok_or_else(|| OllieError::Git("Missing latest writing turn".into()))?;
-                let (pre, post) = self.turn_snapshots(thread_id, latest_writer)?;
-                let (current, latest_phase) = match post {
-                    Some(post) => (Some(post), SnapshotPhase::Post),
-                    None => (pre, SnapshotPhase::Pre),
-                };
-                if current != Some(snapshot_ref_name(thread_id, latest_writer, latest_phase)) {
+                let latest = self.turn_snapshots(thread_id, latest_writer)?;
+                let latest_phase = if latest.post.is_some() {
+                    SnapshotPhase::Post
+                } else if latest.pre.is_some() {
+                    SnapshotPhase::Pre
+                } else {
                     return Err(OllieError::Git(
                         "No matching snapshot for latest writer".into(),
                     ));
-                }
+                };
+                let mut ws = remote::workspace(&project, &thread);
+                snapshots.bind(&mut ws, seq);
+                latest.bind(&mut ws, latest_writer);
                 let request = Action::Revert {
                     turn_seq: writer,
                     latest_writer,
                     latest_phase,
                 };
                 lease.check()?;
-                let reply = self
-                    .remote_worktree(ssh, remote::workspace(&project, &thread), request)
-                    .await?;
+                let reply = self.remote_worktree(ssh, ws, request).await?;
                 if !matches!(reply, Reply::Reverted { turn_seq } if turn_seq == writer) {
                     return Err(invalid_reply());
                 }
@@ -258,11 +293,11 @@ impl OllieEngine {
                     || target.is_some()
                     || is_git_repo(&workspace_dir).await
                 {
-                    if target.as_deref() != Some(&expected) {
+                    let Some(expected) = target else {
                         return Err(OllieError::Git(format!(
                             "No matching snapshot for turn {turn_seq}. Files and history left unchanged."
                         )));
-                    }
+                    };
                     if thread.worktree_path.is_some() {
                         let branch = WorktreeEngine::thread_branch(thread_id);
                         if thread.worktree_branch.as_ref() != Some(&branch) {
@@ -273,7 +308,7 @@ impl OllieEngine {
                             .map_err(git_error)?;
                     }
                     lease.check()?;
-                    revert_to_snapshot(&workspace_dir, &expected)
+                    revert_to_snapshot(&workspace_dir, expected)
                         .await
                         .map_err(git_error)?;
                     invalidate_workspace_files_cache(&workspace_dir);
@@ -461,13 +496,13 @@ impl OllieEngine {
         Ok(Some(path))
     }
 
-    /// Workbench IPC takes stored identifiers only. An explicit thread can never
-    /// silently fall back to the primary checkout after a stale or invalid binding.
-    pub async fn workbench_root(
+    // The optional repository identifies a linked checkout that needs Git
+    // validation before opening a new resource.
+    fn workbench_location(
         &self,
         thread_id: Option<&str>,
         project_id: Option<&str>,
-    ) -> OllieResult<PathBuf> {
+    ) -> OllieResult<(PathBuf, Option<String>)> {
         let project_id = project_id
             .filter(|id| !id.is_empty())
             .ok_or_else(|| OllieError::InvalidInput("Select a local project".into()))?;
@@ -477,7 +512,7 @@ impl OllieEngine {
                 "Local workbench tools cannot access an SSH project".into(),
             ));
         }
-        let dir = if let Some(id) = thread_id {
+        if let Some(id) = thread_id {
             let thread = self.store.get_thread(id)?;
             if thread.project_id.as_deref() != Some(project_id) {
                 return Err(OllieError::PermissionDenied(
@@ -486,19 +521,39 @@ impl OllieEngine {
             }
             let path = bound_workspace(&project, &thread)?.ok_or_else(missing_checkout)?;
             if thread.worktree_path.is_some() {
-                let dir = isolated_path(&thread)?;
-                validate_worktree(
-                    &project.repo_root_path,
-                    dir,
-                    &WorktreeEngine::thread_branch(id),
-                )
+                isolated_path(&thread)?;
+                return Ok((path, Some(project.repo_root_path)));
+            }
+            return Ok((path, None));
+        }
+        Ok((PathBuf::from(project.repo_root_path), None))
+    }
+
+    /// Compare an existing process's launch directory with the current binding
+    /// without starting Git on keystrokes or task polls. Never use this to open
+    /// new resources, which require full checkout validation below.
+    pub fn workbench_binding(
+        &self,
+        thread_id: Option<&str>,
+        project_id: &str,
+    ) -> OllieResult<PathBuf> {
+        let (dir, _) = self.workbench_location(thread_id, Some(project_id))?;
+        Ok(dir.canonicalize()?)
+    }
+
+    /// Workbench IPC takes stored identifiers only. An explicit thread can never
+    /// silently fall back to the primary checkout after a stale or invalid binding.
+    pub async fn workbench_root(
+        &self,
+        thread_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> OllieResult<PathBuf> {
+        let (dir, repo) = self.workbench_location(thread_id, project_id)?;
+        if let (Some(repo), Some(id)) = (repo, thread_id) {
+            validate_worktree(&repo, &dir, &WorktreeEngine::thread_branch(id))
                 .await
                 .map_err(git_error)?;
-            }
-            path
-        } else {
-            PathBuf::from(&project.repo_root_path)
-        };
+        }
         let path = tokio::fs::canonicalize(dir).await?;
         if !path.is_dir() {
             return Err(OllieError::InvalidInput(

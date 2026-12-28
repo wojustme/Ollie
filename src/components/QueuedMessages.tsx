@@ -1,11 +1,13 @@
 import React, { useEffect, useRef } from "react";
 import { Compass, GripVertical, ListOrdered, Loader2, Paperclip, Pencil, Play, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { storeActions, type MessageQueue } from "../ipc/store";
+import { queueNeedsReview, storeActions, useStoreSelector, type MessageQueue, type QueueSettings } from "../ipc/store";
+import { formatModeLabel, getAgentMeta } from "../utils/agents";
 
 interface QueuedMessagesProps {
   threadId: string;
   queue: MessageQueue;
+  current: QueueSettings;
   canSteer: boolean;
   canResume: boolean;
   canEdit: boolean;
@@ -108,9 +110,18 @@ function useQueueDrag(threadId: string) {
 }
 
 export const QueuedMessages = React.memo(function QueuedMessages({
-  threadId, queue, canSteer, canResume, canEdit,
+  threadId, queue, current, canSteer, canResume, canEdit,
 }: QueuedMessagesProps) {
   const { t } = useI18n();
+  const agents = useStoreSelector((s) => s.customAgents);
+  const runningAgent = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.agentId);
+  const runningModel = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.modelId);
+  const runningMode = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.executionMode);
+  const running = canSteer && runningAgent && runningMode
+    ? { agentId: runningAgent, modelId: runningModel ?? null, executionMode: runningMode }
+    : null;
+  const first = queue.items[0];
+  const conflict = first && queue.paused && queueNeedsReview(first.settings, current);
   const startDrag = useQueueDrag(threadId);
   const editingIndex = queue.items.findIndex((item) => item.editDraft);
   const canReorder = queue.items.length > 1 && !queue.items.some((item) => item.steering);
@@ -127,7 +138,16 @@ export const QueuedMessages = React.memo(function QueuedMessages({
             {t("queueEditing", { index: editingIndex + 1 })}
           </span>
         )}
-        {queue.paused && (
+        {conflict && first ? (
+          <button
+            type="button"
+            className="btn btn-xs"
+            disabled={!canResume || editingIndex >= 0}
+            onClick={() => storeActions.applyCurrentQueueSettings(threadId, first.id)}
+          >
+            {t("queueApplySettings")}
+          </button>
+        ) : queue.paused && (
           <button
             type="button"
             className="btn btn-xs"
@@ -139,14 +159,22 @@ export const QueuedMessages = React.memo(function QueuedMessages({
           </button>
         )}
       </div>
+      {conflict && (
+        <div className="compose-queue-warning" role="status">{t("queueSettingsChanged")}</div>
+      )}
       <ol>
-        {queue.items.map(({ id, input, editDraft, steering }, index) => {
+        {queue.items.map(({ id, input, settings, editDraft, steering }, index) => {
           const files = input.attachments ?? [];
           const names = files.map((file) => file.name).join(", ");
           const preview = input.prompt.trim() || names;
           const position = { index: index + 1 };
           const editLabel = t("queueEdit", position);
           const removeLabel = t("queueRemove", position);
+          const canSteerItem = running && !queueNeedsReview(running, settings);
+          const agent = getAgentMeta(settings.agentId, agents).name;
+          const mode = formatModeLabel(settings.executionMode, t);
+          const details = [agent, settings.modelId ?? t("modelDefault"), mode,
+            input.autoReview && t("reviewOnce")].filter(Boolean).join(" · ");
           return (
             <li key={id} data-queue-id={id} aria-current={editDraft ? "true" : undefined}>
               <button
@@ -161,6 +189,10 @@ export const QueuedMessages = React.memo(function QueuedMessages({
               </button>
               <span className="compose-queue-index">{index + 1}</span>
               <bdi title={preview}>{preview}</bdi>
+              <span className="compose-queue-config" title={details} aria-label={details}>
+                <span>{agent}{settings.modelId && " · " + settings.modelId}</span>
+                <span>{mode}{input.autoReview && " · " + t("reviewOnce")}</span>
+              </span>
               {files.length > 0 && (
                 <span className="compose-queue-files" title={names}>
                   <Paperclip size={12} />{files.length}
@@ -171,8 +203,8 @@ export const QueuedMessages = React.memo(function QueuedMessages({
                   type="button"
                   className="icon-btn compose-queue-steer"
                   aria-label={t("queueSteer", position)}
-                  title={t(files.length ? "steerTextOnly" : canSteer ? "steer" : "queueSteerUnavailable")}
-                  disabled={!!editDraft || !canSteer || !!files.length || !input.prompt.trim()}
+                  title={t(files.length ? "steerTextOnly" : canSteerItem ? "steer" : "queueSteerUnavailable")}
+                  disabled={!!editDraft || !canSteerItem || !!files.length || !input.prompt.trim()}
                   onClick={() => void storeActions.steerQueuedMessage(threadId, id)}
                 >
                   {steering ? <Loader2 size={14} className="spin" /> : <Compass size={14} />}

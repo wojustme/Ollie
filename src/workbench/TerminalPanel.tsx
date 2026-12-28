@@ -6,12 +6,11 @@ import { Copy, MessageSquarePlus, Plus, SquareTerminal, X } from "lucide-react";
 import { useI18n } from "../i18n";
 import { isTauriRuntime } from "../ipc/commands";
 import { pushToast } from "../ipc/store";
-import type { Scope } from "./model";
+import { activeTerminal, type Scope, type TerminalTab as Tab } from "./model";
 import "@xterm/xterm/css/xterm.css";
 import "./terminal.css";
 
-type Props = Scope & { onInsert: (text: string) => void };
-type Tab = { id: string; shell: string; cwd: string; exitCode: number | null };
+type Props = Scope & { onInsert: (text: string) => void; unavailable?: boolean; children?: React.ReactNode };
 type Output = { data: string; cursor: number; truncated: boolean; exitCode: number | null };
 
 // Only the session id and output offset are retained in the UI. Native PTYs
@@ -24,7 +23,7 @@ const scopeKey = (scope: Scope) => JSON.stringify([scope.projectId, scope.thread
 // A browser preview never opens a shell or evaluates commands.
 const previews = new Map<string, Tab[]>();
 function createPreview(key: string): Tab {
-  const tab = { id: crypto.randomUUID(), shell: "demo", cwd: "~/preview", exitCode: null };
+  const tab = { id: crypto.randomUUID(), shell: "demo", cwd: "~/preview", exitCode: null, stale: false };
   previews.set(key, [...(previews.get(key) ?? []), tab]);
   return tab;
 }
@@ -209,7 +208,7 @@ function Screen({ projectId, threadId, tab, onInsert, onExit }: Props & {
   </>;
 }
 
-function ScopedTerminals({ projectId, threadId, onInsert }: Props) {
+function ScopedTerminals({ projectId, threadId, onInsert, unavailable, children }: Props) {
   const zh = useI18n().locale === "zh-CN";
   const native = isTauriRuntime();
   const key = scopeKey({ projectId, threadId });
@@ -218,7 +217,7 @@ function ScopedTerminals({ projectId, threadId, onInsert }: Props) {
   const [confirm, setConfirm] = useState<Tab | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
-  const active = tabs.find((tab) => tab.id === current) ?? tabs.at(-1);
+  const active = unavailable ? undefined : activeTerminal(tabs, current);
   const nav = useRef<HTMLDivElement>(null);
   const add = zh ? "新建终端" : "New terminal";
   const close = zh ? "关闭终端" : "Close terminal";
@@ -272,7 +271,7 @@ function ScopedTerminals({ projectId, threadId, onInsert }: Props) {
       if (!native) previews.set(key, next);
       rendered.delete(tab.id);
       if (active?.id === tab.id) {
-        const item = next.at(-1);
+        const item = activeTerminal(next);
         if (item) choose(item.id);
         else selected.delete(key);
       }
@@ -285,9 +284,12 @@ function ScopedTerminals({ projectId, threadId, onInsert }: Props) {
     {!!tabs.length && <div className="wb-pty-bar">
       <div className="wb-pty-tabs" ref={nav}>
         {tabs.map((tab, i) => <div className="wb-pty-tab" key={tab.id} data-active={tab.id === active?.id}>
-          <button type="button" disabled={busy} aria-pressed={tab.id === active?.id}
+          <button type="button" disabled={busy || tab.stale || unavailable} aria-pressed={tab.id === active?.id}
             onClick={() => choose(tab.id)} title={tab.cwd}>
             <SquareTerminal size={14} />{tab.shell} {i + 1}
+            {(tab.stale || unavailable) && <span className="wb-pty-stale">
+              {zh ? "原目录" : "Previous workspace"} · <bdi dir="ltr">{tab.cwd}</bdi>
+            </span>}
             {tab.exitCode !== null && <span>{zh ? "已退出" : "Exited"}</span>}
           </button>
           <button type="button" className="icon-btn" title={close} aria-label={close + " " + (i + 1)}
@@ -297,10 +299,11 @@ function ScopedTerminals({ projectId, threadId, onInsert }: Props) {
         </div>)}
       </div>
       <button type="button" className="icon-btn" aria-label={add} title={add}
-        onClick={() => void open()} disabled={busy}><Plus size={16} /></button>
+        onClick={() => void open()} disabled={busy || unavailable}><Plus size={16} /></button>
     </div>}
     {confirm && <div className="wb-pty-confirm" role="alert">
-      <span>{zh ? "关闭终端会结束此会话，运行中的任务可能会中断。" : "Closing ends this shell and may interrupt running tasks."}</span>
+      <span>{zh ? "关闭终端会结束此会话，运行中的任务可能会中断。" : "Closing ends this shell and may interrupt running tasks."}
+        {" "}<bdi dir="ltr">{confirm.cwd}</bdi></span>
       <button type="button" className="btn btn-sm" disabled={busy}
         onClick={() => setConfirm(null)}>{zh ? "取消" : "Cancel"}</button>
       <button type="button" className="btn btn-danger btn-sm" disabled={busy}
@@ -309,7 +312,7 @@ function ScopedTerminals({ projectId, threadId, onInsert }: Props) {
     {error && <div role="alert" className="wb-pty-error">{error}</div>}
     {active ? <Screen {...{ projectId, threadId, onInsert }} tab={active} key={active.id}
       onExit={(exitCode) => setTabs((prev) => prev.map((t) => t.id === active.id ? { ...t, exitCode } : t))} />
-      : <div className="wb-pty-empty">
+      : unavailable ? children : <div className="wb-pty-empty">
           <SquareTerminal size={29} strokeWidth={1.5} />
           <span>{!native ? (zh ? "浏览器预览使用模拟终端，不执行命令。" : "Browser preview uses a simulated terminal. Commands are disabled.")
             : (zh ? "在当前工作目录中启动本地 Shell" : "Start a local shell in this workspace")}</span>

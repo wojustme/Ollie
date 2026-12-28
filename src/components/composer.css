@@ -201,6 +201,28 @@
 }
 .compose-queue-index { min-width: 14px; text-align: center; }
 .compose-queue-files { gap: 3px; }
+.compose-queue-warning {
+  color: var(--status-warn);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.compose-queue-config {
+  display: flex;
+  max-width: 45%;
+  gap: 5px;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.compose-queue-config span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.compose-queue-config span:last-child {
+  flex-shrink: 0;
+  max-width: 100%;
+  color: var(--ink-secondary);
+}
 .compose-queue bdi {
   flex: 1;
   overflow: hidden;

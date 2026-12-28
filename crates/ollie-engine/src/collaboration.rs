@@ -5,7 +5,6 @@ use crate::scheduler::Lease;
 use crate::session_manager::{bounded, choose_account};
 use crate::turns::TurnRole;
 use ollie_core::ContextExecutionMode;
-use ollie_workspace::snapshot_ref_name;
 
 pub(super) fn peer(agent: &str) -> OllieResult<&'static str> {
     match agent {
@@ -91,9 +90,8 @@ impl OllieEngine {
         let thread_id = &source.thread_id;
         let patch = match (&source.pre_snapshot_ref, &source.post_snapshot_ref) {
             (Some(pre), Some(post)) => {
-                if pre != &snapshot_ref_name(thread_id, source.seq, SnapshotPhase::Pre)
-                    || post != &snapshot_ref_name(thread_id, source.seq, SnapshotPhase::Post)
-                {
+                let snapshots = self.turn_snapshots(thread_id, source.seq)?;
+                if snapshots.pre.as_ref() != Some(pre) || snapshots.post.as_ref() != Some(post) {
                     return Err(OllieError::Git(
                         "Review snapshot does not belong to the selected turn".into(),
                     ));

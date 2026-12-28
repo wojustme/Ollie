@@ -129,6 +129,17 @@ pub(crate) fn sync_background(window: &Window, theme: Theme) {
 
 impl HostBridge for TauriHostBridge {
     fn emit_event(&self, event: &EngineEvent) {
+        if matches!(
+            event,
+            EngineEvent::ProjectUpdated { .. } | EngineEvent::ThreadUpdated { .. }
+        ) {
+            if let Some(state) = self
+                .app_handle
+                .try_state::<crate::commands::terminal::TerminalState>()
+            {
+                state.invalidate_bindings();
+            }
+        }
         if let EngineEvent::SettingsUpdated { settings } = event {
             #[cfg(target_os = "macos")]
             self.sync_theme(&settings.theme);

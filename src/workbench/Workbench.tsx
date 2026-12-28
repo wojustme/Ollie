@@ -4,8 +4,8 @@ import { useI18n } from "../i18n";
 import { isTauriRuntime } from "../ipc/commands";
 import { pushToast, storeActions, useStoreSelector, type WorkbenchTool } from "../ipc/store";
 import type { Scope } from "./model";
-import { active } from "./model";
-import { useTasks } from "./tasks";
+import { active, kindLabel } from "./model";
+import { stopTask, useTasks } from "./tasks";
 import { TasksPanel } from "./TasksPanel";
 import "./workbench.css";
 
@@ -19,7 +19,7 @@ const tools = [
 ] as const;
 
 function Workspace({ scope, draftId, path, branch, selectProject }: {
-  scope: Scope; draftId: string; path: string; branch?: string | null;
+  scope: Scope; draftId: string; path: string | null; branch?: string | null;
   selectProject?: (value: boolean) => void;
 }) {
   const { locale, t } = useI18n();
@@ -35,11 +35,19 @@ function Workspace({ scope, draftId, path, branch, selectProject }: {
     storeActions.insertFromWorkbench(draftId, origin + text);
   };
   const copy = async () => {
+    if (!path) return;
     try {
       await navigator.clipboard.writeText(path);
       pushToast(zh ? "已复制目录路径" : "Path copied", "info");
     } catch (e) { pushToast(String(e), "error"); }
   };
+  const waiting = <div className="wb-empty">
+    <FolderGit2 size={28}/>
+    {zh ? "当前会话的独立工作树尚未就绪。" : "This conversation’s worktree is not ready."}
+    <button className="btn btn-sm" onClick={() => selectProject?.(true)}>
+      {zh ? "打开项目目录" : "Open project folder"}
+    </button>
+  </div>;
   return (
     <div className="wb">
       <div className="wb-bar">
@@ -56,10 +64,22 @@ function Workspace({ scope, draftId, path, branch, selectProject }: {
           <ArrowLeft size={14} />{zh ? "返回对话" : "Back to chat"}
         </button>
       </div>
+      {!!history.staleTasks.length && <div className="wb-stale-tasks">
+        {history.staleTasks.map((task) => (
+          <div className="wb-flex" key={task.taskId}>
+            <span>{zh ? "原目录" : "Previous workspace"} · {kindLabel(task.kind, zh)}</span>
+            <bdi className="mono" dir="ltr" title={task.cwd}>{task.cwd}</bdi>
+            <button className="btn btn-xs" disabled={task.status === "stopping"} title={task.command}
+              onClick={() => void stopTask(scope, task.taskId).catch((e) => pushToast(String(e), "error"))}>
+              {zh ? "停止" : "Stop"}
+            </button>
+          </div>
+        ))}
+      </div>}
       <div className="wb-panel">
         <Suspense fallback={<div className="wb-empty">{zh ? "正在加载…" : "Loading…"}</div>}>
-          {tool === "files" ? <Files {...scope} onInsert={onInsert} /> :
-            tool === "terminal" ? <Terminal {...scope} onInsert={onInsert} /> :
+          {tool === "terminal" ? <Terminal {...scope} onInsert={onInsert} unavailable={!path}>{waiting}</Terminal> :
+            !path ? waiting : tool === "files" ? <Files {...scope} onInsert={onInsert} /> :
               <TasksPanel key={tool} scope={scope} path={path} services={tool === "services"}
                 history={history} onInsert={onInsert} />}
         </Suspense>
@@ -75,8 +95,10 @@ function Workspace({ scope, draftId, path, branch, selectProject }: {
         )}
         {branch ? <strong title={branch}>{branch}</strong> :
           !selectProject && <strong>{zh ? "项目目录" : "Project folder"}</strong>}
-        <bdi className="mono" title={path} dir="ltr">{path}</bdi>
-        <button className="icon-btn" onClick={() => void copy()} title={zh ? "复制目录路径" : "Copy path"}><Copy size={13}/></button>
+        {path && <>
+          <bdi className="mono" title={path} dir="ltr">{path}</bdi>
+          <button className="icon-btn" onClick={() => void copy()} title={zh ? "复制目录路径" : "Copy path"}><Copy size={13}/></button>
+        </>}
         {!isTauriRuntime() && <span className="wb-demo">{zh ? "模拟预览 · 不执行本机命令" : "Preview · No local execution"}</span>}
       </footer>
     </div>
@@ -97,20 +119,17 @@ export default function Workbench() {
     [projectId, threadId, useProject]);
   const waiting = !useProject && thread && !thread.worktreePath && (thread.worktreeBranch ||
     (project?.isGitRepo && project.worktreePolicy === "isolated_worktree"));
-  if (!scope || !project || project.ssh || !draftId || waiting) {
+  if (!scope || !project || project.ssh || !draftId) {
     return (
       <div className="wb-empty">
         <FolderGit2 size={28}/>
-        {waiting ? (zh ? "当前会话的独立工作树尚未就绪。" : "This conversation’s worktree is not ready.") :
-          (zh ? "请先选择本地项目。" : "Select a local project first.")}
-        {waiting && project && !project.ssh && <button className="btn btn-sm" onClick={() => setUseProject(true)}>
-          {zh ? "打开项目目录" : "Open project folder"}
-        </button>}
+        {zh ? "请先选择本地项目。" : "Select a local project first."}
         <button className="btn btn-sm" onClick={() => storeActions.setActiveTab("chat")}>{zh ? "返回对话" : "Back to chat"}</button>
       </div>
     );
   }
-  return <Workspace key={JSON.stringify([draftId, scope.threadId, projectId])} scope={scope} draftId={draftId}
-    path={!useProject && thread?.worktreePath || project.repoRootPath} branch={useProject ? null : thread?.worktreeBranch}
+  const path = waiting ? null : (!useProject && thread?.worktreePath || project.repoRootPath);
+  return <Workspace key={JSON.stringify([draftId, scope.threadId, projectId, path])} scope={scope} draftId={draftId}
+    path={path} branch={useProject ? null : thread?.worktreeBranch}
     selectProject={threadId ? setUseProject : undefined} />;
 }

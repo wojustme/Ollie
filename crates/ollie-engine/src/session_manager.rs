@@ -33,6 +33,7 @@ impl SessionPlan {
         agent: &str,
         workspace: &Path,
         turn_id: &str,
+        edit_from: Option<i64>,
     ) -> OllieResult<Self> {
         let ssh = project.and_then(|p| p.ssh.as_ref());
         let root = if let Some(ssh) = ssh {
@@ -47,9 +48,14 @@ impl SessionPlan {
         } else {
             0
         };
-        let previous = store
-            .session_cursor(&thread.thread_id, Some(agent), gap_limit)?
-            .filter(|(b, _)| b.workspace_root == root && b.instructions == instructions);
+        // A replacement must never resume a CLI session containing its discarded suffix.
+        let previous = if edit_from.is_some() {
+            None
+        } else {
+            store
+                .session_cursor(&thread.thread_id, Some(agent), gap_limit)?
+                .filter(|(b, _)| b.workspace_root == root && b.instructions == instructions)
+        };
         let account = if ssh.is_some() {
             None
         } else {
@@ -57,7 +63,7 @@ impl SessionPlan {
         };
         let account_id = account.as_ref().map(|a| a.account_id.clone());
         let previous = previous.filter(|(b, _)| b.account_id == account_id);
-        let handoff = store.handoff_from_agent(&thread.thread_id, agent)?;
+        let handoff = store.handoff_before(&thread.thread_id, agent, edit_from)?;
         let (native_id, context) = if let Some((binding, gap)) = previous {
             let mut blocks = Vec::new();
             if gap > 0 {
@@ -78,7 +84,10 @@ impl SessionPlan {
             }
             (Some(binding.session_id), blocks)
         } else {
-            (None, replay(store, thread, instructions.clone(), None)?)
+            (
+                None,
+                replay(store, thread, instructions.clone(), edit_from)?,
+            )
         };
         Ok(Self {
             handoff,
@@ -246,7 +255,7 @@ pub(super) fn replay(
             summary_markdown: summary,
             created_at: now_rfc3339(),
         };
-        if through > after {
+        if through > after && before.is_none() {
             store.save_checkpoint(&cp)?;
         }
         checkpoint = Some(cp);

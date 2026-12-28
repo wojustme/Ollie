@@ -54,8 +54,10 @@ use ollie_core::{
     UpdateProjectInput, UpdateThreadInput, WorktreeDiffResponse,
 };
 use ollie_storage::{OllieStore, ThreadRuntimeUpdate};
+#[cfg(test)]
+use ollie_workspace::capture_snapshot;
 use ollie_workspace::{
-    capture_snapshot, delete_thread_snapshots, detect_default_branch, is_git_repo,
+    delete_thread_snapshots, detect_default_branch, is_git_repo,
     land_worktree as ws_land_worktree, revert_to_snapshot, SnapshotPhase, WorktreeEngine,
 };
 use parking_lot::Mutex;
@@ -210,45 +212,10 @@ impl OllieEngine {
     }
 
     /// Cleanly reset any threads/approvals/questions left mid-flight from a prior crash.
-    pub fn recover_interrupted_state(&self) {
-        let pending = self
-            .store
-            .pending_ssh_turns()
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<HashMap<_, _>>();
-        if let Ok(threads) = self.store.list_threads(None, true) {
-            for thread in threads {
-                if matches!(
-                    thread.status,
-                    ThreadStatus::Running
-                        | ThreadStatus::AwaitingApproval
-                        | ThreadStatus::AwaitingQuestion
-                ) {
-                    let status = if let Some(id) = pending.get(&thread.thread_id) {
-                        if let Ok(mut turn) = self.store.get_turn(id) {
-                            turn.status = TurnStatus::Failed;
-                            turn.error_message = Some(remote::UNCONFIRMED.into());
-                            let _ = self.store.update_turn(&turn);
-                        }
-                        ThreadStatus::Error
-                    } else {
-                        let _ = self.store.mark_interrupted(&thread.thread_id);
-                        ThreadStatus::Idle
-                    };
-                    let _ = self.store.expire_pending_for_thread(&thread.thread_id);
-                    let _ = self.store.cancel_pending_for_thread(&thread.thread_id);
-                    let _ = self.store.update_thread_runtime_state(
-                        &thread.thread_id,
-                        ThreadRuntimeUpdate {
-                            status: Some(status),
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-        }
+    pub fn recover_interrupted_state(&self) -> OllieResult<()> {
+        self.store.recover_interrupted_state(remote::UNCONFIRMED)?;
         self.refresh_tray();
+        Ok(())
     }
 
     pub fn emit(&self, event: EngineEvent) {

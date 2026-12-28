@@ -1,8 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  checkLabel, cleanLog, decodeCommands, failedCases, latestChecks, suggestCommands, taskExcerpt, testCounts,
+  activeTerminal, checkLabel, cleanLog, decodeCommands, failedCases, latestChecks, suggestCommands, taskExcerpt, testCounts,
 } from "./model.ts";
+
+test("terminal selection never restores an old checkout, even as the last fallback", () => {
+  const old = { id: "old", cwd: "/project", stale: true };
+  const first = { id: "first", cwd: "/worktree", stale: false };
+  const next = { ...first, id: "next" };
+  assert.equal(activeTerminal([old], old.id), undefined);
+  assert.equal(activeTerminal([first, old], old.id), first);
+  assert.equal(activeTerminal([first, next, old]), next);
+  assert.equal(activeTerminal([first, next, old], first.id), first);
+  assert.equal(activeTerminal([old], first.id), undefined);
+});
 
 test("command detection uses known script names and package managers only", () => {
   const scripts = { dev: "outside content", typecheck: "custom", "test:unit": "test", "build && other": "other" };

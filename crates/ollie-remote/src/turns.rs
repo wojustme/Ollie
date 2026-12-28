@@ -7,7 +7,7 @@ use ollie_agents::{
 };
 use ollie_core::{AgentExecutionMode, ApprovalDecision};
 use ollie_remote::{read_frame, Control, Finished, Response, Run, Status, MAX_FRAME_BYTES};
-use ollie_workspace::{capture_snapshot, SnapshotPhase};
+use ollie_workspace::{snapshot::capture_snapshot_for, SnapshotPhase};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -201,7 +201,7 @@ async fn drive(
     result
 }
 
-fn marker(turn_id: &str) -> Result<PathBuf> {
+pub(crate) fn marker(turn_id: &str) -> Result<PathBuf> {
     workspace::valid_id(turn_id)?;
     let path = workspace::private_dir("remote/turns")?.join(format!("{turn_id}.json"));
     if path.is_symlink() {
@@ -286,6 +286,14 @@ pub async fn execute(
     }
     let _lease = workspace::lock_workspace(&run.workspace)?;
     let thread_id = &run.workspace.thread_id;
+    let edit = run
+        .workspace
+        .snapshot_edits
+        .get(&run.seq)
+        .map(String::as_str);
+    if edit.is_some_and(|id| id != run.turn_id) {
+        return Err("Snapshot version does not belong to this turn".into());
+    }
     let attachments = uploads.take_files(&run.attachments)?;
     workspace::check_seq(run.seq)?;
     if run.mcp_servers.len() > 32 || run.mcp_servers.iter().any(|s| !s.portable()) {
@@ -311,7 +319,7 @@ pub async fn execute(
     } else {
         timeout(GIT_TIMEOUT, async {
             let root = workspace::bound(&run.workspace).await?;
-            workspace::check_pre(&root, thread_id, run.seq).await?;
+            workspace::check_pre(&root, &run.workspace, run.seq).await?;
             Result::Ok(root)
         })
         .await??
@@ -344,7 +352,7 @@ pub async fn execute(
     } else {
         timeout(GIT_TIMEOUT, async {
             let dir = workspace::bound(&run.workspace).await.ok()?;
-            capture_snapshot(dir, thread_id, run.seq, SnapshotPhase::Post)
+            capture_snapshot_for(dir, thread_id, run.seq, SnapshotPhase::Post, edit)
                 .await
                 .ok()
                 .flatten()

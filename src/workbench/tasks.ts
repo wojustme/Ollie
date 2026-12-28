@@ -40,7 +40,7 @@ export async function startTask(scope: Scope, kind: TaskKind, command: string, c
     const tasks = preview(scope);
     const task: WorkbenchTask = {
       taskId: "example-" + ++counter, kind, command, cwd, status: "running", exitCode: null,
-      startedAt: Date.now(), finishedAt: null, log: "[Preview]\n", truncated: false, ports: [], revision: "WORKTREE",
+      startedAt: Date.now(), finishedAt: null, log: "[Preview]\n", truncated: false, ports: [], revision: "WORKTREE", stale: false,
     };
     tasks.unshift(task);
     setTimeout(() => {
@@ -110,5 +110,9 @@ export function useTasks({ projectId, threadId }: Scope, includeLogs: boolean) {
       window.removeEventListener("focus", reload);
     };
   }, [projectId, threadId, includeLogs, nonce, reload]);
-  return { tasks, error, reload, loaded };
+  return {
+    tasks: tasks.filter((task) => !task.stale),
+    staleTasks: tasks.filter((task) => task.stale && active(task)),
+    error, reload, loaded,
+  };
 }

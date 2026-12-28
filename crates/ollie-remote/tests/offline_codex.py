@@ -104,7 +104,7 @@ enabled = false
     cmd = ["/usr/bin/sandbox-exec", "-p", profile, str(helper), "stdio"]
 
     def send(proc, message):
-        proc.stdin.write(json.dumps({"version": 2, "message": message}).encode() + b"\n")
+        proc.stdin.write(json.dumps({"version": 3, "message": message}).encode() + b"\n")
 
     def read(proc):
         if not select.select([proc.stdout], [], [], 30)[0]:

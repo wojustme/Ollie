@@ -1713,7 +1713,7 @@ export const previewBackend = {
     if (input.pinned !== undefined) thread.pinned = input.pinned;
     if (input.archived !== undefined) {
       thread.archived = input.archived;
-      thread.status = input.archived ? "archived" : "idle";
+      if (thread.status === "archived") thread.status = "idle";
     }
     thread.updatedAt = nowIso();
     emit({ type: "thread_updated", thread: clone(thread) });

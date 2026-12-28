@@ -40,9 +40,23 @@ impl SnapshotPhase {
 
 /// Build the canonical hidden Git reference name for a thread turn snapshot.
 pub fn snapshot_ref_name(thread_id: &str, turn_seq: i64, phase: SnapshotPhase) -> String {
+    snapshot_ref_for(thread_id, turn_seq, phase, None)
+}
+
+/// Replacements reuse the visible sequence number but own a distinct pair of
+/// refs. A cancelled preparation must never change a live turn's diff.
+pub fn snapshot_ref_for(
+    thread_id: &str,
+    turn_seq: i64,
+    phase: SnapshotPhase,
+    edit: Option<&str>,
+) -> String {
     let tid = safe_slug(thread_id, 48, "thread");
+    let version = edit
+        .map(|id| format!("edits/{}/", safe_slug(id, 48, "turn")))
+        .unwrap_or_default();
     format!(
-        "refs/ollie/threads/{tid}/turns/{turn_seq}/{}",
+        "refs/ollie/threads/{tid}/turns/{turn_seq}/{version}{}",
         phase.as_str()
     )
 }
@@ -62,6 +76,16 @@ pub async fn capture_snapshot(
     turn_seq: i64,
     phase: SnapshotPhase,
 ) -> WorkspaceResult<Option<String>> {
+    capture_snapshot_for(workspace_dir, thread_id, turn_seq, phase, None).await
+}
+
+pub async fn capture_snapshot_for(
+    workspace_dir: impl AsRef<Path>,
+    thread_id: &str,
+    turn_seq: i64,
+    phase: SnapshotPhase,
+    edit: Option<&str>,
+) -> WorkspaceResult<Option<String>> {
     let workspace_dir = workspace_dir.as_ref();
     let Some(info) = probe_worktree(workspace_dir, false).await? else {
         return Ok(None);
@@ -69,7 +93,7 @@ pub async fn capture_snapshot(
 
     let index = SnapshotIndex::acquire_in_git_dir(workspace_dir, &info.git_dir).await?;
     let tree_sha = index.write_tree().await?;
-    let ref_name = snapshot_ref_name(thread_id, turn_seq, phase);
+    let ref_name = snapshot_ref_for(thread_id, turn_seq, phase, edit);
     let message = format!(
         "ollie snapshot thread={thread_id} turn={turn_seq} phase={}",
         phase.as_str()
@@ -82,12 +106,36 @@ pub async fn capture_snapshot(
         &message,
     )
     .await?;
-    run_git(
-        workspace_dir,
-        &["update-ref", "--no-deref", &ref_name, &commit_sha],
+    let mut args = vec!["update-ref", "--no-deref", &ref_name, &commit_sha];
+    if edit.is_some() {
+        // Empty expected old value requests create-only semantics.
+        args.push("");
+    }
+    run_git(workspace_dir, &args).await?;
+    Ok(Some(ref_name))
+}
+
+/// Called only for a fresh edit ID whose database transaction did not publish
+/// it. Check for a post snapshot in the same Git transaction as the deletion.
+pub async fn discard_edit_pre(
+    root: &Path,
+    thread_id: &str,
+    seq: i64,
+    edit: &str,
+) -> WorkspaceResult<()> {
+    let pre = snapshot_ref_for(thread_id, seq, SnapshotPhase::Pre, Some(edit));
+    let post = snapshot_ref_for(thread_id, seq, SnapshotPhase::Post, Some(edit));
+    let commands = format!("verify {post}\ndelete {pre}\n");
+    run_git_with_options(
+        Some(root),
+        &["update-ref", "--no-deref", "--stdin"],
+        GitRunOptions {
+            stdin_bytes: Some(commands.as_bytes()),
+            ..GitRunOptions::default()
+        },
     )
     .await?;
-    Ok(Some(ref_name))
+    Ok(())
 }
 
 pub(crate) async fn commit_tree_with_parent(
@@ -317,6 +365,18 @@ pub async fn fork_snapshot_worktree(
     child: &str,
     seq: i64,
 ) -> WorkspaceResult<crate::PreparedWorkspace> {
+    fork_snapshot_worktree_for(root, worktrees_dir, project_id, parent, child, seq, None).await
+}
+
+pub async fn fork_snapshot_worktree_for(
+    root: &Path,
+    worktrees_dir: &Path,
+    project_id: &str,
+    parent: &str,
+    child: &str,
+    seq: i64,
+    edit: Option<&str>,
+) -> WorkspaceResult<crate::PreparedWorkspace> {
     use crate::{current_head_sha, validate_worktree, WorktreeEngine};
 
     let branch = WorktreeEngine::thread_branch(child);
@@ -325,8 +385,8 @@ pub async fn fork_snapshot_worktree(
             "Invalid or existing fork target".into(),
         ));
     }
-    let pre = snapshot_ref_name(parent, seq, SnapshotPhase::Pre);
-    let post = snapshot_ref_name(parent, seq, SnapshotPhase::Post);
+    let pre = snapshot_ref_for(parent, seq, SnapshotPhase::Pre, edit);
+    let post = snapshot_ref_for(parent, seq, SnapshotPhase::Post, edit);
     let resolve = |rev: String| async move {
         run_git(root, &["rev-parse", "--verify", &rev])
             .await

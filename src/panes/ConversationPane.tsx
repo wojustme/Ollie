@@ -1365,9 +1365,10 @@ export const ConversationPane: React.FC = () => {
   const pendingApprovals = useStoreSelector((s) => s.pendingApprovals);
   const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
   const scrollToTurnSeq = useStoreSelector((s) => s.scrollToTurnSeq);
-  const preparing = useStoreSelector((s) =>
-    s.activeThreadId ? s.preparingThreads[s.activeThreadId] : undefined
-  );
+  const preparing = useStoreSelector((s) => {
+    const id = s.activeThreadId ?? s.draftThread?.draftKey;
+    return id ? s.preparingThreads[id] : undefined;
+  });
   const forking = useStoreSelector((s) => !!s.activeThreadId && !!s.forkingThreads[s.activeThreadId]);
   const editingQueue = useStoreSelector((s) =>
     !!s.activeThreadId && !!s.messageQueues[s.activeThreadId]?.items.some((item) => item.editDraft)
@@ -1693,6 +1694,16 @@ export const ConversationPane: React.FC = () => {
           </div>
         </div>
 
+        {preparing && (
+          <div className="conversation-column">
+            <div className="turn-working-indicator">
+              <span className="turn-working-label" role="status">
+                <Loader2 size={14} className="spin" />{t("preparingTurn")}
+              </span>
+              <StopTurnButton threadId={virtualDraftThread.threadId} />
+            </div>
+          </div>
+        )}
         <Composer
           key={virtualDraftThread.threadId}
           thread={virtualDraftThread}

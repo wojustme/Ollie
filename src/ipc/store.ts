@@ -113,9 +113,16 @@ export interface ToastItem {
   action?: ToastAction;
 }
 
+export interface QueueSettings {
+  agentId: string;
+  modelId: string | null;
+  executionMode: AgentExecutionMode;
+}
+
 interface QueuedMessage {
   id: number;
   input: SendMessageInput;
+  settings: QueueSettings;
   editDraft?: ReturnType<typeof composerDrafts.forThread>;
   steering?: boolean;
 }
@@ -550,6 +557,7 @@ function forgetProjectDraft(projectId: string) {
   try { saveDraftComputerScope(key); } catch { /* Retain restriction if storage is unavailable. */ }
   draftConfigsByKey.delete(key);
   draftUserModifiedKeys.delete(key);
+  if (state.messageQueues[key]) setMessageQueue(key, [], false);
   composerDrafts.discard(key);
   setState((prev) => {
     const clearDraft = prev.draftThread?.projectId === projectId;
@@ -1232,6 +1240,29 @@ function requestPage(threadId: string, beforeSeq: number | null, force = false, 
 }
 
 let nextMessageId = 0;
+// A local preparation can be stopped before the native scheduler knows
+// about it. Key by job identity so a late stop never poisons the next send.
+const localPreparations = new WeakMap<PendingTurn, "waiting" | "cancelled">();
+
+function queueSettings(thread: ThreadRecord | DraftThread, input?: SendMessageInput): QueueSettings {
+  const project = state.projects.find((p) => p.projectId === thread.projectId);
+  const agentId = input?.agentId ?? thread.activeAgentId;
+  return {
+    agentId,
+    modelId: input?.modelId !== undefined ? input.modelId :
+      agentId === thread.activeAgentId ? thread.activeModelId : null,
+    executionMode: clampExecutionMode(input?.executionMode ?? thread.executionMode, project?.maxExecutionMode),
+  };
+}
+
+export function queueNeedsReview(saved: QueueSettings, current: QueueSettings) {
+  return saved.agentId !== current.agentId || saved.modelId !== current.modelId ||
+    clampExecutionMode(saved.executionMode, current.executionMode) !== saved.executionMode;
+}
+
+function queuedMessage(thread: ThreadRecord | DraftThread, input: SendMessageInput): QueuedMessage {
+  return { id: ++nextMessageId, input, settings: queueSettings(thread, input) };
+}
 
 export function currentComposerDraft(threadId: string) {
   return state.messageQueues[threadId]?.items.find((item) => item.editDraft)?.editDraft
@@ -1269,13 +1300,13 @@ function scheduleNextMessage(threadId: string) {
     const queue = state.messageQueues[threadId];
     if (!queue || queue.paused || queueDrags.has(threadId) ||
         state.preparingThreads[threadId] || state.forkingThreads[threadId]) return;
-    const last = state.turnsByThread[threadId]?.at(-1);
-    if (last?.status === "running" || last?.status === "pending") return;
+    const current = state.threads.find((th) => th.threadId === threadId);
+    if (!current || isThreadRunning(current, state.turnsByThread[threadId]?.at(-1))) return;
     const [head, ...rest] = queue.items;
     // Never send a half-edited message or race an outstanding steer acknowledgement.
     if (!head || head.editDraft || queue.items.some((item) => item.steering)) return;
     setMessageQueue(threadId, rest, false);
-    const sent = await storeActions.sendMessage(head.input);
+    const sent = await storeActions.sendMessage(head.input, head.settings);
     if (!sent && state.threads.some((th) => th.threadId === threadId)) {
       // Preserve follow-ups added while the native scheduler was preparing this turn.
       setMessageQueue(threadId, [head, ...(state.messageQueues[threadId]?.items ?? [])], true);
@@ -1286,9 +1317,11 @@ function scheduleNextMessage(threadId: string) {
 async function submitTurn(
   threadId: string,
   job: PendingTurn,
-  invoke: () => Promise<TurnRecord>
+  invoke: () => Promise<TurnRecord> | undefined
 ): Promise<boolean> {
   if (state.preparingThreads[threadId] || state.forkingThreads[threadId]) return false;
+  if (localPreparations.get(job) === "cancelled") return false;
+  localPreparations.set(job, "waiting");
   setState((prev) => ({
     ...prev,
     preparingThreads: { ...prev.preparingThreads, [threadId]: job },
@@ -1297,8 +1330,10 @@ async function submitTurn(
   try {
     const settings = threadUpdates.pending(threadId);
     if (settings && !(await settings)) return false;
+    if (localPreparations.get(job) === "cancelled" || state.preparingThreads[threadId] !== job) return false;
+    localPreparations.delete(job);
     started = await invoke();
-    return true;
+    return !!started;
   } catch (err) {
     if (!/cancelled/i.test(errorMessage(err))) {
       const t = createTranslator(state.settings.locale);
@@ -1888,7 +1923,7 @@ export const storeActions = {
     }
   },
 
-  async sendDraftMessage(input: SendMessageInput): Promise<boolean> {
+  async sendDraftMessage(input: SendMessageInput, queued?: QueueSettings): Promise<boolean> {
     if (!isDraftThreadId(input.threadId)) {
       return storeActions.sendMessage(input);
     }
@@ -1904,7 +1939,31 @@ export const storeActions = {
       return false;
     }
 
+    const source = composerDrafts.forThread(draftKey);
+    const retry = state.messageQueues[draftKey]?.items[0];
+    if (retry) {
+      if (retry.settings !== queued || retry.editDraft || queueNeedsReview(retry.settings, queueSettings(draft))) {
+        return false;
+      }
+      input = { ...retry.input, ...retry.settings };
+    }
+    // Retrying a failed creation must carry the new draft across untouched.
+    const finishRetry = retry && source.begin(source.read(), "send");
+    if (retry && !finishRetry) return false;
+    const submitted = source.read();
+    // Only the submitted files move with the first message. Edits made while
+    // creating the conversation belong to the next draft, even on failure.
+    const followUp = () => {
+      const latest = source.read();
+      if (latest.pending !== submitted.pending) return;
+      const prompt = retry || latest.revision !== submitted.revision ? latest.prompt : "";
+      const files = retry ? latest.attachments : latest.attachments.filter((file) =>
+        !input.attachments?.some((sent) => sent.attachmentId === file.attachmentId));
+      return { prompt, files, changed: latest.revision !== submitted.revision };
+    };
     const job: PendingTurn = { kind: "message" };
+    localPreparations.set(job, "waiting");
+    if (retry) setMessageQueue(draftKey, [], false);
     setState((prev) => ({
       ...prev,
       preparingThreads: { ...prev.preparingThreads, [draftKey]: job },
@@ -1939,6 +1998,23 @@ export const storeActions = {
         executionMode: effectiveMode,
       }, pendingDraftScope);
     } catch (err) {
+      if (state.preparingThreads[draftKey] === job) {
+        const edits = followUp();
+        if (retry) {
+          finishRetry?.(false);
+          setMessageQueue(draftKey, [retry], true);
+        } else if (edits && (edits.changed || edits.files.length)) {
+          // No real thread exists yet. Separate the original submission
+          // from the user's edits and expose the same explicit retry.
+          composerDrafts.discard(draftKey);
+          if (edits.prompt || edits.files.length) {
+            source.restoreIfEmpty(edits.prompt, edits.files);
+            setMessageQueue(draftKey, [queuedMessage(draft, input)], true);
+          } else {
+            source.restoreIfEmpty(input.prompt, input.attachments);
+          }
+        }
+      }
       setState((prev) => {
         const preparingThreads = clearPreparing(prev.preparingThreads, draftKey, job);
         return preparingThreads === prev.preparingThreads
@@ -1950,6 +2026,17 @@ export const storeActions = {
       return false;
     }
 
+    if (state.preparingThreads[draftKey] !== job) return false;
+    const target = composerDrafts.forThread(created.threadId);
+    const edits = followUp();
+    // Release the reusable draft key now, not when the CLI finally replies.
+    if (edits) {
+      const { prompt, files } = edits;
+      composerDrafts.discard(draftKey);
+      if ((prompt || files.length) && !target.restoreIfEmpty(prompt, files)) {
+        source.restoreIfEmpty(prompt, files);
+      }
+    }
     touchThread(created.threadId);
     try { saveDraftComputerScope(draftKey); } catch { /* Keep the safer restriction on the next draft. */ }
     draftConfigsByKey.delete(draftKey);
@@ -1983,39 +2070,16 @@ export const storeActions = {
       };
     });
 
-    const sent = await submitTurn(
-      created.threadId,
-      { kind: "message" },
-      () =>
-        cmd.sendMessage({
-          ...input,
-          threadId: created.threadId,
-          executionMode: effectiveMode,
-        })
-    );
-
-    if (sent) {
-      composerDrafts.discard(draftKey);
-      return true;
+    const message = { ...input, threadId: created.threadId, executionMode: effectiveMode };
+    const sent = await submitTurn(created.threadId, job, () => cmd.sendMessage(message));
+    if (sent) return true;
+    if (!state.threads.some((th) => th.threadId === created.threadId)) return false;
+    const queue = state.messageQueues[created.threadId];
+    if (queue || !target.restoreIfEmpty(input.prompt, input.attachments)) {
+      setMessageQueue(created.threadId, [
+        queuedMessage(created, message), ...(queue?.items ?? []),
+      ], true);
     }
-
-    // Zero-data-loss fallback: keep the materialized thread selected and move
-    // any unsent prompt/attachments over so the user can retry without retyping.
-    const targetDraft = composerDrafts.forThread(created.threadId);
-    const currentTarget = targetDraft.read();
-    if (input.prompt && !currentTarget.prompt) {
-      targetDraft.setPrompt(input.prompt);
-    }
-    if (input.attachments && input.attachments.length > 0) {
-      const latestTarget = targetDraft.read();
-      const existingIds = new Set(latestTarget.attachments.map((a) => a.attachmentId));
-      const missing = input.attachments.filter((a) => !existingIds.has(a.attachmentId));
-      if (missing.length > 0) {
-        const completeStage = targetDraft.begin(latestTarget, "stage");
-        completeStage?.(true, missing);
-      }
-    }
-    composerDrafts.discard(draftKey);
     return false;
   },
 
@@ -2029,7 +2093,7 @@ export const storeActions = {
     if (!busy && !queue) return storeActions.sendMessage(input);
     // Replacing history must always be an explicit, immediate action.
     if (input.editFromSeq != null) return false;
-    const item = { id: ++nextMessageId, input };
+    const item = queuedMessage(thread, input);
     setMessageQueue(threadId, [...(queue?.items ?? []), item], queue?.paused ?? false);
     return true;
   },
@@ -2090,7 +2154,7 @@ export const storeActions = {
       prompt: prompt.trim() ? prompt : "",
       attachments: attachments.length ? attachments : undefined,
     } : item.input;
-    updateQueuedMessage(threadId, { id, input });
+    updateQueuedMessage(threadId, { id, input, settings: item.settings });
     scheduleNextMessage(threadId);
   },
 
@@ -2101,6 +2165,7 @@ export const storeActions = {
     if (!queue || !item || item.editDraft || queueDrags.has(threadId) ||
         queue.items.some((entry) => entry.steering) ||
         turn?.status !== "running" || turn.reviewOfSeq != null || state.preparingThreads[threadId] ||
+        queueNeedsReview(turn, item.settings) ||
         item.input.attachments?.length || !item.input.prompt.trim()) return false;
 
     updateQueuedMessage(threadId, { ...item, steering: true });
@@ -2118,16 +2183,41 @@ export const storeActions = {
     return accepted;
   },
 
+  applyCurrentQueueSettings(threadId: string, id: number) {
+    const queue = state.messageQueues[threadId];
+    const head = queue?.items[0];
+    const thread = draftConfigsByKey.get(threadId) ?? state.threads.find((th) => th.threadId === threadId);
+    if (!queue?.paused || !head || head.id !== id || head.editDraft || head.steering ||
+        !thread || threadUpdates.pending(threadId) || state.preparingThreads[threadId] ||
+        ("status" in thread && isThreadRunning(thread, state.turnsByThread[threadId]?.at(-1)))) return;
+    const settings = queueSettings(thread);
+    // Opting into a new recipient must not also elevate a stricter queued
+    // permission or silently share the request with a different reviewer.
+    settings.executionMode = clampExecutionMode(head.settings.executionMode, settings.executionMode);
+    const input = {
+      ...head.input, ...settings,
+      reasoningEffort: thread.reasoningEffort,
+      inferenceSpeed: thread.inferenceSpeed ?? null,
+      autoReview: head.settings.agentId === settings.agentId && !!head.input.autoReview,
+    };
+    updateQueuedMessage(threadId, { id, input, settings });
+  },
+
   resumeMessageQueue(threadId: string) {
     const queue = state.messageQueues[threadId];
     if (!queue?.paused || state.preparingThreads[threadId] || state.forkingThreads[threadId]) return;
+    if (isDraftThreadId(threadId)) {
+      const head = queue.items[0];
+      if (head) void storeActions.sendMessage(head.input, head.settings);
+      return;
+    }
     const thread = state.threads.find((th) => th.threadId === threadId);
     if (!thread || isThreadRunning(thread, state.turnsByThread[threadId]?.at(-1))) return;
     setMessageQueue(threadId, queue.items, false);
     scheduleNextMessage(threadId);
   },
 
-  async sendMessage(input: SendMessageInput) {
+  async sendMessage(input: SendMessageInput, queued?: QueueSettings) {
     if (savingComputerScopes.has(input.threadId)) {
       pushToast(createTranslator(state.settings.locale)("computerScopeBusy"), "warn");
       return false;
@@ -2141,9 +2231,16 @@ export const storeActions = {
       return false;
     }
     if (isDraftThreadId(input.threadId)) {
-      return storeActions.sendDraftMessage(input);
+      return storeActions.sendDraftMessage(input, queued);
     }
-    return submitTurn(input.threadId, { kind: "message" }, () => cmd.sendMessage(input));
+    return submitTurn(input.threadId, { kind: "message" }, () => {
+      if (!queued) return cmd.sendMessage(input);
+      // Re-read after pending preference writes, including on automatic
+      // dispatch after a review, reorder or queue edit.
+      const thread = state.threads.find((th) => th.threadId === input.threadId);
+      if (!thread || queueNeedsReview(queued, queueSettings(thread))) return;
+      return cmd.sendMessage({ ...input, ...queued });
+    });
   },
 
   async reviewTurn(source: TurnRecord) {
@@ -2179,8 +2276,15 @@ export const storeActions = {
   },
 
   async cancelTurn(threadId: string) {
-    if (isDraftThreadId(threadId)) return;
+    const preparing = state.preparingThreads[threadId];
     pauseMessageQueue(threadId);
+    if (preparing && localPreparations.has(preparing)) {
+      // Nothing has reached the native scheduler. A thread-wide cancel
+      // arriving late could otherwise stop the user's next attempt.
+      localPreparations.set(preparing, "cancelled");
+      return;
+    }
+    if (isDraftThreadId(threadId)) return;
     try {
       await cmd.cancelTurn(threadId);
     } catch (err) {

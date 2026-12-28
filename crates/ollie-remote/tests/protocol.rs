@@ -13,14 +13,14 @@ async fn rejects_partial_oversized_and_mismatched_frames() {
         .await
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
-    let wrong = format!(
-        r#"{{"version":{},"message":"Probe"}}"#,
-        PROTOCOL_VERSION + 1
-    ) + "\n";
-    let err = read_frame::<_, Request>(&mut wrong.as_bytes())
-        .await
-        .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    // A v2 peer silently ignores the snapshot version on an edit.
+    for version in [2, PROTOCOL_VERSION + 1] {
+        let wrong = format!(r#"{{"version":{version},"message":"Probe"}}"#) + "\n";
+        let err = read_frame::<_, Request>(&mut wrong.as_bytes())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
     let long = vec![b'x'; MAX_FRAME_BYTES + 1];
     let err = read_frame::<_, Request>(&mut long.as_slice())
         .await
@@ -36,6 +36,7 @@ async fn only_forwards_remote_turn_fields() {
         thread_id: "thread".into(),
         default_branch: Some("main".into()),
         worktree_path: Some("/worktree".into()),
+        snapshot_edits: Default::default(),
     };
     let mut local = AgentTurnRequest::new(
         "thread",

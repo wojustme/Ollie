@@ -8,7 +8,7 @@ use ollie_remote::{
     read_frame, write_frame, Control, Finished, Prepared, Repository, Request, Response, Run,
     Status, Workspace,
 };
-use ollie_workspace::{snapshot_ref_name, DiffView};
+use ollie_workspace::{snapshot::snapshot_ref_for, DiffView};
 use std::time::Duration;
 use tokio::{
     io::{AsyncWriteExt, BufReader},
@@ -86,6 +86,7 @@ pub(super) fn workspace(project: &ProjectRecord, thread: &ThreadRecord) -> Works
         thread_id: thread.thread_id.clone(),
         default_branch: project.default_branch.clone(),
         worktree_path: thread.worktree_path.clone(),
+        snapshot_edits: Default::default(),
     }
 }
 
@@ -482,7 +483,7 @@ impl OllieEngine {
         project: &ProjectRecord,
         thread: &ThreadRecord,
         turn_seq: Option<i64>,
-        view: DiffView<'_>,
+        mut view: DiffView<'_>,
     ) -> OllieResult<WorktreeDiffResponse> {
         let session = self.session(ssh)?;
         if thread.worktree_path.is_none() {
@@ -496,18 +497,38 @@ impl OllieEngine {
                 total_deletions: 0,
             });
         }
+        let mut ws = workspace(project, thread);
         if let Some(seq) = turn_seq {
-            if !matches!(
-                self.store.snapshot_refs(&thread.thread_id, seq)?,
-                Some((Some(_), Some(_)))
-            ) {
+            let snapshots = self.turn_snapshots(&thread.thread_id, seq)?;
+            if snapshots.pre.is_none() || snapshots.post.is_none() {
                 return Err(OllieError::Git(
                     "No complete snapshot pair for the requested turn".into(),
                 ));
             }
+            snapshots.bind(&mut ws, seq);
+        } else {
+            // The helper falls back to the first pre snapshot on detached HEAD.
+            if let Some((Some(_), _)) = self.store.snapshot_refs(&thread.thread_id, 1)? {
+                self.turn_snapshots(&thread.thread_id, 1)?.bind(&mut ws, 1);
+            }
+            if let DiffView::Count {
+                after_turn_seq: Some(seq),
+            } = view
+            {
+                let snapshots = self.turn_snapshots(&thread.thread_id, seq)?;
+                if snapshots.post.is_some() {
+                    snapshots.bind(&mut ws, seq);
+                } else {
+                    // A failed writer or a review has no post snapshot. Never
+                    // reuse an older writer's ref at a recycled sequence.
+                    view = DiffView::Count {
+                        after_turn_seq: None,
+                    };
+                }
+            }
         }
         let req = Request::Diff {
-            workspace: workspace(project, thread),
+            workspace: ws,
             turn_seq,
             view: view.into(),
         };
@@ -517,24 +538,58 @@ impl OllieEngine {
         }
     }
 
+    pub(super) async fn discard_remote_edit(&self, run: &RemoteTurn) {
+        let request = Request::Worktree {
+            workspace: run.workspace.clone(),
+            action: ollie_remote::WorktreeAction::DiscardEditPre { seq: run.seq },
+        };
+        let _ = self.remote_request(&run.session, request).await;
+    }
+
     pub(super) async fn prepare_remote(
-        &self,
+        self: &Arc<Self>,
         ssh: &SshBinding,
         project: &ProjectRecord,
         thread: &ThreadRecord,
         seq: i64,
+        edit: Option<&str>,
         cancel: &CancellationToken,
     ) -> OllieResult<(RemoteTurn, Prepared)> {
         let session = self.session(ssh)?;
         self.check_remote_mcp(&ssh.mcp_servers)?;
         let mut workspace = workspace(project, thread);
+        if let Some(id) = edit {
+            workspace.snapshot_edits.insert(seq, id.into());
+        }
         let req = Request::Prepare {
             workspace: workspace.clone(),
             seq,
         };
+        let engine = self.clone();
+        let preparing = session.clone();
+        let mut pending = Box::pin(async move { engine.remote_request(&preparing, req).await });
         let response = tokio::select! {
-            _=cancel.cancelled()=>return Err(OllieError::Cancelled("Cancelled during SSH setup".into())),
-            response=self.remote_request(&session,req)=>response?,
+            response = &mut pending => response?,
+            _ = cancel.cancelled() => {
+                // Let an in-flight edit preparation release its remote lock
+                // before discarding its unique candidate. Never dispatch a run.
+                if edit.is_some() && workspace.worktree_path.is_some() {
+                    tokio::spawn(async move {
+                        if let Ok(Response::Prepared(prepared)) = pending.await {
+                            if prepared.pre_snapshot_ref == workspace.snapshot_ref(seq, SnapshotPhase::Pre)
+                                && workspace.worktree_path.as_ref() == Some(&prepared.worktree_path)
+                            {
+                                let request = Request::Worktree {
+                                    workspace,
+                                    action: ollie_remote::WorktreeAction::DiscardEditPre { seq },
+                                };
+                                let _ = rpc(&session, request).await;
+                            }
+                        }
+                    });
+                }
+                return Err(OllieError::Cancelled("Cancelled during SSH setup".into()));
+            }
         };
         let Response::Prepared(prepared) = response else {
             return Err(protocol_error());
@@ -545,8 +600,7 @@ impl OllieEngine {
                 .worktree_path
                 .as_ref()
                 .is_some_and(|old| old != &prepared.worktree_path)
-            || prepared.pre_snapshot_ref
-                != snapshot_ref_name(&thread.thread_id, seq, SnapshotPhase::Pre)
+            || prepared.pre_snapshot_ref != workspace.snapshot_ref(seq, SnapshotPhase::Pre)
         {
             return Err(protocol_error());
         }
@@ -610,7 +664,8 @@ impl OllieEngine {
         if turn.thread_id != thread_id {
             return Err(protocol_error());
         }
-        validate_post(&done, thread_id, turn.seq)?;
+        let snapshots = self.turn_snapshots(thread_id, turn.seq)?;
+        validate_post(&done, thread_id, turn.seq, snapshots.edit.as_deref())?;
         turn.post_snapshot_ref = done.post_snapshot_ref.clone();
         turn.completed_at = Some(now_rfc3339());
         // Do not reuse a native cursor from before the disconnect. Rebuild
@@ -788,7 +843,20 @@ impl OllieEngine {
         gates.shutdown().await;
         drop(proxy);
         let done = match result {
-            Ok(done) if validate_post(&done, &request.thread_id, run.seq).is_ok() => done,
+            Ok(done)
+                if validate_post(
+                    &done,
+                    &request.thread_id,
+                    run.seq,
+                    run.workspace
+                        .snapshot_edits
+                        .get(&run.seq)
+                        .map(String::as_str),
+                )
+                .is_ok() =>
+            {
+                done
+            }
             _ => {
                 self.lost(session);
                 return Err(OllieError::Agent(UNCONFIRMED.into()));
@@ -923,11 +991,16 @@ impl OllieEngine {
     }
 }
 
-fn validate_post(done: &Finished, thread_id: &str, seq: i64) -> OllieResult<()> {
+fn validate_post(
+    done: &Finished,
+    thread_id: &str,
+    seq: i64,
+    edit: Option<&str>,
+) -> OllieResult<()> {
     if done
         .post_snapshot_ref
         .as_ref()
-        .is_some_and(|r| r != &snapshot_ref_name(thread_id, seq, SnapshotPhase::Post))
+        .is_some_and(|r| r != &snapshot_ref_for(thread_id, seq, SnapshotPhase::Post, edit))
     {
         return Err(protocol_error());
     }

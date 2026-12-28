@@ -81,7 +81,9 @@ An absent or null `ssh.proxy` disables forwarding. `{ "port": null }` uses the b
 
 A page contains the last 40 turns by default, in ascending sequence order. The navigator uses a 12-turn neighbourhood for explicit jumps. Pass the first sequence as the exclusive `beforeSeq` cursor. Limits are clamped to 1–200. On project and thread edits or message submission, omitting a model, reasoning or speed override preserves the previous selection for the same agent. Explicit `null` clears it.
 
-`send_message` can wait in a cancellable queue. A cancelled queued request rejects without creating a turn. After `turn_started`, `cancel_turn` signals the runner and `turn_finished` supplies the final state. Codex and ACP steering only succeeds after a remote acknowledgement. When `SendMessageInput.editFromSeq` (1-based turn sequence) is supplied for a non-review turn, `send_message` validates the request before mutating history, then discards that turn and all subsequent turns, checkpoints, and native session bindings, bumps `historyEpoch`, and runs the replacement prompt in place at `editFromSeq` using only earlier turns (`< editFromSeq`) as replayed context (without modifying Git workspace files).
+`send_message` can wait in a cancellable queue. A cancelled queued request rejects without creating a turn. After `turn_started`, `cancel_turn` signals the runner and `turn_finished` supplies the final state. Codex and ACP steering only succeeds after a remote acknowledgement.
+
+For a non-review turn, `SendMessageInput.editFromSeq` selects the 1-based sequence to replace. The engine prepares a separate Git snapshot and replays only turns before that sequence. A single SQLite transaction removes the superseded history, invalidates affected checkpoints and session bindings, advances `historyEpoch`, and inserts the replacement at the same sequence. Cancellation or failure before commit preserves the original history and snapshots. The replacement starts from the current working files.
 
 ### Collaboration
 
@@ -126,7 +128,7 @@ For standalone direct chats (`ThreadRecord.projectId === null`):
 
 ### Local development workbench
 
-The main window opens the workbench with `⌘5` on macOS or `Ctrl+5` on Windows. All commands use the stored local `projectId`. Supply a matching `threadId` for the conversation workspace or omit it for the project folder. An unavailable isolated worktree requires an explicit switch to the project folder. Standalone chats and SSH projects are unsupported. Terminals and task history are scoped to the exact project and thread pair. Active terminals or tasks block deletion of the corresponding thread or project.
+The main window opens the workbench with `⌘5` on macOS or `Ctrl+5` on Windows. All commands use the stored local `projectId`. Supply a matching `threadId` for the conversation workspace or omit it for the project folder. An unavailable isolated worktree requires an explicit switch to the project folder. Standalone chats and SSH projects are unsupported. The project, conversation and canonical launch directory identify a terminal or task. If a conversation changes workspace, the workbench keeps controls for closing old terminals and stopping old tasks even while the new worktree is unavailable. Active terminals or tasks block deletion of the corresponding thread or project.
 
 #### Files
 
@@ -144,7 +146,7 @@ Use relative paths separated by `/` and `""` for the root listing. Paths and que
 - `resize_terminal(projectId: string, id: string, cols: number, rows: number, threadId?: string | null) -> void`
 - `close_terminal(projectId: string, id: string, threadId?: string | null) -> void`
 
-`TerminalInfo` returns `{ id, cwd, shell, exitCode }`. Up to 24 PTY tabs can remain open across view changes. Dimensions are clamped to 2–1,000 columns and 1–500 rows. `TerminalData` returns `{ data, cursor, truncated, exitCode }`. Start at byte cursor 0 and pass the returned cursor to the next read. Reads wait up to two seconds. Both directions use standard base64 with up to 64 KiB of raw bytes per call. Each terminal retains the last 1 MiB. A cursor outside this window is clamped and sets `truncated`. Reads return a non-null exit code only after the remaining output has drained.
+`TerminalInfo` returns `{ id, cwd, shell, exitCode, stale }`. The directory is the shell’s initial working directory. Lists mark a tab as `stale` if its original directory is no longer bound to the selected scope. Input to such a tab is rejected, and closing it remains allowed. Up to 24 PTY tabs can remain open across view changes. Dimensions are clamped to 2–1,000 columns and 1–500 rows. `TerminalData` returns `{ data, cursor, truncated, exitCode }`. Start at byte cursor 0 and pass the returned cursor to the next read. Reads wait up to two seconds. Both directions use standard base64 with up to 64 KiB of raw bytes per call. Each terminal retains the last 1 MiB. A cursor outside this window is clamped and sets `truncated`. Reads return a non-null exit code only after the remaining output has drained.
 
 #### Checks and development servers
 
@@ -157,7 +159,7 @@ Use relative paths separated by `/` and `""` for the root listing. Paths and que
 
 `TaskKind` is `test | lint | build | setup | server`. A nonblank command of up to 8,192 bytes without NUL runs with closed stdin under `/bin/sh -c` on macOS or `cmd.exe` on Windows. Terminals and tasks run as the local user independently of agent approval modes. Only one task of each kind may run per canonical directory, with eight active tasks across the app.
 
-`WorkbenchTask` returns `{ taskId, kind, command, cwd, status, exitCode, startedAt, finishedAt, log, truncated, ports, revision }`. Status is `running | stopping | passed | failed | cancelled`. Timestamps are Unix milliseconds. `finishedAt`, `exitCode` and `revision` are nullable. In-memory history is newest first, capped at 10 tasks per scope and 48 overall. Lists include the last 128 KiB of combined output by default. Set `includeLogs: false` for empty log strings or call `read_workbench_log` for up to the last 1 MiB. `truncated` flags omitted output.
+`WorkbenchTask` returns `{ taskId, kind, command, cwd, status, exitCode, startedAt, finishedAt, log, truncated, ports, revision, stale }`. Lists exclude completed tasks from earlier directories and mark active ones as `stale` with an empty log. The UI offers a stop action for these tasks and excludes them from current checks and port previews. Status is `running | stopping | passed | failed | cancelled`. Timestamps are Unix milliseconds. `finishedAt`, `exitCode` and `revision` are nullable. In-memory history is newest first, capped at 10 tasks per scope and 48 overall. Lists include the last 128 KiB of combined output by default. Set `includeLogs: false` for empty log strings or call `read_workbench_log` for up to the last 1 MiB. `truncated` flags omitted output.
 
 `workbench_revision` returns the current Git tree ID, including uncommitted changes, or null when unavailable. Completed tests, lint and builds retain a revision only if the tree matches before and after execution. Setup and server tasks have no revision. The landing dialog compares the latest check of each kind in this thread with the complete proposed merge tree (`LandingPreview.diff.headRef`). Partial selections are always unverified. Checks never block landing.
 

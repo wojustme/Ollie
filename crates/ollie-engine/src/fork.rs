@@ -224,28 +224,20 @@ impl OllieEngine {
         let Some(at) = self.store.writer_at_or_before(parent_id, seq)? else {
             return Ok(());
         };
-        let (before, after) = self
-            .store
-            .snapshot_refs(parent_id, at)?
-            .ok_or_else(|| OllieError::Git("Missing fork point".into()))?;
-        let (Some(pre), Some(post)) = (before, after) else {
+        let snapshots = self.turn_snapshots(parent_id, at)?;
+        if snapshots.pre.is_none() || snapshots.post.is_none() {
             return Err(OllieError::Git(
                 "This turn has no complete Git snapshot pair for an isolated fork.".into(),
             ));
-        };
-        if pre != snapshot_ref_name(parent_id, at, SnapshotPhase::Pre)
-            || post != snapshot_ref_name(parent_id, at, SnapshotPhase::Post)
-        {
-            return Err(OllieError::Git("Mismatched fork point".into()));
         }
         if let Some(ssh) = &project.ssh {
             let action = ollie_remote::WorktreeAction::Fork {
                 child_id: child.thread_id.clone(),
                 writer_seq: at,
             };
-            let reply = self
-                .remote_worktree(ssh, remote::workspace(project, parent), action)
-                .await?;
+            let mut ws = remote::workspace(project, parent);
+            snapshots.bind(&mut ws, at);
+            let reply = self.remote_worktree(ssh, ws, action).await?;
             match reply {
                 ollie_remote::WorktreeReply::Forked {
                     child_id,
@@ -262,13 +254,14 @@ impl OllieEngine {
                 _ => return Err(OllieError::Git("Unexpected SSH fork reply".into())),
             }
         } else {
-            let prepared = ollie_workspace::snapshot::fork_snapshot_worktree(
+            let prepared = ollie_workspace::snapshot::fork_snapshot_worktree_for(
                 Path::new(&project.repo_root_path),
                 &self.paths.worktrees_dir(),
                 &project.project_id,
                 parent_id,
                 &child.thread_id,
                 at,
+                snapshots.edit.as_deref(),
             )
             .await
             .map_err(git_err)?;

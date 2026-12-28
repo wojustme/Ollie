@@ -52,6 +52,7 @@ pub struct WorkbenchTask {
     #[serde(flatten)]
     info: TaskInfo,
     log: String,
+    stale: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,17 +140,29 @@ impl TaskRunner {
         }
     }
 
-    fn list(&self, project: &str, thread: Option<&str>, include_logs: bool) -> Vec<WorkbenchTask> {
+    fn list(
+        &self,
+        project: &str,
+        thread: Option<&str>,
+        include_logs: bool,
+        root: Option<&Path>,
+    ) -> Vec<WorkbenchTask> {
         self.pool
             .lock()
             .tasks
             .iter()
             .filter(|task| task.matches(project, thread))
-            .map(|entry| {
-                entry
-                    .state
-                    .lock()
-                    .snapshot(if include_logs { LIST_LOG_BYTES } else { 0 })
+            .filter_map(|entry| {
+                let run = entry.state.lock();
+                if Some(run.task.cwd.as_path()) == root {
+                    return Some(run.snapshot(if include_logs { LIST_LOG_BYTES } else { 0 }));
+                }
+                // Older jobs may still block deletion. Expose their stop handles,
+                // never their logs or check results in the new workspace.
+                run.task.status.active().then(|| WorkbenchTask {
+                    stale: true,
+                    ..run.snapshot(0)
+                })
             })
             .collect()
     }
@@ -257,6 +270,7 @@ impl TaskRunner {
         Ok(WorkbenchTask {
             info: task,
             log: String::new(),
+            stale: false,
         })
     }
 }
@@ -284,6 +298,7 @@ impl Run {
         WorkbenchTask {
             info,
             log: self.tail(bytes),
+            stale: false,
         }
     }
 
@@ -701,18 +716,23 @@ pub async fn start_workbench_task(
 }
 
 #[tauri::command]
-pub fn list_workbench_tasks(
+pub async fn list_workbench_tasks(
     window: WebviewWindow,
+    engine: State<'_, Arc<OllieEngine>>,
     runner: State<'_, TaskRunner>,
     thread_id: Option<String>,
     project_id: String,
     include_logs: Option<bool>,
 ) -> Result<Vec<WorkbenchTask>, String> {
     main_window(&window)?;
+    let root = engine
+        .workbench_binding(thread_id.as_deref(), &project_id)
+        .ok();
     Ok(runner.list(
         &project_id,
         thread_id.as_deref(),
         include_logs.unwrap_or(true),
+        root.as_deref(),
     ))
 }
 
@@ -765,6 +785,7 @@ pub async fn workbench_revision(
 #[tauri::command]
 pub async fn open_workbench_port(
     window: WebviewWindow,
+    engine: State<'_, Arc<OllieEngine>>,
     runner: State<'_, TaskRunner>,
     project_id: String,
     thread_id: Option<String>,
@@ -773,6 +794,12 @@ pub async fn open_workbench_port(
 ) -> Result<(), String> {
     main_window(&window)?;
     let state = runner.find(&project_id, thread_id.as_deref(), &task_id)?;
+    let root = engine
+        .workbench_binding(thread_id.as_deref(), &project_id)
+        .map_err(err_to_string)?;
+    if state.lock().task.cwd != root {
+        return Err("Workspace changed. Start a new server.".into());
+    }
     #[cfg(target_os = "macos")]
     refresh_listeners(&state).await?;
     let url = state.lock().origin(port)?;
@@ -936,7 +963,9 @@ mod tests {
 
         runner.forget_scope(None, Some("a"));
         assert!(runner.find("p", Some("a"), &ids[1]).is_err());
-        assert!(runner.list("p", Some("a"), true).is_empty());
+        assert!(runner
+            .list("p", Some("a"), true, Some(dir.path()))
+            .is_empty());
         assert!(runner.find("p", None, &ids[0]).is_ok());
         assert!(runner.find("p", Some("b"), &ids[2]).is_ok());
 
@@ -980,11 +1009,45 @@ mod tests {
                 .stdout,
             "initial"
         );
-        assert!(runner.list("project", None, true).is_empty());
-        assert!(runner.list("other", Some("thread"), true).is_empty());
-        let history = runner.list("project", Some("thread"), false);
+        assert!(runner.list("project", None, true, Some(root)).is_empty());
+        assert!(runner
+            .list("other", Some("thread"), true, Some(root))
+            .is_empty());
+        let history = runner.list("project", Some("thread"), false, Some(root));
         assert_eq!(history.len(), 2);
         assert!(history.iter().all(|r| r.log.is_empty()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn old_directory_jobs_are_stop_only_while_waiting_and_after_rebinding() {
+        let shared = tempfile::tempdir().unwrap();
+        let linked = tempfile::tempdir().unwrap();
+        let runner = TaskRunner::default();
+        let server = launch(&runner, shared.path(), TaskKind::Server, "sleep 60").await;
+        let old = wait(&launch(&runner, shared.path(), TaskKind::Setup, "echo old").await).await;
+        let list = |root: Option<&Path>| runner.list("project", Some("thread"), true, root);
+        assert_eq!(list(Some(shared.path())).len(), 2);
+        for root in [None, Some(linked.path())] {
+            let entries = list(root);
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].stale);
+            assert!(entries[0].log.is_empty());
+            assert_ne!(entries[0].info.task_id, old.info.task_id);
+        }
+        let new = wait(&launch(&runner, linked.path(), TaskKind::Setup, "echo new").await).await;
+        let entries = list(Some(linked.path()));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].info.task_id, new.info.task_id);
+        assert!(!entries[0].stale);
+        runner
+            .find("project", Some("thread"), &entries[1].info.task_id)
+            .unwrap()
+            .lock()
+            .stop()
+            .unwrap();
+        assert_eq!(wait(&server).await.info.status, Status::Cancelled);
+        assert_eq!(list(Some(linked.path())).len(), 1);
     }
 
     #[cfg(unix)]
@@ -1008,7 +1071,9 @@ mod tests {
             wait(&launch(&runner, root, TaskKind::Setup, "true").await).await;
         }
         assert_eq!(
-            runner.list("project", Some("thread"), true).len(),
+            runner
+                .list("project", Some("thread"), true, Some(root))
+                .len(),
             MAX_PER_SCOPE
         );
         assert!(runner.busy(Some("project"), None));

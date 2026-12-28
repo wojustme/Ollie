@@ -558,6 +558,96 @@ async fn fork_preserves_session_override_flags_when_clearing_overrides_on_child(
 }
 
 #[tokio::test]
+async fn re_edit_cancellation_preserves_git_history_then_success_uses_its_own_pair() {
+    let (tmp, e, _, thread) = fixture(true).await;
+    let id = &thread.thread_id;
+    let original = send(&e, id, "codex", "write-one", false).await;
+    let before = e.store.get_thread(id).unwrap();
+    let root = Path::new(before.worktree_path.as_ref().unwrap());
+    let edit = || SendMessageInput {
+        thread_id: id.clone(),
+        prompt: "write-two".into(),
+        edit_from_seq: Some(1),
+        agent_id: Some("codex".into()),
+        auto_review: true,
+        ..Default::default()
+    };
+    // Stop Git after the ref update but before preparation returns to the engine.
+    let hook = tmp.path().join("reference-transaction");
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+test "$1" = committed || exit 0
+grep -q '/turns/1/.*pre$' || exit 0
+touch "$0.seen"
+i=0
+while [ ! -f "$0.release" ] && [ "$i" -lt 500 ]; do
+  sleep 0.02
+  i=$((i+1))
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    run_git(
+        root,
+        &["config", "core.hooksPath", tmp.path().to_str().unwrap()],
+    )
+    .await
+    .unwrap();
+    let engine = e.clone();
+    let attempt = edit();
+    let pending = tokio::spawn(async move { engine.send_message(attempt).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !hook.with_extension("seen").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    e.cancel_turn(id).unwrap();
+    fs::write(hook.with_extension("release"), "").unwrap();
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(OllieError::Cancelled(_))
+    ));
+    fs::remove_file(hook).unwrap();
+    let refs = run_git(
+        root,
+        &["for-each-ref", "--format=%(refname)", "refs/ollie/threads"],
+    )
+    .await
+    .unwrap();
+    assert!(!refs.stdout.contains("/edits/"), "{}", refs.stdout);
+    assert_eq!(e.store.turn_at(id, 1).unwrap().turn_id, original.turn_id);
+    assert_eq!(
+        e.store.get_thread(id).unwrap().history_epoch,
+        before.history_epoch
+    );
+    let old = e.get_thread_diff(id, Some(1)).await.unwrap();
+    assert!(old.raw_diff.contains("+write-one"), "{}", old.raw_diff);
+
+    e.send_message(edit()).await.unwrap();
+    let review = wait_for(&e, id, 2).await;
+    assert_eq!(review.review_of_seq, Some(1));
+    let edited = e.store.turn_at(id, 1).unwrap();
+    for name in [edited.pre_snapshot_ref, edited.post_snapshot_ref] {
+        assert!(name.unwrap().contains(&edited.turn_id));
+    }
+    let diff = e.get_thread_diff(id, Some(1)).await.unwrap();
+    assert!(diff.raw_diff.contains("-write-one") && diff.raw_diff.contains("+write-two"));
+    let child = e.fork_thread(id, Some(1)).await.unwrap();
+    let copy = e.get_thread_diff(&child.thread_id, Some(1)).await.unwrap();
+    assert_eq!(copy.raw_diff, diff.raw_diff);
+    e.revert_thread_to_turn(id, 0).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("result.txt")).unwrap(),
+        "write-one\n"
+    );
+    e.shutdown().await;
+}
+
+#[tokio::test]
 async fn re_edit_replaces_turn_in_place_and_discards_subsequent_context() {
     let (temp, e, _, thread) = fixture(false).await;
     let id = &thread.thread_id;

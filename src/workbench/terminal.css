@@ -52,6 +52,7 @@
 }
 
 .wb-pty-tab .icon-btn { width: 21px; height: 21px; }
+.wb-pty-stale { color: var(--status-warn); max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wb-pty .icon-btn { flex: none; }
 .wb-pty-screen {
   position: relative;

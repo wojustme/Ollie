@@ -1438,6 +1438,342 @@ test("lazy draft send preserves prompt and attachments on createThread or sendMe
   }
 });
 
+test("resuming a queue cannot restore a different agent, model or higher permissions", async (t) => {
+  const { getState, storeActions: actions } = await loadStoreModule();
+  await actions.init();
+  const { threadId } = await actions.createThread({ projectId: null, agentId: "codex", executionMode: "auto" });
+  const queue = () => getState().messageQueues[threadId];
+  const thread = () => getState().threads.find((th) => th.threadId === threadId);
+  try {
+    const attachment = await previewBackend.stageAttachment("notes.md");
+    await actions.sendOrQueueMessage({ threadId, prompt: "start" });
+    await actions.sendOrQueueMessage({
+      threadId, prompt: "review me", agentId: "codex", modelId: null, executionMode: "auto",
+      attachments: [attachment], autoReview: true,
+    });
+    await actions.sendOrQueueMessage({ threadId, prompt: "later" });
+    await actions.cancelTurn(threadId);
+    const [head, second] = queue().items;
+    const send = t.mock.method(previewBackend, "sendMessage");
+    // Each of the three changes must block dispatch on its own.
+    for (const patch of [
+      { executionMode: "plan" },
+      { executionMode: "auto", activeModelId: "new-model" },
+      { activeModelId: null, activeAgentId: "claude" },
+      { executionMode: "plan", activeModelId: "chosen-model" },
+    ]) {
+      await actions.updateThread({ threadId, ...patch });
+      actions.resumeMessageQueue(threadId);
+      await t.waitFor(() => assert.equal(queue()?.paused, true));
+      assert.equal(send.mock.callCount(), 0);
+      assert.deepEqual(queue().items, [head, second]);
+    }
+    actions.applyCurrentQueueSettings(threadId, second.id);
+    assert.equal(queue().items[1], second);
+    actions.applyCurrentQueueSettings(threadId, head.id);
+    assert.equal(queue().paused, true);
+    assert.equal(send.mock.callCount(), 0);
+    assert.equal(queue().items[1], second);
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(send.mock.callCount(), 1));
+    const [sent] = send.mock.calls[0].arguments;
+    assert.equal(sent.agentId, "claude");
+    assert.equal(sent.modelId, "chosen-model");
+    assert.equal(sent.executionMode, "plan");
+    assert.equal(sent.autoReview, false);
+    assert.deepEqual(sent.attachments, [attachment]);
+    assert.equal(thread().executionMode, "plan");
+    assert.equal(thread().activeAgentId, "claude");
+    assert.equal(queue().items[0], second);
+  } finally {
+    await actions.cancelTurn(threadId);
+    await actions.deleteThread(threadId);
+  }
+});
+
+test("queue dispatch rechecks settings after an in-flight write and keeps stricter permissions", async (t) => {
+  const { getState, storeActions: actions } = await loadStoreModule();
+  await actions.init();
+  const { threadId } = await actions.createThread({ projectId: null, agentId: "codex", executionMode: "auto" });
+  const queue = () => getState().messageQueues[threadId];
+  const gate = Promise.withResolvers();
+  try {
+    await actions.sendOrQueueMessage({ threadId, prompt: "start" });
+    await actions.sendOrQueueMessage({ threadId, prompt: "next", executionMode: "auto" });
+    await actions.cancelTurn(threadId);
+    const update = previewBackend.updateThread;
+    t.mock.method(previewBackend, "updateThread", async (input) => {
+      await gate.promise;
+      return update(input);
+    });
+    const send = t.mock.method(previewBackend, "sendMessage");
+    const write = actions.updateThread({ threadId, executionMode: "plan" });
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.ok(getState().preparingThreads[threadId]));
+    gate.resolve();
+    await write;
+    await t.waitFor(() => assert.equal(queue()?.paused, true));
+    assert.equal(send.mock.callCount(), 0);
+    actions.applyCurrentQueueSettings(threadId, queue().items[0].id);
+    await actions.updateThread({ threadId, executionMode: "auto" });
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(send.mock.callCount(), 1));
+    assert.equal(send.mock.calls[0].arguments[0].executionMode, "plan");
+  } finally {
+    gate.resolve();
+    await actions.cancelTurn(threadId);
+    await actions.deleteThread(threadId);
+  }
+});
+
+test("mixed queues respect project limits and cannot steer into a more permissive turn", async (t) => {
+  const { getState, storeActions: actions } = await loadStoreModule();
+  await actions.init();
+  const { projectId } = await actions.createProject({ name: "Queue policy", repoRootPath: "/tmp/queue-policy" });
+  const { threadId } = await actions.createThread({ projectId, agentId: "codex", executionMode: "auto" });
+  const queue = () => getState().messageQueues[threadId];
+  try {
+    await actions.sendOrQueueMessage({ threadId, prompt: "start" });
+    await actions.sendOrQueueMessage({ threadId, prompt: "high" });
+    await actions.sendOrQueueMessage({ threadId, prompt: "low", executionMode: "plan" });
+    const [high, low] = queue().items;
+    assert.equal(await actions.steerQueuedMessage(threadId, low.id), false);
+    await actions.cancelTurn(threadId);
+    const send = t.mock.method(previewBackend, "sendMessage");
+    await actions.updateProject({ projectId, maxExecutionMode: "plan" });
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(queue()?.paused, true));
+    assert.equal(send.mock.callCount(), 0);
+    assert.deepEqual(queue().items, [high, low]);
+    actions.removeQueuedMessage(threadId, high.id);
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(send.mock.callCount(), 1));
+    assert.equal(send.mock.calls[0].arguments[0].prompt, "low");
+    assert.equal(send.mock.calls[0].arguments[0].executionMode, "plan");
+  } finally {
+    await actions.cancelTurn(threadId);
+    await actions.deleteProject(projectId);
+  }
+});
+
+test("stopping during a pending settings write prevents direct and queued launches", async (t) => {
+  const { getState, storeActions: actions } = await loadStoreModule();
+  await actions.init();
+  const { threadId } = await actions.createThread({ projectId: null, agentId: "codex" });
+  const gate = Promise.withResolvers();
+  try {
+    const update = previewBackend.updateThread;
+    const send = t.mock.method(previewBackend, "sendMessage");
+    const cancel = t.mock.method(previewBackend, "cancelTurn");
+    t.mock.method(previewBackend, "updateThread", async (input) => {
+      await gate.promise;
+      return update(input);
+    });
+    const write = actions.updateThread({ threadId, reasoningEffort: "high" });
+    const direct = actions.sendOrQueueMessage({ threadId, prompt: "first" });
+    await actions.sendOrQueueMessage({ threadId, prompt: "second" });
+    await actions.cancelTurn(threadId);
+    gate.resolve();
+    await write;
+    assert.equal(await direct, false);
+    assert.equal(send.mock.callCount(), 0);
+    assert.equal(getState().messageQueues[threadId].paused, true);
+
+    const hold = Promise.withResolvers();
+    t.mock.method(previewBackend, "updateThread", async (input) => {
+      await hold.promise;
+      return update(input);
+    });
+    const writing = actions.updateThread({ threadId, pinned: true });
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.ok(getState().preparingThreads[threadId]));
+    await actions.cancelTurn(threadId);
+    hold.resolve();
+    await writing;
+    await t.waitFor(() => assert.equal(getState().messageQueues[threadId]?.paused, true));
+    assert.equal(send.mock.callCount(), 0);
+    assert.equal(cancel.mock.callCount(), 0);
+    assert.equal(getState().messageQueues[threadId].items[0].input.prompt, "second");
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(send.mock.callCount(), 1));
+    assert.equal(getState().turnsByThread[threadId].at(-1).prompt, "second");
+    await actions.cancelTurn(threadId);
+    assert.equal(cancel.mock.callCount(), 1);
+    assert.equal(getState().turnsByThread[threadId].at(-1).status, "cancelled");
+  } finally {
+    gate.resolve();
+    await actions.cancelTurn(threadId);
+    await actions.deleteThread(threadId);
+  }
+});
+
+test("first launch failure with a new text draft creates a paused queue for the complete original", async (t) => {
+  const { getState, storeActions: actions } = await loadStoreModule();
+  await actions.init();
+  const { draftKey } = actions.startDraftThread(null);
+  const file = await previewBackend.stageAttachment("first.md");
+  const gate = Promise.withResolvers();
+  const send = t.mock.method(previewBackend, "sendMessage", () => gate.promise);
+  const pending = actions.sendOrQueueMessage({ threadId: draftKey, prompt: "A", attachments: [file] });
+  await t.waitFor(() => assert.equal(send.mock.callCount(), 1));
+  const threadId = getState().activeThreadId;
+  try {
+    const draft = composerDrafts.forThread(threadId);
+    draft.setPrompt("B");
+    gate.reject(new Error("offline"));
+    assert.equal(await pending, false);
+    assert.equal(draft.read().prompt, "B");
+    assert.deepEqual(draft.read().attachments, []);
+    const queue = getState().messageQueues[threadId];
+    assert.equal(queue.paused, true);
+    assert.equal(queue.items.length, 1);
+    assert.equal(queue.items[0].input.prompt, "A");
+    assert.deepEqual(queue.items[0].input.attachments, [file]);
+  } finally {
+    await actions.deleteThread(threadId);
+  }
+});
+
+test("a failed first launch keeps the original message and attachments separate from new drafts", async (t) => {
+  const { getState, storeActions: actions } = await loadStoreModule();
+  await actions.init();
+  const { draftKey } = actions.startDraftThread(null);
+  const source = composerDrafts.forThread(draftKey);
+  const original = await previewBackend.stageAttachment("first.md");
+  const newer = await previewBackend.stageAttachment("second.md");
+  source.setPrompt("first");
+  source.begin(source.read(), "stage")(true, [original]);
+  const finish = source.begin(source.read(), "send");
+  const gate = Promise.withResolvers();
+  const send = t.mock.method(previewBackend, "sendMessage", async () => {
+    await gate.promise;
+    throw new Error("offline");
+  });
+  const pending = actions.sendOrQueueMessage({
+    threadId: draftKey, prompt: "first", attachments: [original], agentId: "codex", executionMode: "plan",
+  });
+  await t.waitFor(() => assert.equal(send.mock.callCount(), 1));
+  const threadId = getState().activeThreadId;
+  try {
+    const target = composerDrafts.forThread(threadId);
+    target.setPrompt("second");
+    target.begin(target.read(), "stage")(true, [newer]);
+    await actions.sendOrQueueMessage({ threadId, prompt: "follow up" });
+    // The draft key may already be reused before the old send fails.
+    actions.startDraftThread(null);
+    source.setPrompt("another conversation");
+    gate.resolve();
+    const accepted = await pending;
+    finish(accepted);
+    assert.equal(accepted, false);
+    assert.equal(source.read().prompt, "another conversation");
+    assert.equal(target.read().prompt, "second");
+    assert.deepEqual(target.read().attachments, [newer]);
+    const queue = getState().messageQueues[threadId];
+    assert.equal(queue.paused, true);
+    assert.deepEqual(queue.items.map((item) => item.input.prompt), ["first", "follow up"]);
+    assert.deepEqual(queue.items[0].input.attachments, [original]);
+    assert.equal(queue.items[0].input.executionMode, "plan");
+    assert.equal(queue.items[0].input.threadId, threadId);
+  } finally {
+    gate.resolve();
+    composerDrafts.discard(draftKey);
+    await actions.deleteThread(threadId);
+  }
+});
+
+test("a failed thread creation keeps edits separate and retries only the original submission", async (t) => {
+  const { getState, storeActions: actions } = await loadStoreModule();
+  await actions.init();
+  const { draftKey } = actions.startDraftThread(null);
+  const source = composerDrafts.forThread(draftKey);
+  const first = await previewBackend.stageAttachment("first.md");
+  const later = await previewBackend.stageAttachment("later.md");
+  source.setPrompt("A");
+  source.begin(source.read(), "stage")(true, [first]);
+  const finish = source.begin(source.read(), "send");
+  const gate = Promise.withResolvers();
+  t.mock.method(previewBackend, "createThread", () => gate.promise, { times: 1 });
+  const send = t.mock.method(previewBackend, "sendMessage");
+  const pending = actions.sendOrQueueMessage({ threadId: draftKey, prompt: "A", attachments: [first] });
+  source.setPrompt("B");
+  gate.reject(new Error("cannot create"));
+  finish(await pending);
+  assert.equal(getState().messageQueues[draftKey].paused, true);
+  assert.equal(source.read().prompt, "B");
+  assert.deepEqual(source.read().attachments, []);
+  source.begin(source.read(), "stage")(true, [later]);
+  actions.resumeMessageQueue(draftKey);
+  await t.waitFor(() => assert.equal(send.mock.callCount(), 1));
+  const threadId = getState().activeThreadId;
+  try {
+    const [input] = send.mock.calls[0].arguments;
+    assert.equal(input.prompt, "A");
+    assert.deepEqual(input.attachments, [first]);
+    const draft = composerDrafts.forThread(threadId).read();
+    assert.equal(draft.prompt, "B");
+    assert.deepEqual(draft.attachments, [later]);
+    assert.equal(getState().messageQueues[draftKey], undefined);
+    assert.equal(source.read().prompt, "");
+  } finally {
+    await actions.cancelTurn(threadId);
+    await actions.deleteThread(threadId);
+  }
+});
+
+test("stopping first creation preserves edits made before the thread ID was assigned", async (t) => {
+  const { getState, storeActions: actions } = await loadStoreModule();
+  await actions.init();
+  const { draftKey } = actions.startDraftThread(null);
+  const source = composerDrafts.forThread(draftKey);
+  const file = await previewBackend.stageAttachment("first.md");
+  source.begin(source.read(), "stage")(true, [file]);
+  const finish = source.begin(source.read(), "send");
+  const gate = Promise.withResolvers();
+  const create = previewBackend.createThread;
+  t.mock.method(previewBackend, "createThread", async (...args) => {
+    await gate.promise;
+    return create(...args);
+  });
+  const send = t.mock.method(previewBackend, "sendMessage");
+  const pending = actions.sendOrQueueMessage({ threadId: draftKey, prompt: "", attachments: [file] });
+  source.setPrompt("new input");
+  await actions.cancelTurn(draftKey);
+  gate.resolve();
+  const accepted = await pending;
+  finish(accepted);
+  const threadId = getState().activeThreadId;
+  try {
+    assert.equal(accepted, false);
+    assert.equal(send.mock.callCount(), 0);
+    const draft = composerDrafts.forThread(threadId).read();
+    assert.equal(draft.prompt, "new input");
+    assert.deepEqual(draft.attachments, []);
+    assert.equal(getState().messageQueues[threadId].paused, true);
+    assert.deepEqual(getState().messageQueues[threadId].items[0].input.attachments, [file]);
+  } finally {
+    await actions.deleteThread(threadId);
+  }
+});
+
+test("archiving and restoring a running preview conversation keeps its live status", async () => {
+  const { getState, storeActions: actions } = await loadStoreModule();
+  await actions.init();
+  const { threadId } = await actions.createThread({ projectId: null, agentId: "codex" });
+  try {
+    await actions.sendOrQueueMessage({ threadId, prompt: "keep running" });
+    for (const archived of [true, false]) {
+      await actions.updateThread({ threadId, archived });
+      const thread = getState().threads.find((th) => th.threadId === threadId);
+      assert.equal(thread.archived, archived);
+      assert.equal(thread.status, "running");
+    }
+  } finally {
+    await actions.cancelTurn(threadId);
+    await actions.deleteThread(threadId);
+  }
+});
+
 test("queued sends wait for approval and auto-review, then run in order in the original chat", async (t) => {
   const { getState, storeActions } = await loadStoreModule();
   const { sshBinding } = await import("./ipc/ssh.ts");

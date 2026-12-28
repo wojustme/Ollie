@@ -1059,6 +1059,164 @@ async fn gc_never_deletes_user_non_ollie_worktrees() {
 }
 
 #[tokio::test]
+async fn private_index_tracks_ignored_files_in_turn_diff_live_diff_and_revert() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    commit_file(root, "config/app.json", "version one\n", "config").await;
+    commit_file(root, ".gitignore", "config/\n", "ignore local config").await;
+    std::fs::write(root.join("config/local.json"), "private").unwrap();
+    let user_index = root.join(".git/index");
+    let original = std::fs::read(&user_index).unwrap();
+
+    let pre = capture_snapshot(root, "ignored", 1, SnapshotPhase::Pre)
+        .await
+        .unwrap()
+        .unwrap();
+    run_git(root, &["diff", "--exit-code", "HEAD", &pre])
+        .await
+        .unwrap();
+    std::fs::write(root.join("config/app.json"), "version two\n").unwrap();
+    let post = capture_snapshot(root, "ignored", 1, SnapshotPhase::Post)
+        .await
+        .unwrap()
+        .unwrap();
+    let checked_tree = ollie_workspace::git::current_workspace_tree(root)
+        .await
+        .unwrap()
+        .unwrap();
+    run_git(root, &["diff", "--exit-code", &checked_tree, &post])
+        .await
+        .unwrap();
+    for (from, to) in [(Some(pre.as_str()), Some(post.as_str())), (None, None)] {
+        let diff = compute_diff(root, "ignored", from, to).await.unwrap();
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].path, "config/app.json");
+        assert_eq!(diff.files[0].status, DiffFileStatus::Modified);
+        assert!(diff.files[0].patch.contains("+version two"));
+    }
+    revert_to_snapshot(root, &pre).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("config/app.json")).unwrap(),
+        "version one\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("config/local.json")).unwrap(),
+        "private"
+    );
+    assert_eq!(std::fs::read(user_index).unwrap(), original);
+}
+
+#[tokio::test]
+async fn private_index_captures_unmerged_ignored_files_without_resolving_the_real_index() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    let path = "config/app.txt";
+    let base = commit_file(root, path, "base\n", "base").await;
+    let theirs = commit_file(root, path, "theirs\n", "theirs").await;
+    let ours = commit_file(root, path, "ours\n", "ours").await;
+    run_git(root, &["read-tree", "-m", &base, &ours, &theirs])
+        .await
+        .unwrap();
+    let conflicts = run_git(root, &["ls-files", "-u"]).await.unwrap();
+    assert_eq!(conflicts.stdout.lines().count(), 3);
+    std::fs::write(root.join(".gitignore"), "config/\n").unwrap();
+    std::fs::write(root.join("config/secret"), "private").unwrap();
+    std::fs::write(root.join(path), "manual resolution\n").unwrap();
+    let user_index = root.join(".git/index");
+    let original = std::fs::read(&user_index).unwrap();
+
+    let pre = capture_snapshot(root, "conflict", 1, SnapshotPhase::Pre)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        run_git(root, &["show", &format!("{pre}:{path}")])
+            .await
+            .unwrap()
+            .stdout,
+        "manual resolution\n"
+    );
+    assert_eq!(
+        run_git(root, &["ls-tree", "-r", "--name-only", &pre, "config"])
+            .await
+            .unwrap()
+            .stdout
+            .trim(),
+        path
+    );
+    assert_eq!(std::fs::read(user_index).unwrap(), original);
+}
+
+#[tokio::test]
+async fn private_index_never_force_adds_an_ignored_directory_replacing_a_tracked_file() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    commit_file(root, "config", "tracked", "config").await;
+    commit_file(root, ".gitignore", "config\n", "ignore config").await;
+    std::fs::remove_file(root.join("config")).unwrap();
+    std::fs::create_dir(root.join("config")).unwrap();
+    std::fs::write(root.join("config/secret"), "local only").unwrap();
+
+    let diff = compute_diff(root, "ignored", None, None).await.unwrap();
+    assert_eq!(diff.files.len(), 1);
+    assert_eq!(diff.files[0].path, "config");
+    assert_eq!(diff.files[0].status, DiffFileStatus::Deleted);
+}
+
+#[tokio::test]
+async fn private_index_follows_forced_add_and_untracking_without_copying_staged_content() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    commit_file(root, ".gitignore", "*.local\n", "ignore local files").await;
+    let path = "settings more.local";
+    std::fs::write(root.join(path), "stage only").unwrap();
+    std::fs::write(root.join("secret.local"), "never tracked").unwrap();
+    let pre = capture_snapshot(root, "forced", 1, SnapshotPhase::Pre)
+        .await
+        .unwrap()
+        .unwrap();
+    run_git(root, &["add", "-f", "--", path]).await.unwrap();
+    let user_index = root.join(".git/index");
+    let staged = std::fs::read(&user_index).unwrap();
+    std::fs::write(root.join(path), "on disk").unwrap();
+    let post = capture_snapshot(root, "forced", 1, SnapshotPhase::Post)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        run_git(root, &["show", &format!("{post}:{path}")])
+            .await
+            .unwrap()
+            .stdout,
+        "on disk"
+    );
+    assert_eq!(std::fs::read(&user_index).unwrap(), staged);
+    assert_eq!(
+        run_git(root, &["show", &format!(":{path}")])
+            .await
+            .unwrap()
+            .stdout,
+        "stage only"
+    );
+    run_git(root, &["reset", "HEAD", "--", path]).await.unwrap();
+    let unstaged = std::fs::read(&user_index).unwrap();
+    let next = capture_snapshot(root, "forced", 2, SnapshotPhase::Pre)
+        .await
+        .unwrap()
+        .unwrap();
+    for snapshot in [&pre, &next] {
+        run_git(root, &["diff", "--exit-code", "HEAD", snapshot])
+            .await
+            .unwrap();
+    }
+    assert_eq!(std::fs::read(user_index).unwrap(), unstaged);
+}
+
+#[tokio::test]
 async fn private_index_recovers_from_corruption_ignore_changes_and_concurrent_calls() {
     let repo = TempDir::new().unwrap();
     let root = repo.path();

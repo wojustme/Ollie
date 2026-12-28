@@ -120,6 +120,7 @@ async fn fixture() -> (TempDir, Workspace) {
         thread_id: "thread_01".into(),
         default_branch: info.default_branch,
         worktree_path: None,
+        snapshot_edits: Default::default(),
     };
     (home, workspace)
 }
@@ -137,11 +138,17 @@ async fn prepare(home: &TempDir, ws: &mut Workspace, seq: i64) -> Request {
         panic!("{response:?}")
     };
     assert_ne!(wt.worktree_path, ws.repo_root);
-    assert!(wt.pre_snapshot_ref.ends_with(&format!("/{seq}/pre")));
+    assert_eq!(
+        wt.pre_snapshot_ref,
+        ws.snapshot_ref(seq, ollie_workspace::SnapshotPhase::Pre)
+    );
     ws.worktree_path = Some(wt.worktree_path.clone());
     let mut req = AgentTurnRequest::new(
         &ws.thread_id,
-        format!("turn_{seq}"),
+        ws.snapshot_edits
+            .get(&seq)
+            .cloned()
+            .unwrap_or_else(|| format!("turn_{seq}")),
         "codex",
         wt.worktree_path,
         "Test",
@@ -387,6 +394,89 @@ async fn diff_includes_committed_changes_without_a_default_branch() {
     };
     assert_eq!(diff.files.len(), 1);
     assert_eq!(diff.files[0].path, "added.txt");
+}
+
+#[tokio::test]
+async fn re_edit_remote_preparation_and_run_leave_original_snapshot_pair_intact() {
+    use ollie_remote::{WorktreeAction as Action, WorktreeReply as Reply};
+    use ollie_workspace::SnapshotPhase;
+
+    let (home, mut ws) = fixture().await;
+    let original = prepare(&home, &mut ws, 1).await;
+    approve(&home, &original, ApprovalDecision::Allow).await;
+    let file = Path::new(ws.worktree_path.as_ref().unwrap()).join("result.txt");
+    fs::write(&file, "external edit\n").unwrap();
+    let mut edited = ws.clone();
+    edited.snapshot_edits.insert(1, "turn_edited".into());
+    prepare(&home, &mut edited, 1).await;
+    let discard = Request::Worktree {
+        workspace: edited.clone(),
+        action: Action::DiscardEditPre { seq: 1 },
+    };
+    assert!(matches!(
+        rpc(&home, discard.clone()).await,
+        Response::Worktree(Reply::DiscardedEditPre)
+    ));
+    // A new prepare is create-only and succeeds only if the candidate was removed.
+    let replacement = prepare(&home, &mut edited, 1).await;
+    let diff = |workspace: &Workspace| Request::Diff {
+        workspace: workspace.clone(),
+        turn_seq: Some(1),
+        view: View::Full,
+    };
+    let Response::Diff(before) = rpc(&home, diff(&ws)).await else {
+        panic!("original pair unavailable during preparation")
+    };
+    assert!(before.raw_diff.contains("+approved"));
+    assert!(!before.raw_diff.contains("external edit"));
+    assert!(matches!(
+        rpc(&home, diff(&edited)).await,
+        Response::Error(_)
+    ));
+    approve(&home, &replacement, ApprovalDecision::Allow).await;
+    assert!(matches!(rpc(&home, discard).await, Response::Error(_)));
+    let Response::Diff(after) = rpc(&home, diff(&edited)).await else {
+        panic!("edited pair unavailable")
+    };
+    assert!(after.raw_diff.contains(" external edit") && after.raw_diff.contains("+approved"));
+    let Response::Diff(old) = rpc(&home, diff(&ws)).await else {
+        panic!("original pair unavailable after run")
+    };
+    assert_eq!(old.raw_diff, before.raw_diff);
+    let worktree = |action| Request::Worktree {
+        workspace: edited.clone(),
+        action,
+    };
+    let fork = worktree(Action::Fork {
+        child_id: "edited_child".into(),
+        writer_seq: 1,
+    });
+    let Response::Worktree(Reply::Forked {
+        child_id,
+        worktree_path,
+    }) = rpc(&home, fork).await
+    else {
+        panic!("failed to fork the edited writer")
+    };
+    let child = Workspace {
+        thread_id: child_id,
+        worktree_path: Some(worktree_path),
+        ..ws
+    };
+    let Response::Diff(copy) = rpc(&home, diff(&child)).await else {
+        panic!("missing child pair")
+    };
+    assert_eq!(copy.raw_diff, after.raw_diff);
+    let revert = worktree(Action::Revert {
+        turn_seq: 0,
+        latest_writer: 1,
+        latest_phase: SnapshotPhase::Post,
+    });
+    assert!(matches!(
+        rpc(&home, revert).await,
+        Response::Worktree(Reply::Reverted { turn_seq: 0 })
+    ));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "external edit\n");
 }
 
 #[tokio::test]

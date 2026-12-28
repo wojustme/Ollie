@@ -365,6 +365,11 @@ WHERE EXISTS (
 );
 "#;
 
+// Startup recovery must also find in-flight turns whose thread was archived.
+const SCHEMA_V9_SQL: &str = r#"
+CREATE INDEX idx_turns_unfinished ON turns(thread_id) WHERE status IN ('running','pending');
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -387,6 +392,7 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         (6, "session_binding_override_flags", SCHEMA_V6_SQL, false),
         (7, "ssh_project_and_pending_turn", SCHEMA_V7_SQL, false),
         (8, "thread_computer_scope", SCHEMA_V8_SQL, false),
+        (9, "unfinished_turns", SCHEMA_V9_SQL, false),
     ];
 
     for &(version, name, sql, disable_foreign_keys) in migrations {

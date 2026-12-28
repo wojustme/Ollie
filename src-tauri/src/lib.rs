@@ -137,7 +137,7 @@ pub fn run() {
                 bridge.clone() as Arc<dyn HostBridge>,
             );
 
-            engine.recover_interrupted_state();
+            engine.recover_interrupted_state()?;
             let engine_for_ext = Arc::clone(&engine);
             tauri::async_runtime::spawn(async move {
                 engine_for_ext.start_chrome_extension_bridge();

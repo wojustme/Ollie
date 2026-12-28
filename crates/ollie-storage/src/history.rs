@@ -16,6 +16,12 @@ pub struct SessionBinding {
     pub has_speed_override: bool,
 }
 
+pub struct SnapshotRecord {
+    pub turn_id: String,
+    pub pre: Option<String>,
+    pub post: Option<String>,
+}
+
 impl OllieStore {
     /// Page the desktop actions retained with their original turns. Project
     /// only metadata, never the typed text, tool output, or screenshots.
@@ -184,13 +190,22 @@ impl OllieStore {
         thread_id: &str,
         recipient: &str,
     ) -> OllieResult<Option<String>> {
+        self.handoff_before(thread_id, recipient, None)
+    }
+
+    pub fn handoff_before(
+        &self,
+        thread_id: &str,
+        recipient: &str,
+        before: Option<i64>,
+    ) -> OllieResult<Option<String>> {
         let previous: Option<String> = self
             .conn
             .lock()
             .query_row(
-                "SELECT agent_id FROM turns WHERE thread_id=?1 AND status='completed'
+                "SELECT agent_id FROM turns WHERE thread_id=?1 AND status='completed' AND seq<?3
                  AND (review_of_seq IS NULL OR agent_id<>?2) ORDER BY seq DESC LIMIT 1",
-                params![thread_id, recipient],
+                params![thread_id, recipient, before.unwrap_or(i64::MAX)],
                 |r| r.get(0),
             )
             .optional()
@@ -258,15 +273,32 @@ impl OllieStore {
         thread_id: &str,
         seq: i64,
     ) -> OllieResult<Option<(Option<String>, Option<String>)>> {
+        Ok(self
+            .snapshot_record(thread_id, seq)?
+            .map(|s| (s.pre, s.post)))
+    }
+
+    /// Read the exact turn identity together with both refs, even during a replacement.
+    pub fn snapshot_record(
+        &self,
+        thread_id: &str,
+        seq: i64,
+    ) -> OllieResult<Option<SnapshotRecord>> {
         let conn = self.read_conn();
         let mut stmt = conn
             .prepare_cached(
-                "SELECT pre_snapshot_ref,post_snapshot_ref FROM turns WHERE thread_id=?1 AND seq=?2",
+                "SELECT turn_id,pre_snapshot_ref,post_snapshot_ref FROM turns WHERE thread_id=?1 AND seq=?2",
             )
             .map_err(storage_err)?;
-        stmt.query_row(params![thread_id, seq], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .map_err(storage_err)
+        stmt.query_row(params![thread_id, seq], |r| {
+            Ok(SnapshotRecord {
+                turn_id: r.get(0)?,
+                pre: r.get(1)?,
+                post: r.get(2)?,
+            })
+        })
+        .optional()
+        .map_err(storage_err)
     }
 
     /// No tool payloads, reasoning or large assistant bodies are decoded for cold history.
@@ -321,11 +353,40 @@ impl OllieStore {
         Ok(())
     }
 
-    pub fn mark_interrupted(&self, thread_id: &str) -> OllieResult<()> {
-        self.conn.lock().execute(
-            "UPDATE turns SET status='cancelled',completed_at=?2,error_message='Interrupted by application exit'
-             WHERE thread_id=?1 AND status IN ('running','pending')",params![thread_id,now_rfc3339()]
-        ).map_err(storage_err)?;
-        Ok(())
+    /// Called once before accepting work. Old builds could overwrite a live
+    /// thread's status with 'archived', and a crash can separate any two writes.
+    /// Recover each table independently, preserving SSH receipts for reconnect.
+    pub fn recover_interrupted_state(&self, unconfirmed_ssh: &str) -> OllieResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(storage_err)?;
+        let now = now_rfc3339();
+        tx.execute(
+            "UPDATE threads SET status = CASE
+                WHEN thread_id IN (SELECT thread_id FROM turns WHERE ssh_pending=1)
+                THEN 'error' ELSE 'idle' END
+             WHERE status IN ('running','awaiting_approval','awaiting_question','archived')
+                OR thread_id IN (SELECT thread_id FROM turns WHERE status IN ('running','pending'))",
+            [],
+        )
+        .map_err(storage_err)?;
+        tx.execute(
+            "UPDATE turns SET completed_at=?1,
+                status=CASE WHEN ssh_pending=1 THEN 'failed' ELSE 'cancelled' END,
+                error_message=CASE WHEN ssh_pending=1 THEN ?2 ELSE 'Interrupted by application exit' END
+             WHERE status IN ('running','pending')",
+            params![now, unconfirmed_ssh],
+        )
+        .map_err(storage_err)?;
+        tx.execute(
+            "UPDATE approvals SET status='expired', decided_at=?1 WHERE status='pending'",
+            [&now],
+        )
+        .map_err(storage_err)?;
+        tx.execute(
+            "UPDATE questions SET status='cancelled', answered_at=?1 WHERE status='pending'",
+            [&now],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)
     }
 }

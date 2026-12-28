@@ -125,6 +125,13 @@ export function createDraftCache(
         const draft = read();
         write(id, { ...draft, prompt, revision: draft.revision + 1 });
       },
+      // A failed send owns its prompt and files as one unit. Never append
+      // its files to a newer draft, even an attachment-only one.
+      restoreIfEmpty(prompt: string, attachments: AttachmentRef[] = []) {
+        if (read() !== EMPTY) return false;
+        write(id, { prompt, revision: 1, attachments: [...attachments] });
+        return true;
+      },
       remove(file: AttachmentRef) {
         const draft = read();
         if (!draft.pending) write(id, { ...draft, attachments: draft.attachments.filter((f) => f !== file) });
