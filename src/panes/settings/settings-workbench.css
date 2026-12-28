@@ -251,6 +251,15 @@
   letter-spacing: -0.01em;
 }
 
+.sw-embedded-host .agents-pane.agents-pane-embedded .tools-heading {
+  padding: 18px 22px 6px;
+  border-bottom: none;
+}
+
+.sw-embedded-host .agents-pane.agents-pane-embedded .tools-heading .agents-pane-title {
+  font-size: 16px;
+}
+
 .sw-embedded-host .agents-pane.agents-pane-embedded .agents-md-left {
   width: 232px;
 }

@@ -24,7 +24,7 @@ Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebVi
 - **四级安全执行模式与 Fail-Closed 审批 / 4-Tier Execution Modes & Fail-Closed Gates**  
   在输入框右下角选择「规划」「请求批准」「自动改码」或「完全访问」，项目可设置上限。本地对话选择「完全访问」时免审批自动放行工具、MCP 与本轮额外沙箱权限申请；规划、独立审查与远端 SSH 仍严格受限。各 CLI 的沙箱与权限对照详见[四个智能体的权限对照](docs/permissions.md)。
 - **内置 MCP 框架与纯 Rust Browser-Use / Built-in MCP & Pure-Rust CDP Browser-Use**  
-  内置纯 Rust `ollie-mcp` stdio 服务（支持 MCP `2024-11-05` / `2025-03-26`，由主程序 `mcp-stdio` 子命令或同目录 `ollie-mcp` 二进制托管）与纯 Rust CDP 浏览器自动化引擎 `ollie-browser`（17 个浏览器工具、持久化独立 Profile、AXTree + DOM 交互快照、CAPTCHA/登录墙检测与外部 `http`/`ws` CDP 接入）。同时支持在设置中管理外部 stdio MCP Servers，按轮次注入至 Codex、Claude Code 与 ACP 智能体，并在 `Plan` 模式下服务端拦截非只读工具。
+  内置纯 Rust `ollie-mcp` stdio 服务（支持 MCP `2024-11-05` / `2025-03-26`，由主程序 `mcp-stdio` 子命令或同目录 `ollie-mcp` 二进制托管）与纯 Rust CDP 浏览器自动化引擎 `ollie-browser`（17 个浏览器工具、持久化独立 Profile、AXTree + DOM 交互快照、CAPTCHA/登录墙检测与外部 `http`/`ws` CDP 接入）。可在「应用设置 → 工具与 MCP → 外部 MCP」中管理外部 stdio MCP 服务，按轮次注入至 Codex、Claude Code 与 ACP 智能体，并在 `Plan` 模式下服务端拦截非只读工具。
 - **无项目直聊与懒创建草稿 / Project-less Direct Chat & Lazy Drafts**  
   无需绑定 Git 仓库或文件夹即可发起独立直聊，每个直聊自动分配 `<OLLIE_HOME>/chats/<thread_id>` 隔离工作目录。新建对话在首次发送前仅保持前端懒草稿状态，避免产生空白历史会话。
 - **BYOS 多账号池与系统钥匙串 / BYOS Multi-Account Pool & OS Keychain**  
@@ -57,7 +57,7 @@ Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebVi
 
 Ollie 内置 Manifest V3 **Ollie Browser Bridge** 插件，通过本地 Native Messaging（`com.ollie.browser_bridge`，零本地监听端口）与桌面端建立待命连接，直接复用日常已登录的 Chrome / Edge / Brave / Arc / Chromium 会话：
 
-1. **安装插件**：在 Ollie 桌面端打开「智能体管理 → MCP 与 Browser-Use」，点击 **「打开本地插件目录」** 一键释放并定位至 `~/.ollie/browser/chrome-extension`（Windows 为 `%LOCALAPPDATA%\Ollie\browser\chrome-extension`，桌面端升级时自动同步更新）；也可从 GitHub Release 下载 `Ollie_<version>_chrome_extension.zip` 解压加载（或使用 `Ollie_<version>_chrome_extension.crx` 进行企业策略/离线分发）。
+1. **安装插件**：在 Ollie 桌面端打开「应用设置 → 工具与 MCP → 内置工具 → 浏览器操控 → 当前 Chrome 会话 → 安装指引」，点击 **「打开本地插件目录」** 一键释放并定位至 `~/.ollie/browser/chrome-extension`（Windows 为 `%LOCALAPPDATA%\Ollie\browser\chrome-extension`，桌面端升级时自动同步更新）；也可从 GitHub Release 下载 `Ollie_<version>_chrome_extension.zip` 解压加载（或使用 `Ollie_<version>_chrome_extension.crx` 进行企业策略/离线分发）。
 2. **加载至浏览器**：在 Chrome 地址栏打开 `chrome://extensions`，开启右上角 **开发者模式（Developer mode）**，点击 **加载已解压的扩展程序（Load unpacked）** 并选择上述目录。Ollie 启动时会自动为本机已安装的 Chromium 浏览器注册 Native Messaging 清单，插件加载后无需重启 Ollie 即可自动变为「已连接」。
 3. **`Ollie` 标签组与按需调试**：
    - 默认在浏览器中自动创建归入蓝色 **`Ollie` 标签组** 的新标签页（不覆盖当前正在阅读的页面），智能体仍可按需列出或切换其他普通标签页；也可在设置下拉框中固定指定起始标签页。
@@ -66,7 +66,7 @@ Ollie 内置 Manifest V3 **Ollie Browser Bridge** 插件，通过本地 Native M
 
 ### 方式二：`chrome://inspect` 免插件备用连接 / Zero-Extension Remote Debugging Fallback
 
-若不便安装扩展，可在「智能体管理 → MCP 与 Browser-Use」底部展开免插件远程调试入口：
+若不便安装扩展，可在「应用设置 → 工具与 MCP → 内置工具 → 浏览器操控 → 当前 Chrome 会话」中展开免插件远程调试入口：
 
 1. 在 Chrome 地址栏打开 `chrome://inspect/#remote-debugging` 开启远程调试，然后点击「连接当前 Chrome」并在 Chrome 弹窗中确认授权。
 2. 选择「起始标签页」指定智能体从哪一页开始操作（默认选择列表中的首个普通网页，切换起始页建议在两轮对话之间进行；所选页面关闭后请重新选页）。

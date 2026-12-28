@@ -1024,6 +1024,7 @@ export function handleEngineEvent(event: EngineEvent) {
 // ============================================================================
 
 let initTask: Promise<void> | null = null;
+let settingsWrite: Promise<boolean> | null = null;
 let inFlightDoctor: Promise<void> | null = null;
 let inFlightBrowserDoctor: Promise<void> | null = null;
 let browserRequestSeq = 0;
@@ -1032,6 +1033,25 @@ let computerDoctorRequestSeq = 0;
 const inFlightModelRefreshes = new Map<string, Promise<void>>();
 const lastModelFetchAt = new Map<string, number>();
 const MODEL_REFRESH_TTL_MS = 60_000;
+
+async function saveSettings(patch: Partial<AppSettings>): Promise<boolean> {
+  const previous = state.settings;
+  const next = { ...previous, ...patch };
+  // Renaming or removing a server unmounts its editor. Keep the old list
+  // and its drafts until the backend accepts the change.
+  if (patch.mcpServers === undefined) {
+    setState((prev) => ({ ...prev, settings: next }));
+  }
+  try {
+    const saved = await cmd.updateSettings(next);
+    setState((prev) => ({ ...prev, settings: saved }));
+    return true;
+  } catch (err) {
+    setState((prev) => prev.settings === next ? { ...prev, settings: previous } : prev);
+    pushToast(`Failed to save settings: ${errorMessage(err)}`, "error");
+    return false;
+  }
+}
 
 function deriveEffortsFromModels(models: AgentModelDescriptor[]): string[] {
   const order = [
@@ -1548,13 +1568,15 @@ export const storeActions = {
   },
 
   async updateSettings(patch: Partial<AppSettings>) {
-    const next: AppSettings = { ...state.settings, ...patch };
-    setState((prev) => ({ ...prev, settings: next }));
+    // IPC replaces the entire settings object. Merge each patch only after
+    // earlier saves finish so a quick toggle cannot undo a pending MCP edit.
+    const save = () => saveSettings(patch);
+    const task = settingsWrite ? settingsWrite.then(save) : save();
+    settingsWrite = task;
     try {
-      const saved = await cmd.updateSettings(next);
-      setState((prev) => ({ ...prev, settings: saved }));
-    } catch (err) {
-      pushToast(`Failed to save settings: ${errorMessage(err)}`, "error");
+      return await task;
+    } finally {
+      if (settingsWrite === task) settingsWrite = null;
     }
   },
 

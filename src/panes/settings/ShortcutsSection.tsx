@@ -150,8 +150,8 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
               ? "桌面操控全局急停 (Computer-Use)"
               : "Computer-Use Global Emergency Stop",
             note: isZh
-              ? "全局生效，立即中止智能体桌面操控；可在「MCP、浏览器与桌面」中自定义"
-              : "System-wide hotkey to abort desktop control; customizable in MCP, Browser & Computer",
+              ? "全局生效，立即中止智能体桌面操控。可在「工具与 MCP → 内置工具 → 桌面操控」中自定义。"
+              : "Stop desktop control system-wide. Customize in Tools & MCP → Built-in Tools → Computer Control.",
             combos: [
               parseShortcutDisplayKeys(
                 computerEmergencyShortcut.trim() ||

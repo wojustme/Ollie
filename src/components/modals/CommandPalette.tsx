@@ -7,6 +7,7 @@ import { sshLabel } from "../../ipc/ssh";
 interface PaletteAction {
   id: string;
   label: string;
+  keywords?: string;
   group: string;
   shortcut?: string;
   run: () => void;
@@ -133,6 +134,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "open-mcp",
         label: t("agentsModeMcp"),
+        keywords: [t("mcpBuiltinTools"), t("mcpExternal"), t("browserUseTitle"), t("computerUseTitle"), "browser-use computer-use"].join(" "),
         group: grpView,
         run: () => storeActions.openSettings("mcp"),
       },
@@ -195,7 +197,8 @@ export const CommandPalette: React.FC = () => {
     if (!q) return actions;
     return actions.filter(
       (a) =>
-        a.label.toLowerCase().includes(q) || a.group.toLowerCase().includes(q)
+        a.label.toLowerCase().includes(q) || a.group.toLowerCase().includes(q) ||
+        a.keywords?.toLowerCase().includes(q)
     );
   }, [actions, query]);
 

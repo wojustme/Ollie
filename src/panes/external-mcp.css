@@ -1,0 +1,50 @@
+.mcp-inline-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mcp-server-form.mcp-inline-new {
+  background: var(--bg-surface);
+  padding: 16px 18px;
+}
+
+.mcp-inline-new > h3 {
+  margin: 0;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 14px;
+}
+
+.mcp-field-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  gap: 12px;
+}
+
+:is(.mcp-inline-editor, .mcp-inline-new) .tool-disclosure-toggle {
+  min-height: 30px;
+  padding: 5px 0;
+  color: var(--ink-secondary);
+}
+
+:is(.mcp-inline-editor, .mcp-inline-new) .tool-disclosure-label {
+  flex: initial;
+}
+
+.mcp-editor-actions {
+  flex-wrap: wrap;
+}
+
+.mcp-editor-actions > .btn-ghost,
+.mcp-editor-actions > [role="alert"] {
+  margin-right: auto;
+  color: var(--status-danger);
+  overflow-wrap: anywhere;
+}
+
+.mcp-injection-footnote svg {
+  margin-top: 1px;
+  flex-shrink: 0;
+  color: var(--accent);
+}

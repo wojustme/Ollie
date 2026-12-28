@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Chrome,
   Copy,
   FolderOpen,
   Link2,
@@ -38,6 +37,7 @@ import type {
   ChromeExtensionInstallRecord,
   CurrentChromeStatus,
 } from "../ipc/types";
+import { ToolDisclosure } from "./ToolRow";
 
 const EXTENSIONS_PAGE = "chrome://extensions";
 const DEBUG_PAGE = "chrome://inspect/#remote-debugging";
@@ -52,7 +52,13 @@ const IDLE: CurrentChromeStatus = {
 type Action = "load" | "poll" | "refresh" | "connect" | "reconnect" | "disconnect" | "select";
 type Failure = { action: Action; reason: string };
 
-export function useCurrentChrome(active: boolean) {
+interface ChromeSummary {
+  status: string;
+  tone: "ok" | "warn" | "neutral" | "danger";
+}
+
+export function useCurrentChrome(active: boolean, extensionEnabled = true) {
+  const { t } = useI18n();
   const [status, setStatus] = useState<CurrentChromeStatus>(IDLE);
   const [busy, setBusy] = useState<Action | null>("load");
   const [error, setError] = useState<Failure | null>(null);
@@ -164,7 +170,38 @@ export function useCurrentChrome(active: boolean) {
   }, [active, status.state, run]);
 
   const state = busy === "connect" ? "connecting" : status.state;
+  const extension = useExtensionCheck(
+    active,
+    busy === "load",
+    status,
+    extensionEnabled
+  );
+  let summary: ChromeSummary;
+  if (!active) {
+    summary = { status: t("mcpDisabled"), tone: "neutral" };
+  } else if (state === "lost") {
+    summary = { status: t("chromeLost"), tone: "danger" };
+  } else if (state === "connecting" || busy === "reconnect") {
+    summary = { status: t("chromeConnecting"), tone: "neutral" };
+  } else if (error) {
+    summary = { status: t("chromeCheckBadgeAttention"), tone: "warn" };
+  } else if (state === "connected") {
+    summary = { status: t("chromeConnected"), tone: "ok" };
+  } else if (!extensionEnabled) {
+    summary = { status: t("chromeExtDisabledBadge"), tone: "neutral" };
+  } else if (busy === "load" || extension.checkRunning) {
+    summary = { status: t("chromeCheckingExtension"), tone: "neutral" };
+  } else if (extension.checkError) {
+    summary = { status: t("chromeCheckBadgeAttention"), tone: "warn" };
+  } else if (extension.extensionPaused) {
+    summary = { status: t("chromePluginPaused"), tone: "neutral" };
+  } else {
+    summary = { status: t("chromePluginDisconnected"), tone: "warn" };
+  }
+
   return {
+    summary,
+    ...extension,
     status,
     state,
     busy,
@@ -450,8 +487,7 @@ export function ChromeExtensionCheckPanel({
   };
 
   const showChips =
-    (expanded || !report.ready) &&
-    (report.installations.length > 0 || report.liveConnected);
+    expanded && (report.installations.length > 0 || report.liveConnected);
   const checkedTime = formatCheckTime(report.checkedAt);
 
   return (
@@ -685,72 +721,29 @@ function ChromeTabs({ session }: { session: Session }) {
   );
 }
 
-export function CurrentChrome({
-  enabled,
-  extensionEnabled = true,
-  session,
-}: {
-  enabled: boolean;
-  extensionEnabled?: boolean;
-  session: Session;
-}) {
+function useExtensionCheck(
+  enabled: boolean,
+  checking: boolean,
+  status: CurrentChromeStatus,
+  extensionEnabled: boolean
+) {
   const { t } = useI18n();
-  const {
-    status,
-    state,
-    busy,
-    error,
-    connect,
-    reconnectExtension,
-    disconnect,
-    refresh,
-  } = session;
-
-  const [fallbackOpen, setFallbackOpen] = useState(false);
-  const [openingDir, setOpeningDir] = useState(false);
-  const [dirOpened, setDirOpened] = useState(false);
-  const [preparedDir, setPreparedDir] = useState<string | null>(null);
   const [checkReport, setCheckReport] =
     useState<ChromeExtensionCheckReport | null>(null);
   const [checkRunning, setCheckRunning] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
-  const [checkExpanded, setCheckExpanded] = useState(false);
-
-  const mountedRef = useRef(true);
   const checkSeqRef = useRef(0);
-  const userToggledCheckRef = useRef(false);
-  const lastAutoCheckKeyRef = useRef<string | null>(null);
-
-  const checking = enabled && busy === "load";
-  const connecting = enabled && state === "connecting";
-  const connected = enabled && state === "connected";
-  const lost = enabled && state === "lost";
-  const isExtension = status.source === "extension";
-  const extensionDir =
-    preparedDir || status.extensionDir || checkReport?.extensionDir || "";
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   const runExtensionCheck = useCallback(
     async ({ manual }: { manual: boolean }) => {
       const seq = ++checkSeqRef.current;
       setCheckRunning(true);
       setCheckError(null);
-      if (manual) {
-        userToggledCheckRef.current = true;
-        setCheckExpanded(true);
-      }
       try {
         const report = await checkChromeExtension();
-        if (!mountedRef.current || seq !== checkSeqRef.current) return null;
+        if (seq !== checkSeqRef.current) return null;
         setCheckReport(report);
         if (manual) {
-          setCheckExpanded(true);
           if (report.ready) {
             const browser = primaryBrowserLabel(report) ?? "Chrome";
             if (report.pingMs !== null) {
@@ -776,14 +769,10 @@ export function CurrentChrome({
               report.overallStatus === "error" ? "error" : "warn"
             );
           }
-        } else if (!report.ready) {
-          setCheckExpanded(true);
-        } else if (!userToggledCheckRef.current) {
-          setCheckExpanded(false);
         }
         return report;
       } catch (err) {
-        if (!mountedRef.current || seq !== checkSeqRef.current) return null;
+        if (seq !== checkSeqRef.current) return null;
         const reason = err instanceof Error ? err.message : String(err);
         setCheckError(reason);
         if (manual) {
@@ -791,7 +780,7 @@ export function CurrentChrome({
         }
         return null;
       } finally {
-        if (mountedRef.current && seq === checkSeqRef.current) {
+        if (seq === checkSeqRef.current) {
           setCheckRunning(false);
         }
       }
@@ -799,24 +788,91 @@ export function CurrentChrome({
     [t]
   );
 
-  const statusTransitionKey = `${status.state}|${status.source ?? ""}|${status.extensionVersion ?? ""}|${extensionEnabled ? 1 : 0}`;
-
+  // Polling refreshes the tabs array. Probe the extension only when the
+  // connection itself changes, independently of any disclosure being open.
   useEffect(() => {
     if (!enabled) {
-      checkSeqRef.current++;
-      lastAutoCheckKeyRef.current = null;
-      userToggledCheckRef.current = false;
       setCheckReport(null);
       setCheckError(null);
       setCheckRunning(false);
-      setCheckExpanded(false);
       return;
     }
     if (checking) return;
-    if (lastAutoCheckKeyRef.current === statusTransitionKey) return;
-    lastAutoCheckKeyRef.current = statusTransitionKey;
     void runExtensionCheck({ manual: false });
-  }, [enabled, checking, statusTransitionKey, runExtensionCheck]);
+    return () => {
+      checkSeqRef.current++;
+    };
+  }, [
+    enabled,
+    checking,
+    status.state,
+    status.source,
+    status.extensionVersion,
+    extensionEnabled,
+    runExtensionCheck,
+  ]);
+
+  const extensionPaused = checkReport?.items.some((item) => item.code === "paused");
+  return { checkReport, checkRunning, checkError, extensionPaused, runExtensionCheck };
+}
+
+interface CurrentChromeProps {
+  enabled: boolean;
+  extensionEnabled?: boolean;
+  session: Session;
+}
+
+export function CurrentChrome(props: CurrentChromeProps) {
+  const { t } = useI18n();
+  const { summary } = props.session;
+  return (
+    <ToolDisclosure
+      icon={Puzzle}
+      label={t("chromeSession")}
+      status={summary.status}
+      tone={summary.tone}
+    >
+      <ChromeSessionDetails {...props} />
+    </ToolDisclosure>
+  );
+}
+
+function ChromeSessionDetails({
+  enabled,
+  extensionEnabled = true,
+  session,
+}: CurrentChromeProps) {
+  const { t } = useI18n();
+  const {
+    status,
+    state,
+    checkReport,
+    checkRunning,
+    checkError,
+    runExtensionCheck,
+    busy,
+    error,
+    connect,
+    reconnectExtension,
+    disconnect,
+    refresh,
+  } = session;
+
+  const [fallbackOpen, setFallbackOpen] = useState(false);
+  const [openingDir, setOpeningDir] = useState(false);
+  const [dirOpened, setDirOpened] = useState(false);
+  const [preparedDir, setPreparedDir] = useState<string | null>(null);
+  const [checkExpanded, setCheckExpanded] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+
+  const checking = enabled && busy === "load";
+  const connecting = enabled && state === "connecting";
+  const connected = enabled && state === "connected";
+  const lost = enabled && state === "lost";
+  const isExtension = status.source === "extension";
+  const disconnected = enabled && !checking && state === "disconnected";
+  const extensionDir =
+    preparedDir || status.extensionDir || checkReport?.extensionDir || "";
 
   useEffect(() => {
     if (!dirOpened) return;
@@ -868,10 +924,15 @@ export function CurrentChrome({
     if (next && next.state === "disconnected") {
       pushToast(t("chromeReconnectWaitingToast"), "info");
     }
-    if (next) {
-      lastAutoCheckKeyRef.current = `${next.state}|${next.source ?? ""}|${next.extensionVersion ?? ""}|${extensionEnabled ? 1 : 0}`;
+    // A change of connection already refreshes the report via useExtensionCheck.
+    if (
+      next &&
+      next.state === status.state &&
+      next.source === status.source &&
+      next.extensionVersion === status.extensionVersion
+    ) {
+      void runExtensionCheck({ manual: false });
     }
-    void runExtensionCheck({ manual: false });
   };
 
   const handleReconnectLost = () => {
@@ -882,17 +943,25 @@ export function CurrentChrome({
     void handleReconnectExtension();
   };
 
-  const subtitle = !enabled
-    ? t("chromeDisabled")
-    : checking
-      ? t("checking")
-      : connecting
-        ? t("chromeWaiting")
-        : connected
-          ? t(isExtension ? "chromeExtensionConnectedHint" : "chromeTemporary")
-          : lost
-            ? t("chromeLostHint")
-            : t(extensionEnabled ? "chromeExtensionIntro" : "chromeExtensionPausedHint");
+  function sessionHint() {
+    if (!enabled) return t("chromeDisabled");
+    if (checking) return t("checking");
+    if (connecting) return t("chromeWaiting");
+    if (connected) return t(isExtension ? "chromeExtensionConnectedHint" : "chromeTemporary");
+    if (lost) return t("chromeLostHint");
+    if (!extensionEnabled) return t("chromeExtensionPausedHint");
+    if (session.extensionPaused) return t("chromeCheckHintBridgePaused");
+    switch (checkReport?.items.find((item) => item.id === "browser_install")?.code) {
+      case "installed_enabled":
+        return t("chromeCheckHintLiveInstalledNotConnected");
+      case "installed_disabled":
+        return t("chromeCheckCodeInstallDisabled");
+      case "unregistered_id":
+        return t("chromeCheckCodeInstallUnregisteredId");
+      default:
+        return t("chromeExtensionIntro");
+    }
+  }
 
   const connectedBadgeLabel = isExtension
     ? status.extensionVersion
@@ -904,19 +973,12 @@ export function CurrentChrome({
     <section className="current-chrome" aria-label={t("chromeSession")}>
       <div className="chrome-header">
         <div className="chrome-info" role="status">
-          <div className="browser-doctor-top">
-            {checking || connecting ? (
-              <Loader2 className="spin" size={15} />
-            ) : (
-              <Chrome size={16} />
-            )}
-            <span className="browser-doctor-name">{t("chromeSession")}</span>
-            {connected && (
+          {connected && (
+            <div className="browser-doctor-top">
               <span className="badge badge-ok">{connectedBadgeLabel}</span>
-            )}
-            {lost && <span className="badge badge-warn">{t("chromeLost")}</span>}
-          </div>
-          <p className="mcp-card-subtitle">{subtitle}</p>
+            </div>
+          )}
+          <p className="mcp-card-subtitle">{sessionHint()}</p>
         </div>
 
         <div className="chrome-actions">
@@ -937,6 +999,20 @@ export function CurrentChrome({
                   ? t("chromeCheckingExtension")
                   : t("chromeCheckExtension")}
               </span>
+            </button>
+          )}
+          {disconnected && extensionEnabled && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!!busy}
+              onClick={() => void handleReconnectExtension()}
+            >
+              <RefreshCw
+                size={13}
+                className={busy === "reconnect" ? "spin" : ""}
+              />
+              <span>{t("chromeReconnectExtension")}</span>
             </button>
           )}
           {lost && (
@@ -997,91 +1073,90 @@ export function CurrentChrome({
           checking={checkRunning}
           error={checkError}
           expanded={checkExpanded}
-          onToggleExpanded={() => {
-            userToggledCheckRef.current = true;
-            setCheckExpanded((open) => !open);
-          }}
+          onToggleExpanded={() => setCheckExpanded((open) => !open)}
         />
       )}
 
-      {enabled && !checking && !connecting && !connected && !lost && (
+      {disconnected && (
         <>
-          <div className="chrome-extension-panel">
-            <div className="chrome-ext-status-row">
-              <div className="chrome-ext-title">
-                <Puzzle size={14} />
-                <span>{t("chromeExtPanelTitle")}</span>
-              </div>
-              {status.nativeHostInstalled && (
-                <span className="badge badge-ok">
-                  <CheckCircle2 size={11} />
-                  <span>{t("chromeNativeHostReady")}</span>
-                </span>
-              )}
-              {!extensionEnabled && (
-                <span className="badge badge-warn">
-                  {t("chromeExtDisabledBadge")}
-                </span>
-              )}
-            </div>
+          <div className="chrome-fallback-disclosure">
+            <button
+              type="button"
+              className="chrome-fallback-toggle"
+              aria-expanded={guideOpen}
+              onClick={() => setGuideOpen((open) => !open)}
+            >
+              {guideOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <span>{t("chromeInstallGuide")}</span>
+            </button>
 
-            {extensionDir && (
-              <div className="chrome-ext-dir-row">
-                <span className="chrome-ext-dir-label">
-                  {t("chromeExtDirLabel")}
-                </span>
-                <CopySnippet text={extensionDir} compact />
+            {guideOpen && (
+              <div className="chrome-extension-panel">
+                <div className="chrome-ext-status-row">
+                  <div className="chrome-ext-title">
+                    <Puzzle size={14} />
+                    <span>{t("chromeExtPanelTitle")}</span>
+                  </div>
+                  {status.nativeHostInstalled && (
+                    <span className="badge badge-ok">
+                      <CheckCircle2 size={11} />
+                      <span>{t("chromeNativeHostReady")}</span>
+                    </span>
+                  )}
+                  {!extensionEnabled && (
+                    <span className="badge badge-warn">
+                      {t("chromeExtDisabledBadge")}
+                    </span>
+                  )}
+                </div>
+
+                {extensionDir && (
+                  <div className="chrome-ext-dir-row">
+                    <span className="chrome-ext-dir-label">
+                      {t("chromeExtDirLabel")}
+                    </span>
+                    <CopySnippet text={extensionDir} compact />
+                  </div>
+                )}
+
+                <div className="chrome-ext-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={openingDir}
+                    onClick={() => void handleOpenExtensionDir()}
+                  >
+                    {openingDir ? (
+                      <Loader2 size={13} className="spin" />
+                    ) : dirOpened ? (
+                      <Check size={13} />
+                    ) : (
+                      <FolderOpen size={13} />
+                    )}
+                    <span>{t("chromeOpenExtensionDir")}</span>
+                  </button>
+                </div>
+
+                <ol className="chrome-ext-step-list">
+                  <li className="chrome-ext-step">
+                    <span className="chrome-ext-step-num">1</span>
+                    <span className="chrome-ext-step-body">
+                      <span>{t("chromeExtStep1Prefix")}</span>{" "}
+                      <CopySnippet text={EXTENSIONS_PAGE} compact />{" "}
+                      <span>{t("chromeExtStep1Suffix")}</span>
+                    </span>
+                  </li>
+                  <li className="chrome-ext-step">
+                    <span className="chrome-ext-step-num">2</span>
+                    <span className="chrome-ext-step-body">{t("chromeExtStep2")}</span>
+                  </li>
+                  <li className="chrome-ext-step">
+                    <span className="chrome-ext-step-num">3</span>
+                    <span className="chrome-ext-step-body">{t("chromeExtStep3")}</span>
+                  </li>
+                </ol>
               </div>
             )}
-
-            <div className="chrome-ext-actions">
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={openingDir}
-                onClick={() => void handleOpenExtensionDir()}
-              >
-                {openingDir ? (
-                  <Loader2 size={13} className="spin" />
-                ) : dirOpened ? (
-                  <Check size={13} />
-                ) : (
-                  <FolderOpen size={13} />
-                )}
-                <span>{t("chromeOpenExtensionDir")}</span>
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={!extensionEnabled || !!busy}
-                onClick={() => void handleReconnectExtension()}
-              >
-                <RefreshCw
-                  size={13}
-                  className={busy === "reconnect" ? "spin" : ""}
-                />
-                <span>{t("chromeReconnectExtension")}</span>
-              </button>
-            </div>
-
-            <ol className="chrome-ext-step-list">
-              <li className="chrome-ext-step">
-                <span className="chrome-ext-step-num">1</span>
-                <span className="chrome-ext-step-body">
-                  <span>{t("chromeExtStep1Prefix")}</span>{" "}
-                  <CopySnippet text={EXTENSIONS_PAGE} compact />{" "}
-                  <span>{t("chromeExtStep1Suffix")}</span>
-                </span>
-              </li>
-              <li className="chrome-ext-step">
-                <span className="chrome-ext-step-num">2</span>
-                <span className="chrome-ext-step-body">{t("chromeExtStep2")}</span>
-              </li>
-              <li className="chrome-ext-step">
-                <span className="chrome-ext-step-num">3</span>
-                <span className="chrome-ext-step-body">{t("chromeExtStep3")}</span>
-              </li>
-            </ol>
           </div>
 
           <div className="chrome-fallback-disclosure">

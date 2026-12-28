@@ -1,14 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Bot, Keyboard, Plug, SlidersHorizontal } from "lucide-react";
 import { useI18n } from "../../i18n";
-import {
-  DEFAULT_BROWSER_USE_SETTINGS,
-  DEFAULT_COMPUTER_USE_SETTINGS,
-  useStoreSelector,
-} from "../../ipc/store";
+import { useStoreSelector } from "../../ipc/store";
 import { BUILTIN_AGENT_IDS } from "../../ipc/types";
 import { isDoctorReady } from "../../utils/agents";
 import { AgentsPane } from "../AgentsPane";
+import { enabledToolCount } from "../ToolsPane";
 import { GeneralSettingsSection } from "./GeneralSettingsSection";
 import { ShortcutsSection } from "./ShortcutsSection";
 import "./settings-workbench.css";
@@ -62,15 +59,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
   const platform = useStoreSelector((s) => s.platform);
   const doctorItems = useStoreSelector((s) => s.doctorItems);
   const customAgents = useStoreSelector((s) => s.customAgents);
-  const activeMcpCount = useStoreSelector((s) => {
-    const browserEnabled =
-      s.settings.browserUse?.enabled ?? DEFAULT_BROWSER_USE_SETTINGS.enabled;
-    const computerEnabled =
-      s.settings.computerUse?.enabled ?? DEFAULT_COMPUTER_USE_SETTINGS.enabled;
-    const enabledExternal =
-      s.settings.mcpServers?.filter((srv) => srv.enabled).length ?? 0;
-    return (browserEnabled ? 1 : 0) + (computerEnabled ? 1 : 0) + enabledExternal;
-  });
+  const activeMcpCount = useStoreSelector((s) => enabledToolCount(s.settings));
   const tabRefs = React.useRef<
     Partial<Record<SettingsSection, HTMLButtonElement | null>>
   >({});
@@ -117,7 +106,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
       },
       {
         id: "mcp",
-        label: isZh ? "MCP、浏览器与桌面" : "MCP, Browser & Computer",
+        label: t("agentsModeMcp"),
         icon: <Plug size={15} />,
         badge: String(activeMcpCount),
       },
@@ -128,6 +117,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
       },
     ],
     [
+      t,
       isZh,
       doctorReady,
       installedAgentsCount,

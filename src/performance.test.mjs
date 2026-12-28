@@ -1426,6 +1426,39 @@ test("lazy draft send preserves prompt and attachments on createThread or sendMe
   }
 });
 
+test("MCP editors retain their server on failed rename and later toggles preserve a successful rename", async () => {
+  const { getState, storeActions, dismissToast } = await loadStoreModule();
+  await storeActions.init();
+  const settings = getState().settings;
+  const update = previewBackend.updateSettings;
+  const server = { id: "docs", name: "Docs", command: "docs", args: [], env: {}, enabled: true };
+  const renamed = { ...server, id: "project_docs" };
+  try {
+    previewBackend.updateSettings = async (next) => next;
+    await storeActions.updateSettings({ mcpServers: [server] });
+    const original = getState().settings.mcpServers;
+    previewBackend.updateSettings = async () => { throw new Error("Unable to write settings"); };
+    const failed = storeActions.updateSettings({ mcpServers: [renamed] });
+    assert.equal(getState().settings.mcpServers, original);
+    assert.equal(await failed, false);
+    assert.equal(getState().settings.mcpServers, original);
+    const toast = getState().toasts.at(-1);
+    assert.match(toast.message, /Unable to write settings/);
+    dismissToast(toast.id);
+
+    previewBackend.updateSettings = async (next) => next;
+    const browserUse = { ...settings.browserUse, enabled: !settings.browserUse?.enabled };
+    const rename = storeActions.updateSettings({ mcpServers: [renamed] });
+    const toggle = storeActions.updateSettings({ browserUse });
+    assert.deepEqual(await Promise.all([rename, toggle]), [true, true]);
+    assert.deepEqual(getState().settings.mcpServers, [renamed]);
+    assert.deepEqual(getState().settings.browserUse, browserUse);
+  } finally {
+    previewBackend.updateSettings = update;
+    await storeActions.updateSettings(settings);
+  }
+});
+
 test("Chrome preview cancels pending connections and keeps tab selection out of settings", async () => {
   const { settings } = await previewBackend.bootstrapState();
   const managed = await previewBackend.probeBrowserDoctor();

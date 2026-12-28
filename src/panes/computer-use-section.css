@@ -1,0 +1,32 @@
+.computer-resolution {
+  min-height: 48px;
+  padding: 8px 0;
+}
+
+.computer-resolution > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.computer-resolution > span svg {
+  color: var(--ink-muted);
+}
+
+.computer-section-card .computer-perm-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+}
+
+.computer-section-card .computer-perm-card,
+.computer-section-card .computer-field-head,
+.computer-section-card .computer-cache-actions {
+  flex-wrap: wrap;
+}
+
+.computer-section-card .computer-kbd,
+.computer-section-card .field-hint {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
