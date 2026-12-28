@@ -2405,7 +2405,7 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
           if (pre && range) {
             if (isMod) {
               ev.preventDefault();
-              onSubmit();
+              if (!ev.repeat) onSubmit();
               return;
             }
             ev.preventDefault();
@@ -2438,18 +2438,11 @@ export const RichMarkdownInput = forwardRef<RichMarkdownInputHandle, RichMarkdow
           }
 
           // Send vs Newline according to sendShortcut
-          if (sendShortcut === "enter") {
-            if (!ev.shiftKey && !isMod) {
-              ev.preventDefault();
-              onSubmit();
-              return;
-            }
-          } else {
-            if (isMod) {
-              ev.preventDefault();
-              onSubmit();
-              return;
-            }
+          if (sendShortcut === "enter" ? !ev.shiftKey && !isMod : isMod) {
+            ev.preventDefault();
+            // A held key must not send the restored draft after saving an edit.
+            if (!ev.repeat) onSubmit();
+            return;
           }
 
           // Otherwise insert structured newline / split current block

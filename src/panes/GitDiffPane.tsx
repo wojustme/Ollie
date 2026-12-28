@@ -31,7 +31,6 @@ import { useI18n } from "../i18n";
 import { Select } from "../components/Select";
 import { SshLocation, SshOffline, useSshOnline } from "../components/SshStatus";
 import * as cmd from "../ipc/commands";
-import { composerDrafts } from "../ipc/drafts";
 import {
   buildDiffFileTree,
   buildFoldedSplitDiffRows,
@@ -50,7 +49,7 @@ import {
   type ParsedDiffRow,
   type SplitDiffRow,
 } from "../ipc/patches";
-import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
+import { currentComposerDraft, pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import { effectiveMode, foreground, patchBudget } from "../ipc/performance";
 import { useForeground } from "../usePerformance";
 import { detectLanguageFromPath, highlightCodeHtml } from "../utils/syntax";
@@ -973,7 +972,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     (line: number) => {
       if (!activeThreadId || !selectedFile) return;
       const refStr = `${selectedFile.path}:L${line}`;
-      const threadDraft = composerDrafts.forThread(activeThreadId);
+      const threadDraft = currentComposerDraft(activeThreadId);
       const current = threadDraft.read().prompt;
       const needsSpace = current.length > 0 && !/\s$/.test(current);
       threadDraft.setPrompt(`${current}${needsSpace ? " " : ""}\`${refStr}\` `);

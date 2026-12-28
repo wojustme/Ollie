@@ -109,23 +109,90 @@
 }
 .compose-queue-header {
   min-height: 22px;
+  flex-wrap: wrap;
   color: var(--accent);
   font-size: 12px;
   font-weight: 600;
 }
 .compose-queue-header:has(button) { color: var(--status-warn); }
 .compose-queue-header button { margin-left: auto; }
+.compose-queue-editing {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-left: 1px solid var(--border-default);
+  padding-left: 10px;
+  margin-left: 3px;
+  font-weight: 500;
+  color: var(--accent);
+}
 .compose-queue ol {
-  margin: 3px 0 0;
+  position: relative;
+  margin: 3px 0 0 -12px;
   padding: 0;
   max-height: min(112px, 16vh);
   overflow-y: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
 }
 .compose-queue li {
   min-height: 28px;
   color: var(--ink-secondary);
 }
+.compose-queue li[aria-current] {
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.compose-queue li[aria-current] .compose-queue-index,
+.compose-queue-actions .icon-btn[aria-pressed="true"] {
+  color: var(--accent);
+  opacity: 1;
+}
+.compose-queue-grip {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 24px;
+  margin-right: -6px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-muted);
+  opacity: .6;
+  cursor: grab;
+  touch-action: none;
+}
+.compose-queue-grip:disabled { visibility: hidden; }
+.compose-queue-grip:is(:hover, :focus-visible),
+.is-dragged .compose-queue-grip {
+  color: var(--accent);
+  background: var(--accent-soft);
+  opacity: 1;
+}
+.compose-queue-grip:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.compose-queue .is-reordering {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grabbing;
+}
+.compose-queue .is-reordering li:not(.is-dragged) {
+  transition: transform 120ms ease-out;
+}
+.compose-queue .is-dragged {
+  position: relative;
+  z-index: 1;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  box-shadow: inset 0 0 0 1px var(--accent-border), var(--shadow-sm);
+  color: var(--ink-primary);
+}
+.compose-queue .is-dragged .compose-queue-grip { cursor: grabbing; }
 .compose-queue-index,
 .compose-queue-files {
   color: var(--ink-muted);
@@ -140,8 +207,31 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.compose-queue li .icon-btn { width: 23px; height: 23px; }
-.compose-queue li .icon-btn:hover { color: var(--status-danger); }
+.compose-queue-actions {
+  display: flex;
+  flex: none;
+  gap: 3px;
+}
+.compose-queue-actions .icon-btn {
+  width: 24px;
+  height: 24px;
+  color: var(--ink-muted);
+}
+.compose-queue-actions .icon-btn:hover:not(:disabled) {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.compose-queue-actions .compose-queue-remove:hover:not(:disabled) {
+  color: var(--status-danger);
+  background: var(--status-danger-bg);
+}
+.compose-queue-attach-hint {
+  color: var(--ink-muted);
+  font-size: 12px;
+  margin-left: 4px;
+  white-space: nowrap;
+}
+.composer-box.is-reediting .attachment-row { padding-inline: 7px; align-items: center; }
 
 .composer-textarea {
   width: 100%;
@@ -453,7 +543,6 @@
 .config-pill-detail { font-size: 11.5px; font-weight: 500; margin-left: 4px; color: var(--ink-muted); }
 .composer-config-trigger > svg { flex: none; margin-left: 2px; }
 
-.compose-steer,
 .compose-send-single {
   height: 29px;
   padding: 0 11px;
@@ -988,14 +1077,14 @@
   .composer-config-trigger > strong { max-width: 104px; }
 }
 @container (max-width: 680px) {
+  .compose-queue-attach-hint { display: none; }
   .composer-toolbar { --tool-gap: 3px; }
   .compose-fold span, .compose-send-main kbd, .compose-send-kbd { display: none; }
-  .compose-steer, .compose-send-single { padding-inline: 8px; }
+  .compose-send-single { padding-inline: 8px; }
   .composer-config-trigger > strong { max-width: 88px; }
   .composer-actions { gap: var(--tool-gap); }
 }
 @container (max-width: 540px) {
-  .composer-toolbar:has(.compose-steer) { flex-wrap: wrap; }
   .composer-config-trigger { font-size: 12px; gap: 4px; padding-inline: 5px; }
   .composer-config-trigger > svg { margin-left: 0; }
   .config-pill-model { padding-left: 4px; }
@@ -1007,6 +1096,7 @@
   .config-pill-model { display: none; }
 }
 @container (max-width: 460px) {
+  .compose-queue-attach span { display: none; }
   .composer-toolbar { flex-wrap: wrap; }
   .composer-actions { max-width: 100%; flex-wrap: wrap; }
 }

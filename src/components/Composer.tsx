@@ -7,7 +7,6 @@ import {
   BookOpen,
   Check,
   Code,
-  Compass,
   FileCode2,
   FolderClosed,
   Italic,
@@ -18,7 +17,6 @@ import {
   Minimize,
   Paperclip,
   Pencil,
-  Play,
   Quote,
   ScanSearch,
   Send,
@@ -43,6 +41,7 @@ import {
   type RichFormatAction,
   type RichMarkdownInputHandle,
 } from "./RichMarkdownInput";
+import { QueuedMessages } from "./QueuedMessages";
 import { AttachmentList } from "./AttachmentList";
 import { MAX_ATTACHMENTS } from "../ipc/attachmentBatch";
 import { useComposerAttachments } from "./useComposerAttachments";
@@ -150,7 +149,9 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const reviewing = isTurnRunning && lastTurnReviewOfSeq != null;
   const queueing = !!queue || !!preparing || isTurnRunning;
 
-  const draft = useMemo(() => composerDrafts.forThread(thread.threadId), [thread.threadId]);
+  const queueEdit = queue?.items.find((item) => item.editDraft);
+  const threadDraft = useMemo(() => composerDrafts.forThread(thread.threadId), [thread.threadId]);
+  const draft = queueEdit?.editDraft ?? threadDraft;
   const snapshot = useSyncExternalStore(draft.subscribe, draft.read);
   const { prompt, attachments, reEdit, pending } = snapshot;
   const staging = pending?.kind === "stage";
@@ -163,6 +164,10 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const editorRef = useRef<RichMarkdownInputHandle | null>(null);
   const doctorRequestedRef = useRef(false);
 
+  useEffect(() => {
+    if (queueEdit) editorRef.current?.focus("end");
+  }, [queueEdit]);
+
   // @ file mention & / slash command autocomplete state
   const [suggestDismissed, setSuggestDismissed] = useState<string | null>(null);
   const [suggestIdx, setSuggestIdx] = useState(0);
@@ -174,7 +179,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const agentId = options.activeAgentId;
   const { doctorItems, customAgents, selectableAgents, noInstalledAgents, unavailable } =
     useProjectAgents(ssh, agentId);
-  const showSteer = online && isTurnRunning && !reviewing && !preparing &&
+  const canSteerQueued = online && isTurnRunning && !reviewing && !preparing &&
+    !queue?.items.some((item) => item.steering) &&
     (!ssh || supportsSshSteering(lastTurnAgentId ?? agentId));
   const modelId = options.activeModelId ?? "";
   const effort = options.reasoningEffort ?? "";
@@ -196,7 +202,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   }, [prompt, suggestDismissed]);
 
   const showSlashMenu =
-    activeSlashQuery !== null && suggestDismissed !== prompt && !busy;
+    activeSlashQuery !== null && suggestDismissed !== prompt && !busy && !queueEdit;
   const showMentionMenu =
     activeMention !== null && suggestDismissed !== prompt && !busy;
 
@@ -282,7 +288,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
       agentId
     );
   });
-  const handoff = previousAgent && !busy;
+  const handoff = previousAgent && !busy && !queueEdit;
   const discardedAfter =
     reEdit && lastTurnSeq != null ? Math.max(0, lastTurnSeq - reEdit.turnSeq) : 0;
 
@@ -298,9 +304,10 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     !submitting &&
     !staging &&
     (!autoReview || reviewAvailable);
-  const canSubmit = readyToSend && !forking && !(queueing && (reEdit || isDraft)) &&
-    (!!prompt.trim() || attachments.length > 0);
-  const canSteer = showSteer && !!prompt.trim() && !attachments.length && !pending && !pickingFolder;
+  const hasContent = !!prompt.trim() || attachments.length > 0;
+  const canSubmit = hasContent && (queueEdit
+    ? !pending && !pickingFolder
+    : readyToSend && !forking && !(queueing && (reEdit || isDraft)));
 
   useEffect(() => setAutoReview(false), [agentId]);
 
@@ -475,36 +482,43 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     return false;
   };
 
-  const handleSubmit = async (action: "send" | "steer" = "send") => {
+  const finishQueuedEdit = (save: boolean) => {
+    if (!queueEdit) return;
+    storeActions.finishQueuedEdit(thread.threadId, queueEdit.id, save);
+    setExpanded(false);
+    editorRef.current?.focus("end");
+  };
+
+  const handleSubmit = async () => {
     const current = draft.read();
     if (current.attachments !== attachments || current.prompt !== editorRef.current?.getMarkdown()) return;
     const text = current.prompt.trim();
     if (!text && attachments.length === 0) return;
-    if (action === "send" && unavailable) {
+    if (queueEdit) {
+      if (canSubmit) finishQueuedEdit(true);
+      return;
+    }
+    if (unavailable) {
       pushToast(t(ssh ? "sshAgentMissing" : "savedAgentMissingHint"), "warn");
       return;
     }
-    if (action === "steer" ? !canSteer : !canSubmit) return;
-    const finish = draft.begin(current, action);
+    if (!canSubmit) return;
+    const finish = draft.begin(current, "send");
     if (!finish) return;
     let accepted = false;
     try {
-      if (action === "steer") {
-        accepted = await storeActions.steerTurn(thread.threadId, text);
-      } else {
-        accepted = await storeActions.sendOrQueueMessage({
-          threadId: thread.threadId,
-          prompt: text ? current.prompt : "",
-          agentId,
-          modelId: modelId || null,
-          ...resolveModelTiers(choices, effort, speed),
-          executionMode: mode,
-          attachments: attachments.length > 0 ? attachments : undefined,
-          autoReview,
-          ...(current.reEdit ? { editFromSeq: current.reEdit.turnSeq } : {}),
-        });
-        if (accepted) setAutoReview(false);
-      }
+      accepted = await storeActions.sendOrQueueMessage({
+        threadId: thread.threadId,
+        prompt: text ? current.prompt : "",
+        agentId,
+        modelId: modelId || null,
+        ...resolveModelTiers(choices, effort, speed),
+        executionMode: mode,
+        attachments: attachments.length > 0 ? attachments : undefined,
+        autoReview,
+        ...(current.reEdit ? { editFromSeq: current.reEdit.turnSeq } : {}),
+      });
+      if (accepted) setAutoReview(false);
     } finally {
       finish(accepted);
     }
@@ -512,6 +526,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
 
   const handleEscape = () => {
     if (expanded) setExpanded(false);
+    else if (queueEdit) finishQueuedEdit(false);
     else if (reEdit && !pending) draft.cancelReEdit();
   };
 
@@ -545,7 +560,14 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
       <div
         ref={fileInput.box}
         onPaste={fileInput.onPaste}
-        className={`composer-box${expanded ? " is-expanded" : ""}${reEdit && !isTurnRunning ? " is-reediting" : ""}`}
+        onKeyDown={(event) => {
+          if (!queueEdit || event.key !== "Escape" || event.defaultPrevented ||
+              event.nativeEvent.isComposing || event.keyCode === 229 ||
+              (event.target as Element).closest(".composer-rich-editor, .composer-popover")) return;
+          event.preventDefault();
+          handleEscape();
+        }}
+        className={`composer-box${expanded ? " is-expanded" : ""}${queueEdit || (reEdit && !isTurnRunning) ? " is-reediting" : ""}`}
       >
         {/* @ File Mention & / Slash Command Floating Autocomplete */}
         {showSlashMenu && slashItems.length > 0 && (
@@ -617,53 +639,13 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
         )}
 
         {queue && (
-          <section className="compose-queue" aria-label={t("messageQueue")}>
-            <div className="compose-queue-header">
-              <ListOrdered size={14} />
-              <span role="status">
-                {t(queue.paused ? "queuePaused" : "queuePending", { count: queue.items.length })}
-              </span>
-              {queue.paused && (
-                <button
-                  type="button"
-                  className="btn btn-xs"
-                  disabled={busy || !online}
-                  onClick={() => storeActions.resumeMessageQueue(thread.threadId)}
-                >
-                  <Play size={11} />
-                  {t("queueResume")}
-                </button>
-              )}
-            </div>
-            <ol>
-              {queue.items.map(({ id, input }, index) => {
-                const files = input.attachments ?? [];
-                const names = files.map((file) => file.name).join(", ");
-                const preview = input.prompt.trim() || names;
-                const removeLabel = t("queueRemove", { index: index + 1 });
-                return (
-                  <li key={id}>
-                    <span className="compose-queue-index">{index + 1}</span>
-                    <bdi title={preview}>{preview}</bdi>
-                    {files.length > 0 && (
-                      <span className="compose-queue-files" title={names}>
-                        <Paperclip size={12} />{files.length}
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      aria-label={removeLabel}
-                      title={removeLabel}
-                      onClick={() => storeActions.removeQueuedMessage(thread.threadId, id)}
-                    >
-                      <X size={13} />
-                    </button>
-                  </li>
-                );
-              })}
-            </ol>
-          </section>
+          <QueuedMessages
+            threadId={thread.threadId}
+            queue={queue}
+            canSteer={canSteerQueued}
+            canResume={!busy && online}
+            canEdit={!forking && !pending && !pickingFolder && !reEdit}
+          />
         )}
 
         {reEdit && !isTurnRunning && (
@@ -707,14 +689,15 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           </div>
         )}
         <AttachmentList
+          key={queueEdit?.id ?? "draft"}
           files={attachments}
-          agentId={agentId}
+          agentId={queueEdit?.input.agentId ?? agentId}
           onRemove={!forking && !pending ? draft.remove : undefined}
         />
 
         <RichMarkdownInput
           ref={editorRef}
-          resetKey={thread.threadId}
+          resetKey={queueEdit ? `queue:${queueEdit.id}` : thread.threadId}
           value={prompt}
           onChange={draft.setPrompt}
           onSubmit={() => void handleSubmit()}
@@ -723,15 +706,15 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           onEscape={handleEscape}
           sendShortcut={sendShortcut}
           placeholder={
-            queue?.paused ? t("queuePausedPlaceholder")
+            queueEdit ? t("queueEditPlaceholder")
+              : queue?.paused ? t("queuePausedPlaceholder")
               : reviewing || preparing?.kind === "review" ? t("reviewDraft")
-              : showSteer && !attachments.length ? t("composerSteerPlaceholder")
               : queueing ? t("queuePlaceholder")
               : t(ssh ? "sshPrompt" : "composerPlaceholder")
           }
         />
 
-        {autoReview && !busy && (
+        {autoReview && !busy && !queueEdit && (
           <div role="status" className="collaboration-note">
             <ScanSearch size={14} />
             <span>
@@ -757,119 +740,130 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           <div className="composer-controls">
             <button
               type="button"
-              className="icon-btn"
-              title={`${t("attachFiles")} (${t("attachmentsLimit")})`}
-              aria-label={t("attachFiles")}
+              className={queueEdit ? "btn btn-sm compose-queue-attach" : "icon-btn"}
+              title={`${t(queueEdit ? "queueAttach" : "attachFiles")} (${t("attachmentsLimit")})`}
+              aria-label={t(queueEdit ? "queueAttach" : "attachFiles")}
               disabled={forking || !!pending || attachments.length >= MAX_ATTACHMENTS}
               onClick={() => void fileInput.pickFiles()}
             >
               <Paperclip size={15} />
+              {queueEdit && <span>{t("queueAttach")}</span>}
             </button>
 
-            {canMentionWorkspace && (
-              <button
-                type="button"
-                className="icon-btn"
-                title={t("mentionButtonHint")}
-                aria-label={t("mentionButtonHint")}
-                disabled={busy || !!pending}
-                onClick={triggerMentionInsert}
-              >
-                <AtSign size={15} />
-              </button>
-            )}
+            {queueEdit ? (
+              <span className="compose-queue-attach-hint">{t("queueAttachHint")}</span>
+            ) : (
+              <>
+                {canMentionWorkspace && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title={t("mentionButtonHint")}
+                    aria-label={t("mentionButtonHint")}
+                    disabled={busy || !!pending}
+                    onClick={triggerMentionInsert}
+                  >
+                    <AtSign size={15} />
+                  </button>
+                )}
 
-            {!ssh && (
-              <button
-                type="button"
-                className="icon-btn"
-                title={t("composeFolder")}
-                aria-label={t("composeFolder")}
-                disabled={!!pending || pickingFolder}
-                onClick={() => void handleFolder()}
-              >
-                <FolderClosed size={14.5} />
-              </button>
-            )}
+                {!ssh && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title={t("composeFolder")}
+                    aria-label={t("composeFolder")}
+                    disabled={!!pending || pickingFolder}
+                    onClick={() => void handleFolder()}
+                  >
+                    <FolderClosed size={14.5} />
+                  </button>
+                )}
 
-            {reviewer && (
-              <button
-                type="button"
-                className={`icon-btn${autoReview ? " active" : ""}`}
-                aria-pressed={autoReview}
-                disabled={busy || !!pending || (!autoReview && !reviewAvailable)}
-                title={t(reviewAvailable ? "reviewOnceDetail" : "reviewUnavailable", {
-                  agent: reviewerName,
-                })}
-                onClick={() => setAutoReview((v) => !v)}
-              >
-                <ScanSearch size={15} />
-              </button>
-            )}
+                {reviewer && (
+                  <button
+                    type="button"
+                    className={`icon-btn${autoReview ? " active" : ""}`}
+                    aria-pressed={autoReview}
+                    disabled={busy || !!pending || (!autoReview && !reviewAvailable)}
+                    title={t(reviewAvailable ? "reviewOnceDetail" : "reviewUnavailable", {
+                      agent: reviewerName,
+                    })}
+                    onClick={() => setAutoReview((v) => !v)}
+                  >
+                    <ScanSearch size={15} />
+                  </button>
+                )}
 
-            {ssh && (
-              <span className={online ? "ssh-tag" : "ssh-tag offline"} title={ssh.address}>
-                <Server size={13} />
-                <bdi>{sshLabel(ssh.target)}</bdi>
-              </span>
-            )}
-            <ConversationConfig
-              threadId={thread.threadId}
-              value={selected}
-              choices={choices}
-              agents={selectableAgents}
-              remote={!!ssh}
-              disabled={busy || submitting || !online}
-            />
+                {ssh && (
+                  <span className={online ? "ssh-tag" : "ssh-tag offline"} title={ssh.address}>
+                    <Server size={13} />
+                    <bdi>{sshLabel(ssh.target)}</bdi>
+                  </span>
+                )}
+                <ConversationConfig
+                  threadId={thread.threadId}
+                  value={selected}
+                  choices={choices}
+                  agents={selectableAgents}
+                  remote={!!ssh}
+                  disabled={busy || submitting || !online}
+                />
 
-            {online && ssh && noInstalledAgents && <span className="field-hint">{t("sshAgentMissing")}</span>}
-            {!ssh && noInstalledAgents && (
-              <button
-                type="button"
-                className="btn btn-xs"
-                onClick={() => storeActions.openSettings("agents")}
-                title={t("noInstalledAgentsHint")}
-              >
-                <AlertTriangle size={12} /> {t("openAgentsManager")}
-              </button>
+                {online && ssh && noInstalledAgents && <span className="field-hint">{t("sshAgentMissing")}</span>}
+                {!ssh && noInstalledAgents && (
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => storeActions.openSettings("agents")}
+                    title={t("noInstalledAgentsHint")}
+                  >
+                    <AlertTriangle size={12} /> {t("openAgentsManager")}
+                  </button>
+                )}
+              </>
             )}
           </div>
 
           <div className="composer-actions">
-            {computerUseEnabled && !ssh && (
-              <ComputerScopePill threadId={thread.threadId} />
+            {!queueEdit && (
+              <>
+                {computerUseEnabled && !ssh && (
+                  <ComputerScopePill threadId={thread.threadId} />
+                )}
+
+                <ContextUsageRing
+                  threadId={thread.threadId}
+                  contextWindow={choices.current?.contextWindow ?? choices.available[0]?.contextWindow ?? null}
+                  onStartNewChat={handleStartNewChat}
+                />
+
+                <Select
+                  className={`compose-permissions mode-${mode}`}
+                  size="compact"
+                  prefix={modeIcon}
+                  value={mode}
+                  options={modeOptions}
+                  disabled={busy || !!pending}
+                  onChange={handleModeChange}
+                  ariaLabel={`${t("composePermissions")} · ${formatModeLabel(mode, t)}`}
+                  menuMinWidth={296}
+                  footer={
+                    <div className="compose-permission-scope">
+                      {project?.maxExecutionMode &&
+                        modeOptions.some((option) => option.locked) && (
+                          <strong>
+                            <Lock size={12} />
+                            {t("modeCappedByProject")} ·{" "}
+                            {formatModeLabel(project.maxExecutionMode, t)}
+                          </strong>
+                        )}
+                      {t(permissionScope)}
+                    </div>
+                  }
+                />
+              </>
             )}
-
-            <ContextUsageRing
-              threadId={thread.threadId}
-              contextWindow={choices.current?.contextWindow ?? choices.available[0]?.contextWindow ?? null}
-              onStartNewChat={handleStartNewChat}
-            />
-
-            <Select
-              className={`compose-permissions mode-${mode}`}
-              size="compact"
-              prefix={modeIcon}
-              value={mode}
-              options={modeOptions}
-              disabled={busy || !!pending}
-              onChange={handleModeChange}
-              ariaLabel={`${t("composePermissions")} · ${formatModeLabel(mode, t)}`}
-              menuMinWidth={296}
-              footer={
-                <div className="compose-permission-scope">
-                  {project?.maxExecutionMode &&
-                    modeOptions.some((option) => option.locked) && (
-                      <strong>
-                        <Lock size={12} />
-                        {t("modeCappedByProject")} ·{" "}
-                        {formatModeLabel(project.maxExecutionMode, t)}
-                      </strong>
-                    )}
-                  {t(permissionScope)}
-                </div>
-              }
-            />
 
             <ComposerPopover
               label={t("composeFormat")}
@@ -901,7 +895,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               )}
             </ComposerPopover>
 
-            {!busy && !staging && (
+            {(!busy || queueEdit) && !staging && (
               <button
                 type="button"
                 className="icon-btn"
@@ -913,17 +907,13 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               </button>
             )}
 
-            {showSteer && (
+            {queueEdit && (
               <button
                 type="button"
-                className="btn btn-sm compose-steer"
-                disabled={!canSteer}
-                title={t(attachments.length ? "steerTextOnly" : "steerHint")}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => void handleSubmit("steer")}
+                className="btn btn-sm"
+                onClick={() => finishQueuedEdit(false)}
               >
-                <Compass size={13} />
-                <span>{t("steer")}</span>
+                {t("cancel")}
               </button>
             )}
             {forking || staging || (isDraft && preparing) ? (
@@ -936,17 +926,20 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                 className="btn btn-primary btn-sm compose-send-single"
                 disabled={!canSubmit}
                 title={
-                  unavailable
-                    ? t(ssh ? "sshAgentMissing" : "savedAgentMissingHint")
+                  queueEdit ? t("queueSave")
+                    : unavailable ? t(ssh ? "sshAgentMissing" : "savedAgentMissingHint")
                     : queueing ? t("queueSendHint")
                     : t(sendShortcut === "enter" ? "shortcutEnter" : "shortcutModEnter")
                 }
-                aria-label={t("send")}
+                aria-label={t(queueEdit ? "queueSave" : "send")}
                 onMouseDown={(event) => event.preventDefault()}
-                onClick={() => void handleSubmit()}
+                onClick={(event) => {
+                  // A double-click on Save must not send the restored draft.
+                  if (event.detail <= 1) void handleSubmit();
+                }}
               >
-                <Send size={13} />
-                <span>{t("send")}</span>
+                {queueEdit ? <Check size={14} /> : <Send size={13} />}
+                <span>{t(queueEdit ? "queueSave" : "send")}</span>
                 <kbd className="compose-send-kbd">
                   {sendShortcut === "enter" ? "↵" : mac ? "⌘↵" : "Ctrl↵"}
                 </kbd>

@@ -62,8 +62,30 @@ export function useComposerAttachments(draft: ThreadDraft, busy: boolean) {
     if (inside && event.type === "drop" && event.paths.length) void attach(event.paths);
   });
 
+  // Browser preview receives Files from the DOM. On desktop only use the
+  // native path event so a single drop can never stage two copies.
+  const onBrowserDrag = useEffectEvent((event: DragEvent) => {
+    const root = box.current;
+    const data = event.dataTransfer;
+    if (!root || !data?.types.includes("Files")) return;
+    event.preventDefault();
+    if (event.type === "dragover") {
+      root.classList.toggle("is-dropping", !busy && !draft.read().pending);
+    } else {
+      if (event.relatedTarget instanceof Node && root.contains(event.relatedTarget)) return;
+      root.classList.remove("is-dropping");
+      if (event.type === "drop" && data.files.length) void attach(Array.from(data.files));
+    }
+  });
+
   useEffect(() => {
-    if (!cmd.isTauriRuntime()) return;
+    if (!cmd.isTauriRuntime()) {
+      const controller = new AbortController();
+      for (const name of ["dragover", "dragleave", "drop"] as const) {
+        box.current?.addEventListener(name, onBrowserDrag, { signal: controller.signal });
+      }
+      return () => controller.abort();
+    }
     let active = true;
     const subscription = getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (active) onDrag(payload);

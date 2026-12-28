@@ -1369,6 +1369,9 @@ export const ConversationPane: React.FC = () => {
     s.activeThreadId ? s.preparingThreads[s.activeThreadId] : undefined
   );
   const forking = useStoreSelector((s) => !!s.activeThreadId && !!s.forkingThreads[s.activeThreadId]);
+  const editingQueue = useStoreSelector((s) =>
+    !!s.activeThreadId && !!s.messageQueues[s.activeThreadId]?.items.some((item) => item.editDraft)
+  );
   const loaded = useStoreSelector((s) =>
     s.activeThreadId ? s.loadedTurnThreads[s.activeThreadId] : undefined
   );
@@ -1566,7 +1569,7 @@ export const ConversationPane: React.FC = () => {
 
   // Switching a CLI or model should not re-render the two virtualized lists
   // or re-run their scroll effects. No thread settings affect history here.
-  const busy = !!preparing || forking || isTurnRunning;
+  const busy = !!preparing || forking || isTurnRunning || editingQueue;
   const worktreePath = thread?.worktreePath ?? null;
   const threadActiveAgentId = thread?.activeAgentId ?? null;
   const threadActiveModelId = thread?.activeModelId?.trim() || null;

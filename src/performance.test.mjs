@@ -1484,6 +1484,184 @@ test("queued sends wait for approval and auto-review, then run in order in the o
   }
 });
 
+test("queued steering consumes only accepted text and edits preserve the paused queue", async (t) => {
+  const { getState, storeActions } = await loadStoreModule();
+  await storeActions.init();
+  const { threadId } = await storeActions.createThread({ projectId: null, agentId: "codex" });
+  const queue = () => getState().messageQueues[threadId];
+  try {
+    const withFile = {
+      threadId, prompt: "read this", attachments: [await previewBackend.stageAttachment("notes.md")],
+      executionMode: "plan", autoReview: true, modelId: "gpt-5.3-codex",
+    };
+    await storeActions.sendOrQueueMessage({ threadId, prompt: "start" });
+    await storeActions.sendOrQueueMessage(withFile);
+    await storeActions.sendOrQueueMessage({ threadId, prompt: "steer now" });
+    await storeActions.sendOrQueueMessage({ threadId, prompt: "later" });
+    const [file, note, later] = queue().items;
+    assert.equal(await storeActions.steerQueuedMessage(threadId, file.id), false);
+    assert.equal(await storeActions.steerQueuedMessage(threadId, note.id), true);
+    assert.deepEqual(getState().turnsByThread[threadId][0].steeringNotes, ["steer now"]);
+    t.mock.method(previewBackend, "steerTurn", async () => { throw new Error("steering rejected"); });
+    assert.equal(await storeActions.steerQueuedMessage(threadId, later.id), false);
+    assert.deepEqual(queue().items.map((item) => item.id), [file.id, later.id]);
+
+    await storeActions.cancelTurn(threadId);
+    storeActions.beginQueuedEdit(threadId, later.id).setPrompt("discard me");
+    storeActions.finishQueuedEdit(threadId, later.id, false);
+    assert.equal(queue().items[1].input.prompt, "later");
+    storeActions.beginQueuedEdit(threadId, file.id).setPrompt("updated");
+    assert.equal(queue().items[0].input.prompt, "read this");
+    storeActions.finishQueuedEdit(threadId, file.id, true);
+    assert.equal(queue().paused, true);
+    assert.deepEqual(queue().items.map((item) => item.id), [file.id, later.id]);
+    assert.deepEqual(queue().items[0].input, { ...withFile, prompt: "updated" });
+  } finally {
+    await storeActions.cancelTurn(threadId);
+    await storeActions.deleteThread(threadId);
+  }
+});
+
+test("queued edits isolate staged files from the composer and allow attachment-only replacements", async () => {
+  const { getState, storeActions } = await loadStoreModule();
+  await storeActions.init();
+  const { threadId } = await storeActions.createThread({ projectId: null, agentId: "codex" });
+  const head = () => getState().messageQueues[threadId].items[0];
+  try {
+    const composer = composerDrafts.forThread(threadId);
+    composer.setPrompt("unsent draft");
+    composer.begin(composer.read(), "stage")(true, [await previewBackend.stageAttachment("draft.md")]);
+    const original = composer.read();
+    const input = { threadId, prompt: "old", attachments: [await previewBackend.stageAttachment("old.md")] };
+    await storeActions.sendOrQueueMessage({ threadId, prompt: "running" });
+    await storeActions.sendOrQueueMessage(input);
+    await storeActions.cancelTurn(threadId);
+    const { id } = head();
+    const cancelled = storeActions.beginQueuedEdit(threadId, id);
+    assert.equal(storeActions.beginQueuedEdit(threadId, id), undefined);
+    cancelled.remove(cancelled.read().attachments[0]);
+    const late = cancelled.begin(cancelled.read(), "stage");
+    storeActions.finishQueuedEdit(threadId, id, false);
+
+    const edit = storeActions.beginQueuedEdit(threadId, id);
+    late(true, [await previewBackend.stageAttachment("cancelled.png")]);
+    assert.deepEqual(edit.read().attachments, input.attachments);
+    assert.equal(edit.read().prompt, "old");
+    edit.remove(edit.read().attachments[0]);
+    edit.setPrompt("");
+    storeActions.finishQueuedEdit(threadId, id, true);
+    assert.equal(head().editDraft, edit);
+    assert.deepEqual(head().input, input);
+
+    const attachments = [
+      await previewBackend.stageAttachment("image.png"),
+      await previewBackend.stageAttachment("notes.md"),
+    ];
+    edit.begin(edit.read(), "stage")(true, attachments);
+    storeActions.finishQueuedEdit(threadId, id, true);
+    assert.deepEqual(head().input, { threadId, prompt: "", attachments });
+    assert.equal(head().editDraft, undefined);
+    assert.equal(composer.read(), original);
+  } finally {
+    await storeActions.cancelTurn(threadId);
+    await storeActions.deleteThread(threadId);
+  }
+});
+
+test("turn completion cannot dispatch an edit in progress or an unacknowledged steering note", async (t) => {
+  const { getState, storeActions } = await loadStoreModule();
+  const { sshBinding } = await import("./ipc/ssh.ts");
+  await storeActions.init();
+  const ssh = sshBinding(await previewBackend.connectSsh({ target: { host: "gpu-lab", user: "queue-edit" } }));
+  const { projectId } = await storeActions.createProject({ ssh, name: "queue-edit", repoRootPath: "/home/lin/code/atlas-api" });
+  const { threadId } = await storeActions.createThread({ projectId, agentId: "codex", executionMode: "supervised" });
+  const prompts = () => getState().turnsByThread[threadId].map((turn) => turn.prompt);
+  const approve = () => storeActions.resolveApproval(
+    getState().pendingApprovals.find((a) => a.threadId === threadId).approvalId, "allow"
+  );
+  try {
+    for (const prompt of ["first", "old", "steer", "last"]) {
+      await storeActions.sendOrQueueMessage({ threadId, prompt });
+    }
+    const [edit, note] = getState().messageQueues[threadId].items;
+    const draft = storeActions.beginQueuedEdit(threadId, edit.id);
+    draft.setPrompt("revised");
+    const staged = draft.begin(draft.read(), "stage");
+    storeActions.finishQueuedEdit(threadId, edit.id, true);
+    await approve();
+    assert.deepEqual(prompts(), ["first"]);
+    const image = await previewBackend.stageAttachment("screenshot.png");
+    staged(true, [image]);
+    storeActions.finishQueuedEdit(threadId, edit.id, true);
+    await t.waitFor(() => assert.deepEqual(prompts(), ["first", "revised"]));
+    assert.deepEqual(getState().turnsByThread[threadId][1].attachments, [image]);
+
+    const ack = Promise.withResolvers();
+    const steer = previewBackend.steerTurn;
+    t.mock.method(previewBackend, "steerTurn", async (...args) => {
+      await steer(...args);
+      await ack.promise;
+    });
+    const pending = storeActions.steerQueuedMessage(threadId, note.id);
+    await approve();
+    assert.deepEqual(prompts(), ["first", "revised"]);
+    ack.resolve();
+    assert.equal(await pending, true);
+    await t.waitFor(() => assert.deepEqual(prompts(), ["first", "revised", "last"]));
+    assert.deepEqual(getState().turnsByThread[threadId][1].steeringNotes, ["steer"]);
+  } finally {
+    await storeActions.cancelTurn(threadId);
+    await storeActions.deleteProject(projectId);
+    await previewBackend.disconnectSsh(ssh);
+  }
+});
+
+test("queue reordering defers dispatch until drop and preserves paused messages in both directions", async (t) => {
+  const { getState, storeActions } = await loadStoreModule();
+  const { sshBinding } = await import("./ipc/ssh.ts");
+  await storeActions.init();
+  const ssh = sshBinding(await previewBackend.connectSsh({ target: { host: "gpu-lab", user: "queue-drag" } }));
+  const { projectId } = await storeActions.createProject({ ssh, name: "queue-drag", repoRootPath: "/home/lin/code/atlas-api" });
+  const { threadId } = await storeActions.createThread({ projectId, agentId: "codex", executionMode: "supervised" });
+  const queue = () => getState().messageQueues[threadId];
+  const prompts = () => getState().turnsByThread[threadId].map((turn) => turn.prompt);
+  const move = (id, targetId) => {
+    assert.equal(storeActions.beginQueueReorder(threadId, id), true);
+    storeActions.finishQueueReorder(threadId, id, targetId);
+  };
+  try {
+    const attachments = [await previewBackend.stageAttachment("notes.md")];
+    await storeActions.sendOrQueueMessage({ threadId, prompt: "running" });
+    await storeActions.sendOrQueueMessage({ threadId, prompt: "old", attachments });
+    for (const prompt of ["middle", "last", "next"]) {
+      await storeActions.sendOrQueueMessage({ threadId, prompt });
+    }
+    const [file, middle, last, next] = queue().items;
+    assert.equal(storeActions.beginQueueReorder(threadId, next.id), true);
+    const approval = getState().pendingApprovals.find((a) => a.threadId === threadId);
+    await storeActions.resolveApproval(approval.approvalId, "allow");
+    assert.deepEqual(prompts(), ["running"]);
+    storeActions.finishQueueReorder(threadId, next.id, file.id);
+    await t.waitFor(() => assert.deepEqual(prompts(), ["running", "next"]));
+
+    await storeActions.cancelTurn(threadId);
+    storeActions.beginQueuedEdit(threadId, file.id).setPrompt("edited");
+    move(file.id, last.id);
+    storeActions.finishQueuedEdit(threadId, file.id, true);
+    assert.deepEqual(queue().items.map((item) => item.id), [middle.id, last.id, file.id]);
+    assert.deepEqual(queue().items[2].input, { threadId, prompt: "edited", attachments });
+    move(file.id, middle.id);
+    move(last.id); // Cancel without a drop target.
+    assert.deepEqual(queue().items.map((item) => item.id), [file.id, middle.id, last.id]);
+    assert.equal(queue().paused, true);
+    assert.deepEqual(prompts(), ["running", "next"]);
+  } finally {
+    await storeActions.cancelTurn(threadId);
+    await storeActions.deleteProject(projectId);
+    await previewBackend.disconnectSsh(ssh);
+  }
+});
+
 test("stop and send failure pause the queue without losing messages, deletion clears it", async (t) => {
   const { getState, storeActions } = await loadStoreModule();
   await storeActions.init();

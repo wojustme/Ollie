@@ -9,7 +9,7 @@ import {
   loadDraftComputerScope,
   saveDraftComputerScope,
 } from "./computer";
-import { composerDrafts } from "./drafts";
+import { composerDrafts, createDraftCache } from "./drafts";
 import { createThreadUpdates, shouldApplyThreadUpdate } from "./threadUpdates";
 import { MAX_CACHED_THREADS, mergeLatestPage, mergeTurnPage, PAGE_SIZE, seekPage } from "./history";
 import {
@@ -113,8 +113,15 @@ export interface ToastItem {
   action?: ToastAction;
 }
 
-interface MessageQueue {
-  items: { id: number; input: SendMessageInput }[];
+interface QueuedMessage {
+  id: number;
+  input: SendMessageInput;
+  editDraft?: ReturnType<typeof composerDrafts.forThread>;
+  steering?: boolean;
+}
+
+export interface MessageQueue {
+  items: QueuedMessage[];
   paused: boolean;
 }
 
@@ -297,6 +304,8 @@ const draftConfigsByKey = new Map<string, DraftThread>();
 const savingComputerScopes = new Set<string>();
 const draftUserModifiedKeys = new Set<string>();
 const pendingSshRestore = new Set<string>();
+// A pointer drag holds automatic dispatch until the user commits or cancels.
+const queueDrags = new Map<string, number>();
 
 function touchThread(threadId: string) {
   recentlyViewed.delete(threadId);
@@ -635,6 +644,7 @@ function forgetThreads(ids: Set<string>) {
   if (!ids.size) return;
   for (const id of ids) {
     composerDrafts.discard(id);
+    queueDrags.delete(id);
     recentlyViewed.delete(id);
     pageRequests.delete(id);
     diffRequests.delete(id);
@@ -1223,6 +1233,11 @@ function requestPage(threadId: string, beforeSeq: number | null, force = false, 
 
 let nextMessageId = 0;
 
+export function currentComposerDraft(threadId: string) {
+  return state.messageQueues[threadId]?.items.find((item) => item.editDraft)?.editDraft
+    ?? composerDrafts.forThread(threadId);
+}
+
 function setMessageQueue(threadId: string, items: MessageQueue["items"], paused: boolean) {
   setState((prev) => {
     const messageQueues = { ...prev.messageQueues };
@@ -1237,6 +1252,13 @@ function pauseMessageQueue(threadId: string) {
   if (queue && !queue.paused) setMessageQueue(threadId, queue.items, true);
 }
 
+function updateQueuedMessage(threadId: string, item: QueuedMessage) {
+  const queue = state.messageQueues[threadId];
+  if (!queue) return;
+  const items = queue.items.map((entry) => entry.id === item.id ? item : entry);
+  setMessageQueue(threadId, items, queue.paused);
+}
+
 // The turn and the thread can become idle in separate events. Wait for both
 // and for any automatic review. A send acknowledgement alone is not enough.
 function scheduleNextMessage(threadId: string) {
@@ -1245,11 +1267,13 @@ function scheduleNextMessage(threadId: string) {
   if (!thread || isThreadRunning(thread, state.turnsByThread[threadId]?.at(-1))) return;
   queueMicrotask(async () => {
     const queue = state.messageQueues[threadId];
-    if (!queue || queue.paused || state.preparingThreads[threadId] || state.forkingThreads[threadId]) return;
+    if (!queue || queue.paused || queueDrags.has(threadId) ||
+        state.preparingThreads[threadId] || state.forkingThreads[threadId]) return;
     const last = state.turnsByThread[threadId]?.at(-1);
     if (last?.status === "running" || last?.status === "pending") return;
     const [head, ...rest] = queue.items;
-    if (!head) return;
+    // Never send a half-edited message or race an outstanding steer acknowledgement.
+    if (!head || head.editDraft || queue.items.some((item) => item.steering)) return;
     setMessageQueue(threadId, rest, false);
     const sent = await storeActions.sendMessage(head.input);
     if (!sent && state.threads.some((th) => th.threadId === threadId)) {
@@ -1508,7 +1532,7 @@ export const storeActions = {
 
   insertFromWorkbench(draftId: string, text: string) {
     if (!text || (state.activeThreadId ?? state.draftThread?.draftKey) !== draftId) return;
-    const draft = composerDrafts.forThread(draftId);
+    const draft = currentComposerDraft(draftId);
     const before = draft.read();
     if (before.pending || before.reEdit) {
       pushToast(state.settings.locale === "zh-CN" ? "请先完成当前草稿操作" : "Finish editing the current draft first", "warn");
@@ -2010,9 +2034,88 @@ export const storeActions = {
     return true;
   },
 
+  beginQueueReorder(threadId: string, id: number) {
+    const items = state.messageQueues[threadId]?.items;
+    if (!items || items.length < 2 || queueDrags.has(threadId) ||
+        !items.some((item) => item.id === id) || items.some((item) => item.steering)) return false;
+    queueDrags.set(threadId, id);
+    return true;
+  },
+
+  finishQueueReorder(threadId: string, id: number, targetId?: number) {
+    if (queueDrags.get(threadId) !== id) return;
+    queueDrags.delete(threadId);
+    const queue = state.messageQueues[threadId];
+    if (!queue) return;
+    const from = queue.items.findIndex((item) => item.id === id);
+    const to = queue.items.findIndex((item) => item.id === targetId);
+    if (from >= 0 && to >= 0 && from !== to) {
+      const items = queue.items.slice();
+      const [moved] = items.splice(from, 1);
+      items.splice(to, 0, moved!);
+      setMessageQueue(threadId, items, queue.paused);
+    }
+    scheduleNextMessage(threadId);
+  },
+
   removeQueuedMessage(threadId: string, id: number) {
     const queue = state.messageQueues[threadId];
-    if (queue) setMessageQueue(threadId, queue.items.filter((item) => item.id !== id), queue.paused);
+    if (!queue || queue.items.find((item) => item.id === id)?.steering) return;
+    setMessageQueue(threadId, queue.items.filter((item) => item.id !== id), queue.paused);
+    if (queue.items[0]?.id === id) scheduleNextMessage(threadId);
+  },
+
+  beginQueuedEdit(threadId: string, id: number) {
+    const items = state.messageQueues[threadId]?.items;
+    const item = items?.find((entry) => entry.id === id);
+    if (!item || item.steering || items?.some((entry) => entry.editDraft)) return;
+    // Keep the edit alive across thread switches, but never persist it over
+    // the regular draft. Late picker replies only reach this instance.
+    const editDraft = createDraftCache(1, Infinity).forThread(threadId);
+    editDraft.setPrompt(item.input.prompt);
+    if (item.input.attachments?.length) {
+      editDraft.begin(editDraft.read(), "stage")?.(true, item.input.attachments);
+    }
+    updateQueuedMessage(threadId, { ...item, editDraft });
+    return editDraft;
+  },
+
+  finishQueuedEdit(threadId: string, id: number, save: boolean) {
+    const item = state.messageQueues[threadId]?.items.find((entry) => entry.id === id);
+    if (!item?.editDraft) return;
+    const { prompt, attachments, pending } = item.editDraft.read();
+    if (save && (pending || (!prompt.trim() && !attachments.length))) return;
+    const input = save ? {
+      ...item.input,
+      prompt: prompt.trim() ? prompt : "",
+      attachments: attachments.length ? attachments : undefined,
+    } : item.input;
+    updateQueuedMessage(threadId, { id, input });
+    scheduleNextMessage(threadId);
+  },
+
+  async steerQueuedMessage(threadId: string, id: number): Promise<boolean> {
+    const queue = state.messageQueues[threadId];
+    const item = queue?.items.find((entry) => entry.id === id);
+    const turn = state.turnsByThread[threadId]?.at(-1);
+    if (!queue || !item || item.editDraft || queueDrags.has(threadId) ||
+        queue.items.some((entry) => entry.steering) ||
+        turn?.status !== "running" || turn.reviewOfSeq != null || state.preparingThreads[threadId] ||
+        item.input.attachments?.length || !item.input.prompt.trim()) return false;
+
+    updateQueuedMessage(threadId, { ...item, steering: true });
+    const accepted = await storeActions.steerTurn(threadId, item.input.prompt.trim());
+    const latest = state.messageQueues[threadId];
+    if (!latest) return accepted;
+    if (accepted) {
+      setMessageQueue(threadId, latest.items.filter((entry) => entry.id !== id), latest.paused);
+    } else {
+      const current = state.turnsByThread[threadId]?.at(-1);
+      if (current?.turnId !== turn.turnId || current.status !== "running") pauseMessageQueue(threadId);
+      updateQueuedMessage(threadId, item);
+    }
+    scheduleNextMessage(threadId);
+    return accepted;
   },
 
   resumeMessageQueue(threadId: string) {

@@ -269,7 +269,7 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
         items: [
           {
             id: "composer-send",
-            label: isZh ? "发送消息 / 发送中途引导" : "Send Message / Steer Turn",
+            label: isZh ? "发送消息或加入队列" : "Send or Queue a Message",
             note:
               sendShortcut === "enter"
                 ? isZh
