@@ -1,238 +1,311 @@
 # Ollie
 
-**高性能纯 Rust 原生多智能体编程桌面客户端（macOS & Windows 11）**  
-**High-Performance Native Multi-Agent Coding Desktop Client for macOS & Windows 11**
+Ollie 是一款面向 macOS 和 Windows 的多智能体编程桌面应用。你可以先让 **Ollie Agent** 读代码、解释实现，再切到 Codex 修改文件，最后切回 Ollie Agent 检查差异。整个过程可以在同一条会话、同一个工作区里完成。
 
-Ollie Desktop 使用 **Tauri v2、Rust 进程内引擎和 React 19**，通过系统 WebView 显示界面。既可以直接连接模型，也可以调用本地安装的 Git 和智能体 CLI。支持 macOS 13.5 及以上版本的 Intel 和 Apple Silicon，以及 Windows 11 x64。
+| 想做什么 | 在哪里配置 | 谁来执行 |
+| --- | --- | --- |
+| 直接连接模型、看图、理解本地项目 | 应用设置 → 模型与服务商 | 内置 **Ollie Agent**，在桌面进程内请求模型，无需安装智能体 CLI |
+| 改代码、跑命令、使用 MCP 或远端开发机 | 本机用「CLI 智能体与账号」，远端用「新建项目 → 远端 SSH」 | **`ollie-agents`** 适配 Codex、Claude Code、Antigravity、DeepSeek Harness 和自定义 CLI |
 
-Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebView. It invokes local Git and agent CLIs directly. Remote SSH projects can optionally route Codex HTTPS traffic through a temporary loopback proxy on the desktop.
-
----
-
-## 核心特性 / Key Features
-
-- **[Ollie 内置 Agent](#ollie-内置-agent)**。无需安装智能体 CLI。可授权使用 ChatGPT 套餐，或通过 API Key 连接 OpenAI、Anthropic、Google、DeepSeek 和兼容网关。支持流式对话、推理强度、图片输入、长对话上下文管理，以及按消息授权的代码搜索、文件读取和 Git 变更检查。
-- **纯 Rust 零 Sidecar 架构 / Pure-Rust Zero-Sidecar Architecture**  
-  前端通过 Tauri IPC 和 `ollie://event` 连接独立的 `ollie-engine` 模块。聊天与 Arena 每次读取 40 轮，采用虚拟滚动和增量 Markdown 渲染。
-- **MacBook 性能设置 / Performance modes**
-  默认均衡模式可同时运行 2 个任务，在 Mac 使用电池时自动采用节能限制。节能模式运行 1 个任务，精简动画、缩小补丁缓存并在下次清理时释放空闲 CLI。高性能模式最多运行 4 个任务，窗口在前台时会提前探测已启用且已安装的 Codex 和 Antigravity 模型。在 Diff 中停留后还会预读下一份补丁。窗口失焦时，流式文本和工具输出合并为每秒约 4 次刷新，审批和终态仍即时处理。
-- **内置 4 大 CLI 编程智能体 + 自定义扩展 / 4 Built-in CLI Agents + Custom ACP/Stdio**  
-  原生适配 **Codex** (`codex app-server` 热进程池)、**Claude Code** (`stream-json` 双向控制流)、**Antigravity** (`agy acp`)、**DeepSeek Harness** (`dsh --profile acp`)，并支持注册任意自定义 ACP v1 或 Stdio CLI 智能体。**Agent Doctor** 并行检查安装状态和版本，默认按需加载模型列表。
-- **Git Worktree 隔离与快照 / Isolated Git Worktrees & Hidden-Ref Snapshots**
-  每个工作树复用加锁的私有 Git 索引。快照与回滚保留用户的暂存区，回滚前另存 `refs/ollie/rescue/<commit>`。Diff 首次打开会同时读取文件统计和所选文件的补丁。
-- **双模上下文引擎 / Dual-Mode Context Engine**  
-  Codex 与 Antigravity 分别保存原生会话。切换回来时，绑定有效且间隔不超过 10 轮，补充期间的可见对话和审查意见。会话失效、回滚或间隔过长时，使用本地摘要和近期对话恢复。
-- **四级安全执行模式与 Fail-Closed 审批 / 4-Tier Execution Modes & Fail-Closed Gates**  
-  在输入框右下角选择「规划」「请求批准」「自动改码」或「完全访问」，项目可设置上限。本地对话选择「完全访问」时免审批自动放行工具、MCP 与本轮额外沙箱权限申请；规划、独立审查与远端 SSH 仍严格受限。各 CLI 的沙箱与权限对照详见[四个智能体的权限对照](docs/permissions.md)。
-- **内置 MCP 框架与纯 Rust Browser-Use / Built-in MCP & Pure-Rust CDP Browser-Use**  
-  内置纯 Rust `ollie-mcp` stdio 服务（支持 MCP `2024-11-05` / `2025-03-26`，由主程序 `mcp-stdio` 子命令或同目录 `ollie-mcp` 二进制托管）与纯 Rust CDP 浏览器自动化引擎 `ollie-browser`（17 个浏览器工具、持久化独立 Profile、AXTree + DOM 交互快照、CAPTCHA/登录墙检测与外部 `http`/`ws` CDP 接入）。可在「应用设置 → 工具与 MCP → 外部 MCP」中管理外部 stdio MCP 服务，按轮次注入至 Codex、Claude Code 与 ACP 智能体，并在 `Plan` 模式下服务端拦截非只读工具。
-- **无项目直聊与懒创建草稿 / Project-less Direct Chat & Lazy Drafts**  
-  无需绑定 Git 仓库或文件夹即可发起独立直聊，每个直聊自动分配 `<OLLIE_HOME>/chats/<thread_id>` 隔离工作目录。新建对话在首次发送前仅保持前端懒草稿状态，避免产生空白历史会话。
-- **BYOS 多账号池与系统钥匙串 / BYOS Multi-Account Pool & OS Keychain**  
-  按智能体隔离账号配置目录（`CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`GEMINI_CLI_HOME`、`DSH_HOME`），不覆盖系统 `HOME`/`USERPROFILE`；可选 API Key 托管于 macOS Keychain / Windows Credential Manager，支持优先级轮询与 HTTP 429 自动冷却切换。
-- **[全局任务](docs/tasks.md)**。按 `Cmd/Ctrl+Shift+J` 查看跨项目任务、等待原因和工作目录，可跳到对应会话或工作台输出、暂停待发队列、停止指定任务。
-- **搜索和用量**。按 `Cmd/Ctrl+Shift+F` 可按项目或单聊、智能体和归档状态筛选。标题只显示一次，轮次可匹配提问、追加说明和回复。输入框旁的用量统计覆盖整个会话，部分轮次上报费用时会标出覆盖范围。上下文占用只估算当前编写会话，缺少可靠数据时显示未知。
-- **原生桌面体验 / Native Desktop Experience**  
-  嵌入式 SQLite WAL + FTS5 秒级全文检索（`Cmd/Ctrl+Shift+F`）、命令面板（`Cmd/Ctrl+K`）、实时所见即所得 Markdown 输入框、左侧刻度导航与悬停预览气泡、全新轮次卡片与 Markdown 表格样式、每轮耗时/Token 统计与生效模型/推理强度/速度标识、Arena 双线程同屏对比、防休眠（Keep-Awake）、一键外部 IDE 打开与 Finder/Explorer 定位、Warm Alabaster 浅色 / Obsidian Slate 暗色 WCAG AA 主题，以及完整中英双语界面。
-
----
+[快速开始](#ollie-内置-agent) · [内置架构](#ollie-agent-架构) · [CLI 架构](#ollie-agents-架构) · [跨 Agent 上下文](#跨-agent-上下文) · [本地存储](#本地存储) · [开发与测试](#开发与测试)
 
 ## Ollie 内置 Agent
 
-打开桌面端「应用设置 → 模型与服务商」，选择一种连接方式。浏览器预览只模拟登录和请求，请勿输入真实密钥。
+从 [GitHub Releases](https://github.com/wojustme/Ollie/releases) 下载桌面端。macOS 13.5+ 支持 Apple Silicon 和 Intel，Windows 11 支持 x64。下面以 **DeepSeek Flash** 为例，走一遍从连接服务商到查询代码的过程。
 
-- **ChatGPT 套餐（预览）**。选择 ChatGPT，点击「Continue with ChatGPT」，在系统浏览器登录并授权使用套餐。等待时可点「取消登录」。仅登录但未授权时，需再次授权才能使用模型。返回后可「刷新模型」或「切换或添加账户」。符合条件的请求消耗套餐额度或积分，可点「管理用量」查看 [ChatGPT 用量](https://chatgpt.com/settings/usage)。套餐与 OpenAI API Key 分开管理，达到限额不会自动切换计费方式。已用本地模拟服务验证，真实套餐尚未实测。可用范围见 [OpenAI 官方说明](https://developers.openai.com/siwc/token-sharing-open-source)。
-- **API Key**。选择 DeepSeek、OpenAI、Anthropic、Google，或点击「添加服务商」并指定协议和 Base URL。填写密钥后，选择一个测试模型或手动输入模型 ID。点击「测试连接」会发送一条固定的短请求，可能产生少量费用。验证通过后点击「保存」，再从模型列表点击「获取模型」批量导入，或手动添加模型并设置能力。密钥保存在 macOS 钥匙串或 Windows 凭据管理器中。修改密钥、协议或地址需要重新验证。
-- **DeepSeek**。「模型与服务商」默认选中顶部的 DeepSeek。打开连接设置，在「通信协议」下拉框选择「OpenAI 格式」（默认）或「[Anthropic 格式](https://api-docs.deepseek.com/guides/anthropic_api/)」。两种格式均使用 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) 的 API Key，地址自动填写。选择模型后点击「测试连接」，通过后保存。更换已保存的格式需重新输入密钥并验证。无需安装 DeepSeek Harness。预置 `deepseek-flash` 和 `deepseek-v4-pro`，都能使用项目工具。图片仅限 Flash。推理强度可选自动、关闭、低、高、极限。参见[模型能力](https://api-docs.deepseek.com/quick_start/pricing/)和[思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)。
+1. 打开「应用设置 → 模型与服务商」，选中 DeepSeek，点击「连接设置」。保留默认的「OpenAI 格式」，填写 DeepSeek API Key，选择 `deepseek-flash` 测试连接。测试会发出固定的短请求，可能产生费用，内容不含会话或项目数据。
+2. 测试通过后保存。在模型列表中启用 DeepSeek Flash，设为「默认模型」，将「默认推理强度」设为「自动」。可以用「获取模型」导入目录，也可以手动添加模型。更改默认值只影响尚未指定模型的新会话，已有会话和待发消息保留原选择。
+3. 打开本地项目，在「对话配置」中选择「Ollie · 内置」和模型，勾选「允许本轮只读访问项目」。在 Ollie 源码仓库中可以试试下面这个问题。
 
-新建直聊或本地项目会话，在「对话配置」的 Agent 下拉框中选择「Ollie · 内置」，再选择模型。切换 Agent 时，模型列表、推理强度和推理速度会同步更新，只显示当前选择支持的选项。默认模型和推理强度只影响尚未选择模型的新会话。切换 ChatGPT 账户或退出当前账户会中断该账户的请求并保留历史。受影响的会话和待发消息需重新选择模型。
+   > 待发消息开始执行时，Ollie 如何避免重复创建轮次？请查找 `message_receipts`，给出文件、函数和行号。
 
-模型支持时，可选择推理强度，或用「添加图片」、粘贴和拖放发送 PNG、JPEG、WebP。原图仅随本轮请求发送。追问若需要再次查看原图，请重新添加。
+   对照 [queue.rs 中的 `create_queued_turn`](crates/ollie-storage/src/queue.rs) 可以看到，创建轮次与记录消息回执在同一事务中完成。追问时若还要查文件，需再次授权。
 
-在本地项目中，选择支持工具的模型并勾选「允许本轮只读访问项目」。可以问“消息队列在哪里入库？请给出文件和行号”或“比较已暂存和未暂存的改动，列出还缺哪些测试”。Ollie 能搜索正文、按行读取文件、检查 Git 状态和差异。这些工具的结果会发送给所选服务商。单独使用 `@文件` 只插入路径。详见[访问范围](docs/permissions.md#ollie-内置-agent)。
+### 模型与服务商
 
-输入框旁的上下文圆环显示最近一次模型请求的输入用量，以及历史问答中完整保留、仅含摘录和已省略的轮数。窗口不足时在本机截取较早问答的首尾片段，完整记录仍可在会话内查看。首个请求若在本地预检时已超出窗口，编辑重发会保留原记录和草稿，待发消息会暂停并等待手动恢复。
+内置 Agent 支持四种请求协议。使用兼容网关时，点击「添加服务商」，选择协议并填写 Base URL、密钥和模型信息。Ollie 会自动追加请求路径。
 
-| 连接协议 | Base URL 示例 | Ollie 追加的请求路径 |
-| --- | --- | --- |
-| OpenAI Responses | `https://api.openai.com/v1` | `/responses` |
-| Chat Completions | `https://api.openai.com/v1` | `/chat/completions` |
-| DeepSeek · OpenAI 格式 | `https://api.deepseek.com` | `/chat/completions` |
-| DeepSeek · Anthropic 格式 | `https://api.deepseek.com/anthropic/v1` | `/messages` |
-| Anthropic Messages | `https://api.anthropic.com/v1` | `/messages` |
-| Google Generative AI | `https://generativelanguage.googleapis.com/v1beta` | `/models/{id}:streamGenerateContent?alt=sse` |
+| 服务商或连接方式 | 协议 | Base URL | 追加路径 |
+| --- | --- | --- | --- |
+| DeepSeek · OpenAI 格式 | Chat Completions | `https://api.deepseek.com` | `/chat/completions` |
+| DeepSeek · Anthropic 格式 | Anthropic Messages | `https://api.deepseek.com/anthropic/v1` | `/messages` |
+| OpenAI API Key | OpenAI Responses（默认）或 Chat Completions | `https://api.openai.com/v1` | `/responses` 或 `/chat/completions` |
+| Anthropic | Anthropic Messages | `https://api.anthropic.com/v1` | `/messages` |
+| Google | Google Generative AI | `https://generativelanguage.googleapis.com/v1beta` | `/models/{id}:streamGenerateContent?alt=sse` |
+| ChatGPT 套餐（预览） | OpenAI Responses | 限 OpenAI 官方地址 | `/responses` |
 
-ChatGPT 套餐只使用 OpenAI 官方模型目录和 Responses 端点。新增 OpenAI API Key 预设默认用 Responses，旧连接继续用 Chat Completions。Google 模型 ID 请省略 `models/`。已有 DeepSeek 自定义连接继续使用原设置。Kimi 和 OpenRouter 可用自定义 Chat Completions 连接，兼容性验证进度见[开发计划](docs/builtin-agent-plan.md)。自定义服务地址须使用 HTTPS，开发版额外允许本机回环地址使用 HTTP。内置 Agent 不读取 CLI 登录凭据，暂不支持 SSH、运行中追加指令、写文件、执行命令、MCP 和自动审查。
+- **DeepSeek** 预置 `deepseek-flash` 和 `deepseek-v4-pro`。两者均可调用项目工具，推理强度可选自动、关闭、低、高、极限。图片输入仅对 Flash 开放。两种协议都使用 DeepSeek API Key，无需安装 DeepSeek Harness。
+- **ChatGPT 套餐** 通过「Continue with ChatGPT」在系统浏览器登录，还需授权使用套餐。可以刷新模型、切换账户和查看用量。达到限额时不会自动改用 API Key。切换或退出账户会中断该账户的请求，历史保留，受影响的会话和待发消息需重新选择模型。
+- **自定义服务商** 在发布版中须使用 HTTPS，开发版还允许本机回环 HTTP。Google 模型 ID 省略 `models/` 前缀。更换密钥、协议或服务地址后需要重新验证。手动添加模型时，请按实际能力设置上下文窗口、工具、图片和推理选项。
 
-## 保护工作成果与桌面控制范围
+四种协议和套餐流程均有本地模拟测试。根据[验证记录](docs/builtin-agent-plan.md)，DeepSeek Flash 的 OpenAI 格式已通过真实 API 测试，DeepSeek 的 Anthropic 格式、ChatGPT 套餐、其他服务商和 Windows 桌面仍待实测。
 
-- **升级前**。首次启动会将本地数据库升级到 v11，新增待发消息和回执表。从 v9 及更早版本升级还会重建本地搜索索引。旧版保存在内存中的待发消息无法迁移。请先处理这些消息，等待执行中的任务结束，再退出旧版，避免两个版本同时写入同一数据库。
-- **回滚与恢复**。回滚预览列出将改写的文件、最新快照后的变化、将移除的轮次和待发消息。如果回滚会移除轮次，Ollie 会先归档完整会话。文件可从 Diff 面板的「救援快照」单独恢复。详见[回滚与恢复](docs/recovery.md)。
-- **删除前检查**。删除项目会列出所有会话，包括已归档的会话。删除记录时默认保留本地隔离工作树、分支与快照。只有确认工作树干净且已合入默认分支时，才可取消保留。有忽略文件、未合并提交、Git 锁或检查失败时，请保留工作树。删除非空直聊会把文件移到 `<OLLIE_HOME>/recovered/<thread_id>`。要保留对话历史，请使用归档功能。
-- **导出补丁**。删除确认页可将本地隔离工作树从默认分支共同祖先到当前磁盘内容的差异写入 `<OLLIE_HOME>/recovered/patches/`。补丁支持二进制文件，不包含被忽略的未跟踪文件、独立的暂存版本或子模块内部文件。保留工作树可留存这些内容。
-- **预览合并**。从任意一轮打开「合并 Worktree」，预览都覆盖整个当前工作树，按目标分支展示最终变化。文件默认未勾选。只选部分文件时，Ollie 在目标分支创建单独提交并保留原工作树。全选通常合并整个分支，若存在独立暂存版本会改用单独提交。发现冲突或预览过期后，请先处理并刷新。
-- **桌面操控**。暂停和应用锁定会随会话保存。窗口关闭、身份变化或应用重启后，锁定窗口的会话暂停，需重新选窗。升级前已启用桌面操控的旧会话会先暂停。在桌面操控设置中展开「桌面操作历史」可从已保存的工具调用跳回对应轮次。
+### 目前能做什么
 
-## 本地开发工作台 / Local Workbench
+| 场景 | 内置 Agent 的范围 |
+| --- | --- |
+| 无项目直聊 | 多轮对话、流式回复、停止、待发队列、按模型选择推理强度。只使用对话和显式输入，无项目工具 |
+| 图片输入 | 视觉模型可接收 PNG、JPEG、WebP。每轮最多 8 张，单张最多 8 MiB，总计最多 12 MiB。Anthropic Messages 单张另限 7.5 MB |
+| 本地项目 | 模型支持工具且本条消息已获授权时，可在当前工作树或共享项目目录内使用下面五个只读工具。`@文件` 只插入路径 |
+| 暂未支持 | 写文件、执行任意命令、MCP、浏览器或桌面操控、SSH、运行中追加指令、推理速度覆盖、独立互审和新建 Arena 对比任务 |
 
-在本地项目中点击顶栏「工作台」，或按 `⌘5`（Windows 用 `Ctrl+5`）在工作台与对话之间切换。底栏显示实际路径，可在「当前会话」的工作树与「项目目录」之间切换。新对话草稿使用项目目录。若独立工作树尚未就绪，可主动选择「打开项目目录」。无项目直聊和远端 SSH 项目不支持工作台。
+| 只读工具 | 用法示例 |
+| --- | --- |
+| `list_files` | 哪些路径包含 `queue`？ |
+| `search_text` | 按字面量搜索 `message_receipts`，区分大小写，列出文件和行号 |
+| `read_file` | 请按行读取 `queue.rs` 中创建轮次的函数，标出事务边界 |
+| `git_status` | 当前工作树有哪些已暂存、未暂存、未跟踪或冲突的文件？ |
+| `git_diff` | 分别检查已暂存和未暂存的补丁。默认比较工作区与索引，`staged: true` 比较索引与 HEAD |
 
-- **文件浏览**。按文件名或路径搜索，只读预览 UTF-8 文本的前 256 KiB。点击行号、按住 Shift 再点另一行可选取范围，点「引用到对话」将相对路径和行号加入草稿。
-- **终端**。新建多个本地 Shell，切回对话后仍可运行。选中输出可复制或加入草稿。关闭终端会结束该 Shell。若会话切换到独立工作树，原目录的终端仍可关闭，但无法继续输入。请在新目录中另开终端。旧目录的运行中任务可单独停止，检查结果不会沿用。
-- **测试中心**。确认或修改自动识别的测试、静态检查、构建与初始化命令后运行。点「新增测试」可按项目保存多条具名命令，分别查看结果、筛选和复制日志。
-- **开发服务器**。输入前台运行的服务命令，点「启动服务」，在「本地端口」中选择端口打开浏览器预览。用完点「停止」。
-- **任务日志**。只增量读取选中任务的输出，实时显示最近 128 KiB。任务结束后点「查看更多」最多可读 1 MiB。筛选时，「加入可见日志」只取匹配行，「加入末尾日志」取未筛选的输出。两者都将最后最多 12,000 个字符加入当前草稿。
+**工具结果会发给当前模型服务商**，可能包含源码和差异中已删除的文本。工具会限制路径、过滤常见凭据文件，但无法识别所有敏感内容。CLI 的「完全访问」不会扩大内置 Agent 的权限。详见[本轮授权与数据范围](docs/permissions.md#ollie-内置-agent)。
 
-终端和任务以当前系统用户权限执行，独立于智能体审批模式。自定义命令可按项目保存在本机，请勿写入密钥。加入草稿的内容需手动发送，发送前请检查敏感信息。删除项目或会话前，请先关闭相关终端并停止任务。
+## Ollie Agent 架构
 
-在本地「合并前检查」中勾选全部或部分文件，点「验证」并确认命令。Ollie 会在临时 Git 工作树里运行检查，结束后清理目录。目标分支、文件组合或命令变化后需重新验证。结果仅供参考，不阻止合并。详见[具名测试与合并验证](docs/landing-checks.md)。
+Ollie Desktop 使用 React 19、Tauri 2 和进程内 Rust 引擎。内置 Agent 的运行时 ID 是 `ollie`，实现位于 [`ollie-engine/src/llm`](crates/ollie-engine/src/llm/)。它在本机选择上下文、执行只读工具，通过 HTTP 直接请求模型服务商，不启动 CLI 或读取 CLI 登录凭据。
 
-## 连接 Linux 开发机 / Remote SSH
+```mermaid
+flowchart TB
+    UI["React · 设置与对话"] <-->|Tauri IPC / ollie://event| E["ollie-engine · 轮次管理"]
+    E <-->|配置与会话| DB[("ollie-storage · SQLite")]
+    E --> C["config · 解析模型与连接"]
+    C --> K["系统凭据库 / ChatGPT 授权"]
+    C --> H["context · 历史与预算"]
+    H --> R["Ollie Agent · 请求循环"]
+    R <--> W["payload / wire · 协议适配"]
+    R <--> T["tools · 只读工具"]
+    W <-->|HTTPS / SSE| M["模型服务商"]
+    T --> P["本轮工作区 · 文件与 Git"]
+```
 
-在「新建项目 → 远端 SSH」中选择主机别名或手动输入地址，也可从命令面板选择「连接 SSH 主机…」。本机需使用 OpenSSH 8.5+ 的公钥或 Kerberos（GSSAPI）认证，远端需有 Linux x86_64、Git、有提交记录的仓库，并安装和登录至少一种内置智能体 CLI。首次连接请核对指纹，按提示安装用户级助手，再选择仓库根目录。
+1. **选择连接。** [设置页](src/panes/settings/llm/LlmSection.tsx)管理连接和模型清单。[配置模块](crates/ollie-engine/src/llm/config.rs)用服务商 ID、连接版本和模型 ID 定位请求目标，按需读取 API Key 或 [ChatGPT 授权](crates/ollie-engine/src/llm/chatgpt/)并校验能力。旧连接失效时，已排队的请求不会自动投给新连接。
+2. **构造首个请求。** [上下文模块](crates/ollie-engine/src/llm/runner/context.rs)先为系统与项目指令、本轮问题、图片、工具定义和模型输出预留空间，再放入历史问答。[轮次引擎](crates/ollie-engine/src/turns.rs)在创建工作树、替换旧历史或确认待发消息前检查首个请求能否放入模型窗口。超出窗口时可以缩短消息或换用更大窗口的模型。
+3. **执行工具循环。** [请求编码](crates/ollie-engine/src/llm/runner/payload.rs)适配各协议的角色、图片和工具格式，[流式解码](crates/ollie-engine/src/llm/runner/wire.rs)解析文本增量、工具调用和用量。[运行器](crates/ollie-engine/src/llm/runner.rs)在本机执行获准的工具，把结果与调用 ID 配对，重新计算预算后继续请求。
+4. **完成轮次。** 引擎把文本增量和工具状态通过 [`ollie://event`](src-tauri/src/engine.rs) 推到界面，结束后保存回答、状态、工具摘要和用量。用户停止或连接中断时，内置 Agent 会保留已收到的部分回答。
 
-开发机无法直接访问模型服务时，在创建或编辑 SSH 项目时打开「远端 Codex 使用本机代理」。选择「Ollie 内置代理」即可走本机网络。若本机需要额外代理软件，选择「本机 HTTP 代理」并填写其 HTTP CONNECT 端口。每轮对话单独建立 SSH 反向转发。
+### 一轮只读查询
 
-首次发送会在远端创建独立工作树。可选择开发机上的 Codex、Claude Code、Antigravity 或 DeepSeek，发送图片和附件，使用双智能体 Arena、Codex 与 Antigravity 互审、历史分叉、回滚以及按文件合并。审批卡会标明主机和路径。删除会话或项目时保留远端工作树。
+以下是一条可能的执行路径。用户只发送了一条消息，模型先搜索符号，再读取函数，因此这一轮包含三次模型请求。
 
-「远端 MCP 工具」按项目授权，只有勾选的外部命令和参数会传到主机。请确认参数中没有密钥。首次连接或升级时可能需要安装匹配的远端助手。详细限制和源码构建步骤见 [SSH 使用与构建指南](docs/remote-ssh.md)。
+```mermaid
+sequenceDiagram
+    participant E as 轮次引擎
+    participant A as Ollie Agent
+    participant M as 模型服务商
+    participant P as 本地工作区
+    E->>A: 预检模型、历史、图片和本轮授权
+    A-->>E: 首个请求已准备好
+    E->>E: 准备工作区，写入运行中的轮次
+    E->>A: 开始执行
+    A->>M: 问题、选入的历史、只读工具定义
+    M-->>A: 调用 search_text 查找 message_receipts
+    A->>P: 在授权目录中搜索
+    P-->>A: 文件路径、行号与片段
+    A->>M: 带上搜索结果继续请求
+    M-->>A: 调用 read_file 读取指定行
+    A->>P: 校验路径并读取 queue.rs
+    P-->>A: 带行号的代码
+    A->>M: 带上读取结果继续请求
+    M-->>A: 流式回答与用量
+    A-->>E: 文本增量、工具记录与最终结果
+    E->>E: 更新同一条轮次记录
+```
 
-## 连接当前 Chrome / Connect to current Chrome
+每轮最多 **6 次模型请求、8 次工具调用**，每次工具结果最多 **16 KiB**。工具卡保存访问摘要，原始结果只用于本轮续接。下次追问能看到回答里引用的代码，若需要最新文件内容，应重新授权读取。
 
-### 方式一：Ollie Chrome 插件（推荐，自动连接 / Recommended Auto-Connect）
+## ollie-agents 架构
 
-Ollie 内置 Manifest V3 **Ollie Browser Bridge** 插件，通过本地 Native Messaging（`com.ollie.browser_bridge`，零本地监听端口）与桌面端建立待命连接，直接复用日常已登录的 Chrome / Edge / Brave / Arc / Chromium 会话：
+[`ollie-agents`](crates/ollie-agents/src/lib.rs) 是 Ollie 的 Rust CLI 运行时。桌面引擎负责选择工作区、账号、上下文和权限，把一次任务封装成 `AgentTurnRequest`。本地直接调用 `AgentRuntime`，远端通过 SSH 交给 [`ollie-remote`](crates/ollie-remote/src/turns.rs)，由开发机上的同一套运行时启动 CLI。
 
-1. **安装插件**：在 Ollie 桌面端打开「应用设置 → 工具与 MCP → 内置工具 → 浏览器操控 → 当前 Chrome 会话 → 安装指引」，点击 **「打开本地插件目录」** 一键释放并定位至 `~/.ollie/browser/chrome-extension`（Windows 为 `%LOCALAPPDATA%\Ollie\browser\chrome-extension`，桌面端升级时自动同步更新）；也可从 GitHub Release 下载 `Ollie_<version>_chrome_extension.zip` 解压加载（或使用 `Ollie_<version>_chrome_extension.crx` 进行企业策略/离线分发）。
-2. **加载至浏览器**：在 Chrome 地址栏打开 `chrome://extensions`，开启右上角 **开发者模式（Developer mode）**，点击 **加载已解压的扩展程序（Load unpacked）** 并选择上述目录。Ollie 启动时会自动为本机已安装的 Chromium 浏览器注册 Native Messaging 清单，插件加载后无需重启 Ollie 即可自动变为「已连接」。
-3. **`Ollie` 标签组与按需调试**：
-   - 默认在浏览器中自动创建归入蓝色 **`Ollie` 标签组** 的新标签页（不覆盖当前正在阅读的页面），智能体仍可按需列出或切换其他普通标签页；也可在设置下拉框中固定指定起始标签页。
-   - 待命和读取标签列表仅使用 `chrome.tabs`，平时不显示 Chrome 黄色调试横幅；仅在智能体实际操作网页时按需挂载 `chrome.debugger`，并在回合释放或空闲 15 秒后自动卸载隐藏横幅。
-4. **暂停与防误退**：点击「暂停连接」可暂时切回 Ollie 受管独立浏览器（`~/.ollie/browser/profile`）；若已连接的当前浏览器意外断开，Ollie 会明确提示重连，不会静默弹出未登录的独立 Chrome。
+```mermaid
+flowchart TB
+    E["ollie-engine · 轮次与审批"] <-->|本机调用| R["ollie-agents · AgentRuntime"]
+    E <-->|SSH| S["ollie-remote · Linux 助手"]
+    S <--> R
+    M["AgentManifest · 运行配置"] --> R
+    R <--> C["Codex 适配器"]
+    R <--> A["ACP 适配器"]
+    R <--> L["Legacy 适配器"]
+    C <-->|JSON-RPC| CX["Codex app-server"]
+    A <-->|ACP v1| AX["Antigravity / DSH / 自定义"]
+    L <-->|stream-json 或文本| LX["Claude Code / 通用 stdio"]
+```
 
-### 方式二：`chrome://inspect` 免插件备用连接 / Zero-Extension Remote Debugging Fallback
+- **发现与启动。** [Agent Doctor](crates/ollie-agents/src/doctor.rs) 检查安装和版本。[Manifest](crates/ollie-agents/src/manifest.rs) 声明启动命令、协议、环境变量白名单和备用模型列表。[运行时](crates/ollie-agents/src/runtime.rs)按需探测模型，在 `run_controlled` 中按协议选择[适配器](crates/ollie-agents/src/adapter.rs)。Codex、Claude 和 ACP 可复用空闲进程。进程退出后能否续聊取决于持久化的会话绑定和 CLI 能力。
+- **执行与回传。** [协议层](crates/ollie-agents/src/protocol/)处理子进程输入输出、取消、空闲超时和追加指令。审批和提问分别交给 `PermissionGate` 与 `QuestionGate`。内置 Agent 和 CLI 都用 `AgentRuntimeEvent` 报告进度，用 `AgentTurnOutcome` 返回结果。引擎统一[推送文本和工具事件](crates/ollie-engine/src/events.rs)，保存轮次记录。
+- **账号与并发。** 本机多账号可分别设置 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`GEMINI_CLI_HOME` 或 `DSH_HOME`，保留系统用户主目录。遇到限流时，账号进入冷却，下一轮重新选择可用账号。[桌面调度器](crates/ollie-engine/src/scheduler.rs)在节能、均衡和高性能模式下分别允许 1、2、4 个并行任务，同一会话或同一工作区不能同时执行两轮。
 
-若不便安装扩展，可在「应用设置 → 工具与 MCP → 内置工具 → 浏览器操控 → 当前 Chrome 会话」中展开免插件远程调试入口：
+### CLI 支持范围
 
-1. 在 Chrome 地址栏打开 `chrome://inspect/#remote-debugging` 开启远程调试，然后点击「连接当前 Chrome」并在 Chrome 弹窗中确认授权。
-2. 选择「起始标签页」指定智能体从哪一页开始操作（默认选择列表中的首个普通网页，切换起始页建议在两轮对话之间进行；所选页面关闭后请重新选页）。
-3. 点击「断开连接」、退出 Ollie 或停用 Browser-Use 均可断开并保留 Chrome 及已打开的标签页；连接期间 Ollie 会在网页顶部绘制包含 **Ollie**、桌面端 PID 与当前状态的提示条（Chrome 自带的调试提示文案无法替换）。
+先在执行任务的主机安装并登录相应 CLI。本地通过「应用设置 → CLI 智能体与账号」检查状态或添加自定义命令。模型、附件类型和原生会话能力还取决于安装版本及协议握手，详见[兼容性记录](docs/cli-compatibility.md)。
 
-## Codex 与 Antigravity 协作
+| Agent | 入口与协议 | 执行位置 | 会话与控制能力 |
+| --- | --- | --- | --- |
+| Codex | [`codex app-server`](crates/ollie-agents/src/protocol/codex.rs) | 本地、SSH | 原生恢复、追加指令、跨轮补齐、互审、本地原生分叉 |
+| Antigravity | [`agy acp`](crates/ollie-agents/src/protocol/acp.rs) | 本地、SSH | 支持与 Codex 双向交接和互审，按 ACP 能力恢复、追加与本地原生分叉 |
+| Claude Code | [`claude -p --output-format stream-json`](crates/ollie-agents/src/protocol/claude.rs) | 本地、SSH | 双向控制流，可用 `--resume` 接续。运行中追加仅限本地 |
+| DeepSeek Harness | `dsh --profile acp` | 本地、SSH | ACP 会话、追加指令和 [DSH 权限检查](crates/ollie-agents/src/protocol/acp/dsh_approvals.rs) |
+| 自定义 ACP v1 | 用户指定启动命令 | 本地 | 共用 ACP 适配器，能否恢复会话、接收图片或音频取决于对端 |
+| 自定义 Stdio | [通用标准输入输出](crates/ollie-agents/src/protocol/stdio.rs) | 本地 | 每轮写入一次提示词并关闭标准输入。可读取文本或逐行 JSON，无双向审批和运行中追加 |
 
-- **交接**。在同一会话切换智能体，发送前会标明上下文来源。切换时清空上一智能体的模型、推理强度和速度选项。
-- **待发消息**。队列逐条显示智能体、模型、权限和自动审查设置。接收方变化或权限收紧时，队列会暂停。可点「更新首条设置」后再「继续发送」，也可调整顺序或删除消息。切换智能体会关闭该条的自动审查。首发失败时，如果已经在写下一条，原消息会连同附件保留在暂停的队首。桌面端将待发消息和附件引用保存到本机 SQLite。重启后队列默认暂停，确认历史和工作区后再继续。消息开始执行时会记录请求回执，防止重复发送。追加指令的送达状态不明时，请核对轮次记录后移除该条。
-- **审查**。发送前点「自动审查」，本轮成功后由另一套 CLI 额外调用一次模型。开关默认关闭，每次发送单独选择。也可从已完成的编写轮发起手动审查。审查会在独立临时目录运行，接收该轮请求、追加说明、回答和可用的限长补丁。原始附件、工具日志及其他轮次不会随审查请求发出。请在启用前确认这些内容适合共享给另一家服务商。
-- **分叉**。最新编写轮与远端会话匹配时使用原生 Fork。编写后如果只有独立审查，最多可跨过 10 轮审查，子会话首次续聊时会补上审查意见。选择更早的轮次或 CLI 不支持时，从所选范围重建对话。隔离工作树从对应快照恢复文件，共享目录继续使用现有文件。
-- **附件**。可在输入框粘贴图片、从访达拖入文件，或用「+」选择附件。同一会话切换智能体时会保留草稿和附件，文字草稿会在本机缓存，退出应用后需重新添加未发送的附件。Codex 可接收本地图片和文本。Antigravity 根据 ACP 握手结果接收图片、音频和嵌入文本。最多 8 个文件，单个不超过 8 MiB，总量不超过 12 MiB。无法直接发送的格式或超出内联预算的文本会改用本地路径并提示，CLI 需要有权读取该路径。
-- **跨服务共享**。交接和审查可包含附件名、类型及大小，不自动转发原件。如果先前的提问、回答或代码补丁引用了附件内容，相应文字仍可能被另一套 CLI 看到。
+**附件。** Codex 可接收本地图片与内联文本，ACP 按握手结果接收图片、音频和嵌入文本。格式不兼容或文本超过内联预算时，[附件适配器](crates/ollie-agents/src/protocol/attachments.rs)会提示改用文件路径，CLI 需要有权读取该路径。
 
-## 平台支持 / Supported Platforms
+**权限与工具。** 本地 CLI 提供「规划」「请求批准」「自动改码」「完全访问」四档，项目可以限制上限。「完全访问」会自动批准支持单次授权的本地工具、MCP 和本轮额外权限请求。Ollie 只能处理 CLI 上报的审批，具体沙箱和拒绝规则见[各 CLI 权限对照](docs/permissions.md)。
 
-| 平台 / Platform | 架构 / Target | 安装包 / Installer |
-| --- | --- | --- |
-| **macOS 13.5+ (Apple Silicon)** | `aarch64-apple-darwin` | `Ollie_<version>_macos_aarch64.dmg` |
-| **macOS 13.5+ (Intel)** | `x86_64-apple-darwin` | `Ollie_<version>_macos_x64.dmg` |
-| **Windows 11 (x64)** | `x86_64-pc-windows-msvc` | `Ollie_<version>_windows_x64-setup.exe` |
-| **Chrome Extension (Chromium 116+)** | Manifest V3 | `Ollie_<version>_chrome_extension.zip` / `Ollie_<version>_chrome_extension.crx` |
+本地 Codex、Claude Code 和 ACP 可按轮注入已启用的 MCP 服务，包括 [`ollie-mcp`](crates/ollie-mcp/) 提供的[浏览器](crates/ollie-browser/)和[桌面操控](crates/ollie-computer/)，以及外部 stdio 服务。SSH 项目只允许「规划」或「请求批准」，仅传递按项目授权的外部 MCP 命令和参数。
 
-运行时本地数据目录（可通过 `OLLIE_HOME` 环境变量覆盖）：
-- **macOS**: `~/.ollie`
-- **Windows 11**: `%LOCALAPPDATA%\Ollie`
+## 跨 Agent 上下文
 
----
+**一条 Ollie 会话有一份本地历史，每个 CLI 可以有自己的原生会话。** 切换 Agent 时，工作区和 `thread_id` 保持不变，模型、推理强度和速度按新 Agent 重新选择。引擎根据接手方和历史记录决定下一轮如何接续。
 
-## 本地开发与构建 / Local Development & Build
+```mermaid
+flowchart TB
+    A{"本轮由谁接手？"}
+    A -->|Ollie Agent| B["读取可见问答与追加说明"]
+    B --> C["按模型窗口裁剪历史"]
+    C --> D["直接请求所选模型"]
+    A -->|CLI| F{"该 CLI 的绑定仍有效？"}
+    F -->|否| G["从本地历史折叠重放"]
+    F -->|是| H{"距绑定轮次的间隔"}
+    H -->|没有间隔| I["恢复本 CLI 的原生会话"]
+    H -->|可补齐的 1 至 10 轮| J["恢复并补入遗漏的对话"]
+    H -->|其余情况| G
+```
 
-### 前置依赖 / Prerequisites
+### 一个会话里的四轮交接
 
-- **Rust** stable toolchain (`rustup`, matches [rust-toolchain.toml](rust-toolchain.toml))
-- **pnpm 10** & **Node.js 22** *(仅用于前端 Vite 静态资源构建，不随桌面端打包 / build-time Vite bundling only, never shipped)*
-- **Git**（用于 Worktree 与快照引擎 / required for worktree & snapshot engine）
-- **macOS**: Xcode Command Line Tools (`xcode-select --install`)
-- **Windows 11**: Visual Studio Build Tools (C++ MSVC) & WebView2（Windows 11 系统自带）
+沿用前面的待发消息问题。假设会话 `thr_demo` 绑定同一个本地 Git 工作树，四轮均成功，Codex 返回的原生会话始终有效。
 
-### 常用命令 / Commands
+| 轮次 | 接手方 | 用户请求 | 接手方实际得到的上下文 |
+| --- | --- | --- | --- |
+| 1 | Ollie Agent · DeepSeek Flash | 查明消息回执如何防重 | 本轮问题和授权，搜索并读取 `queue.rs` |
+| 2 | Codex | 为回执丢失的场景补一条回归测试 | 首次接手，从本地重建第 1 轮的问答。可在当前工作树中查代码、改测试 |
+| 3 | Ollie Agent | 检查刚才的改动，看看是否遗漏了重启场景 | 按预算读取前两轮问答。再次授权后可用 `git_diff` 检查工作树里的实际改动 |
+| 4 | Codex | 按刚才的建议调整测试 | 恢复第 2 轮创建的 Codex 会话，只补入第 3 轮的问题和回答，避免重发前两轮 |
+
+第 3 轮能查到最新代码，是因为两个 Agent 使用同一个工作树。若没有授予读取权限，Ollie Agent 只能根据对话中已出现的内容回答。切换服务商前请确认可见文字适合共享，其中可能已经包含源码、图片描述或敏感信息。
+
+### 接续规则
+
+- **内置 Agent** 每次都从[可见历史](crates/ollie-storage/src/history.rs)构建请求，优先保留最近的完整问答，较早问答可只取首尾摘录，超出预算的部分省略。原始记录仍留在本机。历史附件只保留省略提示，旧图片、原始工具输出和私有推理不会作为历史重新发送。
+- **原生恢复 `native_resume`** 要求绑定指向成功的编写轮。引擎核对历史版本、工作区、项目指令和账号，还会检查之前指定的模型、推理强度或速度是否已清回默认值。只有 Codex 和 Antigravity 可跨过 **1 至 10 轮**恢复，期间不能有同一 Agent 的其他编写轮或未成功的编写轮。引擎通过 `peer_handoff` 补入已完成的可见问答、追加指令、审查意见、部分改动路径及附件名称、类型和大小。
+- **折叠重放 `replay_folded`** 用于 CLI 首次接手、绑定失效、间隔不符合条件或编辑历史后重发。默认保留最近 4 轮的对话，再往前 6 轮折叠长代码和工具预览，更早内容使用本地滚动摘要，追加指令单独保留。其他 Agent 的原始工具记录、私有推理和附件原件不随交接发送。本地 CLI 仅在提交前明确报告原生会话不存在时才自动重放一次。
+- **独立审查** 仅支持 Codex 与 Antigravity 互审。可以手动发起，或在发送前开启自动审查。每次审查会额外调用另一套 CLI，在独立临时目录用规划权限检查该轮请求、追加说明、回答、附件元数据和可用的限长补丁。审查不注入 MCP，也不更新编写会话的绑定。
+- **分叉** 仅在本地选择最新位置且绑定有效时，才会尝试用 Codex 或 Antigravity 克隆原生会话。更早的分叉点和 SSH 分叉使用所选范围的历史。隔离工作树从对应快照恢复文件，共享目录沿用现有文件。
+
+实现入口见[会话选择](crates/ollie-engine/src/session_manager.rs)、[历史折叠](crates/ollie-core/src/context.rs)、[独立审查](crates/ollie-engine/src/collaboration.rs)、[会话分叉](crates/ollie-engine/src/fork.rs)和[交接回归测试](crates/ollie-engine/src/collaboration_tests.rs)。
+
+## 本地存储
+
+会话正文、元数据和搜索索引保存在桌面端的 SQLite 数据库中。附件原件保存在文件系统，代码快照保存在项目的 Git 仓库。即使 CLI 进程已经退出，也可以打开 Ollie 查看历史。
+
+### 数据放在哪里
+
+[数据根目录](crates/ollie-core/src/paths.rs)在 macOS 上默认为 `~/.ollie`，Windows 上默认为 `%LOCALAPPDATA%\Ollie`，可通过环境变量 `OLLIE_HOME` 覆盖。下面列出常用路径，部分目录或文件按需创建。
+
+```text
+<OLLIE_HOME>/
+├── state/
+│   ├── ollie.db                       会话、轮次、设置、队列和索引
+│   ├── blobs/<前两位>/<SHA-256>.png    示例图片，按内容哈希存放
+│   └── chatgpt.bin                    加密的 ChatGPT 账户注册信息和令牌
+├── chats/<thread_id>/                 无项目直聊的独立工作目录
+├── worktrees/<project_slug>/<short_id>/  本地隔离 Git 工作树
+├── accounts/<agent_id>/<account_id>/  CLI 隔离账号目录
+├── browser/                           浏览器配置、插件和截图
+└── recovered/                         删除直聊时移出的文件和导出的补丁
+```
+
+- **工作区。** `chats/` 存放直聊产生的文件。共享目录、非 Git 项目和还没有提交的仓库直接使用项目目录。隔离工作树从已有提交创建，不会自动带入主目录的未提交修改。SSH 项目的工作树和快照留在开发机上。
+- **Git 快照。** 以第 2 轮为例，普通 Git 编写轮的前后快照可对应 `refs/ollie/threads/thr_demo/turns/2/pre` 和 `…/post`。数据库只记录引用名。[快照引擎](crates/ollie-workspace/src/snapshot.rs)使用独立索引，保留用户的 HEAD 和暂存区。回滚前会另存 `refs/ollie/rescue/<commit>`。
+- **凭证。** Ollie 管理的 API Key 和 `chatgpt.bin` 的加密密钥由 macOS 钥匙串或 Windows 凭据管理器保管。[ChatGPT 凭据文件](crates/ollie-engine/src/llm/chatgpt/vault.rs)与 SQLite 分开存放。会话正文、文件路径和附件仍可能含敏感内容，请勿直接分享整个数据目录。
+
+### 会话和元数据如何关联
+
+[`ollie-storage`](crates/ollie-storage/src/store.rs) 使用 SQLite WAL，当前[数据库迁移](crates/ollie-storage/src/schema.rs)为 v11。一次用户发送对应一条编写轮次，工具续接仍属于该轮。独立审查会新增一条轮次。
+
+| SQLite 表 | 保存的数据及关联方式 |
+| --- | --- |
+| `projects`、`threads` | 项目保存仓库根目录、默认配置、项目指令和可选 SSH 信息。会话保存标题、当前 Agent 和模型、工作树路径、历史版本 `history_epoch` 及累计用量。直聊的 `project_id` 为空 |
+| `turns` | 以 `turn_id` 标识轮次，同一 `thread_id` 内的 `seq` 唯一。保存请求、追加指令、回答、可用的推理文本与工具记录、状态、起止时间、交接来源和快照引用。审查轮用 `review_of_seq` 指向被审查轮 |
+| `session_bindings` | 以 `(thread_id, agent_id)` 为主键，关联 CLI 原生会话 ID、最近成功绑定的轮次、账号、工作区和历史版本。内置 Agent 不创建原生会话绑定 |
+| `context_checkpoints` | 保存 CLI 折叠重放所用的滚动摘要和覆盖到的轮次 `through_seq`，原始轮次仍在 `turns` 中 |
+| `attachments` | 记录附件 ID、哈希、文件名、MIME、路径和大小。轮次的 `attachments_json` 保留引用，发送前会[校验暂存文件](crates/ollie-storage/src/attachments.rs) |
+| `settings`、`accounts`、`custom_agents` | 应用设置和 `llm_config_v1` 模型配置保存在 `settings`。另两表记录 CLI 账号元数据和自定义命令配置 |
+| `pending_messages`、`message_receipts` | 待发消息保留目标、参数和附件引用。开始执行时，在同一事务中创建轮次、移除待发项并写入 `request_id → turn_id` 回执，防止同一请求重复创建轮次 |
+| `approvals`、`questions` | 保存 CLI 审批、提问与处理结果，可追溯到会话和轮次 |
+| `search_documents`、`search_index` | FTS5 索引覆盖标题、用户提问、追加指令和回答，排除私有推理与工具日志 |
+
+以第 1 轮的 DeepSeek Flash 为例，`turns.model_id` 保存的[组合键](crates/ollie-core/src/llm.rs)形如 `["deepseek","<连接版本>","deepseek-flash"]`。假设三次请求分别使用 1,000、1,500、2,400 个输入 token，`usage_json.inputTokens` 记录整轮累计的 **4,900**，`footprint_json.builtinContext.inputTokens` 记录最后一次请求的 **2,400**。输入框旁的上下文占用使用后一个数，缺少服务商用量时显示估算值。
+
+### 用 SQL 查看四轮交接
+
+下例只查询元数据。以只读方式打开 `state/ollie.db`，把示例 ID 替换为要查看的 `thread_id`。`bound` 表示该轮是否仍被原生会话绑定指向。
+
+```sql
+SELECT t.seq, t.agent_id, t.context_mode, t.handoff_from_agent_id,
+       b.turn_id IS NOT NULL AS bound
+FROM turns AS t
+LEFT JOIN session_bindings AS b
+  ON b.thread_id = t.thread_id AND b.agent_id = t.agent_id AND b.turn_id = t.turn_id
+WHERE t.thread_id = 'thr_demo'
+ORDER BY t.seq;
+```
+
+| seq | agent_id | context_mode | handoff_from_agent_id | bound |
+| --- | --- | --- | --- | --- |
+| 1 | ollie | replay_folded | NULL | 0 |
+| 2 | codex | replay_folded | ollie | 0 |
+| 3 | ollie | replay_folded | codex | 0 |
+| 4 | codex | native_resume | ollie | 1 |
+
+第 4 轮完成后，Codex 的绑定从第 2 轮移到了第 4 轮。第 1、3 轮的 `replay_folded` 表示没有使用 CLI 原生会话，内置 Agent 实际使用的是按模型窗口计算的问答历史。
+
+### 重启后会发生什么
+
+- [普通草稿](src/ipc/drafts.ts)的文字缓存在 WebView 的 `localStorage`。未入队的附件选择只留在内存里，重启后需要重新添加。
+- [待发队列](crates/ollie-storage/src/queue.rs)从 SQLite 恢复后默认暂停。确认接收方、模型、授权和工作区后再继续。请求回执只表示引擎已接收任务，模型执行结果以轮次状态为准。
+- [启动恢复](crates/ollie-storage/src/history.rs)会将未完成的本地轮次标为取消，未确认的 SSH 轮次标为失败并保留待核对状态。未决审批过期，待答问题取消。升级前先处理旧版内存中的待发消息并退出旧版，避免同时写入数据库。
+
+## 桌面工作流
+
+- **并行比较与任务管理。** Arena 可以并排比较两个 CLI 会话。按 `Cmd/Ctrl+Shift+J` 打开[全局任务](docs/tasks.md)，查看等待原因、工作目录和输出，暂停队列或停止任务。按 `Cmd/Ctrl+Shift+F` 搜索历史，`Cmd/Ctrl+K` 打开命令面板。
+- **工作台与合并。** 在本地项目按 `Cmd/Ctrl+5` 切换工作台，浏览文件、引用行号、使用终端、测试中心和开发服务器。工作台命令以当前系统用户权限运行，独立于 Agent 审批。合并预览覆盖整个工作树，可以按文件选择，在临时工作树中[执行合并前检查](docs/landing-checks.md)。
+- **回滚与删除。** 回滚会移除轮次时，Ollie 先归档完整会话。可在 Diff 面板通过救援快照单独恢复文件。删除项目也会删除其归档会话，默认保留本地隔离工作树、分支和快照。需要保留记录时使用归档。详见[回滚与恢复](docs/recovery.md)。
+- **远端 SSH。** 在「新建项目 → 远端 SSH」连接 Linux x86_64 开发机。需要本机 OpenSSH 8.5+，远端安装 Git 和可用 CLI，仓库至少有一次提交。核对主机指纹后按提示安装用户级助手。远端 Codex 可选用本机代理，详见[连接与构建指南](docs/remote-ssh.md)。
+- **连接当前 Chrome。** 在「应用设置 → 工具与 MCP → 内置工具 → 浏览器操控 → 当前 Chrome 会话」打开插件目录，在 `chrome://extensions` 开启开发者模式，加载已解压的扩展。也可以使用 `chrome://inspect/#remote-debugging` 授权连接。详见[浏览器连接方式](docs/architecture.md#connecting-to-an-existing-chrome-session)。
+
+## 开发与测试
+
+需要 [Rust stable](rust-toolchain.toml)、Node.js 22、pnpm 10 和 Git。macOS 需要 Xcode Command Line Tools，Windows 11 需要 Visual Studio C++ Build Tools 和 WebView2。
 
 ```bash
-# 安装前端构建依赖 / Install frontend dependencies
-pnpm install
+pnpm install --frozen-lockfile
+pnpm tauri:dev      # 桌面端开发模式
+pnpm dev            # 单独预览浏览器界面，使用模拟数据，请勿输入真实密钥
+pnpm tauri:build    # 构建当前平台的桌面安装包
+```
 
-# 启动完整原生桌面端开发模式（Tauri v2 + Vite HMR）/ Run native desktop app in dev mode
-pnpm tauri:dev
+```bash
+# 内置 Agent 与跨 Agent 协作的模拟测试
+cargo test --locked -p ollie-engine --lib -- llm:: collaboration_tests::
 
-# 仅启动浏览器 UI 预览模式（内置示例数据，无需 Tauri 宿主）/ Browser UI preview mode
-pnpm dev
+# 使用本地模拟 CLI 检查协议、MCP 注入、原生分叉和附件
+cargo test --locked -p ollie-agents --test protocol_regression --test mcp_injection --test native_fork --test attachments
 
-# 构建当前平台的原生安装包 / Build native desktop bundle for current OS
-pnpm tauri:build
-
-# 在 macOS 上构建 Intel 版本 / Build the Intel app on macOS
-rustup target add x86_64-apple-darwin
-MACOSX_DEPLOYMENT_TARGET=13.5 pnpm run tauri:build --bundles app --target x86_64-apple-darwin
-
-# 运行全量检查（前端与插件 TypeScript 类型检查 + 前端与插件测试 + Vite 构建 + Chrome 插件打包 + Rust 全工作区测试）/ Full local check
+# 前端、Chrome 扩展、构建与 Rust 工作区测试
 pnpm run check
-
-# 单独校验并打包 Chrome 插件（产物输出至 dist/）/ Typecheck, test, and package Chrome extension
-pnpm run typecheck:extension && pnpm run test:extension && pnpm run build:extension
-```
-
-Rust 侧完整静态检查与测试：
-
-```bash
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
 ```
 
-### CLI 协议兼容性
+内置模型的日常测试使用模拟凭证和本地服务，不访问系统钥匙串。只有明确要求测试真实模型时，才运行[真实服务复验](docs/builtin-agent-plan.md#真实服务复验)。桌面应用仍使用系统凭据库。
 
-执行 `uv run scripts/check-cli.py`，从本机 Codex 导出协议 Schema 并校验 Ollie 发出的测试请求，同时检查 Antigravity ACP 版本及能力声明。无需发送模型任务。详见[已验证版本和 CI 配置](docs/cli-compatibility.md)。
+涉及凭证的模拟测试放在 `crates/ollie-engine/src/` 的测试模块中，复用内存凭据库。[真实 CLI 测试](crates/ollie-engine/src/live_tests.rs)也只在明确要求时运行。模拟测试失败时不要自动调用真实服务重试。
 
-### 本机真实 CLI 验证
+### 构建与发布
 
-在 macOS 上安装并登录 `codex` 和 `agy` 后，可显式运行以下测试。测试通过 Ollie 引擎调用两套 CLI，使用临时 Git 仓库、独立 SQLite 数据库和合成附件。图片和语音样本由 Swift、`say` 和 `afconvert` 生成。测试会消耗模型额度，CLI 可能在自己的历史记录中保留测试对话。常规测试不会触发这些请求。
+[Release Desktop](.github/workflows/release-desktop.yml) 校验 `v<version>` 标签与 [package.json](package.json)、[Cargo.toml](Cargo.toml)、[Tauri 配置](src-tauri/tauri.conf.json)、[扩展清单](extensions/ollie-chrome/manifest.json) 的版本一致，构建 macOS 安装镜像、Windows 安装包、Chrome 扩展和 `SHA256SUMS.txt`。扩展也可通过[独立工作流](.github/workflows/chrome-extension.yml)验证与打包。
 
-```bash
-OLLIE_LIVE_TEST=1 cargo test --locked -p ollie-engine live_tests -- --ignored --nocapture --test-threads=1
-```
-
-用 `live_handoff`、`live_review_fork` 或 `live_media` 替换 `live_tests` 可分别验证双向交接、自动审查后原生分叉、附件识别和跨 CLI 文件名交接。分叉测试会退出空闲 CLI 进程，再验证子会话能恢复原生上下文，且新增文件只出现在子工作树。
-
----
-
-## 发布流程 / Release Process
-
-Ollie 使用 GitHub Actions（[.github/workflows/release-desktop.yml](.github/workflows/release-desktop.yml)）自动构建并发布桌面端原生安装包、Chrome 插件双格式安装包与 `SHA256SUMS.txt`；日常插件改动还会由独立工作流 [.github/workflows/chrome-extension.yml](.github/workflows/chrome-extension.yml) 快速验证并产出预览构建产物：
-
-1. 确保以下四个清单文件的版本号保持一致 / Ensure version numbers match across all four manifests:
-   - [package.json](package.json) (`version`)
-   - [Cargo.toml](Cargo.toml) (`[workspace.package].version`)
-   - [src-tauri/tauri.conf.json](src-tauri/tauri.conf.json) (`version`)
-   - [extensions/ollie-chrome/manifest.json](extensions/ollie-chrome/manifest.json) (`version`)
-2. （可选）配置仓库 Secret `CHROME_EXTENSION_PEM`（原始 PEM 或 Base64 编码的 RSA-2048 私钥）用于生成确定性签名的 `.crx` 安装包；未配置时流水线会自动使用临时 RSA-2048 密钥完成合法 CRX3 封装。
-3. 创建并推送对应标签 / Tag and push the release:
-   ```bash
-   tag="v$(node -p 'require("./package.json").version')"
-   git tag "$tag"
-   git push origin "$tag"
-   ```
-4. `Release Desktop` 工作流会自动校验全部四个清单及标签版本号一致性，并在原生 Runner 上并行产出：
-   - `Ollie_<version>_macos_aarch64.dmg`（`macos-15-intel`，交叉编译，支持 Apple 签名/公证 Secrets，未配置时自动使用 ad-hoc `-` 签名）
-   - `Ollie_<version>_macos_x64.dmg`（`macos-15-intel`，原生编译）
-   - `Ollie_<version>_windows_x64-setup.exe`（`windows-latest`，NSIS 安装包）
-   - `Ollie_<version>_chrome_extension.zip`（`ubuntu-latest`，Manifest V3 解压加载包，推荐）
-   - `Ollie_<version>_chrome_extension.crx`（`ubuntu-latest`，CRX3 签名包，支持可选 `CHROME_EXTENSION_PEM` Secret）
-   - `SHA256SUMS.txt` 并自动发布至对应 GitHub Release（附带 Chrome 插件安装步骤）。
-
----
-
-## 文档 / Documentation
-
-- [内置 Agent 与 LLM 接入开发计划 / Built-in Agent roadmap](docs/builtin-agent-plan.md)
-- [架构与性能设计文档 / Architecture Guide](docs/architecture.md)
-- [macOS 原生性能压测与采样 / Native performance tests](docs/performance.md)
-- [Tauri v2 IPC 命令与事件契约 / IPC Contract](docs/ipc-contract.md)
+更多开发资料见[架构设计](docs/architecture.md)、[IPC 命令与事件](docs/ipc-contract.md)和[性能测试](docs/performance.md)。
 
 ## License
 
