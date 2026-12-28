@@ -16,12 +16,14 @@ fn response(answer: &str) -> String {
     sse(&format!("{}{USAGE}{DONE}", text(answer)))
 }
 
-#[cfg(any(target_os = "macos", windows))]
 #[test]
-#[ignore = "requires an unlocked desktop credential store"]
-fn desktop_credential_roundtrip() {
+fn mock_credential_roundtrip() {
     let mut p = LlmConfig::default().providers.remove(0);
     p.version = Uuid::new_v4().to_string();
+    assert!(SystemVault::entry(&p)
+        .unwrap()
+        .get_credential()
+        .is::<keyring::mock::MockCredential>());
     SystemVault.write(&p, KEY).unwrap();
     let result = SystemVault.read(&p);
     let mut changed = p.clone();
@@ -59,6 +61,24 @@ async fn connect(engine: &Arc<OllieEngine>, target: Target) -> LlmConfig {
         .save_llm_provider(p, Some(KEY.into()), Some(ticket))
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn test_engines_do_not_share_saved_api_keys() {
+    let (_tmp, engine, _) = make_test_engine();
+    let (target, server) = mock(vec![response("OK"), response("OK")]).await;
+    let config = connect(&engine, target).await;
+    let (provider, model) = config.resolve(&config.primary).unwrap();
+    engine
+        .test_llm_connection(provider.clone(), None, model.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(server.await.unwrap().len(), 2);
+
+    // Copying settings must not give a fresh test engine access to the key.
+    let (_other_tmp, other, _) = make_test_engine();
+    other.store.save_llm_config(&config).unwrap();
+    assert!(other.llm_target(config.primary, false).await.is_err());
 }
 
 fn direct(engine: &OllieEngine) -> ThreadRecord {

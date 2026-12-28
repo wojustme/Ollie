@@ -1,12 +1,45 @@
-//! OS native keychain storage for BYOS account API keys (`service = "dev.ollie.desktop"`).
+//! Keychain access for BYOS accounts, model API keys and ChatGPT credentials.
 //!
-//! All operations degrade gracefully if the OS keychain is unavailable (e.g. headless CI).
+//! BYOS account operations are best effort. Model callers handle errors explicitly.
 
-use keyring::Entry;
 use tracing::{debug, warn};
 
 /// Keychain service identifier shared across macOS Keychain and Windows Credential Manager.
 pub const KEYCHAIN_SERVICE: &str = "dev.ollie.desktop";
+
+#[cfg(not(test))]
+pub(crate) use keyring::Entry;
+
+#[cfg(not(test))]
+pub(crate) fn entry(service: &'static str, account: &str) -> keyring::Result<Entry> {
+    Entry::new(service, account)
+}
+
+#[cfg(test)]
+pub(crate) type Entry = std::sync::Arc<keyring::Entry>;
+
+// MockCredential keeps its value on the entry itself. Share it by service and
+// account so a later lookup (including on a blocking worker) sees the same key.
+#[cfg(test)]
+pub(crate) fn entry(service: &'static str, account: &str) -> keyring::Result<Entry> {
+    use keyring::mock::MockCredential;
+    use parking_lot::Mutex;
+    use std::{
+        collections::HashMap,
+        sync::{Arc, LazyLock},
+    };
+
+    type Entries = HashMap<(&'static str, String), Entry>;
+    static ENTRIES: LazyLock<Mutex<Entries>> = LazyLock::new(Mutex::default);
+    let mut entries = ENTRIES.lock();
+    let value = entries
+        .entry((service, account.to_owned()))
+        .or_insert_with(|| {
+            let mock = Box::<MockCredential>::default();
+            Arc::new(keyring::Entry::new_with_credential(mock))
+        });
+    Ok(value.clone())
+}
 
 /// Store an optional API key secret for `account_id` in the OS keychain.
 /// Returns `true` if persisted successfully, or `false` if skipped / unavailable.
@@ -16,7 +49,7 @@ pub fn store_account_secret(account_id: &str, secret: &str) -> bool {
         return false;
     }
 
-    match Entry::new(KEYCHAIN_SERVICE, account_id) {
+    match entry(KEYCHAIN_SERVICE, account_id) {
         Ok(entry) => match entry.set_password(trimmed) {
             Ok(()) => {
                 debug!(account_id, "stored BYOS account secret in OS keychain");
@@ -49,7 +82,7 @@ pub fn load_account_secret(account_id: &str) -> Option<String> {
         return None;
     }
 
-    let entry = match Entry::new(KEYCHAIN_SERVICE, account_id) {
+    let entry = match entry(KEYCHAIN_SERVICE, account_id) {
         Ok(e) => e,
         Err(err) => {
             debug!(account_id, error = %err, "OS keychain unavailable on load");
@@ -80,7 +113,7 @@ pub fn delete_account_secret(account_id: &str) {
         return;
     }
 
-    let entry = match Entry::new(KEYCHAIN_SERVICE, account_id) {
+    let entry = match entry(KEYCHAIN_SERVICE, account_id) {
         Ok(e) => e,
         Err(err) => {
             debug!(account_id, error = %err, "OS keychain unavailable on delete");
@@ -99,6 +132,21 @@ pub fn delete_account_secret(account_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_secrets_use_the_in_memory_keyring() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let item = entry(KEYCHAIN_SERVICE, &id).unwrap();
+        assert!(item.get_credential().is::<keyring::mock::MockCredential>());
+        assert!(store_account_secret(&id, " fixture-only "));
+        assert_eq!(load_account_secret(&id).as_deref(), Some("fixture-only"));
+        assert!(matches!(
+            entry("dev.ollie.desktop.llm", &id).unwrap().get_password(),
+            Err(keyring::Error::NoEntry)
+        ));
+        delete_account_secret(&id);
+        assert!(load_account_secret(&id).is_none());
+    }
 
     #[test]
     fn empty_account_id_and_secret_are_noop() {

@@ -2,6 +2,7 @@
 //! only needs to hold a 32-byte key, including on Windows where a token set
 //! can be larger than a single Credential Manager entry.
 use super::Accounts;
+use crate::platform::keychain;
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
@@ -26,14 +27,12 @@ fn random<const N: usize>() -> OllieResult<[u8; N]> {
     Ok(bytes)
 }
 
-#[cfg(any(not(test), target_os = "macos", windows))]
-fn key_entry(dir: &Path) -> OllieResult<keyring::Entry> {
+fn key_entry(dir: &Path) -> OllieResult<keychain::Entry> {
     use sha2::{Digest, Sha256};
     let id = hex::encode(Sha256::digest(dir.as_os_str().as_encoded_bytes()));
-    keyring::Entry::new("dev.ollie.desktop.chatgpt", &id).map_err(|_| unavailable())
+    keychain::entry("dev.ollie.desktop.chatgpt", &id).map_err(|_| unavailable())
 }
 
-#[cfg(any(not(test), target_os = "macos", windows))]
 fn desktop_key(dir: &Path, create: bool) -> OllieResult<Vec<u8>> {
     let entry = key_entry(dir)?;
     match entry.get_secret() {
@@ -45,15 +44,6 @@ fn desktop_key(dir: &Path, create: bool) -> OllieResult<Vec<u8>> {
         }
         _ => Err(unavailable()),
     }
-}
-
-#[cfg(not(test))]
-use desktop_key as system_key;
-
-// Engine tests use isolated data directories with a stand-in key.
-#[cfg(test)]
-fn system_key(_: &Path, _: bool) -> OllieResult<Vec<u8>> {
-    Ok(vec![42; 32])
 }
 
 pub(super) struct Vault {
@@ -88,7 +78,7 @@ impl Vault {
         ))?;
         let file = dir.join("chatgpt.bin");
         let exists = file.try_exists().map_err(|_| unavailable())?;
-        let key = system_key(&dir, !exists)?;
+        let key = desktop_key(&dir, !exists)?;
         let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| unavailable())?;
         let data = if exists {
             let meta = fs::symlink_metadata(&file).map_err(|_| unavailable())?;
@@ -154,12 +144,14 @@ impl Vault {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", windows)))]
 #[test]
-#[ignore = "requires an unlocked desktop credential store"]
-fn chatgpt_desktop_credential_roundtrip() {
+fn chatgpt_mock_credential_roundtrip() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
+    assert!(key_entry(dir)
+        .unwrap()
+        .get_credential()
+        .is::<keyring::mock::MockCredential>());
     assert!(desktop_key(dir, false).is_err());
     let key = desktop_key(dir, true).unwrap();
     let stored = desktop_key(dir, false);

@@ -141,15 +141,17 @@
 ### 复验命令
 
 - `pnpm run check` 覆盖应用与扩展类型检查、测试、构建和 Rust 工作区。
-- `cargo test --locked -p ollie-engine llm::` 使用回环模拟服务，测试不需要外部密钥。
-- `cargo test --locked -p ollie-engine desktop_credential_roundtrip -- --ignored` 在已解锁的 macOS 或 Windows 桌面上使用随机凭据标识写入临时测试值并删除。
+- `cargo test --locked -p ollie-engine llm::` 使用本地模拟服务和测试凭证，覆盖连接探测、流式对话、工具调用和凭证隔离。
+- `cargo test --locked -p ollie-engine mock_credential_roundtrip` 在内存中验证 API Key 和 ChatGPT 凭证的读写与删除。账号测试也使用内存凭证。以上测试均不访问系统钥匙串。
 
 ### 真实服务复验
 
-[原生引擎冒烟测试](../crates/ollie-engine/tests/builtin_live.rs)默认跳过。使用桌面端已验证的连接，调用实际服务，会消耗少量额度。使用独立临时目录、合成文件和内存数据库，不读取现有会话或项目。ChatGPT 通过生产凭据库按需续期。每次只运行与当前配置匹配的一种。DeepSeek 需要启用 Flash 和工具调用，切换协议需在设置页重新提供密钥并验证。
+[真实模型测试](../crates/ollie-engine/examples/builtin_live.rs)需要单独运行，并在本次命令中传入 `--use-keychain` 和服务标识。`cargo test` 只检查该入口的参数解析，即使加上 `--include-ignored` 也不会启动内置模型实测。旧的 `OLLIE_LIVE_BUILTIN` 环境变量不再生效。
+
+只有用户明确要求实测时，才选择下面一条与当前配置匹配的命令。它会读取桌面端已验证连接的系统凭据，可能触发授权提示并消耗模型额度。测试使用临时项目、合成文件和内存数据库，不读取现有会话或项目。ChatGPT 可能续期登录凭证。DeepSeek 需要启用 Flash 和工具调用，切换协议需在设置页重新提供密钥并验证。
 
 ```bash
-OLLIE_LIVE_BUILTIN=deepseek-openai cargo test --locked -p ollie-engine --test builtin_live -- --ignored
-OLLIE_LIVE_BUILTIN=deepseek-anthropic cargo test --locked -p ollie-engine --test builtin_live -- --ignored
-OLLIE_LIVE_BUILTIN=chatgpt cargo test --locked -p ollie-engine --test builtin_live -- --ignored
+cargo run --locked -p ollie-engine --example builtin_live -- --use-keychain deepseek-openai
+cargo run --locked -p ollie-engine --example builtin_live -- --use-keychain deepseek-anthropic
+cargo run --locked -p ollie-engine --example builtin_live -- --use-keychain chatgpt
 ```

@@ -7,7 +7,7 @@ use ollie_core::{deepseek_model, CHATGPT_PROVIDER_ID, DEEPSEEK_PROVIDER_ID};
 #[cfg(test)]
 #[path = "integration_tests.rs"]
 mod integration_tests;
-use crate::OllieEngine;
+use crate::{platform::keychain, OllieEngine};
 use ollie_core::{LlmConfig, LlmModel, LlmProtocol, LlmProvider, OllieError, OllieResult};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -198,14 +198,12 @@ fn credential_id(p: &LlmProvider) -> String {
 #[cfg(not(test))]
 type Vault = SystemVault;
 
-#[cfg(any(not(test), target_os = "macos", windows))]
 #[derive(Default)]
 struct SystemVault;
 
-#[cfg(any(not(test), target_os = "macos", windows))]
 impl SystemVault {
-    fn entry(p: &LlmProvider) -> OllieResult<keyring::Entry> {
-        keyring::Entry::new("dev.ollie.desktop.llm", &credential_id(p))
+    fn entry(p: &LlmProvider) -> OllieResult<keychain::Entry> {
+        keychain::entry("dev.ollie.desktop.llm", &credential_id(p))
             .map_err(|_| OllieError::Config(KEYCHAIN.into()))
     }
     fn read(&self, p: &LlmProvider) -> OllieResult<String> {

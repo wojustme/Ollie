@@ -1,5 +1,5 @@
-//! Explicit opt-in only. Test the production credential path, HTTP transport,
-//! stream and tool continuation using a temporary project and in-memory history.
+//! Manual live check. Keep the real desktop account outside the test harness,
+//! even when running all ignored tests or inheriting old live-test variables.
 use ollie_agents::AgentRuntime;
 use ollie_core::{
     CreateProjectInput, CreateThreadInput, EngineEvent, KeepAwakeMode, LlmConfig, LlmProtocol,
@@ -24,15 +24,24 @@ impl HostBridge for Bridge {
     fn update_tray(&self, _: usize, _: usize, _: KeepAwakeMode, _: bool) {}
 }
 
-#[tokio::test]
-#[ignore = "uses real API or subscription quota and requires a configured desktop account"]
-async fn builtin_live_smoke() -> Result<(), Box<dyn std::error::Error>> {
-    let (id, protocol) = match std::env::var("OLLIE_LIVE_BUILTIN").as_deref() {
-        Ok("deepseek-openai") => ("deepseek", LlmProtocol::OpenaiCompletions),
-        Ok("deepseek-anthropic") => ("deepseek", LlmProtocol::AnthropicMessages),
-        Ok("chatgpt") => ("chatgpt", LlmProtocol::OpenaiResponses),
-        _ => return Err("Choose an explicitly configured OLLIE_LIVE_BUILTIN provider".into()),
+fn live_provider(args: &[String]) -> Result<(&'static str, LlmProtocol), &'static str> {
+    const USAGE: &str = "Accesses desktop credentials and spends real model quota. Required: --use-keychain <deepseek-openai|deepseek-anthropic|chatgpt>";
+    let [flag, provider] = args else {
+        return Err(USAGE);
     };
+    match (flag.as_str(), provider.as_str()) {
+        ("--use-keychain", "deepseek-openai") => Ok(("deepseek", LlmProtocol::OpenaiCompletions)),
+        ("--use-keychain", "deepseek-anthropic") => {
+            Ok(("deepseek", LlmProtocol::AnthropicMessages))
+        }
+        ("--use-keychain", "chatgpt") => Ok(("chatgpt", LlmProtocol::OpenaiResponses)),
+        _ => Err(USAGE),
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (id, protocol) = live_provider(&std::env::args().skip(1).collect::<Vec<_>>())?;
     let paths = OlliePaths::resolve()?;
     let config: LlmConfig = {
         let db = rusqlite::Connection::open_with_flags(
@@ -163,4 +172,17 @@ async fn builtin_live_smoke() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert!(engine.thread_usage(&thread.thread_id)?.context.is_some());
     Ok(())
+}
+
+#[test]
+fn requires_explicit_keychain_access_and_one_known_provider() {
+    assert!(live_provider(&[]).is_err());
+    assert!(live_provider(&["deepseek-openai".into()]).is_err());
+    assert!(live_provider(&["--use-keychain".into()]).is_err());
+    assert!(live_provider(&["--ignored".into(), "chatgpt".into()]).is_err());
+    assert!(live_provider(&["--use-keychain".into(), "unknown".into()]).is_err());
+    assert!(live_provider(&["--use-keychain".into(), "chatgpt".into(), "extra".into()]).is_err());
+    for provider in ["deepseek-openai", "deepseek-anthropic", "chatgpt"] {
+        assert!(live_provider(&["--use-keychain".into(), provider.into()]).is_ok());
+    }
 }

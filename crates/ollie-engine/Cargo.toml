@@ -44,3 +44,8 @@ core-foundation = "0.10"
 [dev-dependencies]
 rusqlite.workspace = true
 rsa = "0.10"
+
+# The test harness only checks argument parsing. The live check requires cargo run.
+[[example]]
+name = "builtin_live"
+test = true
