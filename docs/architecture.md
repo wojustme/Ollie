@@ -34,6 +34,32 @@ Ollie's backend is organized into eight workspace crates plus the `src-tauri` de
 | `crates/ollie-engine` | Headless turn orchestration, MCP/Browser-Use resolution, session bindings, scheduling, event batching, permission gates, account selection and platform helpers. Tests supply a mock `HostBridge`. |
 | `src-tauri` | Command routing, self-hosted `mcp-stdio` subcommand dispatch, native dialogs, notifications, tray, host lifecycle and UI event delivery. |
 
+### In-process Ollie agent
+
+The local `ollie` execution path is independent of CLI installation and model probing. Legacy custom CLIs with that ID retain their identity. The settings catalog is stored under the separate SQLite key `llm_config_v1`. Each API key entry in the OS credential store is scoped to the provider, exact URL, protocol and connection generation. Older Chat Completions entries retain the original credential identifier. Missing presets are merged on read without changing existing connections.
+
+The [Rust model adapters](../crates/ollie-engine/src/llm/runner/) handle Chat Completions, Responses, Anthropic Messages and Google Generative AI. Probes and turns use the same payload builder, authentication and bounded SSE transport. The [catalogue reader](../crates/ollie-engine/src/llm/catalog.rs) uses the same credential policy and never follows redirects or server-supplied pagination URLs. Importing models is explicit.
+
+Only the current user message can carry images. The host verifies staging receipts and content hashes before encoding. History budgeting reserves an estimated 2,048 tokens per image. Tool continuations preserve protocol-specific identifiers, reasoning blocks and signatures in memory for the duration of one turn. None of those private blocks are written to the transcript.
+
+The engine resolves the selected target before preparing a turn. It uses recent visible messages and project instructions. The default format preserves the original user and assistant roles. It trims older complete exchanges to fit the model context, reserves output space and excludes superseded turns during edits. It never resumes a native CLI session. The runner emits standard deltas and tool events, then returns the partial or complete answer, usage and access records to the existing turn finalizer. Cancellation drops the HTTP operation. No partial response is retried automatically.
+
+For an authorized local project turn, tools use the same pinned-path file access layer as the workbench with an extra sensitive-name filter. [Access rules](permissions.md) describe the limits. Browser previews use a separate in-memory simulation.
+
+#### DeepSeek API access
+
+The settings page lists the `deepseek` preset first without changing saved provider order or defaults. The OpenAI format uses [Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/) with bearer authentication at `/chat/completions`. The [Anthropic format](https://api-docs.deepseek.com/guides/anthropic_api/) uses Messages with `x-api-key` at `/anthropic/v1/messages`. Both use the DeepSeek API key and the same [model catalogue](https://api-docs.deepseek.com/api/list-models/) at `GET /models` on `https://api.deepseek.com`. The connection test disables thinking and limits the reply to 16 tokens. For ordinary requests Ollie reserves up to 16,384 output tokens with thinking enabled and 4,096 with thinking disabled, always within a quarter of the configured window.
+
+DeepSeek Chat Completions [requires the original reasoning fields](https://api-docs.deepseek.com/guides/thinking_mode/) for assistant messages when both thinking and tools are enabled. In this case Ollie quotes the visible transcript as context in the user message. The Anthropic format retains native message roles and replays the complete assistant content blocks during tool calls. In both formats, native reasoning fields stay in memory for the current tool loop only. The CLI integration and custom providers keep their existing behavior.
+
+#### ChatGPT plan access
+
+The [ChatGPT session manager](../crates/ollie-engine/src/llm/chatgpt/mod.rs) implements the [official sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). Rust starts an OAuth flow with PKCE in the system browser, receives the callback on a temporary loopback port and validates the state, signed identity and nonce. When a retained ID token is available for reauthorization, a single-use loopback redirect delivers the hint to the OpenAI authorization endpoint and keeps it out of the browser launch arguments. Each profile binds an issued client ID to a verified subject. Only a grant with `chatgpt.tokens.use.direct` permits plan usage.
+
+The [encrypted vault](../crates/ollie-engine/src/llm/chatgpt/vault.rs) keeps registrations and tokens in `chatgpt.bin`, with a separate AES-256-GCM key in the OS credential store. A file lock serializes renewal across app instances. SQLite holds the account picker metadata and active catalogue.
+
+The `chatgpt` provider uses only [OpenAI's public endpoints](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference) for `GET /v1/models` and `POST /v1/responses`. Each request carries the required history, `instructions`, `store: false` and `stream: true`. Authorized project functions share the `ollie_project` namespace. Switching profiles, reauthorizing or signing out of the active account interrupts its requests and invalidates previous delivery targets. Ordinary token renewal preserves the connection generation. Failures never redirect a turn to an API key or a CLI session. Local fixtures cover this path. Real plan usage is still unverified.
+
 ### Resource policy
 
 | Mode | Concurrent turns | Idle CLIs retained across pools | Idle timeout | Streaming target |

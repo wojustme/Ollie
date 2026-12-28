@@ -35,6 +35,39 @@ All frontend-to-backend communication uses Tauri v2 `invoke(command, args)` and 
 
 Enabled MCP servers are injected automatically into Codex (`-c mcp_servers.*`), Claude Code (`--mcp-config`), and ACP (`session/*` `mcpServers`) turns and native forks. Peer-review turns never receive MCP servers, and Plan mode enforces server-side read-only filtering on built-in tools.
 
+### Built-in Ollie agent
+
+The main desktop window owns the following commands. Only commands with an explicit `apiKey` argument accept new secrets. API keys and OAuth tokens stay out of responses, events and SQLite settings.
+
+- `get_llm_config() -> LlmConfig`
+- `list_llm_models(provider: LlmProvider, apiKey: string | null) -> LlmModel[]` reads the model catalogue on demand. A null key requires an existing connection with matching generation, URL and protocol. Listing returns candidates without saving them or issuing a verification ticket.
+- `test_llm_connection(provider: LlmProvider, apiKey: string | null, modelId: string) -> string` sends a short fixed prompt with no tools, history or project instructions. It returns a verification ticket valid for up to ten minutes.
+- `save_llm_provider(provider: LlmProvider, apiKey: string | null, ticket: string | null) -> LlmConfig` replaces one provider and its model list. Connecting, reconnecting, rotating credentials, or changing the URL or protocol requires the tested configuration and key. A catalog-only edit keeps the current generation.
+- `disconnect_llm_provider(providerId: string) -> LlmConfig` removes the credential and retains the models.
+- `delete_llm_provider(providerId: string) -> LlmConfig` removes a custom provider.
+- `set_llm_defaults(primary: string, reasoningEffort: string | null) -> LlmConfig` selects an enabled model and an advertised effort level. Null means automatic. Clear the selection with an empty string and null effort.
+
+`LlmConfig` contains `providers`, `primary`, `reasoningEffort` and `chatgpt`. Providers have `id`, `name`, `url`, `protocol`, `version`, `connected` and `models`. Protocols are `openai-completions` (legacy default), `openai-responses`, `anthropic-messages` and `google-generative-ai`. Preset IDs are `openai`, `chatgpt`, `anthropic`, `google` and `deepseek`. Custom IDs are UUIDs. The host generates a fresh connection version on API key, URL or protocol changes.
+
+For `deepseek`, the only valid protocol and URL pairs are `openai-completions` with `https://api.deepseek.com` and `anthropic-messages` with `https://api.deepseek.com/anthropic/v1`. A change requires a fresh connection test with an explicitly supplied DeepSeek key. The old connection version remains invalid for queued messages after the switch.
+
+Each model has `id`, `name`, `context` in tokens, `tools`, `enabled`, `vision` and `efforts`. The `deepseek` preset uses a subset of `none`, `low`, `high` and `max`. Here `none` disables thinking and null leaves the choice to the service. Other providers support subsets of `low`, `medium` and `high`. Missing vision and effort fields default to false and an empty array. Changing defaults leaves existing threads and queued messages pinned to their original settings.
+
+For the local `ollie` agent, `primary`, `activeModelId` and `modelId` use `JSON.stringify([provider.id, provider.version, model.id])`. Send this exact string when enqueuing. Invalid references stop dispatch before queue consumption. Only the raw model ID goes on the wire. `SendMessageInput.allowProjectRead` defaults to false and applies only to that message in a local project. The engine reuses `send_message`, `cancel_turn` and the standard turn events. Only vision-enabled models accept staged PNG, JPEG and WebP receipts in `attachments`. The engine checks effort and image capabilities before dispatch and rejects peer review, speed overrides and steering.
+
+#### ChatGPT accounts
+
+Use the dedicated commands below for `chatgpt`. The API key commands cannot edit, test or disconnect this provider. OAuth runs entirely in the desktop engine and system browser. The WebView receives an opaque local account ID and a display label.
+
+- `chatgpt_sign_in(accountId: string | null) -> ChatgptResult` registers a new profile for null or reauthorizes the selected profile.
+- `chatgpt_cancel_sign_in() -> void` cancels the pending sign-in. Use `cancel_turn` to stop generation.
+- `chatgpt_select(accountId: string) -> ChatgptResult` selects a signed-in profile and loads its available models when authorized.
+- `chatgpt_refresh_models() -> ChatgptResult` refreshes the active account's catalogue.
+- `chatgpt_sign_out(accountId: string) -> ChatgptResult` attempts remote revocation and clears the local tokens even if revocation cannot be confirmed. The registration remains available for sign-in.
+- `open_chatgpt_usage() -> void` opens the fixed [ChatGPT usage page](https://chatgpt.com/settings/usage).
+
+`LlmConfig.chatgpt` contains `activeId: string | null` and `accounts: ChatgptAccount[]`. Each account has `id`, `label`, `signedIn` and `sharing`. Sign-in alone does not enable inference. The active account must grant plan usage and have a selectable model. `ChatgptResult` returns `config`, `welcome: boolean` for the first plan usage notice and `warning: string | null`. Apply the returned configuration even with a warning. After an error, reload `get_llm_config` because registration or renewal may have changed local state.
+
 ### Projects
 - `create_project(input: CreateProjectInput) -> ProjectRecord`
 - `update_project(input: UpdateProjectInput) -> ProjectRecord`

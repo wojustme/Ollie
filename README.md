@@ -3,7 +3,7 @@
 **高性能纯 Rust 原生多智能体编程桌面客户端（macOS & Windows 11）**  
 **High-Performance Native Multi-Agent Coding Desktop Client for macOS & Windows 11**
 
-Ollie Desktop 使用 **Tauri v2、Rust 进程内引擎和 React 19**，通过系统 WebView 显示界面，调用本地安装的 Git 和智能体 CLI。支持 macOS 13.5 及以上版本的 Intel 和 Apple Silicon，以及 Windows 11 x64。
+Ollie Desktop 使用 **Tauri v2、Rust 进程内引擎和 React 19**，通过系统 WebView 显示界面。既可以直接连接模型，也可以调用本地安装的 Git 和智能体 CLI。支持 macOS 13.5 及以上版本的 Intel 和 Apple Silicon，以及 Windows 11 x64。
 
 Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebView. It invokes local Git and agent CLIs directly. Remote SSH projects can optionally route Codex HTTPS traffic through a temporary loopback proxy on the desktop.
 
@@ -11,6 +11,7 @@ Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebVi
 
 ## 核心特性 / Key Features
 
+- **[Ollie 内置 Agent](#ollie-内置-agent)**。无需安装智能体 CLI。可授权使用 ChatGPT 套餐，或通过 API Key 连接 OpenAI、Anthropic、Google、DeepSeek 和兼容网关。支持流式对话、推理强度、图片输入和按消息授权的项目文件读取。
 - **纯 Rust 零 Sidecar 架构 / Pure-Rust Zero-Sidecar Architecture**  
   前端通过 Tauri IPC 和 `ollie://event` 连接独立的 `ollie-engine` 模块。聊天与 Arena 每次读取 40 轮，采用虚拟滚动和增量 Markdown 渲染。
 - **MacBook 性能设置 / Performance modes**
@@ -35,6 +36,29 @@ Ollie runs a Rust engine inside Tauri v2, with a React 19 UI in the system WebVi
   嵌入式 SQLite WAL + FTS5 秒级全文检索（`Cmd/Ctrl+Shift+F`）、命令面板（`Cmd/Ctrl+K`）、实时所见即所得 Markdown 输入框、左侧刻度导航与悬停预览气泡、全新轮次卡片与 Markdown 表格样式、每轮耗时/Token 统计与生效模型/推理强度/速度标识、Arena 双线程同屏对比、防休眠（Keep-Awake）、一键外部 IDE 打开与 Finder/Explorer 定位、Warm Alabaster 浅色 / Obsidian Slate 暗色 WCAG AA 主题，以及完整中英双语界面。
 
 ---
+
+## Ollie 内置 Agent
+
+打开桌面端「应用设置 → 模型与服务商」，选择一种连接方式。浏览器预览只模拟登录和请求，请勿输入真实密钥。
+
+- **ChatGPT 套餐（预览）**。选择 ChatGPT，点击「Continue with ChatGPT」，在系统浏览器登录并授权使用套餐。等待时可点「取消登录」。仅登录但未授权时，需再次授权才能使用模型。返回后可「刷新模型」或「切换或添加账户」。符合条件的请求消耗套餐额度或积分，可点「管理用量」查看 [ChatGPT 用量](https://chatgpt.com/settings/usage)。套餐与 OpenAI API Key 分开管理，达到限额不会自动切换计费方式。已用本地模拟服务验证，真实套餐尚未实测。可用范围见 [OpenAI 官方说明](https://developers.openai.com/siwc/token-sharing-open-source)。
+- **API Key**。选择 DeepSeek、OpenAI、Anthropic、Google，或点击「添加服务商」并指定协议和 Base URL。填写密钥后，选择一个测试模型或手动输入模型 ID。点击「测试连接」会发送一条固定的短请求，可能产生少量费用。验证通过后点击「保存」，再从模型列表点击「获取模型」批量导入，或手动添加模型并设置能力。密钥保存在 macOS 钥匙串或 Windows 凭据管理器中。修改密钥、协议或地址需要重新验证。
+- **DeepSeek**。「模型与服务商」默认选中顶部的 DeepSeek。打开连接设置，在「通信协议」下拉框选择「OpenAI 格式」（默认）或「[Anthropic 格式](https://api-docs.deepseek.com/guides/anthropic_api/)」。两种格式均使用 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) 的 API Key，地址自动填写。选择模型后点击「测试连接」，通过后保存。更换已保存的格式需重新输入密钥并验证。无需安装 DeepSeek Harness。预置 `deepseek-flash` 和 `deepseek-v4-pro`，都能使用项目工具。图片仅限 Flash。推理强度可选自动、关闭、低、高、极限。参见[模型能力](https://api-docs.deepseek.com/quick_start/pricing/)和[思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)。
+
+新建直聊或本地项目会话，在「对话配置」的 Agent 下拉框中选择「Ollie · 内置」，再选择模型。切换 Agent 时，模型列表、推理强度和推理速度会同步更新，只显示当前选择支持的选项。默认模型和推理强度只影响尚未选择模型的新会话。切换 ChatGPT 账户或退出当前账户会中断该账户的请求并保留历史。受影响的会话和待发消息需重新选择模型。
+
+模型支持时，可选择推理强度，或用「添加图片」、粘贴和拖放发送 PNG、JPEG、WebP。原图仅随本轮请求发送。追问若需要再次查看原图，请重新添加。在本地项目中，选择支持工具的模型并勾选「允许本轮读取项目文件」，例如询问“启动命令定义在哪个文件、哪一行？”文件列表或文本片段会发送给所选服务商。详见[访问范围](docs/permissions.md#ollie-内置-agent)。
+
+| 连接协议 | Base URL 示例 | Ollie 追加的请求路径 |
+| --- | --- | --- |
+| OpenAI Responses | `https://api.openai.com/v1` | `/responses` |
+| Chat Completions | `https://api.openai.com/v1` | `/chat/completions` |
+| DeepSeek · OpenAI 格式 | `https://api.deepseek.com` | `/chat/completions` |
+| DeepSeek · Anthropic 格式 | `https://api.deepseek.com/anthropic/v1` | `/messages` |
+| Anthropic Messages | `https://api.anthropic.com/v1` | `/messages` |
+| Google Generative AI | `https://generativelanguage.googleapis.com/v1beta` | `/models/{id}:streamGenerateContent?alt=sse` |
+
+ChatGPT 套餐只使用 OpenAI 官方模型目录和 Responses 端点。新增 OpenAI API Key 预设默认用 Responses，旧连接继续用 Chat Completions。Google 模型 ID 请省略 `models/`。已有 DeepSeek 自定义连接继续使用原设置。Kimi 和 OpenRouter 可用自定义 Chat Completions 连接，兼容性验证进度见[开发计划](docs/builtin-agent-plan.md)。自定义服务地址须使用 HTTPS，开发版额外允许本机回环地址使用 HTTP。内置 Agent 不读取 CLI 登录凭据，暂不支持 SSH、运行中追加指令、写文件、执行命令、MCP 和自动审查。
 
 ## 保护工作成果与桌面控制范围
 
@@ -201,6 +225,7 @@ Ollie 使用 GitHub Actions（[.github/workflows/release-desktop.yml](.github/wo
 
 ## 文档 / Documentation
 
+- [内置 Agent 与 LLM 接入开发计划 / Built-in Agent roadmap](docs/builtin-agent-plan.md)
 - [架构与性能设计文档 / Architecture Guide](docs/architecture.md)
 - [macOS 原生性能压测与采样 / Native performance tests](docs/performance.md)
 - [Tauri v2 IPC 命令与事件契约 / IPC Contract](docs/ipc-contract.md)
