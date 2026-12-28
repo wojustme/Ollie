@@ -1965,6 +1965,7 @@ pre,
   .header-left .branch-pill { display: none; }
   .header-tab { padding-inline: 7px; }
   .header-right { gap: 3px; }
+  .header-workbench-label { display: none; }
 }
 
 @container header (max-width: 690px) {

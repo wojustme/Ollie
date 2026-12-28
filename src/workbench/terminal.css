@@ -1,0 +1,100 @@
+.wb-pty {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  font-size: 12px;
+  background: var(--bg-elevated);
+}
+
+.wb-pty-bar, .wb-pty-tabs, .wb-pty-tab, .wb-pty-status, .wb-pty-confirm {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.wb-pty-bar, .wb-pty-status, .wb-pty-confirm {
+  background: var(--bg-surface);
+  padding: 0 8px;
+  flex: none;
+  gap: 8px;
+}
+
+.wb-pty-bar {
+  border-bottom: 1px solid var(--border-subtle);
+  height: 42px;
+}
+
+.wb-pty-tabs {
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.wb-pty-tab {
+  flex: none;
+  gap: 4px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 7px;
+  color: var(--ink-secondary);
+}
+
+.wb-pty-tab:hover { background: var(--bg-hover); }
+.wb-pty-tab[data-active=true] { color: var(--accent); background: var(--accent-soft); }
+.wb-pty-tab > button:first-child {
+  display: inline-flex;
+  align-items: center;
+  background: transparent;
+  gap: 6px;
+  padding: 4px 0;
+  border: none;
+}
+
+.wb-pty-tab .icon-btn { width: 21px; height: 21px; }
+.wb-pty .icon-btn { flex: none; }
+.wb-pty-screen {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.wb-pty-screen > div { position: absolute; inset: 12px 6px 8px 14px; }
+.wb-pty-screen .xterm { height: 100%; }
+.wb-pty-screen .xterm .xterm-viewport { background-color: var(--bg-elevated); }
+.wb-pty-empty {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  color: var(--ink-muted);
+  gap: 13px;
+  padding: 16px;
+  text-align: center;
+}
+
+.wb-pty-status {
+  height: 38px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--ink-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.wb-pty-status bdi {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-left: 6px;
+}
+
+.wb-pty-confirm, .wb-pty-error {
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+  color: var(--status-warn);
+  background: var(--status-warn-bg);
+}
+
+.wb-pty-confirm span { flex: 1; }
+.wb-pty-error { color: var(--status-danger); background: var(--status-danger-bg); }

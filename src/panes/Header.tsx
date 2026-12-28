@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   GitBranch,
+  PanelsTopLeft,
   MessageSquare,
   FileDiff,
   ShieldCheck,
@@ -48,7 +49,7 @@ export const Header: React.FC = () => {
 
   const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
   const activeDraft = thread ? null : draftThread;
-  const isThreadView = activeTab === "chat" || activeTab === "diff";
+  const isThreadView = activeTab === "chat" || activeTab === "diff" || activeTab === "workbench";
   const isDirectChat =
     (!!thread && thread.projectId === null) ||
     (!!activeDraft && activeDraft.projectId === null);
@@ -299,6 +300,17 @@ export const Header: React.FC = () => {
       </div>
 
       <div className="header-right">
+        {isThreadView && project && !project.ssh && (
+          <button type="button"
+            className={`btn btn-sm header-diff-btn${activeTab === "workbench" ? " is-active" : ""}`}
+            aria-pressed={activeTab === "workbench"}
+            title={`${t("tabWorkbench")} (${isMac ? "⌘5" : "Ctrl+5"})`}
+            aria-label={t("tabWorkbench")}
+            onClick={() => activeTab === "workbench" ? storeActions.setActiveTab("chat") : storeActions.openWorkbench()}>
+            <PanelsTopLeft size={14} />
+            <span className="header-workbench-label">{t("tabWorkbench")}</span>
+          </button>
+        )}
         {isThreadView && !hideDiff && (
           <button
             type="button"

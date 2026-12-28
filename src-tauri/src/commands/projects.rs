@@ -39,15 +39,22 @@ pub async fn preview_deletion(
 
 #[tauri::command]
 pub async fn delete_project(
+    terminal: State<'_, super::terminal::TerminalState>,
+    tasks: State<'_, super::tasks::TaskRunner>,
     engine: State<'_, Arc<OllieEngine>>,
     project_id: String,
     keep_workspaces: bool,
     expected_thread_ids: Vec<String>,
 ) -> Result<(), String> {
+    let _guard = super::WORKBENCH_LIFECYCLE.write().await;
+    super::ensure_workbench_idle(&terminal, &tasks, Some(&project_id), None)?;
     engine
         .delete_project_checked(&project_id, keep_workspaces, Some(&expected_thread_ids))
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_string)?;
+    terminal.forget_scope(Some(&project_id), None);
+    tasks.forget_scope(Some(&project_id), None);
+    Ok(())
 }
 
 #[tauri::command]

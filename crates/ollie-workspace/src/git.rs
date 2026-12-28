@@ -283,6 +283,24 @@ pub async fn is_git_repo(path: impl AsRef<Path>) -> bool {
     }
 }
 
+/// The working-tree ID used for local validation results and landing previews.
+/// Operate on a copy of the index so checks never stage anything or create refs.
+/// Decline to certify sparse/hidden files or submodule contents, which Git's
+/// normal add/write-tree pair may not actually see.
+pub async fn current_workspace_tree(root: &Path) -> WorkspaceResult<Option<String>> {
+    if !root.join(".git").exists() {
+        return Ok(None);
+    }
+    let tracked = run_git_readonly(root, &["ls-files", "-v", "--stage", "-z"]).await?;
+    if tracked.stdout_bytes.split(|b| *b == 0).any(|line| {
+        !line.is_empty() && (!line.starts_with(b"H ") || line.starts_with(b"H 160000 "))
+    }) {
+        return Ok(None);
+    }
+    let (_, tree) = crate::landing::staged_worktree_tree(root).await?;
+    Ok(Some(tree))
+}
+
 /// Return the top-level working tree directory for `path`, or `None` if not a Git repo.
 pub async fn repo_top_level(path: impl AsRef<Path>) -> WorkspaceResult<Option<PathBuf>> {
     let path = path.as_ref();

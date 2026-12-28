@@ -55,7 +55,8 @@ import type {
 } from "./types";
 
 export type SettingsSection = "general" | "agents" | "mcp" | "shortcuts";
-export type ActiveTab = "chat" | "diff" | "approvals" | "arena" | "agents" | "settings";
+export type WorkbenchTool = "files" | "terminal" | "checks" | "services";
+export type ActiveTab = "workbench" | "chat" | "diff" | "approvals" | "arena" | "agents" | "settings";
 export type ActiveModal =
   | null
   | "project"
@@ -150,6 +151,7 @@ export interface OllieState {
   draftThread: DraftThread | null;
   composerFocusSeq: number;
   activeTab: ActiveTab;
+  workbenchTool: WorkbenchTool;
   settingsSection: SettingsSection;
   activeModal: ActiveModal;
   editingProjectId: string | null;
@@ -256,6 +258,7 @@ let state: OllieState = {
   draftThread: null,
   composerFocusSeq: 0,
   activeTab: "chat",
+  workbenchTool: "files",
   settingsSection: "general",
   activeModal: null,
   editingProjectId: null,
@@ -1298,7 +1301,8 @@ export const storeActions = {
         nextSettingsSection = "agents";
       }
       const isDirect = !!target && target.projectId === null;
-      if (isDirect && nextTab === "diff") {
+      if ((isDirect && nextTab === "diff") ||
+          (nextTab === "workbench" && !prev.projects.some((p) => p.projectId === target?.projectId && !p.ssh))) {
         nextTab = "chat";
       }
       return {
@@ -1423,6 +1427,32 @@ export const storeActions = {
     setState((prev) =>
       prev.scrollToTurnSeq === null ? prev : { ...prev, scrollToTurnSeq: null }
     );
+  },
+
+  openWorkbench(tool?: WorkbenchTool) {
+    const thread = state.threads.find((th) => th.threadId === state.activeThreadId);
+    const pid = thread ? thread.projectId : state.draftThread?.projectId;
+    if (!pid || !state.projects.some((p) => p.projectId === pid && !p.ssh)) return;
+    setState((prev) => ({
+      ...prev,
+      activeTab: "workbench",
+      workbenchTool: tool ?? prev.workbenchTool,
+      activeModal: null,
+      editingProjectId: null,
+      diffDrawerOpen: false,
+    }));
+  },
+
+  insertFromWorkbench(draftId: string, text: string) {
+    if (!text || (state.activeThreadId ?? state.draftThread?.draftKey) !== draftId) return;
+    const draft = composerDrafts.forThread(draftId);
+    const before = draft.read();
+    if (before.pending || before.reEdit) {
+      pushToast(state.settings.locale === "zh-CN" ? "请先完成当前草稿操作" : "Finish editing the current draft first", "warn");
+      return;
+    }
+    draft.setPrompt(before.prompt ? before.prompt + "\n" + text : text);
+    setState((prev) => ({ ...prev, activeTab: "chat", composerFocusSeq: prev.composerFocusSeq + 1 }));
   },
 
   setActiveTab(tab: ActiveTab, diffTurnSeq?: number | null) {

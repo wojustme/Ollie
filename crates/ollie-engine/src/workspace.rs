@@ -461,6 +461,53 @@ impl OllieEngine {
         Ok(Some(path))
     }
 
+    /// Workbench IPC takes stored identifiers only. An explicit thread can never
+    /// silently fall back to the primary checkout after a stale or invalid binding.
+    pub async fn workbench_root(
+        &self,
+        thread_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> OllieResult<PathBuf> {
+        let project_id = project_id
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| OllieError::InvalidInput("Select a local project".into()))?;
+        let project = self.store.get_project(project_id)?;
+        if project.ssh.is_some() {
+            return Err(OllieError::PermissionDenied(
+                "Local workbench tools cannot access an SSH project".into(),
+            ));
+        }
+        let dir = if let Some(id) = thread_id {
+            let thread = self.store.get_thread(id)?;
+            if thread.project_id.as_deref() != Some(project_id) {
+                return Err(OllieError::PermissionDenied(
+                    "Conversation does not belong to the selected project".into(),
+                ));
+            }
+            let path = bound_workspace(&project, &thread)?.ok_or_else(missing_checkout)?;
+            if thread.worktree_path.is_some() {
+                let dir = isolated_path(&thread)?;
+                validate_worktree(
+                    &project.repo_root_path,
+                    dir,
+                    &WorktreeEngine::thread_branch(id),
+                )
+                .await
+                .map_err(git_error)?;
+            }
+            path
+        } else {
+            PathBuf::from(&project.repo_root_path)
+        };
+        let path = tokio::fs::canonicalize(dir).await?;
+        if !path.is_dir() {
+            return Err(OllieError::InvalidInput(
+                "Project directory is unavailable".into(),
+            ));
+        }
+        Ok(path)
+    }
+
     pub async fn list_workspace_files(
         &self,
         thread_id: Option<&str>,

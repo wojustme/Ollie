@@ -5,12 +5,44 @@ import { Virtuoso } from "react-virtuoso";
 import { useI18n } from "../../i18n";
 import { landingFilePatch, landWorktree, previewLandWorktree } from "../../ipc/commands";
 import { createPatchLoader, parseUnifiedPatch } from "../../ipc/patches";
+import { storeActions } from "../../ipc/store";
 import type { DiffFileEntry, LandingPreview, LandWorktreeResult, SshBinding, ThreadRecord } from "../../ipc/types";
+import { checkLabel, kindLabel, latestChecks } from "../../workbench/model";
+import { useTasks } from "../../workbench/tasks";
 import { SshLocation } from "../SshStatus";
 import { ModalShell } from "./ModalShell";
 import "./landing.css";
 
 const STATUS = { added: "A", modified: "M", renamed: "R", deleted: "D" };
+
+function LandingChecks({ projectId, threadId, tree, partial, busy, onClose }: {
+  projectId: string; threadId: string; tree: string; partial: boolean; busy: boolean; onClose: () => void;
+}) {
+  const { locale } = useI18n();
+  const zh = locale === "zh-CN";
+  const { tasks, loaded, error } = useTasks({ projectId, threadId }, false);
+  const checks = latestChecks(tasks);
+  return (
+    <div className="landing-checks">
+      <strong>{zh ? "合并前检查" : "Pre-merge checks"}</strong>
+      <div role="status">
+        {partial ? (zh ? "部分合并，所选文件组合未经验证" : "Partial selection has not been verified") :
+          error ? <span title={error}>{zh ? "无法读取检查记录" : "Checks unavailable"}</span> :
+          !loaded ? "…" : !checks.length ? (zh ? "本次启动后暂无检查记录" : "No checks recorded this session") :
+          checks.map((task) => (
+            <span key={task.kind} title={task.command}
+              data-result={tree && task.revision === tree ? task.status : undefined}>
+              {kindLabel(task.kind, zh)} · {checkLabel(task, tree, zh)}
+            </span>
+          ))}
+      </div>
+      <button type="button" className="btn btn-xs" disabled={busy}
+        onClick={() => { onClose(); storeActions.openWorkbench("checks"); }}>
+        {zh ? "打开测试中心" : "Open checks"}
+      </button>
+    </div>
+  );
+}
 
 export const LandingModal: React.FC<{
   thread: ThreadRecord;
@@ -180,6 +212,9 @@ export const LandingModal: React.FC<{
             <div role="status" className="landing-note">{zh ? "没有可合并的文件变更。" : "No file changes to land."}</div>
           ) : (
             <>
+              {!ssh && thread.projectId &&
+                <LandingChecks projectId={thread.projectId} threadId={thread.threadId}
+                  tree={preview.diff.headRef} partial={checked.size > 0 && !all} busy={busy} onClose={onClose} />}
               <div className="landing-summary">
                 <label className="landing-actions">
                   <input type="checkbox" checked={all} disabled={busy}

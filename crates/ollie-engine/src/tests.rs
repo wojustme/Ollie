@@ -1944,6 +1944,8 @@ async fn offline_ssh_never_uses_local_paths_or_agent() {
         })
         .unwrap();
     let id = &thread.thread_id;
+    assert!(engine.workbench_root(None, Some(&project.project_id)).await.is_err());
+    assert!(engine.workbench_root(Some(id), Some(&project.project_id)).await.is_err());
     assert!(engine
         .send_message(SendMessageInput {
             thread_id: id.clone(),
@@ -2609,4 +2611,93 @@ async fn deletion_recovers_nonempty_chat_and_never_overwrites_an_older_copy() {
         "result"
     );
     assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn workbench_root_requires_a_valid_checkout_and_matching_scope() {
+    use ollie_workspace::run_git;
+    let (tmp, engine, _) = make_test_engine();
+    let root = tmp.path().join("workbench");
+    fs::create_dir(&root).unwrap();
+    run_git(&root, &["init", "-b", "main"]).await.unwrap();
+    run_git(
+        &root,
+        &[
+            "-c",
+            "user.name=Ollie",
+            "-c",
+            "user.email=ollie@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    )
+    .await
+    .unwrap();
+    let project = engine
+        .create_project(CreateProjectInput {
+            name: "Workbench".into(),
+            repo_root_path: root.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let pid = &project.project_id;
+    assert_eq!(
+        engine.workbench_root(None, Some(pid)).await.unwrap(),
+        root.canonicalize().unwrap()
+    );
+    let thread = engine
+        .create_thread(CreateThreadInput {
+            project_id: Some(pid.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let tid = &thread.thread_id;
+    let resolve = || engine.workbench_root(Some(tid), Some(pid));
+    assert!(resolve().await.is_err());
+    assert!(engine.workbench_root(Some(tid), None).await.is_err());
+    assert!(engine
+        .workbench_root(Some("stale"), Some(pid))
+        .await
+        .is_err());
+    let direct = engine.create_thread(CreateThreadInput::default()).unwrap();
+    assert!(engine
+        .workbench_root(Some(&direct.thread_id), Some(pid))
+        .await
+        .is_err());
+    let wt = WorktreeEngine::ensure_thread_worktree(
+        &root,
+        engine.paths.worktrees_dir(),
+        pid,
+        tid,
+        ollie_core::WorktreePolicy::IsolatedWorktree,
+        Some("main"),
+    )
+    .await
+    .unwrap();
+    engine
+        .store
+        .update_thread_runtime_state(
+            tid,
+            ThreadRuntimeUpdate {
+                worktree_path: Some(Some(wt.workspace_path.display().to_string())),
+                worktree_branch: Some(wt.branch),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        resolve().await.unwrap(),
+        wt.workspace_path.canonicalize().unwrap()
+    );
+    run_git(&wt.workspace_path, &["checkout", "--detach"])
+        .await
+        .unwrap();
+    assert!(resolve().await.is_err());
+    fs::rename(&wt.workspace_path, tmp.path().join("moved")).unwrap();
+    assert!(resolve().await.is_err());
 }

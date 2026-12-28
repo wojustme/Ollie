@@ -2673,3 +2673,31 @@ test("project deletion preview includes archived conversations and rejects a sta
   assert.equal((await previewBackend.previewDeletion({ projectId })).length, 2);
   await previewBackend.deleteProject(projectId, [first.threadId, next.threadId]);
 });
+
+test("workbench adds text only to the active local draft and never sends a turn", async () => {
+  const { getState, storeActions } = await loadStoreModule();
+  await storeActions.init();
+  const project = getState().projects.find((p) => !p.ssh);
+  assert.ok(project);
+  const initial = getState().threads.length;
+  const { draftKey } = storeActions.startDraftThread(project.projectId);
+  const draft = composerDrafts.forThread(draftKey);
+  const original = draft.read().prompt;
+  try {
+    draft.setPrompt("inspect");
+    storeActions.openWorkbench("checks");
+    assert.equal(getState().activeTab, "workbench");
+    assert.equal(getState().workbenchTool, "checks");
+    storeActions.insertFromWorkbench(draftKey, "line 1");
+    assert.equal(getState().activeTab, "chat");
+    assert.equal(draft.read().prompt, "inspect\nline 1");
+    storeActions.startDraftThread(null);
+    storeActions.openWorkbench("terminal");
+    assert.equal(getState().activeTab, "chat");
+    storeActions.insertFromWorkbench(draftKey, "stale");
+    assert.equal(draft.read().prompt, "inspect\nline 1");
+    assert.equal(getState().threads.length, initial);
+  } finally {
+    draft.setPrompt(original);
+  }
+});

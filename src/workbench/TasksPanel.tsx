@@ -1,0 +1,318 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertCircle, ArrowDown, Blocks, Check, CheckCircle2, Circle, CircleSlash, Copy,
+  ExternalLink, FlaskConical, History, Loader2, MessageSquarePlus, Play, Radio,
+  RefreshCw, RotateCcw, Save, ScanLine, Search, Square, Terminal, Wrench, XCircle,
+} from "lucide-react";
+import { useI18n } from "../i18n";
+import { isTauriRuntime } from "../ipc/commands";
+import { pushToast } from "../ipc/store";
+import {
+  active, cleanLog, decodeCommands, duration, failedCases, kindLabel, kinds,
+  statusLabel, suggestCommands, taskExcerpt, testCounts,
+  type Commands, type Scope, type TaskKind, type WorkbenchTask,
+} from "./model";
+import { openPort, readLog, revision, startTask, stopTask, type useTasks } from "./tasks";
+
+const icons = { test: FlaskConical, lint: ScanLine, build: Blocks, setup: Wrench, server: Radio };
+const checks = kinds.filter((k) => k !== "server");
+
+type Props = {
+  scope: Scope;
+  path: string;
+  services: boolean;
+  history: ReturnType<typeof useTasks>;
+  onInsert: (text: string) => void;
+};
+
+function StatusIcon({ task }: { task?: WorkbenchTask }) {
+  if (!task) return <Circle size={11} className="wb-idle"/>;
+  const Icon = active(task) ? Loader2 : task.status === "passed" ? CheckCircle2 :
+    task.status === "cancelled" ? CircleSlash : XCircle;
+  return <Icon size={14} className={active(task) ? "spin" : ""} />;
+}
+
+function stamp(task: WorkbenchTask) {
+  return new Date(task.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+function useCommandSettings(scope: Scope) {
+  const storageKey = "ollie:commands:v1:" + scope.projectId;
+  const [saved, setSaved] = useState<Commands>(() => {
+    try { return decodeCommands(localStorage.getItem(storageKey)); } catch { return {}; }
+  });
+  const [edits, setEdits] = useState<Commands>({});
+  const [detected, setDetected] = useState<Commands>({});
+  const [discovering, setDiscovering] = useState(true);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let live = true;
+    void import("./FilesPanel").then(({ discoverProjectFiles }) => discoverProjectFiles(scope))
+      .then(({ names, packageJson }) => {
+        if (live) setDetected(suggestCommands(names, packageJson));
+      }).catch((e) => { if (live) setError(String(e)); })
+      .finally(() => { if (live) setDiscovering(false); });
+    return () => { live = false; };
+  }, [scope]);
+
+  function save(kind: TaskKind, command?: string) {
+    const next = { ...saved };
+    if (command) next[kind] = command;
+    else delete next[kind];
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(next));
+      setSaved(next);
+      setEdits((prev) => ({ ...prev, [kind]: undefined }));
+    } catch (e) { pushToast(String(e), "error"); }
+  }
+  return { saved, edits, setEdits, detected, discovering, error, save };
+}
+
+export function TasksPanel({ scope, path, services, history, onInsert }: Props) {
+  const { locale } = useI18n();
+  const zh = locale === "zh-CN";
+  const settings = useCommandSettings(scope);
+  const { saved, edits, detected, discovering } = settings;
+  const { tasks, loaded, error, reload } = history;
+  const relevant = tasks.filter((t) => (t.kind === "server") === services);
+  const [kind, setKind] = useState<TaskKind>(services ? "server" : "test");
+  const [selectedId, setSelectedId] = useState("");
+  const selected = relevant.find((t) => t.taskId === selectedId) ?? relevant.find((t) => t.kind === kind);
+  const running = relevant.find((t) => t.kind === kind && active(t));
+  const [pending, setPending] = useState(false);
+  const [failure, setFailure] = useState("");
+  const [tree, setTree] = useState<string | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  const statusKey = selected && !active(selected) && selected.revision ? selected.taskId : "";
+  useEffect(() => {
+    let live = true;
+    setTree(null);
+    if (statusKey && !services) {
+      void revision(scope).then((result) => { if (live) setTree(result); })
+        .catch(() => { if (live) setTree(null); });
+    }
+    return () => { live = false; };
+  }, [scope, services, statusKey, refresh]);
+
+  const command = edits[kind] ?? saved[kind] ?? detected[kind] ?? "";
+  const valid = !!command.trim() && new TextEncoder().encode(command).length <= 8192;
+  const canSave = valid && saved[kind] !== command.trim();
+  const select = (next: TaskKind, id = "") => {
+    setKind(next);
+    setSelectedId(id);
+    setFailure("");
+  };
+  const run = async () => {
+    if (pending) return;
+    setPending(true);
+    setFailure("");
+    try {
+      if (running) await stopTask(scope, running.taskId);
+      else if (valid) {
+        const started = await startTask(scope, kind, command.trim(), path);
+        select(kind, started.taskId);
+      }
+    } catch (err) { setFailure(String(err)); }
+    finally { setPending(false); }
+  };
+  const saveLabel = zh ? "保存为该项目的命令" : "Save command for this project";
+  const resetLabel = zh ? "恢复自动识别的命令" : "Restore detected command";
+  const title = kindLabel(kind, zh);
+  const onPort = (port: number) => {
+    if (!running) return;
+    void openPort(scope, running.taskId, port).catch((e) => pushToast(String(e), "error"));
+  };
+  return (
+    <div className="wb-tasks">
+      <aside className="wb-rail">
+        <h3>{services ? (zh ? "服务管理" : "Services") : (zh ? "项目命令" : "Project commands")}</h3>
+        {(services ? (["server"] as const) : checks).map((entry) => {
+          const Icon = icons[entry];
+          const last = relevant.find((t) => t.kind === entry);
+          return (
+            <button key={entry} className="wb-choice" aria-pressed={entry === kind && !selectedId}
+              disabled={pending} onClick={() => select(entry)}>
+              <Icon size={15}/><span>{kindLabel(entry, zh)}</span>
+              <span className="wb-status" data-status={last?.status} title={last && statusLabel(last.status, zh)}>
+                <StatusIcon task={last}/>
+              </span>
+            </button>
+          );
+        })}
+        {services && (
+          <>
+            <h3>{zh ? "本地端口" : "Local ports"}</h3>
+            {running?.status === "running" && running.ports.length ? running.ports.map((port) => (
+              <button key={port} type="button" className="wb-choice wb-port" onClick={() => onPort(port)}
+                disabled={!isTauriRuntime()} title={zh ? "在浏览器中预览" : "Preview in browser"}>
+                <span className="wb-live" /><span className="mono">localhost:{port}</span><ExternalLink size={13}/>
+              </button>
+            )) : <p>{running ? (zh ? "等待本地端口…" : "Waiting for a port…") :
+              (zh ? "服务启动后可在这里打开预览。" : "Start a server to open a preview here.")}</p>}
+          </>
+        )}
+        <h3><History size={13}/>{zh ? "最近运行" : "Recent runs"}</h3>
+        {relevant.length === 0 && <p>{zh ? "本次启动后暂无记录" : "No runs this session"}</p>}
+        {relevant.map((task) => (
+          <button className="wb-choice wb-recent" key={task.taskId} title={task.command}
+            disabled={pending} aria-pressed={selectedId === task.taskId} onClick={() => select(task.kind, task.taskId)}>
+            <span className="wb-status" data-status={task.status}><StatusIcon task={task}/></span>
+            <span>{kindLabel(task.kind, zh)}</span>
+            <time>{stamp(task)}</time>
+          </button>
+        ))}
+      </aside>
+      <section className="wb-main">
+        <div className="wb-command">
+          <div className="wb-flex">
+            <label htmlFor="wb-command-input">{title}</label>
+            <small>{edits[kind] !== undefined ? (zh ? "临时命令" : "Unsaved") :
+              saved[kind] ? (zh ? "已保存到项目" : "Saved for project") :
+              detected[kind] ? (zh ? "自动识别" : "Detected") : ""}</small>
+            <button type="button" className="icon-btn wb-push" disabled={!canSave || pending}
+              title={saveLabel} aria-label={saveLabel} onClick={() => settings.save(kind, command.trim())}>
+              {saved[kind] && !canSave && valid ? <Check size={15}/> : <Save size={15}/>}
+            </button>
+            <button type="button" className="icon-btn" title={resetLabel} aria-label={resetLabel}
+              disabled={pending || (saved[kind] === undefined && edits[kind] === undefined)}
+              onClick={() => settings.save(kind)}><RotateCcw size={14}/></button>
+          </div>
+          <div className="wb-flex">
+            <input id="wb-command-input" className="input mono" value={command} spellCheck={false}
+              autoComplete="off" disabled={pending} placeholder={discovering ? "…" : (zh ? "输入要运行的本地命令" : "Enter a local command")}
+              onChange={(e) => settings.setEdits({ ...edits, [kind]: e.target.value })} />
+            <button type="button" className={running ? "btn btn-danger" : "btn btn-primary"} onClick={() => void run()}
+              disabled={!loaded || pending || running?.status === "stopping" || (!running && (!valid || !!error))}>
+              {pending || running?.status === "stopping" ? <Loader2 size={14} className="spin"/> :
+                running ? <Square size={12} fill="currentColor"/> : <Play size={14} fill="currentColor"/>}
+              {running ? (zh ? "停止" : "Stop") :
+                services ? (zh ? "启动服务" : "Start server") : (zh ? "运行" : "Run")}
+            </button>
+          </div>
+          <div className="wb-hint mono" title={path}>{path}</div>
+          {running && running.command !== command.trim() && <div className="wb-hint">
+            {zh ? "运行中" : "Running"} · {running.command}</div>}
+          {(error || failure || settings.error) && (
+            <div className="wb-error" role="alert"><AlertCircle size={14}/>{error || failure || settings.error}
+              {error && <button className="btn btn-xs" onClick={reload}>{zh ? "重试" : "Retry"}</button>}
+            </div>
+          )}
+        </div>
+        {selected ? (
+          <TaskOutput key={selected.taskId} scope={scope} task={selected} onInsert={onInsert} tree={tree} refresh={() => {
+            reload(); setRefresh((n) => n + 1);
+          }} onReuse={selected.command !== command ? () => settings.setEdits({ ...edits, [kind]: selected.command }) : undefined}/>
+        ) : <div className="wb-empty">
+          <Terminal size={26} strokeWidth={1.5}/>
+          <strong>{zh ? "等待运行" : "Ready to run"}</strong>
+          <span>{services ? (zh ? "启动服务后，这里会显示日志。请保持服务在前台运行。" : "Start a foreground server to stream its logs here.") :
+            (zh ? "确认目录和命令后点击运行。输出可加入当前对话草稿。" : "Check the folder and command, then run. You can add output to the chat draft.")}</span>
+        </div>}
+      </section>
+    </div>
+  );
+}
+
+function TaskOutput({ scope, task, tree, refresh, onInsert, onReuse }: {
+  scope: Scope;
+  task: WorkbenchTask;
+  tree: string | null;
+  refresh: () => void;
+  onInsert: (text: string) => void;
+  onReuse?: () => void;
+}) {
+  const { locale } = useI18n();
+  const zh = locale === "zh-CN";
+  const view = useRef<HTMLPreElement>(null);
+  const [tail, setTail] = useState(true);
+  const [query, setQuery] = useState("");
+  const [expanded, setExpanded] = useState<WorkbenchTask | null>(null);
+  const [reading, setReading] = useState(false);
+  const current = expanded ?? task;
+  const command = task.command;
+  const log = useMemo(() => cleanLog(current.log), [current.log]);
+  const failed = useMemo(() => task.kind === "test" ? failedCases(log) : [], [log, task.kind]);
+  const counts = useMemo(() => task.kind === "test" && !active(task) && !current.truncated
+    ? testCounts(log) : null, [current.truncated, log, task]);
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return q ? log.split("\n").filter((s) => s.toLowerCase().includes(q)).join("\n") : log;
+  }, [query, log]);
+  useEffect(() => {
+    const el = view.current;
+    if (tail && el && !query) el.scrollTop = el.scrollHeight;
+  }, [tail, filtered, query]);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(filtered);
+      pushToast(zh ? "已复制日志" : "Log copied");
+    } catch (e) { pushToast(String(e), "error"); }
+  };
+  const loadMore = async () => {
+    setReading(true);
+    try { setExpanded(await readLog(scope, task)); }
+    catch (err) { pushToast(String(err), "error"); }
+    finally { setReading(false); }
+  };
+  const inspect = !active(task) && task.status !== "cancelled" && task.kind !== "server" && task.kind !== "setup";
+  const matches = !!tree && tree === task.revision;
+  const check = !tree || !task.revision ? (zh ? "版本未核实" : "Unverified") :
+    matches ? (zh ? "当前版本" : "Current version") : (zh ? "代码已变化" : "Out of date");
+  return (
+    <div className="wb-output">
+      <div className="wb-flex wb-result">
+        <span className="wb-status" data-status={task.status}>
+          <StatusIcon task={task}/>
+          {task.kind === "server" && task.status === "passed" ? (zh ? "已退出" : "Exited") : statusLabel(task.status, zh)}
+        </span>
+        <span>{stamp(task)} · {duration((task.finishedAt ?? Date.now()) - task.startedAt)}</span>
+        {task.exitCode != null && <span>{zh ? "退出码" : "Exit"} {task.exitCode}</span>}
+        {inspect && <button className="btn btn-ghost btn-xs wb-push" title={zh ? "重新核对代码版本" : "Recheck workspace version"}
+          onClick={refresh}><RefreshCw size={12}/>{check}</button>}
+      </div>
+      <div className="wb-flex wb-ran">
+        <bdi className="mono" title={command} dir="ltr">$ {command}</bdi>
+        {onReuse && <button className="btn btn-xs" onClick={onReuse}>{zh ? "填入命令" : "Use command"}</button>}
+      </div>
+      {counts && <div className="wb-flex wb-counts">
+        {counts.passed + counts.failed > 0 && <strong>
+          {zh ? "通过率" : "Pass rate"} {Math.round(100 * counts.passed / (counts.passed + counts.failed))}%
+        </strong>}
+        <span>{counts.passed} {zh ? "通过" : "passed"}</span>
+        <span data-failed={!!counts.failed}>{counts.failed} {zh ? "失败" : "failed"}</span>
+        <span>{counts.skipped} {zh ? "跳过" : "skipped"}</span>
+      </div>}
+      {failed.length > 0 && <details className="wb-failures">
+        <summary>{zh ? "失败用例" : "Failures"} · {failed.length}{failed.length === 30 && "+"}</summary>
+        {failed.map((name) => <button className="mono" key={name} onClick={() => setQuery(name)}>{name}</button>)}
+      </details>}
+      <div className="wb-flex wb-output-bar">
+        <label className="wb-filter">
+          <Search size={13}/>
+          <input type="search" value={query} onChange={(e) => setQuery(e.target.value)}
+            aria-label={zh ? "筛选日志" : "Filter log"} placeholder={zh ? "筛选日志" : "Filter log"}/>
+        </label>
+        <button className="icon-btn wb-push" title={zh ? "复制可见日志" : "Copy displayed log"} disabled={!filtered}
+          onClick={() => void copy()}><Copy size={14}/></button>
+        <button type="button" className="btn btn-sm" disabled={!log} onClick={() => onInsert(taskExcerpt(current, zh))}
+          title={zh ? "将最近 12,000 个字符放入草稿，发送前请检查敏感信息" : "Add up to 12,000 trailing characters to the draft. Review for secrets before sending."}>
+          <MessageSquarePlus size={14}/>{zh ? "加入对话" : "Add to chat"}
+        </button>
+      </div>
+      {current.truncated && <div className="wb-flex wb-log-note">
+        {expanded ? (zh ? "仅保留最近 1 MiB 输出。" : "Showing the last 1 MiB.") :
+          (zh ? "仅显示最近 128 KiB 输出。" : "Showing the last 128 KiB.")}
+        {!expanded && !active(task) && <button type="button" className="btn btn-xs" disabled={reading}
+          onClick={() => void loadMore()}>{zh ? "查看更多" : "Show more"}</button>}
+      </div>}
+      <pre className="wb-log" ref={view} tabIndex={0} onScroll={(e) => {
+        const el = e.currentTarget;
+        setTail(el.scrollHeight - el.clientHeight - el.scrollTop < 28);
+      }}>{filtered || (query ? (zh ? "无匹配日志" : "No matching lines") :
+        active(task) ? (zh ? "正在等待输出…" : "Waiting for output…") : (zh ? "无输出" : "No output"))}</pre>
+      {!tail && !query && <button className="btn btn-sm wb-latest" onClick={() => setTail(true)}>
+        <ArrowDown size={14}/>{zh ? "最新输出" : "Latest"}
+      </button>}
+    </div>
+  );
+}

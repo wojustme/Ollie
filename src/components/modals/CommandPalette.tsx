@@ -99,6 +99,16 @@ export const CommandPalette: React.FC = () => {
         shortcut: modKey("1"),
         run: () => storeActions.setActiveTab("chat"),
       },
+      ...(activeProject && activeProject.projectId === activeScopeProjectId && !activeProject.ssh
+        ? (["files", "terminal", "checks", "services"] as const).map((tool, i) => ({
+            id: "workbench-" + tool,
+            label: t("tabWorkbench") + " · " + (locale === "zh-CN"
+              ? ["文件浏览", "内置终端", "测试中心", "开发服务器"][i]
+              : ["Files", "Terminal", "Checks", "Dev servers"][i]),
+            group: grpView,
+            run: () => storeActions.openWorkbench(tool),
+          }))
+        : []),
       ...(!hideDiffTab
         ? [
             {

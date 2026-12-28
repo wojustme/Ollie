@@ -20,6 +20,16 @@
 }
 
 .landing-summary { justify-content: space-between; }
+.landing-checks, .landing-checks [role="status"] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  font-size: 12px;
+}
+.landing-checks [role="status"] { flex: 1; color: var(--ink-secondary); }
+.landing-checks [data-result="passed"] { color: var(--status-ok); }
+.landing-checks [data-result="failed"] { color: var(--status-danger); }
 .landing-note { color: var(--ink-secondary); line-height: 1.5; font-size: 13px; }
 .landing-note.warning { color: var(--status-warn); }
 .landing-error {

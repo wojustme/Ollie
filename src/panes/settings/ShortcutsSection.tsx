@@ -122,6 +122,11 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
             combos: [modCombo("D")],
           },
           {
+            id: "toggle-workbench",
+            label: isZh ? "打开或关闭本地项目工作台" : "Toggle local project workbench",
+            combos: [modCombo("5")],
+          },
+          {
             id: "open-settings",
             label: isZh ? "打开设置中心" : "Open Settings",
             combos: [modCombo(",")],

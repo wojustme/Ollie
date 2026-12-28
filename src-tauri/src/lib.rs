@@ -162,6 +162,8 @@ pub fn run() {
             if let Some(main) = app.get_webview_window("main") {
                 engine.set_window_focused(main.is_focused().unwrap_or(true));
             }
+            app.manage(commands::terminal::TerminalState::default());
+            app.manage(commands::tasks::TaskRunner::default());
             app.manage(bridge);
             app.manage(engine.clone());
             engine.start_computer_use();
@@ -266,6 +268,21 @@ pub fn run() {
             commands::workspace::land_worktree,
             commands::workspace::list_workspace_files,
             commands::workspace::export_thread_patch,
+            // Local workbench
+            commands::files::list_workbench_files,
+            commands::files::read_workbench_file,
+            commands::terminal::list_terminals,
+            commands::terminal::open_terminal,
+            commands::terminal::read_terminal,
+            commands::terminal::write_terminal,
+            commands::terminal::resize_terminal,
+            commands::terminal::close_terminal,
+            commands::tasks::start_workbench_task,
+            commands::tasks::list_workbench_tasks,
+            commands::tasks::read_workbench_log,
+            commands::tasks::stop_workbench_task,
+            commands::tasks::workbench_revision,
+            commands::tasks::open_workbench_port,
             // Agents & Doctor
             commands::agents::run_agent_doctor,
             commands::agents::refresh_agent_models,
@@ -305,6 +322,12 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            if let Some(tasks) = app_handle.try_state::<commands::tasks::TaskRunner>() {
+                tasks.shutdown();
+            }
+            if let Some(terminals) = app_handle.try_state::<commands::terminal::TerminalState>() {
+                terminals.shutdown();
+            }
             if let Some(bridge) = app_handle.try_state::<Arc<TauriHostBridge>>() {
                 bridge.shutdown_computer_host();
                 bridge.unregister_computer_shortcut();

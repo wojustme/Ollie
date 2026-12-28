@@ -10,6 +10,7 @@ import "./components/ssh.css";
 import { ToastHost } from "./components/ToastHost";
 import { usePerformance } from "./usePerformance";
 
+const Workbench = lazy(() => import("./workbench/Workbench"));
 const GitDiffPane = lazy(() =>
   import("./panes/GitDiffPane").then((m) => ({ default: m.GitDiffPane }))
 );
@@ -183,10 +184,12 @@ export const App: React.FC = () => {
 
   // Global desktop keyboard shortcuts:
   // Cmd/Ctrl+K, Cmd/Ctrl+Shift+F, Cmd/Ctrl+N, Cmd/Ctrl+B, Cmd/Ctrl+D,
-  // Cmd/Ctrl+,, Cmd/Ctrl+1..4, Alt+Up/Down, Escape
+  // Cmd/Ctrl+,, Cmd/Ctrl+1..5, Alt+Up/Down, Escape
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       const isMod = ev.metaKey || ev.ctrlKey;
+      const toggleWorkbench = isMod && ev.key === "5" && !ev.shiftKey && !ev.altKey;
+      if (ev.target instanceof Element && ev.target.closest(".xterm") && !toggleWorkbench) return;
 
       if (ev.key === "Escape") {
         if (getState().activeModal !== null) {
@@ -225,7 +228,11 @@ export const App: React.FC = () => {
       if (!isMod) return;
       const lower = ev.key.toLowerCase();
 
-      if (lower === "k" && !ev.shiftKey) {
+      if (toggleWorkbench && !getState().activeModal) {
+        ev.preventDefault();
+        if (getState().activeTab === "workbench") storeActions.setActiveTab("chat");
+        else storeActions.openWorkbench();
+      } else if (lower === "k" && !ev.shiftKey) {
         ev.preventDefault();
         const cur = getState().activeModal;
         if (cur === "command") storeActions.closeModal();
@@ -361,6 +368,11 @@ export const App: React.FC = () => {
             {activeTab === "diff" && (
               <Suspense fallback={paneFallback}>
                 <GitDiffPane key={activeThreadId} mode="full" />
+              </Suspense>
+            )}
+            {activeTab === "workbench" && (
+              <Suspense fallback={paneFallback}>
+                <Workbench key={activeThreadId} />
               </Suspense>
             )}
             {activeTab === "approvals" && (

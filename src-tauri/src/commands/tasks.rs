@@ -1,0 +1,1062 @@
+//! Explicit local commands for the workbench. Only the desktop main window
+//! can start a task. Its working directory always comes from the engine.
+use super::err_to_string;
+use crate::engine::OllieEngine;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{State, WebviewWindow};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
+
+const LIST_LOG_BYTES: usize = 128 * 1024;
+const LOG_BYTES: usize = 1024 * 1024;
+const MAX_HISTORY: usize = 48;
+const MAX_PER_SCOPE: usize = 10;
+const MAX_RUNNING: usize = 8;
+const MAX_PORTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskKind {
+    Test,
+    Lint,
+    Build,
+    Server,
+    Setup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Running,
+    Stopping,
+    Passed,
+    Failed,
+    Cancelled,
+}
+
+impl Status {
+    fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Stopping)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkbenchTask {
+    #[serde(flatten)]
+    info: TaskInfo,
+    log: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskInfo {
+    task_id: String,
+    kind: TaskKind,
+    command: String,
+    cwd: PathBuf,
+    status: Status,
+    exit_code: Option<i32>,
+    started_at: u64,
+    finished_at: Option<u64>,
+    truncated: bool,
+    ports: Vec<u16>,
+    revision: Option<String>,
+}
+
+#[derive(Default)]
+pub struct TaskRunner {
+    pool: Mutex<Pool>,
+}
+
+#[derive(Default)]
+struct Pool {
+    closed: bool,
+    tasks: VecDeque<Managed>,
+}
+
+struct Managed {
+    project_id: String,
+    thread_id: Option<String>,
+    state: Shared,
+}
+
+type Shared = Arc<Mutex<Run>>;
+
+struct Run {
+    task: TaskInfo,
+    // A bounded ring keeps verbose builds from copying the full log on
+    // every write. Only a deliberate read returns more than LIST_LOG_BYTES.
+    log: VecDeque<u8>,
+    pid: Option<u32>,
+    origins: BTreeMap<u16, String>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+impl Managed {
+    fn matches(&self, project: &str, thread: Option<&str>) -> bool {
+        self.project_id == project && self.thread_id.as_deref() == thread
+    }
+
+    // Deleting a project includes all its conversations. Access to the
+    // project folder itself still requires an exact, threadless match.
+    fn removed_by(&self, project: Option<&str>, thread: Option<&str>) -> bool {
+        project == Some(self.project_id.as_str())
+            || (thread.is_some() && self.thread_id.as_deref() == thread)
+    }
+}
+
+impl TaskRunner {
+    pub fn busy(&self, project_id: Option<&str>, thread_id: Option<&str>) -> bool {
+        self.pool.lock().tasks.iter().any(|entry| {
+            entry.removed_by(project_id, thread_id) && entry.state.lock().task.status.active()
+        })
+    }
+
+    pub fn forget_scope(&self, project_id: Option<&str>, thread_id: Option<&str>) {
+        self.pool.lock().tasks.retain(|entry| {
+            !entry.removed_by(project_id, thread_id) || entry.state.lock().task.status.active()
+        });
+    }
+
+    pub fn shutdown(&self) {
+        let mut pool = self.pool.lock();
+        pool.closed = true;
+        for entry in &pool.tasks {
+            let _ = entry.state.lock().stop();
+        }
+    }
+
+    fn list(&self, project: &str, thread: Option<&str>, include_logs: bool) -> Vec<WorkbenchTask> {
+        self.pool
+            .lock()
+            .tasks
+            .iter()
+            .filter(|task| task.matches(project, thread))
+            .map(|entry| {
+                entry
+                    .state
+                    .lock()
+                    .snapshot(if include_logs { LIST_LOG_BYTES } else { 0 })
+            })
+            .collect()
+    }
+
+    fn find(&self, project: &str, thread: Option<&str>, id: &str) -> Result<Shared, String> {
+        self.pool
+            .lock()
+            .tasks
+            .iter()
+            .find(|entry| entry.matches(project, thread) && entry.state.lock().task.task_id == id)
+            .map(|entry| entry.state.clone())
+            .ok_or_else(|| "Unknown workbench task".into())
+    }
+
+    async fn start(
+        &self,
+        root: PathBuf,
+        project: String,
+        thread: Option<String>,
+        kind: TaskKind,
+        command: String,
+    ) -> Result<WorkbenchTask, String> {
+        if command.trim().is_empty() || command.len() > 8192 || command.contains('\0') {
+            return Err("Enter a valid command (up to 8192 bytes)".into());
+        }
+        let revision = match kind {
+            TaskKind::Server | TaskKind::Setup => None,
+            _ => revision(&root).await,
+        };
+        let mut pool = self.pool.lock();
+        if pool.closed {
+            return Err("Workbench is closing".into());
+        }
+        let mut running = 0;
+        for entry in &pool.tasks {
+            let current = entry.state.lock();
+            if current.task.status.active() {
+                running += 1;
+                if current.task.cwd == root && current.task.kind == kind {
+                    return Err("A task of this kind is already running in this workspace".into());
+                }
+            }
+        }
+        if running >= MAX_RUNNING {
+            return Err("Stop a running task before starting another".into());
+        }
+
+        let child = shell(&root, &command).spawn().map_err(|e| e.to_string())?;
+        let task = TaskInfo {
+            task_id: ollie_core::new_id("job"),
+            kind,
+            command,
+            cwd: root,
+            status: Status::Running,
+            exit_code: None,
+            started_at: now_ms(),
+            finished_at: None,
+            truncated: false,
+            ports: Vec::new(),
+            revision,
+        };
+        let state = Arc::new(Mutex::new(Run {
+            task: task.clone(),
+            log: VecDeque::new(),
+            pid: child.id(),
+            origins: BTreeMap::new(),
+        }));
+        pool.tasks.push_front(Managed {
+            project_id: project.clone(),
+            thread_id: thread.clone(),
+            state: state.clone(),
+        });
+        // Do not evict active jobs, even when a long-running server is older
+        // than all saved checks. Drop only finished records from this process.
+        let mut total = pool
+            .tasks
+            .iter()
+            .filter(|t| t.state.lock().task.status.active())
+            .count();
+        let mut same_scope = pool
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.matches(&project, thread.as_deref()) && t.state.lock().task.status.active()
+            })
+            .count();
+        pool.tasks.retain(|entry| {
+            if entry.state.lock().task.status.active() {
+                return true;
+            }
+            if entry.matches(&project, thread.as_deref()) {
+                same_scope += 1;
+                if same_scope > MAX_PER_SCOPE {
+                    return false;
+                }
+            }
+            total += 1;
+            total <= MAX_HISTORY
+        });
+        #[cfg(target_os = "macos")]
+        if kind == TaskKind::Server {
+            tokio::spawn(watch_listeners(Arc::downgrade(&state)));
+        }
+        tokio::spawn(supervise(child, state));
+        Ok(WorkbenchTask {
+            info: task,
+            log: String::new(),
+        })
+    }
+}
+
+impl Drop for TaskRunner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl Run {
+    fn tail(&self, bytes: usize) -> String {
+        let mut start = self.log.len().saturating_sub(bytes);
+        // A ring wrap or a smaller requested window can split a codepoint.
+        while self.log.get(start).is_some_and(|ch| ch & 0xc0 == 0x80) {
+            start += 1;
+        }
+        String::from_utf8(self.log.range(start..).copied().collect())
+            .expect("only valid UTF-8 is appended")
+    }
+
+    fn snapshot(&self, bytes: usize) -> WorkbenchTask {
+        let mut info = self.task.clone();
+        info.truncated |= self.log.len() > bytes;
+        WorkbenchTask {
+            info,
+            log: self.tail(bytes),
+        }
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        if self.task.status == Status::Running {
+            if let Some(pid) = self.pid {
+                terminate_group(pid).map_err(|e| e.to_string())?;
+                self.task.status = Status::Stopping;
+                self.task.ports.clear();
+            }
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, text: &str) {
+        if self.task.kind == TaskKind::Server && self.origins.len() < MAX_PORTS {
+            // URLs are often split across writes. Re-scan the prior tail only.
+            let mut recent = self.tail(128);
+            recent.push_str(text);
+            // If the last token ends in digits it may be an unfinished port
+            // number. Wait for a delimiter before treating it as a URL.
+            for (port, origin) in recent
+                .split_inclusive(char::is_whitespace)
+                .filter(|word| !word.as_bytes().last().is_some_and(u8::is_ascii_digit))
+                .filter_map(|word| local_origin(word.trim_end()))
+            {
+                self.origins.insert(port, origin);
+                // On macOS expose only ports actually owned by this group.
+                #[cfg(not(target_os = "macos"))]
+                if !self.task.ports.contains(&port) {
+                    self.task.ports.push(port);
+                }
+                if self.origins.len() >= MAX_PORTS {
+                    break;
+                }
+            }
+        }
+        let trim = (self.log.len() + text.len()).saturating_sub(LOG_BYTES);
+        if trim > 0 {
+            self.log.drain(..trim.min(self.log.len()));
+            self.task.truncated = true;
+        }
+        self.log
+            .extend(&text.as_bytes()[text.len().saturating_sub(LOG_BYTES)..]);
+    }
+
+    fn origin(&self, port: u16) -> Result<String, String> {
+        if self.task.status == Status::Running
+            && self.pid.is_some()
+            && self.task.ports.contains(&port)
+        {
+            if let Some(url) = self.origins.get(&port) {
+                return Ok(url.clone());
+            }
+            return Ok(format!("http://localhost:{port}/"));
+        }
+        Err("No running server advertised this local port".into())
+    }
+}
+
+// Never hand log text to a URL opener. Rebuild a loopback-only origin from
+// known schemes, host literals and a bounded, nonzero decimal port.
+fn local_origin(word: &str) -> Option<(u16, String)> {
+    let word = word.trim_matches(['(', ')', '"', '\'', ',', ';']);
+    let (scheme, address) = match word.split_once("://") {
+        Some(("https", addr)) => ("https", addr),
+        Some(("http", addr)) => ("http", addr),
+        Some(_) => return None,
+        None => ("http", word),
+    };
+    let (host, port) = address.split(['/', '?', '#']).next()?.rsplit_once(':')?;
+    let host = match host {
+        "localhost" | "127.0.0.1" | "[::1]" => host,
+        "0.0.0.0" | "[::]" => "localhost",
+        _ => return None,
+    };
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port.parse().ok()?;
+    (port > 0).then(|| (port, format!("{scheme}://{host}:{port}/")))
+}
+
+// Logs need not contain a URL (e.g. buffered Python), and a project may
+// mention unrelated hosts. Query only this task's process group, once per
+// interval independent of webview polling. Never open a logged path or query.
+#[cfg(target_os = "macos")]
+async fn refresh_listeners(state: &Shared) -> Result<(), String> {
+    let pid = {
+        let run = state.lock();
+        if run.task.kind != TaskKind::Server || run.task.status != Status::Running {
+            return Err("Server is not running".into());
+        }
+        run.pid.ok_or("Server has exited")?
+    };
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new("/usr/sbin/lsof")
+            .args([
+                "-nP",
+                "-a",
+                "-g",
+                &pid.to_string(),
+                "-iTCP",
+                "-sTCP:LISTEN",
+                "-Ftn",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "Local port detection timed out".to_owned())?
+    .map_err(|e| e.to_string())?;
+    let mut run = state.lock();
+    if run.pid != Some(pid) || run.task.status != Status::Running {
+        return Err("Server has exited".into());
+    }
+    run.task.ports.clear();
+    // lsof exits 1 when the listener set is empty.
+    if !output.status.success() && output.status.code() != Some(1) {
+        return Err("Could not inspect local server ports".into());
+    }
+    let mut wildcard = "127.0.0.1";
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        match line {
+            "tIPv4" => wildcard = "127.0.0.1",
+            "tIPv6" => wildcard = "[::1]",
+            _ => {}
+        }
+        let Some((host, number)) = line.strip_prefix('n').and_then(|v| v.rsplit_once(':')) else {
+            continue;
+        };
+        let host = match host {
+            "*" => wildcard,
+            "127.0.0.1" | "0.0.0.0" => "127.0.0.1",
+            "[::1]" | "[::]" => "[::1]",
+            _ => continue,
+        };
+        let Ok(port) = number.parse::<u16>() else {
+            continue;
+        };
+        if port == 0 || run.task.ports.contains(&port) {
+            continue;
+        }
+        let scheme = match run.origins.get(&port) {
+            Some(url) if url.starts_with("https://") => "https",
+            _ => "http",
+        };
+        run.origins
+            .insert(port, format!("{scheme}://{host}:{port}/"));
+        run.task.ports.push(port);
+        if run.task.ports.len() == MAX_PORTS {
+            break;
+        }
+    }
+    run.task.ports.sort_unstable();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn watch_listeners(task: std::sync::Weak<Mutex<Run>>) {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    while let Some(state) = task.upgrade() {
+        if state.lock().task.status != Status::Running {
+            break;
+        }
+        let _ = refresh_listeners(&state).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+fn command_path() -> String {
+    let inherited = std::env::var("PATH").ok();
+    #[cfg(target_os = "macos")]
+    {
+        // Finder usually supplies only /usr/bin:/bin:/usr/sbin:/sbin.
+        // Respect explicit PATH entries, then prefer rustup shims over a
+        // separate Homebrew compiler so rust-toolchain.toml is honored.
+        let mut dirs: Vec<_> =
+            std::env::split_paths(inherited.as_deref().unwrap_or("/usr/bin:/bin")).collect();
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            dirs.push(home.join(".cargo/bin"));
+            dirs.push(home.join(".local/bin/node/bin"));
+        }
+        dirs.push(PathBuf::from("/opt/homebrew/opt/rustup/bin"));
+        dirs.push(PathBuf::from("/usr/local/opt/rustup/bin"));
+        if let Ok(path) = std::env::join_paths(dirs) {
+            return ollie_agents::enrich_path(path.to_str());
+        }
+    }
+    ollie_agents::enrich_path(inherited.as_deref())
+}
+
+fn shell(root: &Path, command: &str) -> Command {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/d", "/s", "/c"])
+            .raw_arg(format!("\"{command}\""))
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd
+    };
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", command]).process_group(0);
+        cmd
+    };
+    // The desktop may have been started from a different Git repository.
+    for var in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.current_dir(root)
+        .env("PATH", command_path())
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+#[cfg(unix)]
+fn terminate_group(pid: u32) -> std::io::Result<()> {
+    use rustix::process::{getpgrp, kill_process_group, Pid, Signal};
+    let group = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .filter(|id| *id != Pid::INIT && *id != getpgrp())
+        .ok_or_else(|| std::io::Error::other("Invalid child process group"))?;
+    match kill_process_group(group, Signal::KILL) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(windows)]
+fn terminate_group(pid: u32) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let status = std::process::Command::new("taskkill.exe")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .creation_flags(0x0800_0000)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("Failed to stop workbench task"))
+    }
+}
+
+// A pipe can split a multi-byte codepoint or a color control sequence at any
+// byte. Decode incrementally without retaining unbounded lines.
+async fn capture(mut pipe: impl AsyncRead + Unpin, state: Shared) {
+    let mut buf = [0_u8; 8192];
+    let mut pending = Vec::new();
+    enum Output {
+        Text,
+        Escape,
+        Csi,
+        Osc,
+        OscEscape,
+    }
+    let mut mode = Output::Text;
+    loop {
+        let n = match pipe.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for &b in &buf[..n] {
+            // Suppress color, terminal titles, hyperlinks and their hidden
+            // targets. Preserve the human-readable text around them.
+            mode = match (mode, b) {
+                (Output::Osc, 0x1b) => Output::OscEscape,
+                (Output::OscEscape, b'\\') | (Output::Osc, 7) => Output::Text,
+                (Output::OscEscape | Output::Osc, _) => Output::Osc,
+                (_, 0x1b) => Output::Escape,
+                (Output::Escape, b'[') => Output::Csi,
+                (Output::Escape, b']') => Output::Osc,
+                (Output::Escape, _) | (Output::Csi, 0x40..=0x7e) => Output::Text,
+                (Output::Csi, _) => Output::Csi,
+                (Output::Text, _) => {
+                    if b >= 32 || matches!(b, b'\n' | b'\r' | b'\t') {
+                        pending.push(b);
+                    }
+                    Output::Text
+                }
+            };
+        }
+        let mut complete = pending.len();
+        let mut at = 0;
+        while let Err(error) = std::str::from_utf8(&pending[at..]) {
+            at += error.valid_up_to();
+            let Some(invalid) = error.error_len() else {
+                complete = at;
+                break;
+            };
+            at += invalid;
+        }
+        if complete > 0 {
+            state
+                .lock()
+                .append(&String::from_utf8_lossy(&pending[..complete]));
+            pending.drain(..complete);
+        }
+    }
+    if !pending.is_empty() {
+        state.lock().append(&String::from_utf8_lossy(&pending));
+    }
+}
+
+async fn supervise(mut child: Child, state: Shared) {
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let pipes = async {
+        tokio::join!(
+            capture(stdout, state.clone()),
+            capture(stderr, state.clone())
+        );
+    };
+    tokio::pin!(pipes);
+    let (result, drain) = tokio::select! {
+        result = child.wait() => (result, true),
+        _ = &mut pipes => (child.wait().await, false),
+    };
+    // A background grandchild may still hold an output pipe. Clean the
+    // process group and allow a short drain before presenting final status.
+    let verify = {
+        let mut run = state.lock();
+        run.task.ports.clear();
+        #[cfg(unix)]
+        if let Some(pid) = run.pid.take() {
+            if run.task.status != Status::Stopping {
+                let _ = terminate_group(pid);
+            }
+        }
+        #[cfg(windows)]
+        {
+            run.pid = None;
+        }
+        run.task.revision.as_ref().map(|_| run.task.cwd.clone())
+    };
+    if drain {
+        let _ = tokio::time::timeout(Duration::from_secs(1), pipes).await;
+    }
+    let end_revision = match verify {
+        Some(root) => revision(&root).await,
+        None => None,
+    };
+    let mut run = state.lock();
+    if run.task.revision != end_revision {
+        run.task.revision = None;
+    }
+    run.task.finished_at = Some(now_ms());
+    run.task.exit_code = result.as_ref().ok().and_then(|status| status.code());
+    run.task.status = match result {
+        _ if run.task.status == Status::Stopping => Status::Cancelled,
+        Ok(status) if status.success() => Status::Passed,
+        Ok(_) => Status::Failed,
+        Err(e) => {
+            run.append(&format!("\n{e}\n"));
+            Status::Failed
+        }
+    };
+}
+
+async fn revision(root: &Path) -> Option<String> {
+    // A blocked filter or very large tree must not leave a task stuck
+    // in Running. Unknown revisions are never certified for landing.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        ollie_workspace::git::current_workspace_tree(root),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten()
+}
+
+fn main_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() == "main" {
+        Ok(())
+    } else {
+        Err("Only the main window can access workbench tasks".into())
+    }
+}
+
+#[tauri::command]
+pub async fn start_workbench_task(
+    window: WebviewWindow,
+    engine: State<'_, Arc<OllieEngine>>,
+    runner: State<'_, TaskRunner>,
+    thread_id: Option<String>,
+    project_id: String,
+    kind: TaskKind,
+    command: String,
+) -> Result<WorkbenchTask, String> {
+    main_window(&window)?;
+    let _guard = super::WORKBENCH_LIFECYCLE.read().await;
+    let root = engine
+        .workbench_root(thread_id.as_deref(), Some(&project_id))
+        .await
+        .map_err(err_to_string)?;
+    runner
+        .start(root, project_id, thread_id, kind, command)
+        .await
+}
+
+#[tauri::command]
+pub fn list_workbench_tasks(
+    window: WebviewWindow,
+    runner: State<'_, TaskRunner>,
+    thread_id: Option<String>,
+    project_id: String,
+    include_logs: Option<bool>,
+) -> Result<Vec<WorkbenchTask>, String> {
+    main_window(&window)?;
+    Ok(runner.list(
+        &project_id,
+        thread_id.as_deref(),
+        include_logs.unwrap_or(true),
+    ))
+}
+
+#[tauri::command]
+pub fn read_workbench_log(
+    window: WebviewWindow,
+    runner: State<'_, TaskRunner>,
+    project_id: String,
+    thread_id: Option<String>,
+    task_id: String,
+) -> Result<WorkbenchTask, String> {
+    main_window(&window)?;
+    Ok(runner
+        .find(&project_id, thread_id.as_deref(), &task_id)?
+        .lock()
+        .snapshot(LOG_BYTES))
+}
+
+#[tauri::command]
+pub fn stop_workbench_task(
+    window: WebviewWindow,
+    runner: State<'_, TaskRunner>,
+    project_id: String,
+    thread_id: Option<String>,
+    task_id: String,
+) -> Result<(), String> {
+    main_window(&window)?;
+    runner
+        .find(&project_id, thread_id.as_deref(), &task_id)?
+        .lock()
+        .stop()
+}
+
+#[tauri::command]
+pub async fn workbench_revision(
+    window: WebviewWindow,
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: Option<String>,
+    project_id: String,
+) -> Result<Option<String>, String> {
+    main_window(&window)?;
+    let _guard = super::WORKBENCH_LIFECYCLE.read().await;
+    let root = engine
+        .workbench_root(thread_id.as_deref(), Some(&project_id))
+        .await
+        .map_err(err_to_string)?;
+    Ok(revision(&root).await)
+}
+
+#[tauri::command]
+pub async fn open_workbench_port(
+    window: WebviewWindow,
+    runner: State<'_, TaskRunner>,
+    project_id: String,
+    thread_id: Option<String>,
+    task_id: String,
+    port: u16,
+) -> Result<(), String> {
+    main_window(&window)?;
+    let state = runner.find(&project_id, thread_id.as_deref(), &task_id)?;
+    #[cfg(target_os = "macos")]
+    refresh_listeners(&state).await?;
+    let url = state.lock().origin(port)?;
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("/usr/bin/open");
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = Command::new("rundll32.exe");
+        cmd.arg("url.dll,FileProtocolHandler")
+            .creation_flags(0x0800_0000);
+        cmd
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut cmd = Command::new("xdg-open");
+    if cmd
+        .arg(url)
+        .status()
+        .await
+        .map_err(|e| e.to_string())?
+        .success()
+    {
+        Ok(())
+    } else {
+        Err("Failed to open local preview".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{sleep, timeout};
+
+    #[test]
+    fn preview_links_are_loopback_origins_only() {
+        for (word, expected) in [
+            (
+                "http://localhost:5173/abc?q=ignored#anchor",
+                "http://localhost:5173/",
+            ),
+            ("(https://[::1]:443/)", "https://[::1]:443/"),
+            ("127.0.0.1:9000", "http://127.0.0.1:9000/"),
+            ("0.0.0.0:80", "http://localhost:80/"),
+        ] {
+            assert_eq!(local_origin(word).unwrap().1, expected);
+        }
+        for word in [
+            "file://localhost:3000/",
+            "http://localhost:12000@evil.example:443",
+            "https://localhost.evil.example:443",
+            "localhost:0",
+            "[::1]:99999",
+            "localhost:+80",
+            "example.com:8080",
+        ] {
+            assert!(local_origin(word).is_none(), "{word}");
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_survive_byte_boundaries_and_have_distinct_preview_and_read_limits() {
+        use tokio::io::AsyncWriteExt;
+        let state = Arc::new(Mutex::new(Run {
+            task: TaskInfo {
+                task_id: "test".into(),
+                kind: TaskKind::Server,
+                command: "test".into(),
+                cwd: PathBuf::new(),
+                status: Status::Running,
+                exit_code: None,
+                started_at: 0,
+                finished_at: None,
+                truncated: false,
+                ports: vec![],
+                revision: None,
+            },
+            log: VecDeque::new(),
+            pid: None,
+            origins: BTreeMap::new(),
+        }));
+        let (mut writer, reader) = tokio::io::duplex(1);
+        let send = async move {
+            writer.write_all("\x1b[32m正常\x1b[0m\n\x1b]8;;https://localhost:9000/\x1b\\文档\x1b]8;;\x07\nhttps://localhost:5100/\n".as_bytes()).await.unwrap();
+        };
+        tokio::join!(send, capture(reader, state.clone()));
+        let mut run = state.lock();
+        assert_eq!(run.tail(LOG_BYTES), "正常\n文档\nhttps://localhost:5100/\n");
+        assert_eq!(run.origins[&5100], "https://localhost:5100/");
+        assert_eq!(run.origins.len(), 1, "partial port numbers must be ignored");
+        assert!(!run.origins.contains_key(&9000));
+        run.append(&"汉字".repeat(LIST_LOG_BYTES / 5));
+        let preview = run.snapshot(LIST_LOG_BYTES);
+        assert!(preview.info.truncated && preview.log.len() <= LIST_LOG_BYTES);
+        assert!(!run.snapshot(LOG_BYTES).info.truncated);
+        run.append(&"🙂".repeat(LOG_BYTES / 4 + 1));
+        run.append("end");
+        let long = run.snapshot(LOG_BYTES);
+        assert!(long.info.truncated && long.log.len() <= LOG_BYTES);
+        assert!(!long.log.contains('�'));
+        assert!(long.log.ends_with("🙂end"));
+    }
+
+    async fn launch(runner: &TaskRunner, dir: &Path, kind: TaskKind, cmd: &str) -> Shared {
+        let task = runner
+            .start(
+                dir.to_path_buf(),
+                "project".into(),
+                Some("thread".into()),
+                kind,
+                cmd.into(),
+            )
+            .await
+            .unwrap();
+        runner
+            .find("project", Some("thread"), &task.info.task_id)
+            .unwrap()
+    }
+
+    async fn wait(state: &Shared) -> WorkbenchTask {
+        timeout(Duration::from_secs(12), async {
+            loop {
+                if !state.lock().task.status.active() {
+                    return state.lock().snapshot(LOG_BYTES);
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("task should exit")
+    }
+
+    #[tokio::test]
+    async fn task_access_and_deletion_respect_project_and_conversation_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = TaskRunner::default();
+        let mut ids = Vec::new();
+        for (project, thread) in [
+            ("p", None),
+            ("p", Some("a")),
+            ("p", Some("b")),
+            ("other", None),
+        ] {
+            let task = runner
+                .start(
+                    dir.path().into(),
+                    project.into(),
+                    thread.map(String::from),
+                    TaskKind::Setup,
+                    "echo sample".into(),
+                )
+                .await
+                .unwrap();
+            let id = task.info.task_id;
+            let run = runner.find(project, thread, &id).unwrap();
+            assert!(wait(&run).await.log.contains("sample"));
+            ids.push(id);
+        }
+        assert!(runner.find("other", Some("a"), &ids[1]).is_err());
+        assert!(runner.find("p", Some("b"), &ids[1]).is_err());
+        assert!(runner.find("p", None, &ids[1]).is_err());
+        assert!(runner.find("p", Some("a"), &ids[0]).is_err());
+
+        runner.forget_scope(None, Some("a"));
+        assert!(runner.find("p", Some("a"), &ids[1]).is_err());
+        assert!(runner.list("p", Some("a"), true).is_empty());
+        assert!(runner.find("p", None, &ids[0]).is_ok());
+        assert!(runner.find("p", Some("b"), &ids[2]).is_ok());
+
+        runner.forget_scope(Some("p"), None);
+        assert!(runner.find("p", None, &ids[0]).is_err());
+        assert!(runner.find("p", Some("b"), &ids[2]).is_err());
+        assert!(runner.find("other", None, &ids[3]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn checks_preserve_the_index_and_do_not_certify_a_changed_tree() {
+        use ollie_workspace::run_git;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-q"]).await.unwrap();
+        std::fs::write(root.join("source.txt"), "initial").unwrap();
+        run_git(root, &["add", "source.txt"]).await.unwrap();
+        std::fs::write(root.join("source.txt"), "partial").unwrap();
+        let original = revision(root).await.expect("private tree");
+        let runner = TaskRunner::default();
+        let test = launch(
+            &runner,
+            root,
+            TaskKind::Test,
+            "echo tested && echo failure >&2 && exit 7",
+        )
+        .await;
+        let result = wait(&test).await;
+        assert_eq!(result.info.status, Status::Failed);
+        assert_eq!(result.info.exit_code, Some(7));
+        assert!(result.log.contains("tested") && result.log.contains("failure"));
+        assert_eq!(result.info.revision, Some(original));
+        let build = launch(&runner, root, TaskKind::Build, "echo newer > source.txt").await;
+        let result = wait(&build).await;
+        assert_eq!(result.info.status, Status::Passed);
+        assert!(result.info.revision.is_none());
+        assert_eq!(
+            run_git(root, &["show", ":source.txt"])
+                .await
+                .unwrap()
+                .stdout,
+            "initial"
+        );
+        assert!(runner.list("project", None, true).is_empty());
+        assert!(runner.list("other", Some("thread"), true).is_empty());
+        let history = runner.list("project", Some("thread"), false);
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|r| r.log.is_empty()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn history_preserves_active_tasks_and_shutdown_releases_all_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let runner = TaskRunner::default();
+        let server = launch(&runner, root, TaskKind::Server, "sleep 60").await;
+        let start = || {
+            runner.start(
+                root.into(),
+                "project".into(),
+                None,
+                TaskKind::Server,
+                "sleep 60".into(),
+            )
+        };
+        assert!(start().await.is_err());
+        for _ in 0..=MAX_PER_SCOPE {
+            wait(&launch(&runner, root, TaskKind::Setup, "true").await).await;
+        }
+        assert_eq!(
+            runner.list("project", Some("thread"), true).len(),
+            MAX_PER_SCOPE
+        );
+        assert!(runner.busy(Some("project"), None));
+        assert!(runner.busy(None, Some("thread")));
+        assert!(!runner.busy(None, Some("other")));
+        runner.shutdown();
+        assert_eq!(wait(&server).await.info.status, Status::Cancelled);
+        assert!(!runner.busy(Some("project"), None));
+        assert!(start().await.is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn discovers_only_this_servers_listener_and_stop_kills_its_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = TaskRunner::default();
+        let other = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let unrelated = other.local_addr().unwrap().port();
+        // The shell deliberately advertises an unrelated port. The real
+        // listener is silent and is a grandchild of Ollie.
+        let command = format!("echo http://localhost:{unrelated}/; /usr/bin/python3 -c 'import socket,time; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(); time.sleep(60)' & wait");
+        let server = launch(&runner, dir.path(), TaskKind::Server, &command).await;
+        let port = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(port) = server.lock().task.ports.first().copied() {
+                    return port;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("server should advertise its own listener");
+        assert_ne!(port, unrelated);
+        refresh_listeners(&server).await.unwrap();
+        assert!(server.lock().origin(unrelated).is_err());
+        assert_eq!(
+            server.lock().origin(port).unwrap(),
+            format!("http://127.0.0.1:{port}/")
+        );
+        server.lock().stop().unwrap();
+        assert!(server.lock().origin(port).is_err());
+        assert_eq!(wait(&server).await.info.status, Status::Cancelled);
+        timeout(Duration::from_secs(3), async {
+            while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("port must be released");
+    }
+}

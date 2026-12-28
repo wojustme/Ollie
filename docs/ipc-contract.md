@@ -124,6 +124,45 @@ For standalone direct chats (`ThreadRecord.projectId === null`):
 - `revert_thread_to_turn` skips Git snapshot restoration, rewinds turn history to `turnSeq`, bumps `historyEpoch`, clears any native session binding, and emits `thread_updated`.
 - `land_worktree` rejects with an invalid-input error (`"standalone chat does not use a Git worktree"`).
 
+### Local development workbench
+
+The main window opens the workbench with `⌘5` on macOS or `Ctrl+5` on Windows. All commands use the stored local `projectId`. Supply a matching `threadId` for the conversation workspace or omit it for the project folder. An unavailable isolated worktree requires an explicit switch to the project folder. Standalone chats and SSH projects are unsupported. Terminals and task history are scoped to the exact project and thread pair. Active terminals or tasks block deletion of the corresponding thread or project.
+
+#### Files
+
+- `list_workbench_files(projectId: string, path: string, threadId?: string | null, query?: string | null) -> Listing`
+- `read_workbench_file(projectId: string, path: string, threadId?: string | null) -> Preview`
+
+Use relative paths separated by `/` and `""` for the root listing. Paths and queries are limited to 4,096 bytes each. The browser excludes `.git`, traversal components and symbolic links. `Listing` returns `{ entries: { path, directory }[], truncated }` with up to 2,000 entries. A nonblank query searches file paths recursively, case-insensitively, skipping common dependency and build directories. Search stops at 200 matches, 2,000 directories or 30,000 entries. `Preview` returns `{ size, text, truncated }` with the file size in bytes and the first 256 KiB of UTF-8 text. Binary or invalid UTF-8 previews have `text: null`.
+
+#### Terminals
+
+- `list_terminals(projectId: string, threadId?: string | null) -> TerminalInfo[]`
+- `open_terminal(projectId: string, cols: number, rows: number, threadId?: string | null) -> TerminalInfo`
+- `read_terminal(projectId: string, id: string, cursor: number, threadId?: string | null) -> TerminalData`
+- `write_terminal(projectId: string, id: string, data: string, threadId?: string | null) -> void`
+- `resize_terminal(projectId: string, id: string, cols: number, rows: number, threadId?: string | null) -> void`
+- `close_terminal(projectId: string, id: string, threadId?: string | null) -> void`
+
+`TerminalInfo` returns `{ id, cwd, shell, exitCode }`. Up to 24 PTY tabs can remain open across view changes. Dimensions are clamped to 2–1,000 columns and 1–500 rows. `TerminalData` returns `{ data, cursor, truncated, exitCode }`. Start at byte cursor 0 and pass the returned cursor to the next read. Reads wait up to two seconds. Both directions use standard base64 with up to 64 KiB of raw bytes per call. Each terminal retains the last 1 MiB. A cursor outside this window is clamped and sets `truncated`. Reads return a non-null exit code only after the remaining output has drained.
+
+#### Checks and development servers
+
+- `start_workbench_task(projectId: string, kind: TaskKind, command: string, threadId?: string | null) -> WorkbenchTask`
+- `list_workbench_tasks(projectId: string, threadId?: string | null, includeLogs?: boolean) -> WorkbenchTask[]`
+- `read_workbench_log(projectId: string, taskId: string, threadId?: string | null) -> WorkbenchTask`
+- `stop_workbench_task(projectId: string, taskId: string, threadId?: string | null) -> void`
+- `workbench_revision(projectId: string, threadId?: string | null) -> string | null`
+- `open_workbench_port(projectId: string, taskId: string, port: number, threadId?: string | null) -> void`
+
+`TaskKind` is `test | lint | build | setup | server`. A nonblank command of up to 8,192 bytes without NUL runs with closed stdin under `/bin/sh -c` on macOS or `cmd.exe` on Windows. Terminals and tasks run as the local user independently of agent approval modes. Only one task of each kind may run per canonical directory, with eight active tasks across the app.
+
+`WorkbenchTask` returns `{ taskId, kind, command, cwd, status, exitCode, startedAt, finishedAt, log, truncated, ports, revision }`. Status is `running | stopping | passed | failed | cancelled`. Timestamps are Unix milliseconds. `finishedAt`, `exitCode` and `revision` are nullable. In-memory history is newest first, capped at 10 tasks per scope and 48 overall. Lists include the last 128 KiB of combined output by default. Set `includeLogs: false` for empty log strings or call `read_workbench_log` for up to the last 1 MiB. `truncated` flags omitted output.
+
+`workbench_revision` returns the current Git tree ID, including uncommitted changes, or null when unavailable. Completed tests, lint and builds retain a revision only if the tree matches before and after execution. Setup and server tasks have no revision. The landing dialog compares the latest check of each kind in this thread with the complete proposed merge tree (`LandingPreview.diff.headRef`). Partial selections are always unverified. Checks never block landing.
+
+Run servers in the foreground. `ports` lists up to 16 detected local ports. macOS checks the server process group's TCP listeners again before opening a port. Windows uses local addresses reported in the log. The opener accepts a listed port on a running server and constructs an HTTP(S) loopback origin.
+
 ### Search (SQLite FTS5)
 - `search_threads(query: string, limit?: number | null) -> SearchHit[]`
 

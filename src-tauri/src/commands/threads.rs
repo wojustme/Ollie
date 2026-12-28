@@ -39,14 +39,21 @@ pub async fn update_thread(
 
 #[tauri::command]
 pub async fn delete_thread(
+    terminal: State<'_, super::terminal::TerminalState>,
+    tasks: State<'_, super::tasks::TaskRunner>,
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
     keep_workspaces: bool,
 ) -> Result<(), String> {
+    let _guard = super::WORKBENCH_LIFECYCLE.write().await;
+    super::ensure_workbench_idle(&terminal, &tasks, None, Some(&thread_id))?;
     engine
         .delete_thread_checked(&thread_id, keep_workspaces)
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_string)?;
+    terminal.forget_scope(None, Some(&thread_id));
+    tasks.forget_scope(None, Some(&thread_id));
+    Ok(())
 }
 
 #[tauri::command]

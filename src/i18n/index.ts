@@ -103,6 +103,7 @@ const enUS = {
   settings: "Settings",
   // Header & Tabs
   tabChat: "Chat",
+  tabWorkbench: "Workbench",
   tabDiff: "Diff",
   tabApprovals: "Approvals",
   tabArena: "Arena",
@@ -1062,6 +1063,7 @@ const zhCN: Dictionary = {
   settings: "偏好设置",
   // Header & Tabs
   tabChat: "对话",
+  tabWorkbench: "工作台",
   tabDiff: "变更",
   tabApprovals: "审批",
   tabArena: "竞技场",

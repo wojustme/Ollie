@@ -585,11 +585,21 @@ async fn landing_preview_rejects_stale_edits_and_can_land_only_selected_files() 
     tokio::fs::write(wt.join("pending.txt"), "pending\n")
         .await
         .unwrap();
+    // A local check certifies the full merge only if the resulting tree is identical.
+    let verified_tree = ollie_workspace::git::current_workspace_tree(wt)
+        .await
+        .unwrap()
+        .unwrap();
+    let original = preview_land_worktree(repo, wt, "pick", "main")
+        .await
+        .unwrap();
+    assert_eq!(original.diff.head_ref, verified_tree);
     let target = commit_file(repo, "upstream.txt", "upstream\n", "advance").await;
     let index = run_git(wt, &["write-tree"]).await.unwrap().stdout;
     let preview = preview_land_worktree(repo, wt, "pick", "main")
         .await
         .unwrap();
+    assert_ne!(preview.diff.head_ref, verified_tree);
     assert_eq!(preview.diff.files.len(), 3);
     assert!(preview.has_uncommitted);
     assert_eq!(preview.diff.base_ref, target);
