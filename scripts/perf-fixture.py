@@ -108,7 +108,6 @@ def conversation(db, project, repo, thread, title, pinned):
         execution_mode, pinned, created_at, updated_at) VALUES (?, ?, ?, 'idle', 'codex',
         'supervised', ?, ?, ?)""", (thread, project, title, pinned, timestamp(0),
                                     timestamp(TURNS if pinned else 0)))
-    db.execute("INSERT INTO search_index VALUES (?, '', ?, ?, '')", (thread, project, title))
 
 
 def make_db(path):
@@ -139,9 +138,9 @@ def make_db(path):
                 'replay_folded', ?, ?)""", (f"turn_perf_{seq}", seq,
                 "antigravity" if seq % 2 else "codex", prompt, answer,
                 timestamp(seq - 1), timestamp(seq)))
-        db.execute("""INSERT INTO search_index SELECT t.thread_id, t.turn_id, h.project_id,
-                   h.title, t.prompt || char(10) || t.assistant_text
-                   FROM turns t JOIN threads h USING(thread_id)""")
+        # Search triggers index each title and turn as part of the source write.
+        if db.execute("SELECT COUNT(*) FROM search_index").fetchone()[0] != TURNS + 2:
+            raise RuntimeError("Missing or duplicate search documents")
         db.commit()
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",) or db.execute(
             "PRAGMA foreign_key_check").fetchone():

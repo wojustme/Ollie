@@ -1,10 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useState } from "react";
 import { isTauriRuntime } from "../ipc/commands";
-import { active, type Scope, type TaskKind, type WorkbenchTask } from "./model";
+import { active, mergeTaskLog, nextLogCursor, type Scope, type TaskKind, type TaskLog, type WorkbenchTask } from "./model";
 
 // The browser-only preview cannot launch processes or open ports.
-const demo = new Map<string, WorkbenchTask[]>();
+type DemoTask = Omit<WorkbenchTask, "logCursor"> & { log: string };
+const demo = new Map<string, DemoTask[]>();
 let counter = 0;
 function preview(scope: Scope) {
   const key = JSON.stringify([scope.projectId, scope.threadId]);
@@ -12,13 +13,50 @@ function preview(scope: Scope) {
   return demo.get(key)!;
 }
 
-export function listTasks(scope: Scope, includeLogs: boolean): Promise<WorkbenchTask[]> {
-  if (isTauriRuntime()) return invoke("list_workbench_tasks", { ...scope, includeLogs });
-  return Promise.resolve(preview(scope).map((task) => ({ ...task, log: includeLogs ? task.log : "" })));
+function metadata({ log, ...task }: DemoTask): WorkbenchTask {
+  return { ...task, logCursor: new TextEncoder().encode(log).length };
 }
 
-export function readLog(scope: Scope, task: WorkbenchTask): Promise<WorkbenchTask> {
-  return isTauriRuntime() ? invoke("read_workbench_log", { ...scope, taskId: task.taskId }) : Promise.resolve(task);
+export function listTasks(scope: Scope): Promise<WorkbenchTask[]> {
+  if (isTauriRuntime()) return invoke("list_workbench_tasks", { ...scope });
+  return Promise.resolve(preview(scope).map(metadata));
+}
+
+async function readLog(scope: Scope, taskId: string, cursor: number | null): Promise<TaskLog> {
+  if (isTauriRuntime()) return invoke("read_workbench_log", { ...scope, taskId, cursor });
+  const task = preview(scope).find((item) => item.taskId === taskId);
+  if (!task) throw new Error("Unknown preview task");
+  const bytes = new TextEncoder().encode(task.log);
+  const start = cursor ?? 0;
+  return { taskId, start, cursor: bytes.length, log: new TextDecoder().decode(bytes.subarray(start)) };
+}
+
+// Mounted only for the selected task and keyed by its ID. While a read is
+// pending, newer metadata advances the target without restarting that read.
+export function useTaskLog({ projectId, threadId }: Scope, task: WorkbenchTask) {
+  const { taskId } = task;
+  const [current, setCurrent] = useState<TaskLog>({ taskId, start: 0, cursor: 0, log: "" });
+  const [mode, setMode] = useState<"tail" | "expanding" | "expanded">("tail");
+  const [error, setError] = useState("");
+  const cursor = nextLogCursor(task, current, mode === "expanding");
+  useEffect(() => {
+    if (cursor === undefined || error) return;
+    let live = true;
+    void readLog({ projectId, threadId }, taskId, cursor).then((chunk) => {
+      if (!live || chunk.taskId !== taskId) return;
+      if (cursor === null) {
+        setCurrent(chunk);
+        setMode("expanded");
+      } else {
+        setCurrent((prev) => mergeTaskLog(prev, chunk));
+      }
+    }).catch((err) => { if (live) setError(String(err)); });
+    return () => { live = false; };
+  }, [projectId, threadId, taskId, cursor, error]);
+  return {
+    current, reading: cursor !== undefined, expanded: mode === "expanded", error,
+    loadMore: () => setMode("expanding"), retry: () => setError(""),
+  };
 }
 
 export function revision(scope: Scope): Promise<string | null> {
@@ -38,9 +76,9 @@ export async function startTask(scope: Scope, kind: TaskKind, command: string, c
   try {
     if (isTauriRuntime()) return await invoke<WorkbenchTask>("start_workbench_task", { ...scope, kind, command });
     const tasks = preview(scope);
-    const task: WorkbenchTask = {
+    const task: DemoTask = {
       taskId: "example-" + ++counter, kind, command, cwd, status: "running", exitCode: null,
-      startedAt: Date.now(), finishedAt: null, log: "[Preview]\n", truncated: false, ports: [], revision: "WORKTREE", stale: false,
+      startedAt: Date.now(), finishedAt: null, log: "[Preview]\n", ports: [], revision: "WORKTREE", stale: false,
     };
     tasks.unshift(task);
     setTimeout(() => {
@@ -56,7 +94,7 @@ export async function startTask(scope: Scope, kind: TaskKind, command: string, c
       }
       refresh();
     }, 1250);
-    return task;
+    return metadata(task);
   } finally {
     refresh();
   }
@@ -78,7 +116,7 @@ export async function stopTask(scope: Scope, taskId: string) {
 
 // Subscribe only while a panel is mounted. Poll active jobs serially, and
 // fence off old responses when a user refreshes, switches tools or navigates.
-export function useTasks({ projectId, threadId }: Scope, includeLogs: boolean) {
+export function useTasks({ projectId, threadId }: Scope, watchOutput: boolean) {
   const [tasks, setTasks] = useState<WorkbenchTask[]>([]);
   const [error, setError] = useState("");
   const [loaded, setLoaded] = useState(false);
@@ -89,11 +127,11 @@ export function useTasks({ projectId, threadId }: Scope, includeLogs: boolean) {
     let timer: number | undefined;
     async function load() {
       try {
-        const data = await listTasks({ projectId, threadId }, includeLogs);
+        const data = await listTasks({ projectId, threadId });
         if (!live) return;
         setError("");
         setTasks(data);
-        if (data.some(active)) timer = window.setTimeout(load, includeLogs ? 750 : 1800);
+        if (data.some(active)) timer = window.setTimeout(load, watchOutput ? 750 : 1800);
       } catch (err) {
         if (live) setError(String(err));
       } finally {
@@ -109,7 +147,7 @@ export function useTasks({ projectId, threadId }: Scope, includeLogs: boolean) {
       updated.removeEventListener("change", reload);
       window.removeEventListener("focus", reload);
     };
-  }, [projectId, threadId, includeLogs, nonce, reload]);
+  }, [projectId, threadId, watchOutput, nonce, reload]);
   return {
     tasks: tasks.filter((task) => !task.stale),
     staleTasks: tasks.filter((task) => task.stale && active(task)),

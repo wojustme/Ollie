@@ -113,8 +113,9 @@
 .wb-failures button { display: block; font-size: 11px; background: transparent; cursor: pointer; color: inherit; border: none; padding: 4px; text-align: left; overflow-wrap: anywhere; }
 .wb-output-bar {
   border-block: 1px solid var(--border-subtle); background: var(--bg-surface); padding-block: 7px;
+  flex-wrap: wrap;
 }
-.wb-filter { padding: 0 8px; height: 27px; max-width: 270px; flex: 1; background: var(--bg-elevated); border: 1px solid var(--border-default); border-radius: 7px; }
+.wb-filter { padding: 0 8px; height: 27px; max-width: 270px; flex: 1 0 96px; background: var(--bg-elevated); border: 1px solid var(--border-default); border-radius: 7px; }
 .wb-filter:focus-within { border-color: var(--accent); }
 .wb-filter input { font: inherit; color: var(--ink-primary); background: transparent; border: 0; min-width: 0; flex: 1; outline: none; }
 .wb-log-note { padding-block: 6px; color: var(--status-warn); font-size: 11px; }

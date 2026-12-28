@@ -370,6 +370,67 @@ const SCHEMA_V9_SQL: &str = r#"
 CREATE INDEX idx_turns_unfinished ON turns(thread_id) WHERE status IN ('running','pending');
 "#;
 
+// Each title and turn owns one stable document id. FTS5 is an external-content
+// index so its updates and cascading deletes use rowids, and substring searches
+// read the same searchable text without loading tool calls or private reasoning.
+const SCHEMA_V10_SQL: &str = r#"
+DROP TABLE search_index;
+CREATE TABLE search_documents (
+    id INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    turn_id TEXT UNIQUE REFERENCES turns(turn_id) ON DELETE CASCADE,
+    body TEXT NOT NULL
+);
+CREATE INDEX idx_search_documents_thread ON search_documents(thread_id);
+CREATE UNIQUE INDEX idx_search_title ON search_documents(thread_id) WHERE turn_id IS NULL;
+
+-- Derive the same text for upgrades, forks, ordinary turns and steering updates.
+CREATE VIEW search_turns AS
+SELECT thread_id, turn_id, prompt || char(10) ||
+    COALESCE((SELECT group_concat(value, char(10)) FROM json_each(
+        CASE WHEN json_valid(steering_notes_json) THEN steering_notes_json ELSE '[]' END
+    )) || char(10), '') || assistant_text AS body
+FROM turns;
+INSERT INTO search_documents(thread_id, body) SELECT thread_id, title FROM threads;
+INSERT INTO search_documents(thread_id, turn_id, body)
+    SELECT thread_id, turn_id, body FROM search_turns;
+
+CREATE VIRTUAL TABLE search_index USING fts5(
+    body, content='search_documents', content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+INSERT INTO search_index(search_index) VALUES('rebuild');
+
+CREATE TRIGGER search_document_insert AFTER INSERT ON search_documents BEGIN
+    INSERT INTO search_index(rowid, body) VALUES (NEW.id, NEW.body);
+END;
+CREATE TRIGGER search_document_delete AFTER DELETE ON search_documents BEGIN
+    INSERT INTO search_index(search_index, rowid, body) VALUES ('delete', OLD.id, OLD.body);
+END;
+CREATE TRIGGER search_document_update AFTER UPDATE OF body ON search_documents BEGIN
+    INSERT INTO search_index(search_index, rowid, body) VALUES ('delete', OLD.id, OLD.body);
+    INSERT INTO search_index(rowid, body) VALUES (NEW.id, NEW.body);
+END;
+
+CREATE TRIGGER search_thread_insert AFTER INSERT ON threads BEGIN
+    INSERT INTO search_documents(thread_id, body) VALUES (NEW.thread_id, NEW.title);
+END;
+CREATE TRIGGER search_thread_rename AFTER UPDATE OF title ON threads
+WHEN OLD.title <> NEW.title BEGIN
+    UPDATE search_documents SET body=NEW.title WHERE thread_id=NEW.thread_id AND turn_id IS NULL;
+END;
+CREATE TRIGGER search_turn_insert AFTER INSERT ON turns BEGIN
+    INSERT INTO search_documents(thread_id, turn_id, body)
+        SELECT thread_id, turn_id, body FROM search_turns WHERE turn_id=NEW.turn_id;
+END;
+CREATE TRIGGER search_turn_update AFTER UPDATE OF prompt, steering_notes_json, assistant_text ON turns
+WHEN OLD.prompt <> NEW.prompt OR OLD.steering_notes_json <> NEW.steering_notes_json
+     OR OLD.assistant_text <> NEW.assistant_text BEGIN
+    UPDATE search_documents SET body=(SELECT body FROM search_turns WHERE turn_id=NEW.turn_id)
+    WHERE turn_id=NEW.turn_id;
+END;
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -393,6 +454,7 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         (7, "ssh_project_and_pending_turn", SCHEMA_V7_SQL, false),
         (8, "thread_computer_scope", SCHEMA_V8_SQL, false),
         (9, "unfinished_turns", SCHEMA_V9_SQL, false),
+        (10, "search_documents", SCHEMA_V10_SQL, false),
     ];
 
     for &(version, name, sql, disable_foreign_keys) in migrations {
@@ -745,4 +807,50 @@ fn v5_to_v6_backfills_session_binding_override_flags() {
     assert_eq!(flags("t_override"), (1, 1, 1));
     assert_eq!(flags("t_default"), (0, 0, 0));
     assert_eq!(flags("t_partial"), (1, 0, 1));
+}
+
+#[test]
+fn v10_rebuilds_duplicate_and_stale_search_entries_from_v9_threads_and_turns() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("old.db");
+    let db = Connection::open(&path).unwrap();
+    apply_pragmas(&db).unwrap();
+    for schema in [
+        SCHEMA_V1_SQL,
+        SCHEMA_V2_SQL,
+        SCHEMA_V3_SQL,
+        SCHEMA_V4_SQL,
+        SCHEMA_V5_SQL,
+        SCHEMA_V6_SQL,
+        SCHEMA_V7_SQL,
+        SCHEMA_V8_SQL,
+        SCHEMA_V9_SQL,
+    ] {
+        db.execute_batch(schema).unwrap();
+    }
+    db.execute_batch(r#"
+        CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+        INSERT INTO schema_migrations VALUES (1,'initial_schema','now'),(2,'v2','now'),(3,'v3','now'),
+            (4,'v4','now'),(5,'v5','now'),(6,'v6','now'),(7,'v7','now'),(8,'v8','now'),(9,'v9','now');
+        INSERT INTO threads(thread_id,title,status,active_agent_id,execution_mode,created_at,updated_at)
+            VALUES ('t','Neptune','idle','codex','plan','now','now');
+        INSERT INTO turns(turn_id,thread_id,seq,agent_id,execution_mode,prompt,steering_notes_json,
+                          assistant_text,status,context_mode,started_at)
+            VALUES ('u','t',1,'codex','plan','question','["actualnote"]','answer','completed','replay_folded','now');
+        INSERT INTO search_index VALUES ('t','','','Neptune',''),('t','u','','Neptune','obsolete');
+    "#).unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let store = crate::OllieStore::open(&path).unwrap();
+        let hits = store.search_threads("Neptune", 24).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].turn_id, None);
+        assert!(store.search_threads("obsolete", 24).unwrap().is_empty());
+        for term in ["question", "actualnote", "answer"] {
+            let hits = store.search_threads(term, 24).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].turn_id.as_deref(), Some("u"));
+        }
+    }
 }

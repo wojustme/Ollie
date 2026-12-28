@@ -23,6 +23,64 @@ pub struct SnapshotRecord {
 }
 
 impl OllieStore {
+    /// Include completed, cancelled and failed turns in cost coverage, including
+    /// reviews. Only the active writer's bound session can estimate its context.
+    /// Read both from one snapshot without fetching paged turn bodies.
+    pub fn thread_usage(&self, thread_id: &str) -> OllieResult<ollie_core::ThreadUsage> {
+        let conn = self.read_conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "WITH costs AS (
+                    SELECT CASE WHEN json_valid(usage_json)
+                                THEN json_extract(usage_json, '$.totalCostUsd') END AS usd
+                    FROM turns WHERE thread_id=?1 AND status NOT IN ('running','pending')
+                 )
+                 SELECT c.finished,c.priced,c.total,w.model_id,w.usage_json
+                 FROM threads h
+                 CROSS JOIN (
+                    SELECT count(*) AS finished,count(usd) AS priced,sum(usd) AS total FROM costs
+                 ) c
+                 LEFT JOIN projects p ON p.project_id=h.project_id
+                 LEFT JOIN session_bindings b
+                    ON b.thread_id=h.thread_id AND b.epoch=h.history_epoch
+                    AND b.agent_id=h.active_agent_id AND b.agent_id=h.native_session_agent_id
+                    AND b.session_id=h.native_session_id AND b.instructions IS p.system_prompt
+                 LEFT JOIN turns w
+                    ON w.turn_id=b.turn_id AND w.thread_id=h.thread_id AND w.agent_id=b.agent_id
+                    AND w.status='completed' AND w.review_of_seq IS NULL
+                    AND (w.model_id=h.active_model_id OR
+                         (h.active_model_id IS NULL AND b.has_model_override=0))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM turns later WHERE later.thread_id=h.thread_id
+                        AND later.seq>w.seq AND later.review_of_seq IS NULL
+                        AND later.status NOT IN ('running','pending')
+                    )
+                 WHERE h.thread_id=?1",
+            )
+            .map_err(storage_err)?;
+        stmt.query_row([thread_id], |row| {
+            let model_id = row.get(3)?;
+            let raw: Option<String> = row.get(4)?;
+            let context = raw
+                .and_then(|s| serde_json::from_str::<TokenUsage>(&s).ok())
+                .filter(|u| u.input_tokens > 0 || u.cache_read_tokens > 0)
+                .map(|u| ollie_core::WriterContextUsage {
+                    model_id,
+                    input_tokens: u.input_tokens,
+                    cache_read_tokens: u.cache_read_tokens,
+                });
+            Ok(ollie_core::ThreadUsage {
+                finished_turns: row.get(0)?,
+                priced_turns: row.get(1)?,
+                total_cost_usd: row.get(2)?,
+                context,
+            })
+        })
+        .optional()
+        .map_err(storage_err)?
+        .ok_or_else(|| OllieError::NotFound(format!("thread {thread_id}")))
+    }
+
     /// Page the desktop actions retained with their original turns. Project
     /// only metadata, never the typed text, tool output, or screenshots.
     pub fn computer_activity(

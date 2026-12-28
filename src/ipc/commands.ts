@@ -1,8 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
-import { previewBackend } from "./preview";
-import { attachmentName, type AttachmentSource } from "./attachmentBatch";
+import { attachmentName, type AttachmentSource } from "./attachmentBatch.ts";
 import type {
   AgentDoctorItem,
   AppSettings,
@@ -36,17 +35,28 @@ import type {
   QuestionRequest,
   RefreshAgentModelsResponse,
   RemoteDirs,
+  SearchFilters,
   SearchHit,
   SendMessageInput,
   SshBinding,
   SshProbe,
   ThreadComputerScope,
   ThreadRecord,
+  ThreadUsage,
   TurnRecord,
   UpdateProjectInput,
   UpdateThreadInput,
   WorktreeDiffResponse,
 } from "./types";
+
+// Desktop windows must never initialize sample data. The browser shares one
+// module and can dispatch subsequent commands without another import round trip.
+type PreviewBackend = typeof import("./preview").previewBackend;
+let preview: PreviewBackend | undefined;
+async function withPreview<T>(run: (api: PreviewBackend) => T) {
+  preview ??= (await import("./preview.ts")).previewBackend;
+  return run(preview);
+}
 
 export function isTauriRuntime(): boolean {
   return (
@@ -59,7 +69,7 @@ export async function subscribeEngineEvents(
   handler: (event: EngineEvent) => void
 ): Promise<() => void> {
   if (!isTauriRuntime()) {
-    return previewBackend.subscribe(handler);
+    return withPreview((api) => api.subscribe(handler));
   }
   const unlisten = await listen<EngineEvent>("ollie://event", (ev) => {
     handler(ev.payload);
@@ -69,19 +79,19 @@ export async function subscribeEngineEvents(
 
 // Bootstrap & Settings
 export async function bootstrapState(): Promise<BootstrapState> {
-  if (!isTauriRuntime()) return previewBackend.bootstrapState();
+  if (!isTauriRuntime()) return withPreview((api) => api.bootstrapState());
   return invoke<BootstrapState>("bootstrap_state");
 }
 
 export async function updateSettings(settings: AppSettings): Promise<AppSettings> {
-  if (!isTauriRuntime()) return previewBackend.updateSettings(settings);
+  if (!isTauriRuntime()) return withPreview((api) => api.updateSettings(settings));
   return invoke<AppSettings>("update_settings", { settings });
 }
 
 export async function setKeepAwakeMode(
   mode: KeepAwakeMode
 ): Promise<{ active: boolean; mode: KeepAwakeMode }> {
-  if (!isTauriRuntime()) return previewBackend.setKeepAwakeMode(mode);
+  if (!isTauriRuntime()) return withPreview((api) => api.setKeepAwakeMode(mode));
   return invoke<{ active: boolean; mode: KeepAwakeMode }>("set_keep_awake_mode", {
     mode,
   });
@@ -89,32 +99,32 @@ export async function setKeepAwakeMode(
 
 // Remote SSH workspaces
 export async function listSshHosts(): Promise<string[]> {
-  if (!isTauriRuntime()) return previewBackend.listSshHosts();
+  if (!isTauriRuntime()) return withPreview((api) => api.listSshHosts());
   return invoke<string[]>("list_ssh_hosts");
 }
 
 export async function connectSsh(input: ConnectSshInput): Promise<SshProbe> {
-  if (!isTauriRuntime()) return previewBackend.connectSsh(input);
+  if (!isTauriRuntime()) return withPreview((api) => api.connectSsh(input));
   return invoke<SshProbe>("connect_ssh", { ...input });
 }
 
 export async function listRemoteDirs(ssh: SshBinding, path: string): Promise<RemoteDirs> {
-  if (!isTauriRuntime()) return previewBackend.listRemoteDirs(ssh, path);
+  if (!isTauriRuntime()) return withPreview((api) => api.listRemoteDirs(ssh, path));
   return invoke<RemoteDirs>("list_remote_dirs", { ssh, path });
 }
 
 export async function sshStatus(ssh: SshBinding): Promise<boolean> {
-  if (!isTauriRuntime()) return previewBackend.sshStatus(ssh);
+  if (!isTauriRuntime()) return withPreview((api) => api.sshStatus(ssh));
   return invoke<boolean>("ssh_status", { ssh });
 }
 
 export async function sshAgents(ssh: SshBinding): Promise<AgentDoctorItem[]> {
-  if (!isTauriRuntime()) return previewBackend.sshAgents(ssh);
+  if (!isTauriRuntime()) return withPreview((api) => api.sshAgents(ssh));
   return invoke<AgentDoctorItem[]>("ssh_agents", { ssh });
 }
 
 export async function disconnectSsh(ssh: SshBinding): Promise<void> {
-  if (!isTauriRuntime()) return previewBackend.disconnectSsh(ssh);
+  if (!isTauriRuntime()) return withPreview((api) => api.disconnectSsh(ssh));
   return invoke<void>("disconnect_ssh", { ssh });
 }
 
@@ -122,21 +132,21 @@ export async function disconnectSsh(ssh: SshBinding): Promise<void> {
 export async function createProject(
   input: CreateProjectInput
 ): Promise<ProjectRecord> {
-  if (!isTauriRuntime()) return previewBackend.createProject(input);
+  if (!isTauriRuntime()) return withPreview((api) => api.createProject(input));
   return invoke<ProjectRecord>("create_project", { input });
 }
 
 export async function updateProject(
   input: UpdateProjectInput
 ): Promise<ProjectRecord> {
-  if (!isTauriRuntime()) return previewBackend.updateProject(input);
+  if (!isTauriRuntime()) return withPreview((api) => api.updateProject(input));
   return invoke<ProjectRecord>("update_project", { input });
 }
 
 export async function previewDeletion(
   target: { projectId: string } | { threadId: string },
 ): Promise<DeletionEntry[]> {
-  if (!isTauriRuntime()) return previewBackend.previewDeletion(target);
+  if (!isTauriRuntime()) return withPreview((api) => api.previewDeletion(target));
   return invoke<DeletionEntry[]>("preview_deletion", target);
 }
 
@@ -145,7 +155,7 @@ export async function deleteProject(
   keepWorkspaces: boolean,
   expectedThreadIds: string[],
 ): Promise<void> {
-  if (!isTauriRuntime()) return previewBackend.deleteProject(projectId, expectedThreadIds);
+  if (!isTauriRuntime()) return withPreview((api) => api.deleteProject(projectId, expectedThreadIds));
   return invoke<void>("delete_project", { projectId, keepWorkspaces, expectedThreadIds });
 }
 
@@ -154,19 +164,19 @@ export async function createThread(
   input: CreateThreadInput,
   computerScope?: ThreadComputerScope
 ): Promise<ThreadRecord> {
-  if (!isTauriRuntime()) return previewBackend.createThread(input, computerScope);
+  if (!isTauriRuntime()) return withPreview((api) => api.createThread(input, computerScope));
   return invoke<ThreadRecord>("create_thread", { input, computerScope: computerScope ?? null });
 }
 
 export async function updateThread(
   input: UpdateThreadInput
 ): Promise<ThreadRecord> {
-  if (!isTauriRuntime()) return previewBackend.updateThread(input);
+  if (!isTauriRuntime()) return withPreview((api) => api.updateThread(input));
   return invoke<ThreadRecord>("update_thread", { input });
 }
 
 export async function deleteThread(threadId: string, keepWorkspaces: boolean): Promise<void> {
-  if (!isTauriRuntime()) return previewBackend.deleteThread(threadId);
+  if (!isTauriRuntime()) return withPreview((api) => api.deleteThread(threadId));
   return invoke<void>("delete_thread", { threadId, keepWorkspaces });
 }
 
@@ -174,7 +184,7 @@ export async function forkThread(
   threadId: string,
   throughSeq?: number | null
 ): Promise<ThreadRecord> {
-  if (!isTauriRuntime()) return previewBackend.forkThread(threadId, throughSeq);
+  if (!isTauriRuntime()) return withPreview((api) => api.forkThread(threadId, throughSeq));
   return invoke<ThreadRecord>("fork_thread", {
     threadId,
     throughSeq: throughSeq ?? null,
@@ -182,7 +192,7 @@ export async function forkThread(
 }
 
 export async function listTurns(threadId: string): Promise<TurnRecord[]> {
-  if (!isTauriRuntime()) return previewBackend.listTurns(threadId);
+  if (!isTauriRuntime()) return withPreview((api) => api.listTurns(threadId));
   return invoke<TurnRecord[]>("list_turns", { threadId });
 }
 
@@ -191,38 +201,43 @@ export async function listTurnsPage(
   beforeSeq: number | null,
   limit: number
 ): Promise<TurnRecord[]> {
-  if (!isTauriRuntime()) return previewBackend.listTurnsPage(threadId, beforeSeq, limit);
+  if (!isTauriRuntime()) return withPreview((api) => api.listTurnsPage(threadId, beforeSeq, limit));
   return invoke<TurnRecord[]>("list_turns_page", { threadId, beforeSeq, limit });
 }
 
+export async function threadUsage(threadId: string): Promise<ThreadUsage> {
+  if (!isTauriRuntime()) return withPreview((api) => api.threadUsage(threadId));
+  return invoke<ThreadUsage>("thread_usage", { threadId });
+}
+
 export async function sendMessage(input: SendMessageInput): Promise<TurnRecord> {
-  if (!isTauriRuntime()) return previewBackend.sendMessage(input);
+  if (!isTauriRuntime()) return withPreview((api) => api.sendMessage(input));
   return invoke<TurnRecord>("send_message", { input });
 }
 
 export async function reviewTurn(threadId: string, turnSeq: number): Promise<TurnRecord> {
-  if (!isTauriRuntime()) return previewBackend.reviewTurn(threadId, turnSeq);
+  if (!isTauriRuntime()) return withPreview((api) => api.reviewTurn(threadId, turnSeq));
   return invoke<TurnRecord>("review_turn", { threadId, turnSeq });
 }
 
 export async function steerTurn(threadId: string, note: string): Promise<void> {
-  if (!isTauriRuntime()) return previewBackend.steerTurn(threadId, note);
+  if (!isTauriRuntime()) return withPreview((api) => api.steerTurn(threadId, note));
   return invoke<void>("steer_turn", { threadId, note });
 }
 
 export async function cancelTurn(threadId: string): Promise<void> {
-  if (!isTauriRuntime()) return previewBackend.cancelTurn(threadId);
+  if (!isTauriRuntime()) return withPreview((api) => api.cancelTurn(threadId));
   return invoke<void>("cancel_turn", { threadId });
 }
 
 export async function stageAttachment(source: AttachmentSource): Promise<AttachmentRef> {
   if (typeof source === "string") {
-    if (!isTauriRuntime()) return previewBackend.stageAttachment(source);
+    if (!isTauriRuntime()) return withPreview((api) => api.stageAttachment(source));
     return invoke<AttachmentRef>("stage_attachment", { sourcePath: source });
   }
   const name = attachmentName(source);
   if (!isTauriRuntime()) {
-    const file = await previewBackend.stageAttachment(name);
+    const file = await withPreview((api) => api.stageAttachment(name));
     return { ...file, sizeBytes: source.size, mimeType: source.type || file.mimeType };
   }
   return invoke<AttachmentRef>("stage_attachment_bytes", new Uint8Array(await source.arrayBuffer()), {
@@ -232,7 +247,7 @@ export async function stageAttachment(source: AttachmentSource): Promise<Attachm
 
 export async function readAttachmentDataUrl(path: string): Promise<string | null> {
   if (!isTauriRuntime()) {
-    return previewBackend.readAttachmentDataUrl(path);
+    return withPreview((api) => api.readAttachmentDataUrl(path));
   }
   try {
     return await invoke<string>("read_attachment_data_url", { path });
@@ -248,7 +263,7 @@ export async function resolveApproval(
   reason?: string | null
 ): Promise<ApprovalRequest> {
   if (!isTauriRuntime()) {
-    return previewBackend.resolveApproval(approvalId, decision, reason);
+    return withPreview((api) => api.resolveApproval(approvalId, decision, reason));
   }
   return invoke<ApprovalRequest>("resolve_approval", {
     approvalId,
@@ -261,13 +276,13 @@ export async function answerQuestion(
   questionId: string,
   answer: string
 ): Promise<QuestionRequest> {
-  if (!isTauriRuntime()) return previewBackend.answerQuestion(questionId, answer);
+  if (!isTauriRuntime()) return withPreview((api) => api.answerQuestion(questionId, answer));
   return invoke<QuestionRequest>("answer_question", { questionId, answer });
 }
 
 // Git Worktree & Snapshots
 export async function listSnapshotSeqs(threadId: string): Promise<number[]> {
-  if (!isTauriRuntime()) return previewBackend.listSnapshotSeqs(threadId);
+  if (!isTauriRuntime()) return withPreview((api) => api.listSnapshotSeqs(threadId));
   return invoke<number[]>("list_snapshot_seqs", { threadId });
 }
 
@@ -275,7 +290,7 @@ export async function getThreadDiff(
   threadId: string,
   turnSeq?: number | null
 ): Promise<WorktreeDiffResponse> {
-  if (!isTauriRuntime()) return previewBackend.getThreadDiff(threadId, turnSeq);
+  if (!isTauriRuntime()) return withPreview((api) => api.getThreadDiff(threadId, turnSeq));
   return invoke<WorktreeDiffResponse>("get_thread_diff", {
     threadId,
     turnSeq: turnSeq ?? null,
@@ -286,7 +301,7 @@ export async function getThreadDiffCount(
   threadId: string,
   afterTurnSeq: number | null
 ): Promise<number> {
-  if (!isTauriRuntime()) return (await previewBackend.getThreadDiff(threadId)).files.length;
+  if (!isTauriRuntime()) return (await withPreview((api) => api.getThreadDiff(threadId))).files.length;
   return invoke<number>("get_thread_diff_count", { threadId, afterTurnSeq });
 }
 
@@ -297,7 +312,7 @@ export async function getThreadDiffSummary(
   options?: { includeStats?: boolean; headRef?: string | null }
 ): Promise<WorktreeDiffResponse> {
   if (!isTauriRuntime()) {
-    const diff = await previewBackend.getThreadDiff(threadId, turnSeq);
+    const diff = await withPreview((api) => api.getThreadDiff(threadId, turnSeq));
     const preview = previewPath === undefined ? null
       : diff.files.find(f => f.path === previewPath) ?? diff.files[0];
     const includeStats = options?.includeStats !== false;
@@ -332,7 +347,7 @@ export async function getThreadFileDiff(
   omitRawDiff = false
 ): Promise<WorktreeDiffResponse> {
   if (!isTauriRuntime()) {
-    const diff = await previewBackend.getThreadDiff(threadId, turnSeq);
+    const diff = await withPreview((api) => api.getThreadDiff(threadId, turnSeq));
     return { ...diff, rawDiff: omitRawDiff ? "" : diff.rawDiff, files: diff.files.filter((f) => f.path === path) };
   }
   return invoke<WorktreeDiffResponse>("get_thread_file_diff", {
@@ -344,7 +359,7 @@ export async function revertThreadToTurn(
   threadId: string,
   turnSeq: number
 ): Promise<ThreadRecord> {
-  if (!isTauriRuntime()) return previewBackend.revertThreadToTurn(threadId, turnSeq);
+  if (!isTauriRuntime()) return withPreview((api) => api.revertThreadToTurn(threadId, turnSeq));
   return invoke<ThreadRecord>("revert_thread_to_turn", { threadId, turnSeq });
 }
 
@@ -353,7 +368,7 @@ export async function previewLandWorktree(
   targetBranch: string
 ): Promise<LandingPreview> {
   if (!isTauriRuntime()) {
-    const diff = await previewBackend.getThreadDiff(threadId, null);
+    const diff = await withPreview((api) => api.getThreadDiff(threadId, null));
     return { targetBranch, revision: diff.headRef, hasUncommitted: true, preserveSource: false, diff };
   }
   return invoke<LandingPreview>("preview_land_worktree", { threadId, targetBranch });
@@ -372,7 +387,7 @@ export async function landWorktree(
   request: LandingRequest
 ): Promise<LandWorktreeResult> {
   if (!isTauriRuntime()) {
-    const result = await previewBackend.landWorktree(threadId, request.targetBranch, request.commitMessage);
+    const result = await withPreview((api) => api.landWorktree(threadId, request.targetBranch, request.commitMessage));
     return { ...result, filesChanged: request.selectedPaths.length };
   }
   return invoke<LandWorktreeResult>("land_worktree", { threadId, request });
@@ -385,7 +400,7 @@ export async function listWorkspaceFiles(params: {
   limit?: number;
 }): Promise<string[]> {
   if (!isTauriRuntime()) {
-    return previewBackend.listWorkspaceFiles(params);
+    return withPreview((api) => api.listWorkspaceFiles(params));
   }
   return invoke<string[]>("list_workspace_files", {
     threadId: params.threadId ?? null,
@@ -398,15 +413,16 @@ export async function listWorkspaceFiles(params: {
 // Search
 export async function searchThreads(
   query: string,
-  limit?: number | null
+  limit?: number | null,
+  filters: SearchFilters = {},
 ): Promise<SearchHit[]> {
-  if (!isTauriRuntime()) return previewBackend.searchThreads(query, limit ?? 20);
-  return invoke<SearchHit[]>("search_threads", { query, limit: limit ?? 20 });
+  if (!isTauriRuntime()) return withPreview((api) => api.searchThreads(query, limit ?? 20, filters));
+  return invoke<SearchHit[]>("search_threads", { query, limit: limit ?? 20, ...filters });
 }
 
 // Agents & Doctor
 export async function runAgentDoctor(): Promise<AgentDoctorItem[]> {
-  if (!isTauriRuntime()) return previewBackend.runAgentDoctor();
+  if (!isTauriRuntime()) return withPreview((api) => api.runAgentDoctor());
   return invoke<AgentDoctorItem[]>("run_agent_doctor");
 }
 
@@ -414,7 +430,7 @@ export async function refreshAgentModels(
   agentId: string,
   force = false
 ): Promise<RefreshAgentModelsResponse> {
-  if (!isTauriRuntime()) return previewBackend.refreshAgentModels(agentId, force);
+  if (!isTauriRuntime()) return withPreview((api) => api.refreshAgentModels(agentId, force));
   return invoke<RefreshAgentModelsResponse>("refresh_agent_models", {
     agentId,
     force,
@@ -424,85 +440,85 @@ export async function refreshAgentModels(
 export async function upsertCustomAgent(
   config: CustomAgentConfig
 ): Promise<CustomAgentConfig> {
-  if (!isTauriRuntime()) return previewBackend.upsertCustomAgent(config);
+  if (!isTauriRuntime()) return withPreview((api) => api.upsertCustomAgent(config));
   return invoke<CustomAgentConfig>("upsert_custom_agent", { config });
 }
 
 export async function deleteCustomAgent(agentId: string): Promise<void> {
-  if (!isTauriRuntime()) return previewBackend.deleteCustomAgent(agentId);
+  if (!isTauriRuntime()) return withPreview((api) => api.deleteCustomAgent(agentId));
   return invoke<void>("delete_custom_agent", { agentId });
 }
 
 // Browser-Use & MCP Doctor
 export async function probeBrowserDoctor(): Promise<BrowserDoctorStatus> {
-  if (!isTauriRuntime()) return previewBackend.probeBrowserDoctor();
+  if (!isTauriRuntime()) return withPreview((api) => api.probeBrowserDoctor());
   return invoke<BrowserDoctorStatus>("probe_browser_doctor");
 }
 
 export async function connectCurrentChrome(): Promise<CurrentChromeStatus> {
-  if (!isTauriRuntime()) return previewBackend.connectCurrentChrome();
+  if (!isTauriRuntime()) return withPreview((api) => api.connectCurrentChrome());
   return invoke<CurrentChromeStatus>("connect_current_chrome");
 }
 
 export async function currentChromeStatus(): Promise<CurrentChromeStatus> {
-  if (!isTauriRuntime()) return previewBackend.currentChromeStatus();
+  if (!isTauriRuntime()) return withPreview((api) => api.currentChromeStatus());
   return invoke<CurrentChromeStatus>("current_chrome_status");
 }
 
 export async function selectChromeTab(
   targetId: string | null
 ): Promise<CurrentChromeStatus> {
-  if (!isTauriRuntime()) return previewBackend.selectChromeTab(targetId);
+  if (!isTauriRuntime()) return withPreview((api) => api.selectChromeTab(targetId));
   return invoke<CurrentChromeStatus>("select_chrome_tab", { targetId });
 }
 
 export async function reconnectChromeExtension(): Promise<CurrentChromeStatus> {
-  if (!isTauriRuntime()) return previewBackend.reconnectChromeExtension();
+  if (!isTauriRuntime()) return withPreview((api) => api.reconnectChromeExtension());
   return invoke<CurrentChromeStatus>("reconnect_chrome_extension");
 }
 
 export async function prepareChromeExtensionDir(): Promise<string> {
-  if (!isTauriRuntime()) return previewBackend.prepareChromeExtensionDir();
+  if (!isTauriRuntime()) return withPreview((api) => api.prepareChromeExtensionDir());
   return invoke<string>("prepare_chrome_extension_dir");
 }
 
 export async function checkChromeExtension(): Promise<ChromeExtensionCheckReport> {
-  if (!isTauriRuntime()) return previewBackend.checkChromeExtension();
+  if (!isTauriRuntime()) return withPreview((api) => api.checkChromeExtension());
   return invoke<ChromeExtensionCheckReport>("check_chrome_extension");
 }
 
 export async function disconnectCurrentChrome(): Promise<CurrentChromeStatus> {
-  if (!isTauriRuntime()) return previewBackend.disconnectCurrentChrome();
+  if (!isTauriRuntime()) return withPreview((api) => api.disconnectCurrentChrome());
   return invoke<CurrentChromeStatus>("disconnect_current_chrome");
 }
 
 export async function closeManagedBrowser(): Promise<BrowserDoctorStatus> {
-  if (!isTauriRuntime()) return previewBackend.closeManagedBrowser();
+  if (!isTauriRuntime()) return withPreview((api) => api.closeManagedBrowser());
   return invoke<BrowserDoctorStatus>("close_managed_browser");
 }
 
 // Computer-Use (Desktop Automation)
 export async function probeComputerDoctor(): Promise<ComputerDoctorStatus> {
-  if (!isTauriRuntime()) return previewBackend.probeComputerDoctor();
+  if (!isTauriRuntime()) return withPreview((api) => api.probeComputerDoctor());
   return invoke<ComputerDoctorStatus>("probe_computer_doctor");
 }
 
 export async function requestComputerPermission(
   kind: ComputerPermissionKind
 ): Promise<ComputerDoctorStatus> {
-  if (!isTauriRuntime()) return previewBackend.requestComputerPermission(kind);
+  if (!isTauriRuntime()) return withPreview((api) => api.requestComputerPermission(kind));
   return invoke<ComputerDoctorStatus>("request_computer_permission", { kind });
 }
 
 export async function listDesktopWindows(): Promise<DesktopWindowInfo[]> {
-  if (!isTauriRuntime()) return previewBackend.listDesktopWindows();
+  if (!isTauriRuntime()) return withPreview((api) => api.listDesktopWindows());
   return invoke<DesktopWindowInfo[]>("list_desktop_windows");
 }
 
 export async function getThreadComputerScope(
   threadId: string
 ): Promise<ThreadComputerScope> {
-  if (!isTauriRuntime()) return previewBackend.getThreadComputerScope(threadId);
+  if (!isTauriRuntime()) return withPreview((api) => api.getThreadComputerScope(threadId));
   return invoke<ThreadComputerScope>("get_thread_computer_scope", { threadId });
 }
 
@@ -511,7 +527,7 @@ export async function setThreadComputerScope(
   scope: ThreadComputerScope
 ): Promise<ThreadComputerScope> {
   if (!isTauriRuntime()) {
-    return previewBackend.setThreadComputerScope(threadId, scope);
+    return withPreview((api) => api.setThreadComputerScope(threadId, scope));
   }
   return invoke<ThreadComputerScope>("set_thread_computer_scope", {
     threadId,
@@ -520,17 +536,17 @@ export async function setThreadComputerScope(
 }
 
 export async function getComputerControlStatus(): Promise<ComputerControlStatus> {
-  if (!isTauriRuntime()) return previewBackend.getComputerControlStatus();
+  if (!isTauriRuntime()) return withPreview((api) => api.getComputerControlStatus());
   return invoke<ComputerControlStatus>("get_computer_control_status");
 }
 
 export async function emergencyStopComputer(): Promise<EmergencyStopComputerResult> {
-  if (!isTauriRuntime()) return previewBackend.emergencyStopComputer();
+  if (!isTauriRuntime()) return withPreview((api) => api.emergencyStopComputer());
   return invoke<EmergencyStopComputerResult>("emergency_stop_computer");
 }
 
 export async function clearComputerScreenshots(): Promise<ClearComputerScreenshotsResult> {
-  if (!isTauriRuntime()) return previewBackend.clearComputerScreenshots();
+  if (!isTauriRuntime()) return withPreview((api) => api.clearComputerScreenshots());
   return invoke<ClearComputerScreenshotsResult>("clear_computer_screenshots");
 }
 
@@ -538,7 +554,7 @@ export async function clearComputerScreenshots(): Promise<ClearComputerScreensho
 export async function createAccount(
   input: CreateAccountInput
 ): Promise<ByosAccount> {
-  if (!isTauriRuntime()) return previewBackend.createAccount(input);
+  if (!isTauriRuntime()) return withPreview((api) => api.createAccount(input));
   return invoke<ByosAccount>("create_account", { input });
 }
 
@@ -549,7 +565,7 @@ export async function updateAccount(
   enabled?: boolean | null
 ): Promise<ByosAccount> {
   if (!isTauriRuntime()) {
-    return previewBackend.updateAccount(accountId, label, priority, enabled);
+    return withPreview((api) => api.updateAccount(accountId, label, priority, enabled));
   }
   return invoke<ByosAccount>("update_account", {
     accountId,
@@ -562,12 +578,12 @@ export async function updateAccount(
 export async function clearAccountCooldown(
   accountId: string
 ): Promise<ByosAccount> {
-  if (!isTauriRuntime()) return previewBackend.clearAccountCooldown(accountId);
+  if (!isTauriRuntime()) return withPreview((api) => api.clearAccountCooldown(accountId));
   return invoke<ByosAccount>("clear_account_cooldown", { accountId });
 }
 
 export async function deleteAccount(accountId: string): Promise<void> {
-  if (!isTauriRuntime()) return previewBackend.deleteAccount(accountId);
+  if (!isTauriRuntime()) return withPreview((api) => api.deleteAccount(accountId));
   return invoke<void>("delete_account", { accountId });
 }
 
@@ -575,7 +591,7 @@ export async function launchAccountLoginTerminal(
   accountId: string
 ): Promise<void> {
   if (!isTauriRuntime()) {
-    return previewBackend.launchAccountLoginTerminal(accountId);
+    return withPreview((api) => api.launchAccountLoginTerminal(accountId));
   }
   return invoke<void>("launch_account_login_terminal", { accountId });
 }
@@ -585,7 +601,7 @@ export async function openInIde(
   path: string,
   ideId?: string | null
 ): Promise<void> {
-  if (!isTauriRuntime()) return previewBackend.openInIde(path, ideId);
+  if (!isTauriRuntime()) return withPreview((api) => api.openInIde(path, ideId));
   return invoke<void>("open_in_ide", { path, ideId: ideId ?? null });
 }
 
@@ -601,7 +617,7 @@ export async function exportThreadPatch(threadId: string): Promise<string | null
 }
 
 export async function revealInFileManager(path: string): Promise<void> {
-  if (!isTauriRuntime()) return previewBackend.revealInFileManager(path);
+  if (!isTauriRuntime()) return withPreview((api) => api.revealInFileManager(path));
   return invoke<void>("reveal_in_file_manager", { path });
 }
 

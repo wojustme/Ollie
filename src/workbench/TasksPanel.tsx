@@ -8,11 +8,11 @@ import { useI18n } from "../i18n";
 import { isTauriRuntime } from "../ipc/commands";
 import { pushToast } from "../ipc/store";
 import {
-  active, cleanLog, decodeCommands, duration, failedCases, kindLabel, kinds,
+  active, cleanLog, decodeCommands, duration, failedCases, filterLog, kindLabel, kinds,
   statusLabel, suggestCommands, taskExcerpt, testCounts,
   type Commands, type Scope, type TaskKind, type WorkbenchTask,
 } from "./model";
-import { openPort, readLog, revision, startTask, stopTask, type useTasks } from "./tasks";
+import { openPort, revision, startTask, stopTask, useTaskLog, type useTasks } from "./tasks";
 
 const icons = { test: FlaskConical, lint: ScanLine, build: Blocks, setup: Wrench, server: Radio };
 const checks = kinds.filter((k) => k !== "server");
@@ -226,33 +226,24 @@ function TaskOutput({ scope, task, tree, refresh, onInsert, onReuse }: {
   const view = useRef<HTMLPreElement>(null);
   const [tail, setTail] = useState(true);
   const [query, setQuery] = useState("");
-  const [expanded, setExpanded] = useState<WorkbenchTask | null>(null);
-  const [reading, setReading] = useState(false);
-  const current = expanded ?? task;
+  const { current, expanded, reading, error, retry, loadMore } = useTaskLog(scope, task);
+  const truncated = current.start > 0;
+  const filtering = !!query.trim();
   const command = task.command;
   const log = useMemo(() => cleanLog(current.log), [current.log]);
   const failed = useMemo(() => task.kind === "test" ? failedCases(log) : [], [log, task.kind]);
-  const counts = useMemo(() => task.kind === "test" && !active(task) && !current.truncated
-    ? testCounts(log) : null, [current.truncated, log, task]);
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return q ? log.split("\n").filter((s) => s.toLowerCase().includes(q)).join("\n") : log;
-  }, [query, log]);
+  const canSummarize = task.kind === "test" && !active(task) && !truncated && !reading;
+  const counts = useMemo(() => canSummarize ? testCounts(log) : null, [canSummarize, log]);
+  const filtered = useMemo(() => filterLog(log, query), [query, log]);
   useEffect(() => {
     const el = view.current;
-    if (tail && el && !query) el.scrollTop = el.scrollHeight;
-  }, [tail, filtered, query]);
+    if (tail && el && !filtering) el.scrollTop = el.scrollHeight;
+  }, [tail, filtered, filtering]);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(filtered);
       pushToast(zh ? "已复制日志" : "Log copied");
     } catch (e) { pushToast(String(e), "error"); }
-  };
-  const loadMore = async () => {
-    setReading(true);
-    try { setExpanded(await readLog(scope, task)); }
-    catch (err) { pushToast(String(err), "error"); }
-    finally { setReading(false); }
   };
   const inspect = !active(task) && task.status !== "cancelled" && task.kind !== "server" && task.kind !== "setup";
   const matches = !!tree && tree === task.revision;
@@ -292,25 +283,36 @@ function TaskOutput({ scope, task, tree, refresh, onInsert, onReuse }: {
           <input type="search" value={query} onChange={(e) => setQuery(e.target.value)}
             aria-label={zh ? "筛选日志" : "Filter log"} placeholder={zh ? "筛选日志" : "Filter log"}/>
         </label>
-        <button className="icon-btn wb-push" title={zh ? "复制可见日志" : "Copy displayed log"} disabled={!filtered}
+        <button className="icon-btn wb-push" title={zh ? "复制可见日志" : "Copy displayed log"}
+          aria-label={zh ? "复制可见日志" : "Copy displayed log"} disabled={!filtered}
           onClick={() => void copy()}><Copy size={14}/></button>
-        <button type="button" className="btn btn-sm" disabled={!log} onClick={() => onInsert(taskExcerpt(current, zh))}
-          title={zh ? "将最近 12,000 个字符放入草稿，发送前请检查敏感信息" : "Add up to 12,000 trailing characters to the draft. Review for secrets before sending."}>
-          <MessageSquarePlus size={14}/>{zh ? "加入对话" : "Add to chat"}
+        {filtering && <button type="button" className="btn btn-sm" disabled={!filtered}
+          onClick={() => onInsert(taskExcerpt(task, current, zh, query))}
+          title={zh ? "将匹配行的最后 12,000 个字符放入草稿，发送前请检查敏感信息" : "Add up to 12,000 trailing characters from matching lines. Review for secrets before sending."}>
+          <MessageSquarePlus size={14}/>{zh ? "加入可见日志" : "Add matching lines"}
+        </button>}
+        <button type="button" className="btn btn-sm" disabled={!log} onClick={() => onInsert(taskExcerpt(task, current, zh))}
+          title={zh ? "将未筛选日志的最后 12,000 个字符放入草稿，发送前请检查敏感信息" : "Add up to 12,000 trailing characters from the unfiltered log. Review for secrets before sending."}>
+          <MessageSquarePlus size={14}/>{zh ? "加入末尾日志" : "Add log tail"}
         </button>
       </div>
-      {current.truncated && <div className="wb-flex wb-log-note">
+      {error && <div className="wb-error wb-log-note" role="alert">
+        <AlertCircle size={14}/>{error}
+        <button className="btn btn-xs" onClick={retry}>{zh ? "重试" : "Retry"}</button>
+      </div>}
+      {truncated && <div className="wb-flex wb-log-note">
         {expanded ? (zh ? "仅保留最近 1 MiB 输出。" : "Showing the last 1 MiB.") :
           (zh ? "仅显示最近 128 KiB 输出。" : "Showing the last 128 KiB.")}
         {!expanded && !active(task) && <button type="button" className="btn btn-xs" disabled={reading}
-          onClick={() => void loadMore()}>{zh ? "查看更多" : "Show more"}</button>}
+          onClick={loadMore}>{zh ? "查看更多" : "Show more"}</button>}
       </div>}
       <pre className="wb-log" ref={view} tabIndex={0} onScroll={(e) => {
         const el = e.currentTarget;
         setTail(el.scrollHeight - el.clientHeight - el.scrollTop < 28);
-      }}>{filtered || (query ? (zh ? "无匹配日志" : "No matching lines") :
+      }}>{filtered || (reading && !error ? (zh ? "读取日志…" : "Loading output…") :
+        filtering ? (zh ? "无匹配日志" : "No matching lines") :
         active(task) ? (zh ? "正在等待输出…" : "Waiting for output…") : (zh ? "无输出" : "No output"))}</pre>
-      {!tail && !query && <button className="btn btn-sm wb-latest" onClick={() => setTail(true)}>
+      {!tail && !filtering && <button className="btn btn-sm wb-latest" onClick={() => setTail(true)}>
         <ArrowDown size={14}/>{zh ? "最新输出" : "Latest"}
       </button>}
     </div>

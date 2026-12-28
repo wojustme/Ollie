@@ -1,143 +1,53 @@
-import React, { useMemo } from "react";
+import React, { useEffect, useState } from "react";
 import { Plus } from "lucide-react";
 import { formatCost, formatTokenMetric, useI18n } from "../i18n";
-import { useStoreSelector } from "../ipc/store";
-import type { TurnRecord } from "../ipc/types";
+import { threadUsage } from "../ipc/commands";
+import type { AgentModelDescriptor, ThreadRecord, ThreadUsage } from "../ipc/types";
 import { ComposerPopover } from "./ComposerPopover";
 
-export interface ThreadUsageTotals {
-  latestInput: number;
-  latestCacheRead: number;
-  totalIn: number;
-  totalOut: number;
-  totalCost: number | null;
-}
-
-export interface ContextUsageStats {
-  effectivePromptTokens: number;
-  limit: number | null;
-  ratio: number;
-  pct: number | null;
-  tone: "neutral" | "normal" | "warn" | "danger";
-  cacheHitPct: number | null;
-  totalTokens: number;
-  totalCostText: string | null;
-}
-
-const usageTotalsCache = new WeakMap<readonly TurnRecord[], ThreadUsageTotals | null>();
-const usageSignatureCache = new WeakMap<readonly TurnRecord[], string>();
-
-export function summarizeThreadUsage(
-  turns: readonly TurnRecord[] | undefined
-): ThreadUsageTotals | null {
-  if (!turns || turns.length === 0) return null;
-  if (usageTotalsCache.has(turns)) {
-    return usageTotalsCache.get(turns) ?? null;
-  }
-
-  let latestUsage: TurnRecord["usage"] = null;
-  let totalIn = 0;
-  let totalOut = 0;
-  let totalCost = 0;
-  let hasCost = false;
-
-  for (const turn of turns) {
-    if (!turn.usage) continue;
-    latestUsage = turn.usage;
-    totalIn += Math.max(0, turn.usage.inputTokens);
-    totalOut += Math.max(0, turn.usage.outputTokens);
-    if (turn.usage.totalCostUsd != null && Number.isFinite(turn.usage.totalCostUsd)) {
-      totalCost += turn.usage.totalCostUsd;
-      hasCost = true;
-    }
-  }
-
-  const totals: ThreadUsageTotals | null = latestUsage
-    ? {
-        latestInput: Math.max(0, latestUsage.inputTokens),
-        latestCacheRead: Math.max(0, latestUsage.cacheReadTokens),
-        totalIn,
-        totalOut,
-        totalCost: hasCost ? totalCost : null,
-      }
-    : null;
-
-  usageTotalsCache.set(turns, totals);
-  return totals;
-}
-
-/**
- * Produces a primitive signature capturing only token/cost usage fields.
- * Returns the exact same string across streaming `turn_delta` frames so
- * `useStoreSelector` (`Object.is`) triggers zero re-renders while streaming.
- */
-export function getThreadUsageSignature(
-  turns: readonly TurnRecord[] | undefined
-): string {
-  if (!turns || turns.length === 0) return "";
-  const cached = usageSignatureCache.get(turns);
-  if (cached !== undefined) return cached;
-
-  const totals = summarizeThreadUsage(turns);
-  const signature = totals
-    ? `${totals.latestInput}|${totals.latestCacheRead}|${totals.totalIn}|${totals.totalOut}|${totals.totalCost ?? ""}`
-    : "";
-  usageSignatureCache.set(turns, signature);
-  return signature;
-}
-
-export function parseThreadUsageSignature(signature: string): ThreadUsageTotals | null {
-  if (!signature) return null;
-  const parts = signature.split("|");
-  if (parts.length !== 5) return null;
-  const latestInput = Number(parts[0]);
-  const latestCacheRead = Number(parts[1]);
-  const totalIn = Number(parts[2]);
-  const totalOut = Number(parts[3]);
-  const rawCost = parts[4]!;
-  const totalCost = rawCost === "" ? null : Number(rawCost);
-  return {
-    latestInput,
-    latestCacheRead,
-    totalIn,
-    totalOut,
-    totalCost: totalCost !== null && Number.isFinite(totalCost) ? totalCost : null,
-  };
+// This key is independent of loaded history pages, cache eviction and streaming
+// deltas. A late response must never attach to a different history or session.
+export function getThreadUsageSignature(thread: ThreadRecord): string {
+  return JSON.stringify([
+    thread.threadId, thread.historyEpoch, thread.activeAgentId, thread.activeModelId,
+    thread.nativeSessionAgentId, thread.nativeSessionId, thread.totalInputTokens, thread.totalOutputTokens,
+  ]);
 }
 
 export function computeContextUsageStats(
-  totals: ThreadUsageTotals | null,
-  contextWindow: number | null
-): ContextUsageStats | null {
-  if (!totals) return null;
-  const effectivePromptTokens = Math.max(totals.latestInput, totals.latestCacheRead);
-  const cacheBase = totals.latestInput > 0 ? totals.latestInput : totals.latestCacheRead;
-  const cacheHitPct =
-    totals.latestCacheRead > 0 && cacheBase > 0
-      ? Math.min(100, Math.round((totals.latestCacheRead / cacheBase) * 100))
-      : null;
+  thread: ThreadRecord,
+  usage: ThreadUsage | null,
+  models: readonly AgentModelDescriptor[] | null,
+  selectedModelId: string | null,
+) {
+  const totalTokens = thread.totalInputTokens + thread.totalOutputTokens;
+  if (!totalTokens && !usage?.finishedTurns) return null;
 
-  const limit = contextWindow && contextWindow > 0 ? contextWindow : null;
-  const ratio = limit ? Math.min(1, effectivePromptTokens / limit) : 0;
-  const pct = limit ? Math.min(100, Math.round((effectivePromptTokens / limit) * 100)) : null;
-  const tone: ContextUsageStats["tone"] =
-    pct == null ? "neutral" : pct >= 85 ? "danger" : pct >= 65 ? "warn" : "normal";
+  const context = models && usage?.context &&
+    (!selectedModelId || usage.context.modelId === selectedModelId) ? usage.context : null;
+  const effectivePromptTokens = context ? Math.max(context.inputTokens, context.cacheReadTokens) : null;
+  const cacheHitPct = context && context.cacheReadTokens > 0 && effectivePromptTokens
+    ? Math.round((context.cacheReadTokens / effectivePromptTokens) * 100)
+    : null;
+  // Never borrow a context window from the first model in a provider's list.
+  const capacity = context?.modelId ? models?.find((model) => model.id === context.modelId)?.contextWindow : null;
+  const limit = capacity && capacity > 0 ? capacity : null;
+  const ratio = limit && effectivePromptTokens !== null ? Math.min(1, effectivePromptTokens / limit) : null;
+  const pct = ratio === null ? null : Math.round(ratio * 100);
+  const tone = pct == null ? "neutral" : pct >= 85 ? "danger" : pct >= 65 ? "warn" : "normal";
 
   return {
-    effectivePromptTokens,
-    limit,
-    ratio,
-    pct,
-    tone,
-    cacheHitPct,
-    totalTokens: totals.totalIn + totals.totalOut,
-    totalCostText: totals.totalCost != null ? formatCost(totals.totalCost) : null,
+    effectivePromptTokens, limit, ratio, pct, tone, cacheHitPct, totalTokens,
+    totalCostText: formatCost(usage?.totalCostUsd),
+    partialCost: usage && usage.pricedTurns > 0 && usage.pricedTurns < usage.finishedTurns
+      ? { priced: usage.pricedTurns, total: usage.finishedTurns } : null,
   };
 }
 
 interface ContextUsageRingProps {
-  threadId: string;
-  contextWindow: number | null;
+  thread: ThreadRecord;
+  models: readonly AgentModelDescriptor[] | null;
+  selectedModelId: string | null;
   onStartNewChat: () => void;
 }
 
@@ -145,39 +55,42 @@ const RADIUS = 6.5;
 const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
 
 export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(
-  ({ threadId, contextWindow, onStartNewChat }) => {
+  ({ thread, models, selectedModelId, onStartNewChat }) => {
     const { t } = useI18n();
-    const usageSignature = useStoreSelector((s) =>
-      getThreadUsageSignature(s.turnsByThread[threadId])
-    );
+    const { threadId, updatedAt } = thread;
+    const key = getThreadUsageSignature(thread);
+    const [result, setResult] = useState<{ key: string; usage: ThreadUsage } | null>(null);
+    // A finished turn without reported tokens still changes cost coverage.
+    useEffect(() => {
+      let current = true;
+      threadUsage(threadId).then(
+        (usage) => { if (current) setResult({ key, usage }); },
+        () => { if (current) setResult(null); },
+      );
+      return () => { current = false; };
+    }, [threadId, key, updatedAt]);
 
-    const stats = useMemo(
-      () => computeContextUsageStats(parseThreadUsageSignature(usageSignature), contextWindow),
-      [usageSignature, contextWindow]
-    );
+    const usage = result?.key === key ? result.usage : null;
+    const stats = computeContextUsageStats(thread, usage, models, selectedModelId);
+    if (!stats) return null;
 
-    if (!stats || stats.effectivePromptTokens === 0) return null;
-
-    const dashOffset =
-      stats.limit != null
-        ? CIRCUMFERENCE * (1 - Math.max(0.03, stats.ratio))
-        : CIRCUMFERENCE * 0.72;
-
-    const summaryLabel =
-      stats.pct != null
+    const dashOffset = stats.ratio != null
+      ? CIRCUMFERENCE * (1 - Math.max(0.03, stats.ratio)) : CIRCUMFERENCE;
+    const badge = stats.pct != null ? `${stats.pct}%`
+      : stats.effectivePromptTokens != null ? formatTokenMetric(stats.effectivePromptTokens) : "—";
+    const summaryLabel = stats.effectivePromptTokens == null ? t("contextUsageUnknown")
+      : stats.pct != null
         ? t("contextUsageUsed", {
             used: formatTokenMetric(stats.effectivePromptTokens),
             limit: formatTokenMetric(stats.limit!),
             pct: stats.pct,
           })
-        : t("contextUsageNoLimit", {
-            used: formatTokenMetric(stats.effectivePromptTokens),
-          });
+        : t("contextUsageNoLimit", { used: formatTokenMetric(stats.effectivePromptTokens) });
 
     return (
       <ComposerPopover
         label={`${t("contextUsageTitle")} · ${summaryLabel}`}
-        title={`${t("contextUsageTitle")}: ${summaryLabel}`}
+        title={`${t("contextUsageTitle")} · ${summaryLabel}`}
         buttonClass={`context-ring-btn tone-${stats.tone}`}
         panelClass="context-ring-popover"
         alignRight
@@ -206,7 +119,7 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(
               />
             </svg>
             <span className="context-ring-pct mono">
-              {stats.pct != null ? `${stats.pct}%` : formatTokenMetric(stats.effectivePromptTokens)}
+              {badge}
             </span>
           </>
         }
@@ -216,7 +129,7 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(
             <div className="context-ring-card-head">
               <strong>{t("contextUsageTitle")}</strong>
               <span className={`mono context-ring-badge tone-${stats.tone}`}>
-                {stats.pct != null ? `${stats.pct}%` : formatTokenMetric(stats.effectivePromptTokens)}
+                {badge}
               </span>
             </div>
 
@@ -242,11 +155,12 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(
                 <span>{t("contextUsageTotalTokens")}</span>
                 <span className="mono">{formatTokenMetric(stats.totalTokens)} tok</span>
               </div>
-              {stats.totalCostText && (
-                <div className="context-ring-row">
-                  <span>{t("contextUsageTotalCost")}</span>
-                  <span className="mono">{stats.totalCostText}</span>
-                </div>
+              <div className="context-ring-row">
+                <span>{t("contextUsageTotalCost")}</span>
+                <span className="mono">{stats.totalCostText ?? "—"}</span>
+              </div>
+              {stats.partialCost && (
+                <div className="context-ring-meta-text">{t("contextUsageCostCoverage", stats.partialCost)}</div>
               )}
             </div>
 

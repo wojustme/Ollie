@@ -25,7 +25,7 @@ Ollie's backend is organized into eight workspace crates plus the `src-tauri` de
 | Crate | Responsibility |
 | --- | --- |
 | `crates/ollie-core` | Canonical domain types & IPC DTOs (including MCP/Browser-Use settings and project-less chats), `OllieError`, unified 4-tier execution modes (`Plan < Supervised < AcceptEdits < Auto`) with project ceiling clamping, dual-mode context compiler (`NativeResume` vs `ReplayFolded`), BYOS account selection/cooldown helpers, and cross-platform `OlliePaths`. |
-| `crates/ollie-storage` | Thread-safe `OllieStore` wrapping `parking_lot::Mutex<rusqlite::Connection>` (`rusqlite` with `bundled` + `modern_sqlite`), idempotent schema migrations (v1–v7), WAL pragmas, FTS5 `search_index` with safe query sanitization and LIKE fallback, and SHA-256 content-addressed attachment blob staging. |
+| `crates/ollie-storage` | Thread-safe `OllieStore` wrapping `parking_lot::Mutex<rusqlite::Connection>` (`rusqlite` with `bundled` + `modern_sqlite`), idempotent schema migrations (v1–v10), WAL pragmas, FTS5 `search_index` with safe query sanitization and LIKE fallback, and SHA-256 content-addressed attachment blob staging. |
 | `crates/ollie-remote` | Versioned SSH frames and the on-demand Linux helper for the four built-in CLIs, approvals, attachments and isolated Git operations. |
 | `crates/ollie-workspace` | Async Git runner (`tokio::process::Command`), `WorktreeEngine` for per-thread isolation and GC, and hidden-ref snapshots, diffs, revert and land operations. |
 | `crates/ollie-mcp` | Transport-agnostic MCP tool & suite traits (`McpTool`, `McpToolSuite`, `ToolRegistry`), fail-closed Plan-mode enforcement, newline-delimited JSON-RPC 2.0 stdio server (`2024-11-05` / `2025-03-26`), the 17-tool `BrowserToolSuite`, and the `ollie-mcp` CLI entrypoint. |
@@ -57,15 +57,16 @@ The first text delta is immediate. On losing window focus the engine batches tex
 - `PRAGMA temp_store = MEMORY;`
 - `PRAGMA cache_size = -16000;` (~16 MiB page cache)
 
-Full-text search runs against an embedded FTS5 virtual table (`search_index`) kept in sync transactionally on thread and turn writes. Queries containing punctuation (`-`, `:`, `/`, etc.) are sanitized before hitting FTS5 and gracefully fall back to `LIKE` matching when needed.
+Full-text search stores each conversation title once and each turn's prompt, steering notes and answer together. SQLite triggers keep `search_documents` and its external-content FTS5 table `search_index` in sync within the source transaction. A stable integer key addresses each FTS row. Renaming a thread changes only its title document. Cascading deletes remove the affected documents when history is truncated. The FTS query and the escaped substring fallback both apply scope filters before limiting results.
 
-Schema migrations run idempotently through **v9**.
+Schema migrations run idempotently through **v10**.
 
 - **v5 (`nullable_thread_project_id`)** rebuilds `threads` with a nullable `project_id` and validates foreign keys so standalone Direct Chats can coexist with project threads.
 - **v6 (`session_binding_override_flags`)** adds `has_model_override`, `has_effort_override`, and `has_speed_override` columns to `session_bindings` to preserve explicit overrides when recording the effective model, effort and speed for a turn.
 - **v7 (`ssh_project_and_pending_turn`)** adds nullable `projects.ssh_json` and a partial unique index limiting each thread to one unconfirmed `turns.ssh_pending` dispatch.
 - **v8 (`thread_computer_scope`)** persists the desktop control scope for each conversation.
 - **v9 (`unfinished_turns`)** indexes running and pending turns for startup recovery. Archiving changes visibility only. Startup closes stale local turns and gates in a transaction, preserving unconfirmed SSH dispatches for reconciliation.
+- **v10 (`search_documents`)** rebuilds the search index once from the original conversations and installs the synchronization triggers. Quit older clients before migration. Their search commands expect the earlier FTS table layout.
 
 ---
 
@@ -215,7 +216,7 @@ The patch table reuses a fixed-height viewport plus 16 guard rows. Eco caches tw
 - **Message queue**. Each in-memory entry records its recipient, model and permitted execution mode. The store waits for outstanding setting writes and checks the current thread and project limits before dispatch. A different recipient, model or lower permission ceiling pauses delivery for confirmation. Stopping a local preparation cancels only that submission. After dispatch, the native scheduler handles cancellation.
 - **Conversation Cards, Left Tick Navigator & Turn Telemetry**: Redesigned user bubbles and assistant execution cards with auto-collapsing thinking/progress panels and styled Markdown tables; a left-edge tick rail (`src/components/TurnList.tsx`) with hover preview popovers and keyboard navigation; and per-turn headers/footers displaying resolved model, reasoning effort, inference speed, turn duration, and token stats (also aligned cleanly in narrow Arena columns).
 - **Unified Dual-Theme Design System (WCAG AA)**: Ships with **Warm Alabaster & Slate-Cobalt** light theme (`#f6f5f0` canvas) and **Obsidian Slate** dark theme (`#121417` canvas), System theme sync, WCAG AA contrast tokens across surfaces and controls, distinct 4-agent brand tokens, and complete `zh-CN` / `en-US` localization (`src/i18n/`).
-- **Zero-Backend Preview Mode**: When `window.__TAURI_INTERNALS__` is absent (such as `pnpm dev` in a browser), `src/ipc/preview.ts` provides a realistic in-memory dataset and simulated streaming so every pane, modal, diff, and approval flow can be iterated on rapidly.
+- **Browser preview**. The first browser IPC call dynamically imports `src/ipc/preview.ts`. Concurrent commands and listeners share one in-memory database. The desktop, computer HUD and click indicator use native IPC and skip the preview module.
 
 ---
 
@@ -238,7 +239,7 @@ Ollie/
 │   ├── ollie-engine/               # Scheduler, turn lifecycle, MCP resolution, sessions & host bridge
 │   ├── ollie-core/                 # Domain types, context engine, BYOS, paths
 │   ├── ollie-remote/               # SSH transport protocol + remote helper
-│   ├── ollie-storage/              # Bundled SQLite WAL (v7) + FTS5 + blob store
+│   ├── ollie-storage/              # Bundled SQLite WAL (v10) + FTS5 + blob store
 │   ├── ollie-workspace/            # Cross-platform Git worktrees & hidden-ref snapshots
 │   ├── ollie-mcp/                  # Pure-Rust stdio MCP framework & BrowserToolSuite
 │   ├── ollie-browser/              # Pure-Rust CDP Browser-Use engine

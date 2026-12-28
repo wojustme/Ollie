@@ -227,6 +227,17 @@ export interface TokenUsage {
   totalCostUsd: number | null;
 }
 
+export interface ThreadUsage {
+  finishedTurns: number;
+  pricedTurns: number;
+  totalCostUsd: number | null;
+  context: {
+    modelId: string | null;
+    inputTokens: number;
+    cacheReadTokens: number;
+  } | null;
+}
+
 export interface TurnArtifactFootprint {
   filesRead: string[];
   filesModified: string[];
@@ -423,6 +434,13 @@ export interface LandWorktreeResult {
   targetBranch: string;
   mergedCommit: string;
   filesChanged: number;
+}
+
+export interface SearchFilters {
+  /** An empty ID selects standalone chats. Omit to include all projects. */
+  projectId?: string;
+  agentId?: string;
+  archived?: boolean;
 }
 
 export interface SearchHit {

@@ -35,12 +35,14 @@ import type {
   QuestionRequest,
   RefreshAgentModelsResponse,
   RemoteDirs,
+  SearchFilters,
   SearchHit,
   SendMessageInput,
   SshBinding,
   SshProbe,
   ThreadComputerScope,
   ThreadRecord,
+  ThreadUsage,
   TurnRecord,
   UpdateProjectInput,
   UpdateThreadInput,
@@ -212,8 +214,8 @@ function createInitialDb(): PreviewDb {
     archived: false,
     worktreePath: null,
     worktreeBranch: null,
-    totalInputTokens: 6840,
-    totalOutputTokens: 1290,
+    totalInputTokens: 8990,
+    totalOutputTokens: 1630,
     createdAt: nowIso(-280_000),
     updatedAt: nowIso(-235_000),
   };
@@ -1422,6 +1424,15 @@ function clone<T>(val: T): T {
   return structuredClone(val);
 }
 
+function updateTokenTotals(thread: ThreadRecord, turns: TurnRecord[]) {
+  thread.totalInputTokens = turns.reduce((sum, t) => sum + (t.usage?.inputTokens ?? 0), 0);
+  thread.totalOutputTokens = turns.reduce((sum, t) => sum + (t.usage?.outputTokens ?? 0), 0);
+}
+
+// Keep the selection that produced each session even when its model was
+// resolved automatically by the CLI and differs from activeModelId.
+const boundModels = new Map(db.threads.map((thread) => [thread.threadId, thread.activeModelId]));
+
 export const previewBackend = {
   subscribe(listener: EventListener): () => void {
     listeners.add(listener);
@@ -1646,6 +1657,7 @@ export const previewBackend = {
       (t) => t.projectId === null || t.projectId !== projectId
     );
     for (const tid of removedThreads) {
+      boundModels.delete(tid);
       delete db.turnsByThread[tid];
       delete db.threadComputerScopes[tid];
       emit({ type: "thread_deleted", threadId: tid });
@@ -1727,6 +1739,7 @@ export const previewBackend = {
       activeStreams.delete(threadId);
     }
     queuedReviews.delete(threadId);
+    boundModels.delete(threadId);
     db.threads = db.threads.filter((t) => t.threadId !== threadId);
     delete db.threadComputerScopes[threadId];
     delete db.turnsByThread[threadId];
@@ -1769,6 +1782,7 @@ export const previewBackend = {
       title,
       status: "idle",
       pinned: false,
+      historyEpoch: src.historyEpoch + 1,
       nativeSessionId: native ? uid("sess") : null,
       nativeSessionAgentId: native ? src.activeAgentId : null,
       worktreeBranch: hasProject ? `ollie/fork-${newId.slice(-5)}` : null,
@@ -1776,6 +1790,8 @@ export const previewBackend = {
       createdAt: nowIso(),
       updatedAt: nowIso(),
     };
+    updateTokenTotals(forked, copiedTurns);
+    if (native) boundModels.set(newId, boundModels.get(threadId) ?? null);
     const sourceScope = db.threadComputerScopes[threadId];
     if (sourceScope) {
       db.threadComputerScopes[newId] =
@@ -1789,6 +1805,32 @@ export const previewBackend = {
 
   async listTurns(threadId: string): Promise<TurnRecord[]> {
     return clone(db.turnsByThread[threadId] ?? []);
+  },
+
+  async threadUsage(threadId: string): Promise<ThreadUsage> {
+    const thread = db.threads.find((th) => th.threadId === threadId);
+    if (!thread) throw new Error("Thread not found");
+    let finishedTurns = 0;
+    let pricedTurns = 0;
+    let totalCostUsd = 0;
+    let writer: TurnRecord | undefined;
+    for (const turn of db.turnsByThread[threadId] ?? []) {
+      if (turn.status === "running" || turn.status === "pending") continue;
+      finishedTurns++;
+      if (turn.reviewOfSeq == null) writer = turn;
+      const cost = turn.usage?.totalCostUsd;
+      if (cost != null && Number.isFinite(cost)) {
+        pricedTurns++;
+        totalCostUsd += cost;
+      }
+    }
+    const context = thread.nativeSessionId && thread.nativeSessionAgentId === thread.activeAgentId &&
+      writer?.agentId === thread.activeAgentId && writer.status === "completed" &&
+      (thread.activeModelId ? thread.activeModelId === writer.modelId : boundModels.get(threadId) === null) &&
+      writer.usage && (writer.usage.inputTokens > 0 || writer.usage.cacheReadTokens > 0)
+      ? { modelId: writer.modelId, inputTokens: writer.usage.inputTokens, cacheReadTokens: writer.usage.cacheReadTokens }
+      : null;
+    return { finishedTurns, pricedTurns, totalCostUsd: pricedTurns ? totalCostUsd : null, context };
   },
 
   async listTurnsPage(
@@ -1856,8 +1898,7 @@ export const previewBackend = {
       thread.historyEpoch += 1;
       thread.nativeSessionId = null;
       thread.nativeSessionAgentId = null;
-      thread.totalInputTokens = existing.reduce((sum, t) => sum + (t.usage?.inputTokens ?? 0), 0);
-      thread.totalOutputTokens = existing.reduce((sum, t) => sum + (t.usage?.outputTokens ?? 0), 0);
+      updateTokenTotals(thread, existing);
     }
     const nextSeq = editTarget ? editTarget.seq : existing.length + 1;
     const agentId = input.agentId ?? thread.activeAgentId;
@@ -1884,6 +1925,7 @@ export const previewBackend = {
     thread.status = "running";
     thread.updatedAt = nowIso();
 
+    const selectedModel = thread.activeModelId;
     const turn: TurnRecord = {
       turnId: uid("turn"),
       threadId: thread.threadId,
@@ -2095,8 +2137,11 @@ export const previewBackend = {
         totalCostUsd: 0.0046,
       };
       thread.status = "idle";
-      thread.nativeSessionAgentId = source ? null : agentId;
-      thread.nativeSessionId = source ? null : contextMode === "native_resume" ? thread.nativeSessionId : uid("sess");
+      if (!source) {
+        thread.nativeSessionAgentId = agentId;
+        thread.nativeSessionId = contextMode === "native_resume" ? thread.nativeSessionId : uid("sess");
+        boundModels.set(thread.threadId, selectedModel);
+      }
       thread.totalInputTokens += turn.usage.inputTokens;
       thread.totalOutputTokens += turn.usage.outputTokens;
       thread.updatedAt = nowIso();
@@ -2355,6 +2400,9 @@ export const previewBackend = {
     const turns = db.turnsByThread[threadId] ?? [];
     requireSshOnline(thread);
     db.turnsByThread[threadId] = turns.filter((t) => t.seq <= turnSeq);
+    updateTokenTotals(thread, db.turnsByThread[threadId]);
+    thread.nativeSessionId = null;
+    thread.nativeSessionAgentId = null;
     thread.historyEpoch += 1;
     thread.updatedAt = nowIso();
     emit({ type: "thread_updated", thread: clone(thread) });
@@ -2392,12 +2440,14 @@ export const previewBackend = {
     };
   },
 
-  async searchThreads(query: string, limit = 20): Promise<SearchHit[]> {
+  async searchThreads(query: string, limit = 20, filters: SearchFilters = {}): Promise<SearchHit[]> {
     const q = query.trim().toLowerCase();
     if (!q) return [];
     const hits: SearchHit[] = [];
     for (const thread of db.threads) {
-      if (thread.title.toLowerCase().includes(q)) {
+      if (filters.projectId != null && filters.projectId !== (thread.projectId ?? "")) continue;
+      if (filters.archived != null && filters.archived !== thread.archived) continue;
+      if ((!filters.agentId || filters.agentId === thread.activeAgentId) && thread.title.toLowerCase().includes(q)) {
         hits.push({
           threadId: thread.threadId,
           threadTitle: thread.title,
@@ -2410,7 +2460,8 @@ export const previewBackend = {
       }
       const turns = db.turnsByThread[thread.threadId] ?? [];
       for (const turn of turns) {
-        const hay = `${turn.prompt}\n${turn.assistantText}`;
+        if (filters.agentId && filters.agentId !== turn.agentId) continue;
+        const hay = [turn.prompt, ...turn.steeringNotes, turn.assistantText].join("\n");
         const pos = hay.toLowerCase().indexOf(q);
         if (pos !== -1) {
           const start = Math.max(0, pos - 36);
@@ -2427,7 +2478,7 @@ export const previewBackend = {
         }
       }
     }
-    return hits.slice(0, limit ?? 20);
+    return hits.slice(0, Math.min(200, Math.max(1, limit)));
   },
 
   async runAgentDoctor(): Promise<AgentDoctorItem[]> {

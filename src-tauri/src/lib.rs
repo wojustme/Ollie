@@ -245,6 +245,7 @@ pub fn run() {
             commands::threads::fork_thread,
             commands::threads::list_turns,
             commands::threads::list_turns_page,
+            commands::threads::thread_usage,
             commands::threads::list_snapshot_seqs,
             commands::threads::send_message,
             commands::threads::review_turn,

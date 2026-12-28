@@ -836,11 +836,15 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                   <ComputerScopePill threadId={thread.threadId} />
                 )}
 
-                <ContextUsageRing
-                  threadId={thread.threadId}
-                  contextWindow={choices.current?.contextWindow ?? choices.available[0]?.contextWindow ?? null}
-                  onStartNewChat={handleStartNewChat}
-                />
+                {!isDraft && (
+                  <ContextUsageRing
+                    thread={thread}
+                    models={agentId === thread.activeAgentId && (modelId || null) === thread.activeModelId
+                      ? choices.available : null}
+                    selectedModelId={choices.current?.id ?? (modelId || null)}
+                    onStartNewChat={handleStartNewChat}
+                  />
+                )}
 
                 <Select
                   className={`compose-permissions mode-${mode}`}

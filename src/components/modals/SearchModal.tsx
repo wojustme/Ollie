@@ -4,14 +4,22 @@ import { formatRelativeTime, useI18n } from "../../i18n";
 import * as cmd from "../../ipc/commands";
 import { storeActions, useStoreSelector } from "../../ipc/store";
 import { sshLabel } from "../../ipc/ssh";
-import type { SearchHit } from "../../ipc/types";
+import { BUILTIN_AGENT_IDS, type SearchHit } from "../../ipc/types";
+import { getAgentMeta } from "../../utils/agents";
+import { Select } from "../Select";
 
 export const SearchModal: React.FC = () => {
   const { t, locale } = useI18n();
   const projects = useStoreSelector((s) => s.projects);
+  const threads = useStoreSelector((s) => s.threads);
+  const customAgents = useStoreSelector((s) => s.customAgents);
+  const [projectId, setProjectId] = useState("*");
+  const [agentId, setAgentId] = useState("");
+  const [visibility, setVisibility] = useState("all");
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState(0);
 
   const projectNameById = useMemo(() => {
@@ -19,12 +27,19 @@ export const SearchModal: React.FC = () => {
     for (const p of projects) map[p.projectId] = p.ssh ? p.name + " · " + sshLabel(p.ssh.target) : p.name;
     return map;
   }, [projects]);
+  const agentIds = useMemo(() => Array.from(new Set([
+    ...BUILTIN_AGENT_IDS,
+    ...customAgents.map((a) => a.agentId),
+    ...threads.map((thread) => thread.activeAgentId),
+  ])), [customAgents, threads]);
+  const archived = useMemo(() => new Set(threads.filter((th) => th.archived).map((th) => th.threadId)), [threads]);
 
   useEffect(() => {
     const q = query.trim();
+    setHits([]);
+    setSelectedIdx(0);
+    setFailed(false);
     if (!q) {
-      setHits([]);
-      setSelectedIdx(0);
       setLoading(false);
       return;
     }
@@ -32,16 +47,16 @@ export const SearchModal: React.FC = () => {
     setLoading(true);
     const timer = window.setTimeout(() => {
       void cmd
-        .searchThreads(q, 24)
+        .searchThreads(q, 24, {
+          projectId: projectId === "*" ? undefined : projectId,
+          agentId: agentId || undefined,
+          archived: visibility === "all" ? undefined : visibility === "archived",
+        })
         .then((res) => {
-          if (!live) return;
-          setHits(res);
-          setSelectedIdx(0);
+          if (live) setHits(res);
         })
         .catch(() => {
-          if (!live) return;
-          setHits([]);
-          setSelectedIdx(0);
+          if (live) setFailed(true);
         })
         .finally(() => {
           if (live) setLoading(false);
@@ -51,7 +66,7 @@ export const SearchModal: React.FC = () => {
       live = false;
       window.clearTimeout(timer);
     };
-  }, [query]);
+  }, [query, projectId, agentId, visibility]);
 
   const openHit = (hit: SearchHit) => {
     storeActions.selectThread(hit.threadId, {
@@ -62,6 +77,7 @@ export const SearchModal: React.FC = () => {
   };
 
   const handleKeyDown = (ev: React.KeyboardEvent) => {
+    if (ev.nativeEvent.isComposing || loading) return;
     if (ev.key === "ArrowDown") {
       ev.preventDefault();
       setSelectedIdx((i) => Math.min(Math.max(0, hits.length - 1), i + 1));
@@ -83,7 +99,7 @@ export const SearchModal: React.FC = () => {
         if (e.target === e.currentTarget) storeActions.closeModal();
       }}
     >
-      <div className="palette-dialog" onKeyDown={handleKeyDown}>
+      <div className="palette-dialog">
         <div className="palette-input-row">
           <Search size={16} style={{ color: "var(--ink-muted)" }} />
           <input
@@ -91,10 +107,45 @@ export const SearchModal: React.FC = () => {
             className="palette-input"
             autoFocus
             value={query}
+            onKeyDown={handleKeyDown}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t("searchPlaceholder")}
           />
           <span className="kbd">ESC</span>
+        </div>
+        <div className="search-filters">
+          <Select
+            size="compact"
+            ariaLabel={t("projects")}
+            value={projectId}
+            onChange={setProjectId}
+            options={[
+              { value: "*", label: t("searchAllProjects") },
+              { value: "", label: t("directChats") },
+              ...Object.entries(projectNameById).map(([value, label]) => ({ value, label })),
+            ]}
+          />
+          <Select
+            size="compact"
+            ariaLabel={t("agentsManageTitle")}
+            value={agentId}
+            onChange={setAgentId}
+            options={[
+              { value: "", label: t("searchAllAgents") },
+              ...agentIds.map((value) => ({ value, label: getAgentMeta(value, customAgents).name })),
+            ]}
+          />
+          <Select
+            size="compact"
+            ariaLabel={t("searchArchiveFilter")}
+            value={visibility}
+            onChange={setVisibility}
+            options={[
+              { value: "all", label: t("searchAllThreads") },
+              { value: "open", label: t("searchUnarchived") },
+              { value: "archived", label: t("archivedThreads") },
+            ]}
+          />
         </div>
 
         <div className="palette-list">
@@ -108,7 +159,7 @@ export const SearchModal: React.FC = () => {
             </div>
           ) : hits.length === 0 ? (
             <div style={{ padding: 20, textAlign: "center", color: "var(--ink-muted)", fontSize: 12.5 }}>
-              {t("noSearchResults")}
+              {t(failed ? "searchFailed" : "noSearchResults")}
             </div>
           ) : (
             hits.map((hit, idx) => {
@@ -137,6 +188,7 @@ export const SearchModal: React.FC = () => {
                       {hit.turnSeq != null && (
                         <span className="badge badge-neutral mono">#{hit.turnSeq}</span>
                       )}
+                      {archived.has(hit.threadId) && <span className="badge badge-neutral">{t("archivedThreads")}</span>}
                     </div>
                     <div style={{ fontSize: 12, color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {hit.snippet}

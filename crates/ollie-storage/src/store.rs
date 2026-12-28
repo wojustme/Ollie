@@ -367,11 +367,6 @@ impl OllieStore {
                 ));
             }
         }
-        tx.execute(
-            "DELETE FROM search_index WHERE project_id = ?1 AND project_id != ''",
-            params![project_id],
-        )
-        .map_err(storage_err)?;
         let affected = tx
             .execute(
                 "DELETE FROM projects WHERE project_id = ?1",
@@ -497,7 +492,6 @@ impl OllieStore {
         if *scope != ThreadComputerScope::FullDesktop {
             save_computer_scope_tx(&tx, &record.thread_id, scope)?;
         }
-        upsert_thread_search_index(&tx, &record)?;
         tx.commit().map_err(storage_err)?;
         Ok(record)
     }
@@ -595,13 +589,11 @@ impl OllieStore {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
         let mut thread = get_thread_tx(&tx, &input.thread_id)?;
-        let mut title_changed = false;
 
         if let Some(title) = input.title {
             let trimmed = title.trim();
             if !trimmed.is_empty() && trimmed != thread.title {
                 thread.title = trimmed.to_string();
-                title_changed = true;
             }
         }
         if let Some(agent_id) = input.active_agent_id {
@@ -643,9 +635,6 @@ impl OllieStore {
         thread.updated_at = now_rfc3339();
 
         save_thread_tx(&tx, &thread)?;
-        if title_changed {
-            reindex_thread_and_turns(&tx, &thread)?;
-        }
         tx.commit().map_err(storage_err)?;
         Ok(thread)
     }
@@ -658,7 +647,6 @@ impl OllieStore {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
         let mut thread = get_thread_tx(&tx, thread_id)?;
-        let mut title_changed = false;
 
         if let Some(status) = update.status {
             thread.status = status;
@@ -689,15 +677,11 @@ impl OllieStore {
             let trimmed = title.trim();
             if !trimmed.is_empty() && trimmed != thread.title {
                 thread.title = trimmed.to_string();
-                title_changed = true;
             }
         }
         thread.updated_at = now_rfc3339();
 
         save_thread_tx(&tx, &thread)?;
-        if title_changed {
-            reindex_thread_and_turns(&tx, &thread)?;
-        }
         tx.commit().map_err(storage_err)?;
         Ok(thread)
     }
@@ -720,11 +704,6 @@ impl OllieStore {
     pub fn delete_thread(&self, thread_id: &str) -> OllieResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
-        tx.execute(
-            "DELETE FROM search_index WHERE thread_id = ?1",
-            params![thread_id],
-        )
-        .map_err(storage_err)?;
         let affected = tx
             .execute(
                 "DELETE FROM threads WHERE thread_id = ?1",
@@ -750,14 +729,8 @@ impl OllieStore {
         let source = get_thread_tx(&tx, thread_id)?;
         // Keep large tool transcripts and assistant bodies inside SQLite. A fork
         // needs new local IDs, not a decoded copy of every historical turn.
-        let (max_copied_seq,total_in,total_out):(i64,i64,i64)=tx.query_row(
-            "SELECT COALESCE(MAX(seq),0),
-                    COALESCE(SUM(json_extract(usage_json,'$.inputTokens')),0),
-                    COALESCE(SUM(json_extract(usage_json,'$.outputTokens')),0)
-             FROM turns WHERE thread_id=?1 AND seq<=?2",
-            params![thread_id,through_seq.unwrap_or(i64::MAX)],
-            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
-        ).map_err(storage_err)?;
+        let (max_copied_seq, total_in, total_out) =
+            history_totals_tx(&tx, thread_id, through_seq.unwrap_or(i64::MAX))?;
 
         // Keep sibling branches identifiable, even if the same turn is forked
         // twice. Choose the label inside the insert transaction.
@@ -814,7 +787,6 @@ impl OllieStore {
              WHERE thread_id = ?1",
             params![forked.thread_id, thread_id],
         ).map_err(storage_err)?;
-        upsert_thread_search_index(&tx, &forked)?;
 
         // Snapshot refs are owned by the source thread. The engine can pin a
         // new pair for the fork point after creating an isolated worktree.
@@ -831,15 +803,6 @@ impl OllieStore {
              FROM turns WHERE thread_id=?2 AND seq<=?3",
             params![forked.thread_id,thread_id,max_copied_seq],
         ).map_err(storage_err)?;
-        let fts_project_id = forked.project_id.as_deref().unwrap_or("");
-        tx.execute(
-            "INSERT INTO search_index (thread_id,turn_id,project_id,title,body)
-             SELECT thread_id,turn_id,?2,?3,prompt||char(10)||
-                COALESCE((SELECT group_concat(value,char(10)) FROM json_each(turns.steering_notes_json)),'')
-                ||char(10)||assistant_text FROM turns WHERE thread_id=?1",
-            params![forked.thread_id, fts_project_id, forked.title],
-        ).map_err(storage_err)?;
-
         // Copy checkpoints within the forked turn range.
         if max_copied_seq > 0 {
             let mut cp_stmt = tx
@@ -900,10 +863,9 @@ impl OllieStore {
     pub fn create_turn(&self, turn: &TurnRecord) -> OllieResult<TurnRecord> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
-        let thread = get_thread_tx(&tx, &turn.thread_id)?;
+        get_thread_tx(&tx, &turn.thread_id)?;
 
         insert_turn_tx(&tx, turn)?;
-        upsert_turn_search_index(&tx, &thread, turn)?;
 
         tx.execute(
             "UPDATE threads SET updated_at = ?2 WHERE thread_id = ?1",
@@ -974,7 +936,7 @@ impl OllieStore {
     fn persist_turn(&self, turn: &TurnRecord, confirmed: bool) -> OllieResult<TurnRecord> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
-        let thread = get_thread_tx(&tx, &turn.thread_id)?;
+        get_thread_tx(&tx, &turn.thread_id)?;
 
         let affected = tx
             .execute(
@@ -1037,7 +999,6 @@ impl OllieStore {
             return Err(OllieError::NotFound(format!("turn {}", turn.turn_id)));
         }
 
-        upsert_turn_search_index(&tx, &thread, turn)?;
         tx.execute(
             "UPDATE threads SET updated_at = ?2 WHERE thread_id = ?1",
             params![turn.thread_id, now_rfc3339()],
@@ -1121,11 +1082,9 @@ impl OllieStore {
             auto_title.filter(|_| original.seq == 1 && thread.title == prepared.title)
         {
             thread.title = title;
-            upsert_thread_search_index(&tx, &thread)?;
         }
         save_thread_tx(&tx, &thread)?;
         insert_turn_tx(&tx, replacement)?;
-        upsert_turn_search_index(&tx, &thread, replacement)?;
         check_cancel()?;
         tx.commit().map_err(storage_err)?;
         Ok(thread)
@@ -1136,24 +1095,8 @@ impl OllieStore {
         thread_id: &str,
         after_seq: i64,
     ) -> OllieResult<usize> {
-        let mut id_stmt = tx
-            .prepare("SELECT turn_id FROM turns WHERE thread_id = ?1 AND seq > ?2")
-            .map_err(storage_err)?;
-        let turn_ids: Vec<String> = id_stmt
-            .query_map(params![thread_id, after_seq], |row| row.get(0))
-            .map_err(storage_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(storage_err)?;
-        drop(id_stmt);
-
-        for tid in &turn_ids {
-            tx.execute(
-                "DELETE FROM search_index WHERE thread_id = ?1 AND turn_id = ?2",
-                params![thread_id, tid],
-            )
-            .map_err(storage_err)?;
-        }
-
+        // The cascading delete removes each matching FTS document by its
+        // indexed rowid in this transaction, including during a replacement.
         let deleted = tx
             .execute(
                 "DELETE FROM turns WHERE thread_id = ?1 AND seq > ?2",
@@ -1168,16 +1111,7 @@ impl OllieStore {
         .map_err(storage_err)?;
 
         if deleted > 0 {
-            let remaining = list_turns_tx(tx, thread_id)?;
-            let (total_in, total_out) = remaining.iter().fold((0i64, 0i64), |acc, t| {
-                let (i, o) = t
-                    .usage
-                    .as_ref()
-                    .map(|u| (u.input_tokens as i64, u.output_tokens as i64))
-                    .unwrap_or((0, 0));
-                (acc.0.saturating_add(i), acc.1.saturating_add(o))
-            });
-
+            let (_, total_in, total_out) = history_totals_tx(tx, thread_id, after_seq)?;
             tx.execute(
                 "UPDATE threads SET
                     history_epoch = history_epoch + 1,
@@ -1736,186 +1670,94 @@ impl OllieStore {
     // -------------------------------------------------------------------------
 
     pub fn search_threads(&self, query: &str, limit: usize) -> OllieResult<Vec<SearchHit>> {
+        self.search_threads_filtered(query, limit, None, None, None)
+    }
+
+    /// An empty project id selects standalone chats. A title belongs to the
+    /// currently selected agent, while a turn belongs to the agent that ran it.
+    pub fn search_threads_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        project_id: Option<&str>,
+        agent_id: Option<&str>,
+        archived: Option<bool>,
+    ) -> OllieResult<Vec<SearchHit>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
         let max_hits = limit.clamp(1, 200);
         let conn = self.read_conn();
+        let mut results = Vec::new();
+        let mut seen = HashSet::new();
 
-        let mut results: Vec<SearchHit> = Vec::new();
-        let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
-
-        // Primary path: FTS5 MATCH with sanitized tokens (never throws syntax errors on punctuation).
-        if let Some(fts_query) = sanitize_fts_query(trimmed) {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT s.thread_id,
-                            t.title,
-                            s.project_id,
-                            NULLIF(s.turn_id, '') AS turn_id,
-                            tu.seq,
-                            snippet(search_index, 4, '«', '»', '…', 20) AS body_snip,
-                            snippet(search_index, 3, '«', '»', '…', 12) AS title_snip,
-                            t.updated_at
-                     FROM search_index s
-                     INNER JOIN threads t ON t.thread_id = s.thread_id
-                     LEFT JOIN turns tu ON tu.turn_id = s.turn_id AND s.turn_id != ''
-                     WHERE search_index MATCH ?1
-                     ORDER BY bm25(search_index), t.updated_at DESC
-                     LIMIT ?2",
+        // Both passes apply filters before LIMIT. Fetch up to max_hits in the
+        // fallback too, since every prior FTS hit might also be a substring hit.
+        for fallback in [false, true] {
+            let (pattern, snippet, source, matching, order) = if fallback {
+                if results.len() >= max_hits
+                    || (!results.is_empty() && !query_requires_like_fallback(trimmed))
+                {
+                    break;
+                }
+                (
+                    format!("%{}%", escape_like_pattern(trimmed)),
+                    "d.body",
+                    "search_documents d",
+                    "d.body LIKE ?1 ESCAPE '\\'",
+                    "t.updated_at DESC, tu.seq DESC",
                 )
+            } else if let Some(fts) = sanitize_fts_query(trimmed) {
+                (
+                    fts,
+                    "snippet(search_index, 0, '«', '»', '…', 20)",
+                    "search_index JOIN search_documents d ON d.id=search_index.rowid",
+                    "search_index MATCH ?1",
+                    "bm25(search_index), t.updated_at DESC, tu.seq DESC",
+                )
+            } else {
+                continue;
+            };
+
+            // Only the fixed SQL fragments above are interpolated. All user
+            // input, including the escaped LIKE pattern, is bound as data.
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT d.id, d.thread_id, t.title, t.project_id, d.turn_id, tu.seq,
+                            t.updated_at, {snippet}
+                     FROM {source}
+                     JOIN threads t ON t.thread_id=d.thread_id
+                     LEFT JOIN turns tu ON tu.turn_id=d.turn_id
+                     WHERE {matching}
+                       AND (?3 IS NULL OR IFNULL(t.project_id, '')=?3)
+                       AND (?4 IS NULL OR IFNULL(tu.agent_id, t.active_agent_id)=?4)
+                       AND (?5 IS NULL OR t.archived=?5)
+                     ORDER BY {order}
+                     LIMIT ?2"
+                ))
                 .map_err(storage_err)?;
-
-            let fts_rows = stmt
-                .query_map(params![fts_query, max_hits as i64], |row| {
-                    let thread_id: String = row.get(0)?;
-                    let thread_title: String = row.get(1)?;
-                    let project_id: Option<String> = row
-                        .get::<_, Option<String>>(2)?
-                        .filter(|s| !s.is_empty());
-                    let turn_id: Option<String> = row.get(3)?;
-                    let turn_seq: Option<i64> = row.get(4)?;
-                    let body_snip: String = row.get(5)?;
-                    let title_snip: String = row.get(6)?;
-                    let updated_at: String = row.get(7)?;
-                    let snippet = if !body_snip.trim().is_empty() {
-                        body_snip
-                    } else if !title_snip.trim().is_empty() {
-                        title_snip
-                    } else {
-                        thread_title.clone()
-                    };
-                    Ok(SearchHit {
-                        thread_id,
-                        thread_title,
-                        project_id,
-                        turn_id,
-                        turn_seq,
-                        snippet,
-                        updated_at,
-                    })
-                })
+            let mut rows = stmt
+                .query(params![
+                    pattern,
+                    max_hits as i64,
+                    project_id,
+                    agent_id,
+                    archived
+                ])
                 .map_err(storage_err)?;
-
-            for hit in fts_rows {
-                let hit = hit.map_err(storage_err)?;
-                let key = (hit.thread_id.clone(), hit.turn_id.clone());
-                if seen.insert(key) {
-                    results.push(hit);
-                }
-            }
-        }
-
-        // Secondary path: LIKE fallback only when FTS5 produced no hits (e.g. mid-word
-        // substrings) OR the query contains CJK/non-ASCII/punctuation characters that
-        // FTS5 `unicode61` prefix matching cannot reliably match.
-        // Avoids full-table `turns` scans when FTS5 already matched standard ASCII queries.
-        if results.len() < max_hits
-            && (results.is_empty() || query_requires_like_fallback(trimmed))
-        {
-            let remaining = (max_hits - results.len()) as i64;
-            let like_pattern = format!("%{}%", escape_like_pattern(trimmed));
-
-            // Match turns first (most specific context).
-            {
-                let mut turn_stmt = conn
-                    .prepare_cached(
-                        "SELECT tu.thread_id, t.title, t.project_id, tu.turn_id, tu.seq,
-                                tu.prompt, tu.assistant_text, t.updated_at
-                         FROM turns tu
-                         INNER JOIN threads t ON t.thread_id = tu.thread_id
-                         WHERE tu.prompt LIKE ?1 ESCAPE '\\'
-                            OR tu.assistant_text LIKE ?1 ESCAPE '\\'
-                            OR tu.steering_notes_json LIKE ?1 ESCAPE '\\'
-                         ORDER BY t.updated_at DESC, tu.seq DESC
-                         LIMIT ?2",
-                    )
-                    .map_err(storage_err)?;
-
-                let turn_rows = turn_stmt
-                    .query_map(params![like_pattern, remaining * 2], |row| {
-                        let thread_id: String = row.get(0)?;
-                        let thread_title: String = row.get(1)?;
-                        let project_id: Option<String> = row
-                            .get::<_, Option<String>>(2)?
-                            .filter(|s| !s.is_empty());
-                        let turn_id: String = row.get(3)?;
-                        let turn_seq: i64 = row.get(4)?;
-                        let prompt: String = row.get(5)?;
-                        let assistant_text: String = row.get(6)?;
-                        let updated_at: String = row.get(7)?;
-                        let snippet = extract_like_snippet(&prompt, &assistant_text, trimmed);
-                        Ok(SearchHit {
-                            thread_id,
-                            thread_title,
-                            project_id,
-                            turn_id: Some(turn_id),
-                            turn_seq: Some(turn_seq),
-                            snippet,
-                            updated_at,
-                        })
-                    })
-                    .map_err(storage_err)?;
-
-                for hit in turn_rows {
-                    if results.len() >= max_hits {
+            while let Some(row) = rows.next().map_err(storage_err)? {
+                let id: i64 = row.get(0).map_err(storage_err)?;
+                if seen.insert(id) {
+                    results.push(
+                        map_search_hit(row, fallback.then_some(trimmed)).map_err(storage_err)?,
+                    );
+                    if results.len() == max_hits {
                         break;
-                    }
-                    let hit = hit.map_err(storage_err)?;
-                    let key = (hit.thread_id.clone(), hit.turn_id.clone());
-                    if seen.insert(key) {
-                        results.push(hit);
-                    }
-                }
-            }
-
-            // Match thread titles as well.
-            if results.len() < max_hits {
-                let remaining = (max_hits - results.len()) as i64;
-                let mut thread_stmt = conn
-                    .prepare_cached(
-                        "SELECT thread_id, title, project_id, updated_at
-                         FROM threads
-                         WHERE title LIKE ?1 ESCAPE '\\'
-                         ORDER BY updated_at DESC
-                         LIMIT ?2",
-                    )
-                    .map_err(storage_err)?;
-
-                let thread_rows = thread_stmt
-                    .query_map(params![like_pattern, remaining * 2], |row| {
-                        let thread_id: String = row.get(0)?;
-                        let thread_title: String = row.get(1)?;
-                        let project_id: Option<String> = row
-                            .get::<_, Option<String>>(2)?
-                            .filter(|s| !s.is_empty());
-                        let updated_at: String = row.get(3)?;
-                        Ok(SearchHit {
-                            thread_id,
-                            snippet: thread_title.clone(),
-                            thread_title,
-                            project_id,
-                            turn_id: None,
-                            turn_seq: None,
-                            updated_at,
-                        })
-                    })
-                    .map_err(storage_err)?;
-
-                for hit in thread_rows {
-                    if results.len() >= max_hits {
-                        break;
-                    }
-                    let hit = hit.map_err(storage_err)?;
-                    let key = (hit.thread_id.clone(), hit.turn_id.clone());
-                    if seen.insert(key) {
-                        results.push(hit);
                     }
                 }
             }
         }
-
         Ok(results)
     }
 }
@@ -2178,74 +2020,22 @@ fn list_turns_tx(conn: &Connection, thread_id: &str) -> OllieResult<Vec<TurnReco
     Ok(rows)
 }
 
-fn upsert_thread_search_index(tx: &Transaction<'_>, thread: &ThreadRecord) -> OllieResult<()> {
-    tx.execute(
-        "DELETE FROM search_index WHERE thread_id = ?1 AND turn_id = ''",
-        params![thread.thread_id],
-    )
-    .map_err(storage_err)?;
-    tx.execute(
-        "INSERT INTO search_index (thread_id, turn_id, project_id, title, body)
-         VALUES (?1, '', ?2, ?3, '')",
-        params![
-            thread.thread_id,
-            thread.project_id.as_deref().unwrap_or(""),
-            thread.title
-        ],
-    )
-    .map_err(storage_err)?;
-    Ok(())
-}
-
-fn reindex_thread_and_turns(tx: &Transaction<'_>, thread: &ThreadRecord) -> OllieResult<()> {
-    tx.execute(
-        "DELETE FROM search_index WHERE thread_id = ?1",
-        params![thread.thread_id],
-    )
-    .map_err(storage_err)?;
-    upsert_thread_search_index(tx, thread)?;
-    let turns = list_turns_tx(tx, &thread.thread_id)?;
-    for turn in &turns {
-        upsert_turn_search_index(tx, thread, turn)?;
-    }
-    Ok(())
-}
-
-fn upsert_turn_search_index(
+// Keep large assistant messages, attachments and tool calls out of the
+// truncation and fork paths. Legacy turns can lack a usable usage object.
+fn history_totals_tx(
     tx: &Transaction<'_>,
-    thread: &ThreadRecord,
-    turn: &TurnRecord,
-) -> OllieResult<()> {
-    tx.execute(
-        "DELETE FROM search_index WHERE thread_id = ?1 AND turn_id = ?2",
-        params![thread.thread_id, turn.turn_id],
+    thread_id: &str,
+    through_seq: i64,
+) -> OllieResult<(i64, i64, i64)> {
+    tx.query_row(
+        "SELECT COALESCE(MAX(seq),0),
+                COALESCE(SUM(CASE WHEN json_valid(usage_json) THEN json_extract(usage_json,'$.inputTokens') END),0),
+                COALESCE(SUM(CASE WHEN json_valid(usage_json) THEN json_extract(usage_json,'$.outputTokens') END),0)
+         FROM turns WHERE thread_id=?1 AND seq<=?2",
+        params![thread_id, through_seq],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )
-    .map_err(storage_err)?;
-
-    let mut body = String::new();
-    body.push_str(&turn.prompt);
-    if !turn.steering_notes.is_empty() {
-        body.push('\n');
-        body.push_str(&turn.steering_notes.join("\n"));
-    }
-    if !turn.assistant_text.is_empty() {
-        body.push('\n');
-        body.push_str(&turn.assistant_text);
-    }
-
-    tx.execute(
-        "INSERT INTO search_index (thread_id, turn_id, project_id, title, body)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-            thread.thread_id,
-            turn.turn_id,
-            thread.project_id.as_deref().unwrap_or(""),
-            thread.title,
-            body
-        ],
-    )
-    .map_err(storage_err)?;
-    Ok(())
+    .map_err(storage_err)
 }
 
 /// Convert arbitrary user search text into a safe FTS5 MATCH expression by splitting on
@@ -2299,29 +2089,47 @@ fn escape_like_pattern(raw: &str) -> String {
     out
 }
 
-fn extract_like_snippet(prompt: &str, assistant_text: &str, needle: &str) -> String {
-    let needle_lower = needle.to_lowercase();
-    for source in [assistant_text, prompt] {
-        let lower = source.to_lowercase();
-        if let Some(byte_pos) = lower.find(&needle_lower) {
-            // Map byte position safely onto char indices in `source`.
-            let prefix_chars = lower[..byte_pos].chars().count();
-            let chars: Vec<char> = source.chars().collect();
-            let start = prefix_chars.saturating_sub(24);
-            let end = (prefix_chars + needle.chars().count() + 48).min(chars.len());
-            let mut snippet: String = chars[start..end].iter().collect();
-            snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-            if start > 0 {
-                snippet = format!("…{snippet}");
-            }
-            if end < chars.len() {
-                snippet.push('…');
-            }
-            return snippet;
+fn map_search_hit(row: &Row<'_>, substring: Option<&str>) -> rusqlite::Result<SearchHit> {
+    let text: String = row.get(7)?;
+    let snippet = if let Some(needle) = substring {
+        // SQLite's default LIKE folds ASCII only. The byte offset in the
+        // folded string is also valid in the original UTF-8 text.
+        let offset = text
+            .to_ascii_lowercase()
+            .find(&needle.to_ascii_lowercase())
+            .unwrap_or(0);
+        let start = text[..offset]
+            .char_indices()
+            .rev()
+            .nth(23)
+            .map_or(0, |(pos, _)| pos);
+        let end = text[offset..]
+            .char_indices()
+            .nth(needle.chars().count() + 48)
+            .map_or(text.len(), |(pos, _)| offset + pos);
+        let mut snippet = text[start..end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if start > 0 {
+            snippet.insert(0, '…');
         }
-    }
-    let fallback: String = prompt.chars().take(96).collect();
-    fallback.split_whitespace().collect::<Vec<_>>().join(" ")
+        if end < text.len() {
+            snippet.push('…');
+        }
+        snippet
+    } else {
+        text
+    };
+    Ok(SearchHit {
+        thread_id: row.get(1)?,
+        thread_title: row.get(2)?,
+        project_id: row.get(3)?,
+        turn_id: row.get(4)?,
+        turn_seq: row.get(5)?,
+        updated_at: row.get(6)?,
+        snippet,
+    })
 }
 
 fn map_project_row(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
@@ -2750,6 +2558,147 @@ mod tests {
             started_at: now_rfc3339(),
             completed_at: Some(now_rfc3339()),
         }
+    }
+
+    #[test]
+    fn thread_usage_covers_unloaded_pages_and_only_retained_fork_or_revert_history() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let id = store.create_thread(Default::default()).unwrap().thread_id;
+        let empty = store.thread_usage(&id).unwrap();
+        assert_eq!(empty.finished_turns, 0);
+        assert_eq!(empty.total_cost_usd, None);
+        for seq in 1..=80 {
+            let mut turn = sample_turn(&id, seq, "message", "reply");
+            turn.usage.as_mut().unwrap().total_cost_usd = Some(0.25);
+            store.create_turn(&turn).unwrap();
+        }
+        assert_eq!(store.list_turns_page(&id, None, 40).unwrap().len(), 40);
+        let usage = store.thread_usage(&id).unwrap();
+        assert_eq!((usage.finished_turns, usage.priced_turns), (80, 80));
+        assert_eq!(usage.total_cost_usd, Some(20.0));
+        let child = store.fork_thread(&id, Some(20)).unwrap();
+        let fork_usage = store.thread_usage(&child.thread_id).unwrap();
+        assert_eq!(child.total_input_tokens + child.total_output_tokens, 3_000);
+        assert_eq!(fork_usage.total_cost_usd, Some(5.0));
+        assert!(fork_usage.context.is_none());
+        store.delete_turns_after_seq(&id, 4).unwrap();
+        let reverted = store.get_thread(&id).unwrap();
+        assert_eq!(
+            reverted.total_input_tokens + reverted.total_output_tokens,
+            600
+        );
+        assert_eq!(store.thread_usage(&id).unwrap().total_cost_usd, Some(1.0));
+        let mut unknown = sample_turn(&id, 5, "no price", "");
+        unknown.usage.as_mut().unwrap().total_cost_usd = None;
+        store.create_turn(&unknown).unwrap();
+        let mut free = sample_turn(&id, 6, "free", "");
+        free.usage.as_mut().unwrap().total_cost_usd = Some(0.0);
+        store.create_turn(&free).unwrap();
+        let mut cancelled = sample_turn(&id, 7, "cancel", "");
+        cancelled.status = TurnStatus::Cancelled;
+        cancelled.usage = None;
+        store.create_turn(&cancelled).unwrap();
+        let mut running = sample_turn(&id, 8, "in flight", "");
+        running.status = TurnStatus::Running;
+        store.create_turn(&running).unwrap();
+        let partial = store.thread_usage(&id).unwrap();
+        assert_eq!((partial.finished_turns, partial.priced_turns), (7, 5));
+        assert_eq!(partial.total_cost_usd, Some(1.0));
+
+        let mut prepared = child.clone();
+        prepared.history_epoch += 1;
+        let target = store.turn_at(&child.thread_id, 4).unwrap();
+        let mut replacement = sample_turn(&child.thread_id, 4, "replacement", "");
+        replacement.status = TurnStatus::Running;
+        replacement.usage = None;
+        let edited = store
+            .replace_turn(&target, 21, &replacement, &prepared, None, || Ok(()))
+            .unwrap();
+        assert_eq!(edited.total_input_tokens, 300);
+        assert_eq!(edited.total_output_tokens, 150);
+        let retained = store.thread_usage(&child.thread_id).unwrap();
+        assert_eq!(retained.finished_turns, 3);
+        assert_eq!(retained.total_cost_usd, Some(0.75));
+    }
+
+    #[test]
+    fn thread_usage_preserves_writer_context_across_reviews_and_rejects_stale_sessions() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let thread = store
+            .create_thread(CreateThreadInput {
+                agent_id: Some("codex".into()),
+                model_id: Some("o3".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = thread.thread_id;
+        let writer = sample_turn(&id, 1, "write", "reply");
+        store.create_turn(&writer).unwrap();
+        let mut review = sample_turn(&id, 2, "review", "feedback");
+        review.review_of_seq = Some(1);
+        review.agent_id = "antigravity".into();
+        review.usage.as_mut().unwrap().input_tokens = 970;
+        store.create_turn(&review).unwrap();
+        store
+            .bind_session(&SessionBinding {
+                thread_id: id.clone(),
+                agent_id: writer.agent_id.clone(),
+                turn_id: writer.turn_id,
+                session_id: "writing".into(),
+                epoch: thread.history_epoch,
+                workspace_root: "/tmp".into(),
+                instructions: None,
+                account_id: None,
+                has_model_override: true,
+                has_effort_override: false,
+                has_speed_override: false,
+            })
+            .unwrap();
+        let select_session = |sid: &str| {
+            store
+                .update_thread_runtime_state(
+                    &id,
+                    ThreadRuntimeUpdate {
+                        native_session_id: Some(Some(sid.into())),
+                        native_session_agent_id: Some(Some("codex".into())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        };
+        select_session("writing");
+        let usage = store.thread_usage(&id).unwrap();
+        assert_eq!(usage.finished_turns, 2);
+        assert_eq!(usage.total_cost_usd, Some(0.02));
+        assert_eq!(usage.context.unwrap().input_tokens, 100);
+        let select = |agent: &str, model: Option<&str>| {
+            store
+                .update_thread(UpdateThreadInput {
+                    thread_id: id.clone(),
+                    active_agent_id: Some(agent.into()),
+                    active_model_id: Some(model.map(str::to_owned)),
+                    ..Default::default()
+                })
+                .unwrap();
+            store.thread_usage(&id).unwrap().context
+        };
+        assert!(select("antigravity", Some("o3")).is_none());
+        assert!(select("codex", Some("other")).is_none());
+        assert!(select("codex", None).is_none());
+        assert_eq!(select("codex", Some("o3")).unwrap().input_tokens, 100);
+        select_session("different");
+        assert!(store.thread_usage(&id).unwrap().context.is_none());
+        select_session("writing");
+        let fork = store.fork_thread(&id, None).unwrap();
+        assert!(store
+            .thread_usage(&fork.thread_id)
+            .unwrap()
+            .context
+            .is_none());
+        store.delete_turns_after_seq(&id, 1).unwrap();
+        // The writer turn and its old binding survive, but the epoch changed.
+        select_session("writing");
+        assert!(store.thread_usage(&id).unwrap().context.is_none());
     }
 
     #[test]
@@ -3313,6 +3262,165 @@ mod tests {
     }
 
     #[test]
+    fn search_title_is_unique_and_rename_leaves_all_turn_documents_untouched() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let thread = store
+            .create_thread(CreateThreadInput {
+                title: Some("Neptune".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = &thread.thread_id;
+        for seq in 1..=40 {
+            store
+                .create_turn(&sample_turn(id, seq, "unrelated", "reply"))
+                .unwrap();
+        }
+        let hits = store.search_threads("Neptune", 24).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].turn_id, None);
+
+        let mut turn = store.turn_at(id, 21).unwrap();
+        let rowid = || {
+            store
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT id FROM search_documents WHERE turn_id=?1",
+                    [&turn.turn_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let original = rowid();
+        store
+            .append_steering(&turn.turn_id, "查看数据库连接池状态")
+            .unwrap();
+        turn.assistant_text = "Neptune found in src/db/pool-manager.rs:128".into();
+        store.update_turn(&turn).unwrap();
+        assert_eq!(rowid(), original);
+        let hits = store.search_threads("Neptune", 24).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|hit| hit.turn_seq == Some(21)));
+        assert!(hits.iter().any(|hit| hit.turn_id.is_none()));
+
+        // Catch a rename that reindexes turns, even if the final results agree.
+        store.conn.lock().execute_batch("
+            CREATE TEMP TRIGGER reject_turn_reindex BEFORE UPDATE ON search_documents
+                WHEN OLD.turn_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'unexpected turn update'); END;
+            CREATE TEMP TRIGGER reject_document_deletion BEFORE DELETE ON search_documents
+                BEGIN SELECT RAISE(ABORT, 'unexpected document deletion'); END;
+        ").unwrap();
+        store
+            .update_thread(UpdateThreadInput {
+                thread_id: id.clone(),
+                title: Some("Triton".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.search_threads("Triton", 24).unwrap().len(), 1);
+        for query in ["Neptune", "数据库连接池", "src/db/pool-manager.rs:128"] {
+            let hits = store.search_threads(query, 24).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].turn_seq, Some(21));
+            assert_eq!(hits[0].thread_title, "Triton");
+        }
+        assert!(store.search_threads("连接池", 1).unwrap()[0]
+            .snippet
+            .contains("连接池"));
+    }
+
+    #[test]
+    fn search_filters_scope_titles_and_authors_before_fts_and_substring_limits() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let project = sample_project(&store).project_id;
+        let create = |project_id, archived| {
+            let id = store
+                .create_thread(CreateThreadInput {
+                    project_id,
+                    title: Some("Triton 本地搜索筛选".into()),
+                    agent_id: Some("codex".into()),
+                    ..Default::default()
+                })
+                .unwrap()
+                .thread_id;
+            let mut turn = sample_turn(&id, 1, "Triton 启用搜索筛选", "");
+            turn.agent_id = "claude".into();
+            store.create_turn(&turn).unwrap();
+            store
+                .update_thread(UpdateThreadInput {
+                    thread_id: id.clone(),
+                    archived: Some(archived),
+                    ..Default::default()
+                })
+                .unwrap();
+            id
+        };
+        let target = create(Some(project.clone()), true);
+        let direct = create(None, false);
+        create(Some(project.clone()), false);
+        for query in ["Triton", "搜索筛选"] {
+            let find = |project, agent, archived| {
+                store
+                    .search_threads_filtered(query, 1, project, agent, archived)
+                    .unwrap()
+            };
+            let hits = find(Some(&project), Some("codex"), Some(true));
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].thread_id, target);
+            assert_eq!(hits[0].turn_seq, None);
+            let hits = find(None, Some("claude"), Some(true));
+            assert_eq!(hits[0].thread_id, target);
+            assert_eq!(hits[0].turn_seq, Some(1));
+            assert_eq!(find(Some(""), None, Some(false))[0].thread_id, direct);
+            assert!(find(Some(""), None, Some(true)).is_empty());
+            assert!(find(Some(&project), Some("missing"), None).is_empty());
+        }
+    }
+
+    #[test]
+    fn search_fork_keeps_its_own_prefix_and_cascading_deletes_leave_fts_consistent() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let project = sample_project(&store).project_id;
+        let parent = store
+            .create_thread(CreateThreadInput {
+                project_id: Some(project.clone()),
+                title: Some("Neptune".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let id = &parent.thread_id;
+        let first = sample_turn(id, 1, "first", "reply");
+        store.create_turn(&first).unwrap();
+        store.append_steering(&first.turn_id, "prefixnote").unwrap();
+        store
+            .create_turn(&sample_turn(id, 2, "tailtoken", ""))
+            .unwrap();
+        let child = store.fork_thread(id, Some(1)).unwrap();
+        assert_eq!(store.search_threads("Neptune", 10).unwrap().len(), 2);
+        assert_eq!(store.search_threads("prefixnote", 10).unwrap().len(), 2);
+        assert_eq!(store.search_threads("tailtoken", 10).unwrap().len(), 1);
+        store.delete_turns_after_seq(id, 0).unwrap();
+        assert!(store.search_threads("tailtoken", 10).unwrap().is_empty());
+        let hits = store.search_threads("prefixnote", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].thread_id, child.thread_id);
+        assert_ne!(hits[0].turn_id.as_deref(), Some(first.turn_id.as_str()));
+        store.delete_thread(id).unwrap();
+        store.delete_project(&project).unwrap();
+        let db = store.conn.lock();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM search_documents", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        db.execute(
+            "INSERT INTO search_index(search_index, rank) VALUES('integrity-check', 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn fts5_search_handles_special_chars_and_chinese_text() {
         let store = OllieStore::open_in_memory().unwrap();
         let proj = sample_project(&store);
@@ -3624,7 +3732,7 @@ mod tests {
         store.create_turn(&indexed_turn).unwrap();
 
         // Create a second thread whose `turns` row is updated directly without updating `search_index`.
-        // If `search_threads` unnecessarily runs the `turns LIKE` scan, this unindexed row would leak in.
+        // If `search_threads` unnecessarily runs the `LIKE` scan, this unindexed row would leak in.
         let unindexed_thread = store
             .create_thread(CreateThreadInput {
                 project_id: Some(proj.project_id.clone()),
@@ -3639,16 +3747,18 @@ mod tests {
             "修复数据库连接池泄漏问题",
         );
         store.create_turn(&unindexed_turn).unwrap();
-        store
-            .conn
-            .lock()
-            .execute(
-                "UPDATE turns SET prompt = 'sample02500 unindexed_only case_02500_001' WHERE turn_id = ?1",
-                params![unindexed_turn.turn_id],
-            )
+        // Simulate an out-of-sync FTS index only in this in-memory database.
+        let db = store.conn.lock();
+        db.execute_batch("DROP TRIGGER search_document_update")
             .unwrap();
+        db.execute(
+            "UPDATE turns SET prompt = 'sample02500 unindexed_only case_02500_001' WHERE turn_id = ?1",
+            params![unindexed_turn.turn_id],
+        )
+        .unwrap();
+        drop(db);
 
-        // 1. Standard ASCII/identifier query with an FTS5 hit MUST skip the `turns LIKE` scan!
+        // 1. Standard ASCII/identifier query with an FTS5 hit MUST skip the `LIKE` scan!
         assert!(!query_requires_like_fallback("sample02500"));
         assert!(!query_requires_like_fallback("case_02500_001"));
         assert!(!query_requires_like_fallback("boundary cases"));

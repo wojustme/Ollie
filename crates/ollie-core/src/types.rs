@@ -370,6 +370,25 @@ pub struct TokenUsage {
     pub total_cost_usd: Option<f64>,
 }
 
+/// Approximate context occupancy from the last prompt in the bound writing session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriterContextUsage {
+    pub model_id: Option<String>,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+}
+
+/// The thread record already carries the cumulative input and output token counts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUsage {
+    pub finished_turns: i64,
+    pub priced_turns: i64,
+    pub total_cost_usd: Option<f64>,
+    pub context: Option<WriterContextUsage>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnArtifactFootprint {

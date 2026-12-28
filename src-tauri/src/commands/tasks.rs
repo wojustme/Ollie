@@ -13,7 +13,7 @@ use tauri::{State, WebviewWindow};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
-const LIST_LOG_BYTES: usize = 128 * 1024;
+const PREVIEW_BYTES: usize = 128 * 1024;
 const LOG_BYTES: usize = 1024 * 1024;
 const MAX_HISTORY: usize = 48;
 const MAX_PER_SCOPE: usize = 10;
@@ -51,8 +51,16 @@ impl Status {
 pub struct WorkbenchTask {
     #[serde(flatten)]
     info: TaskInfo,
-    log: String,
     stale: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskLog {
+    task_id: String,
+    start: u64,
+    cursor: u64,
+    log: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -66,7 +74,7 @@ struct TaskInfo {
     exit_code: Option<i32>,
     started_at: u64,
     finished_at: Option<u64>,
-    truncated: bool,
+    log_cursor: u64,
     ports: Vec<u16>,
     revision: Option<String>,
 }
@@ -93,7 +101,7 @@ type Shared = Arc<Mutex<Run>>;
 struct Run {
     task: TaskInfo,
     // A bounded ring keeps verbose builds from copying the full log on
-    // every write. Only a deliberate read returns more than LIST_LOG_BYTES.
+    // every write. Lists never copy this buffer.
     log: VecDeque<u8>,
     pid: Option<u32>,
     origins: BTreeMap<u16, String>,
@@ -140,13 +148,7 @@ impl TaskRunner {
         }
     }
 
-    fn list(
-        &self,
-        project: &str,
-        thread: Option<&str>,
-        include_logs: bool,
-        root: Option<&Path>,
-    ) -> Vec<WorkbenchTask> {
+    fn list(&self, project: &str, thread: Option<&str>, root: Option<&Path>) -> Vec<WorkbenchTask> {
         self.pool
             .lock()
             .tasks
@@ -154,14 +156,12 @@ impl TaskRunner {
             .filter(|task| task.matches(project, thread))
             .filter_map(|entry| {
                 let run = entry.state.lock();
-                if Some(run.task.cwd.as_path()) == root {
-                    return Some(run.snapshot(if include_logs { LIST_LOG_BYTES } else { 0 }));
-                }
+                let stale = Some(run.task.cwd.as_path()) != root;
                 // Older jobs may still block deletion. Expose their stop handles,
                 // never their logs or check results in the new workspace.
-                run.task.status.active().then(|| WorkbenchTask {
-                    stale: true,
-                    ..run.snapshot(0)
+                (!stale || run.task.status.active()).then(|| WorkbenchTask {
+                    stale,
+                    info: run.task.clone(),
                 })
             })
             .collect()
@@ -175,6 +175,22 @@ impl TaskRunner {
             .find(|entry| entry.matches(project, thread) && entry.state.lock().task.task_id == id)
             .map(|entry| entry.state.clone())
             .ok_or_else(|| "Unknown workbench task".into())
+    }
+
+    fn read_log(
+        &self,
+        project: &str,
+        thread: Option<&str>,
+        id: &str,
+        root: &Path,
+        cursor: Option<u64>,
+    ) -> Result<TaskLog, String> {
+        let state = self.find(project, thread, id)?;
+        let run = state.lock();
+        if run.task.cwd != root {
+            return Err("Workspace changed. Reload the task list.".into());
+        }
+        Ok(run.read_log(cursor))
     }
 
     async fn start(
@@ -220,7 +236,7 @@ impl TaskRunner {
             exit_code: None,
             started_at: now_ms(),
             finished_at: None,
-            truncated: false,
+            log_cursor: 0,
             ports: Vec::new(),
             revision,
         };
@@ -269,7 +285,6 @@ impl TaskRunner {
         tokio::spawn(supervise(child, state));
         Ok(WorkbenchTask {
             info: task,
-            log: String::new(),
             stale: false,
         })
     }
@@ -292,13 +307,21 @@ impl Run {
             .expect("only valid UTF-8 is appended")
     }
 
-    fn snapshot(&self, bytes: usize) -> WorkbenchTask {
-        let mut info = self.task.clone();
-        info.truncated |= self.log.len() > bytes;
-        WorkbenchTask {
-            info,
-            log: self.tail(bytes),
-            stale: false,
+    // Cursors count sanitized UTF-8 bytes since launch. A gap in the returned
+    // range tells the client to replace its tail after a large burst or wrap.
+    fn read_log(&self, after: Option<u64>) -> TaskLog {
+        let cursor = self.task.log_cursor;
+        let bytes = match after {
+            None => LOG_BYTES, // explicitly requested scrollback
+            Some(start) if start <= cursor => (cursor - start).min(PREVIEW_BYTES as u64) as usize,
+            Some(_) => PREVIEW_BYTES,
+        };
+        let log = self.tail(bytes);
+        TaskLog {
+            task_id: self.task.task_id.clone(),
+            start: cursor - log.len() as u64,
+            cursor,
+            log,
         }
     }
 
@@ -336,10 +359,10 @@ impl Run {
                 }
             }
         }
+        self.task.log_cursor += text.len() as u64;
         let trim = (self.log.len() + text.len()).saturating_sub(LOG_BYTES);
         if trim > 0 {
             self.log.drain(..trim.min(self.log.len()));
-            self.task.truncated = true;
         }
         self.log
             .extend(&text.as_bytes()[text.len().saturating_sub(LOG_BYTES)..]);
@@ -722,33 +745,29 @@ pub async fn list_workbench_tasks(
     runner: State<'_, TaskRunner>,
     thread_id: Option<String>,
     project_id: String,
-    include_logs: Option<bool>,
 ) -> Result<Vec<WorkbenchTask>, String> {
     main_window(&window)?;
     let root = engine
         .workbench_binding(thread_id.as_deref(), &project_id)
         .ok();
-    Ok(runner.list(
-        &project_id,
-        thread_id.as_deref(),
-        include_logs.unwrap_or(true),
-        root.as_deref(),
-    ))
+    Ok(runner.list(&project_id, thread_id.as_deref(), root.as_deref()))
 }
 
 #[tauri::command]
-pub fn read_workbench_log(
+pub async fn read_workbench_log(
     window: WebviewWindow,
+    engine: State<'_, Arc<OllieEngine>>,
     runner: State<'_, TaskRunner>,
     project_id: String,
     thread_id: Option<String>,
     task_id: String,
-) -> Result<WorkbenchTask, String> {
+    cursor: Option<u64>,
+) -> Result<TaskLog, String> {
     main_window(&window)?;
-    Ok(runner
-        .find(&project_id, thread_id.as_deref(), &task_id)?
-        .lock()
-        .snapshot(LOG_BYTES))
+    let root = engine
+        .workbench_binding(thread_id.as_deref(), &project_id)
+        .map_err(err_to_string)?;
+    runner.read_log(&project_id, thread_id.as_deref(), &task_id, &root, cursor)
 }
 
 #[tauri::command]
@@ -858,10 +877,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn logs_survive_byte_boundaries_and_have_distinct_preview_and_read_limits() {
-        use tokio::io::AsyncWriteExt;
-        let state = Arc::new(Mutex::new(Run {
+    fn sample_run() -> Run {
+        Run {
             task: TaskInfo {
                 task_id: "test".into(),
                 kind: TaskKind::Server,
@@ -871,14 +888,20 @@ mod tests {
                 exit_code: None,
                 started_at: 0,
                 finished_at: None,
-                truncated: false,
+                log_cursor: 0,
                 ports: vec![],
                 revision: None,
             },
             log: VecDeque::new(),
             pid: None,
             origins: BTreeMap::new(),
-        }));
+        }
+    }
+
+    #[tokio::test]
+    async fn logs_survive_byte_boundaries_and_have_distinct_preview_and_read_limits() {
+        use tokio::io::AsyncWriteExt;
+        let state = Arc::new(Mutex::new(sample_run()));
         let (mut writer, reader) = tokio::io::duplex(1);
         let send = async move {
             writer.write_all("\x1b[32m正常\x1b[0m\n\x1b]8;;https://localhost:9000/\x1b\\文档\x1b]8;;\x07\nhttps://localhost:5100/\n".as_bytes()).await.unwrap();
@@ -889,16 +912,50 @@ mod tests {
         assert_eq!(run.origins[&5100], "https://localhost:5100/");
         assert_eq!(run.origins.len(), 1, "partial port numbers must be ignored");
         assert!(!run.origins.contains_key(&9000));
-        run.append(&"汉字".repeat(LIST_LOG_BYTES / 5));
-        let preview = run.snapshot(LIST_LOG_BYTES);
-        assert!(preview.info.truncated && preview.log.len() <= LIST_LOG_BYTES);
-        assert!(!run.snapshot(LOG_BYTES).info.truncated);
+        run.append(&"汉字".repeat(PREVIEW_BYTES / 5));
+        let preview = run.read_log(Some(0));
+        assert!(preview.start > 0 && preview.log.len() <= PREVIEW_BYTES);
+        assert_eq!(run.read_log(None).start, 0);
         run.append(&"🙂".repeat(LOG_BYTES / 4 + 1));
         run.append("end");
-        let long = run.snapshot(LOG_BYTES);
-        assert!(long.info.truncated && long.log.len() <= LOG_BYTES);
+        let long = run.read_log(None);
+        assert!(long.start > 0 && long.log.len() <= LOG_BYTES);
         assert!(!long.log.contains('�'));
         assert!(long.log.ends_with("🙂end"));
+    }
+
+    #[test]
+    fn log_reads_return_only_new_utf8_bytes_and_signal_gaps_after_a_burst() {
+        let mut run = sample_run();
+        run.append("A中文");
+        let first = run.read_log(Some(0));
+        assert_eq!(first.start, 0);
+        assert_eq!(first.cursor, 7);
+        assert_eq!(run.read_log(Some(2)).log, "文");
+        assert_eq!(run.read_log(Some(u64::MAX)).log, first.log);
+        run.append("🙂\n");
+        let next = run.read_log(Some(first.cursor));
+        assert_eq!(next.log, "🙂\n");
+        assert_eq!(next.start, first.cursor);
+        assert_eq!(next.cursor, first.cursor + 5);
+        let unchanged = run.read_log(Some(next.cursor));
+        assert_eq!(
+            (unchanged.start, unchanged.cursor),
+            (next.cursor, next.cursor)
+        );
+        assert!(unchanged.log.is_empty());
+
+        run.append(&"文".repeat(LOG_BYTES));
+        let tail = run.read_log(Some(next.cursor));
+        assert!(tail.start > next.cursor);
+        assert_eq!(tail.cursor, next.cursor + 3 * LOG_BYTES as u64);
+        assert_eq!(tail.log, "文".repeat(PREVIEW_BYTES / 3));
+        assert_eq!(tail.start + tail.log.len() as u64, tail.cursor);
+        let full = run.read_log(None);
+        assert_eq!(full.log, "文".repeat(LOG_BYTES / 3));
+        assert_eq!(full.cursor, tail.cursor);
+        run.append("done");
+        assert_eq!(run.read_log(Some(tail.cursor)).log, "done");
     }
 
     async fn launch(runner: &TaskRunner, dir: &Path, kind: TaskKind, cmd: &str) -> Shared {
@@ -917,17 +974,42 @@ mod tests {
             .unwrap()
     }
 
-    async fn wait(state: &Shared) -> WorkbenchTask {
+    async fn wait(state: &Shared) -> TaskInfo {
         timeout(Duration::from_secs(12), async {
             loop {
                 if !state.lock().task.status.active() {
-                    return state.lock().snapshot(LOG_BYTES);
+                    return state.lock().task.clone();
                 }
                 sleep(Duration::from_millis(15)).await;
             }
         })
         .await
         .expect("task should exit")
+    }
+
+    #[tokio::test]
+    async fn task_polling_is_metadata_only_and_log_reads_follow_the_active_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let runner = TaskRunner::default();
+        let job = launch(&runner, root, TaskKind::Setup, "echo final").await;
+        let task = wait(&job).await;
+        let id = &task.task_id;
+        let thread = Some("thread");
+        let rows = runner.list("project", thread, Some(root));
+        let json = serde_json::to_value(&rows[0]).unwrap();
+        assert!(json.get("log").is_none());
+        assert_eq!(json["logCursor"], task.log_cursor);
+        let tail = runner
+            .read_log("project", thread, id, root, Some(0))
+            .unwrap();
+        assert_eq!(tail.task_id, *id);
+        assert_eq!(tail.cursor, task.log_cursor);
+        assert!(tail.log.contains("final"));
+        assert!(runner.read_log("project", None, id, root, Some(0)).is_err());
+        assert!(runner
+            .read_log("project", thread, id, &root.join("other"), None)
+            .is_err());
     }
 
     #[tokio::test]
@@ -953,7 +1035,8 @@ mod tests {
                 .unwrap();
             let id = task.info.task_id;
             let run = runner.find(project, thread, &id).unwrap();
-            assert!(wait(&run).await.log.contains("sample"));
+            wait(&run).await;
+            assert!(run.lock().read_log(None).log.contains("sample"));
             ids.push(id);
         }
         assert!(runner.find("other", Some("a"), &ids[1]).is_err());
@@ -963,9 +1046,7 @@ mod tests {
 
         runner.forget_scope(None, Some("a"));
         assert!(runner.find("p", Some("a"), &ids[1]).is_err());
-        assert!(runner
-            .list("p", Some("a"), true, Some(dir.path()))
-            .is_empty());
+        assert!(runner.list("p", Some("a"), Some(dir.path())).is_empty());
         assert!(runner.find("p", None, &ids[0]).is_ok());
         assert!(runner.find("p", Some("b"), &ids[2]).is_ok());
 
@@ -994,14 +1075,15 @@ mod tests {
         )
         .await;
         let result = wait(&test).await;
-        assert_eq!(result.info.status, Status::Failed);
-        assert_eq!(result.info.exit_code, Some(7));
-        assert!(result.log.contains("tested") && result.log.contains("failure"));
-        assert_eq!(result.info.revision, Some(original));
+        assert_eq!(result.status, Status::Failed);
+        assert_eq!(result.exit_code, Some(7));
+        let log = test.lock().read_log(None).log;
+        assert!(log.contains("tested") && log.contains("failure"));
+        assert_eq!(result.revision, Some(original));
         let build = launch(&runner, root, TaskKind::Build, "echo newer > source.txt").await;
         let result = wait(&build).await;
-        assert_eq!(result.info.status, Status::Passed);
-        assert!(result.info.revision.is_none());
+        assert_eq!(result.status, Status::Passed);
+        assert!(result.revision.is_none());
         assert_eq!(
             run_git(root, &["show", ":source.txt"])
                 .await
@@ -1009,13 +1091,11 @@ mod tests {
                 .stdout,
             "initial"
         );
-        assert!(runner.list("project", None, true, Some(root)).is_empty());
-        assert!(runner
-            .list("other", Some("thread"), true, Some(root))
-            .is_empty());
-        let history = runner.list("project", Some("thread"), false, Some(root));
+        assert!(runner.list("project", None, Some(root)).is_empty());
+        assert!(runner.list("other", Some("thread"), Some(root)).is_empty());
+        let history = runner.list("project", Some("thread"), Some(root));
         assert_eq!(history.len(), 2);
-        assert!(history.iter().all(|r| r.log.is_empty()));
+        assert_eq!(history[1].info.log_cursor, log.len() as u64);
     }
 
     #[cfg(unix)]
@@ -1026,19 +1106,18 @@ mod tests {
         let runner = TaskRunner::default();
         let server = launch(&runner, shared.path(), TaskKind::Server, "sleep 60").await;
         let old = wait(&launch(&runner, shared.path(), TaskKind::Setup, "echo old").await).await;
-        let list = |root: Option<&Path>| runner.list("project", Some("thread"), true, root);
+        let list = |root: Option<&Path>| runner.list("project", Some("thread"), root);
         assert_eq!(list(Some(shared.path())).len(), 2);
         for root in [None, Some(linked.path())] {
             let entries = list(root);
             assert_eq!(entries.len(), 1);
             assert!(entries[0].stale);
-            assert!(entries[0].log.is_empty());
-            assert_ne!(entries[0].info.task_id, old.info.task_id);
+            assert_ne!(entries[0].info.task_id, old.task_id);
         }
         let new = wait(&launch(&runner, linked.path(), TaskKind::Setup, "echo new").await).await;
         let entries = list(Some(linked.path()));
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].info.task_id, new.info.task_id);
+        assert_eq!(entries[0].info.task_id, new.task_id);
         assert!(!entries[0].stale);
         runner
             .find("project", Some("thread"), &entries[1].info.task_id)
@@ -1046,7 +1125,7 @@ mod tests {
             .lock()
             .stop()
             .unwrap();
-        assert_eq!(wait(&server).await.info.status, Status::Cancelled);
+        assert_eq!(wait(&server).await.status, Status::Cancelled);
         assert_eq!(list(Some(linked.path())).len(), 1);
     }
 
@@ -1071,16 +1150,14 @@ mod tests {
             wait(&launch(&runner, root, TaskKind::Setup, "true").await).await;
         }
         assert_eq!(
-            runner
-                .list("project", Some("thread"), true, Some(root))
-                .len(),
+            runner.list("project", Some("thread"), Some(root)).len(),
             MAX_PER_SCOPE
         );
         assert!(runner.busy(Some("project"), None));
         assert!(runner.busy(None, Some("thread")));
         assert!(!runner.busy(None, Some("other")));
         runner.shutdown();
-        assert_eq!(wait(&server).await.info.status, Status::Cancelled);
+        assert_eq!(wait(&server).await.status, Status::Cancelled);
         assert!(!runner.busy(Some("project"), None));
         assert!(start().await.is_err());
     }
@@ -1115,7 +1192,7 @@ mod tests {
         );
         server.lock().stop().unwrap();
         assert!(server.lock().origin(port).is_err());
-        assert_eq!(wait(&server).await.info.status, Status::Cancelled);
+        assert_eq!(wait(&server).await.status, Status::Cancelled);
         timeout(Duration::from_secs(3), async {
             while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
                 sleep(Duration::from_millis(50)).await;

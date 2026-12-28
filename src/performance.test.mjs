@@ -2485,112 +2485,123 @@ test("remote Arena conversations isolate approvals, attachments, steering, revie
   }
 });
 
-test("ContextUsageRing usage signature stays primitive-stable across streaming deltas and recomputes on usage updates", async () => {
-  ensureTsHooks();
-  const {
-    computeContextUsageStats,
-    getThreadUsageSignature,
-    parseThreadUsageSignature,
-    summarizeThreadUsage,
-  } = await import("./components/ContextUsageRing.tsx");
-
-  assert.equal(getThreadUsageSignature(undefined), "");
-  assert.equal(getThreadUsageSignature([]), "");
-  assert.equal(parseThreadUsageSignature(""), null);
-  assert.equal(computeContextUsageStats(null, 200_000), null);
-
-  const completedTurn = {
-    turnId: "turn_1",
-    threadId: "thr_stream_usage",
-    seq: 1,
-    agentId: "codex",
-    status: "completed",
-    assistantText: "Done",
-    reasoningText: "",
-    toolCalls: [],
-    usage: {
-      inputTokens: 100_000,
-      outputTokens: 20_000,
-      cacheReadTokens: 80_000,
-      cacheWriteTokens: 0,
-      totalCostUsd: 0.125,
-    },
+test("thread usage and cost remain stable across pages and cache eviction", async (t) => {
+  const { getState, handleEngineEvent, storeActions } = await loadStoreModule();
+  const { computeContextUsageStats, getThreadUsageSignature } = await import("./components/ContextUsageRing.tsx");
+  await storeActions.init();
+  const threadId = "thr_full_usage";
+  const thread = {
+    threadId, projectId: null, status: "idle", historyEpoch: 1, updatedAt: "2026-12-26T10:00:00.000Z",
+    activeAgentId: "codex", activeModelId: "writer", nativeSessionId: "writer-session",
+    nativeSessionAgentId: "codex", totalInputTokens: 8000, totalOutputTokens: 8000,
   };
-  const runningTurn = {
-    turnId: "turn_2",
-    threadId: "thr_stream_usage",
-    seq: 2,
-    agentId: "codex",
-    status: "running",
-    assistantText: "",
-    reasoningText: "",
-    toolCalls: [],
-    usage: null,
+  const usage = {
+    finishedTurns: 80, pricedTurns: 80, totalCostUsd: 20,
+    context: { modelId: "writer", inputTokens: 100, cacheReadTokens: 80 },
   };
-
-  const beforeStart = [completedTurn];
-  const initialSig = getThreadUsageSignature(beforeStart);
-  assert.ok(initialSig.length > 0);
-  // Same array reference hits WeakMap cache
-  assert.equal(summarizeThreadUsage(beforeStart), summarizeThreadUsage(beforeStart));
-
-  // Starting a running turn and emitting 30 streaming delta frames must keep the exact same primitive signature
-  let turns = [completedTurn, runningTurn];
-  assert.equal(getThreadUsageSignature(turns), initialSig);
-  for (let i = 0; i < 30; i++) {
-    turns = [
-      completedTurn,
-      {
-        ...turns[1],
-        assistantText: turns[1].assistantText + `chunk-${i} `,
-        reasoningText: turns[1].reasoningText + `think-${i} `,
-      },
-    ];
-    assert.equal(getThreadUsageSignature(turns), initialSig);
-  }
-
-  // Stats computation & tone thresholds
-  const parsed = parseThreadUsageSignature(initialSig);
-  assert.deepEqual(parsed, {
-    latestInput: 100_000,
-    latestCacheRead: 80_000,
-    totalIn: 100_000,
-    totalOut: 20_000,
-    totalCost: 0.125,
+  const models = [{ id: "other", contextWindow: 200 }, { id: "writer", contextWindow: 1000 }];
+  t.mock.method(previewBackend, "listTurnsPage", async (id, before, limit) => {
+    assert.equal(id, threadId);
+    assert.equal(limit, 40);
+    return page((before ?? 81) - 1).map((t) => ({
+      ...t, turnId: "turn" + t.seq, threadId, usage: { inputTokens: 100, outputTokens: 100, totalCostUsd: 0.25 },
+    }));
   });
-  const normalStats = computeContextUsageStats(parsed, 200_000);
-  assert.equal(normalStats.pct, 50);
-  assert.equal(normalStats.tone, "normal");
-  assert.equal(normalStats.cacheHitPct, 80);
-  assert.equal(normalStats.totalTokens, 120_000);
-  assert.equal(normalStats.totalCostText, "$0.1250");
-  assert.equal(computeContextUsageStats(parsed, 150_000).tone, "warn");
-  assert.equal(computeContextUsageStats(parsed, 110_000).tone, "danger");
-  assert.equal(computeContextUsageStats(parsed, null).tone, "neutral");
+  handleEngineEvent({ type: "thread_updated", thread });
+  const verify = (loaded) => {
+    assert.equal(getState().turnsByThread[threadId]?.length ?? 0, loaded);
+    const saved = getState().threads.find((th) => th.threadId === threadId);
+    assert.equal(getThreadUsageSignature(saved), getThreadUsageSignature(thread));
+    const stats = computeContextUsageStats(saved, usage, models, "writer");
+    assert.equal(stats.totalTokens, 16_000);
+    assert.equal(stats.totalCostText, "$20.0000");
+    assert.equal(stats.partialCost, null);
+    assert.equal(stats.cacheHitPct, 80);
+    assert.equal(stats.pct, 10);
+  };
+  try {
+    await storeActions.loadTurns(threadId);
+    verify(40);
+    await storeActions.loadTurnAt(threadId, 10);
+    verify(80);
+    storeActions.releaseInactiveHistory();
+    verify(0);
+  } finally {
+    handleEngineEvent({ type: "thread_deleted", threadId });
+  }
+});
 
-  // Completing the turn with new usage updates the signature immediately (including zero cost)
-  const finishedTurns = [
-    completedTurn,
-    {
-      ...turns[1],
-      status: "completed",
-      usage: {
-        inputTokens: 170_000,
-        outputTokens: 30_000,
-        cacheReadTokens: 180_000,
-        cacheWriteTokens: 0,
-        totalCostUsd: 0,
-      },
-    },
-  ];
-  const finishedSig = getThreadUsageSignature(finishedTurns);
-  assert.notEqual(finishedSig, initialSig);
-  const finishedStats = computeContextUsageStats(parseThreadUsageSignature(finishedSig), 200_000);
-  assert.equal(finishedStats.effectivePromptTokens, 180_000);
-  assert.equal(finishedStats.pct, 90);
-  assert.equal(finishedStats.tone, "danger");
-  assert.equal(finishedStats.totalTokens, 320_000);
-  assert.equal(finishedStats.totalCostText, "$0.1250");
+test("context estimates use the bound model and disclose partial price coverage", async () => {
+  ensureTsHooks();
+  const { computeContextUsageStats, getThreadUsageSignature } = await import("./components/ContextUsageRing.tsx");
+  const thread = { threadId: "usage", activeAgentId: "codex", historyEpoch: 1,
+    nativeSessionId: "current", totalInputTokens: 170_000, totalOutputTokens: 30_000 };
+  const usage = { finishedTurns: 3, pricedTurns: 1, totalCostUsd: 0.125,
+    context: { modelId: "writer", inputTokens: 100_000, cacheReadTokens: 80_000 } };
+  const stats = (limit, model = "writer", data = usage) =>
+    computeContextUsageStats(thread, data, [{ id: "writer", contextWindow: limit }], model);
+  assert.equal(stats(200_000).tone, "normal");
+  assert.equal(stats(150_000).tone, "warn");
+  assert.equal(stats(110_000).tone, "danger");
+  assert.equal(stats(null).tone, "neutral");
+  assert.equal(stats(200_000, "other").pct, null);
+  assert.equal(stats(200_000, null).pct, 50);
+  assert.equal(stats(200_000, null, { ...usage, context: null }).pct, null);
+  assert.equal(stats(200_000, null, { ...usage, context: null }).totalTokens, 200_000);
+  const cached = stats(200_000, null, { ...usage, context: { ...usage.context, cacheReadTokens: 180_000 } });
+  assert.equal(cached.effectivePromptTokens, 180_000);
+  assert.equal(cached.pct, 90);
+  assert.equal(cached.cacheHitPct, 100);
+  assert.equal(cached.totalCostText, "$0.1250");
+  assert.deepEqual(cached.partialCost, { priced: 1, total: 3 });
+  const free = stats(null, null, { ...usage, totalCostUsd: 0 });
+  assert.equal(free.partialCost.priced, 1);
+  assert.equal(free.totalCostText, "$0.0000");
+  assert.equal(stats(null, null, { ...usage, totalCostUsd: null, pricedTurns: 0 }).totalCostText, null);
+  for (const patch of [{ activeAgentId: "claude" }, { activeModelId: "changed" }, { historyEpoch: 2 },
+    { threadId: "fork" }, { nativeSessionId: "other" }]) {
+    assert.notEqual(getThreadUsageSignature(thread), getThreadUsageSignature({ ...thread, ...patch }));
+  }
+});
+
+test("preview usage counts peer reviews separately from the writer and trims fork and revert totals", async (t) => {
+  ensureTsHooks();
+  const { threadUsage } = await import("./ipc/commands.ts");
+  const { threadId } = await previewBackend.createThread({ projectId: null, agentId: "codex", modelId: "writer" });
+  const finished = async (n) => t.waitFor(async () => {
+    assert.equal((await threadUsage(threadId)).finishedTurns, n);
+  }, { timeout: 6000 });
+  let child;
+  try {
+    await previewBackend.sendMessage({ threadId, prompt: "write" });
+    await finished(1);
+    const first = await threadUsage(threadId);
+    assert.equal(first.context.modelId, "writer");
+    await previewBackend.reviewTurn(threadId, 1);
+    await finished(2);
+    const reviewed = await threadUsage(threadId);
+    assert.equal(reviewed.totalCostUsd, first.totalCostUsd * 2);
+    assert.deepEqual(reviewed.context, first.context);
+    await previewBackend.updateThread({ threadId, activeModelId: "different" });
+    assert.equal((await threadUsage(threadId)).context, null);
+    await previewBackend.updateThread({ threadId, activeAgentId: "antigravity", activeModelId: "writer" });
+    assert.equal((await threadUsage(threadId)).context, null);
+    await previewBackend.updateThread({ threadId, activeAgentId: "codex" });
+    child = await previewBackend.forkThread(threadId, 1);
+    assert.equal(child.totalInputTokens, first.context.inputTokens);
+    assert.equal((await threadUsage(child.threadId)).totalCostUsd, first.totalCostUsd);
+    assert.equal((await threadUsage(child.threadId)).context, null);
+    const reverted = await previewBackend.revertThreadToTurn(threadId, 1);
+    assert.equal(reverted.totalInputTokens, child.totalInputTokens);
+    assert.equal(reverted.totalOutputTokens, child.totalOutputTokens);
+    assert.equal((await threadUsage(threadId)).context, null);
+    const empty = await previewBackend.revertThreadToTurn(threadId, 0);
+    assert.equal(empty.totalInputTokens + empty.totalOutputTokens, 0);
+    assert.equal((await threadUsage(threadId)).totalCostUsd, null);
+  } finally {
+    if (child) await previewBackend.deleteThread(child.threadId);
+    await previewBackend.deleteThread(threadId);
+  }
 });
 
 test("Composer and ContextUsageRing store selectors remain Object.is-stable during streaming turn_delta bursts", async () => {
@@ -2598,6 +2609,11 @@ test("Composer and ContextUsageRing store selectors remain Object.is-stable duri
   const { getThreadUsageSignature } = await import("./components/ContextUsageRing.tsx");
 
   const threadId = "thr_selector_stability_test";
+  const thread = {
+    threadId, status: "running", historyEpoch: 1, activeAgentId: "codex", projectId: null,
+    totalInputTokens: 0, totalOutputTokens: 0, updatedAt: "2026-12-26T10:00:00.000Z",
+  };
+  handleEngineEvent({ type: "thread_updated", thread });
   const baseTurn = {
     turnId: "turn_sel_1",
     threadId,
@@ -2638,7 +2654,7 @@ test("Composer and ContextUsageRing store selectors remain Object.is-stable duri
       lastTurnAgentId: last?.agentId ?? null,
       lastTurnReviewOfSeq: last?.reviewOfSeq ?? null,
       previousAgent: handoffFrom(turns, "codex"),
-      usageSig: getThreadUsageSignature(turns),
+      usageSig: getThreadUsageSignature(s.threads.find((th) => th.threadId === threadId)),
     };
   };
 
@@ -2690,6 +2706,11 @@ test("Composer and ContextUsageRing store selectors remain Object.is-stable duri
         },
       },
     });
+    assert.equal(selectorChanges, 0);
+    handleEngineEvent({ type: "thread_updated", thread: {
+      ...thread, status: "idle", totalInputTokens: 12_000, totalOutputTokens: 3_000,
+      updatedAt: "2026-12-26T10:00:05.000Z",
+    } });
     assert.equal(selectorChanges, 1);
     assert.ok(prev.usageSig.length > 0);
   } finally {

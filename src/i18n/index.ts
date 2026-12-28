@@ -742,7 +742,13 @@ const enUS = {
   mcpServerEnabledToast: "Enabled MCP server “{name}”",
   mcpServerDisabledToast: "Disabled MCP server “{name}”",
   // Search & Command Palette
-  searchPlaceholder: "Search threads and turns (SQLite FTS5)…",
+  searchPlaceholder: "Search titles, messages and replies…",
+  searchAllProjects: "All projects and chats",
+  searchAllAgents: "All agents",
+  searchArchiveFilter: "Archive status",
+  searchAllThreads: "All conversations",
+  searchUnarchived: "Unarchived",
+  searchFailed: "Could not search conversations. Please try again.",
   noSearchResults: "No matching threads or turns.",
   commandPlaceholder: "Type a command or thread title…",
   // Settings
@@ -835,7 +841,9 @@ const enUS = {
   chatViewLabel: "Chat",
   // Context Usage Ring, Thumbnails, Retry, File Ref, Sidebar Filter & Context Menu
   contextUsageTitle: "Context Window",
-  contextUsageUsed: "{used} / {limit} ({pct}%)",
+  contextUsageUsed: "Estimated from last writer input · {used} / {limit} ({pct}%)",
+  contextUsageUnknown: "No context estimate for the current writing session.",
+  contextUsageCostCoverage: "Cost reported for {priced} of {total} finished turns.",
   contextUsageNoLimit: "{used} tokens (latest prompt)",
   contextUsageCacheHit: "Cache hit",
   contextUsageTotalTokens: "Thread total",
@@ -1711,7 +1719,13 @@ const zhCN: Dictionary = {
   mcpServerEnabledToast: "已启用 MCP 服务「{name}」",
   mcpServerDisabledToast: "已停用 MCP 服务「{name}」",
   // Search & Command Palette
-  searchPlaceholder: "全文搜索会话与对话内容（SQLite FTS5）…",
+  searchPlaceholder: "搜索会话标题、消息或回复…",
+  searchAllProjects: "全部项目与单聊",
+  searchAllAgents: "全部智能体",
+  searchArchiveFilter: "归档状态",
+  searchAllThreads: "全部会话",
+  searchUnarchived: "未归档",
+  searchFailed: "搜索会话失败，请重试。",
   noSearchResults: "未找到匹配的会话或轮次。",
   commandPlaceholder: "输入命令或会话标题…",
   // Settings
@@ -1804,7 +1818,9 @@ const zhCN: Dictionary = {
   chatViewLabel: "对话",
   // Context Usage Ring, Thumbnails, Retry, File Ref, Sidebar Filter & Context Menu
   contextUsageTitle: "上下文窗口占用",
-  contextUsageUsed: "{used} / {limit}（{pct}%）",
+  contextUsageUsed: "按最近一次编写输入估算 · {used} / {limit}（{pct}%）",
+  contextUsageUnknown: "当前编写会话暂无可靠的上下文估算。",
+  contextUsageCostCoverage: "已结束 {total} 轮，其中 {priced} 轮上报了费用。",
   contextUsageNoLimit: "最近输入 {used} tokens",
   contextUsageCacheHit: "缓存命中率",
   contextUsageTotalTokens: "会话累计",
@@ -2095,7 +2111,8 @@ export function formatTurnUsageTooltip(usage: TokenUsage, locale: Locale): strin
 }
 
 export function formatCost(usd: number | null | undefined): string | null {
-  if (usd == null || Number.isNaN(usd)) return null;
+  if (usd == null || !Number.isFinite(usd)) return null;
+  if (usd === 0) return "$0.0000";
   if (usd < 0.0001) return "<$0.0001";
   return `$${usd.toFixed(4)}`;
 }

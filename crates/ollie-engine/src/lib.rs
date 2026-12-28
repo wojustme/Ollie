@@ -468,6 +468,10 @@ impl OllieEngine {
         self.store.list_snapshot_seqs(thread_id)
     }
 
+    pub fn thread_usage(&self, thread_id: &str) -> OllieResult<ollie_core::ThreadUsage> {
+        self.store.thread_usage(thread_id)
+    }
+
     pub fn list_turns(&self, thread_id: &str) -> OllieResult<Vec<TurnRecord>> {
         self.store.list_turns(thread_id)
     }
@@ -700,7 +704,19 @@ impl OllieEngine {
     // =========================================================================
 
     pub fn search_threads(&self, query: &str, limit: Option<usize>) -> OllieResult<Vec<SearchHit>> {
-        self.store.search_threads(query, limit.unwrap_or(20))
+        self.search_threads_filtered(query, limit, None, None, None)
+    }
+
+    pub fn search_threads_filtered(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        project_id: Option<&str>,
+        agent_id: Option<&str>,
+        archived: Option<bool>,
+    ) -> OllieResult<Vec<SearchHit>> {
+        self.store
+            .search_threads_filtered(query, limit.unwrap_or(20), project_id, agent_id, archived)
     }
 
     // =========================================================================

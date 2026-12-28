@@ -67,6 +67,7 @@ An absent or null `ssh.proxy` disables forwarding. `{ "port": null }` uses the b
 - `fork_thread(threadId: string, throughSeq?: number | null) -> ThreadRecord`
 - `list_turns(threadId: string) -> TurnRecord[]` (compatibility)
 - `list_turns_page(threadId: string, beforeSeq?: number | null, limit?: number) -> TurnRecord[]`
+- `thread_usage(threadId: string) -> ThreadUsage`
 - `send_message(input: SendMessageInput) -> TurnRecord`
 - `review_turn(threadId: string, turnSeq: number) -> TurnRecord`
 - `steer_turn(threadId: string, note: string) -> void`
@@ -80,6 +81,8 @@ An absent or null `ssh.proxy` disables forwarding. `{ "port": null }` uses the b
 - Deleting a project cascades only threads belonging to that project; standalone chats (`projectId: null`) and their search index entries are never affected.
 
 A page contains the last 40 turns by default, in ascending sequence order. The navigator uses a 12-turn neighbourhood for explicit jumps. Pass the first sequence as the exclusive `beforeSeq` cursor. Limits are clamped to 1–200. On project and thread edits or message submission, omitting a model, reasoning or speed override preserves the previous selection for the same agent. Explicit `null` clears it.
+
+Use `ThreadRecord.totalInputTokens` and `totalOutputTokens` for cumulative usage across all pages. `ThreadUsage` returns `{ finishedTurns, pricedTurns, totalCostUsd, context }`. Cost covers only finished turns that reported a price, including reviews. A null cost means no price was reported. A non-null `context` contains `{ modelId, inputTokens, cacheReadTokens }` from a completed writer turn bound to the active session. A null context means the current window usage is unknown.
 
 `send_message` can wait in a cancellable queue. A cancelled queued request rejects without creating a turn. After `turn_started`, `cancel_turn` signals the runner and `turn_finished` supplies the final state. Codex and ACP steering only succeeds after a remote acknowledgement.
 
@@ -151,24 +154,26 @@ Use relative paths separated by `/` and `""` for the root listing. Paths and que
 #### Checks and development servers
 
 - `start_workbench_task(projectId: string, kind: TaskKind, command: string, threadId?: string | null) -> WorkbenchTask`
-- `list_workbench_tasks(projectId: string, threadId?: string | null, includeLogs?: boolean) -> WorkbenchTask[]`
-- `read_workbench_log(projectId: string, taskId: string, threadId?: string | null) -> WorkbenchTask`
+- `list_workbench_tasks(projectId: string, threadId?: string | null) -> WorkbenchTask[]`
+- `read_workbench_log(projectId: string, taskId: string, threadId?: string | null, cursor?: number | null) -> TaskLog`
 - `stop_workbench_task(projectId: string, taskId: string, threadId?: string | null) -> void`
 - `workbench_revision(projectId: string, threadId?: string | null) -> string | null`
 - `open_workbench_port(projectId: string, taskId: string, port: number, threadId?: string | null) -> void`
 
 `TaskKind` is `test | lint | build | setup | server`. A nonblank command of up to 8,192 bytes without NUL runs with closed stdin under `/bin/sh -c` on macOS or `cmd.exe` on Windows. Terminals and tasks run as the local user independently of agent approval modes. Only one task of each kind may run per canonical directory, with eight active tasks across the app.
 
-`WorkbenchTask` returns `{ taskId, kind, command, cwd, status, exitCode, startedAt, finishedAt, log, truncated, ports, revision, stale }`. Lists exclude completed tasks from earlier directories and mark active ones as `stale` with an empty log. The UI offers a stop action for these tasks and excludes them from current checks and port previews. Status is `running | stopping | passed | failed | cancelled`. Timestamps are Unix milliseconds. `finishedAt`, `exitCode` and `revision` are nullable. In-memory history is newest first, capped at 10 tasks per scope and 48 overall. Lists include the last 128 KiB of combined output by default. Set `includeLogs: false` for empty log strings or call `read_workbench_log` for up to the last 1 MiB. `truncated` flags omitted output.
+`WorkbenchTask` returns metadata only, `{ taskId, kind, command, cwd, status, exitCode, startedAt, finishedAt, logCursor, ports, revision, stale }`. Lists exclude completed tasks from earlier directories and mark active ones as `stale`. The UI offers a stop action for these tasks and excludes them from current checks and port previews. Log reads require the current directory binding. Status is `running | stopping | passed | failed | cancelled`. Timestamps are Unix milliseconds. `finishedAt`, `exitCode` and `revision` are nullable. In-memory history is newest first, capped at 10 tasks per scope and 48 overall.
+
+`TaskLog` returns `{ taskId, start, cursor, log }`. The offsets and `logCursor` count UTF-8 bytes of sanitized, combined output from launch. Read only the selected task when `logCursor` advances, including on the final status update. Begin at cursor 0 and pass the returned cursor for the next read. Each incremental reply covers `[start, cursor)` and contains at most the latest 128 KiB. If `start` differs from the requested position, replace the displayed tail because output was skipped or the cursor was invalid. A null or omitted cursor requests the full retained tail, up to 1 MiB, for the explicit “Show more” action. A positive start in that response indicates older output was evicted.
 
 `workbench_revision` returns the current Git tree ID, including uncommitted changes, or null when unavailable. Completed tests, lint and builds retain a revision only if the tree matches before and after execution. Setup and server tasks have no revision. The landing dialog compares the latest check of each kind in this thread with the complete proposed merge tree (`LandingPreview.diff.headRef`). Partial selections are always unverified. Checks never block landing.
 
 Run servers in the foreground. `ports` lists up to 16 detected local ports. macOS checks the server process group's TCP listeners again before opening a port. Windows uses local addresses reported in the log. The opener accepts a listed port on a running server and constructs an HTTP(S) loopback origin.
 
 ### Search (SQLite FTS5)
-- `search_threads(query: string, limit?: number | null) -> SearchHit[]`
+- `search_threads(query: string, limit?: number | null, projectId?: string | null, agentId?: string | null, archived?: boolean | null) -> SearchHit[]`
 
-`SearchHit.projectId: string | null` is `null` for hits originating from standalone direct chats and the owning project ID for project-scoped thread hits.
+Omit filters or pass null to include all results. An empty `projectId` selects standalone chats, which return `SearchHit.projectId = null`. A nonempty project ID restricts the query to that project. The agent filter matches the current agent for titles and the actual author for turns. Set `archived` to true for archived conversations or false for unarchived ones. Each title appears at most once. Turn matches come from the prompt, steering notes or reply. The result limit defaults to 20 and is clamped to 1–200.
 
 ### Agents, Doctor & Browser-Use MCP
 - `run_agent_doctor() -> AgentDoctorItem[]`
