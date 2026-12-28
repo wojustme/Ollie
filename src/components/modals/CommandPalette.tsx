@@ -99,6 +99,14 @@ export const CommandPalette: React.FC = () => {
         shortcut: modKey("1"),
         run: () => storeActions.setActiveTab("chat"),
       },
+      {
+        id: "global-tasks",
+        label: locale === "zh-CN" ? "全局任务" : "All tasks",
+        keywords: "activity queue terminal checks reviews 终端 队列 审查",
+        shortcut: isMacPlatform ? "⌘⇧J" : "Ctrl+Shift+J",
+        group: grpView,
+        run: () => storeActions.openModal("tasks"),
+      },
       ...(activeProject && activeProject.projectId === activeScopeProjectId && !activeProject.ssh
         ? (["files", "terminal", "checks", "services"] as const).map((tool, i) => ({
             id: "workbench-" + tool,

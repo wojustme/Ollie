@@ -309,6 +309,12 @@ pub async fn operate(
     let repo = repository(&workspace.repo_root).await?;
     let thread = &workspace.thread_id;
     Ok(match action {
+        Action::ListRescues => {
+            Reply::Rescues(ollie_workspace::recovery::list_rescues(&worktree).await?)
+        }
+        Action::ReviewRecovery(request) => Reply::Recovery(Box::new(
+            workspace.review_recovery(&worktree, &request, true).await?,
+        )),
         Action::DiscardEditPre { seq } => {
             let id = workspace
                 .snapshot_edits

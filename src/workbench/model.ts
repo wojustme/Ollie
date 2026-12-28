@@ -24,6 +24,8 @@ export interface WorkbenchTask {
   ports: number[];
   revision: string | null;
   stale: boolean;
+  checkName?: string;
+  landing?: LandingSelection;
 }
 
 export interface TaskLog {
@@ -96,6 +98,8 @@ export function suggestCommands(names: readonly string[], packageJson?: string |
     try {
       const scripts = JSON.parse(packageJson || "{}")?.scripts;
       const script = (...options: string[]) => options.find((key) => typeof scripts?.[key] === "string");
+      // Mixed Rust / web repositories often expose their combined suite here.
+      if (has("Cargo.toml") && script("check")) commands.test = pm + " run check";
       const choices: Commands = {
         test: script("test", "test:unit", "test:frontend"), lint: script("lint", "typecheck"),
         build: script("build"), server: script("dev", "start", "serve", "preview"),
@@ -150,7 +154,7 @@ export function taskExcerpt(task: WorkbenchTask, output: TaskLog, zh: boolean, q
 
 export function latestChecks(history: WorkbenchTask[]) {
   return (["test", "lint", "build"] as const).flatMap((k) => {
-    const task = history.filter((t) => t.kind === k).sort((a,b) => b.startedAt - a.startedAt)[0];
+    const task = history.filter((t) => !t.landing && !t.checkName && !t.stale && t.kind === k).sort((a,b) => b.startedAt - a.startedAt)[0];
     return task ? [task] : [];
   });
 }
@@ -162,6 +166,59 @@ export function checkLabel(task: WorkbenchTask, tree: string | null, zh: boolean
   return statusLabel(task.status, zh);
 }
 
+export type NamedTest = { name: string; command: string };
+export type ProjectCheck = { kind: "test" | "lint" | "build"; name?: string; command: string };
+export type LandingSelection = {
+  targetBranch: string; revision: string; fileCount: number; selectedIndices: number[];
+};
+
+export function validCommand(command: unknown): command is string {
+  return typeof command === "string" && !!command.trim() && !/[\r\n\0]/.test(command)
+    && new TextEncoder().encode(command).byteLength <= 8192;
+}
+
+export function validCheckName(name: unknown): name is string {
+  return typeof name === "string" && !!name.trim() && !/[\x00-\x1f\x7f-\x9f]/.test(name)
+    && new TextEncoder().encode(name).byteLength <= 128;
+}
+
+export function decodeNamedTests(raw: string | null): NamedTest[] {
+  const tests = new Map<string, NamedTest>();
+  try {
+    const parsed: unknown = JSON.parse(raw ?? "[]");
+    if (Array.isArray(parsed)) for (const item of parsed) {
+      if (!validCheckName(item?.name) || !validCommand(item?.command)) continue;
+      const name = item.name.trim();
+      if (!tests.has(name)) tests.set(name, { name, command: item.command.trim() });
+    }
+  } catch { /* Ignore malformed settings without affecting other project commands. */ }
+  return [...tests.values()];
+}
+
+export function projectChecks(commands: Commands, tests: NamedTest[]): ProjectCheck[] {
+  const defaults = (["test", "lint", "build"] as const).flatMap((kind) => {
+    const command = commands[kind];
+    return command ? [{ kind, command: command.trim() }] : [];
+  });
+  return [...defaults, ...tests.map(({ name, command }) => ({ kind: "test" as const, name, command }))];
+}
+
+// Native history is newest first. Never fall back to an older passing result
+// after rerunning a check with a different command or a different selection.
+export function checkRun(tasks: WorkbenchTask[], kind: TaskKind, name?: string, landing = false) {
+  return tasks.find((t) => !t.stale && !!t.landing === landing && t.kind === kind && t.checkName === name);
+}
+
+export function matchesSelection(task: WorkbenchTask, check: ProjectCheck, selection: LandingSelection) {
+  const actual = task.landing;
+  return !!actual && !task.stale && task.kind === check.kind && task.command === check.command
+    && task.checkName === check.name && actual.targetBranch === selection.targetBranch
+    && actual.revision === selection.revision && selection.fileCount > 0
+    && actual.fileCount === selection.fileCount && actual.selectedIndices.length === selection.fileCount
+    && selection.selectedIndices.length === selection.fileCount
+    && actual.selectedIndices.every((value, i) => value === selection.selectedIndices[i]);
+}
+
 // Validate persisted overrides without retaining extra keys from older formats.
 export function decodeCommands(raw: string | null): Commands {
   const result: Commands = {};
@@ -169,8 +226,7 @@ export function decodeCommands(raw: string | null): Commands {
     const parsed = JSON.parse(raw ?? "{}");
     for (const key of kinds) {
       const value = parsed?.[key];
-      if (typeof value === "string" && value.trim() && !/[\r\n\0]/.test(value)
-        && new TextEncoder().encode(value).byteLength <= 8192) result[key] = value;
+      if (validCommand(value)) result[key] = value;
     }
   } catch { /* An unreadable preference must not prevent using the workspace. */ }
   return result;

@@ -1,0 +1,74 @@
+.overview-toolbar, .overview-toolbar label, .overview-actions, .overview-confirm, .overview-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.overview-toolbar label {
+  flex: 1;
+  padding: 7px 10px;
+  color: var(--ink-muted);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+.overview-toolbar label:focus-within { border-color: var(--accent); }
+.overview-toolbar input {
+  width: 100%;
+  border: none;
+  outline: none;
+  font: inherit;
+  background: transparent;
+  color: var(--ink-primary);
+}
+.overview-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  max-height: 60vh;
+}
+.overview-row {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 4px;
+}
+.overview-row + .overview-row { border-top: 1px solid var(--border-subtle); }
+.overview-row > svg { align-self: start; margin-top: 2px; color: var(--accent); }
+.overview-info { overflow-wrap: anywhere; font-size: 13px; }
+.overview-name { flex-wrap: wrap; gap: 4px 8px; }
+.overview-name span {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 11px;
+}
+.overview-row[data-attention="true"] .overview-name span {
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+}
+.overview-scope { margin: 4px 0 2px; color: var(--ink-secondary); }
+.overview-path { font-size: 11.5px; color: var(--ink-muted); user-select: text; }
+.overview-confirm {
+  grid-column: 2 / -1;
+  padding: 8px 10px;
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+}
+.overview-confirm span { flex: 1; }
+.overview-error { color: var(--status-danger); overflow-wrap: anywhere; }
+.overview-empty {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: 48px 0;
+  color: var(--ink-muted);
+}
+@media (max-width: 680px) {
+  .overview-actions { grid-column: 2 / -1; justify-content: flex-end; }
+}

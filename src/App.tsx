@@ -11,6 +11,7 @@ import { ToastHost } from "./components/ToastHost";
 import { usePerformance } from "./usePerformance";
 
 const Workbench = lazy(() => import("./workbench/Workbench"));
+const TaskOverview = lazy(() => import("./tasks/TaskOverview"));
 const GitDiffPane = lazy(() =>
   import("./panes/GitDiffPane").then((m) => ({ default: m.GitDiffPane }))
 );
@@ -38,6 +39,7 @@ const DisconnectSsh = lazy(() =>
 const DeleteSshThread = lazy(() =>
   import("./components/modals/SshModal").then((m) => ({ default: m.DeleteSshThread }))
 );
+const RecoveryModal = lazy(() => import("./components/modals/RecoveryModal"));
 const DeleteThreadModal = lazy(() =>
   import("./components/modals/DeleteThreadModal").then((m) => ({
     default: m.DeleteThreadModal,
@@ -65,6 +67,7 @@ export const App: React.FC = () => {
   usePerformance();
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
   const activeTab = useStoreSelector((s) => s.activeTab);
+  const workbenchLaunch = useStoreSelector((s) => s.workbenchLaunch);
   const settingsSection = useStoreSelector((s) => s.settingsSection);
   const diffDrawerOpen = useStoreSelector((s) => s.diffDrawerOpen);
   const diffDrawerWidth = useStoreSelector((s) => s.diffDrawerWidth);
@@ -189,7 +192,8 @@ export const App: React.FC = () => {
     const onKeyDown = (ev: KeyboardEvent) => {
       const isMod = ev.metaKey || ev.ctrlKey;
       const toggleWorkbench = isMod && ev.key === "5" && !ev.shiftKey && !ev.altKey;
-      if (ev.target instanceof Element && ev.target.closest(".xterm") && !toggleWorkbench) return;
+      const toggleTasks = isMod && ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "j";
+      if (ev.target instanceof Element && ev.target.closest(".xterm") && !toggleWorkbench && !toggleTasks) return;
 
       if (ev.key === "Escape") {
         if (getState().activeModal !== null) {
@@ -228,7 +232,12 @@ export const App: React.FC = () => {
       if (!isMod) return;
       const lower = ev.key.toLowerCase();
 
-      if (toggleWorkbench && !getState().activeModal) {
+      if (toggleTasks) {
+        ev.preventDefault();
+        const cur = getState().activeModal;
+        if (cur === "tasks") storeActions.closeModal();
+        else if (!cur) storeActions.openModal("tasks");
+      } else if (toggleWorkbench && !getState().activeModal) {
         ev.preventDefault();
         if (getState().activeTab === "workbench") storeActions.setActiveTab("chat");
         else storeActions.openWorkbench();
@@ -372,7 +381,7 @@ export const App: React.FC = () => {
             )}
             {activeTab === "workbench" && (
               <Suspense fallback={paneFallback}>
-                <Workbench key={activeThreadId} />
+                <Workbench key={JSON.stringify([activeThreadId, workbenchLaunch])} />
               </Suspense>
             )}
             {activeTab === "approvals" && (
@@ -407,7 +416,10 @@ export const App: React.FC = () => {
           <DeleteSshThread threadId={activeModal.threadId} />}
         {activeModal && typeof activeModal === "object" && activeModal.type === "delete-thread" &&
           <DeleteThreadModal threadId={activeModal.threadId} />}
+        {activeModal && typeof activeModal === "object" && activeModal.type === "recovery" &&
+          <RecoveryModal key={`${activeModal.threadId}:${activeModal.seq}`} {...activeModal} />}
         {activeModal === "search" && <SearchModal />}
+        {activeModal === "tasks" && <TaskOverview />}
         {activeModal === "command" && <CommandPalette />}
       </Suspense>
 

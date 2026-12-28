@@ -13,6 +13,7 @@ import {
   Trash2,
   Search,
   Command,
+  ListTodo,
   Bot,
   SlidersHorizontal,
   Server,
@@ -777,6 +778,11 @@ export const Sidebar: React.FC = () => {
 
         <div className="sidebar-bottom">
           <div className="sidebar-bottom-group">
+            <button type="button" className="icon-btn"
+              title={`${locale === "zh-CN" ? "全局任务" : "All tasks"} (${isMac ? "⌘⇧J" : "Ctrl+Shift+J"})`}
+              onClick={() => storeActions.openModal("tasks")}>
+              <ListTodo size={15} />
+            </button>
             <button
               type="button"
               className="icon-btn"

@@ -20,14 +20,19 @@
 }
 
 .landing-summary { justify-content: space-between; }
-.landing-checks, .landing-checks [role="status"] {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px 12px;
-  font-size: 12px;
+.landing-checks { flex: none; font-size: 12px; }
+.landing-checks .landing-actions { margin-bottom: 5px; }
+.landing-checks .landing-actions > button:first-of-type { margin-left: auto; }
+.landing-check-list { max-height: 134px; overflow: auto; }
+.landing-check {
+  display: grid; grid-template-columns: minmax(64px, 16%) minmax(0, 1fr) auto auto;
+  align-items: center; gap: 10px; padding: 4px 0; border-top: 1px solid var(--border-subtle);
 }
-.landing-checks [role="status"] { flex: 1; color: var(--ink-secondary); }
+.landing-check bdi { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.landing-check [role="status"], .landing-checks small { color: var(--ink-secondary); }
+.landing-confirm { background: var(--accent-soft); border-radius: 8px; padding: 8px 12px; margin-top: 5px; line-height: 1.5; overflow-wrap: anywhere; }
+.landing-confirm .mono { display: block; white-space: pre-wrap; margin-bottom: 5px; max-height: 80px; overflow: auto; user-select: text; }
+.landing-confirm .landing-actions { margin: 5px 0 0; }
 .landing-checks [data-result="passed"] { color: var(--status-ok); }
 .landing-checks [data-result="failed"] { color: var(--status-danger); }
 .landing-note { color: var(--ink-secondary); line-height: 1.5; font-size: 13px; }

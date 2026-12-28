@@ -1,3 +1,4 @@
+import type { RecoveryPreview, RecoveryStamp, RecoveryTarget, Rescue } from "./recovery";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
@@ -33,6 +34,8 @@ import type {
   LandWorktreeResult,
   ProjectRecord,
   QuestionRequest,
+  QueueEntry,
+  QueueMutation,
   RefreshAgentModelsResponse,
   RemoteDirs,
   SearchFilters,
@@ -162,10 +165,11 @@ export async function deleteProject(
 // Threads & Turns
 export async function createThread(
   input: CreateThreadInput,
-  computerScope?: ThreadComputerScope
+  computerScope?: ThreadComputerScope,
+  requestId?: string
 ): Promise<ThreadRecord> {
-  if (!isTauriRuntime()) return withPreview((api) => api.createThread(input, computerScope));
-  return invoke<ThreadRecord>("create_thread", { input, computerScope: computerScope ?? null });
+  if (!isTauriRuntime()) return withPreview((api) => api.createThread(input, computerScope, requestId));
+  return invoke<ThreadRecord>("create_thread", { input, computerScope: computerScope ?? null, requestId });
 }
 
 export async function updateThread(
@@ -210,9 +214,28 @@ export async function threadUsage(threadId: string): Promise<ThreadUsage> {
   return invoke<ThreadUsage>("thread_usage", { threadId });
 }
 
-export async function sendMessage(input: SendMessageInput): Promise<TurnRecord> {
-  if (!isTauriRuntime()) return withPreview((api) => api.sendMessage(input));
-  return invoke<TurnRecord>("send_message", { input });
+export async function listPendingMessages(threadId?: string): Promise<QueueEntry[]> {
+  if (!isTauriRuntime()) return withPreview((api) => api.listPendingMessages(threadId));
+  return invoke("list_pending_messages", { threadId });
+}
+
+export async function mutateMessageQueue(threadId: string, change: QueueMutation): Promise<void> {
+  if (!isTauriRuntime()) return withPreview((api) => api.mutateMessageQueue(threadId, change));
+  return invoke("mutate_message_queue", { threadId, change });
+}
+
+export async function queueReceipt(threadId: string, requestId: string): Promise<string | null> {
+  if (!isTauriRuntime()) return withPreview((api) => api.queueReceipt(threadId, requestId));
+  return invoke("queue_receipt", { threadId, requestId });
+}
+
+export async function sendMessage(input: SendMessageInput, requestId?: string): Promise<TurnRecord> {
+  if (!isTauriRuntime()) return withPreview(async (api) => {
+    const turn = await api.sendMessage(input);
+    if (requestId) api.acknowledgeMessage(input.threadId, requestId, turn.turnId);
+    return turn;
+  });
+  return invoke<TurnRecord>("send_message", { input, requestId });
 }
 
 export async function reviewTurn(threadId: string, turnSeq: number): Promise<TurnRecord> {
@@ -220,9 +243,12 @@ export async function reviewTurn(threadId: string, turnSeq: number): Promise<Tur
   return invoke<TurnRecord>("review_turn", { threadId, turnSeq });
 }
 
-export async function steerTurn(threadId: string, note: string): Promise<void> {
-  if (!isTauriRuntime()) return withPreview((api) => api.steerTurn(threadId, note));
-  return invoke<void>("steer_turn", { threadId, note });
+export async function steerTurn(threadId: string, note: string, requestId?: string, turnId?: string): Promise<void> {
+  if (!isTauriRuntime()) return withPreview(async (api) => {
+    await api.steerTurn(threadId, note);
+    if (requestId && turnId) api.acknowledgeMessage(threadId, requestId, turnId);
+  });
+  return invoke<void>("steer_turn", { threadId, note, requestId, turnId });
 }
 
 export async function cancelTurn(threadId: string): Promise<void> {
@@ -355,12 +381,19 @@ export async function getThreadFileDiff(
   });
 }
 
-export async function revertThreadToTurn(
-  threadId: string,
-  turnSeq: number
-): Promise<ThreadRecord> {
-  if (!isTauriRuntime()) return withPreview((api) => api.revertThreadToTurn(threadId, turnSeq));
-  return invoke<ThreadRecord>("revert_thread_to_turn", { threadId, turnSeq });
+export async function previewRecovery(threadId: string, target: RecoveryTarget): Promise<RecoveryPreview> {
+  if (!isTauriRuntime()) return withPreview((api) => api.previewRecovery(threadId, target));
+  return invoke("preview_recovery", { threadId, target });
+}
+
+export async function applyRecovery(stamp: RecoveryStamp): Promise<ThreadRecord> {
+  if (!isTauriRuntime()) return withPreview((api) => api.applyRecovery(stamp));
+  return invoke("apply_recovery", { stamp });
+}
+
+export async function listRescues(threadId: string): Promise<Rescue[]> {
+  if (!isTauriRuntime()) return withPreview((api) => api.listRescues(threadId));
+  return invoke("list_rescues", { threadId });
 }
 
 export async function previewLandWorktree(

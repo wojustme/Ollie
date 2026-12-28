@@ -17,6 +17,7 @@ mod permissions;
 pub mod platform;
 mod remote;
 mod scheduler;
+pub use scheduler::ScheduledTask;
 mod session_manager;
 mod ssh_transport;
 pub use chrome_extension::{
@@ -29,6 +30,7 @@ pub use ssh_transport::ssh_auth_main;
 mod tests;
 mod turns;
 mod workspace;
+pub use workspace::recovery::{RecoveryPreview, RecoveryStamp, RecoveryTarget, Rescue};
 
 pub use computer::computer_config_from_settings;
 pub use mcp::{
@@ -58,7 +60,7 @@ use ollie_storage::{OllieStore, ThreadRuntimeUpdate};
 use ollie_workspace::capture_snapshot;
 use ollie_workspace::{
     delete_thread_snapshots, detect_default_branch, is_git_repo,
-    land_worktree as ws_land_worktree, revert_to_snapshot, SnapshotPhase, WorktreeEngine,
+    land_worktree as ws_land_worktree, SnapshotPhase, WorktreeEngine,
 };
 use parking_lot::Mutex;
 use permissions::{EnginePermissionGate, EngineQuestionGate};
@@ -417,6 +419,15 @@ impl OllieEngine {
         input: CreateThreadInput,
         scope: ollie_core::ThreadComputerScope,
     ) -> OllieResult<ThreadRecord> {
+        self.create_thread_with_pending(input, scope, None)
+    }
+
+    pub fn create_thread_with_pending(
+        &self,
+        input: CreateThreadInput,
+        scope: ollie_core::ThreadComputerScope,
+        request_id: Option<&str>,
+    ) -> OllieResult<ThreadRecord> {
         if let Some(id) = input
             .project_id
             .as_deref()
@@ -435,7 +446,7 @@ impl OllieEngine {
             }
         }
         self.computer.validate_scope(&scope)?;
-        let thread = self.store.create_thread_with_scope(input, &scope)?;
+        let thread = self.store.create_thread_with_pending(input, &scope, request_id)?;
         self.computer.set_thread_scope(&thread.thread_id, scope);
         self.emit(EngineEvent::ThreadUpdated {
             thread: thread.clone(),

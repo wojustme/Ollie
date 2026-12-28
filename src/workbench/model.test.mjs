@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   activeTerminal, checkLabel, cleanLog, decodeCommands, failedCases, filterLog, latestChecks,
-  mergeTaskLog, nextLogCursor, suggestCommands, taskExcerpt, testCounts,
+  checkRun, decodeNamedTests, matchesSelection, mergeTaskLog, nextLogCursor, projectChecks,
+  suggestCommands, taskExcerpt, testCounts, validCheckName, validCommand,
 } from "./model.ts";
 
 test("terminal selection never restores an old checkout, even as the last fallback", () => {
@@ -114,4 +115,95 @@ test("the latest check must match the complete landing tree to be called passed"
   assert.equal(checkLabel({ ...task, revision: null }, "tree", false), "Unverified");
   assert.equal(checkLabel(latest, null, false), "Running");
   assert.equal(checkLabel({ ...task, status: "cancelled" }, null, false), "Stopped");
+});
+
+test("named tests keep project order, reject duplicate names and discard malformed preferences", () => {
+  const unit = { name: "Web", command: "pnpm run test:frontend" };
+  const rust = { name: "Rust", command: "cargo test" };
+  const tests = decodeNamedTests(JSON.stringify([
+    { name: " Web ", command: " pnpm run test:frontend ", field: "discard" },
+    { name: "Web", command: "duplicate" }, { name: "", command: "empty" },
+    { name: "ignored", command: "one\ntwo" }, { name: "invalid\0", command: "ok" },
+    { name: "汉".repeat(43), command: "ok" }, { name: 42, command: "ok" }, null, rust,
+  ]));
+  assert.deepEqual(tests, [unit, rust]);
+  assert.deepEqual(decodeNamedTests("broken"), []);
+  assert.deepEqual(decodeNamedTests("{}"), []);
+  assert.equal(validCommand("😄".repeat(2049)), false);
+  assert.equal(validCheckName("汉".repeat(42)), true);
+  const mixed = suggestCommands(["Cargo.toml", "package.json", "pnpm-lock.yaml"],
+    JSON.stringify({ scripts: { check: "only the script name may be used" } }));
+  assert.equal(mixed.test, "pnpm run check");
+  const all = projectChecks({ test: mixed.test, lint: "lint", server: "serve", setup: "install" }, tests);
+  assert.deepEqual(all, [
+    { kind: "test", command: "pnpm run check" }, { kind: "lint", command: "lint" },
+    { kind: "test", ...unit }, { kind: "test", ...rust },
+  ]);
+});
+
+test("workspace, named and landing runs never replace each other's results", () => {
+  const builtIn = { kind: "test", command: "cargo test", status: "passed", revision: "tree", startedAt: 1 };
+  const named = { ...builtIn, checkName: "unit", startedAt: 2 };
+  const other = { ...named, checkName: "api", startedAt: 3 };
+  const merge = { ...named, landing: { targetBranch: "main" }, startedAt: 4 };
+  const stale = { ...named, stale: true, startedAt: 5 };
+  const tasks = [stale, merge, other, named, builtIn];
+  assert.equal(checkRun(tasks, "test"), builtIn);
+  assert.equal(checkRun(tasks, "test", "unit"), named);
+  assert.equal(checkRun(tasks, "test", "unit", true), merge);
+  assert.equal(checkRun(tasks, "test", "api", true), undefined);
+  assert.deepEqual(latestChecks(tasks), [builtIn]);
+});
+
+test("target, preview revision, exact file set, test name and command bind a landing result", () => {
+  const selection = { revision: "preview", targetBranch: "main", fileCount: 2, selectedIndices: [0, 2] };
+  const check = { kind: "test", name: "unit", command: "run unit" };
+  const task = {
+    kind: "test", checkName: "unit", command: "run unit", landing: selection,
+    revision: "selected tree", status: "passed",
+  };
+  assert.equal(matchesSelection(task, check, selection), true);
+  for (const change of [
+    { targetBranch: "release" }, { revision: "new target commit" },
+    { fileCount: 1, selectedIndices: [0] }, { selectedIndices: [0, 1] },
+    { fileCount: 0, selectedIndices: [] },
+  ]) assert.equal(matchesSelection(task, check, { ...selection, ...change }), false);
+  for (const change of [{ name: "e2e" }, { command: "run e2e" }, { kind: "build" }]) {
+    assert.equal(matchesSelection(task, { ...check, ...change }, selection), false);
+  }
+  assert.equal(matchesSelection({ ...task, stale: true }, check, selection), false);
+  assert.equal(matchesSelection({ ...task, landing: undefined }, check, selection), false);
+  const newer = { ...task, command: "run new" };
+  assert.equal(matchesSelection(checkRun([newer, task], "test", "unit", true), check, selection), false);
+});
+
+test("landing checks send only stored scope IDs, an approved selection and command, never a caller cwd", async () => {
+  const calls = [];
+  const scope = { projectId: "project", threadId: "thread" };
+  const selection = {
+    targetBranch: "main", revision: "preview", selectedPaths: ["a", "b"], commitMessage: null,
+  };
+  const { startTask, listTasks } = await import("./tasks.ts");
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (method, request) => {
+    calls.push({ method, request: JSON.parse(JSON.stringify(request)) });
+    return { taskId: "test" };
+  } } };
+  try {
+    await startTask(scope, "test", "test unit", "/untrusted", "Unit", selection);
+    await startTask(scope, "test", "test api", "/untrusted", "API");
+    await startTask(scope, "build", "build", "/untrusted");
+    assert.deepEqual(calls, [
+      { method: "start_project_check", request: { ...scope, check: {
+        kind: "test", command: "test unit", name: "Unit", landing: selection,
+      } } },
+      { method: "start_project_check", request: { ...scope, check: {
+        kind: "test", command: "test api", name: "API",
+      } } },
+      { method: "start_workbench_task", request: { ...scope, kind: "build", command: "build" } },
+    ]);
+  } finally {
+    delete globalThis.window;
+  }
+  await assert.rejects(startTask(scope, "test", "test unit", "", "Unit", selection), /desktop/);
+  assert.deepEqual(await listTasks(scope), []);
 });

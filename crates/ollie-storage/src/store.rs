@@ -23,8 +23,13 @@ use tracing::{debug, warn};
 
 #[path = "attachments.rs"]
 mod attachments;
+#[path = "recovery.rs"]
+mod recovery;
+pub use recovery::RecoveryState;
 #[path = "history.rs"]
 mod history;
+#[path = "queue.rs"]
+mod queue;
 pub use history::{SessionBinding, SnapshotRecord};
 
 const SETTINGS_KEY: &str = "app_settings";
@@ -394,6 +399,15 @@ impl OllieStore {
         input: CreateThreadInput,
         scope: &ThreadComputerScope,
     ) -> OllieResult<ThreadRecord> {
+        self.create_thread_with_pending(input, scope, None)
+    }
+
+    pub fn create_thread_with_pending(
+        &self,
+        input: CreateThreadInput,
+        scope: &ThreadComputerScope,
+        request_id: Option<&str>,
+    ) -> OllieResult<ThreadRecord> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
         let normalized_project_id = clean_opt_string(input.project_id);
@@ -489,6 +503,9 @@ impl OllieStore {
         };
 
         insert_thread_tx(&tx, &record)?;
+        if let Some(request_id) = request_id {
+            queue::attach_draft(&tx, &record, request_id)?;
+        }
         if *scope != ThreadComputerScope::FullDesktop {
             save_computer_scope_tx(&tx, &record.thread_id, scope)?;
         }
@@ -726,15 +743,27 @@ impl OllieStore {
     ) -> OllieResult<ThreadRecord> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
-        let source = get_thread_tx(&tx, thread_id)?;
+        let forked = Self::fork_thread_tx(&tx, thread_id, through_seq, false)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(forked)
+    }
+
+    fn fork_thread_tx(
+        tx: &Transaction<'_>,
+        thread_id: &str,
+        through_seq: Option<i64>,
+        archived: bool,
+    ) -> OllieResult<ThreadRecord> {
+        let source = get_thread_tx(tx, thread_id)?;
         // Keep large tool transcripts and assistant bodies inside SQLite. A fork
         // needs new local IDs, not a decoded copy of every historical turn.
         let (max_copied_seq, total_in, total_out) =
-            history_totals_tx(&tx, thread_id, through_seq.unwrap_or(i64::MAX))?;
+            history_totals_tx(tx, thread_id, through_seq.unwrap_or(i64::MAX))?;
 
         // Keep sibling branches identifiable, even if the same turn is forked
         // twice. Choose the label inside the insert transaction.
-        let base = format!("{} (Fork #{max_copied_seq})", source.title);
+        let label = if archived { "Before rollback" } else { "Fork" };
+        let base = format!("{} ({label} #{max_copied_seq})", source.title);
         let titles: HashSet<String> = if let Some(ref pid) = source.project_id {
             tx.prepare("SELECT title FROM threads WHERE project_id = ?1 AND instr(title, ?2) = 1")
                 .map_err(storage_err)?
@@ -771,7 +800,7 @@ impl OllieStore {
             native_session_agent_id: None,
             history_epoch: source.history_epoch + 1,
             pinned: false,
-            archived: false,
+            archived,
             worktree_path: None,
             worktree_branch: None,
             total_input_tokens: total_in,
@@ -780,7 +809,7 @@ impl OllieStore {
             updated_at: now,
         };
 
-        insert_thread_tx(&tx, &forked)?;
+        insert_thread_tx(tx, &forked)?;
         tx.execute(
             "UPDATE threads SET computer_scope_json =
                 (SELECT computer_scope_json FROM threads WHERE thread_id = ?2)
@@ -840,7 +869,6 @@ impl OllieStore {
             }
         }
 
-        tx.commit().map_err(storage_err)?;
         Ok(forked)
     }
 
@@ -2523,7 +2551,7 @@ mod tests {
             .unwrap()
     }
 
-    fn sample_turn(thread_id: &str, seq: i64, prompt: &str, assistant: &str) -> TurnRecord {
+    pub(super) fn sample_turn(thread_id: &str, seq: i64, prompt: &str, assistant: &str) -> TurnRecord {
         TurnRecord {
             review_of_seq: None,
             handoff_from_agent_id: None,

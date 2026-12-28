@@ -1,3 +1,4 @@
+pub(super) mod recovery;
 use super::*;
 use ollie_core::{LandingPreview, LandingRequest, SshBinding, WorktreePolicy};
 use ollie_remote::{Workspace, WorktreeAction as Action, WorktreeReply as Reply};
@@ -216,121 +217,6 @@ impl OllieEngine {
         })
     }
 
-    pub async fn revert_thread_to_turn(
-        &self,
-        thread_id: &str,
-        turn_seq: i64,
-    ) -> OllieResult<ThreadRecord> {
-        let mut lease = self.scheduler.exclusive(thread_id)?;
-        if turn_seq < 0 {
-            return Err(OllieError::InvalidInput("Invalid turn number".into()));
-        }
-        let thread = self.store.get_thread(thread_id)?;
-        if let Some(ref project_id) = thread.project_id {
-            let project = self.store.get_project(project_id)?;
-            if let Some(ssh) = &project.ssh {
-                self.ensure_ssh_writable(ssh, thread_id).await?;
-                lease.lock_remote(&ssh.identity, isolated_path(&thread)?)?;
-            }
-            // Reviews have no files of their own. Keep their selected history
-            // but restore the preceding writer's checkout.
-            let writer = if turn_seq == 0 {
-                0
-            } else {
-                self.store.turn_at(thread_id, turn_seq)?;
-                self.store
-                    .writer_at_or_before(thread_id, turn_seq)?
-                    .ok_or_else(|| OllieError::Git("No writing turn to restore".into()))?
-            };
-            let seq = writer.max(1);
-            let snapshots = self.turn_snapshots(thread_id, seq)?;
-            let target = if writer == 0 {
-                &snapshots.pre
-            } else {
-                &snapshots.post
-            };
-            if let Some(ssh) = &project.ssh {
-                if target.is_none() {
-                    return Err(OllieError::Git(format!(
-                        "No matching snapshot for turn {turn_seq}"
-                    )));
-                }
-                let latest_writer = self
-                    .store
-                    .writer_at_or_before(thread_id, i64::MAX)?
-                    .ok_or_else(|| OllieError::Git("Missing latest writing turn".into()))?;
-                let latest = self.turn_snapshots(thread_id, latest_writer)?;
-                let latest_phase = if latest.post.is_some() {
-                    SnapshotPhase::Post
-                } else if latest.pre.is_some() {
-                    SnapshotPhase::Pre
-                } else {
-                    return Err(OllieError::Git(
-                        "No matching snapshot for latest writer".into(),
-                    ));
-                };
-                let mut ws = remote::workspace(&project, &thread);
-                snapshots.bind(&mut ws, seq);
-                latest.bind(&mut ws, latest_writer);
-                let request = Action::Revert {
-                    turn_seq: writer,
-                    latest_writer,
-                    latest_phase,
-                };
-                lease.check()?;
-                let reply = self.remote_worktree(ssh, ws, request).await?;
-                if !matches!(reply, Reply::Reverted { turn_seq } if turn_seq == writer) {
-                    return Err(invalid_reply());
-                }
-            } else {
-                let workspace_dir = bound_workspace(&project, &thread)?
-                    .ok_or_else(|| OllieError::Git("No worktree bound to this thread".into()))?;
-                lease.lock_workspace(&workspace_dir)?;
-                // Only projects that have genuinely never had Git snapshots may
-                // rewind history alone. A missing worktree or snapshot is an error.
-                if project.is_git_repo
-                    || thread.worktree_path.is_some()
-                    || target.is_some()
-                    || is_git_repo(&workspace_dir).await
-                {
-                    let Some(expected) = target else {
-                        return Err(OllieError::Git(format!(
-                            "No matching snapshot for turn {turn_seq}. Files and history left unchanged."
-                        )));
-                    };
-                    if thread.worktree_path.is_some() {
-                        let branch = WorktreeEngine::thread_branch(thread_id);
-                        if thread.worktree_branch.as_ref() != Some(&branch) {
-                            return Err(OllieError::Git("Thread worktree branch mismatch".into()));
-                        }
-                        validate_worktree(&project.repo_root_path, &workspace_dir, &branch)
-                            .await
-                            .map_err(git_error)?;
-                    }
-                    lease.check()?;
-                    revert_to_snapshot(&workspace_dir, expected)
-                        .await
-                        .map_err(git_error)?;
-                    invalidate_workspace_files_cache(&workspace_dir);
-                }
-            }
-        } else if turn_seq > 0 {
-            self.store.turn_at(thread_id, turn_seq)?;
-        }
-
-        let deleted = self.store.delete_turns_after_seq(thread_id, turn_seq)?;
-        let updated = if deleted > 0 {
-            self.store.get_thread(thread_id)?
-        } else {
-            self.store.bump_history_epoch(thread_id)?
-        };
-
-        self.emit(EngineEvent::ThreadUpdated {
-            thread: updated.clone(),
-        });
-        Ok(updated)
-    }
-
     fn landing_target(&self, thread_id: &str) -> OllieResult<(Option<SshBinding>, Workspace)> {
         let thread = self.store.get_thread(thread_id)?;
         let project_id = thread.project_id.as_deref().ok_or_else(|| {
@@ -365,6 +251,29 @@ impl OllieEngine {
         ollie_workspace::preview_land_worktree(ws.repo_root, wt, thread_id, target_branch)
             .await
             .map_err(git_error)
+    }
+
+    /// Resolve the same local binding as a workbench task, then use the
+    /// landing leases only while constructing the immutable checkout.
+    pub async fn prepare_landing_check(
+        &self,
+        project_id: &str,
+        thread_id: &str,
+        request: &LandingRequest,
+    ) -> OllieResult<(PathBuf, ollie_workspace::LandingCheckout)> {
+        let mut lease = self.scheduler.exclusive(thread_id)?;
+        let (worktree, repo) = self.workbench_location(Some(thread_id), Some(project_id))?;
+        let repo = repo.ok_or_else(missing_checkout)?;
+        let repo = Path::new(&repo);
+        lease.lock_workspace(&worktree)?;
+        lease.lock_workspace(repo)?;
+        lease.check()?;
+        let root = tokio::fs::canonicalize(worktree).await?;
+        let checkout = ollie_workspace::prepare_landing_check(repo, &root, thread_id, request)
+            .await
+            .map_err(git_error)?;
+        lease.check()?;
+        Ok((root, checkout))
     }
 
     pub async fn landing_file_patch(

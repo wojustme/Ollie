@@ -431,6 +431,29 @@ WHEN OLD.prompt <> NEW.prompt OR OLD.steering_notes_json <> NEW.steering_notes_j
 END;
 "#;
 
+const SCHEMA_V11_SQL: &str = r#"
+CREATE TABLE pending_messages (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    thread_id TEXT REFERENCES threads(thread_id) ON DELETE CASCADE,
+    draft_project_id TEXT REFERENCES projects(project_id) ON DELETE CASCADE,
+    queue_key TEXT GENERATED ALWAYS AS (
+        COALESCE(thread_id, '__draft__:' || COALESCE(draft_project_id, 'direct'))
+    ) VIRTUAL,
+    position INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX pending_messages_order ON pending_messages(queue_key, position);
+CREATE UNIQUE INDEX pending_first_submission ON pending_messages(queue_key) WHERE thread_id IS NULL;
+CREATE INDEX pending_messages_thread ON pending_messages(thread_id, position);
+-- A history edit can remove a delivered turn. Its request must not be replayed.
+CREATE TABLE message_receipts (
+    request_id TEXT PRIMARY KEY NOT NULL,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL
+);
+CREATE INDEX message_receipts_thread ON message_receipts(thread_id);
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -455,6 +478,7 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         (8, "thread_computer_scope", SCHEMA_V8_SQL, false),
         (9, "unfinished_turns", SCHEMA_V9_SQL, false),
         (10, "search_documents", SCHEMA_V10_SQL, false),
+        (11, "pending_messages", SCHEMA_V11_SQL, false),
     ];
 
     for &(version, name, sql, disable_foreign_keys) in migrations {

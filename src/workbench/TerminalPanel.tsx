@@ -7,21 +7,18 @@ import { useI18n } from "../i18n";
 import { isTauriRuntime } from "../ipc/commands";
 import { pushToast } from "../ipc/store";
 import { activeTerminal, type Scope, type TerminalTab as Tab } from "./model";
+import { closeTerminal, previews, rendered, scopeKey, selected, terminalChanges } from "./terminals";
 import "@xterm/xterm/css/xterm.css";
 import "./terminal.css";
 
-type Props = Scope & { onInsert: (text: string) => void; unavailable?: boolean; children?: React.ReactNode };
+type Props = Scope & { initialId?: string; onInsert: (text: string) => void; unavailable?: boolean; children?: React.ReactNode };
 type Output = { data: string; cursor: number; truncated: boolean; exitCode: number | null };
 
 // Only the session id and output offset are retained in the UI. Native PTYs
 // and the last 1 MiB of bytes per session survive panel and thread changes.
-const selected = new Map<string, string>();
-const rendered = new Map<string, number>();
 const writes = new Map<string, Promise<void>>();
-const scopeKey = (scope: Scope) => JSON.stringify([scope.projectId, scope.threadId]);
 
 // A browser preview never opens a shell or evaluates commands.
-const previews = new Map<string, Tab[]>();
 function createPreview(key: string): Tab {
   const tab = { id: crypto.randomUUID(), shell: "demo", cwd: "~/preview", exitCode: null, stale: false };
   previews.set(key, [...(previews.get(key) ?? []), tab]);
@@ -99,7 +96,8 @@ function Screen({ projectId, threadId, tab, onInsert, onExit }: Props & {
     tty.loadAddon(fit);
     tty.open(host);
     tty.attachCustomKeyEventHandler((event) =>
-      !((event.ctrlKey || event.metaKey) && event.key === "5"));
+      !((event.ctrlKey || event.metaKey) && (event.key === "5" ||
+        (event.shiftKey && !event.altKey && event.key.toLowerCase() === "j"))));
     const observer = new MutationObserver(() => { tty.options.theme = colors(); });
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     const resize = new ResizeObserver(() => fit.fit());
@@ -208,7 +206,7 @@ function Screen({ projectId, threadId, tab, onInsert, onExit }: Props & {
   </>;
 }
 
-function ScopedTerminals({ projectId, threadId, onInsert, unavailable, children }: Props) {
+function ScopedTerminals({ projectId, threadId, initialId, onInsert, unavailable, children }: Props) {
   const zh = useI18n().locale === "zh-CN";
   const native = isTauriRuntime();
   const key = scopeKey({ projectId, threadId });
@@ -217,26 +215,40 @@ function ScopedTerminals({ projectId, threadId, onInsert, unavailable, children 
   const [confirm, setConfirm] = useState<Tab | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
-  const active = unavailable ? undefined : activeTerminal(tabs, current);
+  // If an explicitly requested tab became stale, never attach to a different
+  // shell. The user can still choose a valid tab or close the old one.
+  const active = unavailable ? undefined : initialId && current === initialId
+    ? tabs.find((tab) => tab.id === initialId && !tab.stale) : activeTerminal(tabs, current);
   const nav = useRef<HTMLDivElement>(null);
   const add = zh ? "新建终端" : "New terminal";
   const close = zh ? "关闭终端" : "Close terminal";
 
   useEffect(() => {
     let cancelled = false;
+    const closed = new Set<string>();
+    const removeTab = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail;
+      closed.add(id);
+      setTabs((prev) => prev.filter((tab) => tab.id !== id));
+      setCurrent((prev) => prev === id ? undefined : prev);
+      setConfirm((prev) => prev?.id === id ? null : prev);
+    };
+    terminalChanges.addEventListener(key, removeTab);
     const load = async () => {
       const list = native
         ? await invoke<Tab[]>("list_terminals", { projectId, threadId })
         : previews.get(key) ?? [];
       if (!cancelled) {
-        setTabs(list);
-        setCurrent(selected.get(key));
+        setTabs(list.filter((tab) => !closed.has(tab.id)));
+        const id = initialId && !closed.has(initialId) ? initialId : selected.get(key);
+        if (id && list.some((tab) => tab.id === id && !tab.stale)) selected.set(key, id);
+        setCurrent(id);
       }
     };
     void load().catch((e) => { if (!cancelled) setError(String(e)); })
       .finally(() => { if (!cancelled) setBusy(false); });
-    return () => { cancelled = true; };
-  }, [projectId, threadId, native, key]);
+    return () => { cancelled = true; terminalChanges.removeEventListener(key, removeTab); };
+  }, [projectId, threadId, native, key, initialId]);
 
   useEffect(() => {
     nav.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -266,16 +278,11 @@ function ScopedTerminals({ projectId, threadId, onInsert, unavailable, children 
     setBusy(true);
     setError("");
     try {
-      if (native) await invoke("close_terminal", { projectId, threadId, id: tab.id });
-      const next = tabs.filter((t) => t.id !== tab.id);
-      if (!native) previews.set(key, next);
-      rendered.delete(tab.id);
+      await closeTerminal({ projectId, threadId }, tab.id);
       if (active?.id === tab.id) {
-        const item = activeTerminal(next);
+        const item = activeTerminal(tabs.filter((t) => t.id !== tab.id));
         if (item) choose(item.id);
-        else selected.delete(key);
       }
-      setTabs(next);
     } catch (e) { setError(String(e)); }
     finally { setBusy(false); setConfirm(null); }
   }

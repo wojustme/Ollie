@@ -2,6 +2,8 @@
 //! can start a task. Its working directory always comes from the engine.
 use super::err_to_string;
 use crate::engine::OllieEngine;
+use ollie_core::LandingRequest;
+use ollie_workspace::LandingCheckout;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -63,6 +65,43 @@ pub struct TaskLog {
     log: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCheck {
+    kind: TaskKind,
+    name: Option<String>,
+    command: String,
+    landing: Option<LandingRequest>,
+}
+
+impl ProjectCheck {
+    fn validate(&self) -> Result<(), String> {
+        if !matches!(self.kind, TaskKind::Test | TaskKind::Lint | TaskKind::Build)
+            || self.command.trim().is_empty()
+            || self.command.len() > 8192
+            || self.command.contains(['\0', '\n', '\r'])
+            || self.name.as_deref().is_some_and(|name| {
+                self.kind != TaskKind::Test
+                    || name.trim().is_empty()
+                    || name.len() > 128
+                    || name.chars().any(char::is_control)
+            })
+        {
+            return Err("Invalid project check".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LandingCheck {
+    target_branch: String,
+    revision: String,
+    file_count: usize,
+    selected_indices: Vec<usize>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskInfo {
@@ -77,6 +116,10 @@ struct TaskInfo {
     log_cursor: u64,
     ports: Vec<u16>,
     revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    landing: Option<LandingCheck>,
 }
 
 #[derive(Default)]
@@ -99,6 +142,9 @@ struct Managed {
 type Shared = Arc<Mutex<Run>>;
 
 struct Run {
+    // A check may execute in a disposable checkout. Its owner and access
+    // rights always follow the original, engine-resolved workbench binding.
+    binding: PathBuf,
     task: TaskInfo,
     // A bounded ring keeps verbose builds from copying the full log on
     // every write. Lists never copy this buffer.
@@ -127,7 +173,44 @@ impl Managed {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ActiveTask {
+    project_id: String,
+    thread_id: Option<String>,
+    task_id: String,
+    kind: TaskKind,
+    cwd: PathBuf,
+    stopping: bool,
+    ports: Vec<u16>,
+    check_name: Option<String>,
+    landing_target: Option<String>,
+}
+
 impl TaskRunner {
+    pub(super) fn active_tasks(&self) -> Vec<ActiveTask> {
+        self.pool
+            .lock()
+            .tasks
+            .iter()
+            .filter_map(|entry| {
+                let run = entry.state.lock();
+                let task = &run.task;
+                task.status.active().then(|| ActiveTask {
+                    project_id: entry.project_id.clone(),
+                    thread_id: entry.thread_id.clone(),
+                    task_id: task.task_id.clone(),
+                    kind: task.kind,
+                    cwd: task.cwd.clone(),
+                    stopping: task.status == Status::Stopping,
+                    ports: task.ports.clone(),
+                    check_name: task.check_name.clone(),
+                    landing_target: task.landing.as_ref().map(|check| check.target_branch.clone()),
+                })
+            })
+            .collect()
+    }
+
     pub fn busy(&self, project_id: Option<&str>, thread_id: Option<&str>) -> bool {
         self.pool.lock().tasks.iter().any(|entry| {
             entry.removed_by(project_id, thread_id) && entry.state.lock().task.status.active()
@@ -148,6 +231,23 @@ impl TaskRunner {
         }
     }
 
+    /// Tauri exits the runtime after the final Exit callback. Give stopped
+    /// checks time to reap their children and remove temporary build output.
+    pub async fn drain_checkouts(&self) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !self.pool.lock().tasks.iter().any(|entry| {
+                    let run = entry.state.lock();
+                    run.task.landing.is_some() && run.task.status.active()
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+    }
+
     fn list(&self, project: &str, thread: Option<&str>, root: Option<&Path>) -> Vec<WorkbenchTask> {
         self.pool
             .lock()
@@ -156,7 +256,7 @@ impl TaskRunner {
             .filter(|task| task.matches(project, thread))
             .filter_map(|entry| {
                 let run = entry.state.lock();
-                let stale = Some(run.task.cwd.as_path()) != root;
+                let stale = Some(run.binding.as_path()) != root;
                 // Older jobs may still block deletion. Expose their stop handles,
                 // never their logs or check results in the new workspace.
                 (!stale || run.task.status.active()).then(|| WorkbenchTask {
@@ -187,7 +287,7 @@ impl TaskRunner {
     ) -> Result<TaskLog, String> {
         let state = self.find(project, thread, id)?;
         let run = state.lock();
-        if run.task.cwd != root {
+        if run.binding != root {
             return Err("Workspace changed. Reload the task list.".into());
         }
         Ok(run.read_log(cursor))
@@ -201,6 +301,48 @@ impl TaskRunner {
         kind: TaskKind,
         command: String,
     ) -> Result<WorkbenchTask, String> {
+        self.launch(
+            root,
+            project,
+            thread,
+            ProjectCheck {
+                kind,
+                command,
+                name: None,
+                landing: None,
+            },
+            None,
+        )
+        .await
+    }
+
+    async fn launch(
+        &self,
+        binding: PathBuf,
+        project: String,
+        thread: Option<String>,
+        check: ProjectCheck,
+        mut checkout: Option<LandingCheckout>,
+    ) -> Result<WorkbenchTask, String> {
+        let ProjectCheck {
+            kind,
+            command,
+            name,
+            landing,
+        } = check;
+        let (root, landing) = match (landing, checkout.as_mut()) {
+            (None, None) => (binding.clone(), None),
+            (Some(request), Some(dir)) => (
+                dir.path().to_owned(),
+                Some(LandingCheck {
+                    target_branch: request.target_branch,
+                    revision: request.revision,
+                    file_count: request.selected_paths.len(),
+                    selected_indices: std::mem::take(&mut dir.selected_indices),
+                }),
+            ),
+            _ => return Err("Missing landing checkout or request".into()),
+        };
         if command.trim().is_empty() || command.len() > 8192 || command.contains('\0') {
             return Err("Enter a valid command (up to 8192 bytes)".into());
         }
@@ -208,6 +350,12 @@ impl TaskRunner {
             TaskKind::Server | TaskKind::Setup => None,
             _ => revision(&root).await,
         };
+        if checkout
+            .as_ref()
+            .is_some_and(|dir| revision.as_ref() != Some(&dir.tree))
+        {
+            return Err("Unable to verify the temporary Git tree".into());
+        }
         let mut pool = self.pool.lock();
         if pool.closed {
             return Err("Workbench is closing".into());
@@ -217,7 +365,7 @@ impl TaskRunner {
             let current = entry.state.lock();
             if current.task.status.active() {
                 running += 1;
-                if current.task.cwd == root && current.task.kind == kind {
+                if current.binding == binding && current.task.kind == kind {
                     return Err("A task of this kind is already running in this workspace".into());
                 }
             }
@@ -239,8 +387,11 @@ impl TaskRunner {
             log_cursor: 0,
             ports: Vec::new(),
             revision,
+            check_name: name,
+            landing,
         };
         let state = Arc::new(Mutex::new(Run {
+            binding,
             task: task.clone(),
             log: VecDeque::new(),
             pid: child.id(),
@@ -282,7 +433,7 @@ impl TaskRunner {
         if kind == TaskKind::Server {
             tokio::spawn(watch_listeners(Arc::downgrade(&state)));
         }
-        tokio::spawn(supervise(child, state));
+        tokio::spawn(supervise(child, state, checkout));
         Ok(WorkbenchTask {
             info: task,
             stale: false,
@@ -641,7 +792,7 @@ async fn capture(mut pipe: impl AsyncRead + Unpin, state: Shared) {
     }
 }
 
-async fn supervise(mut child: Child, state: Shared) {
+async fn supervise(mut child: Child, state: Shared, checkout: Option<LandingCheckout>) {
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let pipes = async {
@@ -670,7 +821,11 @@ async fn supervise(mut child: Child, state: Shared) {
         {
             run.pid = None;
         }
-        run.task.revision.as_ref().map(|_| run.task.cwd.clone())
+        if run.task.status == Status::Stopping {
+            None
+        } else {
+            run.task.revision.as_ref().map(|_| run.task.cwd.clone())
+        }
     };
     if drain {
         let _ = tokio::time::timeout(Duration::from_secs(1), pipes).await;
@@ -679,6 +834,17 @@ async fn supervise(mut child: Child, state: Shared) {
         Some(root) => revision(&root).await,
         None => None,
     };
+    // Keep the disposable tree alive through process group shutdown, pipe
+    // draining and final verification. Remove build output off the async pool.
+    if let Some(checkout) = checkout {
+        let removed = tokio::task::spawn_blocking(move || checkout.close()).await;
+        if !matches!(removed, Ok(Ok(()))) {
+            let mut run = state.lock();
+            let path = run.task.cwd.display().to_string();
+            run.append(&format!("\nFailed to remove temporary checkout: {path}\n"));
+            run.task.revision = None;
+        }
+    }
     let mut run = state.lock();
     if run.task.revision != end_revision {
         run.task.revision = None;
@@ -709,7 +875,7 @@ async fn revision(root: &Path) -> Option<String> {
     .flatten()
 }
 
-fn main_window(window: &WebviewWindow) -> Result<(), String> {
+pub(super) fn main_window(window: &WebviewWindow) -> Result<(), String> {
     if window.label() == "main" {
         Ok(())
     } else {
@@ -735,6 +901,39 @@ pub async fn start_workbench_task(
         .map_err(err_to_string)?;
     runner
         .start(root, project_id, thread_id, kind, command)
+        .await
+}
+
+#[tauri::command]
+pub async fn start_project_check(
+    window: WebviewWindow,
+    engine: State<'_, Arc<OllieEngine>>,
+    runner: State<'_, TaskRunner>,
+    project_id: String,
+    thread_id: Option<String>,
+    check: ProjectCheck,
+) -> Result<WorkbenchTask, String> {
+    main_window(&window)?;
+    check.validate()?;
+    let _guard = super::WORKBENCH_LIFECYCLE.read().await;
+    let (root, checkout) = if let Some(request) = &check.landing {
+        let thread = thread_id
+            .as_deref()
+            .ok_or("Select a local isolated worktree")?;
+        let (root, checkout) = engine
+            .prepare_landing_check(&project_id, thread, request)
+            .await
+            .map_err(err_to_string)?;
+        (root, Some(checkout))
+    } else {
+        let root = engine
+            .workbench_root(thread_id.as_deref(), Some(&project_id))
+            .await
+            .map_err(err_to_string)?;
+        (root, None)
+    };
+    runner
+        .launch(root, project_id, thread_id, check, checkout)
         .await
 }
 
@@ -879,6 +1078,7 @@ mod tests {
 
     fn sample_run() -> Run {
         Run {
+            binding: PathBuf::new(),
             task: TaskInfo {
                 task_id: "test".into(),
                 kind: TaskKind::Server,
@@ -891,6 +1091,8 @@ mod tests {
                 log_cursor: 0,
                 ports: vec![],
                 revision: None,
+                check_name: None,
+                landing: None,
             },
             log: VecDeque::new(),
             pid: None,
@@ -985,6 +1187,141 @@ mod tests {
         })
         .await
         .expect("task should exit")
+    }
+
+    #[test]
+    fn project_checks_accept_only_single_line_commands_and_named_tests() {
+        let mut check = ProjectCheck {
+            name: Some("接口测试".into()),
+            kind: TaskKind::Test,
+            command: "cargo test".into(),
+            landing: None,
+        };
+        assert!(check.validate().is_ok());
+        for name in ["", "   ", "x\nx", &"汉".repeat(43)] {
+            check.name = Some(name.into());
+            assert!(check.validate().is_err());
+        }
+        check.name = None;
+        for kind in [TaskKind::Setup, TaskKind::Server] {
+            check.kind = kind;
+            assert!(check.validate().is_err());
+        }
+        check.kind = TaskKind::Lint;
+        for command in ["", "one\r\ntwo", "nul\0", &"a".repeat(8193)] {
+            check.command = command.into();
+            assert!(check.validate().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn landing_tasks_check_the_private_tree_but_keep_original_log_binding_and_clean_up() {
+        use ollie_workspace::{
+            prepare_landing_check, preview_land_worktree, run_git, WorktreeEngine,
+        };
+        let project = tempfile::tempdir().unwrap();
+        let repo = project.path();
+        let base = tempfile::tempdir().unwrap();
+        run_git(repo, &["init", "-b", "main"]).await.unwrap();
+        run_git(
+            repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )
+        .await
+        .unwrap();
+        let ws = WorktreeEngine::ensure_thread_worktree(
+            repo,
+            base.path(),
+            "project",
+            "thread",
+            ollie_core::WorktreePolicy::IsolatedWorktree,
+            Some("main"),
+        )
+        .await
+        .unwrap();
+        let wt = ws.workspace_path;
+        std::fs::write(wt.join("chosen"), "selected").unwrap();
+        std::fs::write(wt.join("other"), "omit").unwrap();
+        let preview = preview_land_worktree(repo, &wt, "thread", "main")
+            .await
+            .unwrap();
+        let runner = TaskRunner::default();
+        for (command, status, verified) in [
+            ("git ls-files", Status::Passed, true),
+            ("echo changed > chosen", Status::Passed, false),
+            ("exit 7", Status::Failed, true),
+            #[cfg(unix)]
+            ("sleep 30", Status::Cancelled, false),
+        ] {
+            let request = LandingRequest {
+                target_branch: "main".into(),
+                revision: preview.revision.clone(),
+                selected_paths: vec!["chosen".into()],
+                commit_message: None,
+            };
+            let check = prepare_landing_check(repo, &wt, "thread", &request)
+                .await
+                .unwrap();
+            let dir = check.path().to_path_buf();
+            let expected = check.tree.clone();
+            let task = runner
+                .launch(
+                    wt.clone(),
+                    "project".into(),
+                    Some("thread".into()),
+                    ProjectCheck {
+                        kind: TaskKind::Test,
+                        name: Some("unit".into()),
+                        command: command.into(),
+                        landing: Some(request),
+                    },
+                    Some(check),
+                )
+                .await
+                .unwrap();
+            let id = &task.info.task_id;
+            let thread = Some("thread");
+            if status == Status::Cancelled {
+                assert!(runner.busy(None, thread));
+                assert!(!runner.list("project", thread, Some(&wt))[0].stale);
+                assert!(runner.list("project", thread, Some(&dir))[0].stale);
+                runner.shutdown();
+                runner.drain_checkouts().await;
+                assert!(!runner.busy(None, thread));
+            }
+            let result = wait(&runner.find("project", thread, id).unwrap()).await;
+            assert_eq!(result.status, status);
+            assert_eq!(result.revision, verified.then_some(expected));
+            assert_eq!(result.check_name.as_deref(), Some("unit"));
+            assert_eq!(result.landing.unwrap().selected_indices, vec![0]);
+            assert!(!dir.exists());
+            assert_eq!(
+                std::fs::read_to_string(wt.join("chosen")).unwrap(),
+                "selected"
+            );
+            assert!(!repo.join("chosen").exists());
+            assert!(runner.list("project", thread, Some(&dir)).is_empty());
+            assert_eq!(
+                runner.list("project", thread, Some(&wt))[0].info.task_id,
+                *id
+            );
+            assert!(runner.read_log("project", thread, id, &dir, None).is_err());
+            let log = runner.read_log("project", thread, id, &wt, None).unwrap();
+            if command == "git ls-files" {
+                assert_eq!(log.log.trim(), "chosen");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1106,6 +1443,14 @@ mod tests {
         let runner = TaskRunner::default();
         let server = launch(&runner, shared.path(), TaskKind::Server, "sleep 60").await;
         let old = wait(&launch(&runner, shared.path(), TaskKind::Setup, "echo old").await).await;
+        let active = runner.active_tasks();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].project_id, "project");
+        assert_eq!(active[0].thread_id.as_deref(), Some("thread"));
+        assert_eq!(active[0].task_id, server.lock().task.task_id);
+        let payload = serde_json::to_value(active).unwrap();
+        assert!(payload[0].get("log").is_none());
+        assert!(payload[0].get("command").is_none());
         let list = |root: Option<&Path>| runner.list("project", Some("thread"), root);
         assert_eq!(list(Some(shared.path())).len(), 2);
         for root in [None, Some(linked.path())] {
@@ -1126,6 +1471,7 @@ mod tests {
             .stop()
             .unwrap();
         assert_eq!(wait(&server).await.status, Status::Cancelled);
+        assert!(runner.active_tasks().is_empty());
         assert_eq!(list(Some(linked.path())).len(), 1);
     }
 

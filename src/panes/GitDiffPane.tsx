@@ -4,6 +4,7 @@ import { Virtuoso } from "react-virtuoso";
 import {
   RefreshCw,
   RotateCcw,
+  History,
   GitMerge,
   FileDiff,
   MessageSquare,
@@ -530,6 +531,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     s.activeThreadId ? s.turnsByThread[s.activeThreadId]?.at(-1)?.postSnapshotRef : null
   );
   const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
+  const historyEpoch = thread?.historyEpoch;
   const project =
     thread && thread.projectId
       ? projects.find((p) => p.projectId === thread.projectId) ?? null
@@ -582,7 +584,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     return () => {
       live = false;
     };
-  }, [activeThreadId, hasProject, lastSnapshot, refresh]);
+  }, [activeThreadId, hasProject, lastSnapshot, refresh, historyEpoch]);
 
   const scopeOptions = useMemo(
     () => [
@@ -620,7 +622,6 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
   const loading = !diff && !loadError;
   const [selectedPath, setSelectedPath] = useState<string | null>(diffSelectedFile);
   const previewPath = useEffectEvent(() => selectedPath ?? diffSelectedFile ?? "");
-  const [confirmRevert, setConfirmRevert] = useState(false);
 
   // Sync external file jump target from store
   useEffect(() => {
@@ -635,14 +636,12 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
   useEffect(() => {
     if (!online || busy) {
       setLandingThread(null);
-      setConfirmRevert(false);
     }
   }, [online, busy]);
   useEffect(() => setLandingThread(null), [activeThreadId]);
 
   useEffect(() => {
     if (!activeThreadId || !hasProject) {
-      setConfirmRevert(false);
       setLoadError(null);
       setSummary(null);
       setHydratedStats(null);
@@ -651,7 +650,6 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     }
     const summaryId = ++summarySeqRef.current;
     let live = true;
-    setConfirmRevert(false);
     setLoadError(null);
     setSummary(null);
     setHydratedStats(null);
@@ -715,7 +713,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     return () => {
       live = false;
     };
-  }, [activeThreadId, hasProject, isSsh, diffTurnSeq, refresh, lastSnapshot]);
+  }, [activeThreadId, hasProject, isSsh, diffTurnSeq, refresh, lastSnapshot, historyEpoch]);
 
   const selectedFile = useMemo(
     () => diff?.files.find((f) => f.path === selectedPath) ?? diff?.files[0] ?? null,
@@ -1021,14 +1019,6 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     }
   };
 
-  const handleRevert = async () => {
-    if (!activeThreadId || diffTurnSeq == null) return;
-    setConfirmRevert(false);
-    if (await storeActions.revertToTurn(activeThreadId, diffTurnSeq)) {
-      storeActions.setDiffTurnSeq(null);
-    }
-  };
-
   if (!thread) {
     return (
       <div className="empty-state">
@@ -1158,42 +1148,30 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
             <RefreshCw size={13.5} />
           </button>
 
-          {diffTurnSeq != null &&
-            diff &&
-            (confirmRevert ? (
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                <span style={{ fontSize: 12, color: "var(--status-danger)" }}>
-                  {isSsh ? t("sshRevert", { seq: diffTurnSeq }) : t("confirmRevert")}
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  disabled={busy}
-                  onClick={() => void handleRevert()}
-                >
-                  {t("confirm")}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => setConfirmRevert(false)}
-                >
-                  {t("cancel")}
-                </button>
-              </span>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-danger btn-sm"
-                disabled={busy}
-                onClick={() => setConfirmRevert(true)}
-              >
-                <RotateCcw size={13} />
-                <span>
-                  {t("revertToTurn")} #{diffTurnSeq}
-                </span>
-              </button>
-            ))}
+          {project?.isGitRepo && (thread.worktreePath || project.worktreePolicy === "shared_in_place") && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              title={isZh ? "从 Git 救援快照恢复文件" : "Restore files from Git rescue snapshots"}
+              disabled={busy}
+              onClick={() => storeActions.openModal({ type: "recovery", threadId: thread.threadId })}
+            >
+              <History size={14} />
+              {isZh ? "救援快照" : "Rescues"}
+            </button>
+          )}
+
+          {diffTurnSeq != null && diff && (
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              disabled={busy}
+              onClick={() => storeActions.openModal({ type: "recovery", threadId: thread.threadId, seq: diffTurnSeq })}
+            >
+              <RotateCcw size={13} />
+              <span>{t("revertToTurn")} #{diffTurnSeq}</span>
+            </button>
+          )}
 
           {thread.worktreePath && (
             <button

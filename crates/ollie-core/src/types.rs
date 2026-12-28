@@ -455,6 +455,33 @@ pub struct SendMessageInput {
     pub edit_from_seq: Option<i64>,
 }
 
+/// Immutable delivery context captured when the user queues or reconfirms a message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueEntry {
+    pub request_id: String,
+    pub input: SendMessageInput,
+    pub history_epoch: i64,
+    pub project_id: Option<String>,
+    pub worktree_path: Option<String>,
+    pub worktree_branch: Option<String>,
+    pub repo_root_path: Option<String>,
+    pub worktree_policy: Option<WorktreePolicy>,
+    pub default_branch: Option<String>,
+    pub ssh_identity: Option<String>,
+    #[serde(default)]
+    pub uncertain: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum QueueMutation {
+    Add { entry: QueueEntry, front: bool },
+    Replace { entry: QueueEntry },
+    Remove { request_id: String },
+    Order { request_ids: Vec<String> },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskLevel {

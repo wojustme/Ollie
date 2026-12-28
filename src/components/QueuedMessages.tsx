@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from "react";
 import { Compass, GripVertical, ListOrdered, Loader2, Paperclip, Pencil, Play, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { queueNeedsReview, storeActions, useStoreSelector, type MessageQueue, type QueueSettings } from "../ipc/store";
+import { queueContextChanged, queueNeedsReview, storeActions, useStoreSelector, type MessageQueue, type QueueSettings } from "../ipc/store";
 import { formatModeLabel, getAgentMeta } from "../utils/agents";
 
 interface QueuedMessagesProps {
@@ -121,10 +121,15 @@ export const QueuedMessages = React.memo(function QueuedMessages({
     ? { agentId: runningAgent, modelId: runningModel ?? null, executionMode: runningMode }
     : null;
   const first = queue.items[0];
-  const conflict = first && queue.paused && queueNeedsReview(first.settings, current);
+  const thread = useStoreSelector((s) => s.draftThread?.draftKey === threadId
+    ? s.draftThread : s.threads.find((th) => th.threadId === threadId));
+  const project = useStoreSelector((s) => s.projects.find((p) => p.projectId === thread?.projectId));
+  const contextChanged = first && thread && queueContextChanged(first, thread, project);
+  const settingsChanged = first && queueNeedsReview(first.settings, current);
+  const conflict = first && queue.paused && !first.uncertain && !first.unsaved && (contextChanged || settingsChanged);
   const startDrag = useQueueDrag(threadId);
   const editingIndex = queue.items.findIndex((item) => item.editDraft);
-  const canReorder = queue.items.length > 1 && !queue.items.some((item) => item.steering);
+  const canReorder = queue.items.length > 1 && !queue.items.some((item) => item.steering || item.unsaved);
   return (
     <section className="compose-queue" aria-label={t("messageQueue")}>
       <div className="compose-queue-header">
@@ -151,26 +156,32 @@ export const QueuedMessages = React.memo(function QueuedMessages({
           <button
             type="button"
             className="btn btn-xs"
-            disabled={!canResume || editingIndex === 0}
+            disabled={!canResume || first?.uncertain || editingIndex === 0}
             onClick={() => storeActions.resumeMessageQueue(threadId)}
           >
             <Play size={11} />
-            {t("queueResume")}
+            {t(first?.unsaved ? "queueRetrySave" : "queueResume")}
           </button>
         )}
       </div>
-      {conflict && (
-        <div className="compose-queue-warning" role="status">{t("queueSettingsChanged")}</div>
+      {(first?.unsaved || first?.uncertain || conflict || queue.restored) && (
+        <div className="compose-queue-warning" role="status">
+          {first?.unsaved ? t("queueUnsaved") : first?.uncertain ? t("queueUncertain") : conflict
+            ? [contextChanged && t("queueContextChanged"), settingsChanged && t("queueSettingsChanged")].filter(Boolean).join(" ")
+            : t("queueRestored")}
+        </div>
       )}
       <ol>
-        {queue.items.map(({ id, input, settings, editDraft, steering }, index) => {
+        {queue.items.map((item, index) => {
+          const { id, input, settings, editDraft, steering, uncertain } = item;
           const files = input.attachments ?? [];
           const names = files.map((file) => file.name).join(", ");
           const preview = input.prompt.trim() || names;
           const position = { index: index + 1 };
           const editLabel = t("queueEdit", position);
           const removeLabel = t("queueRemove", position);
-          const canSteerItem = running && !queueNeedsReview(running, settings);
+          const canSteerItem = running && thread && !item.unsaved && !uncertain && !queueContextChanged(item, thread, project)
+            && !queueNeedsReview(settings, current) && !queueNeedsReview(running, settings);
           const agent = getAgentMeta(settings.agentId, agents).name;
           const mode = formatModeLabel(settings.executionMode, t);
           const details = [agent, settings.modelId ?? t("modelDefault"), mode,
@@ -188,7 +199,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
                 <GripVertical size={14} />
               </button>
               <span className="compose-queue-index">{index + 1}</span>
-              <bdi title={preview}>{preview}</bdi>
+              <bdi title={uncertain ? t("queueUncertain") : preview}>{uncertain && "⚠ "}{preview}</bdi>
               <span className="compose-queue-config" title={details} aria-label={details}>
                 <span>{agent}{settings.modelId && " · " + settings.modelId}</span>
                 <span>{mode}{input.autoReview && " · " + t("reviewOnce")}</span>
@@ -215,7 +226,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
                   aria-label={editLabel}
                   title={t("reEdit")}
                   aria-pressed={!!editDraft}
-                  disabled={!canEdit || steering || editingIndex >= 0}
+                  disabled={!canEdit || item.unsaved || uncertain || steering || editingIndex >= 0}
                   onClick={() => storeActions.beginQueuedEdit(threadId, id)}
                 >
                   <Pencil size={13} />

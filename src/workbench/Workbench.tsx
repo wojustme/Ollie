@@ -25,6 +25,8 @@ function Workspace({ scope, draftId, path, branch, selectProject }: {
   const { locale, t } = useI18n();
   const zh = locale === "zh-CN";
   const tool = useStoreSelector((s) => s.workbenchTool);
+  const target = useStoreSelector((s) => s.workbenchTarget);
+  const focus = target?.projectId === scope.projectId && target.threadId === scope.threadId ? target : undefined;
   const history = useTasks(scope, tool === "checks" || tool === "services");
   const busy = (tab: WorkbenchTool) => history.tasks.some((task) =>
     active(task) && (task.kind === "server" ? tab === "services" : tab === "checks"));
@@ -78,10 +80,10 @@ function Workspace({ scope, draftId, path, branch, selectProject }: {
       </div>}
       <div className="wb-panel">
         <Suspense fallback={<div className="wb-empty">{zh ? "正在加载…" : "Loading…"}</div>}>
-          {tool === "terminal" ? <Terminal {...scope} onInsert={onInsert} unavailable={!path}>{waiting}</Terminal> :
+          {tool === "terminal" ? <Terminal {...scope} initialId={focus?.id} onInsert={onInsert} unavailable={!path}>{waiting}</Terminal> :
             !path ? waiting : tool === "files" ? <Files {...scope} onInsert={onInsert} /> :
               <TasksPanel key={tool} scope={scope} path={path} services={tool === "services"}
-                history={history} onInsert={onInsert} />}
+                initialTask={focus} history={history} onInsert={onInsert} />}
         </Suspense>
       </div>
       <footer className="wb-path">

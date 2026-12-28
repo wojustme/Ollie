@@ -264,6 +264,11 @@ test("forked history disables only actions that cannot recover the selected work
     { canFork: true, canRevert: false });
 });
 
+async function previewRollback(threadId, seq) {
+  const { stamp } = await previewBackend.previewRecovery(threadId, { kind: "turn", seq });
+  return previewBackend.applyRecovery(stamp);
+}
+
 test("preview backend supports project-less direct chats end-to-end without affecting projects", async () => {
   const initial = await previewBackend.bootstrapState();
   const sampleDirect = initial.threads.find((t) => t.projectId === null);
@@ -307,7 +312,7 @@ test("preview backend supports project-less direct chats end-to-end without affe
   assert.equal(forked.worktreePath, null);
   assert.equal(forked.worktreeBranch, null);
 
-  const reverted = await previewBackend.revertThreadToTurn(forked.threadId, 1);
+  const reverted = await previewRollback(forked.threadId, 1);
   assert.equal(reverted.projectId, null);
   assert.equal(reverted.historyEpoch, forked.historyEpoch + 1);
 
@@ -1620,6 +1625,9 @@ test("first launch failure with a new text draft creates a paused queue for the 
   try {
     const draft = composerDrafts.forThread(threadId);
     draft.setPrompt("B");
+    t.mock.method(previewBackend, "mutateMessageQueue", async () => {
+      throw new Error("storage temporarily unavailable");
+    }, { times: 1 });
     gate.reject(new Error("offline"));
     assert.equal(await pending, false);
     assert.equal(draft.read().prompt, "B");
@@ -1629,6 +1637,12 @@ test("first launch failure with a new text draft creates a paused queue for the 
     assert.equal(queue.items.length, 1);
     assert.equal(queue.items[0].input.prompt, "A");
     assert.deepEqual(queue.items[0].input.attachments, [file]);
+    assert.equal(queue.items[0].unsaved, true);
+    actions.resumeMessageQueue(threadId);
+    assert.equal(await actions.flushMessageQueue(threadId), true);
+    assert.equal(getState().messageQueues[threadId].paused, true);
+    assert.equal((await previewBackend.listPendingMessages(threadId))[0].input.prompt, "A");
+    assert.equal(send.mock.callCount(), 1);
   } finally {
     await actions.deleteThread(threadId);
   }
@@ -1700,6 +1714,9 @@ test("a failed thread creation keeps edits separate and retries only the origina
   gate.reject(new Error("cannot create"));
   finish(await pending);
   assert.equal(getState().messageQueues[draftKey].paused, true);
+  const [original] = await previewBackend.listPendingMessages(draftKey);
+  assert.equal(original.input.prompt, "A");
+  assert.deepEqual(original.input.attachments, [first]);
   assert.equal(source.read().prompt, "B");
   assert.deepEqual(source.read().attachments, []);
   source.begin(source.read(), "stage")(true, [later]);
@@ -1714,6 +1731,8 @@ test("a failed thread creation keeps edits separate and retries only the origina
     assert.equal(draft.prompt, "B");
     assert.deepEqual(draft.attachments, [later]);
     assert.equal(getState().messageQueues[draftKey], undefined);
+    assert.deepEqual(await previewBackend.listPendingMessages(draftKey), []);
+    assert.ok(await previewBackend.queueReceipt(threadId, original.requestId));
     assert.equal(source.read().prompt, "");
   } finally {
     await actions.cancelTurn(threadId);
@@ -2471,13 +2490,15 @@ test("remote Arena conversations isolate approvals, attachments, steering, revie
     assert.notEqual(fork.worktreePath, getState().threads.find((th) => th.threadId === left).worktreePath);
     assert.equal(fork.nativeSessionId, null);
     assert.deepEqual(await previewBackend.listSnapshotSeqs(fork.threadId), [1]);
-    assert.equal(await storeActions.revertToTurn(left, 1), true);
+    const rollback = await storeActions.previewRecovery(left, { kind: "turn", seq: 1 });
+    assert.equal(rollback.latestSeq, 2);
+    await storeActions.applyRecovery(rollback.stamp);
     assert.equal((await previewBackend.listTurns(left)).length, 1);
     assert.equal((await previewBackend.getThreadDiff(left)).files.length, 1);
     assert.equal((await previewBackend.getThreadDiff(right)).files.length, 0);
     await previewBackend.disconnectSsh(ssh);
     await assert.rejects(previewBackend.forkThread(left, 1), /disconnected/);
-    await assert.rejects(previewBackend.revertThreadToTurn(left, 1), /disconnected/);
+    await assert.rejects(previewRollback(left, 1), /disconnected/);
     await assert.rejects(previewBackend.landWorktree(left, "main"), /disconnected/);
     await assert.rejects(previewBackend.reviewTurn(left, 1), /disconnected/);
   } finally {
@@ -2591,11 +2612,11 @@ test("preview usage counts peer reviews separately from the writer and trims for
     assert.equal(child.totalInputTokens, first.context.inputTokens);
     assert.equal((await threadUsage(child.threadId)).totalCostUsd, first.totalCostUsd);
     assert.equal((await threadUsage(child.threadId)).context, null);
-    const reverted = await previewBackend.revertThreadToTurn(threadId, 1);
+    const reverted = await previewRollback(threadId, 1);
     assert.equal(reverted.totalInputTokens, child.totalInputTokens);
     assert.equal(reverted.totalOutputTokens, child.totalOutputTokens);
     assert.equal((await threadUsage(threadId)).context, null);
-    const empty = await previewBackend.revertThreadToTurn(threadId, 0);
+    const empty = await previewRollback(threadId, 0);
     assert.equal(empty.totalInputTokens + empty.totalOutputTokens, 0);
     assert.equal((await threadUsage(threadId)).totalCostUsd, null);
   } finally {
@@ -3325,5 +3346,173 @@ test("workbench adds text only to the active local draft and never sends a turn"
     assert.equal(getState().threads.length, initial);
   } finally {
     draft.setPrompt(original);
+  }
+});
+
+test("recovery previews keep pending messages paused and reject a changed queue", async () => {
+  const { getState, storeActions } = await loadStoreModule();
+  await storeActions.init();
+  const { threadId } = await storeActions.createThread({ projectId: null, agentId: "codex" });
+  let archive;
+  try {
+    for (const prompt of ["rollback sample", "pending one", "pending two"]) {
+      assert.equal(await storeActions.sendOrQueueMessage({ threadId, prompt }), true);
+    }
+    const target = { kind: "turn", seq: 0 };
+    await assert.rejects(storeActions.previewRecovery(threadId, target), /finish/);
+    await storeActions.cancelTurn(threadId);
+    const queue = () => getState().messageQueues[threadId];
+    const stale = await storeActions.previewRecovery(threadId, target);
+    assert.equal(stale.stamp.trees, null);
+    assert.equal(stale.latestSeq, 1);
+    assert.deepEqual(stale.pendingRequestIds, queue().items.map((item) => item.requestId));
+    assert.equal(queue().paused, true);
+    storeActions.removeQueuedMessage(threadId, queue().items[1].id);
+    await assert.rejects(storeActions.applyRecovery(stale.stamp), /expired/);
+    assert.equal((await previewBackend.listTurns(threadId)).length, 1);
+    const fresh = await storeActions.previewRecovery(threadId, target);
+    await storeActions.applyRecovery(fresh.stamp);
+    assert.equal(getState().turnsByThread[threadId].length, 0);
+    assert.equal(queue().paused, true);
+    assert.deepEqual(queue().items.map((item) => item.input.prompt), ["pending one"]);
+    archive = getState().threads.find((th) => th.archived && th.title.startsWith("rollback sample (Before rollback"));
+    assert.ok(archive);
+    assert.equal((await previewBackend.listTurns(archive.threadId))[0].prompt, "rollback sample");
+    await assert.rejects(storeActions.applyRecovery(fresh.stamp), /expired/);
+  } finally {
+    if (archive) await storeActions.deleteThread(archive.threadId);
+    await storeActions.deleteThread(threadId);
+  }
+});
+
+test("recovery lists repository rescues and restoring one keeps chat turns", async () => {
+  const project = await previewBackend.createProject({ name: "rescue", repoRootPath: "/tmp/ollie-rescue" });
+  const { threadId } = await previewBackend.createThread({ projectId: project.projectId });
+  try {
+    const first = await previewBackend.previewRecovery(threadId, { kind: "turn", seq: 0 });
+    assert.ok(first.changes.length > 0);
+    assert.deepEqual(await previewBackend.listRescues(threadId), []);
+    await previewBackend.applyRecovery(first.stamp);
+    const [saved] = await previewBackend.listRescues(threadId);
+    assert.ok(saved.destination.includes(threadId));
+    const target = { kind: "rescue", commit: saved.commit };
+    const current = await previewBackend.listTurns(threadId);
+    const plan = await previewBackend.previewRecovery(threadId, target);
+    await previewBackend.applyRecovery(plan.stamp);
+    assert.deepEqual(await previewBackend.listTurns(threadId), current);
+    assert.equal((await previewBackend.listRescues(threadId)).length, 2);
+    await assert.rejects(previewBackend.previewRecovery(threadId, { kind: "rescue", commit: "HEAD" }), /Unknown/);
+  } finally {
+    await previewBackend.deleteProject(project.projectId);
+  }
+});
+
+test("durable queue restores paused with edited order, attachments and history checks", async (t) => {
+  const { getState, storeActions: actions } = await loadStoreModule();
+  await actions.init();
+  const { threadId } = await actions.createThread({ projectId: null, agentId: "codex" });
+  try {
+    const files = [await previewBackend.stageAttachment("persist.md")];
+    await actions.sendOrQueueMessage({ threadId, prompt: "start" });
+    await actions.sendOrQueueMessage({ threadId, prompt: "last" });
+    await actions.sendOrQueueMessage({ threadId, prompt: "first", attachments: files, executionMode: "plan" });
+    await actions.sendOrQueueMessage({ threadId, prompt: "remove" });
+    await actions.cancelTurn(threadId);
+    const [a, b, c] = getState().messageQueues[threadId].items;
+    actions.beginQueueReorder(threadId, b.id);
+    actions.finishQueueReorder(threadId, b.id, a.id);
+    actions.beginQueuedEdit(threadId, b.id).setPrompt("updated");
+    actions.finishQueuedEdit(threadId, b.id, true);
+    actions.removeQueuedMessage(threadId, c.id);
+    assert.equal(await actions.flushMessageQueue(threadId), true);
+    const boot = await previewBackend.bootstrapState();
+    boot.threads.find((th) => th.threadId === threadId).historyEpoch++;
+    t.mock.method(previewBackend, "bootstrapState", async () => boot);
+    t.mock.method(previewBackend, "subscribe", () => () => {});
+    const send = t.mock.method(previewBackend, "sendMessage");
+    const reloaded = await import("./ipc/store.ts?reopen-queue");
+    await reloaded.storeActions.init();
+    const queue = () => reloaded.getState().messageQueues[threadId];
+    assert.equal(queue().paused, true);
+    assert.equal(queue().restored, true);
+    assert.deepEqual(queue().items.map((item) => item.requestId), [b.requestId, a.requestId]);
+    assert.deepEqual(queue().items[0].input.attachments, files);
+    assert.equal(queue().items[0].input.prompt, "updated");
+    reloaded.storeActions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(queue().paused, true));
+    assert.equal(send.mock.callCount(), 0);
+    reloaded.storeActions.applyCurrentQueueSettings(threadId, queue().items[0].id);
+    await reloaded.storeActions.flushMessageQueue(threadId);
+    const [updated] = await previewBackend.listPendingMessages(threadId);
+    assert.equal(updated.historyEpoch, b.historyEpoch + 1);
+    assert.equal(updated.input.executionMode, "plan");
+    assert.equal(send.mock.callCount(), 0);
+    reloaded.storeActions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(send.mock.callCount(), 1));
+    assert.equal(await previewBackend.queueReceipt(threadId, b.requestId), (await send.mock.calls[0].result).turnId);
+    assert.equal((await previewBackend.listPendingMessages(threadId)).length, 1);
+  } finally {
+    await actions.cancelTurn(threadId);
+    await actions.deleteThread(threadId);
+  }
+});
+
+test("a rejected durable enqueue keeps the draft and cannot dispatch before the write succeeds", async (t) => {
+  const { getState, storeActions: actions } = await loadStoreModule();
+  await actions.init();
+  const { threadId } = await actions.createThread({ projectId: null, agentId: "codex" });
+  try {
+    await actions.sendOrQueueMessage({ threadId, prompt: "start" });
+    const draft = composerDrafts.forThread(threadId);
+    draft.setPrompt("keep this");
+    const finish = draft.begin(draft.read(), "send");
+    const write = Promise.withResolvers();
+    t.mock.method(previewBackend, "mutateMessageQueue", () => write.promise);
+    const send = t.mock.method(previewBackend, "sendMessage");
+    const pending = actions.sendOrQueueMessage({ threadId, prompt: draft.read().prompt });
+    await actions.cancelTurn(threadId);
+    actions.resumeMessageQueue(threadId);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(send.mock.callCount(), 0);
+    write.reject(new Error("disk full"));
+    const accepted = await pending;
+    finish(accepted);
+    assert.equal(accepted, false);
+    assert.equal(draft.read().prompt, "keep this");
+    assert.equal(getState().messageQueues[threadId], undefined);
+    assert.equal(send.mock.callCount(), 0);
+    assert.deepEqual(await previewBackend.listPendingMessages(threadId), []);
+  } finally {
+    await actions.deleteThread(threadId);
+  }
+});
+
+test("a lost native acknowledgement uses the receipt and never restores a delivered head", async (t) => {
+  const { getState, storeActions: actions } = await loadStoreModule();
+  await actions.init();
+  const { threadId } = await actions.createThread({ projectId: null, agentId: "codex" });
+  try {
+    for (const prompt of ["start", "delivered", "later"]) {
+      await actions.sendOrQueueMessage({ threadId, prompt });
+    }
+    await actions.cancelTurn(threadId);
+    const [head, other] = getState().messageQueues[threadId].items;
+    const original = previewBackend.sendMessage;
+    const send = t.mock.method(previewBackend, "sendMessage", async (input) => {
+      const turn = await original(input);
+      previewBackend.acknowledgeMessage(threadId, head.requestId, turn.turnId);
+      throw new Error("reply lost");
+    });
+    const receipt = t.mock.method(previewBackend, "queueReceipt");
+    actions.resumeMessageQueue(threadId);
+    await t.waitFor(() => assert.equal(receipt.mock.callCount(), 1));
+    const queue = getState().messageQueues[threadId];
+    assert.equal(queue.paused, true);
+    assert.deepEqual(queue.items.map((item) => item.requestId), [other.requestId]);
+    assert.equal(send.mock.callCount(), 1);
+    assert.deepEqual(getState().turnsByThread[threadId].map((turn) => turn.prompt), ["start", "delivered"]);
+  } finally {
+    await actions.cancelTurn(threadId);
+    await actions.deleteThread(threadId);
   }
 });

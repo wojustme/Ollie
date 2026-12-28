@@ -15,6 +15,7 @@ use crate::git::{
 };
 use crate::index::SnapshotIndex;
 pub use crate::landing::{land_worktree, landing_file_patch, preview_land_worktree};
+use crate::recovery::{changes, resolve_tree, FileRecovery, RecoveryTrees};
 use crate::worktree::safe_slug;
 use crate::{WorkspaceError, WorkspaceResult};
 use serde::{Deserialize, Serialize};
@@ -209,7 +210,43 @@ pub async fn revert_to_snapshot_checked(
     snapshot_ref: &str,
     expected_current: Option<&str>,
 ) -> WorkspaceResult<()> {
-    let root = workspace_dir.as_ref();
+    recover_files(
+        workspace_dir.as_ref(),
+        snapshot_ref,
+        expected_current,
+        true,
+        RecoveryMode::Internal,
+    )
+    .await
+    .map(|_| ())
+}
+
+enum RecoveryMode<'a> {
+    Preview,
+    Apply(&'a RecoveryTrees),
+    // For internal operations such as creating an isolated fork.
+    Internal,
+}
+
+/// Omitting the reviewed trees always produces a read-only preview.
+pub async fn review_recovery(
+    root: &Path,
+    snapshot_ref: &str,
+    latest: Option<&str>,
+    strict: bool,
+    reviewed: Option<&RecoveryTrees>,
+) -> WorkspaceResult<FileRecovery> {
+    let mode = reviewed.map_or(RecoveryMode::Preview, RecoveryMode::Apply);
+    recover_files(root, snapshot_ref, latest, strict, mode).await
+}
+
+async fn recover_files(
+    root: &Path,
+    snapshot_ref: &str,
+    latest: Option<&str>,
+    strict: bool,
+    mode: RecoveryMode<'_>,
+) -> WorkspaceResult<FileRecovery> {
     let info = probe_worktree(root, true)
         .await?
         .ok_or_else(|| WorkspaceError::NotAGitRepo(root.into()))?;
@@ -221,43 +258,60 @@ pub async fn revert_to_snapshot_checked(
             "Revert requires the exact Git worktree root".into(),
         ));
     }
-    if !(snapshot_ref.starts_with("refs/ollie/threads/")
-        || snapshot_ref.starts_with("refs/ollie/rescue/"))
-        || !run_git_allow_failure(root, &["check-ref-format", snapshot_ref])
-            .await?
-            .success
-    {
-        return Err(WorkspaceError::InvalidReference(snapshot_ref.into()));
-    }
     let index = SnapshotIndex::acquire_in_git_dir(root, &info.git_dir).await?;
-    let rev = format!("{snapshot_ref}^{{tree}}");
-    let out = run_git_allow_failure(root, &["rev-parse", "--verify", "--quiet", &rev]).await?;
-    if !out.success {
-        return Err(WorkspaceError::InvalidReference(snapshot_ref.into()));
-    }
-    let target = out.stdout.trim();
+    let target_tree = resolve_tree(root, snapshot_ref).await?;
     let before = index.write_tree().await?;
-    if before == target {
-        return Ok(());
-    }
-    if let Some(expected) = expected_current {
-        if !expected.starts_with("refs/ollie/threads/")
-            || !run_git_allow_failure(root, &["check-ref-format", expected])
-                .await?
-                .success
-        {
-            return Err(WorkspaceError::InvalidReference(expected.into()));
+    let latest_tree = match latest {
+        Some(reference) if reference.starts_with("refs/ollie/threads/") => {
+            match resolve_tree(root, reference).await {
+                Ok(tree) => Some(tree),
+                // Rescue commits outlive individual conversations and their
+                // hidden refs. Their own tree and the current tree are pinned.
+                Err(WorkspaceError::InvalidReference(_))
+                    if snapshot_ref.starts_with("refs/ollie/rescue/") =>
+                {
+                    None
+                }
+                Err(err) => return Err(err),
+            }
         }
-        let current = run_git(
-            root,
-            &["rev-parse", "--verify", &format!("{expected}^{{tree}}")],
-        )
-        .await?;
-        if current.stdout.trim() != before {
+        Some(reference) => return Err(WorkspaceError::InvalidReference(reference.into())),
+        None => None,
+    };
+    let target = target_tree.as_str();
+    let trees = RecoveryTrees {
+        current: before.clone(),
+        target: target_tree.clone(),
+        latest: latest_tree.clone(),
+        head: info.head_commit.clone(),
+    };
+    let mut result = FileRecovery {
+        trees,
+        changes: vec![],
+        since_latest: vec![],
+    };
+    match mode {
+        RecoveryMode::Preview => {
+            result.changes = changes(&index, &before, target).await?;
+            if let Some(last) = &latest_tree {
+                result.since_latest = changes(&index, last, &before).await?;
+            }
+            return Ok(result);
+        }
+        RecoveryMode::Apply(stamp) if stamp != &result.trees => {
             return Err(WorkspaceError::Other(
-                "The remote worktree has edits outside the latest snapshot. Save them before reverting.".into(),
+                "Recovery preview expired. Review the updated files.".into(),
             ));
         }
+        _ => {}
+    }
+    if before == target {
+        return Ok(result);
+    }
+    if strict && latest_tree.is_some_and(|current| current != before) {
+        return Err(WorkspaceError::Other(
+            "The remote worktree has edits outside the latest snapshot. Save them before reverting.".into(),
+        ));
     }
 
     // read-tree may silently replace an ignored path with a tracked one.
@@ -352,6 +406,7 @@ pub async fn revert_to_snapshot_checked(
     }
     .await;
     restore
+        .map(|_| result)
         .map_err(|err| WorkspaceError::Other(format!("{err}. Pre-revert files saved at {rescue}")))
 }
 

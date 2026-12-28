@@ -1,3 +1,4 @@
+import type { RecoveryPreview, RecoveryStamp, RecoveryTarget, Rescue } from "./recovery";
 import manifest from "../../package.json" with { type: "json" };
 import { approvalChoices } from "./approvals.ts";
 import { handoffFrom, reviewerFor, reviewerForTurn } from "./collaboration.ts";
@@ -38,6 +39,8 @@ import type {
   SearchFilters,
   SearchHit,
   SendMessageInput,
+  QueueEntry,
+  QueueMutation,
   SshBinding,
   SshProbe,
   ThreadComputerScope,
@@ -1433,7 +1436,46 @@ function updateTokenTotals(thread: ThreadRecord, turns: TurnRecord[]) {
 // resolved automatically by the CLI and differs from activeModelId.
 const boundModels = new Map(db.threads.map((thread) => [thread.threadId, thread.activeModelId]));
 
+const recoveryPoints = new Map<string, Rescue[]>();
+const pendingMessages = new Map<string, QueueEntry[]>();
+const receipts = new Map<string, Map<string, string>>();
 export const previewBackend = {
+  async listPendingMessages(threadId?: string): Promise<QueueEntry[]> {
+    return clone(threadId ? pendingMessages.get(threadId) ?? [] : [...pendingMessages.values()].flat());
+  },
+
+  async mutateMessageQueue(threadId: string, change: QueueMutation): Promise<void> {
+    const items = pendingMessages.get(threadId) ?? [];
+    switch (change.kind) {
+      case "add":
+        if (change.front) items.unshift(clone(change.entry));
+        else items.push(clone(change.entry));
+        break;
+      case "replace": {
+        const index = items.findIndex((item) => item.requestId === change.entry.requestId);
+        if (index < 0) throw new Error("Missing pending message");
+        items[index] = clone(change.entry);
+        break;
+      }
+      case "order":
+        items.sort((a, b) => change.requestIds.indexOf(a.requestId) - change.requestIds.indexOf(b.requestId));
+        break;
+      case "remove":
+        pendingMessages.set(threadId, items.filter((item) => item.requestId !== change.requestId));
+        return;
+    }
+    pendingMessages.set(threadId, items);
+  },
+
+  acknowledgeMessage(threadId: string, requestId: string, turnId: string) {
+    const delivered = receipts.get(threadId) ?? new Map<string, string>();
+    receipts.set(threadId, delivered.set(requestId, turnId));
+    pendingMessages.set(threadId, pendingMessages.get(threadId)?.filter((item) => item.requestId !== requestId) ?? []);
+  },
+
+  async queueReceipt(threadId: string, requestId: string) {
+    return receipts.get(threadId)?.get(requestId) ?? null;
+  },
   subscribe(listener: EventListener): () => void {
     listeners.add(listener);
     return () => {
@@ -1650,6 +1692,7 @@ export const previewBackend = {
       }
     }
     db.projects = db.projects.filter((p) => p.projectId !== projectId);
+    pendingMessages.delete("__draft__:" + projectId);
     const removedThreads = db.threads
       .filter((t) => t.projectId !== null && t.projectId === projectId)
       .map((t) => t.threadId);
@@ -1658,6 +1701,8 @@ export const previewBackend = {
     );
     for (const tid of removedThreads) {
       boundModels.delete(tid);
+      pendingMessages.delete(tid);
+      receipts.delete(tid);
       delete db.turnsByThread[tid];
       delete db.threadComputerScopes[tid];
       emit({ type: "thread_deleted", threadId: tid });
@@ -1665,7 +1710,7 @@ export const previewBackend = {
     emit({ type: "project_deleted", projectId });
   },
 
-  async createThread(input: CreateThreadInput, computerScope?: ThreadComputerScope): Promise<ThreadRecord> {
+  async createThread(input: CreateThreadInput, computerScope?: ThreadComputerScope, requestId?: string): Promise<ThreadRecord> {
     const normalizedProjectId = input.projectId?.trim() || null;
     const proj = normalizedProjectId
       ? db.projects.find((p) => p.projectId === normalizedProjectId)
@@ -1706,6 +1751,16 @@ export const previewBackend = {
       createdAt: nowIso(),
       updatedAt: nowIso(),
     };
+    if (requestId) {
+      const key = "__draft__:" + (normalizedProjectId ?? "direct");
+      const pending = pendingMessages.get(key)?.[0];
+      if (!pending || pending.requestId !== requestId) throw new Error("Missing first submission");
+      pendingMessages.delete(key);
+      pendingMessages.set(threadId, [{
+        ...pending, input: { ...pending.input, threadId }, historyEpoch: thread.historyEpoch,
+        worktreePath: thread.worktreePath, worktreeBranch: thread.worktreeBranch,
+      }]);
+    }
     if (computerScope) db.threadComputerScopes[threadId] = clone(computerScope);
     db.threads.unshift(thread);
     db.turnsByThread[threadId] = [];
@@ -1740,6 +1795,8 @@ export const previewBackend = {
     }
     queuedReviews.delete(threadId);
     boundModels.delete(threadId);
+    pendingMessages.delete(threadId);
+    receipts.delete(threadId);
     db.threads = db.threads.filter((t) => t.threadId !== threadId);
     delete db.threadComputerScopes[threadId];
     delete db.turnsByThread[threadId];
@@ -1748,7 +1805,7 @@ export const previewBackend = {
     emit({ type: "thread_deleted", threadId });
   },
 
-  async forkThread(threadId: string, throughSeq?: number | null): Promise<ThreadRecord> {
+  async forkThread(threadId: string, throughSeq?: number | null, archive = false): Promise<ThreadRecord> {
     const src = db.threads.find((t) => t.threadId === threadId);
     if (!src) throw new Error("Thread not found");
     const ssh = requireSshOnline(src);
@@ -1761,32 +1818,33 @@ export const previewBackend = {
         preSnapshotRef: null, postSnapshotRef: null,
       }));
     const latest = copiedTurns.at(-1);
-    if (ssh) {
+    if (ssh && !archive) {
       const writer = [...copiedTurns].reverse().find((turn) => turn.reviewOfSeq == null);
       if (writer) {
         writer.preSnapshotRef = "refs/ollie/snapshots/" + newId + "/pre";
         writer.postSnapshotRef = "refs/ollie/snapshots/" + newId + "/post";
       }
     }
-    const native = !ssh && latest && latest.seq === srcTurns.length &&
+    const native = !archive && !ssh && latest && latest.seq === srcTurns.length &&
       reviewerForTurn(latest) && src.nativeSessionId &&
       src.nativeSessionAgentId === latest.agentId && src.activeAgentId === latest.agentId;
-    const base = `${src.title} (Fork #${latest?.seq ?? 0})`;
+    const base = `${src.title} (${archive ? "Before rollback" : "Fork"} #${latest?.seq ?? 0})`;
     const titles = new Set(db.threads.filter((t) => t.projectId === src.projectId).map((t) => t.title));
     let title = base;
     for (let copy = 2; titles.has(title); copy++) title = `${base} · ${copy}`;
-    const hasProject = src.projectId !== null;
+    const hasProject = !archive && src.projectId !== null;
     const forked: ThreadRecord = {
       ...clone(src),
       threadId: newId,
       title,
       status: "idle",
       pinned: false,
+      archived: archive,
       historyEpoch: src.historyEpoch + 1,
       nativeSessionId: native ? uid("sess") : null,
       nativeSessionAgentId: native ? src.activeAgentId : null,
       worktreeBranch: hasProject ? `ollie/fork-${newId.slice(-5)}` : null,
-      worktreePath: ssh ? `/home/lin/.ollie/worktrees/${newId}` : hasProject ? `/Users/dev/.ollie/worktrees/${newId}` : null,
+      worktreePath: ssh && !archive ? `/home/lin/.ollie/worktrees/${newId}` : hasProject ? `/Users/dev/.ollie/worktrees/${newId}` : null,
       createdAt: nowIso(),
       updatedAt: nowIso(),
     };
@@ -2391,28 +2449,65 @@ export const previewBackend = {
     };
   },
 
-  async revertThreadToTurn(
-    threadId: string,
-    turnSeq: number
-  ): Promise<ThreadRecord> {
+  async listRescues(threadId: string): Promise<Rescue[]> {
+    const thread = db.threads.find((t) => t.threadId === threadId);
+    if (!thread?.projectId) throw new Error("Missing project");
+    requireSshOnline(thread);
+    return clone(recoveryPoints.get(thread.projectId) ?? []);
+  },
+
+  async previewRecovery(threadId: string, target: RecoveryTarget): Promise<RecoveryPreview> {
     const thread = db.threads.find((t) => t.threadId === threadId);
     if (!thread) throw new Error("Thread not found");
-    const turns = db.turnsByThread[threadId] ?? [];
     requireSshOnline(thread);
-    db.turnsByThread[threadId] = turns.filter((t) => t.seq <= turnSeq);
-    updateTokenTotals(thread, db.turnsByThread[threadId]);
+    const turns = db.turnsByThread[threadId] ?? [];
+    const latestSeq = turns.at(-1)?.seq ?? 0;
+    if (target.kind === "turn" && target.seq !== 0 && !turns.some((t) => t.seq === target.seq)) {
+      throw new Error("Invalid turn number");
+    }
+    if (target.kind === "rescue" &&
+        !recoveryPoints.get(thread.projectId ?? "")?.some((r) => r.commit === target.commit)) {
+      throw new Error("Unknown rescue snapshot");
+    }
+    const queue = pendingMessages.get(threadId) ?? [];
+    const revision = JSON.stringify([threadId, thread.historyEpoch, latestSeq, target, queue]);
+    const git = db.projects.find((p) => p.projectId === thread.projectId)?.isGitRepo;
+    const files = git ? (await previewBackend.getThreadDiff(threadId)).files : [];
+    return {
+      stamp: { threadId, target: clone(target), revision,
+        trees: git ? { current: "WORKTREE", target: "snapshot", latest: "latest", head: "HEAD" } : null },
+      removedTurns: target.kind === "turn" ? turns.filter((t) => t.seq > target.seq).length : 0,
+      latestSeq, pendingRequestIds: queue.map((entry) => entry.requestId),
+      changes: files.map((file) => ({ path: file.path, status: "M" })),
+      sinceLatest: [], blocked: false,
+    };
+  },
+
+  async applyRecovery(stamp: RecoveryStamp): Promise<ThreadRecord> {
+    const { threadId, target } = stamp;
+    const plan = await previewBackend.previewRecovery(threadId, target);
+    if (plan.stamp.revision !== stamp.revision) throw new Error("Recovery preview expired");
+    const thread = db.threads.find((t) => t.threadId === threadId)!;
+    if (target.kind === "turn" && target.seq < plan.latestSeq) {
+      await previewBackend.forkThread(threadId, null, true);
+      const remaining = (db.turnsByThread[threadId] ?? []).filter((t) => t.seq <= target.seq);
+      db.turnsByThread[threadId] = remaining;
+      updateTokenTotals(thread, remaining);
+    }
+    if (thread.projectId && plan.changes.length) {
+      const destination = target.kind === "turn"
+        ? `refs/ollie/threads/${threadId}/turns/${target.seq}/post`
+        : `refs/ollie/rescue/${target.commit}`;
+      recoveryPoints.set(thread.projectId, [
+        { commit: uid("preview"), createdAt: Math.floor(Date.now() / 1000), destination },
+        ...(recoveryPoints.get(thread.projectId) ?? []),
+      ]);
+    }
     thread.nativeSessionId = null;
     thread.nativeSessionAgentId = null;
     thread.historyEpoch += 1;
     thread.updatedAt = nowIso();
     emit({ type: "thread_updated", thread: clone(thread) });
-    emit({
-      type: "system_notice",
-      level: "info",
-      message: thread.projectId
-        ? `Reverted worktree and thread history to Turn #${turnSeq}.`
-        : `Reverted conversation history to Turn #${turnSeq}.`,
-    });
     return clone(thread);
   },
 

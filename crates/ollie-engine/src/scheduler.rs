@@ -38,11 +38,29 @@ struct State {
     background: VecDeque<String>,
     active_review: Option<String>,
     interactive_streak: u8,
-    reserved: HashMap<String, CancellationToken>,
+    reserved: HashMap<String, Reservation>,
     active: HashSet<String>,
     workspaces: HashSet<WorkspaceKey>,
     closed: bool,
 }
+
+struct Reservation {
+    // Exclusive filesystem operations are not user-cancellable agent jobs.
+    task_id: Option<String>,
+    auto_review: bool,
+    cancel: CancellationToken,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledTask {
+    thread_id: String,
+    task_id: String,
+    waiting: bool,
+    auto_review: bool,
+    stopping: bool,
+}
+
 impl State {
     fn policy(&self) -> PerformancePolicy {
         let mut policy = PerformancePolicy::for_mode(
@@ -119,6 +137,11 @@ impl Lease {
     pub fn enqueue_review(&mut self) {
         let mut s = self.owner.state.lock();
         s.active.remove(&self.thread);
+        // A delayed stop for the writer must never cancel its successor.
+        if let Some(job) = s.reserved.get_mut(&self.thread) {
+            job.task_id = Some(new_id("job"));
+            job.auto_review = true;
+        }
         for path in self.workspace.drain(..) {
             s.workspaces.remove(&path);
         }
@@ -177,15 +200,46 @@ impl TurnScheduler {
     pub fn shutdown(&self) {
         let mut state = self.state.lock();
         state.closed = true;
-        for token in state.reserved.values() {
-            token.cancel();
+        for job in state.reserved.values() {
+            job.cancel.cancel();
         }
         self.changed.notify_waiters();
     }
     pub fn cancel(&self, id: &str) {
-        if let Some(cancel) = self.state.lock().reserved.get(id) {
-            cancel.cancel();
+        if let Some(job) = self.state.lock().reserved.get(id) {
+            job.cancel.cancel();
         }
+    }
+
+    fn tasks(&self) -> Vec<ScheduledTask> {
+        let state = self.state.lock();
+        state
+            .reserved
+            .iter()
+            .filter_map(|(thread, job)| {
+                Some(ScheduledTask {
+                    thread_id: thread.clone(),
+                    task_id: job.task_id.clone()?,
+                    waiting: !state.active.contains(thread),
+                    auto_review: job.auto_review,
+                    stopping: job.cancel.is_cancelled(),
+                })
+            })
+            .collect()
+    }
+
+    fn stop_task(&self, thread_id: &str, task_id: &str) -> bool {
+        let state = self.state.lock();
+        let Some(job) = state.reserved.get(thread_id) else {
+            return false;
+        };
+        if job.task_id.as_deref() != Some(task_id) {
+            return false;
+        }
+        // This token follows the lease into local and remote agents, pending
+        // gates and computer control. Never issue a later thread-wide stop.
+        job.cancel.cancel();
+        true
     }
     fn register(self: &Arc<Self>, id: &str, queued: bool) -> OllieResult<Lease> {
         let mut s = self.state.lock();
@@ -195,7 +249,14 @@ impl TurnScheduler {
             ));
         }
         let cancel = CancellationToken::new();
-        s.reserved.insert(id.into(), cancel.clone());
+        s.reserved.insert(
+            id.into(),
+            Reservation {
+                task_id: queued.then(|| new_id("job")),
+                auto_review: false,
+                cancel: cancel.clone(),
+            },
+        );
         if queued {
             s.pending.push_back(id.into());
         }
@@ -217,6 +278,18 @@ impl TurnScheduler {
 }
 
 impl OllieEngine {
+    pub fn scheduled_tasks(&self) -> Vec<ScheduledTask> {
+        self.scheduler.tasks()
+    }
+
+    pub fn stop_scheduled_task(&self, thread_id: &str, task_id: &str) -> bool {
+        self.scheduler.stop_task(thread_id, task_id)
+    }
+
+    pub fn chats_dir(&self) -> PathBuf {
+        self.paths.chats_dir()
+    }
+
     pub(super) fn refresh_power(&self) -> bool {
         let on_battery = platform::power::on_battery();
         let mut state = self.scheduler.state.lock();
@@ -261,6 +334,34 @@ impl OllieEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn global_tasks_stop_only_the_listed_reservation_and_review_phase() {
+        let scheduler = Arc::new(TurnScheduler::default());
+        let _exclusive = scheduler.exclusive("revert").unwrap();
+        let mut author = scheduler.acquire("a").await.unwrap();
+        let writing = scheduler.tasks().pop().unwrap();
+        assert!(!writing.waiting && !writing.auto_review && !writing.stopping);
+        assert!(!scheduler.stop_task("revert", &writing.task_id));
+        author.enqueue_review();
+        let review = scheduler.tasks().pop().unwrap();
+        assert!(review.waiting && review.auto_review);
+        assert!(!scheduler.stop_task("a", &writing.task_id));
+        author.wait_for_slot().await.unwrap();
+        let current = scheduler.tasks();
+        assert_eq!(current.len(), 1);
+        assert!(current[0].auto_review && !current[0].waiting);
+        assert!(scheduler.stop_task("a", &review.task_id));
+        assert!(author.check().is_err());
+        assert!(scheduler.tasks()[0].stopping);
+        drop(author);
+        let next = scheduler.acquire("a").await.unwrap();
+        assert!(!scheduler.stop_task("a", &review.task_id));
+        next.check().unwrap();
+        drop(next);
+        assert!(scheduler.tasks().is_empty());
+    }
+
     #[test]
     fn background_only_limits_streaming_and_preserves_power_policy() {
         for mode in [

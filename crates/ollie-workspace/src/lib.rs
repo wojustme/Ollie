@@ -4,6 +4,7 @@ mod diff;
 pub mod git;
 mod index;
 mod landing;
+pub mod recovery;
 pub mod snapshot;
 pub mod worktree;
 
@@ -46,6 +47,7 @@ pub use git::{
     current_branch, current_head_sha, detect_default_branch, git_version, is_git_repo,
     repo_top_level, run_git, run_git_allow_failure, run_git_readonly, GitOutput,
 };
+pub use landing::{prepare_landing_check, LandingCheckout};
 pub use snapshot::{
     capture_snapshot, compute_diff, compute_diff_view, delete_thread_snapshots, land_worktree,
     landing_file_patch, preview_land_worktree,

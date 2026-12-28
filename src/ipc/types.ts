@@ -287,6 +287,29 @@ export interface SendMessageInput {
   editFromSeq?: number | null;
 }
 
+export interface QueueContext {
+  historyEpoch: number;
+  projectId: string | null;
+  worktreePath: string | null;
+  worktreeBranch: string | null;
+  repoRootPath: string | null;
+  worktreePolicy: WorktreePolicy | null;
+  defaultBranch: string | null;
+  sshIdentity: string | null;
+}
+
+export interface QueueEntry extends QueueContext {
+  requestId: string;
+  input: SendMessageInput;
+  uncertain: boolean;
+}
+
+export type QueueMutation =
+  | { kind: "add"; entry: QueueEntry; front: boolean }
+  | { kind: "replace"; entry: QueueEntry }
+  | { kind: "remove"; requestId: string }
+  | { kind: "order"; requestIds: string[] };
+
 export type RiskLevel = "low" | "medium" | "high";
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired";
 export type ApprovalDecision = "allow" | "allow_turn" | "allow_always" | "deny";

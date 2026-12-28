@@ -247,6 +247,9 @@ pub fn run() {
             commands::threads::list_turns_page,
             commands::threads::thread_usage,
             commands::threads::list_snapshot_seqs,
+            commands::threads::list_pending_messages,
+            commands::threads::mutate_message_queue,
+            commands::threads::queue_receipt,
             commands::threads::send_message,
             commands::threads::review_turn,
             commands::threads::steer_turn,
@@ -263,7 +266,9 @@ pub fn run() {
             commands::workspace::get_thread_diff_summary,
             commands::workspace::get_thread_file_diff,
             commands::workspace::get_thread_diff_count,
-            commands::workspace::revert_thread_to_turn,
+            commands::workspace::preview_recovery,
+            commands::workspace::apply_recovery,
+            commands::workspace::list_rescues,
             commands::workspace::preview_land_worktree,
             commands::workspace::landing_file_patch,
             commands::workspace::land_worktree,
@@ -272,6 +277,8 @@ pub fn run() {
             // Local workbench
             commands::files::list_workbench_files,
             commands::files::read_workbench_file,
+            commands::activity::list_global_tasks,
+            commands::activity::stop_scheduled_task,
             commands::terminal::list_terminals,
             commands::terminal::open_terminal,
             commands::terminal::read_terminal,
@@ -279,6 +286,7 @@ pub fn run() {
             commands::terminal::resize_terminal,
             commands::terminal::close_terminal,
             commands::tasks::start_workbench_task,
+            commands::tasks::start_project_check,
             commands::tasks::list_workbench_tasks,
             commands::tasks::read_workbench_log,
             commands::tasks::stop_workbench_task,
@@ -325,6 +333,7 @@ pub fn run() {
         if let RunEvent::Exit = event {
             if let Some(tasks) = app_handle.try_state::<commands::tasks::TaskRunner>() {
                 tasks.shutdown();
+                tauri::async_runtime::block_on(tasks.drain_checkouts());
             }
             if let Some(terminals) = app_handle.try_state::<commands::terminal::TerminalState>() {
                 terminals.shutdown();

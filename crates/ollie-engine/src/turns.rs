@@ -4,7 +4,7 @@ use crate::scheduler::Lease;
 use crate::session_manager::{replay, SessionPlan};
 use ollie_agents::protocol::{CancelQuestionGate, FailClosedPermissionGate};
 use ollie_agents::AgentError;
-use ollie_core::ContextExecutionMode;
+use ollie_core::{ContextExecutionMode, QueueEntry, QueueMutation};
 use ollie_storage::SessionBinding;
 use ollie_workspace::snapshot::capture_snapshot_for;
 
@@ -35,9 +35,41 @@ fn preference(
 }
 
 impl OllieEngine {
+    pub fn list_pending_messages(&self, thread_id: Option<&str>) -> OllieResult<Vec<QueueEntry>> {
+        self.store.list_pending_messages(thread_id)
+    }
+
+    pub fn mutate_message_queue(&self, thread_id: &str, change: QueueMutation) -> OllieResult<()> {
+        self.store.mutate_message_queue(thread_id, change)
+    }
+
+    pub fn queue_receipt(&self, thread_id: &str, id: &str) -> OllieResult<Option<String>> {
+        self.store.queue_receipt(thread_id, id)
+    }
+
+    pub async fn send_queued_message(
+        self: &Arc<Self>,
+        thread_id: &str,
+        id: &str,
+    ) -> OllieResult<TurnRecord> {
+        if let Some(turn_id) = self.queue_receipt(thread_id, id)? {
+            return self.store.get_turn(&turn_id);
+        }
+        let entry = self.store.queued_message(thread_id, id)?;
+        self.send_inner(entry.input.clone(), Some(entry)).await
+    }
+
     pub async fn send_message(
         self: &Arc<Self>,
         input: SendMessageInput,
+    ) -> OllieResult<TurnRecord> {
+        self.send_inner(input, None).await
+    }
+
+    async fn send_inner(
+        self: &Arc<Self>,
+        input: SendMessageInput,
+        queued: Option<QueueEntry>,
     ) -> OllieResult<TurnRecord> {
         let prompt_trimmed = input.prompt.trim();
         if prompt_trimmed.is_empty() && input.attachments.is_empty() {
@@ -48,6 +80,12 @@ impl OllieEngine {
 
         self.refresh_power();
         let mut lease = self.scheduler.acquire(&input.thread_id).await?;
+        if let Some(ref entry) = queued {
+            let latest = self.store.queued_message(&input.thread_id, &entry.request_id)?;
+            if serde_json::to_string(&latest)? != serde_json::to_string(entry)? {
+                return Err(OllieError::InvalidInput("Pending message changed".into()));
+            }
+        }
         let mut thread = self.store.get_thread(&input.thread_id)?;
         let project = match thread.project_id.as_deref() {
             Some(pid) => Some(self.store.get_project(pid)?),
@@ -248,6 +286,11 @@ impl OllieEngine {
             thread.history_epoch += 1;
             thread.native_session_id = None;
             thread.native_session_agent_id = None;
+        } else if queued.is_some() {
+            // Persist these together with the new turn, after rechecking the queue.
+            thread.reasoning_effort.clone_from(&reasoning_effort);
+            thread.inference_speed.clone_from(&inference_speed);
+            thread.execution_mode = execution_mode;
         } else if agent_id != thread.active_agent_id
             || model_id != thread.active_model_id
             || reasoning_effort != thread.reasoning_effort
@@ -359,17 +402,19 @@ impl OllieEngine {
             }
         } else {
             lease.check()?;
-            self.store.create_turn(&persisted_turn)?;
-            self.store.update_thread_runtime_state(
-                &thread.thread_id,
-                ThreadRuntimeUpdate {
-                    status: Some(ThreadStatus::Running),
-                    worktree_path: wt_path_update,
-                    worktree_branch: wt_branch_update,
-                    title: auto_title,
-                    ..Default::default()
-                },
-            )?
+            let update = ThreadRuntimeUpdate {
+                status: Some(ThreadStatus::Running),
+                worktree_path: wt_path_update,
+                worktree_branch: wt_branch_update,
+                title: auto_title,
+                ..Default::default()
+            };
+            if let Some(ref entry) = queued {
+                self.store.create_queued_turn(entry, &persisted_turn, update)?
+            } else {
+                self.store.create_turn(&persisted_turn)?;
+                self.store.update_thread_runtime_state(&thread.thread_id, update)?
+            }
         };
         if let Some(ref acc) = selected_account {
             if let Ok(updated_acc) = self.store.mark_account_used(&acc.account_id, None) {
@@ -794,6 +839,23 @@ impl OllieEngine {
     }
 
     pub async fn steer_turn(&self, thread_id: &str, note: String) -> OllieResult<()> {
+        self.steer_inner(thread_id, note, None).await
+    }
+
+    pub async fn steer_queued(&self, thread_id: &str, id: &str, turn_id: &str) -> OllieResult<()> {
+        if self.queue_receipt(thread_id, id)?.is_some() {
+            return Ok(());
+        }
+        let turn = self.store.get_turn(turn_id)?;
+        if turn.thread_id != thread_id || self.running_turns.lock().get(thread_id).map(String::as_str) != Some(turn_id) {
+            return Err(OllieError::InvalidInput("Active turn changed".into()));
+        }
+        let entry = self.store.begin_queued_steer(&turn, id)?;
+        self.steer_inner(thread_id, entry.input.prompt.clone(), Some(turn_id)).await?;
+        self.store.finish_queued_steer(&entry, turn_id)
+    }
+
+    async fn steer_inner(&self, thread_id: &str, note: String, expected: Option<&str>) -> OllieResult<()> {
         let trimmed = note.trim();
         if trimmed.is_empty() {
             return Err(OllieError::InvalidInput(
@@ -808,6 +870,9 @@ impl OllieEngine {
             ));
         };
 
+        if expected.is_some_and(|id| id != turn_id) {
+            return Err(OllieError::InvalidInput("Active turn changed".into()));
+        }
         let turn = self.store.get_turn(&turn_id)?;
         if turn.review_of_seq.is_some() {
             return Err(OllieError::PermissionDenied(

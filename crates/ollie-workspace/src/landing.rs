@@ -168,9 +168,19 @@ async fn prepare(
     .await?;
     // Exclude the temporary commit ID (its timestamp changes). Both parents,
     // source index, actual disk contents and resulting tree are bound instead.
-    let revision = hex::encode(Sha256::digest(format!(
+    let mut digest = Sha256::new();
+    digest.update(format!(
         "{thread}\0{branch}\0{target}\0{checked_out}\0{source_head}\0{index}\0{source_tree}\0{merged}"
-    )));
+    ));
+    // Check results refer to positions in this exact list. Also bind order
+    // and rename pairing, which can change with Git's diff configuration.
+    for file in &diff.files {
+        digest.update([0]);
+        digest.update(file.path.as_bytes());
+        digest.update([0]);
+        digest.update(file.old_path.as_deref().unwrap_or_default().as_bytes());
+    }
+    let revision = hex::encode(digest.finalize());
     Ok(Plan {
         preview: LandingPreview {
             target_branch: branch.into(),
@@ -302,6 +312,120 @@ async fn selected_tree(
     Ok(tree.into())
 }
 
+fn validate_selection<'a>(
+    preview: &LandingPreview,
+    request: &'a LandingRequest,
+) -> WorkspaceResult<(HashSet<&'a str>, bool)> {
+    let diff = &preview.diff;
+    let selected: HashSet<_> = request.selected_paths.iter().map(String::as_str).collect();
+    if request.revision != preview.revision
+        || selected.is_empty()
+        || selected.len() != request.selected_paths.len()
+        || diff
+            .files
+            .iter()
+            .filter(|f| selected.contains(f.path.as_str()))
+            .count()
+            != selected.len()
+    {
+        return Err(stale());
+    }
+    let full = selected.len() == diff.files.len() && !preview.preserve_source;
+    Ok((selected, full))
+}
+
+/// A disposable detached checkout. The temporary repository borrows Git
+/// objects only. Its refs, index and configuration belong to this check,
+/// and dropping it can never leave a registration in the real repository.
+pub struct LandingCheckout {
+    root: tempfile::TempDir,
+    pub tree: String,
+    pub selected_indices: Vec<usize>,
+}
+
+impl LandingCheckout {
+    pub fn path(&self) -> &Path {
+        self.root.path()
+    }
+
+    pub fn close(self) -> std::io::Result<()> {
+        self.root.close()
+    }
+}
+
+pub async fn prepare_landing_check(
+    repo: &Path,
+    worktree: &Path,
+    thread: &str,
+    request: &LandingRequest,
+) -> WorkspaceResult<LandingCheckout> {
+    let plan = prepare(repo, worktree, thread, &request.target_branch).await?;
+    let (selected, full) = validate_selection(&plan.preview, request)?;
+    let diff = &plan.preview.diff;
+    let tree = if full {
+        diff.head_ref.clone()
+    } else {
+        selected_tree(repo, &plan.preview, &selected).await?
+    };
+    let selected_indices = diff
+        .files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| selected.contains(item.path.as_str()).then_some(i))
+        .collect();
+
+    let objects = run_git(
+        repo,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+    )
+    .await?;
+    let objects = std::str::from_utf8(&objects.stdout_bytes)
+        .ok()
+        .and_then(|line| line.strip_suffix('\n'))
+        .filter(|line| !line.contains(['\n', '\r']) && Path::new(line).is_absolute())
+        .ok_or_else(|| WorkspaceError::Other("Invalid Git object directory".into()))?;
+    let root = tempfile::Builder::new().prefix("ollie-check-").tempdir()?;
+    let format = if tree.len() == 64 { "sha256" } else { "sha1" };
+    run_git(
+        root.path(),
+        &["init", "--template=", &format!("--object-format={format}")],
+    )
+    .await?;
+    tokio::fs::write(
+        root.path().join(".git/objects/info/alternates"),
+        format!("{objects}\n"),
+    )
+    .await?;
+    let commit = commit_tree_with_parent(
+        root.path(),
+        &tree,
+        Some(&diff.base_ref),
+        "Ollie landing check",
+    )
+    .await?;
+    run_git(
+        root.path(),
+        &[
+            "-c",
+            "core.hooksPath=.git/no-hooks",
+            "checkout",
+            "--detach",
+            &commit,
+        ],
+    )
+    .await?;
+    Ok(LandingCheckout {
+        root,
+        tree,
+        selected_indices,
+    })
+}
+
 /// Rebuild the plan under the engine's source and destination leases, validate
 /// all choices before modifying either branch, and apply only the approved tree.
 pub async fn land_worktree(
@@ -315,20 +439,7 @@ pub async fn land_worktree(
     let branch = request.target_branch.as_str();
     let plan = prepare(repo, worktree, thread, branch).await?;
     let diff = &plan.preview.diff;
-    let selected: HashSet<_> = request.selected_paths.iter().map(String::as_str).collect();
-    if request.revision != plan.preview.revision
-        || selected.is_empty()
-        || selected.len() != request.selected_paths.len()
-        || diff
-            .files
-            .iter()
-            .filter(|f| selected.contains(f.path.as_str()))
-            .count()
-            != selected.len()
-    {
-        return Err(stale());
-    }
-    let full = selected.len() == diff.files.len() && !plan.preview.preserve_source;
+    let (selected, full) = validate_selection(&plan.preview, request)?;
     let message = request
         .commit_message
         .as_deref()

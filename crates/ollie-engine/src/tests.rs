@@ -2713,10 +2713,35 @@ async fn workbench_root_requires_a_valid_checkout_and_matching_scope() {
         wt.workspace_path.canonicalize().unwrap()
     );
     assert_eq!(binding().unwrap(), wt.workspace_path.canonicalize().unwrap());
+    fs::write(wt.workspace_path.join("selected"), "verify").unwrap();
+    let preview = engine.preview_land_worktree(tid, "main").await.unwrap();
+    let request = ollie_core::LandingRequest {
+        target_branch: "main".into(),
+        revision: preview.revision,
+        selected_paths: vec!["selected".into()],
+        commit_message: None,
+    };
+    assert!(engine
+        .prepare_landing_check(pid, &direct.thread_id, &request)
+        .await
+        .is_err());
+    let mut lock = engine.scheduler.exclusive("other").unwrap();
+    lock.lock_workspace(&root).unwrap();
+    assert!(engine.prepare_landing_check(pid, tid, &request).await.is_err());
+    drop(lock);
+    let (checked_root, check) = engine.prepare_landing_check(pid, tid, &request).await.unwrap();
+    assert_eq!(checked_root, binding().unwrap());
+    assert_ne!(check.path(), checked_root);
+    assert_eq!(check.tree, preview.diff.head_ref);
+    assert_eq!(fs::read_to_string(check.path().join("selected")).unwrap(), "verify");
+    // The checkout is independent. Long checks never hold the landing lease.
+    drop(engine.scheduler.exclusive(tid).unwrap());
+    drop(check);
     run_git(&wt.workspace_path, &["checkout", "--detach"])
         .await
         .unwrap();
     assert!(resolve().await.is_err());
+    assert!(engine.prepare_landing_check(pid, tid, &request).await.is_err());
     fs::rename(&wt.workspace_path, tmp.path().join("moved")).unwrap();
     assert!(resolve().await.is_err());
 }

@@ -1,23 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle, ArrowDown, Blocks, Check, CheckCircle2, Circle, CircleSlash, Copy,
-  ExternalLink, FlaskConical, History, Loader2, MessageSquarePlus, Play, Radio,
+  ExternalLink, FlaskConical, History, Loader2, MessageSquarePlus, Play, Plus, Radio, Trash2,
   RefreshCw, RotateCcw, Save, ScanLine, Search, Square, Terminal, Wrench, XCircle,
 } from "lucide-react";
 import { useI18n } from "../i18n";
 import { isTauriRuntime } from "../ipc/commands";
-import { pushToast } from "../ipc/store";
+import { pushToast, type WorkbenchTarget } from "../ipc/store";
 import {
-  active, cleanLog, decodeCommands, duration, failedCases, filterLog, kindLabel, kinds,
-  statusLabel, suggestCommands, taskExcerpt, testCounts,
-  type Commands, type Scope, type TaskKind, type WorkbenchTask,
+  active, checkRun, cleanLog, duration, failedCases, filterLog, kindLabel, kinds,
+  statusLabel, taskExcerpt, testCounts, validCheckName, validCommand,
+  type NamedTest, type Scope, type TaskKind, type WorkbenchTask,
 } from "./model";
+import { useCommandSettings } from "./projectChecks";
 import { openPort, revision, startTask, stopTask, useTaskLog, type useTasks } from "./tasks";
 
 const icons = { test: FlaskConical, lint: ScanLine, build: Blocks, setup: Wrench, server: Radio };
 const checks = kinds.filter((k) => k !== "server");
 
 type Props = {
+  initialTask?: WorkbenchTarget;
   scope: Scope;
   path: string;
   services: boolean;
@@ -36,54 +38,37 @@ function stamp(task: WorkbenchTask) {
   return new Date(task.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
-function useCommandSettings(scope: Scope) {
-  const storageKey = "ollie:commands:v1:" + scope.projectId;
-  const [saved, setSaved] = useState<Commands>(() => {
-    try { return decodeCommands(localStorage.getItem(storageKey)); } catch { return {}; }
-  });
-  const [edits, setEdits] = useState<Commands>({});
-  const [detected, setDetected] = useState<Commands>({});
-  const [discovering, setDiscovering] = useState(true);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let live = true;
-    void import("./FilesPanel").then(({ discoverProjectFiles }) => discoverProjectFiles(scope))
-      .then(({ names, packageJson }) => {
-        if (live) setDetected(suggestCommands(names, packageJson));
-      }).catch((e) => { if (live) setError(String(e)); })
-      .finally(() => { if (live) setDiscovering(false); });
-    return () => { live = false; };
-  }, [scope]);
-
-  function save(kind: TaskKind, command?: string) {
-    const next = { ...saved };
-    if (command) next[kind] = command;
-    else delete next[kind];
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(next));
-      setSaved(next);
-      setEdits((prev) => ({ ...prev, [kind]: undefined }));
-    } catch (e) { pushToast(String(e), "error"); }
-  }
-  return { saved, edits, setEdits, detected, discovering, error, save };
-}
-
-export function TasksPanel({ scope, path, services, history, onInsert }: Props) {
+export function TasksPanel({ scope, path, services, history, onInsert, initialTask }: Props) {
   const { locale } = useI18n();
   const zh = locale === "zh-CN";
   const settings = useCommandSettings(scope);
   const { saved, edits, detected, discovering } = settings;
   const { tasks, loaded, error, reload } = history;
   const relevant = tasks.filter((t) => (t.kind === "server") === services);
-  const [kind, setKind] = useState<TaskKind>(services ? "server" : "test");
-  const [selectedId, setSelectedId] = useState("");
-  const selected = relevant.find((t) => t.taskId === selectedId) ?? relevant.find((t) => t.kind === kind);
-  const running = relevant.find((t) => t.kind === kind && active(t));
+  const [kind, setKind] = useState<TaskKind>(initialTask && initialTask.kind !== "terminal"
+    ? initialTask.kind : services ? "server" : "test");
+  const [selectedId, setSelectedId] = useState(initialTask?.id ?? "");
+  const [draft, setDraft] = useState<(NamedTest & { previous?: string }) | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const name = draft?.name.trim();
+  const duplicate = draft && settings.tests.some((test) => test.name === name && test.name !== draft.previous);
+  const original = draft && settings.tests.find((test) => test.name === draft.previous);
+  const command = draft?.command ?? edits[kind] ?? saved[kind] ?? detected[kind] ?? "";
+  const validName = !draft || (validCheckName(name) && !duplicate);
+  const valid = validCommand(command) && validName;
+  const canSave = valid && (draft ? original?.command !== command.trim() || draft.previous !== name :
+    saved[kind] !== command.trim());
+  const latest = checkRun(relevant, kind, name);
+  const selected = selectedId ? relevant.find((t) => t.taskId === selectedId) :
+    latest && latest.command === command.trim() ? latest : undefined;
+  const occupied = relevant.find((t) => t.kind === kind && active(t));
+  const running = occupied && (occupied.taskId === selectedId || (!occupied.landing && occupied.checkName === name))
+    ? occupied : undefined;
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState("");
   const [tree, setTree] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
-  const statusKey = selected && !active(selected) && selected.revision ? selected.taskId : "";
+  const statusKey = selected && !selected.landing && !active(selected) && selected.revision ? selected.taskId : "";
   useEffect(() => {
     let live = true;
     setTree(null);
@@ -94,14 +79,25 @@ export function TasksPanel({ scope, path, services, history, onInsert }: Props) 
     return () => { live = false; };
   }, [scope, services, statusKey, refresh]);
 
-  const command = edits[kind] ?? saved[kind] ?? detected[kind] ?? "";
-  const valid = !!command.trim() && new TextEncoder().encode(command).length <= 8192;
-  const canSave = valid && saved[kind] !== command.trim();
-  const select = (next: TaskKind, id = "") => {
+  const select = (next: TaskKind, id = "", test?: NamedTest) => {
     setKind(next);
     setSelectedId(id);
+    setDraft(test ? { ...test, previous: test.name || undefined } : null);
+    setRemoving(false);
     setFailure("");
   };
+  const editCommand = (text: string) => {
+    setSelectedId("");
+    setRemoving(false);
+    if (draft) setDraft({ ...draft, command: text });
+    else settings.setEdits({ ...edits, [kind]: text });
+  };
+  function save() {
+    if (!draft) return settings.save(kind, command.trim());
+    if (!canSave || !name) return;
+    const test = { name, command: command.trim() };
+    if (settings.updateTest(draft.previous, test)) select("test", "", test);
+  }
   const run = async () => {
     if (pending) return;
     setPending(true);
@@ -109,8 +105,8 @@ export function TasksPanel({ scope, path, services, history, onInsert }: Props) 
     try {
       if (running) await stopTask(scope, running.taskId);
       else if (valid) {
-        const started = await startTask(scope, kind, command.trim(), path);
-        select(kind, started.taskId);
+        const started = await startTask(scope, kind, command.trim(), path, name);
+        setSelectedId(started.taskId);
       }
     } catch (err) { setFailure(String(err)); }
     finally { setPending(false); }
@@ -128,9 +124,11 @@ export function TasksPanel({ scope, path, services, history, onInsert }: Props) 
         <h3>{services ? (zh ? "服务管理" : "Services") : (zh ? "项目命令" : "Project commands")}</h3>
         {(services ? (["server"] as const) : checks).map((entry) => {
           const Icon = icons[entry];
-          const last = relevant.find((t) => t.kind === entry);
+          const recent = checkRun(relevant, entry);
+          const last = recent && recent.command === (edits[entry] ?? saved[entry] ?? detected[entry])?.trim()
+            ? recent : undefined;
           return (
-            <button key={entry} className="wb-choice" aria-pressed={entry === kind && !selectedId}
+            <button key={entry} className="wb-choice" aria-pressed={entry === kind && !selectedId && !draft}
               disabled={pending} onClick={() => select(entry)}>
               <Icon size={15}/><span>{kindLabel(entry, zh)}</span>
               <span className="wb-status" data-status={last?.status} title={last && statusLabel(last.status, zh)}>
@@ -139,6 +137,27 @@ export function TasksPanel({ scope, path, services, history, onInsert }: Props) 
             </button>
           );
         })}
+        {!services && <>
+          <h3>{zh ? "具名测试" : "Named tests"}</h3>
+          {settings.tests.map((test) => {
+            const recent = checkRun(relevant, "test", test.name);
+            const last = recent?.command === test.command ? recent : undefined;
+            return (
+              <button key={test.name} className="wb-choice wb-test" disabled={pending}
+                title={test.name + " · " + test.command} onClick={() => select("test", "", test)}
+                aria-pressed={draft?.previous === test.name && !selectedId}>
+                <span>{test.name}<small className="mono">{test.command}</small></span>
+                <span className="wb-status" data-status={last?.status} title={last && statusLabel(last.status, zh)}>
+                  <StatusIcon task={last}/>
+                </span>
+              </button>
+            );
+          })}
+          <button className="wb-choice" disabled={pending} aria-pressed={!!draft && !draft.previous && !selectedId}
+            onClick={() => select("test", "", { name: "", command: "" })}>
+            <Plus size={14}/>{zh ? "新增测试" : "Add test"}
+          </button>
+        </>}
         {services && (
           <>
             <h3>{zh ? "本地端口" : "Local ports"}</h3>
@@ -155,34 +174,57 @@ export function TasksPanel({ scope, path, services, history, onInsert }: Props) 
         {relevant.length === 0 && <p>{zh ? "本次启动后暂无记录" : "No runs this session"}</p>}
         {relevant.map((task) => (
           <button className="wb-choice wb-recent" key={task.taskId} title={task.command}
-            disabled={pending} aria-pressed={selectedId === task.taskId} onClick={() => select(task.kind, task.taskId)}>
+            disabled={pending} aria-pressed={selectedId === task.taskId} onClick={() => select(task.kind, task.taskId,
+              settings.tests.find((test) => test.name === task.checkName))}>
             <span className="wb-status" data-status={task.status}><StatusIcon task={task}/></span>
-            <span>{kindLabel(task.kind, zh)}</span>
+            <span>{task.landing && (zh ? "合并 · " : "Merge · ")}{task.checkName ?? kindLabel(task.kind, zh)}</span>
             <time>{stamp(task)}</time>
           </button>
         ))}
       </aside>
       <section className="wb-main">
         <div className="wb-command">
+          {selected?.landing ? (
+            <div className="wb-flex">
+              <strong>{zh ? "临时合并检查" : "Temporary merge check"}</strong>
+              <span className="wb-hint mono" title={selected.cwd}>
+                {selected.landing.targetBranch} · {selected.landing.fileCount} {zh ? "个文件" : "files"} · {selected.cwd}
+              </span>
+              {active(selected) && <button type="button" className="btn btn-danger wb-push" onClick={() => void run()}
+                disabled={pending || selected.status === "stopping"}>{zh ? "停止" : "Stop"}</button>}
+            </div>
+          ) : <>
           <div className="wb-flex">
+            {draft ? <>
+              <label htmlFor="wb-test-name">{zh ? "测试名称" : "Test name"}</label>
+              <input id="wb-test-name" className="input" value={draft.name} disabled={pending} autoComplete="off"
+                placeholder={zh ? "如前端单元测试" : "e.g. Web unit tests"} onChange={(e) => {
+                  setSelectedId(""); setRemoving(false); setDraft({ ...draft, name: e.target.value });
+                }} />
+              <small>{canSave ? (zh ? "未保存" : "Unsaved") : original ? (zh ? "已保存" : "Saved") : ""}</small>
+            </> : <>
             <label htmlFor="wb-command-input">{title}</label>
             <small>{edits[kind] !== undefined ? (zh ? "临时命令" : "Unsaved") :
               saved[kind] ? (zh ? "已保存到项目" : "Saved for project") :
               detected[kind] ? (zh ? "自动识别" : "Detected") : ""}</small>
+            </>}
             <button type="button" className="icon-btn wb-push" disabled={!canSave || pending}
-              title={saveLabel} aria-label={saveLabel} onClick={() => settings.save(kind, command.trim())}>
-              {saved[kind] && !canSave && valid ? <Check size={15}/> : <Save size={15}/>}
+              title={saveLabel} aria-label={saveLabel} onClick={save}>
+              {(draft ? original : saved[kind]) && !canSave && valid ? <Check size={15}/> : <Save size={15}/>}
             </button>
+            {draft ? original && <button type="button" className="icon-btn" disabled={pending}
+              title={zh ? "移除测试" : "Remove test"} aria-label={zh ? "移除测试" : "Remove test"}
+              onClick={() => setRemoving(true)}><Trash2 size={14}/></button> :
             <button type="button" className="icon-btn" title={resetLabel} aria-label={resetLabel}
               disabled={pending || (saved[kind] === undefined && edits[kind] === undefined)}
-              onClick={() => settings.save(kind)}><RotateCcw size={14}/></button>
+              onClick={() => settings.save(kind)}><RotateCcw size={14}/></button>}
           </div>
           <div className="wb-flex">
             <input id="wb-command-input" className="input mono" value={command} spellCheck={false}
               autoComplete="off" disabled={pending} placeholder={discovering ? "…" : (zh ? "输入要运行的本地命令" : "Enter a local command")}
-              onChange={(e) => settings.setEdits({ ...edits, [kind]: e.target.value })} />
+              aria-label={title} onChange={(e) => editCommand(e.target.value)} />
             <button type="button" className={running ? "btn btn-danger" : "btn btn-primary"} onClick={() => void run()}
-              disabled={!loaded || pending || running?.status === "stopping" || (!running && (!valid || !!error))}>
+              disabled={!loaded || pending || running?.status === "stopping" || (!running && (!valid || !!error || !!occupied))}>
               {pending || running?.status === "stopping" ? <Loader2 size={14} className="spin"/> :
                 running ? <Square size={12} fill="currentColor"/> : <Play size={14} fill="currentColor"/>}
               {running ? (zh ? "停止" : "Stop") :
@@ -190,8 +232,20 @@ export function TasksPanel({ scope, path, services, history, onInsert }: Props) 
             </button>
           </div>
           <div className="wb-hint mono" title={path}>{path}</div>
-          {running && running.command !== command.trim() && <div className="wb-hint">
-            {zh ? "运行中" : "Running"} · {running.command}</div>}
+          {occupied && (!running || occupied.command !== command.trim()) && <div className="wb-hint">
+            {zh ? "运行中" : "Running"} · {occupied.checkName ?? kindLabel(occupied.kind, zh)} · {occupied.command}</div>}
+          {draft && draft.name && !validName && <div className="wb-error" role="alert">
+            {duplicate ? (zh ? "该名称已存在" : "Name already in use") :
+              (zh ? "请输入不超过 128 字节的名称" : "Enter a name of up to 128 bytes")}
+          </div>}
+          {removing && draft?.previous && <div className="wb-flex">
+            <span>{zh ? "从项目移除此测试？" : "Remove this test from the project?"}</span>
+            <button type="button" className="btn" onClick={() => setRemoving(false)}>{zh ? "取消" : "Cancel"}</button>
+            <button type="button" className="btn btn-danger" onClick={() => {
+              if (settings.updateTest(draft.previous)) select("test");
+            }}>{zh ? "移除" : "Remove"}</button>
+          </div>}
+          </>}
           {(error || failure || settings.error) && (
             <div className="wb-error" role="alert"><AlertCircle size={14}/>{error || failure || settings.error}
               {error && <button className="btn btn-xs" onClick={reload}>{zh ? "重试" : "Retry"}</button>}
@@ -201,7 +255,7 @@ export function TasksPanel({ scope, path, services, history, onInsert }: Props) 
         {selected ? (
           <TaskOutput key={selected.taskId} scope={scope} task={selected} onInsert={onInsert} tree={tree} refresh={() => {
             reload(); setRefresh((n) => n + 1);
-          }} onReuse={selected.command !== command ? () => settings.setEdits({ ...edits, [kind]: selected.command }) : undefined}/>
+          }} onReuse={!selected.landing && selected.command !== command ? () => editCommand(selected.command) : undefined}/>
         ) : <div className="wb-empty">
           <Terminal size={26} strokeWidth={1.5}/>
           <strong>{zh ? "等待运行" : "Ready to run"}</strong>
@@ -245,7 +299,7 @@ function TaskOutput({ scope, task, tree, refresh, onInsert, onReuse }: {
       pushToast(zh ? "已复制日志" : "Log copied");
     } catch (e) { pushToast(String(e), "error"); }
   };
-  const inspect = !active(task) && task.status !== "cancelled" && task.kind !== "server" && task.kind !== "setup";
+  const inspect = !task.landing && !active(task) && task.status !== "cancelled" && task.kind !== "server" && task.kind !== "setup";
   const matches = !!tree && tree === task.revision;
   const check = !tree || !task.revision ? (zh ? "版本未核实" : "Unverified") :
     matches ? (zh ? "当前版本" : "Current version") : (zh ? "代码已变化" : "Out of date");
@@ -262,7 +316,7 @@ function TaskOutput({ scope, task, tree, refresh, onInsert, onReuse }: {
           onClick={refresh}><RefreshCw size={12}/>{check}</button>}
       </div>
       <div className="wb-flex wb-ran">
-        <bdi className="mono" title={command} dir="ltr">$ {command}</bdi>
+        <bdi className="mono" title={command} dir="ltr">{task.checkName && task.checkName + " · "}$ {command}</bdi>
         {onReuse && <button className="btn btn-xs" onClick={onReuse}>{zh ? "填入命令" : "Use command"}</button>}
       </div>
       {counts && <div className="wb-flex wb-counts">

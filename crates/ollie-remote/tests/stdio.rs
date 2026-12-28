@@ -736,3 +736,76 @@ async fn remote_steering_reports_actual_cli_acknowledgement() {
     }
     call.wait().await;
 }
+
+#[tokio::test]
+async fn recovery_ssh_previews_guarded_history_and_restores_a_rescue() {
+    use ollie_remote::{
+        RecoveryRequest, RecoveryTarget, WorktreeAction as Action, WorktreeReply as Reply,
+    };
+    use ollie_workspace::{capture_snapshot, SnapshotPhase};
+    let (home, mut ws) = fixture().await;
+    prepare(&home, &mut ws, 1).await;
+    let root = Path::new(ws.worktree_path.as_ref().unwrap());
+    let file = root.join("added.txt");
+    fs::write(&file, "snapshot").unwrap();
+    capture_snapshot(root, &ws.thread_id, 1, SnapshotPhase::Post)
+        .await
+        .unwrap()
+        .unwrap();
+    let req = |action| Request::Worktree {
+        workspace: ws.clone(),
+        action,
+    };
+    let recover = |target, reviewed| {
+        req(Action::ReviewRecovery(Box::new(RecoveryRequest {
+            target,
+            latest: Some((1, SnapshotPhase::Post)),
+            reviewed,
+        })))
+    };
+    let target = RecoveryTarget::Turn { seq: 0 };
+    let Response::Worktree(Reply::Recovery(plan)) = rpc(&home, recover(target.clone(), None)).await
+    else {
+        panic!("missing remote preview")
+    };
+    assert!(plan.since_latest.is_empty());
+    fs::write(&file, "manual").unwrap();
+    assert!(matches!(
+        rpc(&home, recover(target.clone(), Some(plan.trees.clone()))).await,
+        Response::Error(_)
+    ));
+    let Response::Worktree(Reply::Recovery(dirty)) =
+        rpc(&home, recover(target.clone(), None)).await
+    else {
+        panic!("missing dirty preview")
+    };
+    assert_eq!(dirty.since_latest[0].path, "added.txt");
+    assert!(
+        matches!(rpc(&home,recover(target.clone(),Some(dirty.trees))).await,Response::Error(reason) if reason.contains("outside the latest snapshot"))
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "manual");
+    fs::write(&file, "snapshot").unwrap();
+    assert!(matches!(
+        rpc(&home, recover(target, Some(plan.trees))).await,
+        Response::Worktree(Reply::Recovery(_))
+    ));
+    assert!(!file.exists());
+    let Response::Worktree(Reply::Rescues(mut rescues)) =
+        rpc(&home, req(Action::ListRescues)).await
+    else {
+        panic!("missing rescues")
+    };
+    let target = RecoveryTarget::Rescue {
+        commit: rescues.pop().unwrap().commit,
+    };
+    let Response::Worktree(Reply::Recovery(plan)) = rpc(&home, recover(target.clone(), None)).await
+    else {
+        panic!("missing rescue preview")
+    };
+    assert_eq!(plan.changes[0].path, "added.txt");
+    assert!(matches!(
+        rpc(&home, recover(target, Some(plan.trees))).await,
+        Response::Worktree(Reply::Recovery(_))
+    ));
+    assert_eq!(fs::read_to_string(file).unwrap(), "snapshot");
+}

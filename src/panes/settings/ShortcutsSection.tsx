@@ -107,6 +107,11 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
             combos: [modShiftCombo("F")],
           },
           {
+            id: "global-tasks",
+            label: isZh ? "全局任务" : "All tasks",
+            combos: [modShiftCombo("J")],
+          },
+          {
             id: "new-thread",
             label: isZh ? "新建对话 / 线程" : "New Chat / Thread",
             combos: [modCombo("N")],

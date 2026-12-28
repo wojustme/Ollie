@@ -282,7 +282,31 @@ pub struct TerminalState {
     binding_revision: Arc<AtomicUsize>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ActiveTerminal {
+    project_id: String,
+    thread_id: Option<String>,
+    id: String,
+    cwd: PathBuf,
+    shell: String,
+}
+
 impl TerminalState {
+    pub(super) fn active_terminals(&self) -> Vec<ActiveTerminal> {
+        let tabs = self.registry.lock().tabs.clone();
+        tabs.iter()
+            .filter(|tab| !tab.finished())
+            .map(|tab| ActiveTerminal {
+                project_id: tab.project.clone(),
+                thread_id: tab.thread.clone(),
+                id: tab.info.id.clone(),
+                cwd: tab.info.cwd.clone(),
+                shell: tab.info.shell.clone(),
+            })
+            .collect()
+    }
+
     // The host invalidates cached comparisons before publishing project or
     // thread changes. The common path needs no DB, filesystem, or Git access.
     pub(crate) fn invalidate_bindings(&self) {
@@ -713,6 +737,13 @@ mod tests {
         };
         let first = start("a").unwrap();
         let second = start("b").unwrap();
+        let active = state.active_terminals();
+        assert_eq!(active.len(), 2);
+        let a = active.iter().find(|tab| tab.id == first.id).unwrap();
+        assert_eq!(a.project_id, "p");
+        assert_eq!(a.thread_id.as_deref(), Some("a"));
+        assert_eq!(a.cwd, root);
+        assert!(serde_json::to_value(a).unwrap().get("data").is_none());
         assert!(state.busy(Some("p"), None));
         assert!(!state.busy(Some("other"), None));
         assert!(state.busy(None, Some("a")));
@@ -739,6 +770,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(read.exit_code, Some(7));
+        let active = state.active_terminals();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, second.id);
         let output = String::from_utf8_lossy(&STANDARD.decode(read.data).unwrap()).into_owned();
         assert!(output.contains(root.to_str().unwrap()), "{output}");
         assert!(output.contains("36 87"), "{output}");

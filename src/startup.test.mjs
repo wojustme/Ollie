@@ -9,12 +9,12 @@ test("desktop and HUD entry graphs exclude the browser preview database", async 
   const { output } = await build({ logLevel: "error", build: { write: false } });
   const chunks = new Map(output.filter((file) => file.type === "chunk").map((c) => [c.fileName, c]));
   const initial = new Set();
-  function visit(chunk) {
-    if (initial.has(chunk)) return;
-    initial.add(chunk);
+  function visit(chunk, seen = initial) {
+    if (seen.has(chunk)) return;
+    seen.add(chunk);
     for (const name of chunk.imports) {
       const dependency = chunks.get(name);
-      if (dependency) visit(dependency);
+      if (dependency) visit(dependency, seen);
     }
   }
   for (const chunk of chunks.values()) {
@@ -29,6 +29,16 @@ test("desktop and HUD entry graphs exclude the browser preview database", async 
   assert.equal(preview.length, 1, "all browser IPC calls should share one preview module");
   assert.equal(initial.has(preview[0]), false, "the preview database is reachable at desktop startup");
   assert.ok(preview[0].isDynamicEntry);
+  const overview = [...chunks.values()].find((chunk) =>
+    chunk.moduleIds.some((id) => id.replaceAll("\\", "/").endsWith("/src/tasks/TaskOverview.tsx")));
+  assert.ok(overview?.isDynamicEntry);
+  assert.equal(initial.has(overview), false, "task polling must stay out of the startup graph");
+  const taskImports = new Set();
+  visit(overview, taskImports);
+  for (const chunk of taskImports) {
+    assert.equal(chunk.moduleIds.some((id) => id.replaceAll("\\", "/").includes("/@xterm/")), false,
+      "listing tasks must not load the terminal renderer");
+  }
 });
 
 test("native commands use IPC and preserve empty project and false archive filters", async () => {

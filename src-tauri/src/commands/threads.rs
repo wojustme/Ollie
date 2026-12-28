@@ -4,7 +4,7 @@ use crate::commands::err_to_string;
 use crate::engine::OllieEngine;
 use ollie_core::{
     AttachmentRef, CreateThreadInput, SearchHit, SendMessageInput, ThreadRecord, TurnRecord,
-    UpdateThreadInput,
+    QueueEntry, QueueMutation, UpdateThreadInput,
 };
 use std::sync::Arc;
 use tauri::ipc::{InvokeBody, Request};
@@ -15,10 +15,11 @@ pub async fn create_thread(
     engine: State<'_, Arc<OllieEngine>>,
     input: CreateThreadInput,
     computer_scope: Option<ollie_core::ThreadComputerScope>,
+    request_id: Option<String>,
 ) -> Result<ThreadRecord, String> {
     let engine = Arc::clone(engine.inner());
     tokio::task::spawn_blocking(move || {
-        engine.create_thread_with_scope(input, computer_scope.unwrap_or_default())
+        engine.create_thread_with_pending(input, computer_scope.unwrap_or_default(), request_id.as_deref())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -121,10 +122,42 @@ pub async fn list_turns_page(
 }
 
 #[tauri::command]
+pub async fn list_pending_messages(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: Option<String>,
+) -> Result<Vec<QueueEntry>, String> {
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.list_pending_messages(thread_id.as_deref()))
+        .await.map_err(|e| e.to_string())?.map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn mutate_message_queue(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    change: QueueMutation,
+) -> Result<(), String> {
+    engine.mutate_message_queue(&thread_id, change).map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn queue_receipt(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    request_id: String,
+) -> Result<Option<String>, String> {
+    engine.queue_receipt(&thread_id, &request_id).map_err(err_to_string)
+}
+
+#[tauri::command]
 pub async fn send_message(
     engine: State<'_, Arc<OllieEngine>>,
     input: SendMessageInput,
+    request_id: Option<String>,
 ) -> Result<TurnRecord, String> {
+    if let Some(id) = request_id {
+        return engine.inner().send_queued_message(&input.thread_id, &id).await.map_err(err_to_string);
+    }
     engine
         .inner()
         .send_message(input)
@@ -150,7 +183,13 @@ pub async fn steer_turn(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
     note: String,
+    request_id: Option<String>,
+    turn_id: Option<String>,
 ) -> Result<(), String> {
+    if let Some(id) = request_id {
+        let turn = turn_id.ok_or("Missing active turn")?;
+        return engine.steer_queued(&thread_id, &id, &turn).await.map_err(err_to_string);
+    }
     engine
         .steer_turn(&thread_id, note)
         .await

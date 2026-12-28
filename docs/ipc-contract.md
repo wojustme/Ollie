@@ -61,16 +61,19 @@ Optional `ssh.mcpServers` holds the exact approved commands as `{ id, command, a
 An absent or null `ssh.proxy` disables forwarding. `{ "port": null }` uses the built-in desktop relay. A number from 1 through 65535 selects an HTTP CONNECT upstream on desktop loopback. In `UpdateProjectInput`, omit `sshProxy` to preserve the current value, send null to disable it, or send a proxy object to enable it for subsequent turns. Local projects reject this field. SSH connection state is shared by identity, while proxy selection and credentials are scoped to the project and turn respectively.
 
 ### Threads & Turns
-- `create_thread(input: CreateThreadInput, computerScope?: ThreadComputerScope | null) -> ThreadRecord`
+- `create_thread(input: CreateThreadInput, computerScope?: ThreadComputerScope | null, requestId?: string) -> ThreadRecord`
 - `update_thread(input: UpdateThreadInput) -> ThreadRecord`
 - `delete_thread(threadId: string, keepWorkspaces: boolean) -> void`
 - `fork_thread(threadId: string, throughSeq?: number | null) -> ThreadRecord`
 - `list_turns(threadId: string) -> TurnRecord[]` (compatibility)
 - `list_turns_page(threadId: string, beforeSeq?: number | null, limit?: number) -> TurnRecord[]`
 - `thread_usage(threadId: string) -> ThreadUsage`
-- `send_message(input: SendMessageInput) -> TurnRecord`
+- `list_pending_messages(threadId?: string) -> QueueEntry[]`
+- `mutate_message_queue(threadId: string, change: QueueMutation) -> void`
+- `queue_receipt(threadId: string, requestId: string) -> string | null`
+- `send_message(input: SendMessageInput, requestId?: string) -> TurnRecord`
 - `review_turn(threadId: string, turnSeq: number) -> TurnRecord`
-- `steer_turn(threadId: string, note: string) -> void`
+- `steer_turn(threadId: string, note: string, requestId?: string, turnId?: string) -> void`
 - `cancel_turn(threadId: string) -> void`
 - `stage_attachment(sourcePath: string) -> AttachmentRef`
 - `stage_attachment_bytes(raw body, x-ollie-filename header) -> AttachmentRef` accepts a clipboard file as binary data. The header contains a percent-encoded UTF-8 filename without a path.
@@ -83,6 +86,10 @@ An absent or null `ssh.proxy` disables forwarding. `{ "port": null }` uses the b
 A page contains the last 40 turns by default, in ascending sequence order. The navigator uses a 12-turn neighbourhood for explicit jumps. Pass the first sequence as the exclusive `beforeSeq` cursor. Limits are clamped to 1–200. On project and thread edits or message submission, omitting a model, reasoning or speed override preserves the previous selection for the same agent. Explicit `null` clears it.
 
 Use `ThreadRecord.totalInputTokens` and `totalOutputTokens` for cumulative usage across all pages. `ThreadUsage` returns `{ finishedTurns, pricedTurns, totalCostUsd, context }`. Cost covers only finished turns that reported a price, including reviews. A null cost means no price was reported. A non-null `context` contains `{ modelId, inputTokens, cacheReadTokens }` from a completed writer turn bound to the active session. A null context means the current window usage is unknown.
+
+`QueueEntry` contains a unique `requestId`, the effective `input` (including explicit agent, nullable model and execution mode), `historyEpoch`, project and workspace identity, and an `uncertain` flag. Queue changes are tagged by `kind` as `add { entry, front }`, `replace { entry }`, `remove { requestId }` or `order { requestIds }`. The UI restores all pending entries paused. A failed draft creation uses the key `__draft__:<projectId or direct>`. Pass its request ID to `create_thread` on retry to move the original to the new thread atomically.
+
+For a queued send, `requestId` selects the stored head. The engine rechecks its delivery context and records the turn, queue removal and receipt together. Repeating the same request returns the existing turn or fails if the turn was removed. A queued steer requires the expected active `turnId`. If delivery cannot be confirmed, the entry is marked uncertain and can only be removed after inspection.
 
 `send_message` can wait in a cancellable queue. A cancelled queued request rejects without creating a turn. After `turn_started`, `cancel_turn` signals the runner and `turn_finished` supplies the final state. Codex and ACP steering only succeeds after a remote acknowledgement.
 
@@ -108,7 +115,9 @@ For a non-review turn, `SendMessageInput.editFromSeq` selects the 1-based sequen
 - `get_thread_diff_count(threadId: string, afterTurnSeq?: number | null) -> number`
 - `get_thread_diff_summary(threadId: string, turnSeq?: number | null, previewPath?: string) -> WorktreeDiffResponse`
 - `get_thread_file_diff(threadId: string, turnSeq: number | null, path: string, oldPath?: string | null, headRef?: string | null, omitRawDiff?: boolean) -> WorktreeDiffResponse`
-- `revert_thread_to_turn(threadId: string, turnSeq: number) -> ThreadRecord`
+- `list_rescues(threadId: string) -> Rescue[]` lists repository-wide rescue commits.
+- `preview_recovery(threadId: string, target: RecoveryTarget) -> RecoveryPreview` accepts either `{ kind: "turn", seq }` or `{ kind: "rescue", commit }`. Review the file changes, edits since the latest snapshot, history range and pending request IDs.
+- `apply_recovery(stamp: RecoveryStamp) -> ThreadRecord` requires the unchanged stamp from the [recovery preview](recovery.md).
 - `export_thread_patch(threadId: string) -> string | null` saves a binary-capable patch under `<OLLIE_HOME>/recovered/patches/` and returns its path, or null for an empty diff.
 - `preview_land_worktree(threadId: string, targetBranch: string) -> LandingPreview`
 - `landing_file_patch(threadId: string, baseRef: string, headRef: string, path: string, oldPath?: string | null) -> string`
@@ -126,8 +135,15 @@ The file viewer sets `omitRawDiff` to `true` to receive an empty `rawDiff` while
 
 For standalone direct chats (`ThreadRecord.projectId === null`):
 - `get_thread_diff`, `get_thread_diff_summary`, and `get_thread_file_diff` return an empty `WorktreeDiffResponse` cleanly without error; `get_thread_diff_count` returns `0`.
-- `revert_thread_to_turn` skips Git snapshot restoration, rewinds turn history to `turnSeq`, bumps `historyEpoch`, clears any native session binding, and emits `thread_updated`.
+- `apply_recovery` skips Git snapshot restoration, saves an archived copy before truncating turn history to `target.seq`, bumps `historyEpoch`, clears any native session binding, and emits `thread_updated`.
 - `land_worktree` rejects with an invalid-input error (`"standalone chat does not use a Git worktree"`).
+
+### Global tasks
+
+The main window uses [All tasks](tasks.md) to combine active native jobs with conversation, approval, question and message queue metadata in the UI.
+
+- `list_global_tasks() -> { chatsDir, scheduled, workbench, terminals }` returns active metadata only. Scheduled entries carry `{ threadId, taskId, waiting, autoReview, stopping }`. Workbench entries carry `{ projectId, threadId, taskId, kind, cwd, stopping, ports, checkName, landingTarget }`. Terminals carry `{ projectId, threadId, id, cwd, shell }`. A null process `threadId` denotes the project folder. Output and commands are excluded. Selecting a process opens the scoped workbench view.
+- `stop_scheduled_task(threadId: string, taskId: string) -> boolean` requests cancellation only if the scheduler still owns that exact job. The ID changes when a writer hands off to automatic review. A stale ID returns `false`. Workbench tasks and terminals use the existing scoped stop and close commands.
 
 ### Local development workbench
 
@@ -154,6 +170,7 @@ Use relative paths separated by `/` and `""` for the root listing. Paths and que
 #### Checks and development servers
 
 - `start_workbench_task(projectId: string, kind: TaskKind, command: string, threadId?: string | null) -> WorkbenchTask`
+- `start_project_check(projectId: string, check: ProjectCheck, threadId?: string | null) -> WorkbenchTask`
 - `list_workbench_tasks(projectId: string, threadId?: string | null) -> WorkbenchTask[]`
 - `read_workbench_log(projectId: string, taskId: string, threadId?: string | null, cursor?: number | null) -> TaskLog`
 - `stop_workbench_task(projectId: string, taskId: string, threadId?: string | null) -> void`
@@ -166,7 +183,9 @@ Use relative paths separated by `/` and `""` for the root listing. Paths and que
 
 `TaskLog` returns `{ taskId, start, cursor, log }`. The offsets and `logCursor` count UTF-8 bytes of sanitized, combined output from launch. Read only the selected task when `logCursor` advances, including on the final status update. Begin at cursor 0 and pass the returned cursor for the next read. Each incremental reply covers `[start, cursor)` and contains at most the latest 128 KiB. If `start` differs from the requested position, replace the displayed tail because output was skipped or the cursor was invalid. A null or omitted cursor requests the full retained tail, up to 1 MiB, for the explicit “Show more” action. A positive start in that response indicates older output was evicted.
 
-`workbench_revision` returns the current Git tree ID, including uncommitted changes, or null when unavailable. Completed tests, lint and builds retain a revision only if the tree matches before and after execution. Setup and server tasks have no revision. The landing dialog compares the latest check of each kind in this thread with the complete proposed merge tree (`LandingPreview.diff.headRef`). Partial selections are always unverified. Checks never block landing.
+`workbench_revision` returns the current Git tree ID, including uncommitted changes, or null when unavailable. Completed tests, lint and builds retain a revision only if the tree matches before and after execution. Setup and server tasks have no revision. An ordinary workspace check can match only a complete merge tree. Checks never block landing.
+
+`ProjectCheck` accepts `{ kind, command, name?, landing? }`. The command is a single line. `kind` is `test | lint | build`. Only tests accept a name, limited to 128 UTF-8 bytes without control characters. An optional `landing` is a `LandingRequest` from a confirmed local preview and requires a matching isolated thread. The backend reconstructs and validates the selected tree. IPC accepts no path for the temporary checkout. `WorkbenchTask` may also carry `checkName` and `landing: { targetBranch, revision, fileCount, selectedIndices }`. This nested revision binds the preview and ordered file list. Indices are zero-based and increasing. The top-level `revision` represents the checked tree. The task’s `cwd` points to the disposable checkout while ownership, log access and concurrency still use the original workbench binding. See [merge checks](landing-checks.md).
 
 Run servers in the foreground. `ports` lists up to 16 detected local ports. macOS checks the server process group's TCP listeners again before opening a port. Windows uses local addresses reported in the log. The opener accepts a listed port on a running server and constructs an HTTP(S) loopback origin.
 

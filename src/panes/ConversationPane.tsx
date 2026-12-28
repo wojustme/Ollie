@@ -580,6 +580,7 @@ interface TurnViewProps {
   canStop: boolean;
   remote: boolean;
   busy: boolean;
+  hasQueue: boolean;
   allowDiff: boolean;
   canFork: boolean;
   canRevert: boolean;
@@ -602,6 +603,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     canStop,
     remote,
     busy,
+    hasQueue,
     allowDiff,
     canFork,
     canRevert,
@@ -628,7 +630,6 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     const [copiedAnswer, setCopiedAnswer] = useState(false);
     const promptCopyTimer = useRef<number | null>(null);
     const answerCopyTimer = useRef<number | null>(null);
-    const [confirmingRevert, setConfirmingRevert] = useState(false);
     const [confirmingReview, setConfirmingReview] = useState(false);
     const reviewPanel = useRef<HTMLDivElement>(null);
     const reviewer = reviewerForTurn(turn);
@@ -651,7 +652,6 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     useEffect(() => {
       if (busy) {
         setConfirmingReview(false);
-        setConfirmingRevert(false);
       }
     }, [busy]);
 
@@ -693,7 +693,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     }, [turn.assistantText]);
 
     const handleReEdit = useCallback(() => {
-      if (busy || isRunning || (!turn.prompt && turn.attachments.length === 0)) return;
+      if (busy || hasQueue || isRunning || (!turn.prompt && turn.attachments.length === 0)) return;
       const threadDraft = composerDrafts.forThread(turn.threadId);
       threadDraft.beginReEdit(turn.seq, turn.prompt, turn.attachments);
       const focusComposer = () => {
@@ -747,7 +747,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
           focusComposer();
         }
       });
-    }, [busy, isRunning, turn.attachments, turn.prompt, turn.seq, turn.threadId]);
+    }, [busy, hasQueue, isRunning, turn.attachments, turn.prompt, turn.seq, turn.threadId]);
 
     const timestampText = formatTurnTimestamp(turn.startedAt);
     const durationText = isRunning
@@ -884,7 +884,8 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                     type="button"
                     className={`user-bubble-action${reEditState === "editing" ? " is-active" : ""}`}
                     aria-pressed={reEditState === "editing"}
-                    disabled={busy || isRunning}
+                    title={hasQueue ? t("queueBlocksEdit") : undefined}
+                    disabled={busy || hasQueue || isRunning}
                     onClick={handleReEdit}
                   >
                     <Pencil size={12} />
@@ -1165,7 +1166,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
             {/* Footer Actions & Stats Bar (hidden while running) */}
             {!isRunning && (
               <div
-                className={`turn-meta-bar${confirmingReview || confirmingRevert ? " is-confirming" : ""}`}
+                className={`turn-meta-bar${confirmingReview ? " is-confirming" : ""}`}
               >
                 <div className="turn-meta-actions">
                   {(turn.status === "failed" || turn.status === "cancelled") &&
@@ -1222,7 +1223,6 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                         aria-expanded={confirmingReview}
                         disabled={busy || !reviewAvailable}
                         onClick={() => {
-                          setConfirmingRevert(false);
                           setConfirmingReview((value) => !value);
                         }}
                       >
@@ -1242,44 +1242,21 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                       <span>{t("forkFromTurn")}</span>
                     </button>
 
-                    {reviewSeq == null &&
-                      (confirmingRevert && canRevert ? (
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                          {remote && <span>{t("sshRevert", { seq: turn.seq })}</span>}
-                          <button
-                            type="button"
-                            disabled={busy}
-                            className="btn btn-danger btn-xs"
-                            onClick={() => {
-                              setConfirmingRevert(false);
-                              onRevert(turn.seq);
-                            }}
-                          >
-                            {t("confirm")}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-xs"
-                            onClick={() => setConfirmingRevert(false)}
-                          >
-                            {t("cancel")}
-                          </button>
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-xs turn-meta-action-btn"
-                          disabled={busy || isRunning || !canRevert}
-                          onClick={() => {
-                            setConfirmingReview(false);
-                            setConfirmingRevert(true);
-                          }}
-                          title={t(canRevert ? "revertToTurn" : "snapshotUnavailable")}
-                        >
-                          <RotateCcw size={12.5} />
-                          <span>{t("revertToTurn")}</span>
-                        </button>
-                      ))}
+                    {reviewSeq == null && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs turn-meta-action-btn"
+                        disabled={busy || isRunning || !canRevert}
+                        onClick={() => {
+                          setConfirmingReview(false);
+                          onRevert(turn.seq);
+                        }}
+                        title={t(canRevert ? "revertToTurn" : "snapshotUnavailable")}
+                      >
+                        <RotateCcw size={12.5} />
+                        <span>{t("revertToTurn")}</span>
+                      </button>
+                    )}
 
                     {shouldShowContextTag(turn) && (
                       <span
@@ -1373,6 +1350,7 @@ export const ConversationPane: React.FC = () => {
   const editingQueue = useStoreSelector((s) =>
     !!s.activeThreadId && !!s.messageQueues[s.activeThreadId]?.items.some((item) => item.editDraft)
   );
+  const hasQueue = useStoreSelector((s) => !!s.activeThreadId && !!s.messageQueues[s.activeThreadId]);
   const loaded = useStoreSelector((s) =>
     s.activeThreadId ? s.loadedTurnThreads[s.activeThreadId] : undefined
   );
@@ -1448,7 +1426,7 @@ export const ConversationPane: React.FC = () => {
   const handleRevert = useCallback(
     (seq: number) => {
       if (!activeThreadId) return;
-      void storeActions.revertToTurn(activeThreadId, seq);
+      storeActions.openModal({ type: "recovery", threadId: activeThreadId, seq });
     },
     [activeThreadId]
   );
@@ -1621,6 +1599,7 @@ export const ConversationPane: React.FC = () => {
             canStop={turn === runningTurn}
             remote={!!project?.ssh}
             busy={busy || !online}
+            hasQueue={hasQueue}
             allowDiff={allowDiff}
             {...historyActions(turn, turns, project, worktreePath)}
             reEditState={reEditState}
@@ -1640,7 +1619,7 @@ export const ConversationPane: React.FC = () => {
       footer={historyFooter}
     />
   ) : null, [
-    activeThreadId, turns, runningTurn, scrollToTurnSeq, scrollBottomSignal, busy, online, allowDiff, project, worktreePath,
+    activeThreadId, turns, runningTurn, scrollToTurnSeq, scrollBottomSignal, busy, hasQueue, online, allowDiff, project, worktreePath,
     reEditSeq, customAgents, doctorItems, discoveredModels, agentOverrides, threadActiveAgentId, threadActiveModelId,
     handleFork, handleRevert, handleViewDiff, handleRetry, handleOpenFile, historyFooter,
   ]);

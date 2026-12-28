@@ -6,7 +6,8 @@ use ollie_agents::{
     QuestionPrompt,
 };
 use ollie_core::{AgentExecutionMode, ApprovalDecision, WorktreeDiffResponse};
-use ollie_workspace::DiffView;
+use ollie_workspace::recovery::{rescue_ref, FileRecovery, RecoveryTrees, Rescue};
+use ollie_workspace::{DiffView, SnapshotPhase, WorkspaceError, WorkspaceResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -130,10 +131,26 @@ pub enum Request {
     },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecoveryTarget {
+    Turn { seq: i64 },
+    Rescue { commit: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryRequest {
+    pub target: RecoveryTarget,
+    pub latest: Option<(i64, SnapshotPhase)>,
+    pub reviewed: Option<RecoveryTrees>,
+}
+
 /// Mutations and their previews are scoped to the bound checkout. The caller
 /// supplies turn numbers and thread IDs rather than arbitrary refs or paths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorktreeAction {
+    ListRescues,
+    ReviewRecovery(Box<RecoveryRequest>),
     DiscardEditPre {
         seq: i64,
     },
@@ -160,6 +177,8 @@ pub enum WorktreeAction {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorktreeReply {
+    Rescues(Vec<Rescue>),
+    Recovery(Box<FileRecovery>),
     DiscardedEditPre,
     Reverted {
         turn_seq: i64,
@@ -187,6 +206,42 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    pub async fn review_recovery(
+        &self,
+        root: &std::path::Path,
+        request: &RecoveryRequest,
+        remote: bool,
+    ) -> WorkspaceResult<FileRecovery> {
+        let invalid = || WorkspaceError::Other("Invalid recovery point".into());
+        let latest = match request.latest {
+            Some((seq, phase)) if seq > 0 => Some(self.snapshot_ref(seq, phase)),
+            Some(_) => return Err(invalid()),
+            None => None,
+        };
+        let (target, strict) = match &request.target {
+            RecoveryTarget::Turn { seq } => {
+                if *seq < 0 || request.latest.is_none_or(|(tip, _)| tip < *seq) {
+                    return Err(invalid());
+                }
+                let phase = if *seq == 0 {
+                    SnapshotPhase::Pre
+                } else {
+                    SnapshotPhase::Post
+                };
+                (self.snapshot_ref((*seq).max(1), phase), remote)
+            }
+            RecoveryTarget::Rescue { commit } => (rescue_ref(commit)?, false),
+        };
+        ollie_workspace::snapshot::review_recovery(
+            root,
+            &target,
+            latest.as_deref(),
+            strict,
+            request.reviewed.as_ref(),
+        )
+        .await
+    }
+
     pub fn snapshot_ref(&self, seq: i64, phase: ollie_workspace::SnapshotPhase) -> String {
         ollie_workspace::snapshot::snapshot_ref_for(
             &self.thread_id,

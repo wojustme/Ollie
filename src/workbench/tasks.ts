@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useState } from "react";
-import { isTauriRuntime } from "../ipc/commands";
-import { active, mergeTaskLog, nextLogCursor, type Scope, type TaskKind, type TaskLog, type WorkbenchTask } from "./model";
+import { isTauriRuntime } from "../ipc/commands.ts";
+import type { LandingRequest } from "../ipc/types";
+import { active, mergeTaskLog, nextLogCursor, type Scope, type TaskKind, type TaskLog, type WorkbenchTask } from "./model.ts";
 
 // The browser-only preview cannot launch processes or open ports.
 type DemoTask = Omit<WorkbenchTask, "logCursor"> & { log: string };
@@ -20,6 +21,16 @@ function metadata({ log, ...task }: DemoTask): WorkbenchTask {
 export function listTasks(scope: Scope): Promise<WorkbenchTask[]> {
   if (isTauriRuntime()) return invoke("list_workbench_tasks", { ...scope });
   return Promise.resolve(preview(scope).map(metadata));
+}
+
+export function previewTasks() {
+  return Array.from(demo, ([key, tasks]) => {
+    const [projectId, threadId] = JSON.parse(key);
+    return tasks.filter(active).map(({ taskId, kind, cwd, ports, status, checkName, landing }) => ({
+      projectId, threadId, taskId, kind, cwd, ports, checkName,
+      landingTarget: landing?.targetBranch, stopping: status === "stopping",
+    }));
+  }).flat();
 }
 
 async function readLog(scope: Scope, taskId: string, cursor: number | null): Promise<TaskLog> {
@@ -72,12 +83,20 @@ function refresh() {
   updated.dispatchEvent(new Event("change"));
 }
 
-export async function startTask(scope: Scope, kind: TaskKind, command: string, cwd: string) {
+export async function startTask(
+  scope: Scope, kind: TaskKind, command: string, cwd: string, name?: string, landing?: LandingRequest,
+) {
   try {
-    if (isTauriRuntime()) return await invoke<WorkbenchTask>("start_workbench_task", { ...scope, kind, command });
+    if (isTauriRuntime()) {
+      if (name || landing) return await invoke<WorkbenchTask>("start_project_check", {
+        ...scope, check: { name, command, kind, landing },
+      });
+      return await invoke<WorkbenchTask>("start_workbench_task", { ...scope, kind, command });
+    }
+    if (landing) throw new Error("Landing checks require the desktop app");
     const tasks = preview(scope);
     const task: DemoTask = {
-      taskId: "example-" + ++counter, kind, command, cwd, status: "running", exitCode: null,
+      taskId: "example-" + ++counter, kind, command, cwd, checkName: name, status: "running", exitCode: null,
       startedAt: Date.now(), finishedAt: null, log: "[Preview]\n", ports: [], revision: "WORKTREE", stale: false,
     };
     tasks.unshift(task);

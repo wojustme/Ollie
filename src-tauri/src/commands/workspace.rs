@@ -5,6 +5,7 @@ use crate::engine::OllieEngine;
 use ollie_core::{
     LandWorktreeResult, LandingPreview, LandingRequest, ThreadRecord, WorktreeDiffResponse,
 };
+use ollie_engine::{RecoveryPreview, RecoveryStamp, RecoveryTarget, Rescue};
 use ollie_workspace::DiffView;
 use std::sync::Arc;
 use tauri::State;
@@ -99,15 +100,31 @@ pub async fn get_thread_file_diff(
 }
 
 #[tauri::command]
-pub async fn revert_thread_to_turn(
+pub async fn preview_recovery(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
-    turn_seq: i64,
-) -> Result<ThreadRecord, String> {
+    target: RecoveryTarget,
+) -> Result<RecoveryPreview, String> {
     engine
-        .revert_thread_to_turn(&thread_id, turn_seq)
+        .preview_recovery(&thread_id, target)
         .await
         .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn apply_recovery(
+    engine: State<'_, Arc<OllieEngine>>,
+    stamp: RecoveryStamp,
+) -> Result<ThreadRecord, String> {
+    engine.apply_recovery(stamp).await.map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn list_rescues(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+) -> Result<Vec<Rescue>, String> {
+    engine.list_rescues(&thread_id).await.map_err(err_to_string)
 }
 
 #[tauri::command]

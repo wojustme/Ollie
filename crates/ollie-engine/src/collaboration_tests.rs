@@ -769,3 +769,186 @@ async fn re_edit_replaces_turn_in_place_and_discards_subsequent_context() {
 
     e.shutdown().await;
 }
+
+#[tokio::test]
+async fn recovery_reviews_untracked_changes_archives_chat_and_restores_files_only() {
+    let (_tmp, engine, _, thread) = fixture(true).await;
+    let id = &thread.thread_id;
+    send(&engine, id, "codex", "write-one", false).await;
+    send(&engine, id, "codex", "write-two", false).await;
+    let source = engine.store.get_thread(id).unwrap();
+    let root = Path::new(source.worktree_path.as_ref().unwrap());
+    let result = root.join("result.txt");
+    let extra = root.join("manual\n文档.txt");
+    let target = RecoveryTarget::Turn { seq: 1 };
+    let stale = engine.preview_recovery(id, target.clone()).await.unwrap();
+    assert_eq!(stale.latest_seq, 2);
+    assert!(stale.since_latest.is_empty());
+    fs::write(&extra, "external change").unwrap();
+    assert!(engine.apply_recovery(stale.stamp).await.is_err());
+    assert_eq!(engine.list_turns(id).unwrap().len(), 2);
+    assert!(engine.list_rescues(id).await.unwrap().is_empty());
+    let plan = engine.preview_recovery(id, target).await.unwrap();
+    assert_eq!(plan.changes.len(), 2);
+    assert_eq!(plan.since_latest.len(), 1);
+    assert_eq!(plan.since_latest[0].path, "manual\n文档.txt");
+    assert_eq!(plan.since_latest[0].status, "A");
+    assert_eq!(plan.changes[0].status, "D");
+    assert_eq!(fs::read_to_string(&result).unwrap(), "write-two\n");
+    let reverted = engine.apply_recovery(plan.stamp.clone()).await.unwrap();
+    assert!(engine.apply_recovery(plan.stamp).await.is_err());
+    assert_eq!(reverted.history_epoch, source.history_epoch + 1);
+    assert!(reverted.native_session_id.is_none());
+    assert_eq!(engine.list_turns(id).unwrap().len(), 1);
+    let archive = engine
+        .store
+        .list_threads(None, true)
+        .unwrap()
+        .into_iter()
+        .find(|th| th.archived)
+        .unwrap();
+    assert!(archive.title.contains("Before rollback #2"));
+    assert!(archive.worktree_path.is_none() && archive.native_session_id.is_none());
+    let saved = engine.list_turns(&archive.thread_id).unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[1].prompt, "write-two");
+    assert!(saved[1].post_snapshot_ref.is_none());
+    assert_eq!(fs::read_to_string(&result).unwrap(), "write-one\n");
+    assert!(!extra.exists());
+    let snapshots = engine.list_rescues(id).await.unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert!(snapshots[0].destination.contains(id));
+    let plan = engine
+        .preview_recovery(
+            id,
+            RecoveryTarget::Rescue {
+                commit: snapshots[0].commit.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.changes.len(), 2);
+    let restored = engine.apply_recovery(plan.stamp).await.unwrap();
+    assert_eq!(restored.history_epoch, reverted.history_epoch + 1);
+    assert_eq!(engine.list_turns(id).unwrap().len(), 1);
+    assert_eq!(fs::read_to_string(result).unwrap(), "write-two\n");
+    assert_eq!(fs::read_to_string(extra).unwrap(), "external change");
+    assert_eq!(engine.list_rescues(id).await.unwrap().len(), 2);
+    assert!(engine
+        .preview_recovery(
+            id,
+            RecoveryTarget::Rescue {
+                commit: "HEAD".into()
+            }
+        )
+        .await
+        .is_err());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn recovery_revalidates_pending_payload_and_keeps_the_queue() {
+    use ollie_core::{QueueEntry, QueueMutation};
+    let (_tmp, engine, _, thread) = fixture(false).await;
+    let id = &thread.thread_id;
+    send(&engine, id, "codex", "write-one", false).await;
+    let target = RecoveryTarget::Turn { seq: 0 };
+    let mut entry = QueueEntry {
+        request_id: "m1".into(),
+        history_epoch: 0,
+        input: SendMessageInput {
+            thread_id: id.clone(),
+            prompt: "pending".into(),
+            agent_id: Some("codex".into()),
+            model_id: Some(Some("mock".into())),
+            execution_mode: Some(AgentExecutionMode::Supervised),
+            ..Default::default()
+        },
+        project_id: thread.project_id.clone(),
+        worktree_path: None,
+        worktree_branch: None,
+        repo_root_path: None,
+        worktree_policy: None,
+        default_branch: None,
+        ssh_identity: None,
+        uncertain: false,
+    };
+    engine
+        .store
+        .mutate_message_queue(
+            id,
+            QueueMutation::Add {
+                entry: entry.clone(),
+                front: false,
+            },
+        )
+        .unwrap();
+    let plan = engine.preview_recovery(id, target.clone()).await.unwrap();
+    assert_eq!(plan.pending_request_ids, ["m1"]);
+    assert!(plan.stamp.trees.is_none());
+    entry.input.prompt = "updated".into();
+    engine
+        .store
+        .mutate_message_queue(id, QueueMutation::Replace { entry })
+        .unwrap();
+    assert!(engine.apply_recovery(plan.stamp).await.is_err());
+    assert_eq!(engine.list_turns(id).unwrap().len(), 1);
+    let plan = engine.preview_recovery(id, target).await.unwrap();
+    engine.apply_recovery(plan.stamp).await.unwrap();
+    assert!(engine.list_turns(id).unwrap().is_empty());
+    assert_eq!(
+        engine.store.list_pending_messages(Some(id)).unwrap()[0]
+            .input
+            .prompt,
+        "updated"
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn durable_queue_checks_staged_blobs_and_deduplicates_lost_acknowledgements() {
+    use ollie_core::{QueueEntry, QueueMutation};
+
+    let (temp, engine, _, thread) = fixture(false).await;
+    let id = &thread.thread_id;
+    let project = engine.store.get_project(thread.project_id.as_ref().unwrap()).unwrap();
+    let file = temp.path().join("input.txt");
+    fs::write(&file, "pending").unwrap();
+    let blob = engine.stage_attachment(file.to_str().unwrap()).unwrap();
+    let mut entry = QueueEntry {
+        request_id: "durable".into(),
+        input: SendMessageInput {
+            thread_id: id.clone(),
+            prompt: "queued".into(),
+            agent_id: Some(thread.active_agent_id),
+            model_id: Some(thread.active_model_id),
+            execution_mode: Some(thread.execution_mode),
+            attachments: vec![blob.clone()],
+            ..Default::default()
+        },
+        history_epoch: thread.history_epoch,
+        project_id: thread.project_id,
+        worktree_path: thread.worktree_path,
+        worktree_branch: thread.worktree_branch,
+        repo_root_path: Some(project.repo_root_path),
+        worktree_policy: Some(project.worktree_policy),
+        default_branch: project.default_branch,
+        ssh_identity: None,
+        uncertain: false,
+    };
+    engine.mutate_message_queue(id, QueueMutation::Add { entry: entry.clone(), front: false }).unwrap();
+    fs::remove_file(&blob.path).unwrap();
+    assert!(engine.send_queued_message(id, "durable").await.is_err());
+    assert_eq!(engine.list_pending_messages(Some(id)).unwrap().len(), 1);
+    assert!(!temp.path().join("codex-prompts").exists());
+    assert!(engine.queue_receipt(id, "durable").unwrap().is_none());
+
+    entry.input.attachments.clear();
+    engine.mutate_message_queue(id, QueueMutation::Replace { entry }).unwrap();
+    let first = engine.send_queued_message(id, "durable").await.unwrap();
+    wait_for(&engine, id, 1).await;
+    let replay = engine.send_queued_message(id, "durable").await.unwrap();
+    assert_eq!(first.turn_id, replay.turn_id);
+    assert_eq!(log_lines(temp.path(), "codex-prompts").len(), 1);
+    assert!(engine.list_pending_messages(Some(id)).unwrap().is_empty());
+}

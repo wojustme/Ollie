@@ -1,6 +1,7 @@
 //! Modular Tauri v2 IPC command handlers matching `src/ipc/commands.ts` & `docs/ipc-contract.md`.
 
 pub mod accounts;
+pub mod activity;
 pub mod agents;
 pub mod approvals;
 pub mod bootstrap;

@@ -2153,3 +2153,152 @@ async fn landing_and_export_include_gitlinks_despite_ignore_submodules_config() 
     assert!(run_git(root, &["ls-tree", "HEAD", "vendor"]).await.unwrap().stdout.is_empty());
     assert_eq!(std::fs::read_to_string(root.join("file")).unwrap(), "changed\n");
 }
+
+#[tokio::test]
+async fn landing_check_uses_the_exact_selected_merge_in_a_disposable_repository() {
+    use ollie_workspace::{git::current_workspace_tree, prepare_landing_check};
+    let project = TempDir::new().unwrap();
+    let base = TempDir::new().unwrap();
+    let repo = project.path();
+    init_test_repo(repo).await;
+    commit_file(repo, "old", "old\n", "base").await;
+    let ws = WorktreeEngine::ensure_thread_worktree(
+        repo,
+        base.path(),
+        "project",
+        "verify",
+        WorktreePolicy::IsolatedWorktree,
+        Some("main"),
+    )
+    .await
+    .unwrap();
+    let wt = ws.workspace_path.as_path();
+    let source = commit_file(wt, "omitted", "skip", "thread").await;
+    run_git(wt, &["mv", "old", "renamed [1]"]).await.unwrap();
+    tokio::fs::write(wt.join("added"), "include").await.unwrap();
+    let index = run_git(wt, &["write-tree"]).await.unwrap().stdout;
+    let stale = preview_land_worktree(repo, wt, "verify", "main")
+        .await
+        .unwrap();
+    let target = commit_file(repo, "upstream", "target", "advance").await;
+    assert!(
+        prepare_landing_check(repo, wt, "verify", &approve(&stale, None))
+            .await
+            .is_err()
+    );
+    let preview = preview_land_worktree(repo, wt, "verify", "main")
+        .await
+        .unwrap();
+    let mut request = approve(&preview, None);
+    let full = prepare_landing_check(repo, wt, "verify", &request)
+        .await
+        .unwrap();
+    assert_eq!(full.tree, preview.diff.head_ref);
+    assert!(full.path().join("omitted").exists());
+    full.close().unwrap();
+    for paths in [
+        vec![],
+        vec!["bogus".into()],
+        vec!["added".into(), "added".into()],
+    ] {
+        request.selected_paths = paths;
+        assert!(prepare_landing_check(repo, wt, "verify", &request)
+            .await
+            .is_err());
+    }
+    request.selected_paths = vec!["renamed [1]".into(), "added".into()];
+    let check = prepare_landing_check(repo, wt, "verify", &request)
+        .await
+        .unwrap();
+    let dir = check.path().to_owned();
+    assert_eq!(check.selected_indices, vec![0, 2]);
+    assert_eq!(
+        current_workspace_tree(&dir).await.unwrap().as_deref(),
+        Some(check.tree.as_str())
+    );
+    assert_eq!(
+        tokio::fs::read_to_string(dir.join("upstream"))
+            .await
+            .unwrap(),
+        "target"
+    );
+    assert_eq!(
+        tokio::fs::read_to_string(dir.join("added")).await.unwrap(),
+        "include"
+    );
+    assert!(dir.join("renamed [1]").exists());
+    assert!(!dir.join("old").exists() && !dir.join("omitted").exists());
+    assert!(run_git(&dir, &["remote"]).await.unwrap().stdout.is_empty());
+    run_git(&dir, &["branch", "main"]).await.unwrap();
+    run_git(&dir, &["reset", "--hard", "HEAD^"]).await.unwrap();
+    assert_eq!(current_head_sha(repo).await.unwrap().unwrap(), target);
+    assert_eq!(current_head_sha(wt).await.unwrap().unwrap(), source);
+    assert_eq!(run_git(wt, &["write-tree"]).await.unwrap().stdout, index);
+    assert_eq!(WorktreeEngine::list_worktrees(repo).await.unwrap().len(), 2);
+    let expected = check.tree.clone();
+    drop(check);
+    assert!(!dir.exists());
+    ollie_workspace::land_worktree(repo, wt, "verify", &request)
+        .await
+        .unwrap();
+    assert_eq!(current_workspace_tree(repo).await.unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn recovery_rejects_changed_target_and_keeps_rescues_after_snapshot_cleanup() {
+    use ollie_workspace::recovery::list_rescues;
+    use ollie_workspace::snapshot::review_recovery;
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    init_test_repo(root).await;
+    let base = commit_file(root, "tracked", "base", "base").await;
+    let target = capture_snapshot(root, "thread", 1, SnapshotPhase::Pre)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::write(root.join("tracked"), "writer").unwrap();
+    let latest = capture_snapshot(root, "thread", 1, SnapshotPhase::Post)
+        .await
+        .unwrap()
+        .unwrap();
+    let plan = review_recovery(root, &target, Some(&latest), false, None)
+        .await
+        .unwrap();
+    run_git(root, &["update-ref", &target, &latest])
+        .await
+        .unwrap();
+    // The new target happens to match the current files. Never accept the
+    // stale preview, even when the checkout itself would now do nothing.
+    assert!(
+        review_recovery(root, &target, Some(&latest), false, Some(&plan.trees))
+            .await
+            .is_err()
+    );
+    assert!(list_rescues(root).await.unwrap().is_empty());
+    run_git(root, &["update-ref", &target, &base])
+        .await
+        .unwrap();
+    review_recovery(root, &target, Some(&latest), false, Some(&plan.trees))
+        .await
+        .unwrap();
+    delete_thread_snapshots(root, "thread").await.unwrap();
+    let rescue = list_rescues(root).await.unwrap().pop().unwrap();
+    let reference = format!("refs/ollie/rescue/{}", rescue.commit);
+    let plan = review_recovery(root, &reference, Some(&latest), false, None)
+        .await
+        .unwrap();
+    assert!(plan.trees.latest.is_none());
+    run_git(root, &["update-ref", &reference, &base])
+        .await
+        .unwrap();
+    assert!(list_rescues(root).await.unwrap().is_empty());
+    assert!(
+        review_recovery(root, &reference, None, false, Some(&plan.trees))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("tracked")).unwrap(),
+        "base"
+    );
+}
