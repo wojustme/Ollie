@@ -1,7 +1,8 @@
-import React, { Suspense, lazy, useEffect, useMemo, useRef } from "react";
+import React, { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { createTranslator, I18nContext } from "./i18n";
 import { isTauriRuntime } from "./ipc/commands";
+import { DIFF_MIN, diffLayout } from "./ipc/diffLayout";
 import { getState, storeActions, useStoreSelector } from "./ipc/store";
 import { Sidebar } from "./panes/Sidebar";
 import { Header } from "./panes/Header";
@@ -82,13 +83,32 @@ export const App: React.FC = () => {
     return !ssh || s.connectedSsh.has(ssh.identity);
   });
 
-  const showSplitDiff =
+  const drawerRequested =
     activeTab === "chat" &&
     diffDrawerOpen &&
     Boolean(activeThread && activeThread.projectId !== null);
 
+  const showDiff = drawerRequested || activeTab === "diff";
+  const paneBody = useRef<HTMLDivElement>(null);
+  const [paneWidth, setPaneWidth] = useState(0);
+  const layout = diffLayout(paneWidth, diffDrawerWidth);
+  const showSplitDiff = drawerRequested && layout.canSplit;
   const splitDrawerRef = useRef<HTMLDivElement | null>(null);
   const splitDragRef = useRef<{ pointerId: number; startX: number; startW: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const body = paneBody.current;
+    if (!body) return;
+    const measure = () => setPaneWidth(body.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(body);
+    return () => observer.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!showSplitDiff) splitDragRef.current = null;
+  }, [showSplitDiff]);
 
   // Bootstrap state & engine event stream once on mount
   useEffect(() => {
@@ -290,7 +310,9 @@ export const App: React.FC = () => {
       } else if (!ev.shiftKey && !ev.altKey && (ev.key === "1" || ev.key === "2" || ev.key === "3" || ev.key === "4")) {
         if (getState().activeModal !== null) return;
         ev.preventDefault();
-        if (ev.key === "4") {
+        if (ev.key === "1" && getState().diffDrawerOpen && getState().activeTab === "chat") {
+          storeActions.toggleDiffDrawer(false);
+        } else if (ev.key === "4") {
           storeActions.openSettings("agents");
         } else {
           const map = { "1": "chat", "2": "approvals", "3": "arena" } as const;
@@ -310,19 +332,18 @@ export const App: React.FC = () => {
     splitDragRef.current = {
       pointerId: ev.pointerId,
       startX: ev.clientX,
-      startW: diffDrawerWidth,
+      startW: layout.width,
     };
   };
 
   const handleSplitPointerMove = (ev: React.PointerEvent<HTMLDivElement>) => {
     const drag = splitDragRef.current;
     if (!drag || drag.pointerId !== ev.pointerId || !splitDrawerRef.current) return;
-    const maxW = Math.max(420, Math.round(window.innerWidth * 0.65));
-    const next = Math.max(360, Math.min(maxW, Math.round(drag.startW + (drag.startX - ev.clientX))));
+    const next = diffLayout(paneBody.current?.clientWidth ?? paneWidth, drag.startW + drag.startX - ev.clientX).width;
     splitDrawerRef.current.style.width = `${next}px`;
     if (ev.type === "pointerup") {
       splitDragRef.current = null;
-      storeActions.setDiffDrawerWidth(next);
+      if (next !== drag.startW) storeActions.setDiffDrawerWidth(next);
     }
   };
 
@@ -330,7 +351,7 @@ export const App: React.FC = () => {
     if (splitDragRef.current?.pointerId !== ev.pointerId) return;
     splitDragRef.current = null;
     if (splitDrawerRef.current) {
-      splitDrawerRef.current.style.width = `${diffDrawerWidth}px`;
+      splitDrawerRef.current.style.width = `${layout.width}px`;
     }
   };
 
@@ -348,39 +369,51 @@ export const App: React.FC = () => {
         <Sidebar />
         <main className="app-main">
           <Header />
-          <div className={`app-pane-body${showSplitDiff ? " has-split-diff" : ""}`}>
-            {activeTab === "chat" && (
-              <>
-                <div className="app-chat-column">
-                  <ConversationPane />
-                </div>
-                {showSplitDiff && (
-                  <>
-                    <div
-                      className="split-diff-resizer"
-                      onPointerDown={handleSplitPointerDown}
-                      onPointerMove={handleSplitPointerMove}
-                      onPointerUp={handleSplitPointerMove}
-                      onPointerCancel={handleSplitCancel}
-                      onLostPointerCapture={handleSplitCancel}
-                    />
-                    <div
-                      ref={splitDrawerRef}
-                      className="split-diff-drawer"
-                      style={{ width: diffDrawerWidth }}
-                    >
-                      <Suspense fallback={paneFallback}>
-                        <GitDiffPane key={`split_${activeThreadId}`} mode="drawer" />
-                      </Suspense>
-                    </div>
-                  </>
-                )}
-              </>
+          <div ref={paneBody} className={`app-pane-body${showSplitDiff ? " has-split-diff" : ""}`}>
+            {activeTab === "chat" && (!drawerRequested || showSplitDiff) && (
+              <div className="app-chat-column">
+                <ConversationPane />
+              </div>
             )}
-            {activeTab === "diff" && (
-              <Suspense fallback={paneFallback}>
-                <GitDiffPane key={activeThreadId} mode="full" />
-              </Suspense>
+            {showSplitDiff && (
+              <div
+                className="split-diff-resizer"
+                role="separator"
+                aria-label={locale === "zh-CN" ? "变更面板宽度" : "Diff pane width"}
+                aria-orientation="vertical"
+                aria-valuemin={DIFF_MIN}
+                aria-valuemax={layout.max}
+                aria-valuenow={layout.width}
+                tabIndex={0}
+                onKeyDown={(event) => {
+                  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                  event.preventDefault();
+                  const next = layout.width + (event.key === "ArrowLeft" ? 24 : -24);
+                  storeActions.setDiffDrawerWidth(Math.min(layout.max, next));
+                }}
+                onPointerDown={handleSplitPointerDown}
+                onPointerMove={handleSplitPointerMove}
+                onPointerUp={handleSplitPointerMove}
+                onPointerCancel={handleSplitCancel}
+                onLostPointerCapture={handleSplitCancel}
+              />
+            )}
+            {/* Keep the same patch, selection and scroll position across layout changes. */}
+            {showDiff && (
+              <div
+                ref={splitDrawerRef}
+                className={showSplitDiff ? "split-diff-drawer" : undefined}
+                style={showSplitDiff ? { width: layout.width } : { display: "contents" }}
+              >
+                <Suspense fallback={paneFallback}>
+                  <GitDiffPane
+                    key={activeThreadId}
+                    mode={showSplitDiff ? "drawer" : "full"}
+                    canSplit={layout.canSplit}
+                    fullWidth={showSplitDiff ? 0 : paneWidth}
+                  />
+                </Suspense>
+              </div>
             )}
             {activeTab === "workbench" && (
               <Suspense fallback={paneFallback}>

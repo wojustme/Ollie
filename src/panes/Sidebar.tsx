@@ -3,6 +3,10 @@ import { createPortal } from "react-dom";
 import {
   Plus,
   FolderPlus,
+  Clock3,
+  CircleAlert,
+  PauseCircle,
+  Activity,
   MessageSquare,
   ChevronDown,
   ChevronRight,
@@ -31,7 +35,7 @@ import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import { sshLabel } from "../ipc/ssh";
 import type { ThreadRecord } from "../ipc/types";
 import { AgentIcon } from "../components/AgentBadge";
-import { getAgentMeta } from "../utils/agents";
+import { pendingByThread, threadStatus } from "../tasks/threadStatus";
 
 const sidebarWidth = (width: number) => Math.max(220, Math.min(420, Math.round(width)));
 const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
@@ -44,6 +48,25 @@ interface ContextMenuState {
   y: number;
 }
 
+// Subscribe to the start time only, never to streaming output.
+function Elapsed({ threadId }: { threadId: string }) {
+  const startedAt = useStoreSelector(s => {
+    const turn = s.turnsByThread[threadId]?.at(-1);
+    return turn?.status === "running" ? turn.startedAt : null;
+  });
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!startedAt) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 10000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
+  if (!startedAt) return null;
+  const seconds = Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1000));
+  if (!Number.isFinite(seconds)) return null;
+  return <span className="mono">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}</span>;
+}
+
 export const Sidebar: React.FC = () => {
   const { t, locale } = useI18n();
   const projects = useStoreSelector((s) => s.projects);
@@ -54,6 +77,8 @@ export const Sidebar: React.FC = () => {
   const pendingApprovals = useStoreSelector((s) => s.pendingApprovals);
   const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
   const preparingThreads = useStoreSelector((s) => s.preparingThreads);
+  const queues = useStoreSelector((s) => s.messageQueues);
+  const diffStatsByThread = useStoreSelector((s) => s.diffStatsByThread);
   const diffCountByThread = useStoreSelector((s) => s.diffCountByThread);
   const savedWidth = useStoreSelector((s) => s.settings.sidebarWidth);
   const preferredIde = useStoreSelector((s) => s.settings.preferredIde);
@@ -83,16 +108,16 @@ export const Sidebar: React.FC = () => {
   const [renameDraft, setRenameDraft] = useState("");
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const pendingCountByThread = useMemo(() => {
-    const map: Record<string, number> = {};
-    for (const a of pendingApprovals) {
-      map[a.threadId] = (map[a.threadId] ?? 0) + 1;
-    }
-    for (const q of pendingQuestions) {
-      map[q.threadId] = (map[q.threadId] ?? 0) + 1;
-    }
-    return map;
-  }, [pendingApprovals, pendingQuestions]);
+  const statuses = useMemo(() => {
+    const approvals = pendingByThread(pendingApprovals);
+    const questions = pendingByThread(pendingQuestions);
+    return new Map(threads.map(thread => {
+      const id = thread.threadId;
+      const queue = queues[id];
+      return [id, threadStatus(thread, approvals, questions, preparingThreads[id],
+        !!queue?.paused && !!queue.items.length, locale === "zh-CN")];
+    }));
+  }, [threads, pendingApprovals, pendingQuestions, preparingThreads, queues, locale]);
 
   const projectById = useMemo(
     () => new Map(projects.map((p) => [p.projectId, p])),
@@ -125,25 +150,8 @@ export const Sidebar: React.FC = () => {
     };
   }, [contextMenu]);
 
-  const runningCount = useMemo(
-    () =>
-      threads.filter(
-        (th) => !th.archived && (th.status === "running" || Boolean(preparingThreads[th.threadId]))
-      ).length,
-    [threads, preparingThreads]
-  );
-
-  const pendingThreadCount = useMemo(
-    () =>
-      threads.filter(
-        (th) =>
-          !th.archived &&
-          ((pendingCountByThread[th.threadId] ?? 0) > 0 ||
-            th.status === "awaiting_approval" ||
-            th.status === "awaiting_question")
-      ).length,
-    [threads, pendingCountByThread]
-  );
+  const runningCount = threads.filter(th => !th.archived && statuses.get(th.threadId)?.running).length;
+  const pendingThreadCount = threads.filter(th => !th.archived && statuses.get(th.threadId)?.attention).length;
 
   const queryNorm = filterQuery.trim().toLowerCase();
   const isFiltering = Boolean(queryNorm) || statusFilter !== "all";
@@ -155,15 +163,9 @@ export const Sidebar: React.FC = () => {
     let matched = 0;
 
     for (const th of threads) {
-      const gateCount = pendingCountByThread[th.threadId] ?? 0;
-      const isRunning = th.status === "running" || Boolean(preparingThreads[th.threadId]);
-      const isPending =
-        gateCount > 0 ||
-        th.status === "awaiting_approval" ||
-        th.status === "awaiting_question";
-
-      if (statusFilter === "running" && !isRunning) continue;
-      if (statusFilter === "pending" && !isPending) continue;
+      const status = statuses.get(th.threadId);
+      if (statusFilter === "running" && !status?.running) continue;
+      if (statusFilter === "pending" && !status?.attention) continue;
 
       if (queryNorm) {
         const projName = th.projectId ? (projectById.get(th.projectId)?.name ?? "") : "";
@@ -198,7 +200,7 @@ export const Sidebar: React.FC = () => {
       archivedThreads: archived,
       totalMatched: matched + archived.length,
     };
-  }, [threads, pendingCountByThread, preparingThreads, statusFilter, queryNorm, projectById]);
+  }, [threads, statuses, statusFilter, queryNorm, projectById]);
 
   if (collapsed) return null;
 
@@ -280,10 +282,12 @@ export const Sidebar: React.FC = () => {
     const isActive =
       thread.threadId === activeThreadId &&
       (activeTab === "chat" || activeTab === "diff");
-    const gateCount = pendingCountByThread[thread.threadId] ?? 0;
+    const status = statuses.get(thread.threadId)!;
+    const StatusIcon = status.kind === "waiting" ? ShieldCheck : status.kind === "error" ? CircleAlert
+      : status.kind === "paused" ? PauseCircle : status.kind === "preparing" ? Clock3 : Activity;
     const diffCount =
       thread.projectId !== null ? (diffCountByThread[thread.threadId] ?? 0) : 0;
-    const preparing = preparingThreads[thread.threadId];
+    const stats = diffStatsByThread[thread.threadId];
     const isRenaming = renamingThreadId === thread.threadId;
 
     return (
@@ -310,28 +314,6 @@ export const Sidebar: React.FC = () => {
 
         <div className="thread-item-main">
           <div className="thread-item-title-row">
-            {thread.status === "running" && (
-              <span className="status-dot running" title={t("runningLabel")} />
-            )}
-            {preparing && thread.status !== "running" && (
-              <span
-                className="status-dot awaiting"
-                title={
-                  preparing.kind === "review"
-                    ? t("reviewQueued", {
-                        agent: getAgentMeta(preparing.agentId).name,
-                        seq: preparing.turnSeq,
-                      })
-                    : t("preparingTurn")
-                }
-              />
-            )}
-            {(gateCount > 0 ||
-              thread.status === "awaiting_approval" ||
-              thread.status === "awaiting_question") && (
-              <span className="status-dot awaiting" title={t("tabApprovals")} />
-            )}
-            {thread.status === "error" && <span className="status-dot error" />}
             {isRenaming ? (
               <input
                 type="text"
@@ -357,14 +339,20 @@ export const Sidebar: React.FC = () => {
             )}
           </div>
 
-          <div className="thread-item-meta">
-            <span>{formatRelativeTime(thread.updatedAt, locale)}</span>
+          <div className="thread-item-meta" title={formatRelativeTime(thread.updatedAt, locale)}>
+            {status.label ? (
+              <span className={`thread-activity ${status.kind}`} title={status.label}>
+                <StatusIcon size={12} aria-hidden />
+                <span>{status.label}</span>
+                {status.kind === "running" && <Elapsed threadId={thread.threadId} />}
+              </span>
+            ) : <span>{formatRelativeTime(thread.updatedAt, locale)}</span>}
             {diffCount > 0 && (
-              <span className="sidebar-diff-pill mono">Δ{diffCount}</span>
-            )}
-            {gateCount > 0 && (
-              <span className="badge badge-warn" style={{ padding: "0 5px", fontSize: 10 }}>
-                {gateCount}
+              <span className="sidebar-diff-summary" title={t("filesChanged", { count: diffCount })}>
+                {t("filesChanged", { count: diffCount })}
+                {stats && <span className="sidebar-line-stats mono">
+                  <span>+{stats.additions}</span> <span>−{stats.deletions}</span>
+                </span>}
               </span>
             )}
           </div>

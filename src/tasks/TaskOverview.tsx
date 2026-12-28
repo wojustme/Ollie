@@ -105,6 +105,8 @@ export default function TaskOverview() {
   const zh = useI18n().locale === "zh-CN";
   const { rows, error, reload } = useOverview(zh);
   const [query, setQuery] = useState("");
+  const [needsAttention, setNeedsAttention] = useState(false);
+  const attentionCount = rows?.filter(row => row.attention).length ?? 0;
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState("");
   const stale = zh ? "任务状态已变化，请重新选择。" : "The task changed. Select it again.";
@@ -121,14 +123,18 @@ export default function TaskOverview() {
     if (!locate(row, getState(), storeActions)) { setFailure(stale); reload(); }
   };
   const term = query.trim().toLocaleLowerCase();
-  const visible = rows?.filter((row) => !term || [row.label, row.reason, row.project, row.title, row.cwd]
-    .some((text) => text.toLocaleLowerCase().includes(term)));
+  const visible = rows?.filter((row) => (!needsAttention || row.attention) && (!term || [row.label, row.reason, row.project, row.title, row.cwd]
+    .some((text) => text.toLocaleLowerCase().includes(term))));
   const hint = zh ? "查找项目、对话、目录或任务" : "Find a project, conversation, folder or task";
   return <ModalShell wide title={<><ListTodo size={17}/>{zh ? "全局任务" : "All tasks"}
     {rows && <span className="badge badge-neutral">{rows.length}</span>}</>} onClose={storeActions.closeModal}>
     <div className="overview-toolbar">
       <label><Search size={15} /><input autoFocus type="search" placeholder={hint} aria-label={hint}
         value={query} onChange={(e) => setQuery(e.target.value)} /></label>
+      <button className={`btn btn-sm${needsAttention ? " btn-primary" : ""}`} aria-pressed={needsAttention}
+        onClick={() => setNeedsAttention(v => !v)}>
+        {zh ? "待我处理" : "Needs attention"} {attentionCount}
+      </button>
       <button className="icon-btn" disabled={busy} onClick={() => { setFailure(""); reload(); }}
         aria-label={zh ? "刷新" : "Refresh"}><RefreshCw size={15}/></button>
     </div>
@@ -136,7 +142,7 @@ export default function TaskOverview() {
     {visible?.length ? <ul className="overview-list">
       {visible.map((row) => <TaskItem key={row.key} row={row} busy={busy} onAction={action} onLocate={open}/>)}
     </ul> : <div className="overview-empty"><Inbox size={26} strokeWidth={1.5}/>
-      {!rows ? (zh ? "正在加载…" : "Loading…") : term ? (zh ? "没有匹配的任务" : "No matching tasks") :
+      {!rows ? (zh ? "正在加载…" : "Loading…") : term || needsAttention ? (zh ? "没有匹配的任务" : "No matching tasks") :
         error ? (zh ? "未能加载完整列表" : "Some tasks could not be loaded") : (zh ? "暂无进行中或等待中的任务" : "No active or waiting tasks")}
     </div>}
   </ModalShell>;

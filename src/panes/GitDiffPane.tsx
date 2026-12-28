@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { Virtuoso } from "react-virtuoso";
+import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import {
   RefreshCw,
   RotateCcw,
@@ -17,6 +17,10 @@ import {
   ChevronDown,
   ChevronUp,
   ChevronRight,
+  ChevronLeft,
+  Ellipsis,
+  Copy,
+  Square,
   List,
   FolderTree,
   Folder,
@@ -27,6 +31,9 @@ import {
   FoldVertical,
 } from "lucide-react";
 import "./diff-pro.css";
+import { diffFilesLayout } from "../ipc/diffLayout";
+import { adjacentFile, directoryProgress, filterDiffFiles, remapPatchRow, visibleDiffTree } from "./diffReview";
+import { ComposerPopover } from "../components/ComposerPopover";
 import { LandingModal } from "../components/modals/LandingModal";
 import { useI18n } from "../i18n";
 import { Select } from "../components/Select";
@@ -44,7 +51,6 @@ import {
   ROW_HEIGHT,
   reviewKey,
   type DiffSegment,
-  type DiffTreeNode,
   type FlatDiffTreeRow,
   type FoldedDiffRow,
   type ParsedDiffRow,
@@ -69,21 +75,6 @@ const EMPTY_STR_SET: ReadonlySet<string> = new Set();
 // Persist reviewed checkboxes per thread across drawer/full switches and thread navigation.
 const reviewedByThread = new Map<string, Map<string, string>>();
 let persistedFileViewMode: DiffFileViewMode = "tree";
-
-function collectFullyReviewedDirs(
-  nodes: DiffTreeNode[],
-  reviewed: ReadonlySet<string>
-): Set<string> {
-  const fullyReviewed = new Set<string>();
-  const walk = (node: DiffTreeNode): boolean => {
-    if (node.kind === "file") return reviewed.has(node.path);
-    const all = node.children.length > 0 && node.children.every(walk);
-    if (all) fullyReviewed.add(node.path);
-    return all;
-  };
-  for (const node of nodes) walk(node);
-  return fullyReviewed;
-}
 
 function splitPathParts(path: string): { basename: string; dir: string } {
   const idx = path.lastIndexOf("/");
@@ -243,6 +234,7 @@ const SplitPatchRow = React.memo(
         </td>
         <td
           className={`diff-split-cell-code ${leftCls}`}
+          title={left?.row.text.slice(1)}
           dangerouslySetInnerHTML={{ __html: leftHtml }}
         />
         <td className={`diff-line-num diff-split-divider ${rightCls}`}>
@@ -264,6 +256,7 @@ const SplitPatchRow = React.memo(
         </td>
         <td
           className={`diff-split-cell-code ${rightCls}`}
+          title={right?.row.text.slice(1)}
           dangerouslySetInnerHTML={{ __html: rightHtml }}
         />
       </tr>
@@ -330,7 +323,9 @@ const PatchTable = React.memo(
     const viewport = useRef<HTMLDivElement>(null);
     const [height, setHeight] = useState(640);
     const [scroll, setScroll] = useState(0);
-    const scrolled = useRef(false);
+    const shown = splitRows ?? foldedRows;
+    const previous = useRef({ rows, filePath, shown });
+    const scrollTop = useRef(0);
     const range = patchWindow(totalCount, scroll, height);
 
     useLayoutEffect(() => {
@@ -339,7 +334,7 @@ const PatchTable = React.memo(
         if (entry) setHeight(entry.contentRect.height);
       });
       const measure = () => {
-        scrolled.current = true;
+        scrollTop.current = pane.scrollTop;
         setScroll(Math.floor(pane.scrollTop / (8 * ROW_HEIGHT)) * 8 * ROW_HEIGHT);
       };
       observer.observe(pane);
@@ -351,11 +346,19 @@ const PatchTable = React.memo(
     }, []);
 
     useLayoutEffect(() => {
-      if (!scrolled.current) return;
-      scrolled.current = false;
-      viewport.current!.scrollTo(0, 0);
-      setScroll(0);
-    }, [rows, layout]);
+      const pane = viewport.current!;
+      const last = previous.current;
+      previous.current = { rows, filePath, shown };
+      if (last.rows !== rows || last.filePath !== filePath) {
+        pane.scrollTo(0, 0);
+      } else if (shown !== last.shown) {
+        const top = Math.floor(scrollTop.current / ROW_HEIGHT);
+        const mapped = remapPatchRow(last.shown, shown, top);
+        pane.scrollTop = mapped * ROW_HEIGHT + scrollTop.current % ROW_HEIGHT;
+      }
+      scrollTop.current = pane.scrollTop;
+      setScroll(Math.floor(pane.scrollTop / (8 * ROW_HEIGHT)) * 8 * ROW_HEIGHT);
+    }, [rows, filePath, shown]);
 
     useLayoutEffect(() => {
       const pane = viewport.current;
@@ -386,7 +389,10 @@ const PatchTable = React.memo(
           if (target === undefined) target = hunkIndices[hunkIndices.length - 1];
         }
         if (target !== undefined) {
-          pane.scrollTo({ top: Math.max(0, target * ROW_HEIGHT - ROW_HEIGHT), behavior: "smooth" });
+          pane.scrollTo({
+            top: Math.max(0, target * ROW_HEIGHT - ROW_HEIGHT),
+            behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+          });
         }
       };
       return () => {
@@ -398,7 +404,7 @@ const PatchTable = React.memo(
 
     if (splitRows) {
       return (
-        <div ref={viewport} className="diff-viewer-wrap">
+        <div ref={viewport} className="diff-viewer-wrap" tabIndex={0} role="region" aria-label={filePath}>
           <table className="diff-split-table" aria-rowcount={splitRows.length}>
             <colgroup>
               <col style={{ width: 44 }} />
@@ -453,7 +459,7 @@ const PatchTable = React.memo(
     }
 
     return (
-      <div ref={viewport} className="diff-viewer-wrap">
+      <div ref={viewport} className="diff-viewer-wrap" tabIndex={0} role="region" aria-label={filePath}>
         <table
           className="diff-table"
           aria-rowcount={foldedRows.length}
@@ -516,7 +522,13 @@ function statusLetter(status: DiffFileStatus): string {
   }
 }
 
-export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: paneMode = "full" }) => {
+interface GitDiffPaneProps {
+  mode: "full" | "drawer";
+  canSplit: boolean;
+  fullWidth: number;
+}
+
+export const GitDiffPane: React.FC<GitDiffPaneProps> = ({ mode: paneMode, canSplit, fullWidth }) => {
   const { locale, t } = useI18n();
   const isZh = locale === "zh-CN";
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
@@ -551,8 +563,16 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
   const [filterQuery, setFilterQuery] = useState("");
   const [collapsedDirs, setCollapsedDirs] = useState<ReadonlySet<string>>(() => new Set());
   const [reviewedRevision, setReviewedRevision] = useState(0);
-  const [filesOpen, setFilesOpen] = useState(paneMode === "full");
-  const [filesWidth, setFilesWidth] = useState(248);
+  const [unreviewedOnly, setUnreviewedOnly] = useState(false);
+  const [dockedOpen, setDockedOpen] = useState(true);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [preferredFilesWidth, setFilesWidth] = useState(260);
+  const { canDock, max: maxFilesWidth, width: filesWidth } = diffFilesLayout(fullWidth, preferredFilesWidth);
+  const filesOpen = canDock ? dockedOpen : pickerOpen;
+  const setFilesOpen = canDock ? setDockedOpen : setPickerOpen;
+  const filesButtonRef = useRef<HTMLButtonElement>(null);
+  const fileList = useRef<VirtuosoHandle>(null);
+  const paneRef = useRef<HTMLDivElement>(null);
   const filesAsideRef = useRef<HTMLElement | null>(null);
   const filesDragRef = useRef<{ pointerId: number; offset: number } | null>(null);
   const hunkJumpRef = useRef<((dir: 1 | -1) => void) | null>(null);
@@ -562,10 +582,39 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     setFileViewMode(next);
   }, []);
 
+  useLayoutEffect(() => {
+    if (!canDock) filesDragRef.current = null;
+    else setPickerOpen(false);
+  }, [canDock]);
+
+  const closePicker = useCallback(() => {
+    setPickerOpen(false);
+    filesButtonRef.current?.focus({ preventScroll: true });
+  }, []);
+
   useEffect(() => {
-    setFilterQuery("");
-    setCollapsedDirs(new Set());
-  }, [activeThreadId]);
+    if (canDock || !pickerOpen) return;
+    filesAsideRef.current?.querySelector("input")?.focus({ preventScroll: true });
+    function outside(event: Event) {
+      if (!(event.target instanceof Node) || filesAsideRef.current?.contains(event.target) ||
+          filesButtonRef.current?.contains(event.target)) return;
+      setPickerOpen(false);
+    }
+    function escape(event: KeyboardEvent) {
+      if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing) {
+        event.preventDefault();
+        closePicker();
+      }
+    }
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", outside, true);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("focusin", outside, true);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [canDock, pickerOpen, closePicker]);
 
   useEffect(() => {
     if (!activeThreadId || !hasProject) {
@@ -621,11 +670,15 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
   const totalDeletions = activeStats ? activeStats.totalDeletions : diff?.totalDeletions ?? 0;
   const loading = !diff && !loadError;
   const [selectedPath, setSelectedPath] = useState<string | null>(diffSelectedFile);
-  const previewPath = useEffectEvent(() => selectedPath ?? diffSelectedFile ?? "");
+  const previewPath = useEffectEvent(() => diffSelectedFile ?? selectedPath ?? "");
 
   // Sync external file jump target from store
   useEffect(() => {
     if (diffSelectedFile) {
+      setFilterQuery("");
+      setUnreviewedOnly(false);
+      setCollapsedDirs(new Set());
+      setPickerOpen(false);
       setSelectedPath(diffSelectedFile);
       storeActions.setDiffSelectedFile(null);
     }
@@ -675,7 +728,9 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
           statsHydrated: hasStats,
         });
         if (diffTurnSeq == null) {
-          storeActions.setDiffCount(activeThreadId, stage1.files.length);
+          storeActions.setDiffCount(activeThreadId, stage1.files.length, hasStats
+            ? { additions: stage1.totalAdditions, deletions: stage1.totalDeletions }
+            : undefined);
         }
         if (!hasStats) {
           void cmd
@@ -688,6 +743,12 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
               const byPath = new Map<string, { additions: number; deletions: number }>();
               for (const f of stage2.files) {
                 byPath.set(f.path, { additions: f.additions, deletions: f.deletions });
+              }
+              if (diffTurnSeq == null && stage2.files.length === stage1.files.length &&
+                  stage1.files.every((file) => byPath.has(file.path))) {
+                storeActions.setDiffCount(activeThreadId, stage1.files.length, {
+                  additions: stage2.totalAdditions, deletions: stage2.totalDeletions,
+                });
               }
               setHydratedStats({
                 summaryId,
@@ -715,9 +776,94 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     };
   }, [activeThreadId, hasProject, isSsh, diffTurnSeq, refresh, lastSnapshot, historyEpoch]);
 
+  // Keep only matching revisions in this view. Replacing a file at the
+  // same path or switching to an earlier turn cannot inherit a newer mark.
+  const reviewedSet: ReadonlySet<string> = useMemo(() => {
+    void reviewedRevision;
+    const marks = activeThreadId && reviewedByThread.get(activeThreadId);
+    if (!marks || !diff) return EMPTY_STR_SET;
+    return new Set(diff.files
+      .filter((file) => marks.get(file.path) === reviewKey(file, diff.baseRef, diff.headRef))
+      .map((file) => file.path));
+  }, [activeThreadId, diff, reviewedRevision]);
+
+  const totalFilesCount = diff?.files.length ?? 0;
+  const reviewedCount = reviewedSet.size;
+
+  const normalizedFilter = filterQuery.trim().toLowerCase();
+  const filteredFiles = useMemo(
+    () => diff ? filterDiffFiles(diff.files, normalizedFilter, reviewedSet, unreviewedOnly) : [],
+    [diff, normalizedFilter, reviewedSet, unreviewedOnly]
+  );
+  const fileTree = useMemo(
+    () => fileViewMode === "tree" && diff ? buildDiffFileTree(diff.files) : [],
+    [fileViewMode, diff]
+  );
+  const progress = useMemo(() => directoryProgress(fileTree, reviewedSet), [fileTree, reviewedSet]);
+  const visibleTree = useMemo(
+    () => filteredFiles === diff?.files ? fileTree : visibleDiffTree(fileTree, new Set(filteredFiles)),
+    [diff, fileTree, filteredFiles]
+  );
+  const [searchCollapsed, setSearchCollapsed] = useState<ReadonlySet<string>>(EMPTY_STR_SET);
+  useEffect(() => setSearchCollapsed(EMPTY_STR_SET), [normalizedFilter, unreviewedOnly]);
+  const filtering = !!normalizedFilter || unreviewedOnly;
+  const flatTreeRows = useMemo(
+    () => flattenDiffFileTree(visibleTree, filtering ? searchCollapsed : collapsedDirs),
+    [visibleTree, filtering, searchCollapsed, collapsedDirs]
+  );
+  const toggleDir = (dirPath: string) => {
+    const update = filtering ? setSearchCollapsed : setCollapsedDirs;
+    update((prev) => {
+      const next = new Set(prev);
+      if (next.has(dirPath)) next.delete(dirPath);
+      else next.add(dirPath);
+      return next;
+    });
+  };
+  const navFiles = useMemo(() => fileViewMode === "flat" ? filteredFiles : flatTreeRows
+    .filter((row): row is Extract<FlatDiffTreeRow, { kind: "file" }> => row.kind === "file")
+    .map((row) => row.node.file), [fileViewMode, flatTreeRows, filteredFiles]);
+
   const selectedFile = useMemo(
-    () => diff?.files.find((f) => f.path === selectedPath) ?? diff?.files[0] ?? null,
-    [diff, selectedPath]
+    () => filteredFiles.find((file) => file.path === selectedPath) ?? filteredFiles[0] ?? null,
+    [filteredFiles, selectedPath]
+  );
+  const currentReviewed = !!selectedFile && reviewedSet.has(selectedFile.path);
+  const canMoveFile = navFiles.length > 1 || (navFiles.length === 1 && navFiles[0] !== selectedFile);
+  const clearFilters = () => {
+    setFilterQuery("");
+    setUnreviewedOnly(false);
+  };
+  const listIndex = useMemo(() => {
+    if (!selectedFile) return -1;
+    return fileViewMode === "tree"
+      ? flatTreeRows.findIndex((row) => row.kind === "file" && row.node.file === selectedFile)
+      : filteredFiles.indexOf(selectedFile);
+  }, [selectedFile, fileViewMode, flatTreeRows, filteredFiles]);
+
+  useEffect(() => {
+    if (!filesOpen || listIndex < 0) return;
+    const frame = requestAnimationFrame(() => fileList.current?.scrollIntoView({ index: listIndex }));
+    return () => cancelAnimationFrame(frame);
+  }, [listIndex, filesOpen, fileViewMode, selectedFile]);
+
+  const toggleReviewed = useCallback(
+    (file: DiffFileEntry) => {
+      if (!activeThreadId || !diff) return;
+      const marks = reviewedByThread.get(activeThreadId) ?? new Map<string, string>();
+      const key = reviewKey(file, diff.baseRef, diff.headRef);
+      if (marks.get(file.path) === key) marks.delete(file.path);
+      else {
+        marks.set(file.path, key);
+        if (unreviewedOnly && file === selectedFile) {
+          const next = adjacentFile(navFiles, file.path, 1);
+          if (next && next !== file) setSelectedPath(next.path);
+        }
+      }
+      reviewedByThread.set(activeThreadId, marks);
+      setReviewedRevision((v) => v + 1);
+    },
+    [activeThreadId, diff, unreviewedOnly, selectedFile, navFiles]
   );
 
   const selectPatch = useMemo(() => {
@@ -741,6 +887,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
 
   const chooseFile = useCallback(
     (file: DiffFileEntry) => {
+      if (pickerOpen) closePicker();
       const text = file.patch || selectPatch?.cached(file);
       if (text === undefined) {
         setPatch(null);
@@ -752,8 +899,13 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
         setPatch({ file, text });
       });
     },
-    [selectPatch]
+    [selectPatch, pickerOpen, closePicker]
   );
+
+  const moveFile = useCallback((direction: 1 | -1) => {
+    const next = adjacentFile(navFiles, selectedFile?.path ?? null, direction);
+    if (next) chooseFile(next);
+  }, [navFiles, selectedFile, chooseFile]);
 
   useEffect(() => {
     if (import.meta.env.VITE_OLLIE_BENCH !== "1" || !selectPatch || !diff) return;
@@ -836,100 +988,23 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
     });
   }, [currentFilePath, patchText, allGapIds]);
 
-  // Keep only matching revisions in this view. Replacing a file at the
-  // same path or switching to an earlier turn cannot inherit a newer mark.
-  const reviewedSet: ReadonlySet<string> = useMemo(() => {
-    void reviewedRevision;
-    const marks = activeThreadId && reviewedByThread.get(activeThreadId);
-    if (!marks || !diff) return EMPTY_STR_SET;
-    return new Set(diff.files
-      .filter((file) => marks.get(file.path) === reviewKey(file, diff.baseRef, diff.headRef))
-      .map((file) => file.path));
-  }, [activeThreadId, diff, reviewedRevision]);
-
-  const toggleReviewed = useCallback(
-    (file: DiffFileEntry) => {
-      if (!activeThreadId || !diff) return;
-      const marks = reviewedByThread.get(activeThreadId) ?? new Map<string, string>();
-      const key = reviewKey(file, diff.baseRef, diff.headRef);
-      if (marks.get(file.path) === key) marks.delete(file.path);
-      else marks.set(file.path, key);
-      reviewedByThread.set(activeThreadId, marks);
-      setReviewedRevision((v) => v + 1);
-    },
-    [activeThreadId, diff]
-  );
-
-  const totalFilesCount = diff?.files.length ?? 0;
-  const reviewedCount = reviewedSet.size;
-
-  const normalizedFilter = filterQuery.trim().toLowerCase();
-  const filteredFiles = useMemo(() => {
-    if (!diff) return [];
-    if (!normalizedFilter) return diff.files;
-    return diff.files.filter(
-      (f) =>
-        f.path.toLowerCase().includes(normalizedFilter) ||
-        (f.oldPath ? f.oldPath.toLowerCase().includes(normalizedFilter) : false)
-    );
-  }, [diff, normalizedFilter]);
-
-  const fileTree = useMemo(
-    () => (fileViewMode === "tree" ? buildDiffFileTree(filteredFiles) : []),
-    [fileViewMode, filteredFiles]
-  );
-
-  const flatTreeRows = useMemo(
-    () =>
-      fileViewMode === "tree"
-        ? flattenDiffFileTree(fileTree, normalizedFilter ? EMPTY_STR_SET : collapsedDirs)
-        : [],
-    [fileViewMode, fileTree, collapsedDirs, normalizedFilter]
-  );
-
-  const fullyReviewedDirs = useMemo(
-    () =>
-      fileViewMode === "tree"
-        ? collectFullyReviewedDirs(fileTree, reviewedSet)
-        : EMPTY_STR_SET,
-    [fileViewMode, fileTree, reviewedSet]
-  );
-
-  const toggleDir = useCallback((dirPath: string) => {
-    setCollapsedDirs((prev) => {
-      const next = new Set(prev);
-      if (next.has(dirPath)) next.delete(dirPath);
-      else next.add(dirPath);
-      return next;
-    });
-  }, []);
-
-  const navFiles = useMemo(() => {
-    if (fileViewMode === "tree") {
-      const fromTree = flatTreeRows
-        .filter((r): r is Extract<FlatDiffTreeRow, { kind: "file" }> => r.kind === "file")
-        .map((r) => r.node.file);
-      if (fromTree.length > 0) return fromTree;
-    }
-    if (filteredFiles.length > 0) return filteredFiles;
-    return diff?.files ?? [];
-  }, [fileViewMode, flatTreeRows, filteredFiles, diff]);
-
   useEffect(() => {
     if (!budget.preload || !diff || !selectedFile || !selectPatch || patchText === null) return;
-    const next = diff.files[diff.files.indexOf(selectedFile) + 1];
-    if (!next) return;
+    const next = adjacentFile(navFiles, selectedFile.path, 1);
+    if (!next || next === selectedFile) return;
     const timer = window.setTimeout(() => {
       if (foreground()) selectPatch.preload(next);
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [budget.preload, diff, selectedFile, selectPatch, patchText]);
+  }, [budget.preload, diff, selectedFile, selectPatch, patchText, navFiles]);
 
-  // Keyboard navigation in Full Diff mode: j/k switch file, n/p jump hunks, r toggle reviewed
+  // Drawer shortcuts are scoped to the focused pane so they never steal composer input.
   useEffect(() => {
-    if (paneMode !== "full" || modalOpen || landOpen || !diff || diff.files.length === 0) return;
+    if (modalOpen || landOpen || !diff || diff.files.length === 0) return;
     const onKeyDown = (ev: KeyboardEvent) => {
       const target = ev.target as HTMLElement | null;
+      if (ev.isComposing || ev.defaultPrevented || target?.closest('[role="combobox"][aria-expanded="true"], .diff-more-menu') ||
+          (paneMode === "drawer" && !paneRef.current?.contains(target))) return;
       if (
         target &&
         (target.tagName === "INPUT" ||
@@ -946,25 +1021,17 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
       } else if (ev.key === "p") {
         ev.preventDefault();
         hunkJumpRef.current?.(-1);
-      } else if (ev.key === "r" && selectedFile) {
+      } else if (ev.key === "r" && !ev.repeat && selectedFile) {
         ev.preventDefault();
         toggleReviewed(selectedFile);
       } else if (ev.key === "j" || ev.key === "k") {
         ev.preventDefault();
-        if (navFiles.length === 0) return;
-        const idx = selectedFile
-          ? navFiles.findIndex((f) => f.path === selectedFile.path)
-          : -1;
-        const delta = ev.key === "j" ? 1 : -1;
-        const base = idx >= 0 ? idx : ev.key === "j" ? -1 : 0;
-        const nextIdx = (base + delta + navFiles.length) % navFiles.length;
-        const nextFile = navFiles[nextIdx];
-        if (nextFile) chooseFile(nextFile);
+        moveFile(ev.key === "j" ? 1 : -1);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paneMode, modalOpen, landOpen, diff, selectedFile, navFiles, chooseFile, toggleReviewed]);
+  }, [paneMode, modalOpen, landOpen, diff, selectedFile, moveFile, toggleReviewed]);
 
   const handleQuoteLine = useCallback(
     (line: number) => {
@@ -976,14 +1043,14 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
       threadDraft.setPrompt(`${current}${needsSpace ? " " : ""}\`${refStr}\` `);
       pushToast(t("diffQuotedToast", { ref: refStr }), "info");
       if (paneMode === "full") {
-        storeActions.toggleDiffDrawer(true, { preferFullOnNarrow: false });
+        storeActions.toggleDiffDrawer(canSplit);
       }
       requestAnimationFrame(() => {
         const editor = document.querySelector<HTMLElement>(".composer-textarea");
         editor?.focus();
       });
     },
-    [activeThreadId, paneMode, selectedFile, t]
+    [activeThreadId, paneMode, canSplit, selectedFile, t]
   );
 
   const handleFilesPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
@@ -995,7 +1062,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
 
   const handleFilesResize = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (filesDragRef.current?.pointerId !== ev.pointerId || !filesAsideRef.current) return;
-    const next = Math.max(170, Math.min(440, Math.round(ev.clientX + filesDragRef.current.offset)));
+    const next = diffFilesLayout(fullWidth, ev.clientX + filesDragRef.current.offset).width;
     filesAsideRef.current.style.width = `${next}px`;
     if (ev.type === "pointerup") {
       filesDragRef.current = null;
@@ -1056,7 +1123,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
   }
 
   return (
-    <div className="diff-pane">
+    <div className="diff-pane" ref={paneRef}>
       {project?.ssh && (
         <SshLocation ssh={project.ssh} path={thread.worktreePath} branch={thread.worktreeBranch} />
       )}
@@ -1064,12 +1131,16 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
         <div className="diff-toolbar-left">
           <button
             type="button"
-            className={`icon-btn${filesOpen ? " active" : ""}`}
+            ref={filesButtonRef}
+            className={`icon-btn diff-files-toggle${filesOpen ? " active" : ""}`}
+            disabled={!totalFilesCount}
+            aria-expanded={!!totalFilesCount && filesOpen}
             title={t("diffToggleFiles")}
             aria-label={t("diffToggleFiles")}
             onClick={() => setFilesOpen((v) => !v)}
           >
             <PanelLeft size={14} />
+            {totalFilesCount > 0 && <span>{totalFilesCount}</span>}
           </button>
 
           <Select
@@ -1078,32 +1149,19 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
             onChange={(val) => {
               storeActions.setDiffTurnSeq(val === "live" ? null : Number(val));
             }}
-            ariaLabel="Diff Scope"
+            ariaLabel={isZh ? "变更范围" : "Diff scope"}
             menuMinWidth={220}
             options={scopeOptions}
           />
-
-          {diff && (
-            <>
-              <span className="badge badge-ok mono">
-                {statsPending ? "+…" : `+${totalAdditions}`}
-              </span>
-              <span className="badge badge-danger mono">
-                {statsPending ? "-…" : `-${totalDeletions}`}
-              </span>
-              <span className="badge badge-neutral">
-                {t("filesChanged", { count: diff.files.length })}
-              </span>
-            </>
-          )}
         </div>
 
         <div className="diff-toolbar-right">
           {paneMode === "full" && (
-            <div className="diff-view-switch" role="group" aria-label="Diff View">
+            <div className="diff-view-switch" role="group" aria-label={isZh ? "对比视图" : "Diff view"}>
               <button
                 type="button"
                 className={`diff-view-btn${viewLayout === "unified" ? " active" : ""}`}
+                aria-pressed={viewLayout === "unified"}
                 onClick={() => setViewLayout("unified")}
               >
                 {t("diffViewUnified")}
@@ -1111,6 +1169,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
               <button
                 type="button"
                 className={`diff-view-btn${viewLayout === "split" ? " active" : ""}`}
+                aria-pressed={viewLayout === "split"}
                 onClick={() => setViewLayout("split")}
               >
                 {t("diffViewSplit")}
@@ -1121,6 +1180,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
           <button
             type="button"
             className="icon-btn"
+            disabled={!parsedPatch}
             title={t("diffPrevHunk")}
             aria-label={t("diffPrevHunk")}
             onClick={() => hunkJumpRef.current?.(-1)}
@@ -1130,6 +1190,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
           <button
             type="button"
             className="icon-btn"
+            disabled={!parsedPatch}
             title={t("diffNextHunk")}
             aria-label={t("diffNextHunk")}
             onClick={() => hunkJumpRef.current?.(1)}
@@ -1148,79 +1209,95 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
             <RefreshCw size={13.5} />
           </button>
 
-          {project?.isGitRepo && (thread.worktreePath || project.worktreePolicy === "shared_in_place") && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              title={isZh ? "从 Git 救援快照恢复文件" : "Restore files from Git rescue snapshots"}
-              disabled={busy}
-              onClick={() => storeActions.openModal({ type: "recovery", threadId: thread.threadId })}
-            >
-              <History size={14} />
-              {isZh ? "救援快照" : "Rescues"}
-            </button>
-          )}
-
-          {diffTurnSeq != null && diff && (
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              disabled={busy}
-              onClick={() => storeActions.openModal({ type: "recovery", threadId: thread.threadId, seq: diffTurnSeq })}
-            >
-              <RotateCcw size={13} />
-              <span>{t("revertToTurn")} #{diffTurnSeq}</span>
-            </button>
-          )}
-
-          {thread.worktreePath && (
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={busy}
-              onClick={() => setLandingThread(thread.threadId)}
-            >
-              <GitMerge size={13} />
-              <span>{t("landWorktree")}</span>
-            </button>
-          )}
-
+          <ComposerPopover
+            label={isZh ? "更多变更操作" : "More diff actions"}
+            panelClass="diff-more-menu"
+            alignRight
+            trigger={<Ellipsis size={16} />}
+          >
+            {(dismiss) => (
+              <>
+                <button type="button" className="compose-menu-item" disabled={!patchText}
+                  onClick={() => { dismiss(); void copyPatch(); }}>
+                  <Copy size={14} />
+                  {isZh ? "复制当前文件补丁" : "Copy file patch"}
+                </button>
+                {thread.worktreePath && (
+                  <button type="button" className="compose-menu-item" disabled={busy}
+                    onClick={() => { dismiss(); setLandingThread(thread.threadId); }}>
+                    <GitMerge size={14} />
+                    {t("landWorktree")}
+                  </button>
+                )}
+                {project?.isGitRepo && (thread.worktreePath || project.worktreePolicy === "shared_in_place") && (
+                  <button type="button" className="compose-menu-item" disabled={busy}
+                    title={isZh ? "从 Git 救援快照恢复文件" : "Restore files from Git rescue snapshots"}
+                    onClick={() => { dismiss(); storeActions.openModal({ type: "recovery", threadId: thread.threadId }); }}>
+                    <History size={14} />
+                    {isZh ? "救援快照" : "Rescue snapshots"}
+                  </button>
+                )}
+                {diffTurnSeq != null && diff && (
+                  <button type="button" className="compose-menu-item diff-revert" disabled={busy}
+                    onClick={() => {
+                      dismiss();
+                      storeActions.openModal({ type: "recovery", threadId: thread.threadId, seq: diffTurnSeq });
+                    }}>
+                    <RotateCcw size={14} />
+                    {t("revertToTurn")} #{diffTurnSeq}
+                  </button>
+                )}
+              </>
+            )}
+          </ComposerPopover>
           {paneMode === "drawer" ? (
-            <>
-              <button
-                type="button"
-                className="icon-btn"
-                title={t("diffExpandFull")}
-                aria-label={t("diffExpandFull")}
-                onClick={() => storeActions.setActiveTab("diff")}
-              >
-                <Maximize2 size={13.5} />
-              </button>
-              <button
-                type="button"
-                className="icon-btn"
-                title={t("diffCloseDrawer")}
-                aria-label={t("diffCloseDrawer")}
-                onClick={() => storeActions.toggleDiffDrawer(false)}
-              >
-                <X size={14} />
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              className="icon-btn"
-              title={t("diffCollapseSplit")}
-              aria-label={t("diffCollapseSplit")}
-              onClick={() =>
-                storeActions.toggleDiffDrawer(true, { preferFullOnNarrow: false })
-              }
-            >
+            <button type="button" className="icon-btn"
+              title={t("diffExpandFull")} aria-label={t("diffExpandFull")}
+              onClick={() => storeActions.setActiveTab("diff")}>
+              <Maximize2 size={14} />
+            </button>
+          ) : canSplit && (
+            <button type="button" className="icon-btn"
+              title={t("diffCollapseSplit")} aria-label={t("diffCollapseSplit")}
+              onClick={() => storeActions.toggleDiffDrawer(true)}>
               <PanelRight size={14} />
             </button>
           )}
+          <button type="button" className="icon-btn"
+            title={t(paneMode === "drawer" ? "diffCloseDrawer" : "backToChat")}
+            aria-label={t(paneMode === "drawer" ? "diffCloseDrawer" : "backToChat")}
+            onClick={() => storeActions.toggleDiffDrawer(false)}>
+            <X size={15} />
+          </button>
         </div>
       </div>
+
+      {totalFilesCount > 0 && (
+        <div className="diff-reviewed-progress">
+          <span className="diff-summary-stats mono" title={t("filesChanged", { count: totalFilesCount })}>
+            <span>{statsPending ? "+…" : `+${totalAdditions}`}</span>
+            <span>{statsPending ? "−…" : `−${totalDeletions}`}</span>
+          </span>
+          <span className={`diff-reviewed-label${reviewedCount === totalFilesCount ? " all-done" : ""}`}
+            role="status">
+            {isZh ? `已审阅 ${reviewedCount}/${totalFilesCount}` : `${reviewedCount}/${totalFilesCount} reviewed`}
+          </span>
+          <div className="diff-reviewed-bar" aria-hidden="true">
+            <div className={`diff-reviewed-bar-fill${reviewedCount === totalFilesCount ? " all-done" : ""}`}
+              style={{ width: `${(reviewedCount / totalFilesCount) * 100}%` }} />
+          </div>
+          {normalizedFilter && (
+            <button type="button" className="diff-filter-chip" title={filterQuery}
+              aria-label={isZh ? "清除文件筛选" : "Clear file filter"} onClick={() => setFilterQuery("")}>
+              <span>{filterQuery}</span><X size={12} />
+            </button>
+          )}
+          <label className="diff-unreviewed">
+            <input type="checkbox" checked={unreviewedOnly} onChange={(event) => setUnreviewedOnly(event.target.checked)} />
+            {isZh ? "只看未审" : "Unreviewed only"}
+          </label>
+        </div>
+      )}
 
       {loading || loadError ? (
         <div className="empty-state">
@@ -1240,8 +1317,9 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
             <>
               <aside
                 ref={filesAsideRef}
-                className="diff-files-sidebar diff-pro-sidebar"
-                style={{ width: filesWidth }}
+                className={`diff-files-sidebar diff-pro-sidebar${canDock ? "" : " is-picker"}`}
+                aria-label={isZh ? "变更文件" : "Changed files"}
+                style={canDock ? { width: filesWidth } : undefined}
               >
                 <div className="diff-sidebar-header">
                   <div className="diff-sidebar-controls">
@@ -1254,8 +1332,10 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                         onChange={(e) => setFilterQuery(e.target.value)}
                         onKeyDown={(e) => {
                           if (e.key === "Escape") {
-                            if (filterQuery) setFilterQuery("");
-                            else e.currentTarget.blur();
+                            if (filterQuery) {
+                              e.preventDefault();
+                              setFilterQuery("");
+                            } else if (canDock) e.currentTarget.blur();
                           }
                         }}
                         placeholder={isZh ? "筛选文件…" : "Filter files…"}
@@ -1301,56 +1381,35 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                       </button>
                     </div>
                   </div>
-
-                  <div className="diff-reviewed-progress">
-                    <span
-                      className={`diff-reviewed-label${
-                        totalFilesCount > 0 && reviewedCount === totalFilesCount ? " all-done" : ""
-                      }`}
-                    >
-                      {isZh
-                        ? `已审阅 ${reviewedCount}/${totalFilesCount}`
-                        : `${reviewedCount}/${totalFilesCount} reviewed`}
-                    </span>
-                    <div className="diff-reviewed-bar" aria-hidden="true">
-                      <div
-                        className={`diff-reviewed-bar-fill${
-                          totalFilesCount > 0 && reviewedCount === totalFilesCount ? " all-done" : ""
-                        }`}
-                        style={{
-                          width: `${
-                            totalFilesCount > 0
-                              ? Math.round((reviewedCount / totalFilesCount) * 100)
-                              : 0
-                          }%`,
-                        }}
-                      />
-                    </div>
-                  </div>
                 </div>
 
                 <div className="diff-files-list-wrap">
                   {filteredFiles.length === 0 ? (
                     <div className="diff-filter-empty">
-                      <span>{isZh ? "没有匹配的文件" : "No matching files"}</span>
+                      <span>{unreviewedOnly && reviewedCount === totalFilesCount
+                        ? (isZh ? "已审阅全部文件" : "All files reviewed")
+                        : (isZh ? "没有匹配的文件" : "No matching files")}</span>
                       <button
                         type="button"
                         className="btn btn-xs"
-                        onClick={() => setFilterQuery("")}
+                        onClick={clearFilters}
                       >
                         {isZh ? "清除筛选" : "Clear filter"}
                       </button>
                     </div>
                   ) : fileViewMode === "tree" ? (
                     <Virtuoso
+                      ref={fileList}
                       key="tree"
                       style={{ flex: 1, minHeight: 0 }}
                       data={flatTreeRows}
                       fixedItemHeight={30}
                       itemContent={(_, item) => {
-                        const indentPx = 4 + Math.min(item.depth, 8) * 14;
+                        const indentPx = 4 + Math.min(item.depth, 5) * 11;
                         if (item.kind === "dir") {
-                          const dirReviewed = fullyReviewedDirs.has(item.node.path);
+                          const count = progress.get(item.node.path)!;
+                          const dirReviewed = count.reviewed === count.total;
+                          const label = isZh ? `已审阅 ${count.reviewed}/${count.total}` : `${count.reviewed}/${count.total} reviewed`;
                           return (
                             <div key={`dir:${item.node.path}`} className="diff-virtuoso-slot-tree">
                               <button
@@ -1358,7 +1417,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                                 className={`diff-tree-dir-row${dirReviewed ? " is-reviewed" : ""}`}
                                 style={{ paddingLeft: indentPx }}
                                 onClick={() => toggleDir(item.node.path)}
-                                title={item.node.path}
+                                title={`${item.node.path} · ${label}`}
                                 aria-expanded={!item.collapsed}
                               >
                                 <span className="diff-tree-chevron" aria-hidden="true">
@@ -1374,9 +1433,9 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                                   <FolderOpen size={13} className="diff-tree-folder-icon" aria-hidden="true" />
                                 )}
                                 <span className="diff-tree-dir-name">{item.node.name}</span>
-                                {item.collapsed && (
-                                  <span className="diff-tree-dir-count">{item.node.fileCount}</span>
-                                )}
+                                <span className="diff-tree-dir-count" aria-label={label}>
+                                  {count.reviewed}/{count.total}
+                                </span>
                               </button>
                             </div>
                           );
@@ -1419,6 +1478,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                               </button>
                               <button
                                 type="button"
+                                aria-current={active ? "true" : undefined}
                                 className="diff-tree-file-btn"
                                 onClick={() => chooseFile(file)}
                                 title={file.path}
@@ -1443,6 +1503,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                     />
                   ) : (
                     <Virtuoso
+                      ref={fileList}
                       key="flat"
                       style={{ flex: 1, minHeight: 0 }}
                       data={filteredFiles}
@@ -1484,6 +1545,7 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                               </button>
                               <button
                                 type="button"
+                                aria-current={active ? "true" : undefined}
                                 className="diff-file-select-btn"
                                 onClick={() => chooseFile(file)}
                                 title={file.path}
@@ -1512,26 +1574,58 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                   )}
                 </div>
               </aside>
-              <div
+              {canDock && <div
                 className="diff-files-resizer"
+                role="separator"
+                tabIndex={0}
+                aria-label={isZh ? "文件列表宽度" : "File list width"}
+                aria-orientation="vertical"
+                aria-valuemin={220}
+                aria-valuemax={maxFilesWidth}
+                aria-valuenow={filesWidth}
+                onKeyDown={(event) => {
+                  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                  event.preventDefault();
+                  setFilesWidth(diffFilesLayout(fullWidth, filesWidth + (event.key === "ArrowLeft" ? -24 : 24)).width);
+                }}
                 onPointerDown={handleFilesPointerDown}
                 onPointerMove={handleFilesResize}
                 onPointerUp={handleFilesResize}
                 onPointerCancel={handleFilesCancel}
                 onLostPointerCapture={handleFilesCancel}
-              />
+              />}
             </>
           )}
 
-          {selectedFile && (
+          {!selectedFile ? (
+            <div className="empty-state diff-filter-results">
+              <h3>{unreviewedOnly && reviewedCount === totalFilesCount
+                ? (isZh ? "已审阅全部文件" : "All files reviewed")
+                : (isZh ? "没有匹配的文件" : "No matching files")}</h3>
+              <button type="button" className="btn btn-sm" onClick={clearFilters}>
+                {isZh ? "显示全部文件" : "Show all files"}
+              </button>
+            </div>
+          ) : (
             <div className="diff-viewer">
               <div className="diff-file-header">
-                <span className="mono diff-file-path" title={selectedFile.path}>
-                  {selectedFile.oldPath
-                    ? `${selectedFile.oldPath} → ${selectedFile.path}`
-                    : selectedFile.path}
+                <div className="diff-file-steps">
+                  <button type="button" className="icon-btn icon-btn-sm" disabled={!canMoveFile}
+                    title={isZh ? "上一个文件 (K)" : "Previous file (K)"}
+                    aria-label={isZh ? "上一个文件" : "Previous file"} onClick={() => moveFile(-1)}>
+                    <ChevronLeft size={14} />
+                  </button>
+                  <button type="button" className="icon-btn icon-btn-sm" disabled={!canMoveFile}
+                    title={isZh ? "下一个文件 (J)" : "Next file (J)"}
+                    aria-label={isZh ? "下一个文件" : "Next file"} onClick={() => moveFile(1)}>
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+                <span className="mono diff-file-path"
+                  title={selectedFile.oldPath ? `${selectedFile.oldPath} → ${selectedFile.path}` : selectedFile.path}>
+                  <bdi dir="ltr">{selectedFile.oldPath ? `${selectedFile.oldPath} → ${selectedFile.path}` : selectedFile.path}</bdi>
                 </span>
-                <span className="mono">
+                <span className="mono diff-file-counts">
                   {statsPending
                     ? "…"
                     : `+${activeStats?.byPath.get(selectedFile.path)?.additions ?? selectedFile.additions} / -${activeStats?.byPath.get(selectedFile.path)?.deletions ?? selectedFile.deletions}`}
@@ -1540,7 +1634,10 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                   {allGapIds.length > 0 && (
                     <button
                       type="button"
-                      className="diff-header-pill"
+                      className="diff-header-pill diff-context-toggle"
+                      aria-label={hasCollapsedGaps
+                        ? (isZh ? "展开全部上下文" : "Expand context")
+                        : (isZh ? "折叠上下文" : "Fold context")}
                       onClick={handleToggleAllContext}
                       title={
                         hasCollapsedGaps
@@ -1568,31 +1665,17 @@ export const GitDiffPane: React.FC<{ mode?: "full" | "drawer" }> = ({ mode: pane
                   <button
                     type="button"
                     role="checkbox"
-                    aria-checked={reviewedSet.has(selectedFile.path)}
-                    className={`diff-header-pill${
-                      reviewedSet.has(selectedFile.path) ? " is-reviewed" : ""
-                    }`}
+                    aria-checked={currentReviewed}
+                    className={`diff-header-pill${currentReviewed ? " is-reviewed" : ""}`}
                     onClick={() => toggleReviewed(selectedFile)}
-                    title={
-                      reviewedSet.has(selectedFile.path)
-                        ? isZh
-                          ? `取消已审阅标记${paneMode === "full" ? " (R)" : ""}`
-                          : `Unmark as reviewed${paneMode === "full" ? " (R)" : ""}`
-                        : isZh
-                          ? `标记为已审阅${paneMode === "full" ? " (R)" : ""}`
-                          : `Mark as reviewed${paneMode === "full" ? " (R)" : ""}`
-                    }
+                    title={currentReviewed
+                      ? (isZh ? "取消已审阅标记 (R)" : "Unmark as reviewed (R)")
+                      : (isZh ? "标记为已审阅 (R)" : "Mark as reviewed (R)")}
                   >
-                    <Check size={12} strokeWidth={2.5} />
-                    <span>{isZh ? "已审阅" : "Reviewed"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    disabled={!patchText}
-                    onClick={() => void copyPatch()}
-                  >
-                    {t("copyCode")}
+                    {currentReviewed ? <Check size={13} strokeWidth={2.5} /> : <Square size={12} />}
+                    <span>{currentReviewed
+                      ? (isZh ? "已审阅" : "Reviewed")
+                      : (isZh ? "标记为已审阅" : "Mark as reviewed")}</span>
                   </button>
                 </div>
               </div>

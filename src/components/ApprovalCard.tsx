@@ -1,8 +1,8 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { ShieldAlert, ShieldCheck, ChevronDown, ChevronRight, Check, CheckCheck, X, ArrowUpRight } from "lucide-react";
 import { useI18n } from "../i18n";
-import { approvalChoices } from "../ipc/approvals";
-import { storeActions } from "../ipc/store";
+import { approvalChoices, approvalShortcut } from "../ipc/approvals";
+import { getState, storeActions } from "../ipc/store";
 import type { ApprovalDecision, ApprovalRequest } from "../ipc/types";
 import { AgentBadge } from "./AgentBadge";
 import { SshLocation, useThreadDestination } from "./SshStatus";
@@ -11,16 +11,31 @@ function isPaths(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((path) => typeof path === "string" && path.length > 0);
 }
 
+// Check clipping and overlays synchronously: a virtualized card can remain
+// mounted outside the scrollport while a different request is on screen.
+function targetVisible(card: HTMLElement, forShortcut: boolean) {
+  for (const selector of [".gate-card-header", ".gate-card-summary", ".ssh-location"]) {
+    const part = card.querySelector<HTMLElement>(selector);
+    if (!part) continue;
+    const { left, right, top, bottom, width, height } = part.getBoundingClientRect();
+    if (!width || !height || (forShortcut && part.scrollHeight > part.clientHeight + 1)) return false;
+    for (const y of [top + 2, bottom - 2]) {
+      if (!part.contains(document.elementFromPoint((left + right) / 2, y))) return false;
+    }
+  }
+  return true;
+}
+
 interface ApprovalCardProps {
   approval: ApprovalRequest;
   threadTitle?: string;
-  focused?: boolean;
   onJumpToThread?: (threadId: string) => void;
 }
 
 export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
-  ({ approval, threadTitle, focused = false, onJumpToThread }) => {
-    const { t } = useI18n();
+  ({ approval, threadTitle, onJumpToThread }) => {
+    const { t, locale } = useI18n();
+    const root = useRef<HTMLDivElement>(null);
     const { ssh, path, ready } = useThreadDestination(approval.threadId);
     const [showDetail, setShowDetail] = useState(false);
     const [busy, setBusy] = useState(false);
@@ -51,6 +66,15 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
           : t("riskLow");
 
     const decide = async (decision: ApprovalDecision) => {
+      if (busy || !ready || approval.status !== "pending" || getState().activeModal) return;
+      const card = root.current;
+      if (!card) return;
+      if (decision !== "deny" && !targetVisible(card, false)) {
+        // If only the actions are visible, reveal the target before granting.
+        card.scrollIntoView({ block: "start", inline: "nearest" });
+        card.focus({ preventScroll: true });
+        return;
+      }
       setBusy(true);
       try {
         await storeActions.resolveApproval(approval.approvalId, decision);
@@ -61,7 +85,21 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
 
     return (
       <div
-        className={`gate-card${approval.riskLevel === "high" ? " risk-high" : ""}${focused ? " is-focused" : ""}`}
+        ref={root}
+        className={`gate-card approval-card${approval.riskLevel === "high" ? " risk-high" : ""}`}
+        role="group"
+        tabIndex={0}
+        aria-label={`${approval.toolName} · ${riskLabel} · ${approval.shortCode}`}
+        onKeyDown={(event) => {
+          if (ssh || !ready || busy || getState().activeModal ||
+              !event.currentTarget.contains(document.activeElement) ||
+              (event.target as Element).closest("input,textarea,select,[contenteditable]")) return;
+          const action = approvalShortcut(approval, event.nativeEvent);
+          if (!action || !targetVisible(event.currentTarget, true)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          void decide(action);
+        }}
       >
         <div className="gate-card-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -125,6 +163,17 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
           <div className="gate-card-summary">{approval.targetSummary}</div>
         )}
 
+        {!ssh && !profile && approval.riskLevel !== "high" && canAllow && (
+          <span className="approval-scope-hint">
+            {locale === "zh-CN" ? "聚焦卡片后使用 " : "Focus this card for "}
+            {t(canRemember ? "approvalShortcutsHint" : "approvalOnceShortcutsHint")}
+          </span>
+        )}
+        {approval.riskLevel === "high" && !ssh && !profile && (
+          <span className="approval-scope-hint">
+            {locale === "zh-CN" ? "高风险操作，请核对命令或目标后选择授权范围。" : "High risk. Review the target and choose the scope explicitly."}
+          </span>
+        )}
         {showDetail && (
           <pre className="tool-card-output" style={{ borderRadius: "var(--radius-sm)", border: "1px solid var(--border-subtle)" }}>
             {JSON.stringify(approval.detail, null, 2)}
@@ -165,7 +214,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
             {canAllowTurn && !ssh && ready && (
               <button
                 type="button"
-                className="btn btn-ok-soft btn-sm"
+                className="btn btn-sm"
                 disabled={busy}
                 title={t("allowAllTurnHint")}
                 onClick={() => void decide("allow_turn")}

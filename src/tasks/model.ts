@@ -1,4 +1,5 @@
 import { isThreadRunning, type PendingTurn } from "../ipc/collaboration.ts";
+import { pendingByThread } from "./threadStatus.ts";
 import { sshLabel } from "../ipc/ssh.ts";
 import type { OllieState } from "../ipc/store";
 import type { ThreadRecord } from "../ipc/types";
@@ -42,14 +43,6 @@ export type TaskRow = {
   | { type: "agent"; threadKey: string; job?: PendingTurn; taskId?: string; turnId?: string; turnSeq?: number }
   | { type: "process"; scope: Scope; kind: "terminal" | TaskKind; id: string }
 );
-
-function pendingByThread(items: { threadId: string; status: string }[]) {
-  const counts = new Map<string, number>();
-  for (const item of items) {
-    if (item.status === "pending") counts.set(item.threadId, (counts.get(item.threadId) ?? 0) + 1);
-  }
-  return counts;
-}
 
 // Never request history or enumerate a turn's output. The scheduler knows
 // about queued jobs even before the first turn has been inserted in SQLite.

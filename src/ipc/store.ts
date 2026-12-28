@@ -3,6 +3,7 @@ import manifest from "../../package.json" with { type: "json" };
 import { useSyncExternalStore } from "react";
 import type { Scope, TaskKind } from "../workbench/model";
 import { createTranslator } from "../i18n";
+import { preferredDiffWidth } from "./diffLayout";
 import * as cmd from "./commands";
 import { getLlmConfig, type LlmConfig } from "./llm";
 import { builtinDefault, builtinDefaultEffort, builtinInputIssue, findBuiltinModel, isBuiltinAgent, isBuiltinContextFull, isChatgptModel, limitedChatgptVersion } from "./builtin";
@@ -196,6 +197,7 @@ export interface OllieState {
   diffSelectedFile: string | null;
   diffTurnSeq: number | null;
   diffCountByThread: Record<string, number>;
+  diffStatsByThread: Record<string, { additions: number; deletions: number }>;
   scrollToTurnSeq: number | null;
   arenaLeftThreadId: string | null;
   arenaRightThreadId: string | null;
@@ -244,15 +246,12 @@ function readStoredBool(key: string, fallback: boolean): boolean {
   return fallback;
 }
 
-function readStoredNumber(key: string, fallback: number, min: number, max: number): number {
+function readDiffWidth() {
   try {
-    if (typeof window === "undefined") return fallback;
-    const raw = Number(window.localStorage.getItem(key));
-    if (Number.isFinite(raw)) return Math.max(min, Math.min(max, Math.round(raw)));
+    return preferredDiffWidth(window.localStorage.getItem("ollie:diffDrawerWidth"));
   } catch {
-    // ignore storage restrictions
+    return preferredDiffWidth(null);
   }
-  return fallback;
 }
 
 let state: OllieState = {
@@ -303,10 +302,11 @@ let state: OllieState = {
   editingProjectId: null,
   sidebarCollapsed: readStoredBool("ollie:sidebarCollapsed", false),
   diffDrawerOpen: false,
-  diffDrawerWidth: readStoredNumber("ollie:diffDrawerWidth", 540, 360, 960),
+  diffDrawerWidth: readDiffWidth(),
   diffSelectedFile: null,
   diffTurnSeq: null,
   diffCountByThread: {},
+  diffStatsByThread: {},
   scrollToTurnSeq: null,
   arenaLeftThreadId: null,
   arenaRightThreadId: null,
@@ -688,6 +688,7 @@ function forgetThreads(ids: Set<string>) {
     const messageQueues = { ...prev.messageQueues };
     const loadedTurnThreads = { ...prev.loadedTurnThreads };
     const diffCountByThread = { ...prev.diffCountByThread };
+    const diffStatsByThread = { ...prev.diffStatsByThread };
     const threadComputerScopes = { ...prev.threadComputerScopes };
     for (const id of ids) {
       delete turnsByThread[id];
@@ -695,6 +696,7 @@ function forgetThreads(ids: Set<string>) {
       delete messageQueues[id];
       delete loadedTurnThreads[id];
       delete diffCountByThread[id];
+      delete diffStatsByThread[id];
       delete threadComputerScopes[id];
     }
     const nextActiveId =
@@ -709,7 +711,7 @@ function forgetThreads(ids: Set<string>) {
         ? "chat"
         : prev.activeTab;
     return {
-      ...prev, threads, turnsByThread, preparingThreads, messageQueues, loadedTurnThreads, diffCountByThread,
+      ...prev, threads, turnsByThread, preparingThreads, messageQueues, loadedTurnThreads, diffCountByThread, diffStatsByThread,
       threadComputerScopes,
       activeThreadId: nextActiveId,
       activeTab: nextTab,
@@ -1649,16 +1651,22 @@ export const storeActions = {
     }
   },
 
-  setDiffCount(threadId: string, count: number) {
+  // Hydrate line totals only when a live summary is available. A fresh
+  // count alone cannot certify that the previous line totals still match.
+  setDiffCount(threadId: string, count: number, stats?: { additions: number; deletions: number }) {
     diffRequests.delete(threadId);
-    setState((prev) =>
-      prev.diffCountByThread[threadId] === count
-        ? prev
-        : {
-            ...prev,
-            diffCountByThread: { ...prev.diffCountByThread, [threadId]: count },
-          }
-    );
+    setState((prev) => {
+      const prior = prev.diffStatsByThread[threadId];
+      if (prev.diffCountByThread[threadId] === count && prior?.additions === stats?.additions &&
+          prior?.deletions === stats?.deletions) return prev;
+      const diffStatsByThread = { ...prev.diffStatsByThread };
+      if (stats && count) diffStatsByThread[threadId] = stats;
+      else delete diffStatsByThread[threadId];
+      return {
+        ...prev, diffStatsByThread,
+        diffCountByThread: { ...prev.diffCountByThread, [threadId]: count },
+      };
+    });
   },
 
   selectThread(threadId: string, opts?: { tab?: ActiveTab; turnSeq?: number | null }) {
@@ -1887,28 +1895,17 @@ export const storeActions = {
 
   toggleDiffDrawer(
     open?: boolean,
-    opts?: { turnSeq?: number | null; filePath?: string | null; preferFullOnNarrow?: boolean }
+    opts?: { turnSeq?: number | null; filePath?: string | null }
   ) {
     setState((prev) => {
       const thread = prev.threads.find((th) => th.threadId === prev.activeThreadId);
       if (!thread || thread.projectId === null) return prev;
-      const isNarrow =
-        typeof window !== "undefined" &&
-        (opts?.preferFullOnNarrow ?? true) &&
-        window.innerWidth < 1080;
-      const nextOpen = open !== undefined ? open : !prev.diffDrawerOpen;
-      if (isNarrow && nextOpen) {
-        return {
-          ...prev,
-          activeTab: "diff",
-          diffDrawerOpen: false,
-          diffTurnSeq: opts?.turnSeq !== undefined ? opts.turnSeq : prev.diffTurnSeq,
-          diffSelectedFile: opts?.filePath !== undefined ? opts.filePath : prev.diffSelectedFile,
-        };
-      }
+      // Store the user's intent. App measures the available width and can
+      // restore the drawer after a temporary full-page presentation.
+      const nextOpen = open ?? !(prev.activeTab === "diff" || (prev.activeTab === "chat" && prev.diffDrawerOpen));
       return {
         ...prev,
-        activeTab: nextOpen ? "chat" : prev.activeTab,
+        activeTab: nextOpen || prev.activeTab === "diff" ? "chat" : prev.activeTab,
         diffDrawerOpen: nextOpen,
         diffTurnSeq: opts?.turnSeq !== undefined ? opts.turnSeq : prev.diffTurnSeq,
         diffSelectedFile: opts?.filePath !== undefined ? opts.filePath : prev.diffSelectedFile,
@@ -1917,7 +1914,7 @@ export const storeActions = {
   },
 
   setDiffDrawerWidth(width: number) {
-    const clamped = Math.max(360, Math.min(960, Math.round(width)));
+    const clamped = preferredDiffWidth(width);
     try {
       if (typeof window !== "undefined") {
         window.localStorage.setItem("ollie:diffDrawerWidth", String(clamped));

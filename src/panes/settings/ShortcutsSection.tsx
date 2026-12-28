@@ -176,14 +176,14 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
         id: "chat-approvals",
         title: isZh ? "对话与审批" : "Chat & Approvals",
         description: isZh
-          ? "Fail-Closed 审批决策、轮次导航与文件直达"
-          : "Fail-closed approvals, turn rail navigation, and IDE jumps",
+          ? "仅对已聚焦且目标可见的本地审批卡生效。高风险授权、额外沙箱权限和远端审批请使用卡片按钮。"
+          : "Approval keys require a focused local card with a visible target. Use the buttons for high-risk grants, sandbox requests and SSH.",
         icon: <MessageSquare size={15} />,
         items: [
           {
             id: "approve-once",
             label: isZh ? "允许本次工具调用" : "Allow Tool Call Once",
-            note: isZh ? "存在待审批请求且未聚焦输入框时生效" : "Active when an approval is pending",
+            note: isZh ? "仅限当前审批卡支持的授权范围" : "Only for scopes offered on this card",
             combos: [plainKey("A")],
           },
           {
@@ -223,8 +223,8 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
         id: "diff-review",
         title: isZh ? "变更审查" : "Diff Review",
         description: isZh
-          ? "全屏 Diff 审查时的文件与代码块快捷跳转"
-          : "Fast file and hunk navigation in Full Diff mode",
+          ? "在变更面板中跳转文件与代码块"
+          : "Navigate files and hunks in the Diff panel",
         icon: <FileDiff size={15} />,
         items: [
           {
@@ -235,31 +235,31 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
           {
             id: "diff-next-file",
             label: isZh ? "下一个变更文件" : "Next Changed File",
-            note: isZh ? "全屏 Diff 视图" : "Full Diff view",
+            note: isZh ? "全屏或焦点在变更分栏内" : "Full Diff or focused split panel",
             combos: [plainKey("J")],
           },
           {
             id: "diff-prev-file",
             label: isZh ? "上一个变更文件" : "Previous Changed File",
-            note: isZh ? "全屏 Diff 视图" : "Full Diff view",
+            note: isZh ? "全屏或焦点在变更分栏内" : "Full Diff or focused split panel",
             combos: [plainKey("K")],
           },
           {
             id: "diff-next-hunk",
             label: isZh ? "跳转到下一处改动块 (Hunk)" : "Next Diff Hunk",
-            note: isZh ? "全屏 Diff 视图" : "Full Diff view",
+            note: isZh ? "全屏或焦点在变更分栏内" : "Full Diff or focused split panel",
             combos: [plainKey("N")],
           },
           {
             id: "diff-prev-hunk",
             label: isZh ? "跳转到上一处改动块 (Hunk)" : "Previous Diff Hunk",
-            note: isZh ? "全屏 Diff 视图" : "Full Diff view",
+            note: isZh ? "全屏或焦点在变更分栏内" : "Full Diff or focused split panel",
             combos: [plainKey("P")],
           },
           {
             id: "diff-toggle-reviewed",
             label: isZh ? "切换当前文件已审阅状态" : "Toggle Current File Reviewed",
-            note: isZh ? "全屏 Diff 视图" : "Full Diff view",
+            note: isZh ? "全屏或焦点在变更分栏内" : "Full Diff or focused split panel",
             combos: [plainKey("R")],
           },
         ],

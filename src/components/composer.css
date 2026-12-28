@@ -1049,10 +1049,10 @@
 .compose-check { margin-left: auto; color: var(--accent); }
 
 .composer-config-panel {
-  /* Align to the trigger after three tools. Slide left as the available
+  /* Align to the trigger after two tools. Slide left as the available
      space narrows, then shrink with the toolbar, keeping both edges inside. */
   --panel-width: 504px;
-  left: clamp(0px, 100% - var(--panel-width), 3 * (28px + var(--tool-gap)));
+  left: clamp(0px, 100% - var(--panel-width), 2 * (28px + var(--tool-gap)));
   width: min(var(--panel-width), 100%);
   /* Leave room for the app header and the composer toolbar at minimum window height. */
   max-height: calc(100vh - 120px);
@@ -1100,11 +1100,12 @@
   .composer-config-panel .modal-footer { padding-inline: 14px; }
 }
 @container (max-width: 490px) {
-  .config-pill-model:not(.is-builtin) { display: none; }
+  .config-pill-detail { display: none; }
+  .composer-toolbar { flex-wrap: wrap; }
+  .composer-controls { max-width: 100%; }
 }
 @container (max-width: 460px) {
   .compose-queue-attach span { display: none; }
-  .composer-toolbar { flex-wrap: wrap; }
   .composer-actions { max-width: 100%; flex-wrap: wrap; }
 }
 

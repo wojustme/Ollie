@@ -16,6 +16,7 @@ import {
   Maximize,
   Minimize,
   Paperclip,
+  Plus,
   Pencil,
   Quote,
   ScanSearch,
@@ -858,45 +859,43 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               <span className="compose-queue-attach-hint">{t(attachmentPolicy === "images" ? "ollieImages" : composingBuiltin ? "ollieTextOnly" : "queueAttachHint")}</span>
             ) : (
               <>
-                {canMentionWorkspace && (
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    title={mentionHint ?? t("mentionButtonHint")}
-                    aria-label={t("mentionButtonHint")}
-                    disabled={busy || !!pending}
-                    onClick={triggerMentionInsert}
+                {(canMentionWorkspace || (!ssh && !composingBuiltin) || reviewer) && (
+                  <ComposerPopover
+                    label={t("composeTools")}
+                    panelClass="compose-tools-menu"
+                    buttonClass={`icon-btn${autoReview ? " active" : ""}`}
+                    trigger={autoReview ? <ScanSearch size={16} /> : <Plus size={17} />}
                   >
-                    <AtSign size={15} />
-                  </button>
-                )}
-
-                {!ssh && !composingBuiltin && (
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    title={t("composeFolder")}
-                    aria-label={t("composeFolder")}
-                    disabled={!!pending || pickingFolder}
-                    onClick={() => void handleFolder()}
-                  >
-                    <FolderClosed size={14.5} />
-                  </button>
-                )}
-
-                {reviewer && (
-                  <button
-                    type="button"
-                    className={`icon-btn${autoReview ? " active" : ""}`}
-                    aria-pressed={autoReview}
-                    disabled={busy || !!pending || (!autoReview && !reviewAvailable)}
-                    title={t(reviewAvailable ? "reviewOnceDetail" : "reviewUnavailable", {
-                      agent: reviewerName,
-                    })}
-                    onClick={() => setAutoReview((v) => !v)}
-                  >
-                    <ScanSearch size={15} />
-                  </button>
+                    {(close) => (
+                      <>
+                        {canMentionWorkspace && (
+                          <button type="button" className="compose-menu-item"
+                            title={mentionHint ?? t("mentionButtonHint")}
+                            disabled={busy || !!pending}
+                            onClick={() => { close(); triggerMentionInsert(); }}>
+                            <AtSign size={15} />{t("mentionButtonHint")}
+                          </button>
+                        )}
+                        {!ssh && !composingBuiltin && (
+                          <button type="button" className="compose-menu-item"
+                            disabled={!!pending || pickingFolder}
+                            onClick={() => { close(); void handleFolder(); }}>
+                            <FolderClosed size={15} />{t("composeFolder")}
+                          </button>
+                        )}
+                        {reviewer && (
+                          <button type="button" className="compose-menu-item"
+                            aria-pressed={autoReview}
+                            disabled={busy || !!pending || (!autoReview && !reviewAvailable)}
+                            title={t(reviewAvailable ? "reviewOnceDetail" : "reviewUnavailable", { agent: reviewerName })}
+                            onClick={() => { close(); setAutoReview(v => !v); }}>
+                            <ScanSearch size={15} />{t("reviewOnce")} · {reviewerName}
+                            {autoReview && <Check size={14} className="compose-check" />}
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </ComposerPopover>
                 )}
 
                 {ssh && (

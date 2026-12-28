@@ -12,8 +12,6 @@ import {
   Cpu,
   Wrench,
   Check,
-  CheckCircle2,
-  Circle,
   Square,
   Copy,
   Loader2,
@@ -34,7 +32,6 @@ import {
   Users,
   ShieldAlert,
   HelpCircle,
-  AlertCircle,
   ExternalLink,
   X,
   ZoomIn,
@@ -49,7 +46,6 @@ import {
 import * as cmd from "../ipc/commands";
 import { extractScreenshotPath, getScreenshotFileName } from "../ipc/computer";
 import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
-import { approvalChoices } from "../ipc/approvals";
 import { composerDrafts } from "../ipc/drafts";
 import { builtinModelName, isBuiltinAgent, isBuiltinContextFull, limitedChatgptVersion } from "../ipc/builtin";
 import { ChatgptUsageButton } from "../components/ChatgptUsageButton";
@@ -64,7 +60,6 @@ import {
 import { extractFileRefFromSummary, joinWorkspacePath } from "../utils/filePaths";
 import {
   resolveEffectiveToolCallStatus,
-  summarizeTurnToolCalls,
   toolDisplayName,
 } from "../utils/toolSummary";
 import type {
@@ -80,9 +75,10 @@ import type {
 import { AgentBadge, AgentIcon } from "../components/AgentBadge";
 import { AttachmentList } from "../components/AttachmentList";
 import { MarkdownView, type MarkdownFileClick } from "../components/MarkdownView";
-import { ApprovalCard } from "../components/ApprovalCard";
-import { QuestionCard } from "../components/QuestionCard";
+import { PendingRequests } from "../components/PendingRequests";
 import { TurnList } from "../components/TurnList";
+import { TurnTimeline } from "../components/TurnTimeline";
+import { turnWaitLabel, turnWaitState } from "../utils/turnTimeline";
 import { Composer } from "../components/Composer";
 import { QuickStartCards } from "../components/QuickStartCards";
 import { useProjectAgents } from "../components/useProjectAgents";
@@ -627,11 +623,11 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     const { locale, t } = useI18n();
     const isRunning = turn.status === "running" || turn.status === "pending";
     const planLimit = limitedChatgptVersion(turn, customAgents) !== null;
-    const hasThinking = Boolean(turn.reasoningText) || turn.planItems.length > 0;
-    const showThinking = isRunning && hasThinking && !turn.assistantText;
-    const [reasoningOpen, setReasoningOpen] = useState(showThinking);
-    const userToggledReasoning = useRef(false);
-    const [toolsOpen, setToolsOpen] = useState(false);
+    const waiting = useStoreSelector((s) => turnWaitLabel(
+      turnWaitState(turn, s.pendingApprovals, s.pendingQuestions), locale
+    ));
+    const hasTimeline = !!(turn.reasoningText || turn.planItems.length || turn.toolCalls.length ||
+      turn.footprint?.filesModified.length);
     const [copiedPrompt, setCopiedPrompt] = useState(false);
     const [copiedAnswer, setCopiedAnswer] = useState(false);
     const promptCopyTimer = useRef<number | null>(null);
@@ -673,11 +669,6 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
       });
       return () => cancelAnimationFrame(frame);
     }, [confirmingReview]);
-
-    useEffect(() => {
-      if (userToggledReasoning.current) return;
-      setReasoningOpen(showThinking);
-    }, [showThinking]);
 
     const handleCopyPrompt = useCallback(() => {
       if (!turn.prompt) return;
@@ -823,13 +814,6 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
       ]
     );
 
-    const completedPlans = turn.planItems.filter((p) => p.status === "completed").length;
-    const {
-      runningTools,
-      failedTools,
-      recoveredErrors,
-      activePreviewTool,
-    } = summarizeTurnToolCalls(turn.toolCalls, turn.status, isRunning);
     const compactTokenText = turn.usage
       ? `${formatTokenMetric(turn.usage.inputTokens + turn.usage.outputTokens)} tok`
       : null;
@@ -848,11 +832,6 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
         : turn.status === "cancelled"
           ? t("turnStatusCancelled")
           : t("turnStatusFailed");
-
-    const toolOpsLabel =
-      turn.toolCalls.length === 1
-        ? t("toolOperationsSingle")
-        : t("toolOperationsCount", { count: turn.toolCalls.length });
 
     const turnBlockClass =
       reEditState === "editing"
@@ -961,187 +940,57 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
             </div>
 
             {statusTone !== "completed" && (
-              <span className={`turn-status-pill ${statusTone}`}>
+              <span className={`turn-status-pill ${waiting ? "waiting" : statusTone}`}>
                 <span className="turn-status-dot" aria-hidden="true" />
-                <span>{statusLabel}</span>
+                <span>{waiting ?? statusLabel}</span>
               </span>
             )}
           </div>
 
           <div className="assistant-card-body">
-            {/* Collapsible Thinking & Progress Timeline */}
-            {hasThinking && (
-              <div className="turn-inset-panel thinking-panel">
-                <button
-                  type="button"
-                  className="turn-inset-header"
-                  aria-expanded={reasoningOpen}
-                  onClick={() => {
-                    userToggledReasoning.current = true;
-                    setReasoningOpen((v) => !v);
-                  }}
-                >
-                  <span className="turn-inset-title">
-                    {reasoningOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    <span>{t("thinkingAndProgress")}</span>
-                  </span>
-                  <span className="turn-inset-status">
-                    {isRunning
-                      ? t("thinkingLiveUpdating")
-                      : turn.planItems.length > 0
-                        ? `${completedPlans}/${turn.planItems.length}`
-                        : t("thinkingProcessRecord")}
-                  </span>
-                </button>
-
-                {reasoningOpen && (
-                  <div className="turn-inset-body">
-                    <div className="turn-inset-content">
-                      {turn.reasoningText && (
-                        <div className="thinking-section">
-                          <div className="thinking-notes">{turn.reasoningText}</div>
-                        </div>
-                      )}
-
-                      {turn.planItems.length > 0 && (
-                        <div
-                          className={`thinking-section${turn.reasoningText ? " with-sep" : ""}`}
-                        >
-                          <div className="turn-inset-sublabel-row">
-                            <span className="turn-inset-sublabel">{t("taskPlan")}</span>
-                            {isRunning && (
-                              <span className="turn-inset-count mono">
-                                {completedPlans}/{turn.planItems.length}
-                              </span>
-                            )}
-                          </div>
-                          <div className="thinking-plan-list">
-                            {turn.planItems.map((item) => (
-                              <div
-                                key={item.id}
-                                className={`plan-item${item.status === "completed" ? " completed" : ""}`}
-                              >
-                                {item.status === "completed" ? (
-                                  <CheckCircle2
-                                    size={13.5}
-                                    style={{ color: "var(--status-ok)", flexShrink: 0 }}
-                                  />
-                                ) : item.status === "in_progress" ? (
-                                  <Loader2
-                                    size={13.5}
-                                    className="spin"
-                                    style={{ color: "var(--status-running)", flexShrink: 0 }}
-                                  />
-                                ) : (
-                                  <Circle
-                                    size={13.5}
-                                    style={{ color: "var(--ink-muted)", flexShrink: 0 }}
-                                  />
-                                )}
-                                <span>{item.title}</span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </div>
+            {hasTimeline && (
+              <TurnTimeline
+                key={isRunning ? "live" : turn.postSnapshotRef ?? "finished"}
+                turn={turn}
+                live={isRunning}
+                waiting={waiting}
+                builtin={builtinModel !== null}
+                hasSnapshot={hasSnapshot}
+                renderTool={(call) => (
+                  <ToolCallItem
+                    key={call.callId}
+                    call={call}
+                    builtin={builtinModel !== null}
+                    turnStatus={turn.status}
+                    isTurnRunning={isRunning}
+                    onOpenFile={onOpenFile}
+                  />
                 )}
-              </div>
-            )}
-
-            {/* Collapsible Tool Operations Timeline with Live Rolling Preview */}
-            {turn.toolCalls.length > 0 && (
-              <div className="turn-inset-panel tool-ops-panel">
-                <button
-                  type="button"
-                  className="turn-inset-header"
-                  aria-expanded={toolsOpen}
-                  onClick={() => setToolsOpen((v) => !v)}
-                >
-                  <span className="turn-inset-title">
-                    {toolsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    <span>{toolOpsLabel}</span>
-                    {!toolsOpen && activePreviewTool && (
-                      <span className="tool-ops-live-preview mono">
-                        <span className="tool-ops-preview-name">
-                          {toolDisplayName(activePreviewTool.name, builtinModel !== null, t)}
-                        </span>
-                        {activePreviewTool.inputSummary && (
-                          <span className="tool-ops-preview-arg">
-                            {activePreviewTool.inputSummary}
-                          </span>
-                        )}
-                      </span>
-                    )}
-                  </span>
-                  <span className="tool-ops-header-badges">
-                    {failedTools.length > 0 && (
-                      <span
-                        className={`badge ${recoveredErrors ? "badge-warn" : "badge-danger"}`}
-                        title={recoveredErrors ? t("toolRecoveredErrorsHint") : undefined}
-                      >
-                        <AlertCircle size={11} />
-                        <span>
-                          {recoveredErrors
-                            ? t("toolRecoveredErrorsCount", { count: failedTools.length })
-                            : t("toolErrorsCount", { count: failedTools.length })}
-                        </span>
-                      </span>
-                    )}
-                    {runningTools.length > 0 && (
-                      <span
-                        className="tool-ops-active-badge"
-                        title={runningTools.map((c) => c.name).join(", ")}
-                      >
-                        <span className="tool-ops-active-dot" aria-hidden="true" />
-                        <span>
-                          {t("toolsRunningCount", { count: runningTools.length })}
-                        </span>
-                      </span>
-                    )}
-                  </span>
-                </button>
-
-                {toolsOpen && (
-                  <div className="turn-inset-body">
-                    <div className="tool-ops-list">
-                      {turn.toolCalls.map((call) => (
-                        <ToolCallItem
-                          key={call.callId}
-                          call={call}
-                          builtin={builtinModel !== null}
-                          turnStatus={turn.status}
-                          isTurnRunning={isRunning}
-                          onOpenFile={onOpenFile}
-                        />
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
+              />
             )}
 
             {turn.assistantText && (
               <MarkdownView
                 content={turn.assistantText}
-                streaming={isRunning}
+                streaming={isRunning && !waiting}
                 onOpenFile={onOpenFile}
               />
             )}
 
             {isRunning && (
               <div className={turn.assistantText ? "turn-meta-bar is-live" : "turn-working-indicator"}>
-                <span className={turn.assistantText ? "turn-working-inline" : "turn-working-label"} role="status">
-                  <span className="working-dots" aria-hidden="true">
-                    <span />
-                    <span />
-                    <span />
-                  </span>
+                <span className={`${turn.assistantText ? "turn-working-inline" : "turn-working-label"}${waiting ? " is-waiting" : ""}`} role="status">
+                  {!waiting && (
+                    <span className="working-dots" aria-hidden="true">
+                      <span />
+                      <span />
+                      <span />
+                    </span>
+                  )}
                   <span>
-                    {reviewSeq != null
+                    {waiting ?? (reviewSeq != null
                       ? t("reviewing", { agent: agentMeta.name, seq: reviewSeq })
-                      : t(turn.assistantText ? "runningLabel" : "workingOnTask")}
+                      : t(turn.assistantText ? "runningLabel" : "workingOnTask"))}
                   </span>
                 </span>
                 <div className="turn-meta-stats turn-live-stats">
@@ -1447,7 +1296,6 @@ export const ConversationPane: React.FC = () => {
     [activeThreadId]
   );
 
-  const modalOpen = useStoreSelector((s) => s.activeModal !== null);
   const preferredIde = useStoreSelector((s) => s.settings.preferredIde);
   const [atBottom, setAtBottom] = useState(true);
   const [scrollBottomSignal, setScrollBottomSignal] = useState(0);
@@ -1517,43 +1365,6 @@ export const ConversationPane: React.FC = () => {
     };
   }, [thread, project, workspaceRoot, preferredIde]);
 
-  // Inline Fail-Closed keyboard shortcuts when viewing Chat with a pending local approval
-  useEffect(() => {
-    if (modalOpen || threadApprovals.length === 0 || project?.ssh) return;
-    const current = threadApprovals[0];
-    if (!current) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      const target = ev.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
-      const { profile, canAllow, canAllowTurn, canRemember } = approvalChoices(current);
-      if (profile && ev.key !== "d") return;
-      if (ev.key === "A" && ev.shiftKey && canRemember) {
-        ev.preventDefault();
-        void storeActions.resolveApproval(current.approvalId, "allow_always");
-      } else if (ev.key === "t" && !ev.shiftKey && canAllowTurn) {
-        ev.preventDefault();
-        void storeActions.resolveApproval(current.approvalId, "allow_turn");
-      } else if (ev.key === "a" && !ev.shiftKey && canAllow) {
-        ev.preventDefault();
-        void storeActions.resolveApproval(current.approvalId, "allow");
-      } else if (ev.key === "d") {
-        ev.preventDefault();
-        void storeActions.resolveApproval(current.approvalId, "deny");
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalOpen, threadApprovals, project?.ssh]);
-
   const activeDraft = useMemo(
     () => (activeThreadId ? composerDrafts.forThread(activeThreadId) : null),
     [activeThreadId]
@@ -1578,14 +1389,7 @@ export const ConversationPane: React.FC = () => {
   const historyFooter = useMemo(
     () =>
       threadApprovals.length > 0 || threadQuestions.length > 0 ? (
-        <>
-          {threadApprovals.map((appr, idx) => (
-            <ApprovalCard key={appr.approvalId} approval={appr} focused={idx === 0} />
-          ))}
-          {threadQuestions.map((ques) => (
-            <QuestionCard key={ques.questionId} question={ques} />
-          ))}
-        </>
+        <PendingRequests approvals={threadApprovals} questions={threadQuestions} />
       ) : undefined,
     [threadApprovals, threadQuestions]
   );
@@ -1839,9 +1643,10 @@ export const ConversationPane: React.FC = () => {
               <HelpCircle size={14} />
             )}
             <span>
-              {threadApprovals.length > 0
-                ? t("pendingApprovalBanner", { count: threadApprovals.length })
-                : t("pendingQuestionBanner", { count: threadQuestions.length })}
+              {[
+                threadApprovals.length && t("pendingApprovalBanner", { count: threadApprovals.length }),
+                threadQuestions.length && t("pendingQuestionBanner", { count: threadQuestions.length }),
+              ].filter(Boolean).join(" · ")}
             </span>
           </div>
           <button

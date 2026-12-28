@@ -10,6 +10,7 @@ import { storeActions } from "../ipc/store";
 import type { TurnRecord } from "../ipc/types";
 
 const VIRTUAL_RAIL_THRESHOLD = 80;
+const TICK_HEIGHT = 24;
 const POPOVER_LEAVE_DELAY_MS = 90;
 const POPOVER_EDGE_PADDING_PX = 12;
 const VISIBLE_TURN_TOP_THRESHOLD_PX = 36;
@@ -507,6 +508,7 @@ export function TurnList({
         key={seq}
         type="button"
         className={cls}
+        style={{ height: TICK_HEIGHT }}
         data-turn-tick={seq}
         aria-label={formatTurnNavCounter(seq, count, locale)}
         aria-current={isActive ? "true" : undefined}
@@ -573,7 +575,7 @@ export function TurnList({
               ref={railVirtuoso}
               className="turn-tick-rail-virtual"
               totalCount={count}
-              fixedItemHeight={16}
+              fixedItemHeight={TICK_HEIGHT}
               initialTopMostItemIndex={initial}
               followOutput="auto"
               onScroll={updatePopoverPosition}
@@ -628,7 +630,7 @@ export function TurnList({
         </div>
       )}
 
-      {navigate && !atBottom && (
+      {navigate && !atBottom && !footer && (
         <button
           type="button"
           className="jump-bottom-btn"

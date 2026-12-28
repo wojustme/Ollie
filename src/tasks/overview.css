@@ -5,6 +5,7 @@
 }
 .overview-toolbar label {
   flex: 1;
+  min-width: 0;
   padding: 7px 10px;
   color: var(--ink-muted);
   background: var(--bg-elevated);
@@ -44,7 +45,7 @@
   background: var(--accent-soft);
   border-radius: 6px;
   padding: 1px 6px;
-  font-size: 11px;
+  font-size: 12px;
 }
 .overview-row[data-attention="true"] .overview-name span {
   background: var(--status-warn-bg);

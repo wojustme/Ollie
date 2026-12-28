@@ -11,8 +11,9 @@ import {
   Folder,
   FolderOpen,
   Coffee,
-  Sun,
-  Moon,
+  Palette,
+  Languages,
+  Ellipsis,
   ChevronDown,
   Check,
   PanelLeftOpen,
@@ -26,9 +27,82 @@ import {
   storeActions,
   useStoreSelector,
 } from "../ipc/store";
-import type { KeepAwakeMode } from "../ipc/types";
 
 const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
+
+function DisplayPreferences() {
+  const { t, locale } = useI18n();
+  const theme = useStoreSelector(s => s.settings.theme);
+  const awake = useStoreSelector(s => s.settings.keepAwakeMode);
+  const active = useStoreSelector(s => s.keepAwakeActive);
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (ev: Event) => {
+      if (!root.current?.contains(ev.target as Node)) setOpen(false);
+    };
+    const closeEscape = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      setOpen(false);
+      trigger.current?.focus();
+    };
+    root.current?.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus();
+    document.addEventListener("pointerdown", closeOutside, true);
+    document.addEventListener("focusin", closeOutside);
+    document.addEventListener("keydown", closeEscape);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside, true);
+      document.removeEventListener("focusin", closeOutside);
+      document.removeEventListener("keydown", closeEscape);
+    };
+  }, [open]);
+
+  return (
+    <div ref={root} className="dropdown-wrap">
+      <button type="button" className="icon-btn header-more" ref={trigger}
+        aria-label={t("moreActions")} title={t("moreActions")} aria-haspopup="dialog" aria-expanded={open}
+        onClick={() => setOpen(v => !v)}>
+        <Ellipsis size={18} />
+      </button>
+      {open && (
+        <div className="dropdown-menu header-preferences" role="dialog" aria-label={t("moreActions")}>
+          <div className="preference-label"><Palette size={14} />{t("theme")}</div>
+          <div role="group" aria-label={t("theme")}>
+            {(["light", "dark", "system"] as const).map(value => (
+              <button type="button" key={value} aria-pressed={theme === value}
+                onClick={() => void storeActions.updateSettings({ theme: value })}>
+                {t(value === "system" ? "themeSystem" : value === "light" ? "themeLight" : "themeDark")}
+              </button>
+            ))}
+          </div>
+          <div className="preference-label"><Languages size={14} />{t("language")}</div>
+          <div role="group" aria-label={t("language")}>
+            {(["zh-CN", "en-US"] as const).map(value => (
+              <button type="button" key={value} aria-pressed={locale === value}
+                onClick={() => void storeActions.updateSettings({ locale: value })}>
+                {value === "zh-CN" ? "简体中文" : "English"}
+              </button>
+            ))}
+          </div>
+          <div className="preference-label"><Coffee size={14} />{t("keepAwake")}
+            {active && <span className="badge badge-ok">{locale === "zh-CN" ? "生效中" : "Active"}</span>}
+          </div>
+          <div role="group" aria-label={t("keepAwake")}>
+            {(["auto", "on", "off"] as const).map(value => (
+              <button type="button" key={value} aria-pressed={awake === value}
+                onClick={() => void storeActions.setKeepAwake(value)}>
+                {t(value === "auto" ? "keepAwakeAuto" : value === "on" ? "keepAwakeOn" : "keepAwakeOff")}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export const Header: React.FC = () => {
   const { t, locale } = useI18n();
@@ -45,7 +119,6 @@ export const Header: React.FC = () => {
   );
   const availableIdes = useStoreSelector((s) => s.availableIdes);
   const settings = useStoreSelector((s) => s.settings);
-  const keepAwakeActive = useStoreSelector((s) => s.keepAwakeActive);
 
   const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
   const activeDraft = thread ? null : draftThread;
@@ -120,30 +193,6 @@ export const Header: React.FC = () => {
       );
     }
   };
-
-  const cycleKeepAwake = () => {
-    const order: KeepAwakeMode[] = ["auto", "on", "off"];
-    const next = order[(order.indexOf(settings.keepAwakeMode) + 1) % order.length]!;
-    void storeActions.setKeepAwake(next);
-  };
-
-  const toggleTheme = () => {
-    const isDark = document.documentElement.dataset.theme === "dark";
-    void storeActions.updateSettings({ theme: isDark ? "light" : "dark" });
-  };
-
-  const toggleLocale = () => {
-    void storeActions.updateSettings({
-      locale: locale === "zh-CN" ? "en-US" : "zh-CN",
-    });
-  };
-
-  const keepAwakeLabel =
-    settings.keepAwakeMode === "on"
-      ? t("keepAwakeOn")
-      : settings.keepAwakeMode === "off"
-        ? t("keepAwakeOff")
-        : t("keepAwakeAuto");
 
   const settingsSectionLabel = {
     general: null,
@@ -346,7 +395,7 @@ export const Header: React.FC = () => {
                   type="button"
                   className={`btn btn-sm btn-split-caret${ideMenuOpen ? " open" : ""}`}
                   onClick={() => setIdeMenuOpen((v) => !v)}
-                  aria-label="Choose IDE"
+                  aria-label={locale === "zh-CN" ? "选择 IDE" : "Choose IDE"}
                   aria-expanded={ideMenuOpen}
                 >
                   <ChevronDown size={12} />
@@ -412,42 +461,7 @@ export const Header: React.FC = () => {
           </>
         )}
 
-        {/* Keep Awake Tri-State Toggle */}
-        <button
-          type="button"
-          className={`btn btn-sm${keepAwakeActive ? "" : " btn-ghost"}`}
-          style={
-            keepAwakeActive
-              ? { borderColor: "var(--accent-border)", color: "var(--accent)" }
-              : undefined
-          }
-          title={`${t("keepAwake")}: ${keepAwakeLabel}`}
-          onClick={cycleKeepAwake}
-        >
-          <Coffee size={13} />
-          <span className="keep-awake-label">{keepAwakeLabel}</span>
-        </button>
-
-        {/* Theme Toggle */}
-        <button
-          type="button"
-          className="icon-btn"
-          title={t("theme")}
-          onClick={toggleTheme}
-        >
-          {settings.theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-        </button>
-
-        {/* Language Toggle */}
-        <button
-          type="button"
-          className="btn btn-ghost btn-sm"
-          style={{ fontWeight: 700, padding: "4px 7px" }}
-          onClick={toggleLocale}
-          title={t("language")}
-        >
-          {locale === "zh-CN" ? "EN" : "中"}
-        </button>
+        <DisplayPreferences />
       </div>
     </header>
   );
