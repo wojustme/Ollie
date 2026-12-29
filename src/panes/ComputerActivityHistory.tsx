@@ -83,7 +83,7 @@ export function ComputerActivityHistory() {
                 <span title={item.title}>{item.title}</span>
                 <span className="mono">#{item.turnSeq} · {item.agentId}</span>
                 <time dateTime={item.startedAt}>{new Date(item.startedAt).toLocaleString(locale)}</time>
-                <span className={status === "failed" || status === "denied" ? "badge badge-danger" : "badge badge-neutral"}>
+                <span className={status === "failed" ? "badge badge-danger" : "badge badge-neutral"}>
                   {t(labels[status])}
                 </span>
               </button>

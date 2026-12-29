@@ -3422,6 +3422,27 @@ test("re-edit draft lifecycle and in-place turn truncation discard subsequent co
   }
 });
 
+test("approval denials are counted separately from tool failures in every turn state", () => {
+  const denied = { callId: "denied", status: "denied" };
+  const failed = { callId: "failed", status: "failed" };
+  for (const status of ["running", "completed", "failed", "cancelled"]) {
+    const live = status === "running";
+    const only = summarizeTurnToolCalls([denied], status, live);
+    assert.deepEqual(only.failedTools, []);
+    assert.deepEqual(only.deniedTools, [denied]);
+    assert.equal(only.recoveredErrors, false);
+
+    const calls = [denied, failed, { callId: "denied-again", status: "denied" }];
+    const mixed = summarizeTurnToolCalls(calls, status, live);
+    assert.deepEqual(mixed.failedTools, [failed]);
+    assert.deepEqual(mixed.deniedTools, [denied, calls[2]]);
+    assert.equal(mixed.recoveredErrors, status === "completed");
+    if (status === "failed") assert.equal(mixed.activePreviewTool, failed);
+  }
+  assert.equal(createTranslator("zh-CN")("toolDeniedCount", { count: 2 }), "2 项已拒绝");
+  assert.equal(createTranslator("en-US")("toolDeniedCount", { count: 2 }), "2 denied");
+});
+
 test("summarizeTurnToolCalls hides stale running tools and softens recovered errors on completed turns", () => {
   const tEn = createTranslator("en-US");
   const tZh = createTranslator("zh-CN");
@@ -3465,6 +3486,7 @@ test("summarizeTurnToolCalls hides stale running tools and softens recovered err
   // and collapsed preview shows the final completed tool rather than the stale running call.
   const completedSummary = summarizeTurnToolCalls(calls, "completed", false);
   assert.equal(completedSummary.runningTools.length, 0);
+  assert.equal(completedSummary.deniedTools.length, 0);
   assert.equal(completedSummary.failedTools.length, 1);
   assert.equal(completedSummary.recoveredErrors, true);
   assert.equal(completedSummary.activePreviewTool?.callId, "c3");

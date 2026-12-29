@@ -402,7 +402,7 @@ const ToolCallItem: React.FC<{
     turnStatus,
     isTurnRunning
   );
-  const isProblem = effectiveStatus === "failed" || effectiveStatus === "denied";
+  const isProblem = effectiveStatus === "failed";
   const [open, setOpen] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const activity = call.name === "subAgentActivity";
@@ -425,7 +425,7 @@ const ToolCallItem: React.FC<{
     completed: ["badge-neutral", t("turnStatusCompleted")],
     running: ["badge-running", t("turnStatusRunning")],
     failed: ["badge-danger", t("turnStatusFailed")],
-    denied: ["badge-danger", t("toolDenied")],
+    denied: ["badge-neutral", t("toolDenied")],
     cancelled: ["badge-neutral", t("turnStatusCancelled")],
   }[effectiveStatus];
 

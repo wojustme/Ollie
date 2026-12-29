@@ -51,7 +51,7 @@ export function TurnTimeline({ turn, live, waiting, builtin, hasSnapshot, render
   const { planItems, toolCalls, reasoningText, footprint } = turn;
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const [showAll, setShowAll] = useState(false);
-  const { runningTools, failedTools, recoveredErrors, activePreviewTool } = useMemo(
+  const { runningTools, failedTools, deniedTools, recoveredErrors, activePreviewTool } = useMemo(
     () => summarizeTurnToolCalls(toolCalls, turn.status, live),
     [toolCalls, turn.status, live]
   );
@@ -84,6 +84,7 @@ export function TurnTimeline({ turn, live, waiting, builtin, hasSnapshot, render
           <span>{t("filesChanged", { count: summary.count })} <Delta add={summary.additions} del={summary.deletions} /></span>
         )}
         {!summary && edits.length > 0 && <span>{zh ? "编辑记录" : "Edit records"} {edits.length}</span>}
+        {deniedTools.length > 0 && <span>{t("toolDeniedCount", { count: deniedTools.length })}</span>}
         {failedTools.length > 0 && (
           <span className={recoveredErrors ? "timeline-warn" : "timeline-error"}
             title={recoveredErrors ? t("toolRecoveredErrorsHint") : undefined}>

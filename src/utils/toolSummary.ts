@@ -33,6 +33,7 @@ export type DisplayToolCallStatus = ToolCallStatus | "cancelled";
 export interface TurnToolSummary {
   runningTools: ToolCallRecord[];
   failedTools: ToolCallRecord[];
+  deniedTools: ToolCallRecord[];
   recoveredErrors: boolean;
   activePreviewTool: ToolCallRecord | null;
 }
@@ -66,12 +67,14 @@ export function summarizeTurnToolCalls(
   turnStatus: TurnStatus,
   isTurnRunning: boolean
 ): TurnToolSummary {
-  const runningTools = isTurnRunning
-    ? toolCalls.filter((c) => c.status === "running")
-    : [];
-  const failedTools = toolCalls.filter(
-    (c) => c.status === "failed" || c.status === "denied"
-  );
+  const runningTools: ToolCallRecord[] = [];
+  const failedTools: ToolCallRecord[] = [];
+  const deniedTools: ToolCallRecord[] = [];
+  for (const call of toolCalls) {
+    if (call.status === "failed") failedTools.push(call);
+    else if (call.status === "denied") deniedTools.push(call);
+    else if (isTurnRunning && call.status === "running") runningTools.push(call);
+  }
   const recoveredErrors =
     !isTurnRunning && turnStatus === "completed" && failedTools.length > 0;
 
@@ -85,6 +88,7 @@ export function summarizeTurnToolCalls(
   return {
     runningTools,
     failedTools,
+    deniedTools,
     recoveredErrors,
     activePreviewTool,
   };

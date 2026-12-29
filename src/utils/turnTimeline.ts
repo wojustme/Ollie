@@ -23,8 +23,7 @@ export function turnWaitLabel(state: ReturnType<typeof turnWaitState>, locale: s
   }
 }
 
-// Bound mounted tool rows while streaming. Keep every active call and the
-// most recent failure visible even if newer parallel operations finished.
+// Keep active calls and the latest example of each outcome counted in the header.
 export function timelineToolRows(
   calls: ToolCallRecord[],
   live: boolean,
@@ -32,15 +31,16 @@ export function timelineToolRows(
   limit = 5
 ) {
   if (showAll || calls.length <= limit) return calls;
-  let lastProblem = -1;
+  let lastFailure = -1;
+  let lastDenial = -1;
   for (let i = calls.length - 1; i >= 0; i--) {
-    if (calls[i]?.status === "failed" || calls[i]?.status === "denied") {
-      lastProblem = i;
-      break;
-    }
+    const status = calls[i]?.status;
+    if (status === "failed" && lastFailure < 0) lastFailure = i;
+    if (status === "denied" && lastDenial < 0) lastDenial = i;
+    if (lastFailure >= 0 && lastDenial >= 0) break;
   }
   return calls.filter((call, i) =>
-    i >= calls.length - limit || i === lastProblem || (live && call.status === "running")
+    i >= calls.length - limit || i === lastFailure || i === lastDenial || (live && call.status === "running")
   );
 }
 

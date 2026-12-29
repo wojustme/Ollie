@@ -16,12 +16,12 @@ test("waiting indicators belong only to the active turn and distinguish both kin
   assert.equal(turnWaitLabel(null, "en-US"), null);
 });
 
-test("compact timeline preserves parallel calls, last problem and recent history in order", () => {
+test("compact timeline preserves parallel calls, latest failure and denial, and recent history in order", () => {
   const calls = ["running", "failed", "running", "denied", "completed", "completed", "completed"]
     .map((status, i) => ({ status, callId: i }));
   const ids = (live) => timelineToolRows(calls, live, false, 2).map(call => call.callId);
-  assert.deepEqual(ids(true), [0, 2, 3, 5, 6]);
-  assert.deepEqual(ids(false), [3, 5, 6]);
+  assert.deepEqual(ids(true), [0, 1, 2, 3, 5, 6]);
+  assert.deepEqual(ids(false), [1, 3, 5, 6]);
   assert.equal(timelineToolRows(calls, false, true), calls);
   assert.deepEqual(timelineToolRows([], true, false), []);
 });
