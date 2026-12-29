@@ -195,3 +195,42 @@ pub async fn land_worktree(
         .await
         .map_err(err_to_string)
 }
+
+#[tauri::command]
+pub async fn list_project_branches(
+    engine: State<'_, Arc<OllieEngine>>,
+    project_id: String,
+) -> Result<ollie_workspace::GitBranchesInfo, String> {
+    engine
+        .list_project_branches(&project_id)
+        .await
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn push_project_branch(
+    engine: State<'_, Arc<OllieEngine>>,
+    project_id: String,
+    branch: String,
+    remote: Option<String>,
+) -> Result<ollie_workspace::GitPushResult, String> {
+    engine
+        .push_project_branch(&project_id, &branch, remote.as_deref())
+        .await
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn create_pull_request(
+    engine: State<'_, Arc<OllieEngine>>,
+    project_id: String,
+    head_branch: String,
+    base_branch: String,
+    title: String,
+    body: String,
+) -> Result<ollie_workspace::PullRequestResult, String> {
+    engine
+        .create_pull_request(&project_id, &head_branch, &base_branch, &title, &body)
+        .await
+        .map_err(err_to_string)
+}

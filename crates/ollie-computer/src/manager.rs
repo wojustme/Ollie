@@ -1352,7 +1352,7 @@ impl ComputerManager {
     /// error (safety block, takeover, cancellation, out-of-bounds) while returning every completed
     /// step summary plus the failing step error.
     pub async fn execute_batch(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         scope: &ComputerScope,
         opts: BatchOptions,
@@ -1411,186 +1411,206 @@ impl ComputerManager {
                 window_title: Option<String>,
             }
 
-            let step_outcome: ComputerResult<StepOutcome> =
-                match step {
-                    BatchStep::FocusWindow { window_id, app } => self
-                        .focus_window(session_id, scope, window_id, app.as_deref())
-                        .map(|w| StepOutcome {
-                            summary: format!(
-                                "Focused {} \"{}\" (w{})",
-                                w.app_name, w.title, w.window_id
-                            ),
-                            window_id: Some(w.window_id),
-                            app_name: Some(w.app_name),
-                            window_title: Some(w.title),
-                        }),
-                    BatchStep::Click {
-                        x,
-                        y,
-                        element_ref,
-                        window_id,
-                        button,
-                        clicks,
-                        modifiers,
-                    } => self
-                        .click(
-                            session_id,
-                            scope,
-                            ClickOptions {
-                                x,
-                                y,
-                                element_ref,
-                                window_id,
-                                button,
-                                clicks,
-                                modifiers,
-                            },
-                        )
-                        .map(|r| {
-                            let mode = if r.used_ax_action { " [ax]" } else { "" };
-                            StepOutcome {
-                                summary: format!("Clicked ({}, {}){mode}", r.logical_x, r.logical_y),
-                                window_id: r.target_window_id,
-                                app_name: r.target_app,
-                                window_title: r.target_window_title,
-                            }
-                        }),
-                    BatchStep::MoveDrag {
-                        mode,
-                        from_x,
-                        from_y,
-                        x,
-                        y,
-                        button,
-                        steps,
-                        step_interval_ms,
-                    } => self
-                        .move_drag(
-                            session_id,
-                            scope,
-                            MoveDragOptions {
-                                action: mode,
-                                from_x,
-                                from_y,
-                                x,
-                                y,
-                                button,
-                                steps,
-                                step_interval_ms,
-                            },
-                            cancel,
-                        )
-                        .map(|r| {
-                            let verb = match mode {
-                                MoveDragAction::Move => "Moved",
-                                MoveDragAction::Drag => "Dragged",
-                            };
-                            StepOutcome {
-                                summary: format!("{verb} to ({}, {})", r.logical_x, r.logical_y),
-                                window_id: r.target_window_id,
-                                app_name: r.target_app,
-                                window_title: r.target_window_title,
-                            }
-                        }),
-                    BatchStep::Scroll {
-                        direction,
-                        amount,
-                        x,
-                        y,
-                        element_ref,
-                    } => self
-                        .scroll(
-                            session_id,
-                            scope,
-                            ScrollOptions {
-                                direction,
-                                amount,
-                                x,
-                                y,
-                                element_ref,
-                            },
-                        )
-                        .map(|r| StepOutcome {
-                            summary: format!(
-                                "Scrolled {:?} x{} at ({}, {})",
-                                direction, amount, r.logical_x, r.logical_y
-                            ),
-                            window_id: r.target_window_id,
-                            app_name: r.target_app,
-                            window_title: r.target_window_title,
-                        }),
-                    BatchStep::TypeText {
-                        text,
-                        x,
-                        y,
-                        element_ref,
-                        clear,
-                        submit,
-                    } => self
-                        .type_text(
-                            session_id,
-                            scope,
-                            TypeTextOptions {
-                                text,
-                                x,
-                                y,
-                                element_ref,
-                                clear,
-                                submit,
-                            },
-                        )
-                        .map(|r| {
-                            let mode = if r.used_ax_action { " [ax]" } else { "" };
-                            StepOutcome {
+            let step_outcome: ComputerResult<StepOutcome> = match step {
+                BatchStep::Wait {
+                    duration_ms,
+                    window_title,
+                    timeout_ms,
+                } => self
+                    .wait(
+                        scope,
+                        WaitOptions {
+                            duration_ms,
+                            window_title,
+                            timeout_ms,
+                        },
+                        cancel,
+                    )
+                    .await
+                    .map(|r| {
+                        let summary = if let Some(ref w) = r.matched_window {
+                            format!(
+                                "Matched window \"{}\" after {}ms",
+                                w.title, r.elapsed_ms
+                            )
+                        } else {
+                            format!("Waited {}ms", r.elapsed_ms)
+                        };
+                        StepOutcome {
+                            summary,
+                            window_id: r.matched_window.as_ref().map(|w| w.window_id),
+                            app_name: r.matched_window.as_ref().map(|w| w.app_name.clone()),
+                            window_title: r.matched_window.as_ref().map(|w| w.title.clone()),
+                        }
+                    }),
+                blocking_step => {
+                    let mgr = Arc::clone(self);
+                    let sid = session_id.to_string();
+                    let sc = scope.clone();
+                    let cancel_owned = cancel.cloned();
+                    tokio::task::spawn_blocking(move || match blocking_step {
+                        BatchStep::FocusWindow { window_id, app } => mgr
+                            .focus_window(&sid, &sc, window_id, app.as_deref())
+                            .map(|w| StepOutcome {
                                 summary: format!(
-                                    "Typed {} chars (cleared={}, submitted={}){mode}",
-                                    r.char_count, r.cleared, r.submitted
+                                    "Focused {} \"{}\" (w{})",
+                                    w.app_name, w.title, w.window_id
+                                ),
+                                window_id: Some(w.window_id),
+                                app_name: Some(w.app_name),
+                                window_title: Some(w.title),
+                            }),
+                        BatchStep::Click {
+                            x,
+                            y,
+                            element_ref,
+                            window_id,
+                            button,
+                            clicks,
+                            modifiers,
+                        } => mgr
+                            .click(
+                                &sid,
+                                &sc,
+                                ClickOptions {
+                                    x,
+                                    y,
+                                    element_ref,
+                                    window_id,
+                                    button,
+                                    clicks,
+                                    modifiers,
+                                },
+                            )
+                            .map(|r| {
+                                let mode = if r.used_ax_action { " [ax]" } else { "" };
+                                StepOutcome {
+                                    summary: format!(
+                                        "Clicked ({}, {}){mode}",
+                                        r.logical_x, r.logical_y
+                                    ),
+                                    window_id: r.target_window_id,
+                                    app_name: r.target_app,
+                                    window_title: r.target_window_title,
+                                }
+                            }),
+                        BatchStep::MoveDrag {
+                            mode,
+                            from_x,
+                            from_y,
+                            x,
+                            y,
+                            button,
+                            steps,
+                            step_interval_ms,
+                        } => mgr
+                            .move_drag(
+                                &sid,
+                                &sc,
+                                MoveDragOptions {
+                                    action: mode,
+                                    from_x,
+                                    from_y,
+                                    x,
+                                    y,
+                                    button,
+                                    steps,
+                                    step_interval_ms,
+                                },
+                                cancel_owned.as_ref(),
+                            )
+                            .map(|r| {
+                                let verb = match mode {
+                                    MoveDragAction::Move => "Moved",
+                                    MoveDragAction::Drag => "Dragged",
+                                };
+                                StepOutcome {
+                                    summary: format!(
+                                        "{verb} to ({}, {})",
+                                        r.logical_x, r.logical_y
+                                    ),
+                                    window_id: r.target_window_id,
+                                    app_name: r.target_app,
+                                    window_title: r.target_window_title,
+                                }
+                            }),
+                        BatchStep::Scroll {
+                            direction,
+                            amount,
+                            x,
+                            y,
+                            element_ref,
+                        } => mgr
+                            .scroll(
+                                &sid,
+                                &sc,
+                                ScrollOptions {
+                                    direction,
+                                    amount,
+                                    x,
+                                    y,
+                                    element_ref,
+                                },
+                            )
+                            .map(|r| StepOutcome {
+                                summary: format!(
+                                    "Scrolled {:?} x{} at ({}, {})",
+                                    direction, amount, r.logical_x, r.logical_y
                                 ),
                                 window_id: r.target_window_id,
                                 app_name: r.target_app,
                                 window_title: r.target_window_title,
-                            }
-                        }),
-                    BatchStep::PressKey { key, repeat } => self
-                        .press_key(session_id, scope, &key, repeat)
-                        .map(|r| StepOutcome {
-                            summary: format!("Pressed {} (x{})", r.key, r.repeat),
-                            window_id: r.target_window_id,
-                            app_name: r.target_app,
-                            window_title: r.target_window_title,
-                        }),
-                    BatchStep::Wait {
-                        duration_ms,
-                        window_title,
-                        timeout_ms,
-                    } => self
-                        .wait(
-                            scope,
-                            WaitOptions {
-                                duration_ms,
-                                window_title,
-                                timeout_ms,
-                            },
-                            cancel,
-                        )
-                        .await
-                        .map(|r| {
-                            let summary = if let Some(ref w) = r.matched_window {
-                                format!(
-                                    "Matched window \"{}\" after {}ms",
-                                    w.title, r.elapsed_ms
-                                )
-                            } else {
-                                format!("Waited {}ms", r.elapsed_ms)
-                            };
-                            StepOutcome {
-                                summary,
-                                window_id: r.matched_window.as_ref().map(|w| w.window_id),
-                                app_name: r.matched_window.as_ref().map(|w| w.app_name.clone()),
-                                window_title: r.matched_window.as_ref().map(|w| w.title.clone()),
-                            }
-                        }),
-                };
+                            }),
+                        BatchStep::TypeText {
+                            text,
+                            x,
+                            y,
+                            element_ref,
+                            clear,
+                            submit,
+                        } => mgr
+                            .type_text(
+                                &sid,
+                                &sc,
+                                TypeTextOptions {
+                                    text,
+                                    x,
+                                    y,
+                                    element_ref,
+                                    clear,
+                                    submit,
+                                },
+                            )
+                            .map(|r| {
+                                let mode = if r.used_ax_action { " [ax]" } else { "" };
+                                StepOutcome {
+                                    summary: format!(
+                                        "Typed {} chars (cleared={}, submitted={}){mode}",
+                                        r.char_count, r.cleared, r.submitted
+                                    ),
+                                    window_id: r.target_window_id,
+                                    app_name: r.target_app,
+                                    window_title: r.target_window_title,
+                                }
+                            }),
+                        BatchStep::PressKey { key, repeat } => mgr
+                            .press_key(&sid, &sc, &key, repeat)
+                            .map(|r| StepOutcome {
+                                summary: format!("Pressed {} (x{})", r.key, r.repeat),
+                                window_id: r.target_window_id,
+                                app_name: r.target_app,
+                                window_title: r.target_window_title,
+                            }),
+                        BatchStep::Wait { .. } => unreachable!("handled in async arm"),
+                    })
+                    .await
+                    .map_err(|err| {
+                        ComputerError::InputFailed(format!(
+                            "computer_batch worker panicked or was cancelled: {err}"
+                        ))
+                    })?
+                }
+            };
 
             match step_outcome {
                 Ok(out) => {
@@ -3202,6 +3222,7 @@ mod tests {
             win(10, 100, "Safari", "com.apple.Safari", "Docs", 0, 0, 900, 700, true),
             win(20, 200, "1Password", "com.1password.1password", "Vault", 900, 0, 500, 700, false),
         ]);
+        let mgr = Arc::new(mgr);
         backend.set_ax_tree(10, sample_ax_nodes());
         backend.state.lock().ax_click_succeeds = true;
         backend.state.lock().ax_set_value_succeeds = true;

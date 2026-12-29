@@ -1,6 +1,9 @@
 //! Shared, bounded, descriptor-relative access to local checkout files.
 mod text;
-pub use text::{read_lines_filtered, search_text_filtered, SearchHit, TextSearch, MAX_QUERY_BYTES};
+pub use text::{
+    read_lines_filtered, search_text_filtered, search_text_options, SearchHit, TextSearch,
+    MAX_QUERY_BYTES,
+};
 
 use serde::Serialize;
 use std::{
@@ -11,6 +14,7 @@ use std::{
 };
 
 const MAX_PREVIEW: usize = 256 * 1024;
+const MAX_WORKBENCH_WRITE: usize = 1024 * 1024;
 const MAX_ENTRIES: usize = 2_000;
 const MAX_DIRECTORIES: usize = 2_000;
 const MAX_SEARCH: usize = 30_000;
@@ -366,6 +370,44 @@ fn walk_filtered(
 
 pub fn preview(root: &Path, path: &str) -> io::Result<Preview> {
     preview_file(local::open_path(root, path, false)?)
+}
+
+/// Safely overwrite an existing UTF-8 text file inside `root` after pinning its parent directory
+/// and rejecting symlinks, special files, NUL bytes, and payloads over 1 MiB.
+pub fn write_text_file(root: &Path, path: &str, content: &str) -> io::Result<u64> {
+    use std::io::Write;
+    check_path(path, false)?;
+    if content.len() > MAX_WORKBENCH_WRITE || content.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "File content exceeds 1 MiB limit or contains NUL bytes",
+        ));
+    }
+    let (parent_rel, file_name) = match path.rsplit_once('/') {
+        Some((p, f)) => (p, f),
+        None => ("", path),
+    };
+    // Pin parent directory without following symlinks and verify the target is an existing regular file.
+    let _pinned = pin_directory(root, parent_rel)?;
+    let existing = local::open_path(root, path, false)?;
+    if !existing.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    drop(existing);
+
+    let full = root.join(path);
+    let meta = std::fs::symlink_metadata(&full)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(invalid());
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&full)?;
+    file.write_all(content.as_bytes())?;
+    file.flush()?;
+    let _ = file_name;
+    Ok(content.len() as u64)
 }
 
 pub fn preview_filtered(

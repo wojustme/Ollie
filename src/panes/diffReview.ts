@@ -1,5 +1,72 @@
-import type { DiffTreeNode, FoldedDiffRow, SplitDiffRow } from "../ipc/patches";
+import type { DiffTreeNode, FoldedDiffRow, ParsedDiffRow, SplitDiffRow } from "../ipc/patches";
 import type { DiffFileEntry } from "../ipc/types";
+
+export interface InlineReviewComment {
+  id: string;
+  path: string;
+  line: number;
+  text: string;
+}
+
+export function formatReviewCommentsPrompt(
+  comments: readonly InlineReviewComment[],
+  locale: string
+): string {
+  if (comments.length === 0) return "";
+  const zh = locale === "zh-CN";
+  const header = zh
+    ? `请处理以下 ${comments.length} 条代码审阅批注：`
+    : `Please address the following ${comments.length} code review comment(s):`;
+  const lines = comments.map(
+    (c, idx) => `${idx + 1}. \`${c.path}:L${c.line}\` — ${c.text.trim()}`
+  );
+  return `${header}\n${lines.join("\n")}`;
+}
+
+function normalizeWhitespaceForDiff(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Fold adjacent del/add blocks whose only differences are whitespace into neutral context lines
+ * so reviewers can focus on semantic edits when "Ignore whitespace" is enabled.
+ */
+export function ignoreWhitespaceRows(rows: readonly ParsedDiffRow[]): ParsedDiffRow[] {
+  const out: ParsedDiffRow[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    if (rows[i]!.type !== "del") {
+      out.push(rows[i]!);
+      i += 1;
+      continue;
+    }
+    const delStart = i;
+    while (i < rows.length && rows[i]!.type === "del") i += 1;
+    const addStart = i;
+    while (i < rows.length && rows[i]!.type === "add") i += 1;
+    const dels = rows.slice(delStart, addStart);
+    const adds = rows.slice(addStart, i);
+    if (
+      dels.length === adds.length &&
+      dels.every(
+        (d, idx) =>
+          normalizeWhitespaceForDiff(d.text) === normalizeWhitespaceForDiff(adds[idx]!.text)
+      )
+    ) {
+      for (let k = 0; k < adds.length; k += 1) {
+        out.push({
+          ...adds[k]!,
+          type: "ctx",
+          oldLine: dels[k]!.oldLine,
+          newLine: adds[k]!.newLine,
+        });
+      }
+    } else {
+      out.push(...dels, ...adds);
+    }
+  }
+  return out;
+}
 
 export interface DirectoryProgress {
   reviewed: number;

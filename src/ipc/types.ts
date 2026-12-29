@@ -249,15 +249,30 @@ export interface ThreadUsage {
   context: WriterContextUsage | null;
 }
 
+export interface PlanWindow {
+  remainingPercent: number;
+  resetAt: string | null;
+}
+
+export interface PlanSnapshot {
+  observedAt: string;
+  primary: PlanWindow | null;
+  secondary: PlanWindow | null;
+}
+
+export interface BuiltinMeter {
+  id?: string;
+  requests: number;
+  retries: number;
+  meteredRequests: number;
+  pricedRequests: number;
+  rateLimited: boolean;
+  retryAfter: string | null;
+  plan?: PlanSnapshot | null;
+}
+
 export interface TurnArtifactFootprint {
-  builtinMeter?: {
-    requests: number;
-    retries: number;
-    meteredRequests: number;
-    pricedRequests: number;
-    rateLimited: boolean;
-    retryAfter: string | null;
-  } | null;
+  builtinMeter?: BuiltinMeter | null;
   filesRead: string[];
   filesModified: string[];
   commandsRun: string[];
@@ -593,12 +608,19 @@ export interface ChromeExtensionCheckReport {
   items: ChromeExtensionCheckItem[];
 }
 
+export type McpTransport = "stdio" | "streamable-http";
+
 export interface McpServerConfig {
   id: string;
   name: string;
+  transport?: McpTransport;
   command: string;
+  url?: string | null;
   args: string[];
   env: Record<string, string>;
+  envKeys?: string[];
+  envSecretId?: string | null;
+  envReplace?: boolean;
   enabled: boolean;
 }
 

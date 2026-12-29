@@ -361,6 +361,97 @@ impl OllieEngine {
         Ok(result)
     }
 
+    /// List local Git branches and configured remotes for a local Git project.
+    pub async fn list_project_branches(
+        &self,
+        project_id: &str,
+    ) -> OllieResult<ollie_workspace::GitBranchesInfo> {
+        let project = self.store.get_project(project_id)?;
+        if project.ssh.is_some() {
+            return Err(OllieError::InvalidInput(
+                "Branch listing is only supported for local repositories".into(),
+            ));
+        }
+        if !project.is_git_repo {
+            return Err(OllieError::Git("Project is not a Git repository".into()));
+        }
+        ollie_workspace::list_branches(Path::new(&project.repo_root_path))
+            .await
+            .map_err(git_error)
+    }
+
+    /// Push a local branch to its configured Git remote (non-force).
+    pub async fn push_project_branch(
+        &self,
+        project_id: &str,
+        branch: &str,
+        remote: Option<&str>,
+    ) -> OllieResult<ollie_workspace::GitPushResult> {
+        let project = self.store.get_project(project_id)?;
+        if project.ssh.is_some() {
+            return Err(OllieError::InvalidInput(
+                "Git push is only supported for local repositories".into(),
+            ));
+        }
+        if !project.is_git_repo {
+            return Err(OllieError::Git("Project is not a Git repository".into()));
+        }
+        let remote_name = remote
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("origin");
+        let result = ollie_workspace::push_branch(
+            Path::new(&project.repo_root_path),
+            branch,
+            remote_name,
+        )
+        .await
+        .map_err(git_error)?;
+        self.emit(EngineEvent::SystemNotice {
+            level: "info".to_string(),
+            message: format!("Pushed '{}' to '{}'", result.branch, result.remote),
+            meta: None,
+        });
+        Ok(result)
+    }
+
+    /// Create a Pull Request via `gh pr create` for a local Git repository.
+    pub async fn create_pull_request(
+        &self,
+        project_id: &str,
+        head_branch: &str,
+        base_branch: &str,
+        title: &str,
+        body: &str,
+    ) -> OllieResult<ollie_workspace::PullRequestResult> {
+        let project = self.store.get_project(project_id)?;
+        if project.ssh.is_some() {
+            return Err(OllieError::InvalidInput(
+                "PR creation is only supported for local repositories".into(),
+            ));
+        }
+        if !project.is_git_repo {
+            return Err(OllieError::Git("Project is not a Git repository".into()));
+        }
+        let path_env = ollie_agents::enrich_path(std::env::var("PATH").ok().as_deref());
+        let result = ollie_workspace::create_pull_request(
+            Path::new(&project.repo_root_path),
+            head_branch,
+            base_branch,
+            title,
+            body,
+            Some(&path_env),
+        )
+        .await
+        .map_err(git_error)?;
+        self.emit(EngineEvent::SystemNotice {
+            level: "info".to_string(),
+            message: format!("Created PR: {}", result.url),
+            meta: None,
+        });
+        Ok(result)
+    }
+
     /// Export only the worktree bound to this local thread. The caller cannot
     /// choose a file to overwrite or supply paths to a different repository.
     pub async fn export_thread_patch(&self, thread_id: &str) -> OllieResult<Option<PathBuf>> {

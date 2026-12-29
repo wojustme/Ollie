@@ -57,3 +57,110 @@ test("MCP environment errors identify a line without displaying its contents", (
     field: "env", error: "mcpValidationEnvLine", vars: { line: 3 },
   });
 });
+
+test("MCP keychain-backed env secrets preserve on rename, replace on input, and clear explicitly", () => {
+  const original = {
+    id: "github",
+    name: "GitHub",
+    command: "npx",
+    args: ["-y", "server-github"],
+    env: {},
+    envKeys: ["GITHUB_TOKEN", "LOG_LEVEL"],
+    envSecretId: "secret-uuid-1",
+    enabled: true,
+  };
+  const fields = mcpServerDraft(original);
+  assert.equal(fields.env, "");
+  assert.equal(fields.clearEnv, false);
+
+  const renamed = parseMcpServerDraft({ ...fields, id: "github_work" }, [original], original);
+  assert.deepEqual(renamed, {
+    id: "github_work",
+    name: "GitHub",
+    command: "npx",
+    args: ["-y", "server-github"],
+    env: {},
+    envKeys: ["GITHUB_TOKEN", "LOG_LEVEL"],
+    envSecretId: "secret-uuid-1",
+    enabled: true,
+  });
+
+  const replaced = parseMcpServerDraft({ ...fields, env: "NEW_TOKEN=abc" }, [original], original);
+  assert.deepEqual(replaced, {
+    id: "github",
+    name: "GitHub",
+    command: "npx",
+    args: ["-y", "server-github"],
+    env: { NEW_TOKEN: "abc" },
+    envKeys: ["NEW_TOKEN"],
+    envReplace: true,
+    enabled: true,
+  });
+
+  const cleared = parseMcpServerDraft({ ...fields, clearEnv: true }, [original], original);
+  assert.deepEqual(cleared, {
+    id: "github",
+    name: "GitHub",
+    command: "npx",
+    args: ["-y", "server-github"],
+    env: {},
+    envKeys: [],
+    envSecretId: null,
+    envReplace: true,
+    enabled: true,
+  });
+});
+
+test("MCP Streamable HTTP validates URLs and preserves auth headers", () => {
+  const created = parseMcpServerDraft(
+    {
+      id: "remote-docs",
+      name: "Remote Docs",
+      transport: "streamable-http",
+      command: "",
+      url: "https://mcp.example.com/v1",
+      args: "",
+      env: "Authorization=Bearer tok_123",
+    },
+    []
+  );
+  assert.deepEqual(created, {
+    id: "remote-docs",
+    name: "Remote Docs",
+    transport: "streamable-http",
+    command: "",
+    url: "https://mcp.example.com/v1",
+    args: [],
+    env: { Authorization: "Bearer tok_123" },
+    enabled: true,
+  });
+
+  const localOk = parseMcpServerDraft(
+    {
+      id: "local-http",
+      name: "Local HTTP",
+      transport: "streamable-http",
+      command: "",
+      url: "http://127.0.0.1:8080/mcp",
+      args: "",
+      env: "",
+    },
+    []
+  );
+  assert.equal(localOk.url, "http://127.0.0.1:8080/mcp");
+
+  const badHttp = parseMcpServerDraft(
+    {
+      id: "insecure",
+      name: "Insecure",
+      transport: "streamable-http",
+      command: "",
+      url: "http://example.com/mcp",
+      args: "",
+      env: "",
+    },
+    []
+  );
+  assert.equal(badHttp.field, "url");
+  assert.equal(badHttp.error, "mcpValidationUrlInvalid");
+});

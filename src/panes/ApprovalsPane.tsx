@@ -4,6 +4,7 @@ import { useI18n } from "../i18n";
 import { storeActions, useStoreSelector } from "../ipc/store";
 import { ApprovalCard } from "../components/ApprovalCard";
 import { QuestionCard } from "../components/QuestionCard";
+import "./approvals.css";
 
 export const ApprovalsPane: React.FC = () => {
   const { t, locale } = useI18n();

@@ -1,10 +1,22 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { CheckCircle2, GitMerge, RefreshCw } from "lucide-react";
+import { CheckCircle2, Copy, ExternalLink, GitMerge, GitPullRequest, RefreshCw, Upload } from "lucide-react";
 import { Virtuoso } from "react-virtuoso";
 import { useI18n } from "../../i18n";
-import { landingFilePatch, landWorktree, previewLandWorktree } from "../../ipc/commands";
+import {
+  createPullRequest,
+  landingFilePatch,
+  landWorktree,
+  listProjectBranches,
+  openExternalUrl,
+  previewLandWorktree,
+  pushProjectBranch,
+  type GitBranchesInfo,
+  type GitPushResult,
+  type PullRequestResult,
+} from "../../ipc/commands";
 import { createPatchLoader, parseUnifiedPatch } from "../../ipc/patches";
+import { pushToast } from "../../ipc/store";
 import type { DiffFileEntry, LandingPreview, LandWorktreeResult, SshBinding, ThreadRecord } from "../../ipc/types";
 import { LandingChecks } from "./LandingChecks";
 import { SshLocation } from "../SshStatus";
@@ -32,7 +44,36 @@ export const LandingModal: React.FC<{
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<LandWorktreeResult | null>(null);
+  const [branchesInfo, setBranchesInfo] = useState<GitBranchesInfo | null>(null);
+  const [remoteName, setRemoteName] = useState("origin");
+  const [pushing, setPushing] = useState(false);
+  const [pushResult, setPushResult] = useState<GitPushResult | null>(null);
+  const [pushError, setPushError] = useState("");
+  const [prOpen, setPrOpen] = useState(false);
+  const [prBase, setPrBase] = useState(defaultBranch);
+  const [prTitle, setPrTitle] = useState(thread.title);
+  const [prBody, setPrBody] = useState("");
+  const [prBusy, setPrBusy] = useState(false);
+  const [prResult, setPrResult] = useState<PullRequestResult | null>(null);
+  const [prError, setPrError] = useState("");
   const target = branch.trim();
+
+  useEffect(() => {
+    if (ssh || !thread.projectId) return;
+    let live = true;
+    void listProjectBranches(thread.projectId)
+      .then((info) => {
+        if (!live) return;
+        setBranchesInfo(info);
+        if (info.remotes.length > 0 && !info.remotes.includes("origin")) {
+          setRemoteName(info.remotes[0]!);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [ssh, thread.projectId]);
   const files = preview?.diff.files ?? [];
   const all = files.length > 0 && checked.size === files.length;
   const mergeHistory = all && !preview?.preserveSource;
@@ -105,6 +146,17 @@ export const LandingModal: React.FC<{
         commitMessage: message.trim() || null,
       });
       setResult(response);
+      setPrTitle(message.trim() || thread.title);
+      setPrBody(
+        zh
+          ? `合并提交：\`${response.mergedCommit.slice(0, 10)}\`（涉及 ${response.filesChanged} 个文件）\n\n来源会话：${thread.title}`
+          : `Landed commit \`${response.mergedCommit.slice(0, 10)}\` (${response.filesChanged} files changed)\n\nSource thread: ${thread.title}`
+      );
+      const suggestedBase =
+        response.targetBranch !== defaultBranch
+          ? defaultBranch
+          : branchesInfo?.branches.find((b) => b !== response.targetBranch) ?? defaultBranch;
+      setPrBase(suggestedBase);
       onLanded();
     } catch (e) {
       // A failed attempt can change the source branch (e.g. a commit hook).
@@ -112,6 +164,47 @@ export const LandingModal: React.FC<{
       setError(String(e));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function pushLanded() {
+    if (!result || !thread.projectId || pushing) return;
+    setPushing(true);
+    setPushError("");
+    try {
+      const pushed = await pushProjectBranch(thread.projectId, result.targetBranch, remoteName);
+      setPushResult(pushed);
+      pushToast(
+        zh
+          ? `已推送 ${pushed.branch} 到 ${pushed.remote}`
+          : `Pushed ${pushed.branch} to ${pushed.remote}`,
+        "info"
+      );
+    } catch (e) {
+      setPushError(String(e));
+    } finally {
+      setPushing(false);
+    }
+  }
+
+  async function submitPr() {
+    if (!result || !thread.projectId || prBusy) return;
+    setPrBusy(true);
+    setPrError("");
+    try {
+      const created = await createPullRequest({
+        projectId: thread.projectId,
+        headBranch: result.targetBranch,
+        baseBranch: prBase.trim() || defaultBranch,
+        title: prTitle.trim() || thread.title,
+        body: prBody,
+      });
+      setPrResult(created);
+      pushToast(zh ? "Pull Request 已创建" : "Pull Request created", "info");
+    } catch (e) {
+      setPrError(String(e));
+    } finally {
+      setPrBusy(false);
     }
   }
 
@@ -140,20 +233,161 @@ export const LandingModal: React.FC<{
     >
       {ssh && <SshLocation ssh={ssh} path={thread.worktreePath} branch={thread.worktreeBranch} />}
       {result ? (
-        <div className="card-item">
-          <div className="landing-actions" style={{ color: "var(--status-ok)" }}>
-            <CheckCircle2 size={16} />
-            {t("landMergedInto", { branch: result.targetBranch })}
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="card-item">
+            <div className="landing-actions" style={{ color: "var(--status-ok)" }}>
+              <CheckCircle2 size={16} />
+              {t("landMergedInto", { branch: result.targetBranch })}
+            </div>
+            <span className="mono">{t("landCommitSummary", { commit: result.mergedCommit.slice(0, 10), count: result.filesChanged })}</span>
           </div>
-          <span className="mono">{t("landCommitSummary", { commit: result.mergedCommit.slice(0, 10), count: result.filesChanged })}</span>
+          {!ssh && thread.projectId && (
+            <div className="card-item" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                {(branchesInfo?.remotes.length ?? 0) > 1 && (
+                  <select
+                    className="select mono"
+                    value={remoteName}
+                    disabled={pushing}
+                    onChange={(e) => setRemoteName(e.target.value)}
+                    aria-label={zh ? "远端仓库" : "Git remote"}
+                  >
+                    {branchesInfo!.remotes.map((r) => (
+                      <option key={r} value={r}>{r}</option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={pushing || (branchesInfo !== null && branchesInfo.remotes.length === 0)}
+                  onClick={() => void pushLanded()}
+                >
+                  <Upload size={13} />
+                  <span>
+                    {pushing
+                      ? (zh ? "推送中…" : "Pushing…")
+                      : zh
+                        ? `推送 ${result.targetBranch} 到 ${remoteName}`
+                        : `Push ${result.targetBranch} to ${remoteName}`}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={prBusy}
+                  onClick={() => setPrOpen((open) => !open)}
+                >
+                  <GitPullRequest size={13} />
+                  <span>{zh ? "创建 Pull Request" : "Create Pull Request"}</span>
+                </button>
+              </div>
+              {pushResult && (
+                <div className="landing-note" style={{ color: "var(--status-ok)" }}>
+                  {zh ? `已推送至 ${pushResult.remote}/${pushResult.branch}` : `Pushed to ${pushResult.remote}/${pushResult.branch}`}
+                  {pushResult.summary ? ` · ${pushResult.summary.split("\n")[0]}` : ""}
+                </div>
+              )}
+              {pushError && (
+                <div role="alert" className="landing-error">{pushError}</div>
+              )}
+              {prOpen && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 4, borderTop: "1px solid var(--border-subtle)" }}>
+                  <div className="landing-fields">
+                    <label className="field-group">
+                      <span className="field-label">{zh ? "PR 标题" : "PR title"}</span>
+                      <input
+                        className="input"
+                        value={prTitle}
+                        disabled={prBusy}
+                        onChange={(e) => setPrTitle(e.target.value)}
+                      />
+                    </label>
+                    <label className="field-group">
+                      <span className="field-label">{zh ? "目标基线分支" : "Base branch"}</span>
+                      <input
+                        className="input mono"
+                        list="landing-branches-list"
+                        value={prBase}
+                        disabled={prBusy}
+                        onChange={(e) => setPrBase(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <label className="field-group">
+                    <span className="field-label">{zh ? "PR 描述" : "PR description"}</span>
+                    <textarea
+                      className="textarea"
+                      rows={3}
+                      value={prBody}
+                      disabled={prBusy}
+                      onChange={(e) => setPrBody(e.target.value)}
+                    />
+                  </label>
+                  {prError && <div role="alert" className="landing-error">{prError}</div>}
+                  {prResult ? (
+                    <div className="landing-actions" style={{ color: "var(--status-ok)", gap: 8, flexWrap: "wrap" }}>
+                      <CheckCircle2 size={14} />
+                      <span className="mono">{prResult.url}</span>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => void openExternalUrl(prResult.url)}
+                      >
+                        <ExternalLink size={12} />
+                        <span>{zh ? "打开 PR" : "Open PR"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(prResult.url);
+                          pushToast(t("copied"));
+                        }}
+                      >
+                        <Copy size={12} />
+                        <span>{zh ? "复制链接" : "Copy URL"}</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="landing-actions">
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={prBusy || !prTitle.trim() || !prBase.trim()}
+                        onClick={() => void submitPr()}
+                      >
+                        <GitPullRequest size={13} />
+                        <span>{prBusy ? (zh ? "创建中…" : "Creating…") : (zh ? "通过 gh 创建 PR" : "Create PR via gh")}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       ) : (
         <>
           <div className="landing-fields">
             <label className="field-group">
               <span className="field-label">{t("targetBranch")}</span>
-              <input className="input mono" value={branch} disabled={busy}
-                onChange={(e) => { setBranch(e.target.value); reload(); }} />
+              <input
+                className="input mono"
+                list="landing-branches-list"
+                value={branch}
+                disabled={busy}
+                onChange={(e) => { setBranch(e.target.value); reload(); }}
+              />
+              {branchesInfo && branchesInfo.branches.length > 0 && (
+                <datalist id="landing-branches-list">
+                  {branchesInfo.branches
+                    .filter((b) => !b.startsWith("ollie/"))
+                    .map((b) => (
+                      <option key={b} value={b} />
+                    ))}
+                </datalist>
+              )}
             </label>
             <label className="field-group">
               <span className="field-label">{t("commitMessage")}</span>

@@ -17,8 +17,9 @@ pub mod snapshot;
 pub mod ws;
 
 pub use actions::{
-    BrowserStatusInfo, ElementTarget, MouseButton, NavigateTarget, NavigationResult,
-    ScreenshotResult, ScrollDirection, ScrollPosition, SelectedOption, TabInfo,
+    prune_browser_screenshots, BrowserStatusInfo, ElementTarget, MouseButton, NavigateTarget,
+    NavigationResult, ScreenshotResult, ScrollDirection, ScrollPosition, SelectedOption, TabInfo,
+    DEFAULT_SCREENSHOT_MAX_AGE, DEFAULT_SCREENSHOT_MAX_COUNT,
 };
 pub use cdp::{CdpClient, CdpEvent, ConsoleMessage};
 pub use current_chrome::discover_current_chrome;

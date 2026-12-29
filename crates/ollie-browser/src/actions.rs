@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 use uuid::Uuid;
 
@@ -21,6 +21,10 @@ use uuid::Uuid;
 pub const MAX_WAIT_FOR_TIMEOUT_MS: u64 = 30_000;
 /// Default `wait_for` timeout when not specified by the caller (10 seconds).
 pub const DEFAULT_WAIT_FOR_TIMEOUT_MS: u64 = 10_000;
+/// Maximum number of retained browser screenshots in the screenshots directory.
+pub const DEFAULT_SCREENSHOT_MAX_COUNT: usize = 100;
+/// Maximum retention age for captured browser screenshots (24 hours).
+pub const DEFAULT_SCREENSHOT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -661,6 +665,11 @@ pub async fn capture_screenshot(
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
     let path = screenshots_dir.join(format!("shot-{stamp}-{short_id}.png"));
     fs::write(&path, &png_bytes)?;
+    let _ = prune_browser_screenshots(
+        screenshots_dir,
+        DEFAULT_SCREENSHOT_MAX_COUNT,
+        DEFAULT_SCREENSHOT_MAX_AGE,
+    );
 
     Ok(ScreenshotResult {
         path,
@@ -668,6 +677,61 @@ pub async fn capture_screenshot(
         width,
         height,
     })
+}
+
+/// Prune old or excess `shot-*.png` files under `screenshots_dir`, keeping at most `max_count`
+/// newest screenshots younger than `max_age`. Returns the number of deleted files.
+pub fn prune_browser_screenshots(
+    screenshots_dir: &Path,
+    max_count: usize,
+    max_age: Duration,
+) -> usize {
+    let Ok(entries) = fs::read_dir(screenshots_dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut kept: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+    let mut removed = 0usize;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("shot-") || !name.ends_with(".png") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let expired = now
+            .duration_since(modified)
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if expired {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+        kept.push((modified, name.to_string(), path));
+    }
+
+    if kept.len() > max_count {
+        // Sort newest-first so we preserve the latest `max_count` screenshots.
+        kept.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, _, path) in kept.into_iter().skip(max_count) {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+
+    removed
 }
 
 /// Dispatch a keyboard key or modifier chord via CDP `Input.dispatchKeyEvent`.
@@ -1367,5 +1431,34 @@ mod tests {
     fn ref_id_normalization_strips_optional_brackets() {
         assert_eq!(normalize_ref_id("[e12]"), "e12");
         assert_eq!(normalize_ref_id(" e3 "), "e3");
+    }
+
+    #[test]
+    fn prune_browser_screenshots_enforces_max_count_and_preserves_other_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "ollie-browser-prune-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let unrelated = dir.join("keep.png");
+        fs::write(&unrelated, b"unrelated").unwrap();
+        for idx in 0..5 {
+            let p = dir.join(format!("shot-20260101-00000{idx}-abcd1234.png"));
+            fs::write(&p, b"png").unwrap();
+        }
+        let removed = prune_browser_screenshots(&dir, 2, Duration::from_secs(3600));
+        assert_eq!(removed, 3);
+        assert!(unrelated.exists());
+        let remaining_shots = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("shot-") && n.ends_with(".png"))
+            })
+            .count();
+        assert_eq!(remaining_shots, 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

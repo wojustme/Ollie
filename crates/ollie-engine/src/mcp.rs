@@ -1,5 +1,6 @@
 //! MCP server resolution and Browser-Use Doctor lifecycle orchestration for [`OllieEngine`].
 
+use crate::platform::keychain;
 use crate::OllieEngine;
 use ollie_agents::ResolvedMcpServer;
 use ollie_browser::BrowserConfig;
@@ -7,8 +8,191 @@ use ollie_core::{
     AgentExecutionMode, AppSettings, BrowserDoctorStatus, BrowserUseSettings, OllieError,
     OlliePaths, OllieResult,
 };
-use std::collections::{BTreeMap, HashSet};
+use ollie_storage::OllieStore;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use tracing::warn;
+use uuid::Uuid;
+
+const MCP_KEYCHAIN_ERROR: &str = "无法访问系统凭据库，未能保存 MCP 环境变量。 / System credential store unavailable; MCP environment variables were not saved.";
+
+pub(crate) struct McpEnvCommit {
+    created_secret_ids: Vec<String>,
+    obsolete_secret_ids: Vec<String>,
+}
+
+impl McpEnvCommit {
+    pub(crate) fn commit(self) {
+        for secret_id in self.obsolete_secret_ids {
+            keychain::delete_mcp_env_secret(&secret_id);
+        }
+    }
+
+    pub(crate) fn rollback(self) {
+        for secret_id in self.created_secret_ids {
+            keychain::delete_mcp_env_secret(&secret_id);
+        }
+    }
+}
+
+/// Migrate any legacy plaintext `McpServerConfig.env` entries in SQLite into the OS keychain.
+///
+/// Fast-paths with zero keychain calls when no server contains inline plaintext `env`.
+pub(crate) fn migrate_legacy_mcp_env_secrets(store: &OllieStore) {
+    let Ok(mut settings) = store.get_settings() else {
+        return;
+    };
+    if !settings.mcp_servers.iter().any(|s| !s.env.is_empty()) {
+        return;
+    }
+
+    let mut created_secret_ids = Vec::new();
+    let mut migrated_any = false;
+    for server in &mut settings.mcp_servers {
+        if server.env.is_empty() {
+            continue;
+        }
+        let secret_id = Uuid::new_v4().to_string();
+        match keychain::store_mcp_env_secret(&secret_id, &server.env) {
+            Ok(()) => {
+                created_secret_ids.push(secret_id.clone());
+                server.env_keys = server.env.keys().cloned().collect();
+                server.env_secret_id = Some(secret_id);
+                server.env.clear();
+                server.env_replace = false;
+                migrated_any = true;
+            }
+            Err(err) => {
+                warn!(
+                    server_id = %server.id,
+                    error = %err,
+                    "failed to migrate legacy MCP env secrets to OS keychain; retaining existing record"
+                );
+            }
+        }
+    }
+
+    if migrated_any {
+        if let Err(err) = store.save_settings(&settings) {
+            warn!(error = %err, "failed to save migrated MCP settings; rolling back keychain entries");
+            for secret_id in created_secret_ids {
+                keychain::delete_mcp_env_secret(&secret_id);
+            }
+        }
+    }
+}
+
+/// Persist any new or replaced MCP server environment variables into the OS keychain and clear
+/// plaintext values before writing `AppSettings` to SQLite.
+pub(crate) fn persist_mcp_env_secrets(
+    previous: Option<&AppSettings>,
+    next: &mut AppSettings,
+) -> OllieResult<McpEnvCommit> {
+    let mut prev_by_secret_id: HashMap<&str, &Vec<String>> = HashMap::new();
+    let mut prev_legacy_by_id: HashMap<String, &BTreeMap<String, String>> = HashMap::new();
+    if let Some(prev) = previous {
+        for srv in &prev.mcp_servers {
+            if let Some(sid) = srv.env_secret_id.as_deref().filter(|s| !s.is_empty()) {
+                prev_by_secret_id.insert(sid, &srv.env_keys);
+            } else if !srv.env.is_empty() {
+                prev_legacy_by_id.insert(srv.id.trim().to_ascii_lowercase(), &srv.env);
+            }
+        }
+    }
+
+    let mut created_secret_ids: Vec<String> = Vec::new();
+    let mut retained_secret_ids: HashSet<String> = HashSet::new();
+
+    for server in &mut next.mcp_servers {
+        if !server.env.is_empty() || server.env_replace {
+            if server.env.is_empty() {
+                server.env_keys.clear();
+                server.env_secret_id = None;
+                server.env_replace = false;
+            } else {
+                let secret_id = Uuid::new_v4().to_string();
+                if let Err(err) = keychain::store_mcp_env_secret(&secret_id, &server.env) {
+                    warn!(server_id = %server.id, error = %err, "MCP keychain write failed");
+                    for created in created_secret_ids {
+                        keychain::delete_mcp_env_secret(&created);
+                    }
+                    return Err(OllieError::Config(MCP_KEYCHAIN_ERROR.to_string()));
+                }
+                created_secret_ids.push(secret_id.clone());
+                server.env_keys = server.env.keys().cloned().collect();
+                server.env_secret_id = Some(secret_id);
+                server.env.clear();
+                server.env_replace = false;
+            }
+            continue;
+        }
+
+        if let Some(sid) = server.env_secret_id.clone() {
+            if let Some(prev_keys) = prev_by_secret_id.get(sid.as_str()) {
+                if retained_secret_ids.insert(sid.clone()) {
+                    server.env_keys = (*prev_keys).clone();
+                    server.env_replace = false;
+                    continue;
+                }
+            }
+            // Reject forged or duplicated secret IDs that were not present in previous settings.
+            server.env_secret_id = None;
+            server.env_keys.clear();
+            server.env_replace = false;
+            continue;
+        }
+
+        let id_key = server.id.trim().to_ascii_lowercase();
+        if let Some(legacy_env) = prev_legacy_by_id.remove(&id_key) {
+            let secret_id = Uuid::new_v4().to_string();
+            match keychain::store_mcp_env_secret(&secret_id, legacy_env) {
+                Ok(()) => {
+                    created_secret_ids.push(secret_id.clone());
+                    server.env_keys = legacy_env.keys().cloned().collect();
+                    server.env_secret_id = Some(secret_id);
+                    server.env.clear();
+                }
+                Err(err) => {
+                    warn!(
+                        server_id = %server.id,
+                        error = %err,
+                        "keychain unavailable while preserving legacy MCP env; retaining inline fallback"
+                    );
+                    server.env = (*legacy_env).clone();
+                    server.env_keys = legacy_env.keys().cloned().collect();
+                }
+            }
+            server.env_replace = false;
+            continue;
+        }
+
+        server.env_keys.clear();
+        server.env_secret_id = None;
+        server.env_replace = false;
+    }
+
+    let obsolete_secret_ids = prev_by_secret_id
+        .keys()
+        .filter(|sid| !retained_secret_ids.contains(**sid))
+        .map(|sid| (*sid).to_string())
+        .collect();
+
+    Ok(McpEnvCommit {
+        created_secret_ids,
+        obsolete_secret_ids,
+    })
+}
+
+/// Ensure no MCP server environment secret values cross the IPC boundary into the WebView.
+pub(crate) fn redact_settings_for_ipc(settings: &mut AppSettings) {
+    for server in &mut settings.mcp_servers {
+        if !server.env.is_empty() && server.env_keys.is_empty() {
+            server.env_keys = server.env.keys().cloned().collect();
+        }
+        server.env.clear();
+        server.env_replace = false;
+    }
+}
 
 /// Reserved MCP server identifier for Ollie's built-in Browser-Use suite.
 pub const BUILTIN_BROWSER_MCP_ID: &str = "ollie_browser";
@@ -126,6 +310,7 @@ fn resolve_mcp_servers_with_exe(
         resolved.push(ResolvedMcpServer {
             id: BUILTIN_BROWSER_MCP_ID.to_string(),
             command,
+            url: None,
             args,
             env: BTreeMap::new(),
         });
@@ -136,8 +321,14 @@ fn resolve_mcp_servers_with_exe(
             continue;
         }
         let id = cfg.id.trim();
+        let is_http = cfg.transport == ollie_core::McpTransport::StreamableHttp;
         let command = cfg.command.trim();
-        if id.is_empty() || command.is_empty() {
+        let url = cfg
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty());
+        if id.is_empty() || (!is_http && command.is_empty()) || (is_http && url.is_none()) {
             continue;
         }
         if id.eq_ignore_ascii_case(BUILTIN_BROWSER_MCP_ID)
@@ -150,11 +341,31 @@ fn resolve_mcp_servers_with_exe(
             continue;
         }
 
+        let env = if !cfg.env.is_empty() {
+            cfg.env.clone()
+        } else if let Some(secret_id) = cfg.env_secret_id.as_deref().filter(|s| !s.is_empty()) {
+            match keychain::load_mcp_env_secret(secret_id) {
+                Ok(Some(map)) => map,
+                Ok(None) => BTreeMap::new(),
+                Err(err) => {
+                    warn!(
+                        server_id = id,
+                        error = %err,
+                        "failed to load MCP server env secrets from OS keychain"
+                    );
+                    BTreeMap::new()
+                }
+            }
+        } else {
+            BTreeMap::new()
+        };
+
         resolved.push(ResolvedMcpServer {
             id: id.to_string(),
-            command: command.to_string(),
-            args: cfg.args.clone(),
-            env: cfg.env.clone(),
+            command: if is_http { String::new() } else { command.to_string() },
+            url: if is_http { url.map(ToString::to_string) } else { None },
+            args: if is_http { Vec::new() } else { cfg.args.clone() },
+            env,
         });
     }
 
@@ -205,7 +416,16 @@ impl OllieEngine {
         &self,
         execution_mode: AgentExecutionMode,
     ) -> Vec<ResolvedMcpServer> {
-        let settings = self.store.get_settings().unwrap_or_default();
+        let settings = match self.store.get_settings() {
+            Ok(settings) => settings,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to load app settings while resolving turn MCP servers; using defaults"
+                );
+                AppSettings::default()
+            }
+        };
         let mut servers = resolve_mcp_servers(&self.paths, &settings, execution_mode);
         if settings.browser_use.enabled {
             self.chrome
@@ -322,6 +542,7 @@ mod tests {
                 args: vec![],
                 env: BTreeMap::new(),
                 enabled: true,
+                ..Default::default()
             },
             McpServerConfig {
                 id: "OLLIE_BROWSER".to_string(),
@@ -330,6 +551,7 @@ mod tests {
                 args: vec![],
                 env: BTreeMap::new(),
                 enabled: true,
+                ..Default::default()
             },
             McpServerConfig {
                 id: "ollie_computer".to_string(),
@@ -338,6 +560,7 @@ mod tests {
                 args: vec![],
                 env: BTreeMap::new(),
                 enabled: true,
+                ..Default::default()
             },
             McpServerConfig {
                 id: "OLLIE_COMPUTER".to_string(),
@@ -346,6 +569,7 @@ mod tests {
                 args: vec![],
                 env: BTreeMap::new(),
                 enabled: true,
+                ..Default::default()
             },
             McpServerConfig {
                 id: "disabled_srv".to_string(),
@@ -354,6 +578,7 @@ mod tests {
                 args: vec![],
                 env: BTreeMap::new(),
                 enabled: false,
+                ..Default::default()
             },
             McpServerConfig {
                 id: "blank_cmd".to_string(),
@@ -362,6 +587,7 @@ mod tests {
                 args: vec![],
                 env: BTreeMap::new(),
                 enabled: true,
+                ..Default::default()
             },
             McpServerConfig {
                 id: "   ".to_string(),
@@ -370,6 +596,7 @@ mod tests {
                 args: vec![],
                 env: BTreeMap::new(),
                 enabled: true,
+                ..Default::default()
             },
             McpServerConfig {
                 id: "github".to_string(),
@@ -378,6 +605,7 @@ mod tests {
                 args: vec!["-y".to_string(), "@modelcontextprotocol/server-github".to_string()],
                 env: BTreeMap::from([("GITHUB_TOKEN".to_string(), "tok".to_string())]),
                 enabled: true,
+                ..Default::default()
             },
             McpServerConfig {
                 id: "github".to_string(),
@@ -386,6 +614,7 @@ mod tests {
                 args: vec![],
                 env: BTreeMap::new(),
                 enabled: true,
+                ..Default::default()
             },
         ];
 
@@ -429,5 +658,91 @@ mod tests {
         );
         assert_eq!(cfg.viewport_width, 320);
         assert_eq!(cfg.viewport_height, 7680);
+    }
+
+    #[test]
+    fn mcp_env_secrets_are_stored_in_keychain_redacted_in_sqlite_and_cleaned_up() {
+        let tmp = TempDir::new().unwrap();
+        let paths = OlliePaths::new(tmp.path().join("ollie-home"));
+        let store = OllieStore::open(&paths.db_path()).unwrap();
+
+        // 1. Legacy plaintext env in SQLite migrates cleanly to keychain.
+        let mut legacy = AppSettings::default();
+        legacy.mcp_servers.push(McpServerConfig {
+            id: "github".into(),
+            name: "GitHub".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "server-github".into()],
+            env: BTreeMap::from([
+                ("GITHUB_TOKEN".into(), "fixture-ghp-123".into()),
+                ("LOG_LEVEL".into(), "info".into()),
+            ]),
+            enabled: true,
+            ..Default::default()
+        });
+        store.save_settings(&legacy).unwrap();
+        migrate_legacy_mcp_env_secrets(&store);
+
+        let stored = store.get_settings().unwrap();
+        let srv = &stored.mcp_servers[0];
+        assert!(srv.env.is_empty(), "plaintext env must not remain in SQLite");
+        assert_eq!(srv.env_keys, vec!["GITHUB_TOKEN", "LOG_LEVEL"]);
+        let original_sid = srv.env_secret_id.clone().expect("secret id assigned");
+
+        // Runtime resolution loads secrets from the keychain.
+        let resolved = resolve_mcp_servers(&paths, &stored, AgentExecutionMode::Auto);
+        let gh = resolved.iter().find(|s| s.id == "github").unwrap();
+        assert_eq!(
+            gh.env.get("GITHUB_TOKEN").map(String::as_str),
+            Some("fixture-ghp-123")
+        );
+
+        // 2. Editing non-env fields / renaming ID preserves keychain secret without re-submitting env.
+        let mut renamed = stored.clone();
+        renamed.mcp_servers[0].id = "github_work".into();
+        renamed.mcp_servers[0].name = "GitHub Work".into();
+        let commit = persist_mcp_env_secrets(Some(&stored), &mut renamed).unwrap();
+        store.save_settings(&renamed).unwrap();
+        commit.commit();
+        assert_eq!(
+            renamed.mcp_servers[0].env_secret_id.as_deref(),
+            Some(original_sid.as_str())
+        );
+        assert_eq!(
+            renamed.mcp_servers[0].env_keys,
+            vec!["GITHUB_TOKEN", "LOG_LEVEL"]
+        );
+        assert_eq!(
+            keychain::load_mcp_env_secret(&original_sid)
+                .unwrap()
+                .unwrap()
+                .get("GITHUB_TOKEN")
+                .map(String::as_str),
+            Some("fixture-ghp-123")
+        );
+
+        // 3. Forged env_secret_id from caller is rejected/cleared.
+        let mut forged = renamed.clone();
+        forged.mcp_servers.push(McpServerConfig {
+            id: "spoof".into(),
+            name: "Spoof".into(),
+            command: "echo".into(),
+            env_secret_id: Some(original_sid.clone()),
+            ..Default::default()
+        });
+        let commit = persist_mcp_env_secrets(Some(&renamed), &mut forged).unwrap();
+        commit.commit();
+        assert!(forged.mcp_servers[1].env_secret_id.is_none());
+        assert!(forged.mcp_servers[1].env_keys.is_empty());
+
+        // 4. Clearing env via env_replace deletes the old keychain entry.
+        let mut cleared = renamed.clone();
+        cleared.mcp_servers[0].env_replace = true;
+        let commit = persist_mcp_env_secrets(Some(&renamed), &mut cleared).unwrap();
+        store.save_settings(&cleared).unwrap();
+        commit.commit();
+        assert!(cleared.mcp_servers[0].env_secret_id.is_none());
+        assert!(cleared.mcp_servers[0].env_keys.is_empty());
+        assert_eq!(keychain::load_mcp_env_secret(&original_sid).unwrap(), None);
     }
 }

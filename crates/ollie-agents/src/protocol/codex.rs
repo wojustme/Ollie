@@ -349,7 +349,8 @@ pub fn build_codex_spawn_args(
 
     let mut used_ids: HashSet<String> = HashSet::new();
     for srv in mcp_servers {
-        if srv.command.trim().is_empty() {
+        let url = srv.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+        if url.is_none() && srv.command.trim().is_empty() {
             continue;
         }
         let base_id = sanitize_codex_mcp_id(&srv.id);
@@ -358,6 +359,27 @@ pub fn build_codex_spawn_args(
         while !used_ids.insert(safe_id.clone()) {
             safe_id = format!("{base_id}_{suffix}");
             suffix += 1;
+        }
+
+        if let Some(endpoint) = url {
+            args.push("-c".to_string());
+            args.push(format!(
+                "mcp_servers.{safe_id}.url={}",
+                encode_toml_basic_string(endpoint)
+            ));
+            for (k, v) in &srv.env {
+                let key_segment = if is_bare_toml_key(k) {
+                    k.clone()
+                } else {
+                    encode_toml_basic_string(k)
+                };
+                args.push("-c".to_string());
+                args.push(format!(
+                    "mcp_servers.{safe_id}.http_headers.{key_segment}={}",
+                    encode_toml_basic_string(v)
+                ));
+            }
+            continue;
         }
 
         args.push("-c".to_string());
@@ -741,8 +763,19 @@ impl CodexWarmPool {
             compute_env_hash(env, account_id),
             compute_mcp_signature(mcp_servers),
         );
+        let mut dead_to_dispose: Vec<Arc<WarmCodexServer>> = Vec::new();
         let (key, server) = {
             let mut servers = self.servers.lock();
+            // Prune unreferenced dead processes before choosing a slot so dead slots
+            // never leak or push slot indices upward until the next idle sweep.
+            servers.retain(|_, srv| {
+                if Arc::strong_count(srv) == 1 && !srv.is_alive() {
+                    dead_to_dispose.push(srv.clone());
+                    false
+                } else {
+                    true
+                }
+            });
             let mut slot = 0;
             loop {
                 let key = (identity.clone(), slot);
@@ -760,6 +793,9 @@ impl CodexWarmPool {
                 }
             }
         };
+        for dead in dead_to_dispose {
+            dead.dispose().await;
+        }
         if let Err(err) = server.ensure_initialized().await {
             self.servers.lock().remove(&key);
             server.dispose().await;

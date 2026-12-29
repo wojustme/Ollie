@@ -314,6 +314,12 @@ impl OllieEngine {
 
     /// One weak maintenance task also covers agents started solely to discover models.
     pub async fn maintain_resources(engine: std::sync::Weak<Self>) {
+        // Run storage/browser/worktree maintenance once ~60s after startup (tick 6),
+        // then every 30 minutes (180 ticks * 10s), deferring when turns are actively running.
+        const INITIAL_MAINTENANCE_TICK: u64 = 6;
+        const MAINTENANCE_INTERVAL_TICKS: u64 = 180;
+        let mut tick: u64 = 0;
+        let mut maintenance_due = false;
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
             let Some(engine) = engine.upgrade() else {
@@ -322,11 +328,103 @@ impl OllieEngine {
             if engine.is_quitting() {
                 break;
             }
+            tick = tick.saturating_add(1);
             // Idle CLI processes (including probes) must also respond to a
             // switch to battery power between turns.
             engine.refresh_power();
             let policy = engine.scheduler.policy();
             engine.agents.trim_idle(policy.ttl, policy.warm).await;
+
+            if tick == INITIAL_MAINTENANCE_TICK
+                || (tick > INITIAL_MAINTENANCE_TICK
+                    && (tick - INITIAL_MAINTENANCE_TICK).is_multiple_of(MAINTENANCE_INTERVAL_TICKS))
+            {
+                maintenance_due = true;
+            }
+            if maintenance_due && engine.running_turns.lock().is_empty() {
+                maintenance_due = false;
+                engine.run_background_maintenance().await;
+            }
+        }
+    }
+
+    async fn run_background_maintenance(&self) {
+        let store = Arc::clone(&self.store);
+        let blobs_dir = self.paths.blobs_dir();
+        let screenshots_dir = self.paths.browser_screenshots_dir();
+        let local_gc_targets = tokio::task::spawn_blocking(move || {
+            if let Err(err) = store.run_maintenance() {
+                warn!(error = %err, "periodic SQLite maintenance failed");
+            }
+            match store.gc_orphaned_attachments(&blobs_dir, Duration::from_secs(24 * 60 * 60)) {
+                Ok(removed) if removed > 0 => {
+                    tracing::debug!(removed, "pruned orphaned attachment blobs");
+                }
+                Ok(_) => {}
+                Err(err) => warn!(error = %err, "periodic attachment GC failed"),
+            }
+            let pruned_shots = ollie_browser::prune_browser_screenshots(
+                &screenshots_dir,
+                ollie_browser::DEFAULT_SCREENSHOT_MAX_COUNT,
+                ollie_browser::DEFAULT_SCREENSHOT_MAX_AGE,
+            );
+            if pruned_shots > 0 {
+                tracing::debug!(pruned_shots, "pruned old browser screenshots");
+            }
+
+            let mut targets: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+            match store.list_projects() {
+                Ok(projects) => {
+                    for project in projects {
+                        if !project.is_git_repo || project.ssh.is_some() {
+                            continue;
+                        }
+                        if let Ok(threads) = store.list_threads(Some(&project.project_id), true) {
+                            let active_paths = threads
+                                .into_iter()
+                                .filter_map(|t| t.worktree_path.map(PathBuf::from))
+                                .collect();
+                            targets.push((PathBuf::from(project.repo_root_path), active_paths));
+                        }
+                    }
+                }
+                Err(err) => warn!(error = %err, "failed to list projects for worktree GC"),
+            }
+            targets
+        })
+        .await;
+
+        let Ok(targets) = local_gc_targets else {
+            return;
+        };
+
+        for (repo_root, active_paths) in targets {
+            if self.is_quitting() || !self.running_turns.lock().is_empty() {
+                break;
+            }
+            match ollie_workspace::WorktreeEngine::gc_orphaned_worktrees(&repo_root, &active_paths)
+                .await
+            {
+                Ok(report)
+                    if !report.removed_worktrees.is_empty()
+                        || !report.deleted_branches.is_empty() =>
+                {
+                    tracing::debug!(
+                        repo = %repo_root.display(),
+                        removed_worktrees = report.removed_worktrees.len(),
+                        deleted_branches = report.deleted_branches.len(),
+                        "pruned orphaned Ollie worktrees"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(
+                        repo = %repo_root.display(),
+                        error = %err,
+                        "skipped periodic worktree GC for project"
+                    );
+                }
+            }
         }
     }
 }

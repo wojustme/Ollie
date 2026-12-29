@@ -60,3 +60,45 @@ export function formatSelection(text: string, start: number, end: number, format
     end: end + open.length,
   };
 }
+
+export interface DetectedMention {
+  query: string;
+  startIndex: number;
+  endIndex: number;
+}
+
+/**
+ * Detect an active `@query` mention at `caretOffset` (anywhere in the prompt),
+ * falling back to the end of `text` when caret position is unavailable.
+ */
+export function detectMentionAtCaret(
+  text: string,
+  caretOffset?: number | null
+): DetectedMention | null {
+  const end =
+    caretOffset != null && caretOffset >= 0 && caretOffset <= text.length
+      ? caretOffset
+      : text.length;
+  const slice = text.slice(0, end);
+  const m = /(?:^|[\s(])@([^\s@`]{0,64})$/.exec(slice);
+  if (!m) return null;
+  const query = m[1] ?? "";
+  const startIndex = end - query.length - 1;
+  return startIndex >= 0 && text[startIndex] === "@"
+    ? { query, startIndex, endIndex: end }
+    : null;
+}
+
+/**
+ * Splice a mention replacement at `[startIndex, endIndex]` while preserving any trailing text.
+ */
+export function spliceMention(
+  text: string,
+  mention: Pick<DetectedMention, "startIndex" | "endIndex">,
+  insertion: string
+): string {
+  const before = text.slice(0, mention.startIndex);
+  const after = text.slice(mention.endIndex);
+  const needsSpace = after.length === 0 || !/^\s/.test(after);
+  return `${before}${insertion}${needsSpace ? " " : ""}${after}`;
+}

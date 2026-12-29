@@ -7,6 +7,7 @@
 
 use crate::index::is_object_id;
 use crate::{WorkspaceError, WorkspaceResult};
+use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -645,4 +646,206 @@ pub(crate) async fn fallback_identity_envs(repo_root: &Path) -> Vec<(&'static st
 /// Helper to construct an owned env tuple from any `AsRef<OsStr>`.
 pub(crate) fn env_kv(key: &'static str, val: impl AsRef<OsStr>) -> (&'static str, OsString) {
     (key, val.as_ref().to_os_string())
+}
+
+/// Local branch and remote listing for a Git repository.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchesInfo {
+    pub current: Option<String>,
+    pub branches: Vec<String>,
+    pub remotes: Vec<String>,
+}
+
+/// Result of pushing a local branch to a Git remote.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitPushResult {
+    pub remote: String,
+    pub branch: String,
+    pub summary: String,
+}
+
+/// Result of creating a Pull Request via `gh`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestResult {
+    pub url: String,
+    pub head_branch: String,
+    pub base_branch: String,
+}
+
+fn validate_ref_arg(value: &str, label: &str) -> WorkspaceResult<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.len() > 256
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(WorkspaceError::InvalidReference(format!(
+            "Invalid {label}: {trimmed}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// List local branches (excluding internal `ollie/*` worktree branches unless checked out),
+/// the currently checked-out branch, and configured Git remotes.
+pub async fn list_branches(repo_root: &Path) -> WorkspaceResult<GitBranchesInfo> {
+    let current = current_branch(repo_root).await.ok().flatten();
+    let refs_out = run_git_readonly(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:short)",
+            "refs/heads",
+        ],
+    )
+    .await?;
+    let mut branches: Vec<String> = refs_out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if let Some(ref cur) = current {
+        if let Some(pos) = branches.iter().position(|b| b == cur) {
+            if pos > 0 {
+                let item = branches.remove(pos);
+                branches.insert(0, item);
+            }
+        }
+    }
+    let remotes_out = run_git_allow_failure(repo_root, &["remote"]).await?;
+    let remotes: Vec<String> = if remotes_out.success {
+        remotes_out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(GitBranchesInfo {
+        current,
+        branches,
+        remotes,
+    })
+}
+
+/// Push a local branch to the specified remote without `--force`.
+pub async fn push_branch(
+    repo_root: &Path,
+    branch: &str,
+    remote: &str,
+) -> WorkspaceResult<GitPushResult> {
+    let branch = validate_ref_arg(branch, "branch")?;
+    let remote = validate_ref_arg(remote, "remote")?;
+    let check = run_git_allow_failure(repo_root, &["check-ref-format", "--branch", &branch]).await?;
+    if !check.success {
+        return Err(WorkspaceError::InvalidReference(format!(
+            "Invalid branch name: {branch}"
+        )));
+    }
+    if !local_branch_exists(repo_root, &branch).await? {
+        return Err(WorkspaceError::InvalidReference(format!(
+            "Local branch '{branch}' does not exist"
+        )));
+    }
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    let out = run_git(repo_root, &["push", "-u", "--", &remote, &refspec]).await?;
+    let summary = [out.stdout.trim(), out.stderr.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(GitPushResult {
+        remote,
+        branch,
+        summary,
+    })
+}
+
+/// Create a Pull Request using the GitHub CLI (`gh pr create`).
+pub async fn create_pull_request(
+    repo_root: &Path,
+    head_branch: &str,
+    base_branch: &str,
+    title: &str,
+    body: &str,
+    enriched_path: Option<&str>,
+) -> WorkspaceResult<PullRequestResult> {
+    let head = validate_ref_arg(head_branch, "head branch")?;
+    let base = validate_ref_arg(base_branch, "base branch")?;
+    let title = title.trim();
+    if title.is_empty() || title.len() > 256 || title.chars().any(char::is_control) {
+        return Err(WorkspaceError::Other("Invalid PR title".into()));
+    }
+    if body.len() > 32_768 {
+        return Err(WorkspaceError::Other("PR description is too long".into()));
+    }
+
+    let mut cmd = Command::new("gh");
+    cmd.current_dir(repo_root)
+        .args([
+            "pr",
+            "create",
+            "--head",
+            &head,
+            "--base",
+            &base,
+            "--title",
+            title,
+            "--body",
+            body,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true);
+    if let Some(path) = enriched_path {
+        cmd.env("PATH", path);
+    }
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = cmd.output().await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            WorkspaceError::Other(
+                "未找到 GitHub CLI (`gh`)，请先安装并执行 `gh auth login`。 / GitHub CLI (`gh`) not found. Install `gh` and run `gh auth login`."
+                    .into(),
+            )
+        } else {
+            WorkspaceError::Io(err)
+        }
+    })?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(WorkspaceError::Other(format!(
+            "gh pr create failed: {detail}"
+        )));
+    }
+    let url = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("https://") || line.starts_with("http://"))
+        .unwrap_or(stdout.as_str())
+        .to_string();
+    Ok(PullRequestResult {
+        url,
+        head_branch: head,
+        base_branch: base,
+    })
 }

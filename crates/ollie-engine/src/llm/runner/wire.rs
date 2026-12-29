@@ -5,6 +5,7 @@ use ollie_agents::{AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome};
 use ollie_core::{LlmProtocol, TokenUsage};
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub(super) const RATE_LIMIT: &str = "HTTP 429: Model service rate limit reached.";
@@ -15,16 +16,47 @@ const TOO_LARGE: &str = "The model response exceeded the safety limit.";
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * MAX_EVENT_BYTES;
 
-pub(in crate::llm) fn client() -> Result<Client, &'static str> {
+fn build_client() -> Result<Client, &'static str> {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(4)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|_| "Cannot initialize the model client.")
+}
+
+struct PooledClient {
+    runtime_id: Option<tokio::runtime::Id>,
+    client: Client,
+}
+
+/// Reuse a pooled HTTP client per Tokio runtime so consecutive LLM turns and
+/// tool-loop requests share TCP/TLS/HTTP2 connections without ever retaining
+/// a pool tied to an exited test runtime.
+pub(in crate::llm) fn client() -> Result<Client, &'static str> {
+    static POOLED: OnceLock<Mutex<Option<PooledClient>>> = OnceLock::new();
+    let rt_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+    let slot = POOLED.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = slot.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.runtime_id == rt_id {
+                return Ok(cached.client.clone());
+            }
+        }
+    }
+    let fresh = build_client()?;
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(PooledClient {
+            runtime_id: rt_id,
+            client: fresh.clone(),
+        });
+    }
+    Ok(fresh)
 }
 
 pub(in crate::llm) fn authenticate(

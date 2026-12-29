@@ -4,8 +4,10 @@ import { useI18n } from "../i18n";
 import { pushToast, storeActions } from "../ipc/store";
 import type { McpServerConfig } from "../ipc/types";
 import {
+  hasStoredMcpEnvSecrets,
   mcpServerDraft,
   parseMcpServerDraft,
+  storedMcpEnvKeys,
   type McpDraftError,
   type McpServerDraft,
 } from "../utils/mcpServers";
@@ -140,7 +142,11 @@ function ServerEntry({
       icon={Server}
       name={server.name}
       serviceId={server.id}
-      description={[server.command, ...server.args].join(" ")}
+      description={
+        server.transport === "streamable-http"
+          ? `HTTP · ${server.url ?? ""}`
+          : [server.command, ...server.args].join(" ")
+      }
       status={draft ? t("mcpDraft") : t(server.enabled ? "enabled" : "mcpDisabled")}
       tone={draft ? "warn" : server.enabled ? "ok" : "neutral"}
       enabled={server.enabled}
@@ -164,13 +170,17 @@ interface ServerEditorProps extends Pick<ServerEntryProps, "server" | "servers" 
 }
 
 function ServerEditor({ server, servers, busy, commit, draft, onChange, onClose }: ServerEditorProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const zh = locale === "zh-CN";
   const initial = mcpServerDraft(server);
   const values = draft ?? initial;
+  const isHttp = values.transport === "streamable-http";
+  const storedSecrets = hasStoredMcpEnvSecrets(server);
+  const storedKeys = storedMcpEnvKeys(server);
   const [error, setError] = useState<McpDraftError | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [advanced, setAdvanced] = useState(
-    values.args !== initial.args || values.env !== initial.env
+    values.args !== initial.args || values.env !== initial.env || Boolean(values.clearEnv)
   );
   const form = useRef<HTMLFormElement>(null);
 
@@ -184,16 +194,31 @@ function ServerEditor({ server, servers, busy, commit, draft, onChange, onClose 
     if (input instanceof HTMLElement) input.focus();
   }, [error]);
 
-  const field = (key: keyof McpServerDraft) => ({
+  const updateValues = (next: McpServerDraft) => {
+    setError(null);
+    const dirty =
+      next.name !== initial.name ||
+      next.id !== initial.id ||
+      (next.transport ?? "stdio") !== (initial.transport ?? "stdio") ||
+      (next.url ?? "") !== (initial.url ?? "") ||
+      next.command !== initial.command ||
+      next.args !== initial.args ||
+      next.env !== initial.env ||
+      Boolean(next.clearEnv) !== Boolean(initial.clearEnv);
+    onChange(dirty ? next : null);
+  };
+
+  const field = (key: "name" | "id" | "command" | "url" | "args" | "env") => ({
     name: key,
-    value: values[key],
+    value: values[key] ?? "",
     "aria-invalid": error?.field === key,
-    disabled: busy || confirmDelete,
+    disabled: busy || confirmDelete || (key === "env" && Boolean(values.clearEnv)),
     onChange: ({ target }: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-      setError(null);
-      const next = { ...values, [key]: target.value };
-      const dirty = Object.entries(next).some(([k, v]) => v !== initial[k as keyof McpServerDraft]);
-      onChange(dirty ? next : null);
+      updateValues({
+        ...values,
+        [key]: target.value,
+        ...(key === "env" ? { clearEnv: false } : {}),
+      });
     },
   });
 
@@ -219,7 +244,10 @@ function ServerEditor({ server, servers, busy, commit, draft, onChange, onClose 
     if (await commit(next, t("mcpServerDeletedToast", { name: server.name }))) onClose();
   };
 
-  const envCount = values.env.split(/\r?\n/).filter((line) => line.trim()).length;
+  const draftEnvCount = values.env.split(/\r?\n/).filter((line) => line.trim()).length;
+  const envCount = storedSecrets
+    ? (values.clearEnv ? 0 : draftEnvCount > 0 ? draftEnvCount : storedKeys.length)
+    : draftEnvCount;
 
   return (
     <form
@@ -254,41 +282,102 @@ function ServerEditor({ server, servers, busy, commit, draft, onChange, onClose 
           />
         </label>
       </div>
-      <label className="field-group">
-        <span className="field-label">{t("mcpServerCommandLabel")}</span>
-        <input
-          className="input mono"
-          {...field("command")}
-          placeholder={t("mcpServerCommandPlaceholder")}
-          spellCheck={false}
-          required
-        />
-      </label>
+      <div className="field-group">
+        <span className="field-label">{zh ? "传输方式" : "Transport"}</span>
+        <div style={{ display: "flex", gap: 6 }}>
+          <button
+            type="button"
+            className={`btn btn-sm${!isHttp ? " btn-primary" : ""}`}
+            disabled={busy || confirmDelete}
+            onClick={() => updateValues({ ...values, transport: "stdio" })}
+          >
+            {zh ? "本地 Stdio" : "Local Stdio"}
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm${isHttp ? " btn-primary" : ""}`}
+            disabled={busy || confirmDelete}
+            onClick={() => updateValues({ ...values, transport: "streamable-http", url: values.url ?? "" })}
+          >
+            {zh ? "远端 Streamable HTTP" : "Remote Streamable HTTP"}
+          </button>
+        </div>
+      </div>
+      {isHttp ? (
+        <label className="field-group">
+          <span className="field-label">{zh ? "服务 URL (HTTPS / localhost)" : "Endpoint URL (HTTPS / localhost)"}</span>
+          <input
+            className="input mono"
+            {...field("url")}
+            placeholder="https://mcp.example.com/mcp"
+            spellCheck={false}
+            required
+          />
+        </label>
+      ) : (
+        <label className="field-group">
+          <span className="field-label">{t("mcpServerCommandLabel")}</span>
+          <input
+            className="input mono"
+            {...field("command")}
+            placeholder={t("mcpServerCommandPlaceholder")}
+            spellCheck={false}
+            required
+          />
+        </label>
+      )}
       <ToolDisclosure
         icon={SlidersHorizontal}
-        label={t("mcpAdvancedFields")}
+        label={isHttp ? (zh ? "请求头与认证" : "Headers & Authentication") : t("mcpAdvancedFields")}
         status={envCount ? t("mcpEnvCount", { count: envCount }) : undefined}
         open={advanced}
         onOpenChange={setAdvanced}
       >
+        {!isHttp && (
+          <label className="field-group">
+            <span className="field-label">{t("mcpServerArgsLabel")}</span>
+            <textarea
+              className="textarea mono"
+              {...field("args")}
+              rows={2}
+              placeholder={t("mcpServerArgsPlaceholder")}
+              spellCheck={false}
+            />
+            <span className="field-hint">{t("mcpServerArgsHint")}</span>
+          </label>
+        )}
         <label className="field-group">
-          <span className="field-label">{t("mcpServerArgsLabel")}</span>
-          <textarea
-            className="textarea mono"
-            {...field("args")}
-            rows={2}
-            placeholder={t("mcpServerArgsPlaceholder")}
-            spellCheck={false}
-          />
-          <span className="field-hint">{t("mcpServerArgsHint")}</span>
-        </label>
-        <label className="field-group">
-          <span className="field-label">{t("mcpServerEnvLabel")}</span>
+          <span className="field-label">
+            {isHttp ? (zh ? "HTTP 请求头（可选，存入系统凭据库）" : "HTTP Headers (Optional, stored in OS keychain)") : t("mcpServerEnvLabel")}
+          </span>
+          {storedSecrets && (
+            <div className="field-hint" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <span>
+                {values.clearEnv
+                  ? t("mcpServerEnvClearing")
+                  : t("mcpServerEnvStored", { keys: storedKeys.join(", ") })}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy || confirmDelete}
+                onClick={() => updateValues({ ...values, env: "", clearEnv: !values.clearEnv })}
+              >
+                {values.clearEnv ? t("mcpServerEnvKeep") : t("mcpServerEnvClear")}
+              </button>
+            </div>
+          )}
           <textarea
             className="textarea mono"
             {...field("env")}
             rows={3}
-            placeholder={t("mcpServerEnvPlaceholder")}
+            placeholder={
+              storedSecrets
+                ? t("mcpServerEnvReplacePlaceholder")
+                : isHttp
+                  ? "Authorization=Bearer ...\nX-API-Key=..."
+                  : t("mcpServerEnvPlaceholder")
+            }
             spellCheck={false}
           />
           <span className="field-hint">{t("mcpServerEnvHint")}</span>

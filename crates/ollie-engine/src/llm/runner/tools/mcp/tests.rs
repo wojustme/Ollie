@@ -4,6 +4,7 @@ fn server() -> ResolvedMcpServer {
     ResolvedMcpServer {
         id: "docs".into(),
         command: "/bin/sh".into(),
+        url: None,
         args: vec!["fixture.sh".into(), "--api-key=demo-option".into()],
         env: [("API_TOKEN".to_owned(), "demo-secret".to_owned())].into(),
     }
@@ -87,6 +88,139 @@ async fn invalid_or_reserved_requests_cannot_launch_a_child() {
             INVALID
         );
     }
+}
+
+#[tokio::test]
+async fn streamable_http_mcp_supports_sse_session_headers_and_redaction() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        for step in 0..4 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer secret-http-token"),
+                "missing auth header: {req}"
+            );
+            let body_start = req.find("\r\n\r\n").unwrap() + 4;
+            let payload: Value = serde_json::from_str(req[body_start..].trim()).unwrap();
+            let method = payload["method"].as_str().unwrap_or("");
+            let response = match method {
+                "initialize" => {
+                    assert_eq!(step, 0);
+                    let json = json!({
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": { "tools": {} }
+                        }
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    )
+                }
+                "notifications/initialized" => {
+                    assert!(req.to_ascii_lowercase().contains("mcp-session-id: sess-42"));
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                }
+                "tools/list" => {
+                    assert!(req.to_ascii_lowercase().contains("mcp-session-id: sess-42"));
+                    let sse = format!(
+                        "event: message\ndata: {}\n\n",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": payload["id"],
+                            "result": {
+                                "tools": [{
+                                    "name": "remote.echo",
+                                    "description": "Echo over HTTP",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": { "q": { "type": "string" } },
+                                        "required": ["q"]
+                                    }
+                                }]
+                            }
+                        })
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                }
+                "tools/call" => {
+                    let json = json!({
+                        "jsonrpc": "2.0",
+                        "id": payload["id"],
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": "HTTP answer ok secret-http-token"
+                            }]
+                        }
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    )
+                }
+                other => panic!("unexpected method: {other}"),
+            };
+            sock.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let remote_srv = ResolvedMcpServer {
+        id: "remote_docs".into(),
+        command: String::new(),
+        url: Some(format!("http://{addr}/mcp")),
+        args: Vec::new(),
+        env: [(
+            "Authorization".to_string(),
+            "Bearer secret-http-token".to_string(),
+        )]
+        .into(),
+    };
+    let (out, ok) = run(
+        &remote_srv,
+        dir.path(),
+        Some("remote.echo"),
+        &json!({ "q": "hi" }),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    srv_task.await.unwrap();
+    assert!(ok);
+    assert!(out.contains("HTTP answer ok"), "{out}");
+    assert!(!out.contains("secret-http-token"), "token leaked: {out}");
+
+    // Non-loopback plaintext HTTP must be rejected.
+    let bad_srv = ResolvedMcpServer {
+        url: Some("http://example.com/mcp".into()),
+        ..remote_srv
+    };
+    assert_eq!(
+        run(&bad_srv, dir.path(), None, &json!({}), &CancellationToken::new())
+            .await
+            .unwrap_err(),
+        INVALID
+    );
 }
 
 #[cfg(unix)]

@@ -255,6 +255,15 @@ pub async fn diff(
         View::Preview { preferred_path } => DiffView::Preview {
             preferred_path: preferred_path.as_deref(),
         },
+        View::SummaryWithOptions {
+            preview,
+            include_stats,
+            head_ref,
+        } => DiffView::SummaryWithOptions {
+            preview: preview.as_ref().map(|p| p.as_deref()),
+            include_stats: *include_stats,
+            head_ref: head_ref.as_deref(),
+        },
         View::File {
             path,
             old_path,

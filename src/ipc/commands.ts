@@ -436,6 +436,68 @@ export async function landWorktree(
   return invoke<LandWorktreeResult>("land_worktree", { threadId, request });
 }
 
+export interface GitBranchesInfo {
+  current: string | null;
+  branches: string[];
+  remotes: string[];
+}
+
+export interface GitPushResult {
+  remote: string;
+  branch: string;
+  summary: string;
+}
+
+export interface PullRequestResult {
+  url: string;
+  headBranch: string;
+  baseBranch: string;
+}
+
+export async function listProjectBranches(projectId: string): Promise<GitBranchesInfo> {
+  if (!isTauriRuntime()) {
+    return { current: "main", branches: ["main", "develop"], remotes: ["origin"] };
+  }
+  return invoke<GitBranchesInfo>("list_project_branches", { projectId });
+}
+
+export async function pushProjectBranch(
+  projectId: string,
+  branch: string,
+  remote?: string | null
+): Promise<GitPushResult> {
+  if (!isTauriRuntime()) {
+    const targetRemote = remote || "origin";
+    return {
+      remote: targetRemote,
+      branch,
+      summary: `Preview push: ${branch} -> ${targetRemote}/${branch}`,
+    };
+  }
+  return invoke<GitPushResult>("push_project_branch", {
+    projectId,
+    branch,
+    remote: remote ?? null,
+  });
+}
+
+export async function createPullRequest(params: {
+  projectId: string;
+  headBranch: string;
+  baseBranch: string;
+  title: string;
+  body: string;
+}): Promise<PullRequestResult> {
+  if (!isTauriRuntime()) {
+    return {
+      url: `https://github.com/example/repo/pull/1`,
+      headBranch: params.headBranch,
+      baseBranch: params.baseBranch,
+    };
+  }
+  return invoke<PullRequestResult>("create_pull_request", params);
+}
+
 export async function listWorkspaceFiles(params: {
   threadId?: string | null;
   projectId?: string | null;
@@ -662,6 +724,16 @@ export async function exportThreadPatch(threadId: string): Promise<string | null
 export async function revealInFileManager(path: string): Promise<void> {
   if (!isTauriRuntime()) return withPreview((api) => api.revealInFileManager(path));
   return invoke<void>("reveal_in_file_manager", { path });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return;
+  if (!isTauriRuntime()) {
+    window.open(trimmed, "_blank", "noopener,noreferrer");
+    return;
+  }
+  return invoke<void>("open_external_url", { url: trimmed });
 }
 
 // Native File / Folder Dialogs

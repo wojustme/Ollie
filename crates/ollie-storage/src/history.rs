@@ -214,7 +214,7 @@ impl OllieStore {
         agent_id: Option<&str>,
         max_gap: i64,
     ) -> OllieResult<Option<(SessionBinding, i64)>> {
-        self.conn.lock().query_row(
+        self.read_conn().query_row(
             "WITH tip AS (SELECT MAX(seq) AS seq FROM turns WHERE thread_id=?1)
              SELECT b.turn_id,b.agent_id,b.session_id,b.account_id,b.workspace_root,b.epoch,b.instructions,
                     b.has_model_override,b.has_effort_override,b.has_speed_override,tip.seq-t.seq
@@ -270,8 +270,7 @@ impl OllieStore {
         before: Option<i64>,
     ) -> OllieResult<Option<String>> {
         let previous: Option<String> = self
-            .conn
-            .lock()
+            .read_conn()
             .query_row(
                 "SELECT agent_id FROM turns WHERE thread_id=?1 AND status='completed' AND seq<?3
                  AND (review_of_seq IS NULL OR agent_id<>?2) ORDER BY seq DESC LIMIT 1",
@@ -284,7 +283,7 @@ impl OllieStore {
     }
 
     pub fn writer_at_or_before(&self, thread_id: &str, seq: i64) -> OllieResult<Option<i64>> {
-        self.conn.lock().query_row(
+        self.read_conn().query_row(
             "SELECT MAX(seq) FROM turns WHERE thread_id=?1 AND seq<=?2 AND review_of_seq IS NULL",
             params![thread_id,seq], |r| r.get(0)
         ).map_err(storage_err)

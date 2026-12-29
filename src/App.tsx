@@ -7,6 +7,7 @@ import { getState, storeActions, useStoreSelector } from "./ipc/store";
 import { Sidebar } from "./panes/Sidebar";
 import { Header } from "./panes/Header";
 import { ConversationPane } from "./panes/ConversationPane";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./components/ssh.css";
 import { ToastHost } from "./components/ToastHost";
 import { usePerformance } from "./usePerformance";
@@ -179,6 +180,8 @@ export const App: React.FC = () => {
       } else if (action === "new_chat") {
         const th = s.threads.find((item) => item.threadId === s.activeThreadId);
         storeActions.startDraftThread(th?.projectId ?? s.draftThread?.projectId ?? null);
+      } else if (action === "approvals") {
+        storeActions.setActiveTab("approvals");
       } else if (action === "new_project") {
         storeActions.openModal("project", null);
       } else if (action === "toggle_sidebar") {
@@ -369,7 +372,9 @@ export const App: React.FC = () => {
           <div ref={paneBody} className={`app-pane-body${showSplitDiff ? " has-split-diff" : ""}`}>
             {activeTab === "chat" && (!drawerRequested || showSplitDiff) && (
               <div className="app-chat-column">
-                <ConversationPane />
+                <ErrorBoundary scope="conversation" resetKey={activeThreadId} allowReload>
+                  <ConversationPane />
+                </ErrorBoundary>
               </div>
             )}
             {showSplitDiff && (
@@ -402,44 +407,55 @@ export const App: React.FC = () => {
                 className={showSplitDiff ? "split-diff-drawer" : undefined}
                 style={showSplitDiff ? { width: layout.width } : { display: "contents" }}
               >
-                <Suspense fallback={paneFallback}>
-                  <GitDiffPane
-                    key={activeThreadId}
-                    mode={showSplitDiff ? "drawer" : "full"}
-                    canSplit={layout.canSplit}
-                    fullWidth={showSplitDiff ? 0 : paneWidth}
-                  />
-                </Suspense>
+                <ErrorBoundary scope="diff" resetKey={activeThreadId}>
+                  <Suspense fallback={paneFallback}>
+                    <GitDiffPane
+                      key={activeThreadId}
+                      mode={showSplitDiff ? "drawer" : "full"}
+                      canSplit={layout.canSplit}
+                      fullWidth={showSplitDiff ? 0 : paneWidth}
+                    />
+                  </Suspense>
+                </ErrorBoundary>
               </div>
             )}
             {activeTab === "workbench" && (
-              <Suspense fallback={paneFallback}>
-                <Workbench key={JSON.stringify([activeThreadId, workbenchLaunch])} />
-              </Suspense>
+              <ErrorBoundary scope="workbench" resetKey={activeThreadId}>
+                <Suspense fallback={paneFallback}>
+                  <Workbench key={JSON.stringify([activeThreadId, workbenchLaunch])} />
+                </Suspense>
+              </ErrorBoundary>
             )}
             {activeTab === "approvals" && (
-              <Suspense fallback={paneFallback}>
-                <ApprovalsPane />
-              </Suspense>
+              <ErrorBoundary scope="approvals" resetKey={activeTab}>
+                <Suspense fallback={paneFallback}>
+                  <ApprovalsPane />
+                </Suspense>
+              </ErrorBoundary>
             )}
             {activeTab === "arena" && (
-              <Suspense fallback={paneFallback}>
-                <ArenaPane />
-              </Suspense>
+              <ErrorBoundary scope="arena" resetKey={activeTab}>
+                <Suspense fallback={paneFallback}>
+                  <ArenaPane />
+                </Suspense>
+              </ErrorBoundary>
             )}
             {(activeTab === "settings" || activeTab === "agents") && (
-              <Suspense fallback={paneFallback}>
-                <SettingsWorkbench
-                  section={activeTab === "agents" ? "agents" : settingsSection}
-                  onSectionChange={(next) => storeActions.setSettingsSection(next)}
-                />
-              </Suspense>
+              <ErrorBoundary scope="settings" resetKey={`${activeTab}:${settingsSection}`}>
+                <Suspense fallback={paneFallback}>
+                  <SettingsWorkbench
+                    section={activeTab === "agents" ? "agents" : settingsSection}
+                    onSectionChange={(next) => storeActions.setSettingsSection(next)}
+                  />
+                </Suspense>
+              </ErrorBoundary>
             )}
           </div>
         </main>
       </div>
 
-      <Suspense fallback={null}>
+      <ErrorBoundary scope="modal" resetKey={typeof activeModal === "string" ? activeModal : activeModal?.type ?? null}>
+        <Suspense fallback={null}>
         {(activeModal === "project" || activeModal === "ssh") && (activeModal === "project" && modalProject?.ssh
           ? <EditSshProject project={modalProject} />
           : <ProjectModal key={modalProject?.projectId} project={modalProject} remote={activeModal === "ssh"} />)}
@@ -453,7 +469,8 @@ export const App: React.FC = () => {
         {activeModal === "search" && <SearchModal />}
         {activeModal === "tasks" && <TaskOverview />}
         {activeModal === "command" && <CommandPalette />}
-      </Suspense>
+        </Suspense>
+      </ErrorBoundary>
 
       <ToastHost />
     </I18nContext.Provider>

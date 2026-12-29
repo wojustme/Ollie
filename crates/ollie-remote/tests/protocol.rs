@@ -50,6 +50,7 @@ async fn only_forwards_remote_turn_fields() {
     local.mcp_servers.push(ResolvedMcpServer {
         id: "local".into(),
         command: "/private-binary".into(),
+        url: None,
         args: vec![],
         env: Default::default(),
     });

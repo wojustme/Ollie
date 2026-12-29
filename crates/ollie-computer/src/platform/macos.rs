@@ -15,7 +15,9 @@ use core_foundation::dictionary::{
 };
 use core_foundation::number::{CFNumber, CFNumberGetTypeID};
 use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
-use core_graphics::event::CGEvent;
+use core_graphics::event::{
+    CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
+};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use enigo::{Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
@@ -630,16 +632,18 @@ impl PlatformBackend for MacosBackend {
     }
 
     fn mouse_click(&self, x: i32, y: i32, button: MouseButton, clicks: u8) -> ComputerResult<()> {
+        let count = clicks.clamp(1, 3);
+        if count > 1 {
+            return post_cg_multi_click(x, y, button, count);
+        }
         self.with_enigo(|enigo| {
             enigo
                 .move_mouse(x, y, Coordinate::Abs)
                 .map_err(|err| ComputerError::InputFailed(format!("mouse_move failed: {err}")))?;
             let mapped = map_button(button);
-            for _ in 0..clicks.clamp(1, 3) {
-                enigo
-                    .button(mapped, Direction::Click)
-                    .map_err(|err| ComputerError::InputFailed(format!("mouse_click failed: {err}")))?;
-            }
+            enigo
+                .button(mapped, Direction::Click)
+                .map_err(|err| ComputerError::InputFailed(format!("mouse_click failed: {err}")))?;
             Ok(())
         })
     }
@@ -1336,6 +1340,60 @@ unsafe fn dict_get_i32(dict: CFDictionaryRef, key: &str) -> Option<i32> {
     }
     let num = CFNumber::wrap_under_get_rule(val.cast());
     num.to_i32()
+}
+
+fn cg_mouse_event_types(button: MouseButton) -> (CGEventType, CGEventType, CGMouseButton) {
+    match button {
+        MouseButton::Left => (
+            CGEventType::LeftMouseDown,
+            CGEventType::LeftMouseUp,
+            CGMouseButton::Left,
+        ),
+        MouseButton::Right => (
+            CGEventType::RightMouseDown,
+            CGEventType::RightMouseUp,
+            CGMouseButton::Right,
+        ),
+        MouseButton::Middle => (
+            CGEventType::OtherMouseDown,
+            CGEventType::OtherMouseUp,
+            CGMouseButton::Center,
+        ),
+    }
+}
+
+fn post_cg_multi_click(x: i32, y: i32, button: MouseButton, clicks: u8) -> ComputerResult<()> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|_| {
+        ComputerError::InputFailed("Failed to create CGEventSource for multi-click".to_string())
+    })?;
+    let point = CGPoint::new(f64::from(x), f64::from(y));
+    let (down_type, up_type, cg_button) = cg_mouse_event_types(button);
+
+    // Move cursor to the target first so hover state matches the click location.
+    if let Ok(move_ev) =
+        CGEvent::new_mouse_event(source.clone(), CGEventType::MouseMoved, point, cg_button)
+    {
+        move_ev.post(CGEventTapLocation::HID);
+    }
+
+    for click_state in 1..=clicks.clamp(1, 3) {
+        let down = CGEvent::new_mouse_event(source.clone(), down_type, point, cg_button).map_err(
+            |_| ComputerError::InputFailed("Failed to create CGEvent mouse down".to_string()),
+        )?;
+        down.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(click_state));
+        down.post(CGEventTapLocation::HID);
+
+        let up = CGEvent::new_mouse_event(source.clone(), up_type, point, cg_button).map_err(
+            |_| ComputerError::InputFailed("Failed to create CGEvent mouse up".to_string()),
+        )?;
+        up.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(click_state));
+        up.post(CGEventTapLocation::HID);
+
+        if click_state < clicks {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    Ok(())
 }
 
 unsafe fn dict_get_f64(dict: CFDictionaryRef, key: &str) -> Option<f64> {

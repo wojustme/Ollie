@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ITheme } from "@xterm/xterm";
-import { Copy, MessageSquarePlus, Plus, SquareTerminal, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Copy, MessageSquarePlus, Plus, Search, SquareTerminal, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { isTauriRuntime } from "../ipc/commands";
+import { isTauriRuntime, openExternalUrl } from "../ipc/commands";
 import { pushToast } from "../ipc/store";
 import { activeTerminal, type Scope, type TerminalTab as Tab } from "./model";
 import { closeTerminal, previews, rendered, scopeKey, selected, terminalChanges } from "./terminals";
@@ -77,9 +77,37 @@ function Screen({ projectId, threadId, tab, onInsert, onExit }: Props & {
   const [error, setError] = useState("");
   const [truncated, setTruncated] = useState(false);
   const [dimensions, setDimensions] = useState("");
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findMatches, setFindMatches] = useState<number[]>([]);
+  const [findIdx, setFindIdx] = useState(0);
   const { id } = tab;
   const initialExit = useRef(tab.exitCode);
   const native = isTauriRuntime();
+
+  const runTerminalSearch = (query: string, jumpTo = 0) => {
+    const tty = term.current;
+    const needle = query.trim().toLowerCase();
+    if (!tty || !needle) {
+      setFindMatches([]);
+      setFindIdx(0);
+      return;
+    }
+    const buf = tty.buffer.active;
+    const hits: number[] = [];
+    for (let i = 0; i < buf.length; i += 1) {
+      const line = buf.getLine(i)?.translateToString(true);
+      if (line && line.toLowerCase().includes(needle)) hits.push(i);
+    }
+    setFindMatches(hits);
+    if (hits.length > 0) {
+      const next = ((jumpTo % hits.length) + hits.length) % hits.length;
+      setFindIdx(next);
+      tty.scrollToLine(Math.max(0, hits[next]! - Math.floor(tty.rows / 3)));
+    } else {
+      setFindIdx(0);
+    }
+  };
 
   useEffect(() => {
     const host = mount.current!;
@@ -88,16 +116,31 @@ function Screen({ projectId, threadId, tab, onInsert, onExit }: Props & {
     const tty = new Terminal({
       fontFamily: getComputedStyle(host).getPropertyValue("--font-mono").trim(),
       fontSize: 13, lineHeight: 1.26, cursorBlink: native, minimumContrastRatio: 4.5,
-      scrollback: 10000, macOptionIsMeta: true, theme: colors(), linkHandler: { activate() {} },
+      scrollback: 10000, macOptionIsMeta: true, theme: colors(),
+      linkHandler: {
+        activate(_event, uri) {
+          if (/^https?:\/\//i.test(uri)) {
+            void openExternalUrl(uri);
+          }
+        },
+      },
       disableStdin: !native || initialExit.current !== null,
     });
     term.current = tty;
     const fit = new FitAddon();
     tty.loadAddon(fit);
     tty.open(host);
-    tty.attachCustomKeyEventHandler((event) =>
-      !((event.ctrlKey || event.metaKey) && (event.key === "5" ||
-        (event.shiftKey && !event.altKey && event.key.toLowerCase() === "j"))));
+    tty.attachCustomKeyEventHandler((event) => {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+        if (event.type === "keydown") {
+          event.preventDefault();
+          setFindOpen(true);
+        }
+        return false;
+      }
+      return !((event.ctrlKey || event.metaKey) && (event.key === "5" ||
+        (event.shiftKey && !event.altKey && event.key.toLowerCase() === "j")));
+    });
     const observer = new MutationObserver(() => { tty.options.theme = colors(); });
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     const resize = new ResizeObserver(() => fit.fit());
@@ -192,6 +235,52 @@ function Screen({ projectId, threadId, tab, onInsert, onExit }: Props & {
           const text = term.current?.getSelection();
           if (text) void navigator.clipboard.writeText(text).catch((e) => pushToast(String(e), "error"));
         }}><Copy size={14} /></button>
+      {findOpen ? (
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          <input
+            className="input"
+            autoFocus
+            style={{ height: 26, width: 170, fontSize: 12 }}
+            value={findQuery}
+            placeholder={zh ? "搜索终端缓冲…" : "Find in terminal…"}
+            onChange={(e) => {
+              setFindQuery(e.target.value);
+              runTerminalSearch(e.target.value, 0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setFindOpen(false);
+                term.current?.focus();
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                runTerminalSearch(findQuery, findIdx + (e.shiftKey ? -1 : 1));
+              }
+            }}
+          />
+          {findQuery.trim() && (
+            <small className="mono">{findMatches.length ? `${findIdx + 1}/${findMatches.length}` : "0/0"}</small>
+          )}
+          <button type="button" className="icon-btn icon-btn-sm" disabled={!findMatches.length}
+            aria-label={zh ? "上一个匹配" : "Previous match"}
+            onClick={() => runTerminalSearch(findQuery, findIdx - 1)}><ChevronUp size={13} /></button>
+          <button type="button" className="icon-btn icon-btn-sm" disabled={!findMatches.length}
+            aria-label={zh ? "下一个匹配" : "Next match"}
+            onClick={() => runTerminalSearch(findQuery, findIdx + 1)}><ChevronDown size={13} /></button>
+          <button type="button" className="icon-btn icon-btn-sm" aria-label={zh ? "关闭查找" : "Close find"}
+            onClick={() => { setFindOpen(false); term.current?.focus(); }}><X size={13} /></button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          className="icon-btn icon-btn-sm"
+          title={zh ? "在终端中查找 (Mod+F)" : "Find in terminal (Mod+F)"}
+          aria-label={zh ? "在终端中查找" : "Find in terminal"}
+          onClick={() => setFindOpen(true)}
+        >
+          <Search size={14} />
+        </button>
+      )}
       <button type="button" className="btn btn-sm" disabled={!hasSelection} title={insert}
         onClick={() => {
           const text = term.current?.getSelection();

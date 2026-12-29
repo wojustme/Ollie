@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { isTauriRuntime } from "../ipc/commands";
+
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
 
 export const CLICK_RIPPLE_EVENT = "ollie://click-ripple";
 export const CLICK_RIPPLE_ANIMATION_MS = 360;

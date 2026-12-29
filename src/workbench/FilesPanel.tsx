@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  ChevronDown, ChevronRight, ChevronUp, Copy, FileCode2, FileText, Folder, FolderOpen,
-  MessageSquarePlus, RefreshCw, Search, ShieldAlert, X,
+  ChevronDown, ChevronRight, ChevronUp, Copy, FileCode2, FileSearch, FileText, Folder, FolderOpen,
+  MessageSquarePlus, Pencil, RefreshCw, Save, Search, ShieldAlert, X,
 } from "lucide-react";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { useI18n } from "../i18n";
@@ -16,6 +16,8 @@ type Props = Scope & { onInsert: (text: string) => void };
 type FileEntry = { path: string; directory: boolean };
 type Listing = { entries: FileEntry[]; truncated: boolean };
 type Preview = { size: number; text: string | null; truncated: boolean };
+type SearchHit = { path: string; line: number; snippet: string };
+type TextSearch = { hits: SearchHit[]; truncated: boolean };
 
 const demo = new Map([
   ["README.md", "# Ollie\n\nA desktop workspace for programming agents.\n\n## Development\n\nRun `pnpm dev` to preview the interface."],
@@ -51,6 +53,30 @@ async function read(scope: Scope, path: string): Promise<Preview> {
   if (isTauriRuntime()) return invoke("read_workbench_file", { ...scope, path });
   const text = demo.get(path) ?? "";
   return { text, size: new TextEncoder().encode(text).length, truncated: false };
+}
+
+async function searchContent(scope: Scope, query: string): Promise<TextSearch> {
+  if (isTauriRuntime()) {
+    return invoke("search_workbench_content", { ...scope, query, caseSensitive: false });
+  }
+  const needle = query.toLowerCase();
+  const hits: SearchHit[] = [];
+  for (const [path, text] of demo.entries()) {
+    text.split("\n").forEach((line, idx) => {
+      if (line.toLowerCase().includes(needle)) {
+        hits.push({ path, line: idx + 1, snippet: line.trim().slice(0, 140) });
+      }
+    });
+  }
+  return { hits, truncated: false };
+}
+
+async function saveFile(scope: Scope, path: string, content: string): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>("write_workbench_file", { ...scope, path, content });
+  }
+  demo.set(path, content);
+  return new TextEncoder().encode(content).length;
 }
 
 // Discovery supplies hints only. Don't follow nested manifests, execute scripts
@@ -132,15 +158,25 @@ function FileTree(props: TreeProps) {
   );
 }
 
-function FilePreview({ scope, path, onInsert }: { scope: Scope; path: string; onInsert: Props["onInsert"] }) {
+function FilePreview({ scope, path, onInsert, jumpLine }: {
+  scope: Scope;
+  path: string;
+  onInsert: Props["onInsert"];
+  jumpLine?: number;
+}) {
   const { t, locale } = useI18n();
   const zh = locale === "zh-CN";
   const [preview, setPreview] = useState<Preview>();
   const [error, setError] = useState("");
   const [revealed, setRevealed] = useState(() => !sensitivePath(path));
-  const [selection, setSelection] = useState<{ anchor: number; end: number }>();
+  const [selection, setSelection] = useState<{ anchor: number; end: number } | undefined>(
+    jumpLine ? { anchor: jumpLine, end: jumpLine } : undefined
+  );
   const [search, setSearch] = useState<string | null>(null);
   const [index, setIndex] = useState(0);
+  const [editing, setEditing] = useState(false);
+  const [draftText, setDraftText] = useState("");
+  const [saving, setSaving] = useState(false);
   const searchBox = useRef<HTMLInputElement>(null);
   const code = useRef<VirtuosoHandle>(null);
   useEffect(() => {
@@ -152,6 +188,15 @@ function FilePreview({ scope, path, onInsert }: { scope: Scope; path: string; on
     );
     return () => { current = false; };
   }, [scope, path, revealed]);
+
+  useEffect(() => {
+    if (jumpLine && preview?.text) {
+      setSelection({ anchor: jumpLine, end: jumpLine });
+      requestAnimationFrame(() => {
+        code.current?.scrollToIndex({ index: Math.max(0, jumpLine - 1), align: "center" });
+      });
+    }
+  }, [jumpLine, preview]);
 
   const lines = useMemo(() => preview?.text?.split(/\r?\n/) ?? [], [preview]);
   const matches = useMemo(() => {
@@ -167,7 +212,7 @@ function FilePreview({ scope, path, onInsert }: { scope: Scope; path: string; on
     if (current !== undefined) code.current?.scrollToIndex({ index: current, align: "center" });
   }, [current, search]);
   useEffect(() => {
-    if (!preview?.text) return;
+    if (!preview?.text || editing) return;
     const shortcut = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "f" ||
         e.defaultPrevented || document.querySelector("[role=dialog]")) return;
@@ -177,7 +222,26 @@ function FilePreview({ scope, path, onInsert }: { scope: Scope; path: string; on
     };
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, [preview]);
+  }, [preview, editing]);
+
+  const canEdit = Boolean(revealed && preview && preview.text !== null && !preview.truncated);
+  const dirty = editing && draftText !== (preview?.text ?? "");
+
+  const handleSave = async () => {
+    if (!editing || saving || !dirty) return;
+    setSaving(true);
+    try {
+      const bytes = await saveFile(scope, path, draftText);
+      setPreview({ size: bytes, text: draftText, truncated: false });
+      setEditing(false);
+      pushToast(zh ? `已保存 ${path}` : `Saved ${path}`, "info");
+    } catch (err) {
+      pushToast(String(err), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   function navigate(step: number) {
     if (matches.length) {
       const next = (index + matches.length + step) % matches.length;
@@ -201,7 +265,42 @@ function FilePreview({ scope, path, onInsert }: { scope: Scope; path: string; on
       <div className="wb-files-header">
         <bdi className="mono" title={path}>{path}</bdi>
         {size && <small>{size}</small>}
-        {!!preview?.text && <button type="button" className="icon-btn" title={find} aria-label={find}
+        {dirty && <small style={{ color: "var(--status-warn)" }}>{zh ? "未保存" : "Unsaved"}</small>}
+        {canEdit && !editing && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            title={zh ? "编辑此文件" : "Edit this file"}
+            onClick={() => {
+              setDraftText(preview?.text ?? "");
+              setEditing(true);
+              setSearch(null);
+            }}
+          >
+            <Pencil size={13} />{zh ? "编辑" : "Edit"}
+          </button>
+        )}
+        {editing && (
+          <>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={!dirty || saving}
+              onClick={() => void handleSave()}
+            >
+              <Save size={13} />{saving ? (zh ? "保存中…" : "Saving…") : (zh ? "保存" : "Save")}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={saving}
+              onClick={() => setEditing(false)}
+            >
+              {zh ? "取消" : "Cancel"}
+            </button>
+          </>
+        )}
+        {!editing && !!preview?.text && <button type="button" className="icon-btn" title={find} aria-label={find}
           aria-expanded={search !== null}
           onClick={() => search === null ? setSearch("") : hideFind()}><Search size={14} /></button>}
         <button type="button" className="icon-btn" title={copy} aria-label={copy} onClick={async () => {
@@ -233,6 +332,37 @@ function FilePreview({ scope, path, onInsert }: { scope: Scope; path: string; on
       ) : error ? <div className="wb-files-note" role="alert">{error}</div> :
         !preview ? <div className="wb-files-note">{zh ? "加载中…" : "Loading…"}</div> :
         preview.text === null ? <div className="wb-files-note">{zh ? "此文件无法以 UTF-8 文本预览" : "No UTF-8 text preview for this file"}</div> :
+        editing ? (
+          <textarea
+            className="mono"
+            spellCheck={false}
+            value={draftText}
+            disabled={saving}
+            onChange={(e) => setDraftText(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                e.preventDefault();
+                void handleSave();
+              } else if (e.key === "Escape" && !dirty) {
+                e.stopPropagation();
+                setEditing(false);
+              }
+            }}
+            style={{
+              flex: 1,
+              minHeight: 0,
+              width: "100%",
+              resize: "none",
+              border: "none",
+              outline: "none",
+              padding: "10px 14px",
+              fontSize: 12.5,
+              lineHeight: 1.55,
+              background: "var(--bg-elevated)",
+              color: "var(--ink-primary)",
+            }}
+          />
+        ) :
         !preview.text ? <div className="wb-files-note">{zh ? "空文件" : "Empty file"}</div> :
         <>
           {search !== null && <div className="wb-files-header wb-files-find">
@@ -278,19 +408,117 @@ function FilePreview({ scope, path, onInsert }: { scope: Scope; path: string; on
   );
 }
 
+function ContentSearchList({
+  scope,
+  query,
+  selected,
+  onPick,
+}: {
+  scope: Scope;
+  query: string;
+  selected: string;
+  onPick: (path: string, line: number) => void;
+}) {
+  const zh = useI18n().locale === "zh-CN";
+  const [result, setResult] = useState<TextSearch | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setResult(null);
+      setError("");
+      return;
+    }
+    let live = true;
+    setLoading(true);
+    const timer = window.setTimeout(() => {
+      searchContent(scope, trimmed)
+        .then((res) => {
+          if (live) {
+            setResult(res);
+            setError("");
+          }
+        })
+        .catch((err) => {
+          if (live) setError(String(err));
+        })
+        .finally(() => {
+          if (live) setLoading(false);
+        });
+    }, 220);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [scope, query]);
+
+  if (!query.trim()) {
+    return (
+      <div className="wb-files-note">
+        {zh ? "输入关键字搜索整个工作区代码内容…" : "Type a query to search file contents across the workspace…"}
+      </div>
+    );
+  }
+  if (loading && !result) return <div className="wb-files-note">{zh ? "搜索中…" : "Searching…"}</div>;
+  if (error) return <div className="wb-files-note" role="alert">{error}</div>;
+  if (!result || result.hits.length === 0) {
+    return <div className="wb-files-note">{zh ? "没有匹配的代码行" : "No matching lines"}</div>;
+  }
+  return (
+    <div style={{ display: "flex", flexDirection: "column" }}>
+      {result.hits.map((hit, i) => (
+        <button
+          key={`${hit.path}:${hit.line}:${i}`}
+          type="button"
+          className="wb-files-item"
+          aria-current={selected === hit.path ? "true" : undefined}
+          onClick={() => onPick(hit.path, hit.line)}
+          style={{ flexDirection: "column", alignItems: "flex-start", gap: 2, paddingBlock: 6 }}
+          title={`${hit.path}:${hit.line}`}
+        >
+          <span className="mono" style={{ fontSize: 11.5, color: "var(--accent)", width: "100%", overflow: "hidden", textOverflow: "ellipsis" }}>
+            {hit.path}:{hit.line}
+          </span>
+          <span className="mono" style={{ fontSize: 11, color: "var(--ink-secondary)", width: "100%", overflow: "hidden", textOverflow: "ellipsis" }}>
+            {hit.snippet}
+          </span>
+        </button>
+      ))}
+      {result.truncated && (
+        <div className="wb-files-note">{zh ? "仅显示前 100 条匹配" : "Showing first 100 matches"}</div>
+      )}
+    </div>
+  );
+}
+
 function Browser({ projectId, threadId, onInsert }: Props) {
   const { t, locale } = useI18n();
   const zh = locale === "zh-CN";
   const scope = useMemo(() => ({ projectId, threadId }), [projectId, threadId]);
+  const [searchMode, setSearchMode] = useState<"files" | "content">("files");
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState("");
+  const [jumpTarget, setJumpTarget] = useState<{ path: string; line: number; seq: number } | null>(null);
   const [revision, setRevision] = useState(0);
-  const search = zh ? "按文件名或路径搜索" : "Search by name or path";
+  const search =
+    searchMode === "content"
+      ? zh ? "全文搜索代码内容…" : "Search file contents…"
+      : zh ? "按文件名或路径搜索" : "Search by name or path";
   const clear = zh ? "清空搜索" : "Clear search";
   return (
     <div className="wb-files">
       <aside>
         <div className="wb-files-header">
+          <button
+            type="button"
+            className={`icon-btn${searchMode === "content" ? " active" : ""}`}
+            aria-pressed={searchMode === "content"}
+            title={zh ? "切换文件名搜索 / 全文内容搜索" : "Toggle filename vs full-text content search"}
+            onClick={() => setSearchMode((m) => (m === "files" ? "content" : "files"))}
+          >
+            <FileSearch size={14} />
+          </button>
           <label className="wb-files-filter">
             <Search size={14} />
             <input aria-label={search} placeholder={search} value={query}
@@ -308,13 +536,32 @@ function Browser({ projectId, threadId, onInsert }: Props) {
             onClick={() => setRevision((v) => v + 1)}><RefreshCw size={14} /></button>
         </div>
         <div className="wb-files-tree">
-          <FileTree key={revision + ":" + query.trim()} query={query.trim()} scope={scope} depth={0}
-            onSelect={setSelected} selected={selected} path="" />
+          {searchMode === "content" ? (
+            <ContentSearchList
+              key={revision}
+              scope={scope}
+              query={query}
+              selected={selected}
+              onPick={(path, line) => {
+                setSelected(path);
+                setJumpTarget((prev) => ({ path, line, seq: (prev?.seq ?? 0) + 1 }));
+              }}
+            />
+          ) : (
+            <FileTree key={revision + ":" + query.trim()} query={query.trim()} scope={scope} depth={0}
+              onSelect={(p) => { setSelected(p); setJumpTarget(null); }} selected={selected} path="" />
+          )}
         </div>
       </aside>
       <section>
         {selected
-          ? <FilePreview key={revision + ":" + selected} path={selected} scope={scope} onInsert={onInsert} />
+          ? <FilePreview
+              key={revision + ":" + selected}
+              path={selected}
+              scope={scope}
+              onInsert={onInsert}
+              jumpLine={jumpTarget?.path === selected ? jumpTarget.line : undefined}
+            />
           : <div className="wb-files-empty"><FileCode2 size={30} strokeWidth={1.4} />
             {zh ? "选择文件以预览内容" : "Select a file to preview"}</div>}
       </section>

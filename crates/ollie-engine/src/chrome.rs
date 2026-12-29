@@ -45,6 +45,7 @@ pub(super) enum ChromeSession {
 pub(super) struct ActiveChrome {
     source: ChromeConnectionSource,
     conn_id: Option<u64>,
+    peer_id: Option<String>,
     extension_version: Option<String>,
     extension_ctrl: Option<mpsc::Sender<Value>>,
     client: Arc<CdpClient>,
@@ -94,6 +95,7 @@ impl ActiveChrome {
         let mut session = Self {
             source: ChromeConnectionSource::RemoteDebugging,
             conn_id: None,
+            peer_id: None,
             extension_version: None,
             extension_ctrl: None,
             client: Arc::new(client.with_control_indicator(locale)),
@@ -107,6 +109,7 @@ impl ActiveChrome {
 
     fn from_extension(
         conn_id: u64,
+        peer_id: Option<String>,
         client: CdpClient,
         extension_version: Option<String>,
         ctrl_tx: mpsc::Sender<Value>,
@@ -116,6 +119,7 @@ impl ActiveChrome {
         Self {
             source: ChromeConnectionSource::Extension,
             conn_id: Some(conn_id),
+            peer_id,
             extension_version,
             extension_ctrl: Some(ctrl_tx),
             client: Arc::new(client),
@@ -321,6 +325,10 @@ impl ChromeSession {
     }
 }
 
+fn same_extension_peer(existing: Option<&str>, incoming: Option<&str>) -> bool {
+    matches!((existing, incoming), (Some(a), Some(b)) if !a.is_empty() && a == b)
+}
+
 impl OllieEngine {
     fn empty_chrome_status(&self, state: State) -> CurrentChromeStatus {
         CurrentChromeStatus {
@@ -505,9 +513,29 @@ impl OllieEngine {
             .unwrap_or_else(|_| ("zh-CN".to_string(), true))
     }
 
+    #[cfg(test)]
     pub(crate) fn activate_extension_connection(
         &self,
         conn_id: u64,
+        client: CdpClient,
+        extension_version: Option<String>,
+        ctrl_tx: mpsc::Sender<Value>,
+    ) -> bool {
+        self.activate_extension_connection_with_peer(
+            conn_id,
+            None,
+            false,
+            client,
+            extension_version,
+            ctrl_tx,
+        )
+    }
+
+    pub(crate) fn activate_extension_connection_with_peer(
+        &self,
+        conn_id: u64,
+        peer_id: Option<String>,
+        force: bool,
         client: CdpClient,
         extension_version: Option<String>,
         ctrl_tx: mpsc::Sender<Value>,
@@ -522,6 +550,10 @@ impl OllieEngine {
             return false;
         }
 
+        let normalized_peer = peer_id
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+
         let mut session = self.chrome.lock();
         match &*session {
             ChromeSession::Connecting { .. } => false,
@@ -530,11 +562,20 @@ impl OllieEngine {
             {
                 false
             }
+            ChromeSession::Connected(active)
+                if active.source == ChromeConnectionSource::Extension
+                    && active.client.is_alive()
+                    && !force
+                    && !same_extension_peer(active.peer_id.as_deref(), normalized_peer.as_deref()) =>
+            {
+                false
+            }
             ChromeSession::Disconnected
             | ChromeSession::Lost
             | ChromeSession::Connected(_) => {
                 *session = ChromeSession::Connected(ActiveChrome::from_extension(
                     conn_id,
+                    normalized_peer,
                     client,
                     extension_version,
                     ctrl_tx,

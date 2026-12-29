@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
+import "./git-diff.css";
 import {
   RefreshCw,
   RotateCcw,
@@ -32,7 +33,16 @@ import {
 } from "lucide-react";
 import "./diff-pro.css";
 import { diffFilesLayout } from "../ipc/diffLayout";
-import { adjacentFile, directoryProgress, filterDiffFiles, remapPatchRow, visibleDiffTree } from "./diffReview";
+import {
+  adjacentFile,
+  directoryProgress,
+  filterDiffFiles,
+  formatReviewCommentsPrompt,
+  ignoreWhitespaceRows,
+  remapPatchRow,
+  visibleDiffTree,
+  type InlineReviewComment,
+} from "./diffReview";
 import { ComposerPopover } from "../components/ComposerPopover";
 import { LandingModal } from "../components/modals/LandingModal";
 import { useI18n } from "../i18n";
@@ -532,8 +542,17 @@ export const GitDiffPane: React.FC<GitDiffPaneProps> = ({ mode: paneMode, canSpl
   const { locale, t } = useI18n();
   const isZh = locale === "zh-CN";
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
-  const threads = useStoreSelector((s) => s.threads);
-  const projects = useStoreSelector((s) => s.projects);
+  const thread = useStoreSelector((s) =>
+    s.activeThreadId ? s.threads.find((th) => th.threadId === s.activeThreadId) ?? null : null
+  );
+  const project = useStoreSelector((s) => {
+    const active = s.activeThreadId
+      ? s.threads.find((th) => th.threadId === s.activeThreadId) ?? null
+      : null;
+    return active?.projectId
+      ? s.projects.find((p) => p.projectId === active.projectId) ?? null
+      : null;
+  });
   const diffTurnSeq = useStoreSelector((s) => s.diffTurnSeq);
   const diffSelectedFile = useStoreSelector((s) => s.diffSelectedFile);
   const modalOpen = useStoreSelector((s) => s.activeModal !== null);
@@ -542,12 +561,7 @@ export const GitDiffPane: React.FC<GitDiffPaneProps> = ({ mode: paneMode, canSpl
   const lastSnapshot = useStoreSelector((s) =>
     s.activeThreadId ? s.turnsByThread[s.activeThreadId]?.at(-1)?.postSnapshotRef : null
   );
-  const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
   const historyEpoch = thread?.historyEpoch;
-  const project =
-    thread && thread.projectId
-      ? projects.find((p) => p.projectId === thread.projectId) ?? null
-      : null;
   const online = useSshOnline(project?.ssh);
   const isSsh = Boolean(project?.ssh);
   const hasProject = !!project && online;
@@ -564,6 +578,9 @@ export const GitDiffPane: React.FC<GitDiffPaneProps> = ({ mode: paneMode, canSpl
   const [collapsedDirs, setCollapsedDirs] = useState<ReadonlySet<string>>(() => new Set());
   const [reviewedRevision, setReviewedRevision] = useState(0);
   const [unreviewedOnly, setUnreviewedOnly] = useState(false);
+  const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
+  const [reviewComments, setReviewComments] = useState<InlineReviewComment[]>([]);
+  const [pendingComment, setPendingComment] = useState<{ path: string; line: number; text: string } | null>(null);
   const [dockedOpen, setDockedOpen] = useState(true);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [preferredFilesWidth, setFilesWidth] = useState(260);
@@ -930,9 +947,14 @@ export const GitDiffPane: React.FC<GitDiffPaneProps> = ({ mode: paneMode, canSpl
   }, [selectPatch, selectedFile, patch?.file]);
 
   const patchText = selectedFile?.patch || (patch?.file === selectedFile ? patch.text : null);
-  const parsedPatch = useMemo(
-    () => (patchText ? parseUnifiedPatch(patchText) : null),
-    [patchText]
+  const parsedPatch = useMemo(() => {
+    if (!patchText) return null;
+    const parsed = parseUnifiedPatch(patchText);
+    if (!ignoreWhitespace) return parsed;
+    return { ...parsed, rows: ignoreWhitespaceRows(parsed.rows) };
+  }, [patchText, ignoreWhitespace]);
+  const patchTruncated = Boolean(
+    patchText && (patchText.includes("patch truncated") || patchText.includes("truncated after"))
   );
 
   // Per-file expanded context gaps (auto-resets synchronously when file/patch changes)
@@ -1033,15 +1055,14 @@ export const GitDiffPane: React.FC<GitDiffPaneProps> = ({ mode: paneMode, canSpl
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [paneMode, modalOpen, landOpen, diff, selectedFile, moveFile, toggleReviewed]);
 
-  const handleQuoteLine = useCallback(
-    (line: number) => {
-      if (!activeThreadId || !selectedFile) return;
-      const refStr = `${selectedFile.path}:L${line}`;
+  const sendTextToComposer = useCallback(
+    (snippet: string, toastMessage: string) => {
+      if (!activeThreadId) return;
       const threadDraft = currentComposerDraft(activeThreadId);
       const current = threadDraft.read().prompt;
-      const needsSpace = current.length > 0 && !/\s$/.test(current);
-      threadDraft.setPrompt(`${current}${needsSpace ? " " : ""}\`${refStr}\` `);
-      pushToast(t("diffQuotedToast", { ref: refStr }), "info");
+      const needsGap = current.length > 0 && !/\s$/.test(current);
+      threadDraft.setPrompt(`${current}${needsGap ? "\n" : ""}${snippet}`);
+      pushToast(toastMessage, "info");
       if (paneMode === "full") {
         storeActions.toggleDiffDrawer(canSplit);
       }
@@ -1050,8 +1071,55 @@ export const GitDiffPane: React.FC<GitDiffPaneProps> = ({ mode: paneMode, canSpl
         editor?.focus();
       });
     },
-    [activeThreadId, paneMode, canSplit, selectedFile, t]
+    [activeThreadId, paneMode, canSplit]
   );
+
+  const handleQuoteLine = useCallback(
+    (line: number) => {
+      if (!activeThreadId || !selectedFile) return;
+      setPendingComment({ path: selectedFile.path, line, text: "" });
+    },
+    [activeThreadId, selectedFile]
+  );
+
+  const handleQuickQuote = useCallback(
+    (path: string, line: number) => {
+      const refStr = `${path}:L${line}`;
+      sendTextToComposer(`\`${refStr}\` `, t("diffQuotedToast", { ref: refStr }));
+      setPendingComment(null);
+    },
+    [sendTextToComposer, t]
+  );
+
+  const handleAddReviewComment = useCallback(() => {
+    if (!pendingComment) return;
+    const body = pendingComment.text.trim();
+    if (!body) {
+      handleQuickQuote(pendingComment.path, pendingComment.line);
+      return;
+    }
+    setReviewComments((prev) => [
+      ...prev,
+      {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        path: pendingComment.path,
+        line: pendingComment.line,
+        text: body,
+      },
+    ]);
+    setPendingComment(null);
+  }, [pendingComment, handleQuickQuote]);
+
+  const handleSendAllReviewComments = useCallback(() => {
+    if (reviewComments.length === 0) return;
+    const formatted = formatReviewCommentsPrompt(reviewComments, locale);
+    const count = reviewComments.length;
+    setReviewComments([]);
+    sendTextToComposer(
+      formatted,
+      isZh ? `已将 ${count} 条审阅批注填入输入框` : `Inserted ${count} review comment(s) into composer`
+    );
+  }, [reviewComments, locale, isZh, sendTextToComposer]);
 
   const handleFilesPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (filesDragRef.current || ev.button !== 0 || !ev.isPrimary) return;
@@ -1631,6 +1699,34 @@ export const GitDiffPane: React.FC<GitDiffPaneProps> = ({ mode: paneMode, canSpl
                     : `+${activeStats?.byPath.get(selectedFile.path)?.additions ?? selectedFile.additions} / -${activeStats?.byPath.get(selectedFile.path)?.deletions ?? selectedFile.deletions}`}
                 </span>
                 <div className="diff-header-actions">
+                  {patchTruncated && (
+                    <button
+                      type="button"
+                      className="diff-header-pill"
+                      onClick={() => {
+                        const cmdText = `git diff -- ${JSON.stringify(selectedFile.path)}`;
+                        void navigator.clipboard.writeText(cmdText);
+                        pushToast(
+                          isZh ? `已复制完整 Diff 命令：${cmdText}` : `Copied full diff command: ${cmdText}`,
+                          "info"
+                        );
+                      }}
+                      title={isZh ? "补丁已截断，复制本地 git diff 命令查看完整内容" : "Patch truncated — copy git diff command for full output"}
+                    >
+                      <Copy size={12} />
+                      <span>{isZh ? "复制完整 Diff 命令" : "Copy git diff"}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="checkbox"
+                    aria-checked={ignoreWhitespace}
+                    className={`diff-header-pill${ignoreWhitespace ? " is-reviewed" : ""}`}
+                    onClick={() => setIgnoreWhitespace((v) => !v)}
+                    title={isZh ? "折叠仅空白差异的修改行 (-w)" : "Collapse whitespace-only line changes (-w)"}
+                  >
+                    <span>{isZh ? "忽略空白" : "Ignore whitespace"}</span>
+                  </button>
                   {allGapIds.length > 0 && (
                     <button
                       type="button"
@@ -1679,6 +1775,123 @@ export const GitDiffPane: React.FC<GitDiffPaneProps> = ({ mode: paneMode, canSpl
                   </button>
                 </div>
               </div>
+              {pendingComment && (
+                <form
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    padding: "8px 12px",
+                    borderBottom: "1px solid var(--border-subtle)",
+                    background: "var(--bg-muted)",
+                    flexWrap: "wrap",
+                  }}
+                  onSubmit={(ev) => {
+                    ev.preventDefault();
+                    handleAddReviewComment();
+                  }}
+                >
+                  <span className="mono" style={{ fontSize: 12, color: "var(--accent)", fontWeight: 600 }}>
+                    {pendingComment.path}:L{pendingComment.line}
+                  </span>
+                  <input
+                    className="input"
+                    autoFocus
+                    style={{ flex: 1, minWidth: 200, height: 30, fontSize: 12 }}
+                    value={pendingComment.text}
+                    onChange={(e) => setPendingComment({ ...pendingComment, text: e.target.value })}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setPendingComment(null);
+                      }
+                    }}
+                    placeholder={isZh ? "输入行内审阅批注（留空回车将直接引用该行到对话）…" : "Add inline review comment (empty Enter quotes line directly)…"}
+                  />
+                  <button type="submit" className="btn btn-primary btn-xs">
+                    {pendingComment.text.trim()
+                      ? (isZh ? "加入批注队列" : "Add comment")
+                      : (isZh ? "直接引用到对话" : "Quote to chat")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => handleQuickQuote(pendingComment.path, pendingComment.line)}
+                  >
+                    {isZh ? "仅引用行号" : "Quote line"}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn icon-btn-sm"
+                    aria-label={t("cancel")}
+                    onClick={() => setPendingComment(null)}
+                  >
+                    <X size={13} />
+                  </button>
+                </form>
+              )}
+              {reviewComments.length > 0 && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    padding: "8px 12px",
+                    borderBottom: "1px solid var(--border-subtle)",
+                    background: "var(--bg-surface)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 12, fontWeight: 600 }}>
+                      <MessageSquare size={12} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                      {isZh
+                        ? `待发送审阅批注 (${reviewComments.length})`
+                        : `Queued review comments (${reviewComments.length})`}
+                    </span>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => setReviewComments([])}
+                      >
+                        {isZh ? "清空" : "Clear"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-xs"
+                        onClick={handleSendAllReviewComments}
+                      >
+                        {isZh
+                          ? `发送全部 ${reviewComments.length} 条批注到对话`
+                          : `Send all ${reviewComments.length} comments to chat`}
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 110, overflowY: "auto" }}>
+                    {reviewComments.map((item) => (
+                      <div
+                        key={item.id}
+                        style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}
+                      >
+                        <span className="mono" style={{ color: "var(--accent)", flexShrink: 0 }}>
+                          {item.path}:L{item.line}
+                        </span>
+                        <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={item.text}>
+                          {item.text}
+                        </span>
+                        <button
+                          type="button"
+                          className="icon-btn icon-btn-sm"
+                          aria-label={isZh ? "移除批注" : "Remove comment"}
+                          onClick={() => setReviewComments((prev) => prev.filter((c) => c.id !== item.id))}
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
               {parsedPatch ? (
                 <PatchTable
                   rows={parsedPatch.rows}

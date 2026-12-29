@@ -123,12 +123,20 @@ impl OllieStore {
         self.read_conn.as_ref().unwrap_or(&self.conn).lock()
     }
 
+    /// Run lightweight periodic SQLite maintenance (`PRAGMA optimize` and passive WAL checkpoint).
+    pub fn run_maintenance(&self) -> OllieResult<()> {
+        let conn = self.conn.lock();
+        conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);")
+            .map_err(storage_err)?;
+        Ok(())
+    }
+
     // -------------------------------------------------------------------------
     // Settings
     // -------------------------------------------------------------------------
 
     pub fn get_settings(&self) -> OllieResult<AppSettings> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         get_settings_tx(&conn)
     }
 
@@ -232,7 +240,7 @@ impl OllieStore {
     }
 
     pub fn get_project(&self, project_id: &str) -> OllieResult<ProjectRecord> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         get_project_tx(&conn, project_id)
     }
 
@@ -541,7 +549,7 @@ impl OllieStore {
     }
 
     pub fn get_thread(&self, thread_id: &str) -> OllieResult<ThreadRecord> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         get_thread_tx(&conn, thread_id)
     }
 
@@ -887,7 +895,7 @@ impl OllieStore {
     // -------------------------------------------------------------------------
 
     pub fn next_turn_seq(&self, thread_id: &str) -> OllieResult<i64> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let next: i64 = conn
             .query_row(
                 "SELECT COALESCE(MAX(seq), 0) + 1 FROM turns WHERE thread_id = ?1",
@@ -916,7 +924,7 @@ impl OllieStore {
     }
 
     pub fn get_turn(&self, turn_id: &str) -> OllieResult<TurnRecord> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT turn_id, thread_id, seq, agent_id, model_id, reasoning_effort, execution_mode,
                     prompt, attachments_json, steering_notes_json, assistant_text, reasoning_text,
@@ -952,7 +960,7 @@ impl OllieStore {
     }
 
     pub fn pending_ssh_turns(&self) -> OllieResult<Vec<(String, String)>> {
-        let db = self.conn.lock();
+        let db = self.read_conn();
         let mut stmt = db
             .prepare("SELECT thread_id, turn_id FROM turns WHERE ssh_pending=1")
             .map_err(storage_err)?;
@@ -1315,7 +1323,7 @@ impl OllieStore {
         &self,
         thread_id: Option<&str>,
     ) -> OllieResult<Vec<ApprovalRequest>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut sql = String::from(
             "SELECT approval_id, short_code, thread_id, turn_id, agent_id, tool_name,
                     risk_level, target_summary, detail_json, status, created_at, decided_at
@@ -1412,7 +1420,7 @@ impl OllieStore {
         &self,
         thread_id: Option<&str>,
     ) -> OllieResult<Vec<QuestionRequest>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut sql = String::from(
             "SELECT question_id, thread_id, turn_id, agent_id, prompt, options_json,
                     allow_multiple, allow_free_text, status, answer, created_at, answered_at
@@ -1505,7 +1513,7 @@ impl OllieStore {
     }
 
     pub fn list_accounts(&self, agent_id: Option<&str>) -> OllieResult<Vec<ByosAccount>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut sql = String::from(
             "SELECT account_id, agent_id, label, home_dir, priority, enabled,
                     cooldown_until, last_error, last_used_at, created_at
@@ -1532,7 +1540,7 @@ impl OllieStore {
     }
 
     pub fn get_account(&self, account_id: &str) -> OllieResult<ByosAccount> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         get_account_tx(&conn, account_id)
     }
 
@@ -1686,7 +1694,7 @@ impl OllieStore {
     }
 
     pub fn list_custom_agents(&self) -> OllieResult<Vec<CustomAgentConfig>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         let mut stmt = conn
             .prepare(
                 "SELECT agent_id, display_name, command_json, protocol, env_allowlist_json, enabled, created_at
@@ -1747,7 +1755,7 @@ impl OllieStore {
     }
 
     pub fn latest_checkpoint(&self, thread_id: &str) -> OllieResult<Option<ContextCheckpoint>> {
-        let conn = self.conn.lock();
+        let conn = self.read_conn();
         conn.query_row(
             "SELECT checkpoint_id, thread_id, through_seq, summary_markdown, token_estimate, created_at
              FROM context_checkpoints
@@ -2313,14 +2321,19 @@ fn map_turn_row(row: &Row<'_>) -> rusqlite::Result<TurnRecord> {
     let context_mode_str: String = row.get(20)?;
 
     let attachments: Vec<AttachmentRef> =
-        serde_json::from_str(&attachments_json).unwrap_or_default();
-    let steering_notes: Vec<String> = serde_json::from_str(&steering_json).unwrap_or_default();
+        unwrap_json_or_warn(serde_json::from_str(&attachments_json), "turns.attachments_json");
+    let steering_notes: Vec<String> = unwrap_json_or_warn(
+        serde_json::from_str(&steering_json),
+        "turns.steering_notes_json",
+    );
     let tool_calls: Vec<ToolCallRecord> =
-        serde_json::from_str(&tool_calls_json).unwrap_or_default();
-    let plan_items: Vec<PlanItem> = serde_json::from_str(&plan_items_json).unwrap_or_default();
-    let footprint: Option<TurnArtifactFootprint> =
-        footprint_json.and_then(|s| serde_json::from_str(&s).ok());
-    let usage: Option<TokenUsage> = usage_json.and_then(|s| serde_json::from_str(&s).ok());
+        unwrap_json_or_warn(serde_json::from_str(&tool_calls_json), "turns.tool_calls_json");
+    let plan_items: Vec<PlanItem> =
+        unwrap_json_or_warn(serde_json::from_str(&plan_items_json), "turns.plan_items_json");
+    let footprint: Option<TurnArtifactFootprint> = footprint_json
+        .and_then(|s| ok_json_or_warn(serde_json::from_str(&s), "turns.footprint_json"));
+    let usage: Option<TokenUsage> =
+        usage_json.and_then(|s| ok_json_or_warn(serde_json::from_str(&s), "turns.usage_json"));
 
     Ok(TurnRecord {
         turn_id: row.get(0)?,
@@ -2356,7 +2369,7 @@ fn map_approval_row(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
     let risk_str: String = row.get(6)?;
     let detail_json: String = row.get(8)?;
     let status_str: String = row.get(9)?;
-    let detail = serde_json::from_str(&detail_json).unwrap_or(serde_json::Value::Null);
+    let detail = unwrap_json_or_warn(serde_json::from_str(&detail_json), "approvals.detail_json");
     Ok(ApprovalRequest {
         approval_id: row.get(0)?,
         short_code: row.get(1)?,
@@ -2376,7 +2389,8 @@ fn map_approval_row(row: &Row<'_>) -> rusqlite::Result<ApprovalRequest> {
 fn map_question_row(row: &Row<'_>) -> rusqlite::Result<QuestionRequest> {
     let options_json: String = row.get(5)?;
     let status_str: String = row.get(8)?;
-    let options: Vec<QuestionOption> = serde_json::from_str(&options_json).unwrap_or_default();
+    let options: Vec<QuestionOption> =
+        unwrap_json_or_warn(serde_json::from_str(&options_json), "questions.options_json");
     Ok(QuestionRequest {
         question_id: row.get(0)?,
         thread_id: row.get(1)?,
@@ -2412,8 +2426,14 @@ fn map_custom_agent_row(row: &Row<'_>) -> rusqlite::Result<CustomAgentConfig> {
     let command_json: String = row.get(2)?;
     let protocol_str: String = row.get(3)?;
     let env_json: String = row.get(4)?;
-    let command: Vec<String> = serde_json::from_str(&command_json).unwrap_or_default();
-    let env_allowlist: Vec<String> = serde_json::from_str(&env_json).unwrap_or_default();
+    let command: Vec<String> = unwrap_json_or_warn(
+        serde_json::from_str(&command_json),
+        "custom_agents.command_json",
+    );
+    let env_allowlist: Vec<String> = unwrap_json_or_warn(
+        serde_json::from_str(&env_json),
+        "custom_agents.env_allowlist_json",
+    );
     Ok(CustomAgentConfig {
         agent_id: row.get(0)?,
         display_name: row.get(1)?,
@@ -2423,6 +2443,34 @@ fn map_custom_agent_row(row: &Row<'_>) -> rusqlite::Result<CustomAgentConfig> {
         enabled: row.get::<_, i64>(5)? != 0,
         created_at: row.get(6)?,
     })
+}
+
+fn unwrap_json_or_warn<T: Default>(res: Result<T, serde_json::Error>, context: &str) -> T {
+    match res {
+        Ok(value) => value,
+        Err(err) => {
+            warn!(
+                context,
+                error = %err,
+                "failed to deserialize stored SQLite JSON column; using default"
+            );
+            T::default()
+        }
+    }
+}
+
+fn ok_json_or_warn<T>(res: Result<T, serde_json::Error>, context: &str) -> Option<T> {
+    match res {
+        Ok(value) => Some(value),
+        Err(err) => {
+            warn!(
+                context,
+                error = %err,
+                "failed to deserialize optional SQLite JSON column"
+            );
+            None
+        }
+    }
 }
 
 fn storage_err(err: rusqlite::Error) -> OllieError {

@@ -1,6 +1,7 @@
 //! Bounded, cancellable text access for the built-in assistant. Only handles
 //! opened by open_filtered are used, including for individual search hits.
 use super::{invalid, open_filtered, walk_filtered, File, Path, Preview, MAX_PREVIEW};
+use serde::Serialize;
 use std::io::{self, Read};
 
 const MAX_SCAN: usize = 32 * 1024 * 1024;
@@ -117,14 +118,14 @@ pub fn read_lines_filtered(
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct SearchHit {
     pub path: String,
     pub line: usize,
     pub snippet: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 pub struct TextSearch {
     pub hits: Vec<SearchHit>,
     pub truncated: bool,
@@ -139,12 +140,12 @@ fn snippet(line: &str, index: usize, length: usize) -> String {
     format!("{left}{}{right}", &line[start..end])
 }
 
-/// Search a file or directory for a case-sensitive literal, once per line.
-/// No shell, regex engine, or user-supplied ignore/config files are involved.
-pub fn search_text_filtered(
+/// Search a file or directory for a literal string (optionally case-insensitive), once per line.
+pub fn search_text_options(
     root: &Path,
     path: &str,
     query: &str,
+    case_sensitive: bool,
     allow: impl Fn(&str) -> bool,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<TextSearch> {
@@ -154,6 +155,7 @@ pub fn search_text_filtered(
     {
         return Err(invalid());
     }
+    let lower_query = (!case_sensitive).then(|| query.to_lowercase());
     let mut result = TextSearch::default();
     let mut remaining = MAX_SCAN;
     let mut count = 0;
@@ -171,13 +173,20 @@ pub fn search_text_filtered(
         });
         remaining -= limit - budget;
         result.truncated |= scanned?;
-        // Only emit hits after checking the complete scanned portion for
-        // binary data. A text prefix followed by NUL must yield no matches.
         for (index, line) in text.lines().enumerate() {
             if index % 512 == 0 && cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            if let Some(at) = line.find(query) {
+            let hit = if let Some(ref lq) = lower_query {
+                line.to_lowercase().find(lq.as_str()).map(|at| {
+                    // Map lowercase byte offset back safely to line bounds.
+                    let safe_at = line.floor_char_boundary(at.min(line.len()));
+                    (safe_at, query.len().min(line.len().saturating_sub(safe_at)))
+                })
+            } else {
+                line.find(query).map(|at| (at, query.len()))
+            };
+            if let Some((at, len)) = hit {
                 if result.hits.len() == MAX_HITS {
                     result.truncated = true;
                     return Ok(false);
@@ -185,7 +194,7 @@ pub fn search_text_filtered(
                 result.hits.push(SearchHit {
                     path: path.into(),
                     line: index + 1,
-                    snippet: snippet(line, at, query.len()),
+                    snippet: snippet(line, at, len),
                 });
             }
         }
@@ -216,6 +225,18 @@ pub fn search_text_filtered(
         .hits
         .sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
     Ok(result)
+}
+
+/// Search a file or directory for a case-sensitive literal, once per line.
+/// No shell, regex engine, or user-supplied ignore/config files are involved.
+pub fn search_text_filtered(
+    root: &Path,
+    path: &str,
+    query: &str,
+    allow: impl Fn(&str) -> bool,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<TextSearch> {
+    search_text_options(root, path, query, true, allow, cancelled)
 }
 
 #[cfg(test)]

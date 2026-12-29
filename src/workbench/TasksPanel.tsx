@@ -61,9 +61,21 @@ export function TasksPanel({ scope, path, services, history, onInsert, initialTa
   const latest = checkRun(relevant, kind, name);
   const selected = selectedId ? relevant.find((t) => t.taskId === selectedId) :
     latest && latest.command === command.trim() ? latest : undefined;
-  const occupied = relevant.find((t) => t.kind === kind && active(t));
-  const running = occupied && (occupied.taskId === selectedId || (!occupied.landing && occupied.checkName === name))
-    ? occupied : undefined;
+  const allowsConcurrent = kind === "server" || kind === "test";
+  const sameCommandRunning = relevant.find(
+    (t) =>
+      t.kind === kind &&
+      active(t) &&
+      (t.taskId === selectedId || (!t.landing && (t.command === command.trim() || (name && t.checkName === name))))
+  );
+  const occupied = allowsConcurrent
+    ? sameCommandRunning
+    : relevant.find((t) => t.kind === kind && active(t));
+  const running = sameCommandRunning
+    ?? (!allowsConcurrent && occupied && (occupied.taskId === selectedId || (!occupied.landing && occupied.checkName === name))
+      ? occupied
+      : undefined);
+  const activeServers = relevant.filter((t) => t.kind === "server" && t.status === "running");
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState("");
   const [tree, setTree] = useState<string | null>(null);
@@ -114,9 +126,8 @@ export function TasksPanel({ scope, path, services, history, onInsert, initialTa
   const saveLabel = zh ? "保存为该项目的命令" : "Save command for this project";
   const resetLabel = zh ? "恢复自动识别的命令" : "Restore detected command";
   const title = kindLabel(kind, zh);
-  const onPort = (port: number) => {
-    if (!running) return;
-    void openPort(scope, running.taskId, port).catch((e) => pushToast(String(e), "error"));
+  const onPort = (taskId: string, port: number) => {
+    void openPort(scope, taskId, port).catch((e) => pushToast(String(e), "error"));
   };
   return (
     <div className="wb-tasks">
@@ -161,13 +172,30 @@ export function TasksPanel({ scope, path, services, history, onInsert, initialTa
         {services && (
           <>
             <h3>{zh ? "本地端口" : "Local ports"}</h3>
-            {running?.status === "running" && running.ports.length ? running.ports.map((port) => (
-              <button key={port} type="button" className="wb-choice wb-port" onClick={() => onPort(port)}
-                disabled={!isTauriRuntime()} title={zh ? "在浏览器中预览" : "Preview in browser"}>
-                <span className="wb-live" /><span className="mono">localhost:{port}</span><ExternalLink size={13}/>
-              </button>
-            )) : <p>{running ? (zh ? "等待本地端口…" : "Waiting for a port…") :
-              (zh ? "服务启动后可在这里打开预览。" : "Start a server to open a preview here.")}</p>}
+            {activeServers.some((srv) => srv.ports.length > 0) ? (
+              activeServers.flatMap((srv) =>
+                srv.ports.map((port) => (
+                  <button
+                    key={`${srv.taskId}:${port}`}
+                    type="button"
+                    className="wb-choice wb-port"
+                    onClick={() => onPort(srv.taskId, port)}
+                    disabled={!isTauriRuntime()}
+                    title={`${srv.command} — ${zh ? "在浏览器中预览" : "Preview in browser"}`}
+                  >
+                    <span className="wb-live" />
+                    <span className="mono">localhost:{port}</span>
+                    <ExternalLink size={13} />
+                  </button>
+                ))
+              )
+            ) : (
+              <p>
+                {activeServers.length > 0
+                  ? (zh ? "等待本地端口…" : "Waiting for a port…")
+                  : (zh ? "服务启动后可在这里打开预览。" : "Start a server to open a preview here.")}
+              </p>
+            )}
           </>
         )}
         <h3><History size={13}/>{zh ? "最近运行" : "Recent runs"}</h3>

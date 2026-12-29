@@ -120,6 +120,11 @@ fn build_command(
         cmd.current_dir(dir);
     }
 
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -128,7 +133,7 @@ fn build_command(
     cmd
 }
 
-/// Gracefully or forcibly terminates a child process without hanging.
+/// Gracefully or forcibly terminates a child process (and its Unix process group) without hanging.
 pub async fn terminate_child(child: &mut Child) {
     if let Ok(Some(_)) = child.try_wait() {
         return;
@@ -136,6 +141,27 @@ pub async fn terminate_child(child: &mut Child) {
 
     // Drop stdin handle if still present to signal EOF first.
     let _ = child.stdin.take();
+
+    #[cfg(unix)]
+    {
+        use rustix::process::{kill_process_group, Pid, Signal};
+        if let Some(pid) = child
+            .id()
+            .filter(|id| *id > 1)
+            .and_then(|id| Pid::from_raw(id as i32))
+        {
+            // Give the process group a brief window to flush state on SIGTERM before SIGKILL.
+            let _ = kill_process_group(pid, Signal::TERM);
+            if tokio::time::timeout(Duration::from_millis(400), child.wait())
+                .await
+                .is_ok()
+            {
+                let _ = kill_process_group(pid, Signal::KILL);
+                return;
+            }
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
 
     // Issue kill signal and wait briefly for exit.
     let _ = child.start_kill();

@@ -2,6 +2,8 @@
 //! that forwards workspace shortcuts cleanly to the frontend via `ollie://menu`.
 
 #[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
 use tauri::{
     menu::{MenuBuilder, MenuItem, PredefinedMenuItem, SubmenuBuilder},
     AppHandle, Emitter, Wry,
@@ -9,6 +11,14 @@ use tauri::{
 
 #[cfg(target_os = "macos")]
 const MENU_EVENT: &str = "ollie://menu";
+
+#[cfg(target_os = "macos")]
+static MENU_HANDLER_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+pub fn update_app_menu_locale(app: &AppHandle<Wry>, locale: &str) -> tauri::Result<()> {
+    setup_app_menu(app, locale)
+}
 
 #[cfg(target_os = "macos")]
 pub fn setup_app_menu(app: &AppHandle<Wry>, locale: &str) -> tauri::Result<()> {
@@ -120,22 +130,24 @@ pub fn setup_app_menu(app: &AppHandle<Wry>, locale: &str) -> tauri::Result<()> {
         .build()?;
 
     app.set_menu(menu)?;
-    app.on_menu_event(|app_handle, event| {
-        let action = match event.id().as_ref() {
-            "menu_settings" => Some("settings"),
-            "menu_new_chat" => Some("new_chat"),
-            "menu_new_project" => Some("new_project"),
-            "menu_toggle_sidebar" => Some("toggle_sidebar"),
-            "menu_toggle_diff" => Some("toggle_diff"),
-            "menu_search" => Some("search"),
-            "menu_command_palette" => Some("command_palette"),
-            _ => None,
-        };
-        if let Some(action) = action {
-            crate::platform::tray::show_main_window(app_handle);
-            let _ = app_handle.emit(MENU_EVENT, action);
-        }
-    });
+    if !MENU_HANDLER_REGISTERED.swap(true, Ordering::SeqCst) {
+        app.on_menu_event(|app_handle, event| {
+            let action = match event.id().as_ref() {
+                "menu_settings" => Some("settings"),
+                "menu_new_chat" => Some("new_chat"),
+                "menu_new_project" => Some("new_project"),
+                "menu_toggle_sidebar" => Some("toggle_sidebar"),
+                "menu_toggle_diff" => Some("toggle_diff"),
+                "menu_search" => Some("search"),
+                "menu_command_palette" => Some("command_palette"),
+                _ => None,
+            };
+            if let Some(action) = action {
+                crate::platform::tray::show_main_window(app_handle);
+                let _ = app_handle.emit(MENU_EVENT, action);
+            }
+        });
+    }
 
     Ok(())
 }

@@ -240,6 +240,7 @@ async fn chrome_tabs_only_on_approved_transport_and_no_silent_retarget() {
         .await
         .unwrap();
     let req = approval(&bridge, &turn, "browser_tabs").await;
+    engine.on_extension_disconnected(1);
     let (mut new_out, _tx) = chrome(&engine, 2);
     engine
         .resolve_approval(&req.approval_id, Decision::Allow, None)
@@ -413,6 +414,7 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"MCP pr
         ]
         .into(),
         enabled: true,
+        ..Default::default()
     }];
     engine.store.save_settings(&settings).unwrap();
     let (target, server) = mock(vec![

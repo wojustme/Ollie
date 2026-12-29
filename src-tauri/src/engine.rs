@@ -55,6 +55,8 @@ pub struct TauriHostBridge {
     emergency_shortcut: Mutex<Option<RegisteredEmergencyShortcut>>,
     #[cfg(target_os = "macos")]
     theme: Mutex<String>,
+    #[cfg(target_os = "macos")]
+    menu_locale: Mutex<String>,
 }
 
 impl TauriHostBridge {
@@ -69,7 +71,14 @@ impl TauriHostBridge {
             emergency_shortcut: Mutex::new(None),
             #[cfg(target_os = "macos")]
             theme: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            menu_locale: Mutex::default(),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_initial_menu_locale(&self, locale: &str) {
+        locale.clone_into(&mut self.menu_locale.lock());
     }
 
     pub fn attach_tray(&self, controller: TrayController) {
@@ -143,6 +152,25 @@ impl HostBridge for TauriHostBridge {
         if let EngineEvent::SettingsUpdated { settings } = event {
             #[cfg(target_os = "macos")]
             self.sync_theme(&settings.theme);
+            #[cfg(target_os = "macos")]
+            {
+                let locale_changed = {
+                    let mut guard = self.menu_locale.lock();
+                    if guard.as_str() != settings.locale.as_str() {
+                        settings.locale.clone_into(&mut guard);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if locale_changed {
+                    if let Err(err) =
+                        crate::platform::menu::update_app_menu_locale(&self.app_handle, &settings.locale)
+                    {
+                        debug!(error = %err, "failed to update macOS application menu locale");
+                    }
+                }
+            }
             if let Some(ref tray) = *self.tray.lock() {
                 tray.set_locale(&settings.locale);
             }

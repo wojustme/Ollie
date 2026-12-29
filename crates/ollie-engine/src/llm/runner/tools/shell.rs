@@ -191,6 +191,17 @@ fn command(shell: &Path) -> Command {
         cmd.env("PATH", absolute);
     }
     for key in [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
         "LANG",
         "LC_ALL",
         "TMPDIR",

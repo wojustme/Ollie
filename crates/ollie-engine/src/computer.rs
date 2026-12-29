@@ -1066,6 +1066,7 @@ impl ComputerCoordinator {
         servers.push(ResolvedMcpServer {
             id: BUILTIN_COMPUTER_MCP_ID.to_string(),
             command: exe.to_string_lossy().into_owned(),
+            url: None,
             args: vec![
                 "mcp-stdio".to_string(),
                 "--computer-bridge".to_string(),

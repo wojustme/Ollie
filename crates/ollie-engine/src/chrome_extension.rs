@@ -1514,6 +1514,34 @@ impl ChunkReassembler {
 
     /// Accept one JSON text message. Returns `Ok(Some(complete_json))` when a complete
     /// message is ready, or `Ok(None)` when waiting for remaining chunks.
+    /// Accept a JSON frame and return the parsed `serde_json::Value` once complete,
+    /// avoiding a second full parse for non-chunk messages on the bridge hot path.
+    pub fn accept_value(&mut self, text: &str) -> io::Result<Option<Value>> {
+        self.evict_expired();
+
+        let value: Value = serde_json::from_str(text).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid JSON frame: {err}"),
+            )
+        })?;
+        if value.get("type").and_then(Value::as_str) != Some("chunk") {
+            return Ok(Some(value));
+        }
+
+        let Some(reassembled) = self.accept_chunk_value(&value)? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&reassembled).map(Some).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Invalid reassembled JSON frame: {err}"),
+            )
+        })
+    }
+
+    /// Accept one JSON frame string. Returns `Ok(Some(complete_json))` once a message is complete,
+    /// or `Ok(None)` when waiting for additional chunk frames.
     pub fn accept_message(&mut self, text: &str) -> io::Result<Option<String>> {
         self.evict_expired();
 
@@ -1526,6 +1554,11 @@ impl ChunkReassembler {
         if value.get("type").and_then(Value::as_str) != Some("chunk") {
             return Ok(Some(text.to_string()));
         }
+
+        self.accept_chunk_value(&value)
+    }
+
+    fn accept_chunk_value(&mut self, value: &Value) -> io::Result<Option<String>> {
 
         let id = value
             .get("id")
@@ -1728,9 +1761,9 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     Ok(Some(line))
 }
 
-fn compact_single_line_json(text: &str) -> io::Result<String> {
+fn compact_single_line_json(text: &str) -> io::Result<std::borrow::Cow<'_, str>> {
     if !text.contains('\n') && !text.contains('\r') {
-        return Ok(text.to_string());
+        return Ok(std::borrow::Cow::Borrowed(text));
     }
     let value: Value = serde_json::from_str(text).map_err(|err| {
         io::Error::new(
@@ -1739,6 +1772,7 @@ fn compact_single_line_json(text: &str) -> io::Result<String> {
         )
     })?;
     serde_json::to_string(&value)
+        .map(std::borrow::Cow::Owned)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
 }
 
@@ -1814,7 +1848,20 @@ impl ExtensionBridgeServer {
                     biased;
                     _ = stop.changed() => break,
                     res = listener.accept() => match res {
-                        Ok((stream, _)) => stream,
+                        Ok((stream, _)) => {
+                            let expected_uid = rustix::process::getuid().as_raw();
+                            match stream.peer_cred() {
+                                Ok(cred) if cred.uid() == expected_uid => stream,
+                                Ok(cred) => {
+                                    warn!(peer_uid = cred.uid(), expected_uid, "Rejected Chrome extension bridge connection from foreign UID");
+                                    continue;
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "Failed to verify peer UID on Chrome extension bridge");
+                                    continue;
+                                }
+                            }
+                        }
                         Err(err) => {
                             warn!(error = %err, "Extension bridge listener accept failed");
                             break;
@@ -1973,6 +2020,17 @@ fn sweep_stale_extension_bridge_dirs(
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 static NEXT_EXTENSION_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 async fn serve_extension_connection(
@@ -1991,7 +2049,7 @@ async fn serve_extension_connection(
         Ok(Ok(Some(line))) => line,
         _ => return,
     };
-    if auth_line != expected_token {
+    if !constant_time_eq(auth_line.as_bytes(), expected_token.as_bytes()) {
         warn!("Rejected unauthenticated connection on Chrome extension bridge");
         return;
     }
@@ -2037,6 +2095,13 @@ async fn serve_extension_connection(
         .get("extensionVersion")
         .and_then(Value::as_str)
         .map(ToString::to_string);
+    let peer_id = hello
+        .get("peerId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(ToString::to_string);
+    let force = hello.get("force").and_then(Value::as_bool).unwrap_or(false);
 
     let (locale, group_new_tabs) = engine.extension_config_snapshot();
     let welcome = json!({
@@ -2063,7 +2128,14 @@ async fn serve_extension_connection(
         cdp_in_rx,
     );
 
-    if !engine.activate_extension_connection(conn_id, client, extension_version, ctrl_tx) {
+    if !engine.activate_extension_connection_with_peer(
+        conn_id,
+        peer_id,
+        force,
+        client,
+        extension_version,
+        ctrl_tx,
+    ) {
         // E.g. RemoteDebugging is currently active or engine became paused during handshake.
         let _ = write_json_line(&mut writer, &json!({ "type": "status", "state": "desktop_offline" }))
             .await;
@@ -2097,16 +2169,13 @@ async fn serve_extension_connection(
                     continue;
                 }
                 last_activity = Instant::now();
-                let complete = match reassembler.accept_message(&line) {
+                let msg = match reassembler.accept_value(&line) {
                     Ok(Some(msg)) => msg,
                     Ok(None) => continue,
                     Err(err) => {
-                        warn!(error = %err, "Invalid chunk on extension bridge");
+                        warn!(error = %err, "Invalid frame on extension bridge");
                         continue;
                     }
-                };
-                let Ok(msg) = serde_json::from_str::<Value>(&complete) else {
-                    continue;
                 };
                 match msg.get("type").and_then(Value::as_str) {
                     Some("cdp") => {
@@ -2151,12 +2220,27 @@ async fn serve_extension_connection(
                     // CdpClient was disconnected by Ollie (e.g. user clicked Disconnect or shutdown).
                     break;
                 };
-                let Ok(payload) = serde_json::from_str::<Value>(&raw_cdp) else {
-                    continue;
-                };
-                let envelope = json!({ "type": "cdp", "payload": payload });
-                if write_json_line(&mut writer, &envelope).await.is_err() {
-                    break;
+                let trimmed = raw_cdp.trim();
+                if !trimmed.contains('\n')
+                    && !trimmed.contains('\r')
+                    && trimmed.starts_with('{')
+                    && trimmed.ends_with('}')
+                {
+                    if writer.write_all(br#"{"type":"cdp","payload":"#).await.is_err()
+                        || writer.write_all(trimmed.as_bytes()).await.is_err()
+                        || writer.write_all(b"}\n").await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        break;
+                    }
+                } else {
+                    let Ok(payload) = serde_json::from_str::<Value>(&raw_cdp) else {
+                        continue;
+                    };
+                    let envelope = json!({ "type": "cdp", "payload": payload });
+                    if write_json_line(&mut writer, &envelope).await.is_err() {
+                        break;
+                    }
                 }
             }
             ctrl = ctrl_rx.recv() => {
@@ -2311,7 +2395,55 @@ impl ChromeExtensionRuntime {
 // =============================================================================
 
 #[cfg(unix)]
+fn validate_unix_bridge_address(address: &str) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let path = Path::new(address);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid Ollie extension bridge socket path",
+        ));
+    }
+    let file_name = path.file_name().and_then(|s| s.to_str());
+    let parent = path.parent();
+    let parent_name = parent.and_then(|p| p.file_name()).and_then(|s| s.to_str());
+    let grand = parent.and_then(|p| p.parent());
+    let valid_root = grand == Some(Path::new("/tmp")) || grand == Some(Path::new("/private/tmp"));
+    if file_name != Some("bridge.sock")
+        || !parent_name.is_some_and(|n| n.starts_with("ollie-ext-") && n.len() > "ollie-ext-".len())
+        || !valid_root
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid Ollie extension bridge socket address",
+        ));
+    }
+    let parent = parent.expect("validated parent");
+    let expected_uid = rustix::process::getuid().as_raw();
+    let dir_meta = fs::symlink_metadata(parent)?;
+    if !dir_meta.file_type().is_dir() || dir_meta.uid() != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Untrusted Ollie extension bridge directory",
+        ));
+    }
+    let sock_meta = fs::symlink_metadata(path)?;
+    if !sock_meta.file_type().is_socket() || sock_meta.uid() != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Untrusted Ollie extension bridge socket",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 async fn connect_bridge(address: &str) -> io::Result<tokio::net::UnixStream> {
+    validate_unix_bridge_address(address)?;
     tokio::net::UnixStream::connect(address).await
 }
 
@@ -2396,8 +2528,13 @@ where
                     format!("Non-UTF-8 Native Messaging frame from Chrome: {err}"),
                 )
             })?;
-            let Some(complete) = reassembler.accept_message(&text)? else {
-                continue;
+            let complete = if text.contains("\"chunk\"") {
+                match reassembler.accept_message(&text)? {
+                    Some(msg) => msg,
+                    None => continue,
+                }
+            } else {
+                text
             };
             let single_line = compact_single_line_json(&complete)?;
             ipc_write.write_all(single_line.as_bytes()).await?;
@@ -3902,5 +4039,79 @@ mod tests {
         assert!(sock_symlink_dir.is_dir());
         assert!(sentinel_file.is_file());
         assert!(unrelated_dir.is_dir());
+    }
+
+    #[test]
+    fn constant_time_eq_and_unix_bridge_path_validation() {
+        assert!(constant_time_eq(b"secret-token-1", b"secret-token-1"));
+        assert!(!constant_time_eq(b"secret-token-1", b"secret-token-2"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+
+        #[cfg(unix)]
+        {
+            assert!(validate_unix_bridge_address("/var/run/docker.sock").is_err());
+            assert!(validate_unix_bridge_address("/tmp/ollie-ext-../bridge.sock").is_err());
+            assert!(validate_unix_bridge_address("/tmp/other/bridge.sock").is_err());
+            assert!(validate_unix_bridge_address("relative/bridge.sock").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn secondary_extension_profile_cannot_hijack_live_session_without_force() {
+        let (_tmp, engine, _bridge) = make_ext_test_engine();
+        let make_client = || {
+            let (otx, _orx) = mpsc::channel(4);
+            let (_itx, irx) = mpsc::channel(4);
+            (
+                CdpClient::from_channels("mock-ext".into(), otx, irx),
+                _orx,
+                _itx,
+            )
+        };
+
+        let (c1, _o1, _i1) = make_client();
+        assert!(engine.activate_extension_connection_with_peer(
+            1,
+            Some("profile-a".into()),
+            false,
+            c1,
+            Some("1.6.0".into()),
+            mpsc::channel(2).0,
+        ));
+
+        // Different profile background reconnect (force=false) must NOT hijack live Profile A.
+        let (c2, _o2, _i2) = make_client();
+        assert!(!engine.activate_extension_connection_with_peer(
+            2,
+            Some("profile-b".into()),
+            false,
+            c2,
+            Some("1.6.0".into()),
+            mpsc::channel(2).0,
+        ));
+
+        // Same profile reconnect (e.g. MV3 service worker restart) is allowed.
+        let (c3, _o3, _i3) = make_client();
+        assert!(engine.activate_extension_connection_with_peer(
+            3,
+            Some("profile-a".into()),
+            false,
+            c3,
+            Some("1.6.0".into()),
+            mpsc::channel(2).0,
+        ));
+
+        // Explicit user-triggered Reconnect (force=true) from Profile B takes over cleanly.
+        let (c4, _o4, _i4) = make_client();
+        assert!(engine.activate_extension_connection_with_peer(
+            4,
+            Some("profile-b".into()),
+            true,
+            c4,
+            Some("1.6.0".into()),
+            mpsc::channel(2).0,
+        ));
+
+        engine.shutdown().await;
     }
 }

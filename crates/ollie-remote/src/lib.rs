@@ -315,6 +315,11 @@ pub enum View {
     Preview {
         preferred_path: Option<String>,
     },
+    SummaryWithOptions {
+        preview: Option<Option<String>>,
+        include_stats: bool,
+        head_ref: Option<String>,
+    },
     File {
         path: String,
         old_path: Option<String>,
@@ -331,11 +336,14 @@ impl From<DiffView<'_>> for View {
             DiffView::Preview { preferred_path } => Self::Preview {
                 preferred_path: preferred_path.map(str::to_owned),
             },
-            DiffView::SummaryWithOptions { preview, .. } => match preview {
-                None => Self::Summary,
-                Some(preferred_path) => Self::Preview {
-                    preferred_path: preferred_path.map(str::to_owned),
-                },
+            DiffView::SummaryWithOptions {
+                preview,
+                include_stats,
+                head_ref,
+            } => Self::SummaryWithOptions {
+                preview: preview.map(|p| p.map(str::to_owned)),
+                include_stats,
+                head_ref: head_ref.map(str::to_owned),
             },
             DiffView::File {
                 path,

@@ -49,8 +49,22 @@ pub fn build_claude_mcp_config_json(servers: &[ResolvedMcpServer]) -> Option<Str
     let mut map = BTreeMap::new();
     for srv in servers {
         let id = srv.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(url) = srv.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            map.insert(
+                id.to_string(),
+                json!({
+                    "type": "http",
+                    "url": url,
+                    "headers": srv.env,
+                }),
+            );
+            continue;
+        }
         let command = srv.command.trim();
-        if id.is_empty() || command.is_empty() {
+        if command.is_empty() {
             continue;
         }
         map.insert(
@@ -834,7 +848,7 @@ pub async fn run_claude_turn(
     let mut cancelled = false;
     let mut timed_out = false;
 
-    loop {
+    'turn: loop {
         tokio::select! {
             biased;
 
@@ -1003,13 +1017,21 @@ pub async fn run_claude_turn(
                                         detail: detail.clone(),
                                         options,
                                     };
-                                    let decision = evaluate_permission(
-                                        request.execution_mode,
-                                        permission_gate.as_ref(),
-                                        prompt,
-                                        &watchdog,
-                                    )
-                                    .await;
+                                    let decision = tokio::select! {
+                                        biased;
+                                        _ = cancel_token.cancelled() => {
+                                            cancelled = true;
+                                            pool.remove_if_same(&pool_key, &proc);
+                                            proc.dispose().await;
+                                            break 'turn;
+                                        }
+                                        decision = evaluate_permission(
+                                            request.execution_mode,
+                                            permission_gate.as_ref(),
+                                            prompt,
+                                            &watchdog,
+                                        ) => decision,
+                                    };
                                     let resp_frame = format_claude_permission_response(
                                         &request_id,
                                         &frame_type,
@@ -1038,12 +1060,20 @@ pub async fn run_claude_turn(
                                         allow_free_text,
                                         detail: detail.clone(),
                                     };
-                                    let answer = evaluate_question(
-                                        question_gate.as_ref(),
-                                        q_prompt,
-                                        &watchdog,
-                                    )
-                                    .await;
+                                    let answer = tokio::select! {
+                                        biased;
+                                        _ = cancel_token.cancelled() => {
+                                            cancelled = true;
+                                            pool.remove_if_same(&pool_key, &proc);
+                                            proc.dispose().await;
+                                            break 'turn;
+                                        }
+                                        answer = evaluate_question(
+                                            question_gate.as_ref(),
+                                            q_prompt,
+                                            &watchdog,
+                                        ) => answer,
+                                    };
                                     let resp_frame = format_claude_question_response(
                                         &request_id,
                                         &detail,
@@ -1118,6 +1148,7 @@ pub async fn run_claude_turn(
                         }
                     }
                     None => {
+                        pool.remove_if_same(&pool_key, &proc);
                         break;
                     }
                 }
@@ -1184,10 +1215,17 @@ pub async fn run_claude_turn(
         return Ok(acc.into_outcome(TurnOutcomeStatus::Failed, None, compiled_prompt_len));
     }
 
-    if !saw_terminal && !stderr_tail.is_empty() && acc.answer_text.trim().is_empty() {
+    if !saw_terminal {
+        pool.remove_if_same(&pool_key, &proc);
+        proc.dispose().await;
+        let msg = if stderr_tail.is_empty() {
+            "Claude CLI exited unexpectedly before completing the turn".to_string()
+        } else {
+            stderr_tail
+        };
         return Ok(acc.into_outcome(
             TurnOutcomeStatus::Failed,
-            Some(stderr_tail),
+            Some(msg),
             compiled_prompt_len,
         ));
     }

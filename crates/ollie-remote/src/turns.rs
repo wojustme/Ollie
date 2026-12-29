@@ -341,6 +341,7 @@ pub async fn execute(
         .map(|server| ollie_agents::ResolvedMcpServer {
             id: server.id,
             command: server.command,
+            url: None,
             args: server.args,
             env: Default::default(),
         })

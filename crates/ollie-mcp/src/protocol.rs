@@ -11,6 +11,12 @@ pub const MCP_PROTOCOL_VERSION_2024_11_05: &str = "2024-11-05";
 /// MCP protocol version `2025-03-26`.
 pub const MCP_PROTOCOL_VERSION_2025_03_26: &str = "2025-03-26";
 
+/// MCP protocol version `2025-06-18`.
+pub const MCP_PROTOCOL_VERSION_2025_06_18: &str = "2025-06-18";
+
+/// MCP protocol version `2025-11-25`.
+pub const MCP_PROTOCOL_VERSION_2025_11_25: &str = "2025-11-25";
+
 /// Default MCP protocol version used when a client requests an unsupported or omitted version.
 pub const DEFAULT_PROTOCOL_VERSION: &str = MCP_PROTOCOL_VERSION_2024_11_05;
 
@@ -18,6 +24,8 @@ pub const DEFAULT_PROTOCOL_VERSION: &str = MCP_PROTOCOL_VERSION_2024_11_05;
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     MCP_PROTOCOL_VERSION_2024_11_05,
     MCP_PROTOCOL_VERSION_2025_03_26,
+    MCP_PROTOCOL_VERSION_2025_06_18,
+    MCP_PROTOCOL_VERSION_2025_11_25,
 ];
 
 /// Standard JSON-RPC 2.0 error codes.
@@ -29,9 +37,11 @@ pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 
 /// Negotiates an MCP protocol version against the client's requested version.
 ///
-/// Echoes `"2024-11-05"` or `"2025-03-26"` when requested; falls back to `"2024-11-05"`.
+/// Echoes any supported version when requested; falls back to `"2024-11-05"`.
 pub fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     match requested.map(str::trim) {
+        Some(MCP_PROTOCOL_VERSION_2025_11_25) => MCP_PROTOCOL_VERSION_2025_11_25,
+        Some(MCP_PROTOCOL_VERSION_2025_06_18) => MCP_PROTOCOL_VERSION_2025_06_18,
         Some(MCP_PROTOCOL_VERSION_2025_03_26) => MCP_PROTOCOL_VERSION_2025_03_26,
         Some(MCP_PROTOCOL_VERSION_2024_11_05) => MCP_PROTOCOL_VERSION_2024_11_05,
         _ => DEFAULT_PROTOCOL_VERSION,

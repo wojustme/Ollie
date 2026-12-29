@@ -1947,6 +1947,7 @@ fn ssh_mcp_grants_require_exact_active_commands_and_omit_local_environment() {
         args: vec!["--stdio".into()],
         enabled: true,
         env: [("SECRET".into(), "private".into())].into(),
+        ..Default::default()
     };
     settings.mcp_servers = vec![config];
     engine.store.save_settings(&settings).unwrap();
@@ -2203,6 +2204,7 @@ async fn remote_codex_over_ssh() {
         args: vec!["--stdio".into()],
         env: [("TOKEN".into(), "must-stay-local".into())].into(),
         enabled: true,
+        ..Default::default()
     });
     engine.store.save_settings(&settings).unwrap();
     let grant = ollie_core::SshMcpServer {

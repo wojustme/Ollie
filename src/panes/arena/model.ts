@@ -1,5 +1,71 @@
-import type { DiffFileEntry, ThreadRecord, TurnStatus, WorktreeDiffResponse } from "../../ipc/types";
+import type {
+  AgentDoctorItem,
+  AgentModelDescriptor,
+  CustomAgentConfig,
+  DiffFileEntry,
+  ThreadRecord,
+  TurnStatus,
+  WorktreeDiffResponse,
+} from "../../ipc/types";
+import type { LlmConfig } from "../../ipc/llm.ts";
+import { builtinModels, isBuiltinAgent } from "../../ipc/builtin.ts";
 import type { WorkbenchTask } from "../../workbench/model";
+
+export function arenaAgentModels(
+  agentId: string,
+  customAgents: CustomAgentConfig[],
+  llmConfig: LlmConfig,
+  doctorItems: AgentDoctorItem[],
+  discoveredModels: Record<string, AgentModelDescriptor[]>,
+): AgentModelDescriptor[] {
+  if (!agentId) return [];
+  if (isBuiltinAgent(agentId, customAgents)) {
+    return builtinModels(llmConfig);
+  }
+  const live = discoveredModels[agentId];
+  if (live && live.length > 0) return live;
+  return doctorItems.find((item) => item.agentId === agentId)?.models ?? [];
+}
+
+export function resolveArenaModel(
+  agentId: string,
+  currentModelId: string,
+  models: AgentModelDescriptor[],
+  customAgents: CustomAgentConfig[],
+  avoidModelId?: string,
+): string {
+  const isBuiltin = isBuiltinAgent(agentId, customAgents);
+  if (models.length === 0) return "";
+  if (currentModelId && models.some((m) => m.id === currentModelId)) {
+    return currentModelId;
+  }
+  if (!isBuiltin) {
+    if (!currentModelId) return "";
+    return "";
+  }
+  if (avoidModelId) {
+    const distinct = models.find((m) => m.id !== avoidModelId);
+    if (distinct) return distinct.id;
+  }
+  return models.find((m) => m.isDefault)?.id ?? models[0]?.id ?? "";
+}
+
+export function canFollowUpBoth(
+  left?: ThreadRecord,
+  right?: ThreadRecord,
+  leftOnline = true,
+  rightOnline = true,
+): boolean {
+  return Boolean(
+    left &&
+      right &&
+      left.threadId !== right.threadId &&
+      !left.archived &&
+      !right.archived &&
+      leftOnline &&
+      rightOnline
+  );
+}
 
 export function arenaPhase(thread: ThreadRecord, last: TurnStatus | undefined,
   approval: boolean, question: boolean, preparing: boolean) {

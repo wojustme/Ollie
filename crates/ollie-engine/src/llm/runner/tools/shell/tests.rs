@@ -91,6 +91,22 @@ async fn command_uses_approved_directory_and_reports_both_streams_and_exit_code(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn preserves_home_and_user_while_clearing_unrelated_parent_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let expected_home = std::env::var("HOME").unwrap_or_default();
+    let command = "printf 'HOME=%s\\nSECRET=%s\\n' \"${HOME:-}\" \"${OLLIE_UNRELATED_SECRET:-}\"";
+    let shell = prepare(tmp.path(), &call(json!({"command":command}))).unwrap();
+    let (output, success) = shell.run(&CancellationToken::new()).await.unwrap();
+    assert!(success, "{output}");
+    assert!(
+        output.contains(&format!("HOME={expected_home}")),
+        "expected HOME to be preserved: {output}"
+    );
+    assert!(output.contains("SECRET=\n"), "{output}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn drains_both_streams_and_keeps_first_and_last_lines() {
     let tmp = tempfile::tempdir().unwrap();
     let command = "printf 'begin fruits'; printf 'begin nuts' >&2; printf '%200000s' '' ; printf '%200000s' '' >&2; printf 'end fruits'; printf 'end nuts' >&2";

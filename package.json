@@ -13,10 +13,10 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "node scripts/tauri.mjs build",
     "tauri:install:mac": "bash scripts/install-local-macos.sh",
-    "test:frontend": "node --experimental-strip-types --test src/performance.test.mjs src/patches.test.mjs src/composeFormat.test.mjs src/mcpServers.test.mjs src/startup.test.mjs src/workbench/model.test.mjs src/tasks/model.test.mjs src/panes/settings/llm/model.test.mjs src/panes/diffReview.test.mjs src/panes/arena/model.test.mjs src/utils/turnTimeline.test.mjs src/tasks/threadStatus.test.mjs scripts/macos-signing.test.mjs",
+    "test:frontend": "node scripts/test-frontend.mjs",
     "test:extension": "node --experimental-strip-types --test extensions/ollie-chrome/tests/*.test.mjs",
     "build:extension": "node scripts/build-chrome-extension.mjs",
-    "check": "pnpm run typecheck && pnpm run typecheck:extension && pnpm run test:frontend && pnpm run test:extension && pnpm run build && pnpm run build:extension && cargo test --workspace"
+    "check": "pnpm run typecheck && pnpm run typecheck:extension && pnpm run test:frontend && pnpm run test:extension && pnpm run build && pnpm run build:extension && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",

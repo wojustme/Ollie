@@ -386,7 +386,8 @@ pub async fn compute_diff_view(
     if base == head {
         return Ok(result);
     }
-    let mut args = vec![
+    let needs_rename = !matches!(view, DiffView::File { old_path: None, .. });
+    let mut base_args = vec![
         "--literal-pathspecs",
         "-c",
         "core.quotepath=false",
@@ -396,10 +397,14 @@ pub async fn compute_diff_view(
         "--no-textconv",
         "--ignore-submodules=none",
         "--no-abbrev",
-        "-M",
-        "-z",
     ];
-    let prefix_len = args.len();
+    if needs_rename {
+        base_args.push("-M");
+    }
+    let patch_prefix_len = base_args.len();
+    base_args.push("-z");
+    let prefix_len = base_args.len();
+    let mut args = base_args;
     let mut targets = vec![base.as_str(), head.as_str(), "--"];
     if let DiffView::File { path, old_path, .. } = view {
         for p in std::iter::once(path).chain(old_path) {
@@ -425,37 +430,53 @@ pub async fn compute_diff_view(
         ChangeFormat::Raw
     };
     args.extend(&targets);
-    let stats = run_git_readonly(root, &args).await?;
-    let mut files = parse_changes(&stats.stdout_bytes, change_format)?;
-    if let Some(preferred_path) = view.preview_preferred_path() {
-        // Reuse the resolved trees and status metadata. A separate File query
-        // would re-resolve HEAD and run numstat again for the same file.
-        let index = preferred_path
-            .and_then(|p| files.iter().position(|f| f.path == p))
-            .unwrap_or(0);
-        if let Some(file) = files.get_mut(index) {
-            let mut args = args[..prefix_len].to_vec();
-            args.extend(["--patch", "--unified=3", &base, &head, "--", &file.path]);
-            args.extend(file.old_path.as_deref());
-            // A failed preview must not hide the file list. The viewer can
-            // then request this file separately and surface any Git error.
-            if let Ok((raw, cut)) = read_patch(root, &args, MAX_FILE_PATCH_BYTES).await {
-                attach_patches(std::slice::from_mut(file), &raw, cut);
+
+    let mut files = if matches!(view, DiffView::File { .. }) {
+        // For single-file views, fetch metadata and patch concurrently against the same immutable trees.
+        let mut patch_args = args[..patch_prefix_len].to_vec();
+        patch_args.extend(["--patch", "--unified=3"]);
+        patch_args.extend(&targets);
+        let (stats, (raw, cut)) = tokio::try_join!(
+            run_git_readonly(root, &args),
+            read_patch(root, &patch_args, MAX_FILE_PATCH_BYTES),
+        )?;
+        let mut parsed = parse_changes(&stats.stdout_bytes, change_format)?;
+        if !parsed.is_empty() {
+            attach_patches(&mut parsed, &raw, cut);
+        }
+        parsed
+    } else {
+        let stats = run_git_readonly(root, &args).await?;
+        let mut parsed = parse_changes(&stats.stdout_bytes, change_format)?;
+        if let Some(preferred_path) = view.preview_preferred_path() {
+            // Reuse the resolved trees and status metadata. A separate File query
+            // would re-resolve HEAD and run numstat again for the same file.
+            let index = preferred_path
+                .and_then(|p| parsed.iter().position(|f| f.path == p))
+                .unwrap_or(0);
+            if let Some(file) = parsed.get_mut(index) {
+                let mut patch_args = args[..patch_prefix_len].to_vec();
+                if file.old_path.is_none() {
+                    patch_args.retain(|&arg| arg != "-M");
+                }
+                patch_args.extend(["--patch", "--unified=3", &base, &head, "--", &file.path]);
+                patch_args.extend(file.old_path.as_deref());
+                // A failed preview must not hide the file list. The viewer can
+                // then request this file separately and surface any Git error.
+                if let Ok((raw, cut)) = read_patch(root, &patch_args, MAX_FILE_PATCH_BYTES).await {
+                    attach_patches(std::slice::from_mut(file), &raw, cut);
+                }
             }
         }
-    }
-    if !files.is_empty() && matches!(view, DiffView::File { .. } | DiffView::Full) {
-        args.truncate(prefix_len);
-        args.extend(["--patch", "--unified=3"]);
-        args.extend(targets);
-        let limit = if matches!(view, DiffView::Full) {
-            MAX_RAW_DIFF_BYTES
-        } else {
-            MAX_FILE_PATCH_BYTES
-        };
-        let (raw, cut) = read_patch(root, &args, limit).await?;
-        attach_patches(&mut files, &raw, cut);
-    }
+        if !parsed.is_empty() && matches!(view, DiffView::Full) {
+            args.truncate(prefix_len);
+            args.extend(["--patch", "--unified=3"]);
+            args.extend(targets);
+            let (raw, cut) = read_patch(root, &args, MAX_RAW_DIFF_BYTES).await?;
+            attach_patches(&mut parsed, &raw, cut);
+        }
+        parsed
+    };
     if let DiffView::File { path, .. } = view {
         files.retain(|f| f.path == path);
     }

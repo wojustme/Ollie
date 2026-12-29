@@ -34,8 +34,8 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
@@ -288,7 +288,24 @@ impl PlatformBackend for WindowsBackend {
                 ShowWindow(hwnd, SW_RESTORE);
             }
             BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
+            if SetForegroundWindow(hwnd) == 0 {
+                // Work around Windows Foreground Lock by briefly attaching to the foreground thread.
+                let fg = GetForegroundWindow();
+                let fg_tid = if fg.is_null() {
+                    0
+                } else {
+                    GetWindowThreadProcessId(fg, null_mut())
+                };
+                let cur_tid = GetCurrentThreadId();
+                let attached = fg_tid != 0
+                    && fg_tid != cur_tid
+                    && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                if attached {
+                    let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+                }
+            }
         }
         Ok(())
     }

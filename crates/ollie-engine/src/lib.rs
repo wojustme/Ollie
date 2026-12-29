@@ -149,6 +149,7 @@ impl OllieEngine {
         keep_awake: Arc<KeepAwakeController>,
         bridge: Arc<dyn HostBridge>,
     ) -> Arc<Self> {
+        mcp::migrate_legacy_mcp_env_secrets(&store);
         let scheduler = Arc::new(scheduler::TurnScheduler::default());
         let initial_computer_settings = if let Ok(settings) = store.get_settings() {
             scheduler.set_mode(settings.performance_mode);
@@ -192,6 +193,7 @@ impl OllieEngine {
         bridge: Arc<dyn HostBridge>,
         backend: Arc<dyn ollie_computer::PlatformBackend>,
     ) -> Arc<Self> {
+        mcp::migrate_legacy_mcp_env_secrets(&store);
         let scheduler = Arc::new(scheduler::TurnScheduler::default());
         let initial_computer_settings = if let Ok(settings) = store.get_settings() {
             scheduler.set_mode(settings.performance_mode);
@@ -291,7 +293,9 @@ impl OllieEngine {
     // =========================================================================
 
     pub fn bootstrap_state(&self) -> OllieResult<BootstrapState> {
-        let settings = self.store.get_settings()?;
+        mcp::migrate_legacy_mcp_env_secrets(&self.store);
+        let mut settings = self.store.get_settings()?;
+        mcp::redact_settings_for_ipc(&mut settings);
         let projects = self.store.list_projects()?;
         let threads = self.store.list_threads(None, true)?;
         let mut pending_approvals = self.store.list_pending_approvals(None)?;
@@ -327,9 +331,20 @@ impl OllieEngine {
         })
     }
 
-    pub fn update_settings(&self, settings: AppSettings) -> OllieResult<AppSettings> {
+    pub fn update_settings(&self, mut settings: AppSettings) -> OllieResult<AppSettings> {
         let previous = self.store.get_settings().ok();
-        let saved = self.store.save_settings(&settings)?;
+        let env_commit = mcp::persist_mcp_env_secrets(previous.as_ref(), &mut settings)?;
+        let mut saved = match self.store.save_settings(&settings) {
+            Ok(saved) => {
+                env_commit.commit();
+                saved
+            }
+            Err(err) => {
+                env_commit.rollback();
+                return Err(err);
+            }
+        };
+        mcp::redact_settings_for_ipc(&mut saved);
         self.apply_chrome_settings_update(previous.as_ref(), &saved);
         self.apply_computer_settings_update(previous.as_ref(), &saved);
         self.scheduler.set_mode(saved.performance_mode);
@@ -352,7 +367,8 @@ impl OllieEngine {
     pub fn set_keep_awake_mode(&self, mode: KeepAwakeMode) -> OllieResult<(bool, KeepAwakeMode)> {
         let mut settings = self.store.get_settings()?;
         settings.keep_awake_mode = mode;
-        let saved = self.store.save_settings(&settings)?;
+        let mut saved = self.store.save_settings(&settings)?;
+        mcp::redact_settings_for_ipc(&mut saved);
         let (_, active) = self.keep_awake.set_mode(mode);
         self.emit(EngineEvent::KeepAwakeChanged { active, mode });
         self.emit(EngineEvent::SettingsUpdated { settings: saved });

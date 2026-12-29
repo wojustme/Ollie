@@ -1562,7 +1562,21 @@ export const previewBackend = {
   },
 
   async updateSettings(settings: AppSettings): Promise<AppSettings> {
-    db.settings = clone(settings);
+    const next = clone(settings);
+    next.mcpServers = (next.mcpServers ?? []).map((srv) => {
+      const entries = Object.entries(srv.env ?? {});
+      if (entries.length > 0 || srv.envReplace) {
+        return {
+          ...srv,
+          env: {},
+          envKeys: entries.map(([key]) => key).sort(),
+          envSecretId: entries.length > 0 ? (srv.envSecretId ?? `preview_${srv.id}`) : null,
+          envReplace: false,
+        };
+      }
+      return { ...srv, env: {}, envReplace: false };
+    });
+    db.settings = next;
     if (
       settings.browserUse?.enabled === false ||
       (settings.browserUse?.extensionEnabled === false &&

@@ -9,6 +9,7 @@ import {
   Code,
   FileCode2,
   FolderClosed,
+  GitBranch,
   Italic,
   List,
   ListOrdered,
@@ -30,6 +31,7 @@ import {
   X,
 } from "lucide-react";
 import "./composer.css";
+import { detectMentionAtCaret, spliceMention } from "../utils/composeFormat";
 import { Select } from "./Select";
 import { ComposerPopover } from "./ComposerPopover";
 import { OllieToolPicker, OllieToolSelection } from "./OllieTools";
@@ -106,12 +108,26 @@ interface SlashItem {
   run: () => void;
 }
 
-function detectTrailingMention(text: string): { query: string; startIndex: number } | null {
-  const m = /(?:^|[\s(])@([^\s@`]{0,64})$/.exec(text);
-  if (!m) return null;
-  const query = m[1] ?? "";
-  const atOffset = text.lastIndexOf("@" + query);
-  return atOffset >= 0 ? { query, startIndex: atOffset } : null;
+type MentionOption =
+  | { kind: "git-branch"; label: string; desc: string }
+  | { kind: "git-diff"; label: string; desc: string }
+  | { kind: "file"; path: string };
+
+function readEditorCaretOffset(root: HTMLDivElement | null, fallbackLen: number): number | null {
+  if (!root || typeof window === "undefined") return null;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return null;
+  const node = sel.anchorNode;
+  if (!node || !root.contains(node)) return null;
+  try {
+    const range = document.createRange();
+    range.setStart(root, 0);
+    range.setEnd(node, sel.anchorOffset);
+    const len = range.toString().replace(/\u200b/g, "").length;
+    return Math.max(0, Math.min(len, fallbackLen));
+  } catch {
+    return null;
+  }
 }
 
 function detectLeadingSlash(text: string): string | null {
@@ -265,14 +281,54 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     agentId, modelId: modelId || null, executionMode: mode,
   }), [agentId, modelId, mode]);
 
+  const [caretOffset, setCaretOffset] = useState<number | null>(null);
   const canMentionWorkspace = Boolean(!ssh && project);
   const mentionHint = composingBuiltin && canMentionWorkspace
     ? t(allowProjectRead ? "ollieMentionRead" : canRead ? "ollieMentionGrant" : "ollieMentionPath")
     : null;
   const activeSlashQuery = useMemo(() => detectLeadingSlash(prompt), [prompt]);
   const activeMention = useMemo(
-    () => (canMentionWorkspace && activeSlashQuery === null ? detectTrailingMention(prompt) : null),
-    [canMentionWorkspace, activeSlashQuery, prompt]
+    () => (canMentionWorkspace && activeSlashQuery === null ? detectMentionAtCaret(prompt, caretOffset) : null),
+    [canMentionWorkspace, activeSlashQuery, prompt, caretOffset]
+  );
+
+  useEffect(() => {
+    const onSelectionChange = () => {
+      const next = readEditorCaretOffset(editorRef.current?.getElement() ?? null, prompt.length);
+      if (next !== null) setCaretOffset(next);
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => document.removeEventListener("selectionchange", onSelectionChange);
+  }, [prompt.length]);
+
+  const gitMentionOptions = useMemo<MentionOption[]>(() => {
+    if (!project?.isGitRepo || !activeMention) return [];
+    const q = activeMention.query.toLowerCase();
+    const branchName = thread.worktreeBranch ?? project.defaultBranch ?? "HEAD";
+    const items: Array<Extract<MentionOption, { kind: "git-branch" | "git-diff" }>> = [
+      {
+        kind: "git-diff",
+        label: "git:diff",
+        desc: locale === "zh-CN" ? "引用当前未提交变更文件摘要" : "Insert summary of current uncommitted diff",
+      },
+      {
+        kind: "git-branch",
+        label: "git:branch",
+        desc: locale === "zh-CN" ? `当前分支 ${branchName}` : `Current branch ${branchName}`,
+      },
+    ];
+    if (!q) return items;
+    return items.filter(
+      (item) => item.label.includes(q) || item.desc.toLowerCase().includes(q)
+    );
+  }, [project?.isGitRepo, project?.defaultBranch, thread.worktreeBranch, activeMention, locale]);
+
+  const mentionOptions = useMemo<MentionOption[]>(
+    () => [
+      ...gitMentionOptions,
+      ...mentionFiles.map((path): MentionOption => ({ kind: "file", path })),
+    ],
+    [gitMentionOptions, mentionFiles]
   );
 
   // Clear dismissal whenever the user edits the trigger string
@@ -485,14 +541,47 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     [project?.projectId]
   );
 
-  const applyMention = (filePath: string) => {
+  const applyMention = (option: MentionOption) => {
     if (!activeMention) return;
-    const before = prompt.slice(0, activeMention.startIndex);
-    const reference = `\`${filePath}\``;
-    draft.setPrompt(`${before}${reference} `);
-    // A file reference is plain text. Only the per-message controls grant access.
-    setMention({ draft, reference });
-    requestAnimationFrame(() => editorRef.current?.focus("end"));
+    if (option.kind === "file") {
+      const reference = `\`${option.path}\``;
+      draft.setPrompt(spliceMention(prompt, activeMention, reference));
+      // A file reference is plain text. Only the per-message controls grant access.
+      setMention({ draft, reference });
+      requestAnimationFrame(() => editorRef.current?.focus("end"));
+      return;
+    }
+    if (option.kind === "git-branch") {
+      const branchName = thread.worktreeBranch ?? project?.defaultBranch ?? "HEAD";
+      const reference = `\`git:branch (${branchName})\``;
+      draft.setPrompt(spliceMention(prompt, activeMention, reference));
+      requestAnimationFrame(() => editorRef.current?.focus("end"));
+      return;
+    }
+    // git-diff: summarize changed paths asynchronously when a live thread exists.
+    const snapshotMention = activeMention;
+    const basePrompt = prompt;
+    if (isDraft) {
+      draft.setPrompt(spliceMention(basePrompt, snapshotMention, "`git:diff`"));
+      requestAnimationFrame(() => editorRef.current?.focus("end"));
+      return;
+    }
+    void cmd
+      .getThreadDiffSummary(thread.threadId, null, undefined, { includeStats: true })
+      .then((summary) => {
+        const files = summary.files.slice(0, 12);
+        const ref =
+          files.length === 0
+            ? "`git:diff (clean)`"
+            : `\`git:diff\` (${summary.files.length} files, +${summary.totalAdditions}/-${summary.totalDeletions}: ${files.map((f) => f.path).join(", ")}${summary.files.length > files.length ? ", …" : ""})`;
+        draft.setPrompt(spliceMention(basePrompt, snapshotMention, ref));
+      })
+      .catch(() => {
+        draft.setPrompt(spliceMention(basePrompt, snapshotMention, "`git:diff`"));
+      })
+      .finally(() => {
+        requestAnimationFrame(() => editorRef.current?.focus("end"));
+      });
   };
 
   const applySlash = (item: SlashItem) => {
@@ -544,19 +633,19 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
         setSuggestDismissed(prompt);
         return true;
       }
-      if (mentionFiles.length > 0) {
+      if (mentionOptions.length > 0) {
         if (ev.key === "ArrowDown") {
           ev.preventDefault();
-          setSuggestIdx((i) => (i + 1) % mentionFiles.length);
+          setSuggestIdx((i) => (i + 1) % mentionOptions.length);
           return true;
         }
         if (ev.key === "ArrowUp") {
           ev.preventDefault();
-          setSuggestIdx((i) => (i - 1 + mentionFiles.length) % mentionFiles.length);
+          setSuggestIdx((i) => (i - 1 + mentionOptions.length) % mentionOptions.length);
           return true;
         }
         if (ev.key === "Enter" || ev.key === "Tab") {
-          const chosen = mentionFiles[Math.min(suggestIdx, mentionFiles.length - 1)];
+          const chosen = mentionOptions[Math.min(suggestIdx, mentionOptions.length - 1)];
           if (chosen) {
             ev.preventDefault();
             applyMention(chosen);
@@ -706,23 +795,43 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               </span>
             </div>
             <div className="composer-suggest-list">
-              {mentionFiles.length === 0 ? (
+              {mentionOptions.length === 0 ? (
                 <div className="composer-suggest-empty">
                   {mentionLoading ? t("mentionFilesLoading") : t("mentionFilesEmpty")}
                 </div>
               ) : (
-                mentionFiles.map((filePath, idx) => {
-                  const { base, dir } = splitFilePath(filePath);
+                mentionOptions.map((option, idx) => {
+                  if (option.kind !== "file") {
+                    return (
+                      <button
+                        key={option.label}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === suggestIdx}
+                        className={`composer-suggest-item${idx === suggestIdx ? " is-selected" : ""}`}
+                        onMouseDown={(ev) => {
+                          ev.preventDefault();
+                          applyMention(option);
+                        }}
+                        onMouseEnter={() => setSuggestIdx(idx)}
+                      >
+                        <GitBranch size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                        <span className="mono composer-suggest-primary">@{option.label}</span>
+                        <span className="composer-suggest-desc">{option.desc}</span>
+                      </button>
+                    );
+                  }
+                  const { base, dir } = splitFilePath(option.path);
                   return (
                     <button
-                      key={filePath}
+                      key={option.path}
                       type="button"
                       role="option"
                       aria-selected={idx === suggestIdx}
                       className={`composer-suggest-item${idx === suggestIdx ? " is-selected" : ""}`}
                       onMouseDown={(ev) => {
                         ev.preventDefault();
-                        applyMention(filePath);
+                        applyMention(option);
                       }}
                       onMouseEnter={() => setSuggestIdx(idx)}
                     >

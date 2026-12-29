@@ -320,12 +320,15 @@ pub struct ContextBlock {
     pub content: String,
 }
 
-/// Runtime-resolved stdio MCP server definition passed to CLI protocol adapters.
+/// Runtime-resolved MCP server definition (stdio or Streamable HTTP) passed to CLI adapters & built-in runner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedMcpServer {
     pub id: String,
+    #[serde(default)]
     pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
@@ -869,6 +872,7 @@ pub fn compute_mcp_signature(servers: &[ResolvedMcpServer]) -> String {
     sorted.sort_by(|a, b| {
         a.id.cmp(&b.id)
             .then_with(|| a.command.cmp(&b.command))
+            .then_with(|| a.url.cmp(&b.url))
             .then_with(|| a.args.cmp(&b.args))
             .then_with(|| a.env.cmp(&b.env))
     });
@@ -876,7 +880,8 @@ pub fn compute_mcp_signature(servers: &[ResolvedMcpServer]) -> String {
     let mut hasher = Sha256::new();
     hasher.update((sorted.len() as u64).to_le_bytes());
     for srv in sorted {
-        for field in [&srv.id, &srv.command] {
+        let url_str = srv.url.as_deref().unwrap_or("");
+        for field in [srv.id.as_str(), srv.command.as_str(), url_str] {
             hasher.update((field.len() as u64).to_le_bytes());
             hasher.update(field.as_bytes());
         }

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Swords, Play, ArrowUpRight, AlertTriangle, ArrowRight } from "lucide-react";
+import { Swords, Play, ArrowUpRight, AlertTriangle, ArrowRight, Send } from "lucide-react";
 import {
   formatTokenMetric,
   formatTurnDuration,
@@ -7,9 +7,15 @@ import {
   formatTurnUsageTooltip,
   useI18n,
 } from "../i18n";
-import { storeActions, useStoreSelector } from "../ipc/store";
-import { builtinModelName, isBuiltinAgent } from "../ipc/builtin";
-import type { AgentExecutionMode, TurnRecord } from "../ipc/types";
+import { storeActions, useStoreSelector, useThreadTurns } from "../ipc/store";
+import {
+  builtinModelName,
+  builtinModels,
+  isBuiltinAgent,
+  PROJECT_EXECUTION_VERSION,
+  PROJECT_READ_VERSION,
+} from "../ipc/builtin";
+import type { AgentExecutionMode, SendMessageInput, TurnRecord } from "../ipc/types";
 import {
   clampExecutionMode,
   executionModeOptions,
@@ -25,7 +31,12 @@ import { summarizeTurnToolCalls } from "../utils/toolSummary";
 import { turnWaitLabel, turnWaitState } from "../utils/turnTimeline";
 import { Changes, Comparison } from "./arena/Comparison";
 import { useSide, type Side } from "./arena/useSide";
-import type { Phase } from "./arena/model";
+import {
+  arenaAgentModels,
+  canFollowUpBoth,
+  resolveArenaModel,
+  type Phase,
+} from "./arena/model";
 import "./arena/arena.css";
 import { AgentBadge } from "../components/AgentBadge";
 import { AttachmentList } from "../components/AttachmentList";
@@ -34,7 +45,6 @@ import { TurnList } from "../components/TurnList";
 import { MarkdownView } from "../components/MarkdownView";
 import { Select } from "../components/Select";
 
-const EMPTY_TURNS: TurnRecord[] = [];
 const DIRECT_CHAT_SCOPE = "__direct__";
 
 function PhaseLabel({ phase }: { phase: Phase }) {
@@ -210,7 +220,7 @@ function ArenaHistory({ side }: { side: Side }) {
   const { t } = useI18n();
   const { thread, preparing, phase, loaded } = side;
   const id = thread?.threadId;
-  const turns = useStoreSelector(s => id ? s.turnsByThread[id] ?? EMPTY_TURNS : EMPTY_TURNS);
+  const turns = useThreadTurns(id ?? null);
   const approvals = useStoreSelector(s => s.pendingApprovals);
   const questions = useStoreSelector(s => s.pendingQuestions);
   const gates = useMemo(() => {
@@ -240,24 +250,101 @@ function ArenaHistory({ side }: { side: Side }) {
   </div>;
 }
 
+function ArenaFollowUp({ left, right }: { left: Side; right: Side }) {
+  const { locale } = useI18n();
+  const zh = locale === "zh-CN";
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+  const eligible = canFollowUpBoth(left.thread, right.thread, left.online, right.online);
+  if (!eligible || !left.thread || !right.thread) return null;
+
+  const canSend = Boolean(text.trim()) && !sending;
+  const sendBoth = async () => {
+    const prompt = text.trim();
+    if (!prompt || sending || !left.thread || !right.thread) return;
+    setSending(true);
+    try {
+      const makeInput = (thread: NonNullable<Side["thread"]>): SendMessageInput => ({
+        threadId: thread.threadId,
+        prompt,
+        agentId: thread.activeAgentId,
+        modelId: thread.activeModelId,
+        reasoningEffort: thread.reasoningEffort,
+        inferenceSpeed: thread.inferenceSpeed,
+        executionMode: thread.executionMode,
+      });
+      const results = await Promise.all([
+        storeActions.sendMessage(makeInput(left.thread)),
+        storeActions.sendMessage(makeInput(right.thread)),
+      ]);
+      if (results.every(Boolean)) {
+        setText("");
+      }
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <form
+      className="arena-followup-bar"
+      onSubmit={(ev) => {
+        ev.preventDefault();
+        void sendBoth();
+      }}
+    >
+      <textarea
+        className="input"
+        rows={1}
+        value={text}
+        disabled={sending}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            if (canSend) void sendBoth();
+          }
+        }}
+        placeholder={
+          zh
+            ? "同时向 A 与 B 发送下一轮追问（Enter 发送，Shift+Enter 换行）…"
+            : "Send a synchronized follow-up to both A & B (Enter to send, Shift+Enter for newline)…"
+        }
+      />
+      <button type="submit" className="btn btn-primary btn-sm" disabled={!canSend}>
+        <Send size={13} />
+        <span>{zh ? "同时追问" : "Follow up both"}</span>
+      </button>
+    </form>
+  );
+}
+
 function ArenaResults({ leftId, rightId }: { leftId: string | null; rightId: string | null }) {
   const [refresh, setRefresh] = useState(0);
   const left = useSide(leftId, refresh);
   const other = useSide(leftId === rightId ? null : rightId, refresh);
   const right = leftId === rightId ? left : other;
-  return <div className="arena-grid arena-results" data-git={!!(left.project?.isGitRepo || right.project?.isGitRepo)}>
-    <ArenaHeader label="A" side={left} onSelect={id => storeActions.setArenaThreads(id || null, rightId)} />
-    <ArenaHeader label="B" side={right} onSelect={id => storeActions.setArenaThreads(leftId, id || null)} />
-    <Comparison left={left} right={right} onRefresh={() => setRefresh(n => n + 1)}>
-      <ArenaHistory side={left} />
-      <ArenaHistory side={right} />
-    </Comparison>
-  </div>;
+  return (
+    <>
+      <div className="arena-grid arena-results" data-git={!!(left.project?.isGitRepo || right.project?.isGitRepo)}>
+        <ArenaHeader label="A" side={left} onSelect={id => storeActions.setArenaThreads(id || null, rightId)} />
+        <ArenaHeader label="B" side={right} onSelect={id => storeActions.setArenaThreads(leftId, id || null)} />
+        <Comparison left={left} right={right} onRefresh={() => setRefresh(n => n + 1)}>
+          <ArenaHistory side={left} />
+          <ArenaHistory side={right} />
+        </Comparison>
+      </div>
+      <ArenaFollowUp left={left} right={right} />
+    </>
+  );
 }
 
 export const ArenaPane: React.FC = () => {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const zh = locale === "zh-CN";
   const projects = useStoreSelector((s) => s.projects);
+  const llmConfig = useStoreSelector((s) => s.llmConfig);
+  const discoveredModels = useStoreSelector((s) => s.discoveredModels);
   const activeThreadProjectId = useStoreSelector((s) => {
     const active = s.threads.find((th) => th.threadId === s.activeThreadId);
     return active ? active.projectId : s.draftThread?.projectId;
@@ -273,7 +360,12 @@ export const ArenaPane: React.FC = () => {
   const ssh = project?.ssh;
   const online = useSshOnline(ssh);
   const doctorLoading = useStoreSelector((s) => s.doctorLoading);
-  const { doctorReady, doctorItems, selectableAgents, noInstalledAgents } = useProjectAgents(ssh);
+  const availableBuiltinModels = useMemo(() => builtinModels(llmConfig), [llmConfig]);
+  const { doctorReady, doctorItems, customAgents, selectableAgents, noInstalledAgents } = useProjectAgents(
+    ssh,
+    undefined,
+    { includeBuiltin: !ssh && availableBuiltinModels.length > 0 }
+  );
   const detectingAgents = !doctorReady && doctorLoading;
   const [agentA, setAgentA] = useState(
     () => (doctorReady ? selectableAgents[0]?.id ?? "" : "")
@@ -284,12 +376,48 @@ export const ArenaPane: React.FC = () => {
         ? selectableAgents[1]?.id ?? selectableAgents[0]?.id ?? ""
         : ""
   );
+  const [modelA, setModelA] = useState("");
+  const [modelB, setModelB] = useState("");
+  const [ollieProjectAccess, setOllieProjectAccess] = useState<"off" | "read" | "exec">("read");
   const [selectedMode, setMode] = useState<AgentExecutionMode>("supervised");
   const ceiling = ssh ? (project?.maxExecutionMode === "plan" ? "plan" : "supervised") : project?.maxExecutionMode;
   const mode = clampExecutionMode(selectedMode, ceiling);
   const [prompt, setPrompt] = useState("");
   const [launching, setLaunching] = useState(false);
   const doctorRequestedRef = useRef(false);
+
+  const modelsA = useMemo(
+    () => arenaAgentModels(agentA, customAgents, llmConfig, doctorItems, discoveredModels),
+    [agentA, customAgents, llmConfig, doctorItems, discoveredModels]
+  );
+  const modelsB = useMemo(
+    () => arenaAgentModels(agentB, customAgents, llmConfig, doctorItems, discoveredModels),
+    [agentB, customAgents, llmConfig, doctorItems, discoveredModels]
+  );
+  const resolvedModelA = useMemo(
+    () => resolveArenaModel(agentA, modelA, modelsA, customAgents),
+    [agentA, modelA, modelsA, customAgents]
+  );
+  const resolvedModelB = useMemo(
+    () =>
+      resolveArenaModel(
+        agentB,
+        modelB,
+        modelsB,
+        customAgents,
+        agentA === agentB ? resolvedModelA : undefined
+      ),
+    [agentA, agentB, modelB, modelsB, customAgents, resolvedModelA]
+  );
+  const hasBuiltinSide =
+    !ssh &&
+    (isBuiltinAgent(agentA, customAgents) || isBuiltinAgent(agentB, customAgents));
+  const effectiveOllieAccess =
+    scopeId === DIRECT_CHAT_SCOPE
+      ? "off"
+      : mode === "plan" && ollieProjectAccess === "exec"
+        ? "read"
+        : ollieProjectAccess;
 
   useEffect(() => {
     if (!ssh && doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
@@ -316,13 +444,51 @@ export const ArenaPane: React.FC = () => {
     }
   }, [doctorReady, selectableAgents, agentA, agentB, ssh]);
 
+  useEffect(() => {
+    if (resolvedModelA !== modelA) setModelA(resolvedModelA);
+  }, [resolvedModelA, modelA]);
+
+  useEffect(() => {
+    if (resolvedModelB !== modelB) setModelB(resolvedModelB);
+  }, [resolvedModelB, modelB]);
+
+  const sideReady = (id: string, model: string) => {
+    if (!selectableAgents.some((a) => a.id === id && a.installed)) return false;
+    if (isBuiltinAgent(id, customAgents)) return Boolean(model);
+    return true;
+  };
+
   const canLaunch = !!prompt.trim() && !launching && online && doctorReady &&
     (scopeId === DIRECT_CHAT_SCOPE || !!project) &&
     (!ssh || agentA !== agentB) &&
-    [agentA, agentB].every((id) => selectableAgents.some((a) => a.id === id && a.installed));
+    sideReady(agentA, resolvedModelA) &&
+    sideReady(agentB, resolvedModelB);
 
-  const handleLaunchParallel = async (ev: React.FormEvent) => {
-    ev.preventDefault();
+  const labelForTitle = (id: string, model: string) => {
+    if (isBuiltinAgent(id, customAgents) && model) {
+      return builtinModelName(llmConfig, model) || id;
+    }
+    return model ? `${id}:${model}` : id;
+  };
+
+  const buildLaunchMessage = (threadId: string, id: string, model: string, text: string): SendMessageInput => {
+    const input: SendMessageInput = {
+      threadId,
+      prompt: text,
+      agentId: id,
+      modelId: model || null,
+      executionMode: mode,
+    };
+    if (isBuiltinAgent(id, customAgents) && scopeId !== DIRECT_CHAT_SCOPE && effectiveOllieAccess !== "off") {
+      input.allowProjectRead = true;
+      input.projectReadVersion =
+        effectiveOllieAccess === "exec" ? PROJECT_EXECUTION_VERSION : PROJECT_READ_VERSION;
+    }
+    return input;
+  };
+
+  const handleLaunchParallel = async (ev?: React.FormEvent) => {
+    ev?.preventDefault();
     const text = prompt.trim();
     if (!canLaunch) return;
     const targetProjectId =
@@ -334,9 +500,9 @@ export const ArenaPane: React.FC = () => {
         storeActions.createThread(
           {
             projectId: targetProjectId,
-            title: `[Arena ${agentA}] ${text.slice(0, 32)}`,
+            title: `[Arena ${labelForTitle(agentA, resolvedModelA)}] ${text.slice(0, 32)}`,
             agentId: agentA,
-            modelId: null,
+            modelId: resolvedModelA || null,
             executionMode: mode,
           },
           false
@@ -344,9 +510,9 @@ export const ArenaPane: React.FC = () => {
         storeActions.createThread(
           {
             projectId: targetProjectId,
-            title: `[Arena ${agentB}] ${text.slice(0, 32)}`,
+            title: `[Arena ${labelForTitle(agentB, resolvedModelB)}] ${text.slice(0, 32)}`,
             agentId: agentB,
-            modelId: null,
+            modelId: resolvedModelB || null,
             executionMode: mode,
           },
           false
@@ -356,20 +522,8 @@ export const ArenaPane: React.FC = () => {
       if (tA && tB) {
         storeActions.setArenaThreads(tA.threadId, tB.threadId);
         const accepted = await Promise.all([
-          storeActions.sendMessage({
-            threadId: tA.threadId,
-            prompt: text,
-            agentId: agentA,
-            modelId: null,
-            executionMode: mode,
-          }),
-          storeActions.sendMessage({
-            threadId: tB.threadId,
-            prompt: text,
-            agentId: agentB,
-            modelId: null,
-            executionMode: mode,
-          }),
+          storeActions.sendMessage(buildLaunchMessage(tA.threadId, agentA, resolvedModelA, text)),
+          storeActions.sendMessage(buildLaunchMessage(tB.threadId, agentB, resolvedModelB, text)),
         ]);
         if (accepted.every(Boolean)) {
           setPrompt((current) => current === prompt ? "" : current);
@@ -378,6 +532,15 @@ export const ArenaPane: React.FC = () => {
     } finally {
       setLaunching(false);
     }
+  };
+
+  const modelOptions = (id: string, list: typeof modelsA) => {
+    const builtin = isBuiltinAgent(id, customAgents);
+    const items = list.map((m) => ({
+      value: m.id,
+      label: m.displayName || m.id,
+    }));
+    return builtin ? items : [{ value: "", label: zh ? "默认模型" : "Default model" }, ...items];
   };
 
   return (
@@ -406,71 +569,97 @@ export const ArenaPane: React.FC = () => {
               ]}
             />
 
-            <Select
-              size="compact"
-              value={agentA}
-              onChange={setAgentA}
-              loading={detectingAgents}
-              disabled={launching || !online || detectingAgents || noInstalledAgents}
-              placeholder={
-                detectingAgents ? t("detectingAgents") : t("noInstalledAgents")
-              }
-              menuMinWidth={210}
-              options={
-                detectingAgents
-                  ? []
-                  : selectableAgents.map((item) =>
-                      toAgentSelectOption(item, t, "A: ")
-                    )
-              }
-              footer={ssh ? undefined : (close) => (
-                <button
-                  type="button"
-                  className="ui-select-footer-btn"
-                  onClick={() => {
-                    close();
-                    storeActions.setActiveTab("agents");
-                  }}
-                >
-                  <span>{t("manageAgentsLink")}</span>
-                  <ArrowRight size={12} />
-                </button>
+            <span className="arena-side-pickers">
+              <Select
+                size="compact"
+                value={agentA}
+                onChange={(next) => { setAgentA(next); setModelA(""); }}
+                loading={detectingAgents}
+                disabled={launching || !online || detectingAgents || noInstalledAgents}
+                placeholder={
+                  detectingAgents ? t("detectingAgents") : t("noInstalledAgents")
+                }
+                menuMinWidth={210}
+                options={
+                  detectingAgents
+                    ? []
+                    : selectableAgents.map((item) =>
+                        toAgentSelectOption(item, t, "A: ")
+                      )
+                }
+                footer={ssh ? undefined : (close) => (
+                  <button
+                    type="button"
+                    className="ui-select-footer-btn"
+                    onClick={() => {
+                      close();
+                      storeActions.setActiveTab("agents");
+                    }}
+                  >
+                    <span>{t("manageAgentsLink")}</span>
+                    <ArrowRight size={12} />
+                  </button>
+                )}
+              />
+              {modelsA.length > 0 && (
+                <Select
+                  size="compact"
+                  value={resolvedModelA}
+                  onChange={setModelA}
+                  disabled={launching || !online}
+                  ariaLabel={zh ? "A 侧模型" : "Model A"}
+                  menuMinWidth={210}
+                  options={modelOptions(agentA, modelsA)}
+                />
               )}
-            />
+            </span>
 
             <span style={{ fontSize: 11.5, color: "var(--ink-muted)", fontWeight: 600 }}>vs</span>
 
-            <Select
-              size="compact"
-              value={agentB}
-              onChange={setAgentB}
-              loading={detectingAgents}
-              disabled={launching || !online || detectingAgents || noInstalledAgents}
-              placeholder={
-                detectingAgents ? t("detectingAgents") : t("noInstalledAgents")
-              }
-              menuMinWidth={210}
-              options={
-                detectingAgents
-                  ? []
-                  : selectableAgents.map((item) => ({
-                      ...toAgentSelectOption(item, t, "B: "), disabled: !!ssh && item.id === agentA,
-                    }))
-              }
-              footer={ssh ? undefined : (close) => (
-                <button
-                  type="button"
-                  className="ui-select-footer-btn"
-                  onClick={() => {
-                    close();
-                    storeActions.setActiveTab("agents");
-                  }}
-                >
-                  <span>{t("manageAgentsLink")}</span>
-                  <ArrowRight size={12} />
-                </button>
+            <span className="arena-side-pickers">
+              <Select
+                size="compact"
+                value={agentB}
+                onChange={(next) => { setAgentB(next); setModelB(""); }}
+                loading={detectingAgents}
+                disabled={launching || !online || detectingAgents || noInstalledAgents}
+                placeholder={
+                  detectingAgents ? t("detectingAgents") : t("noInstalledAgents")
+                }
+                menuMinWidth={210}
+                options={
+                  detectingAgents
+                    ? []
+                    : selectableAgents.map((item) => ({
+                        ...toAgentSelectOption(item, t, "B: "), disabled: !!ssh && item.id === agentA,
+                      }))
+                }
+                footer={ssh ? undefined : (close) => (
+                  <button
+                    type="button"
+                    className="ui-select-footer-btn"
+                    onClick={() => {
+                      close();
+                      storeActions.setActiveTab("agents");
+                    }}
+                  >
+                    <span>{t("manageAgentsLink")}</span>
+                    <ArrowRight size={12} />
+                  </button>
+                )}
+              />
+              {modelsB.length > 0 && (
+                <Select
+                  size="compact"
+                  value={resolvedModelB}
+                  onChange={setModelB}
+                  disabled={launching || !online}
+                  ariaLabel={zh ? "B 侧模型" : "Model B"}
+                  menuMinWidth={210}
+                  options={modelOptions(agentB, modelsB)}
+                />
               )}
-            />
+            </span>
 
             <Select
               size="compact"
@@ -481,6 +670,24 @@ export const ArenaPane: React.FC = () => {
               disabled={launching}
               options={executionModeOptions(t, ceiling, { remote: !!ssh })}
             />
+
+            {hasBuiltinSide && scopeId !== DIRECT_CHAT_SCOPE && (
+              <Select
+                size="compact"
+                value={effectiveOllieAccess}
+                onChange={(val) => setOllieProjectAccess(val as "off" | "read" | "exec")}
+                ariaLabel={zh ? "Ollie 项目权限" : "Ollie project access"}
+                disabled={launching}
+                menuMinWidth={190}
+                options={[
+                  { value: "off", label: zh ? "Ollie 项目权限: 关闭" : "Ollie project: Off" },
+                  { value: "read", label: zh ? "Ollie 项目权限: 只读" : "Ollie project: Read-only" },
+                  ...(mode !== "plan"
+                    ? [{ value: "exec", label: zh ? "Ollie 项目权限: 编辑与终端" : "Ollie project: Edit & shell" }]
+                    : []),
+                ]}
+              />
+            )}
           </div>
         </div>
 
@@ -508,12 +715,18 @@ export const ArenaPane: React.FC = () => {
           </div>
         )}
 
-        <div style={{ display: "flex", gap: 8 }}>
-          <input
-            type="text"
-            className="input"
+        <div className="arena-prompt-row">
+          <textarea
+            className="input arena-prompt-textarea"
+            rows={2}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                if (canLaunch) void handleLaunchParallel();
+              }
+            }}
             placeholder={
               scopeId === DIRECT_CHAT_SCOPE
                 ? t("arenaDirectPromptPlaceholder")

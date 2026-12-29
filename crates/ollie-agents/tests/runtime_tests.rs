@@ -2304,6 +2304,132 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn claude_cancel_during_permission_gate_and_midstream_eof_crash() {
+    let Some(py) = find_python() else {
+        return;
+    };
+
+    struct HangingPermissionGate {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl PermissionGate for HangingPermissionGate {
+        async fn request_approval(&self, _prompt: ApprovalPrompt) -> ApprovalDecision {
+            self.entered.notify_one();
+            std::future::pending::<ApprovalDecision>().await
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let gate_script = tmp.path().join("mock_claude_hang_gate.py");
+    std::fs::write(
+        &gate_script,
+        r#"
+import json, sys, time
+_ = sys.stdin.readline()
+print(json.dumps({"type": "system", "session_id": "claude-hang-1"}), flush=True)
+print(json.dumps({
+    "type": "control_request",
+    "request_id": "perm-hang-1",
+    "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "echo hi"}}
+}), flush=True)
+time.sleep(30)
+"#,
+    )
+    .unwrap();
+
+    let crash_script = tmp.path().join("mock_claude_crash.py");
+    std::fs::write(
+        &crash_script,
+        r#"
+import json, sys
+_ = sys.stdin.readline()
+print(json.dumps({"type": "system", "session_id": "claude-crash-1"}), flush=True)
+print(json.dumps({
+    "type": "stream_event",
+    "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Partial output before crash"}}
+}), flush=True)
+sys.exit(1)
+"#,
+    )
+    .unwrap();
+
+    let runtime = AgentRuntime::new();
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-claude-hang".to_string(),
+        display_name: "Mock Claude Hang".to_string(),
+        command: vec![py.clone(), gate_script.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::ClaudeStreamJson,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+    runtime.upsert_custom_agent(CustomAgentConfig {
+        agent_id: "mock-claude-crash".to_string(),
+        display_name: "Mock Claude Crash".to_string(),
+        command: vec![py, crash_script.to_string_lossy().into_owned()],
+        protocol: AgentProtocolKind::ClaudeStreamJson,
+        env_allowlist: Vec::new(),
+        enabled: true,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+    });
+
+    // 1. Cancel while blocked inside permission gate must return Cancelled promptly.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(HangingPermissionGate {
+        entered: Arc::clone(&entered),
+    });
+    let (tx, _rx) = mpsc::channel(64);
+    let mut req = AgentTurnRequest::new(
+        "th-cl-cancel",
+        "t-cancel",
+        "mock-claude-hang",
+        tmp.path(),
+        "Run command",
+    );
+    req.execution_mode = AgentExecutionMode::Supervised;
+    let cancel = ollie_agents::CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let waiter = tokio::spawn(async move {
+        entered.notified().await;
+        cancel_trigger.cancel();
+    });
+    let out = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.run_controlled(&req, tx, gate, Arc::new(CancelQuestionGate), cancel),
+    )
+    .await
+    .expect("cancel during permission gate must not hang")
+    .expect("turn outcome");
+    waiter.await.unwrap();
+    assert_eq!(out.status, TurnOutcomeStatus::Cancelled);
+
+    // 2. Mid-stream crash after partial output without terminal result must fail (not Completed).
+    let (tx2, _rx2) = mpsc::channel(64);
+    let req2 = AgentTurnRequest::new(
+        "th-cl-crash",
+        "t-crash",
+        "mock-claude-crash",
+        tmp.path(),
+        "Crash mid-stream",
+    );
+    let out2 = runtime
+        .run_turn(
+            req2,
+            tx2,
+            Arc::new(AutoAllowPermissionGate),
+            Arc::new(CancelQuestionGate),
+        )
+        .await
+        .expect("crash outcome");
+    assert_eq!(out2.status, TurnOutcomeStatus::Failed);
+    assert!(out2.answer_text.contains("Partial output before crash"));
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
 #[ignore = "Manual live smoke test against host-installed CLI agents"]
 async fn live_host_doctor_smoke_test() {
     let runtime = AgentRuntime::new();

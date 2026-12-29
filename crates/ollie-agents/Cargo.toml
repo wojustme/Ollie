@@ -21,3 +21,6 @@ dirs.workspace = true
 base64 = "0.23"
 url = "2"
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }

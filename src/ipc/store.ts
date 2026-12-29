@@ -1,6 +1,6 @@
 import type { RecoveryPreview, RecoveryStamp, RecoveryTarget } from "./recovery";
 import manifest from "../../package.json" with { type: "json" };
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import type { Scope, TaskKind } from "../workbench/model";
 import { createTranslator } from "../i18n";
 import { preferredDiffWidth } from "./diffLayout";
@@ -78,11 +78,9 @@ export type ActiveModal =
   | { type: "ssh-delete-thread"; threadId: string }
   | { type: "delete-thread"; threadId: string }
   | { type: "recovery"; threadId: string; seq?: number; undoFiles?: boolean }
-  | "accounts"
   | "search"
   | "tasks"
-  | "command"
-  | "settings";
+  | "command";
 
 export const DRAFT_THREAD_PREFIX = "__draft__:";
 
@@ -318,12 +316,31 @@ let state: OllieState = {
   toasts: [],
 };
 
+const EMPTY_THREAD_TURNS: TurnRecord[] = [];
 type Listener = () => void;
 const listeners = new Set<Listener>();
+const uiListeners = new Set<Listener>();
+const turnDeltaListeners = new Map<string, Set<Listener>>();
 
 function notify() {
   for (const fn of listeners) {
     fn();
+  }
+  for (const fn of uiListeners) {
+    fn();
+  }
+}
+
+function notifyTurnDeltas(touchedThreads: Set<string>) {
+  for (const fn of listeners) {
+    fn();
+  }
+  for (const threadId of touchedThreads) {
+    const bucket = turnDeltaListeners.get(threadId);
+    if (!bucket) continue;
+    for (const fn of bucket) {
+      fn();
+    }
   }
 }
 
@@ -380,6 +397,7 @@ export function getState(): OllieState {
   return state;
 }
 
+/** Subscribe to all store updates, including per-frame streaming turn deltas. */
 export function subscribe(listener: Listener): () => void {
   listeners.add(listener);
   return () => {
@@ -387,11 +405,66 @@ export function subscribe(listener: Listener): () => void {
   };
 }
 
+/**
+ * Subscribe to non-delta UI state updates (turn lifecycle, threads, settings, modals).
+ * Per-frame text/reasoning/tool streaming deltas do not wake these subscribers.
+ */
+export function subscribeUi(listener: Listener): () => void {
+  uiListeners.add(listener);
+  return () => {
+    uiListeners.delete(listener);
+  };
+}
+
+/**
+ * Subscribe to turn updates for a single thread (both lifecycle events and streaming deltas).
+ * Streaming deltas on unrelated threads never wake this listener.
+ */
+export function subscribeThreadTurns(
+  threadId: string | null,
+  listener: Listener
+): () => void {
+  uiListeners.add(listener);
+  let bucket: Set<Listener> | undefined;
+  if (threadId) {
+    bucket = turnDeltaListeners.get(threadId);
+    if (!bucket) {
+      bucket = new Set();
+      turnDeltaListeners.set(threadId, bucket);
+    }
+    bucket.add(listener);
+  }
+  return () => {
+    uiListeners.delete(listener);
+    if (threadId && bucket) {
+      bucket.delete(listener);
+      if (bucket.size === 0) {
+        turnDeltaListeners.delete(threadId);
+      }
+    }
+  };
+}
+
 export function useStoreSelector<T>(selector: (s: OllieState) => T): T {
   return useSyncExternalStore(
-    subscribe,
+    subscribeUi,
     () => selector(state),
     () => selector(state)
+  );
+}
+
+/**
+ * Subscribe to a single thread's turn list with per-thread streaming delta isolation.
+ */
+export function useThreadTurns(threadId: string | null): TurnRecord[] {
+  const subscribeForThread = useCallback(
+    (listener: Listener) => subscribeThreadTurns(threadId, listener),
+    [threadId]
+  );
+  return useSyncExternalStore(
+    subscribeForThread,
+    () => (threadId ? state.turnsByThread[threadId] ?? EMPTY_THREAD_TURNS : EMPTY_THREAD_TURNS),
+    () => (threadId ? state.turnsByThread[threadId] ?? EMPTY_THREAD_TURNS : EMPTY_THREAD_TURNS)
   );
 }
 
@@ -416,50 +489,51 @@ function flushPendingDeltas() {
   const batch = new Map(pendingDeltas);
   pendingDeltas.clear();
 
-  setState((prev) => {
-    let nextTurnsByThread: Record<string, TurnRecord[]> | null = null;
+  let nextTurnsByThread: Record<string, TurnRecord[]> | null = null;
+  const touchedThreads = new Set<string>();
 
-    for (const [turnId, delta] of batch.entries()) {
-      const sourceMap: Record<string, TurnRecord[]> =
-        nextTurnsByThread ?? prev.turnsByThread;
-      const currentTurns: TurnRecord[] | undefined = sourceMap[delta.threadId];
-      if (!currentTurns) continue;
-      const idx = currentTurns.findIndex((t) => t.turnId === turnId);
-      if (idx === -1) continue;
+  for (const [turnId, delta] of batch.entries()) {
+    const sourceMap: Record<string, TurnRecord[]> =
+      nextTurnsByThread ?? state.turnsByThread;
+    const currentTurns: TurnRecord[] | undefined = sourceMap[delta.threadId];
+    if (!currentTurns) continue;
+    const idx = currentTurns.findIndex((t) => t.turnId === turnId);
+    if (idx === -1) continue;
 
-      const existing = currentTurns[idx]!;
-      if (existing.status !== "running" && existing.status !== "pending") continue;
-      let toolCalls = existing.toolCalls;
-      if (delta.tools.size) {
-        toolCalls = existing.toolCalls.map((call) => {
-          const replacement = delta.tools.get(call.callId);
-          delta.tools.delete(call.callId);
-          return replacement ?? call;
-        });
-        toolCalls.push(...delta.tools.values());
-      }
-      const updatedTurn: TurnRecord = {
-        ...existing,
-        toolCalls,
-        assistantText: delta.text
-          ? existing.assistantText + delta.text
-          : existing.assistantText,
-        reasoningText: delta.reasoning
-          ? existing.reasoningText + delta.reasoning
-          : existing.reasoningText,
-      };
-
-      const nextArr = currentTurns.slice();
-      nextArr[idx] = updatedTurn;
-      if (!nextTurnsByThread) {
-        nextTurnsByThread = { ...prev.turnsByThread };
-      }
-      nextTurnsByThread[delta.threadId] = nextArr;
+    const existing = currentTurns[idx]!;
+    if (existing.status !== "running" && existing.status !== "pending") continue;
+    let toolCalls = existing.toolCalls;
+    if (delta.tools.size) {
+      toolCalls = existing.toolCalls.map((call) => {
+        const replacement = delta.tools.get(call.callId);
+        delta.tools.delete(call.callId);
+        return replacement ?? call;
+      });
+      toolCalls.push(...delta.tools.values());
     }
+    const updatedTurn: TurnRecord = {
+      ...existing,
+      toolCalls,
+      assistantText: delta.text
+        ? existing.assistantText + delta.text
+        : existing.assistantText,
+      reasoningText: delta.reasoning
+        ? existing.reasoningText + delta.reasoning
+        : existing.reasoningText,
+    };
 
-    if (!nextTurnsByThread) return prev;
-    return { ...prev, turnsByThread: nextTurnsByThread };
-  });
+    const nextArr = currentTurns.slice();
+    nextArr[idx] = updatedTurn;
+    if (!nextTurnsByThread) {
+      nextTurnsByThread = { ...state.turnsByThread };
+    }
+    nextTurnsByThread[delta.threadId] = nextArr;
+    touchedThreads.add(delta.threadId);
+  }
+
+  if (!nextTurnsByThread) return;
+  state = trimTurnCache({ ...state, turnsByThread: nextTurnsByThread });
+  notifyTurnDeltas(touchedThreads);
 }
 
 function enqueueTurnDelta(
@@ -2018,14 +2092,6 @@ export const storeActions = {
   },
 
   openModal(modal: ActiveModal, editingProjectId: string | null = null) {
-    if (modal === "settings") {
-      storeActions.openSettings("general");
-      return;
-    }
-    if (modal === "accounts") {
-      storeActions.openSettings("agents");
-      return;
-    }
     setState((prev) => ({
       ...prev,
       activeModal: modal,

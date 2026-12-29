@@ -1055,10 +1055,21 @@ impl OllieEngine {
                 }
             }
         }
-        let updated_thread = self
+        let updated_thread = match self
             .store
             .update_thread_runtime_state(&thread_id, thread_update)
-            .ok();
+        {
+            Ok(thread) => Some(thread),
+            Err(err) => {
+                warn!(
+                    thread_id = %thread_id,
+                    turn_id = %turn.turn_id,
+                    error = %err,
+                    "failed to persist finalized thread runtime state"
+                );
+                None
+            }
+        };
 
         self.running_turns.lock().remove(&thread_id);
         self.refresh_keep_awake_and_tray();

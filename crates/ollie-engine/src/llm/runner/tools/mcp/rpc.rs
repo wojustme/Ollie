@@ -34,7 +34,7 @@ impl Client {
             .request(
                 "initialize",
                 json!({
-                    "protocolVersion":ollie_mcp::MCP_PROTOCOL_VERSION_2025_03_26,
+                    "protocolVersion":ollie_mcp::MCP_PROTOCOL_VERSION_2025_06_18,
                     "capabilities":{},
                     "clientInfo":{"name":"ollie","version":env!("CARGO_PKG_VERSION")}
                 }),

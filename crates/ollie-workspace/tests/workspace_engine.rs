@@ -2302,3 +2302,52 @@ async fn recovery_rejects_changed_target_and_keeps_rescues_after_snapshot_cleanu
         "base"
     );
 }
+
+#[tokio::test]
+async fn list_branches_and_push_branch_to_local_bare_remote() {
+    let tmp = TempDir::new().unwrap();
+    let remote_dir = tmp.path().join("remote.git");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    run_git(&remote_dir, &["init", "--bare"]).await.unwrap();
+
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]).await.unwrap();
+    run_git(&repo_dir, &["config", "user.name", "Test"]).await.unwrap();
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"])
+        .await
+        .unwrap();
+    std::fs::write(repo_dir.join("hello.txt"), "v1\n").unwrap();
+    run_git(&repo_dir, &["add", "."]).await.unwrap();
+    run_git(&repo_dir, &["commit", "-m", "initial"]).await.unwrap();
+    run_git(&repo_dir, &["branch", "feature-demo"]).await.unwrap();
+    run_git(
+        &repo_dir,
+        &["remote", "add", "origin", remote_dir.to_str().unwrap()],
+    )
+    .await
+    .unwrap();
+
+    let info = ollie_workspace::list_branches(&repo_dir).await.unwrap();
+    assert_eq!(info.current.as_deref(), Some("main"));
+    assert!(info.branches.contains(&"main".to_string()));
+    assert!(info.branches.contains(&"feature-demo".to_string()));
+    assert_eq!(info.remotes, vec!["origin".to_string()]);
+
+    let pushed = ollie_workspace::push_branch(&repo_dir, "main", "origin")
+        .await
+        .unwrap();
+    assert_eq!(pushed.remote, "origin");
+    assert_eq!(pushed.branch, "main");
+    let remote_refs = run_git(&remote_dir, &["branch", "--list", "main"])
+        .await
+        .unwrap();
+    assert!(remote_refs.stdout.contains("main"));
+
+    assert!(ollie_workspace::push_branch(&repo_dir, "--force", "origin")
+        .await
+        .is_err());
+    assert!(ollie_workspace::push_branch(&repo_dir, "missing", "origin")
+        .await
+        .is_err());
+}

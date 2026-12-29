@@ -1,6 +1,7 @@
-//! One explicitly approved operation on a configured external stdio server.
-//! The model never supplies an executable, arguments to it, or its environment.
+//! One explicitly approved operation on a configured external stdio or Streamable HTTP server.
+//! The model never supplies an executable, URL, arguments, or credentials.
 //! A fresh session avoids leaking state and credentials between approvals.
+mod http;
 mod process;
 mod rpc;
 #[cfg(test)]
@@ -53,6 +54,11 @@ async fn execute(
     timeout: Duration,
 ) -> Result<(String, bool)> {
     let args = arguments.as_object().ok_or(INVALID)?;
+    let http_url = server
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
     if !valid_name(&server.id)
         || server.id.contains('.')
         || server
@@ -61,7 +67,7 @@ async fn execute(
         || server
             .id
             .eq_ignore_ascii_case(crate::mcp::BUILTIN_COMPUTER_MCP_ID)
-        || server.command.trim().is_empty()
+        || (http_url.is_none() && server.command.trim().is_empty())
         || tool.is_some_and(|s| !valid_name(s))
         || (tool.is_none() && !args.is_empty())
         || arguments.to_string().len() > MAX_RESULT
@@ -70,6 +76,15 @@ async fn execute(
     }
     if cancel.is_cancelled() {
         return Err(CANCELLED);
+    }
+    if let Some(url) = http_url {
+        let mut client = http::HttpClient::initialize(url, &server.env, timeout).await?;
+        return tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(CANCELLED),
+            _ = tokio::time::sleep(timeout) => Err(TIMEOUT_ERROR),
+            result = exchange_http(&mut client, server, tool, arguments) => result,
+        };
     }
     let (mut child, group) = process::spawn(server, cwd)?;
     let result = tokio::select! {
@@ -83,6 +98,75 @@ async fn execute(
     drop(group);
     let _ = tokio::time::timeout(Duration::from_secs(1), child.kill()).await;
     result
+}
+
+async fn exchange_http(
+    client: &mut http::HttpClient,
+    server: &ResolvedMcpServer,
+    tool: Option<&str>,
+    arguments: &Value,
+) -> Result<(String, bool)> {
+    let mut params = json!({});
+    let mut names = HashSet::new();
+    let mut cursors = HashSet::new();
+    let mut catalog = Vec::new();
+    let mut found = false;
+    let mut bytes = 0;
+    let mut truncated = false;
+    for page in 0..MAX_PAGES {
+        let mut result = client.request("tools/list", params).await?;
+        let tools = result["tools"].as_array_mut().ok_or(PROTOCOL)?;
+        for item in tools {
+            let name = item["name"]
+                .as_str()
+                .filter(|n| valid_name(n))
+                .ok_or(PROTOCOL)?;
+            if !names.insert(name.to_owned()) || !item["inputSchema"].is_object() {
+                return Err(PROTOCOL);
+            }
+            if names.len() > MAX_TOOLS {
+                return Err(LIMIT);
+            }
+            if tool == Some(name) {
+                validate_input(&item["inputSchema"], arguments)?;
+                found = true;
+            }
+            if tool.is_none() && !truncated {
+                let spec = json!({
+                    "name":name,
+                    "description":item["description"].as_str().unwrap_or_default(),
+                    "inputSchema":item["inputSchema"],
+                });
+                bytes += spec.to_string().len() + 1;
+                catalog.push(spec);
+                truncated = bytes > MAX_RESULT;
+            }
+        }
+        match result.get("nextCursor") {
+            None | Some(Value::Null) => break,
+            Some(Value::String(cursor))
+                if !cursor.is_empty()
+                    && cursor.len() <= 4096
+                    && cursors.insert(cursor.clone())
+                    && page + 1 < MAX_PAGES =>
+            {
+                params = json!({"cursor":cursor});
+            }
+            _ => return Err(PROTOCOL),
+        }
+    }
+    let Some(name) = tool else {
+        let mut data = Value::Array(catalog);
+        redact(&mut data, &secrets(server), true);
+        return Ok((bounded(data.to_string()), true));
+    };
+    if !found {
+        return Err("Tool not offered by this MCP server. List its tools before calling.");
+    }
+    let result = client
+        .request("tools/call", json!({"name":name, "arguments":arguments}))
+        .await?;
+    render(result, server)
 }
 
 async fn exchange(
@@ -261,6 +345,14 @@ fn secrets(server: &ResolvedMcpServer) -> Vec<&str> {
     for (key, value) in &server.env {
         if sensitive(key) || value.len() >= 6 {
             secrets.push(value.as_str());
+            let trimmed = value.trim();
+            for prefix in ["Bearer ", "bearer ", "Token ", "token ", "Basic ", "basic "] {
+                if let Some(bare) = trimmed.strip_prefix(prefix).map(str::trim) {
+                    if !bare.is_empty() {
+                        secrets.push(bare);
+                    }
+                }
+            }
         }
     }
     let mut secret = false;

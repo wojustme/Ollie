@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildDiffFileTree, buildFoldedSplitDiffRows, foldContextRows, parseUnifiedPatch } from "../ipc/patches.ts";
 import { preferredDiffWidth, diffLayout, diffFilesLayout } from "../ipc/diffLayout.ts";
-import { directoryProgress, filterDiffFiles, adjacentFile, remapPatchRow, visibleDiffTree } from "./diffReview.ts";
+import {
+  adjacentFile,
+  directoryProgress,
+  filterDiffFiles,
+  formatReviewCommentsPrompt,
+  ignoreWhitespaceRows,
+  remapPatchRow,
+  visibleDiffTree,
+} from "./diffReview.ts";
 
 test("missing or invalid drawer preferences use 540px; saved sizes are bounded", () => {
   for (const raw of [null, "", "  ", "malformed", "Infinity", NaN]) {
@@ -73,4 +81,31 @@ test("split view, unified view and folded context stay on the same source line",
   assert.equal(remapPatchRow(unified, split, 9), gap);
   assert.equal(remapPatchRow(split, unified, gap), 8);
   assert.equal(remapPatchRow(unified, folded, 16), folded.length - 1);
+});
+
+test("inline review comments format cleanly and ignoreWhitespace collapses formatting-only blocks", () => {
+  const prompt = formatReviewCommentsPrompt(
+    [
+      { id: "1", path: "src/app.ts", line: 42, text: "Check null guard" },
+      { id: "2", path: "src/lib.rs", line: 10, text: "Use read_conn" },
+    ],
+    "en-US"
+  );
+  assert.match(prompt, /2 code review comment/);
+  assert.match(prompt, /`src\/app\.ts:L42` — Check null guard/);
+  assert.match(prompt, /`src\/lib\.rs:L10` — Use read_conn/);
+
+  const rows = [
+    { type: "del", text: "  const  x = 1;", oldLine: 5, newLine: null },
+    { type: "add", text: "const x = 1;", oldLine: null, newLine: 5 },
+    { type: "del", text: "const y = 2;", oldLine: 6, newLine: null },
+    { type: "add", text: "const y = 3;", oldLine: null, newLine: 6 },
+  ];
+  const folded = ignoreWhitespaceRows(rows);
+  assert.equal(folded.length, 3);
+  assert.equal(folded[0].type, "ctx");
+  assert.equal(folded[0].oldLine, 5);
+  assert.equal(folded[0].newLine, 5);
+  assert.equal(folded[1].type, "del");
+  assert.equal(folded[2].type, "add");
 });

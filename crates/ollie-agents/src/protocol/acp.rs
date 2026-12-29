@@ -537,8 +537,25 @@ pub fn build_acp_mcp_servers_json(
     let mut out = Vec::new();
     for srv in servers {
         let id = srv.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(url) = srv.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            let headers: Vec<Value> = srv
+                .env
+                .iter()
+                .map(|(k, v)| json!({ "name": k, "value": v }))
+                .collect();
+            out.push(json!({
+                "type": "http",
+                "name": id,
+                "url": url,
+                "headers": headers,
+            }));
+            continue;
+        }
         let command = srv.command.trim();
-        if id.is_empty() || command.is_empty() {
+        if command.is_empty() {
             continue;
         }
         let abs_cmd = crate::process::resolve_executable(command, env, None)

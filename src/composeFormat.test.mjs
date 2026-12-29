@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatSelection } from "./utils/composeFormat.ts";
+import { detectMentionAtCaret, formatSelection, spliceMention } from "./utils/composeFormat.ts";
 import {
   createEditorMarkdownSerializer,
   domToMarkdown,
@@ -41,6 +41,22 @@ test("list toggles act on touched lines, retain indentation and skip the followi
   toggleTwice("a\n", 2, 2, "list", { text: "a\n- ", start: 4, end: 4 });
   assert.deepEqual(formatSelection("* a\nb", 0, 5, "list"), { text: "* a\n- b", start: 0, end: 7 });
   assert.deepEqual(formatSelection("* a\n+ b", 0, 7, "list"), { text: "a\nb", start: 0, end: 3 });
+});
+
+test("caret-aware @ mentions detect mid-sentence tokens and preserve trailing text on splice", () => {
+  const text = "Check @src/app and explain why";
+  // Caret right after `@src/app` (index 14)
+  const mid = detectMentionAtCaret(text, 14);
+  assert.deepEqual(mid, { query: "src/app", startIndex: 6, endIndex: 14 });
+  assert.equal(
+    spliceMention(text, mid, "`src/App.tsx`"),
+    "Check `src/App.tsx` and explain why"
+  );
+  // Trailing mention when caret is omitted
+  const end = detectMentionAtCaret("Inspect @git:di");
+  assert.deepEqual(end, { query: "git:di", startIndex: 8, endIndex: 15 });
+  assert.equal(spliceMention("Inspect @git:di", end, "`git:diff`"), "Inspect `git:diff` ");
+  assert.equal(detectMentionAtCaret("email user@example.com", 22), null);
 });
 
 // ---------------------------------------------------------------------------

@@ -116,8 +116,16 @@ export const Header: React.FC = () => {
   const { t, locale } = useI18n();
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
   const draftThread = useStoreSelector((s) => s.draftThread);
-  const threads = useStoreSelector((s) => s.threads);
-  const projects = useStoreSelector((s) => s.projects);
+  const thread = useStoreSelector((s) =>
+    s.activeThreadId ? s.threads.find((th) => th.threadId === s.activeThreadId) ?? null : null
+  );
+  const project = useStoreSelector((s) => {
+    const active = s.activeThreadId
+      ? s.threads.find((th) => th.threadId === s.activeThreadId) ?? null
+      : null;
+    const pid = active?.projectId ?? (active ? null : s.draftThread?.projectId ?? null);
+    return pid ? s.projects.find((p) => p.projectId === pid) ?? null : null;
+  });
   const activeTab = useStoreSelector((s) => s.activeTab);
   const settingsSection = useStoreSelector((s) => s.settingsSection);
   const sidebarCollapsed = useStoreSelector((s) => s.sidebarCollapsed);
@@ -128,17 +136,12 @@ export const Header: React.FC = () => {
   const availableIdes = useStoreSelector((s) => s.availableIdes);
   const settings = useStoreSelector((s) => s.settings);
 
-  const thread = threads.find((th) => th.threadId === activeThreadId) ?? null;
   const activeDraft = thread ? null : draftThread;
   const isThreadView = activeTab === "chat" || activeTab === "diff" || activeTab === "workbench";
   const isDirectChat =
     (!!thread && thread.projectId === null) ||
     (!!activeDraft && activeDraft.projectId === null);
   const hideDiff = isDirectChat || !!activeDraft || !thread;
-  const projectId = thread?.projectId ?? activeDraft?.projectId ?? null;
-  const project = projectId
-    ? projects.find((p) => p.projectId === projectId) ?? null
-    : null;
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");

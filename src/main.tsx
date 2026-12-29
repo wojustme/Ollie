@@ -1,9 +1,5 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import "./styles.css";
-import { App } from "./App";
-import { ComputerHudWindow } from "./components/ComputerHudWindow";
-import { ComputerRippleWindow } from "./components/ComputerRippleWindow";
 
 const hudMode = new URLSearchParams(window.location.search).get("hud");
 const isComputerHud = hudMode === "computer";
@@ -17,17 +13,38 @@ if (isComputerHud) {
 
 const rootEl = document.getElementById("root");
 if (rootEl) {
-  ReactDOM.createRoot(rootEl).render(
-    <React.StrictMode>
-      {isComputerHud ? (
-        <ComputerHudWindow />
-      ) : isClickRippleHud ? (
-        <ComputerRippleWindow />
-      ) : (
-        <App />
-      )}
-    </React.StrictMode>
-  );
+  const root = ReactDOM.createRoot(rootEl);
+  if (isComputerHud) {
+    void Promise.all([
+      import("./components/computer-hud.css"),
+      import("./components/ComputerHudWindow"),
+    ]).then(([, { ComputerHudWindow }]) => {
+      root.render(
+        <React.StrictMode>
+          <ComputerHudWindow />
+        </React.StrictMode>
+      );
+    });
+  } else if (isClickRippleHud) {
+    void Promise.all([
+      import("./components/computer-ripple.css"),
+      import("./components/ComputerRippleWindow"),
+    ]).then(([, { ComputerRippleWindow }]) => {
+      root.render(
+        <React.StrictMode>
+          <ComputerRippleWindow />
+        </React.StrictMode>
+      );
+    });
+  } else {
+    void import("./DesktopApp").then(({ DesktopApp }) => {
+      root.render(
+        <React.StrictMode>
+          <DesktopApp />
+        </React.StrictMode>
+      );
+    });
+  }
 }
 
 if (!isComputerHud && !isClickRippleHud && import.meta.env.VITE_OLLIE_BENCH === "1") {

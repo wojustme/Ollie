@@ -20,6 +20,7 @@ const HEARTBEAT_STALE_MS = HEARTBEAT_INTERVAL_MS * 3 + 5_000;
 const STORAGE_KEY_ENABLED = "ollie_bridge_enabled";
 const STORAGE_KEY_GROUP_TABS = "ollie_bridge_group_new_tabs";
 const STORAGE_KEY_LOCALE = "ollie_bridge_locale";
+const STORAGE_KEY_PEER_ID = "ollie_bridge_peer_id";
 
 const BADGE_COLOR_STANDBY = "#2e7d32";
 const BADGE_COLOR_LIVE = "#1d4ed8";
@@ -76,6 +77,9 @@ let groupNewTabs = true;
 /** @type {string} */
 let activeLocale = detectDefaultLocale();
 
+/** @type {string} */
+let bridgePeerId = "";
+
 /** @type {boolean} */
 let settingsLoaded = false;
 
@@ -118,6 +122,7 @@ async function ensureSettingsLoaded() {
     [STORAGE_KEY_ENABLED]: true,
     [STORAGE_KEY_GROUP_TABS]: true,
     [STORAGE_KEY_LOCALE]: activeLocale,
+    [STORAGE_KEY_PEER_ID]: "",
   });
 
   bridgeEnabled = stored[STORAGE_KEY_ENABLED] !== false;
@@ -127,6 +132,18 @@ async function ensureSettingsLoaded() {
     stored[STORAGE_KEY_LOCALE].length > 0
   ) {
     activeLocale = stored[STORAGE_KEY_LOCALE];
+  }
+  if (
+    typeof stored[STORAGE_KEY_PEER_ID] === "string" &&
+    stored[STORAGE_KEY_PEER_ID].length > 0
+  ) {
+    bridgePeerId = stored[STORAGE_KEY_PEER_ID];
+  } else {
+    bridgePeerId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `peer_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    void chrome.storage.local.set({ [STORAGE_KEY_PEER_ID]: bridgePeerId });
   }
   router.setGroupNewTabs(groupNewTabs);
   if (!bridgeEnabled) {
@@ -364,6 +381,8 @@ async function connectNative(options = {}) {
     createHelloMessage({
       extensionId: chrome.runtime.id,
       extensionVersion: manifest.version,
+      peerId: bridgePeerId,
+      force: Boolean(options.force),
     }),
   );
 }

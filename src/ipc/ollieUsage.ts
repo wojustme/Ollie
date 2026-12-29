@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime } from "./commands.ts";
-import type { TurnRecord } from "./types";
+import type { PlanSnapshot, PlanWindow, TurnRecord } from "./types";
+
+export type { PlanSnapshot, PlanWindow };
 
 export interface ModelUsage {
   provider: string;
@@ -19,18 +21,9 @@ export interface ModelUsage {
   costUsd: number | null;
 }
 
-interface PlanWindow {
-  remainingPercent: number;
-  resetAt: string | null;
-}
-
 export interface BuiltinUsage {
   models: ModelUsage[];
-  plan: {
-    observedAt: string;
-    primary: PlanWindow | null;
-    secondary: PlanWindow | null;
-  } | null;
+  plan: PlanSnapshot | null;
 }
 
 export async function builtinUsage(days: number): Promise<BuiltinUsage> {

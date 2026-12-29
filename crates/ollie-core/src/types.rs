@@ -979,19 +979,62 @@ impl Default for BrowserUseSettings {
     }
 }
 
-/// User-configured external stdio MCP server definition stored inside [`AppSettings`].
+/// Transport protocol for a user-configured external MCP server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpTransport {
+    #[default]
+    Stdio,
+    StreamableHttp,
+}
+
+/// User-configured external MCP server definition stored inside [`AppSettings`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub transport: McpTransport,
+    #[serde(default)]
     pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Write-only input when creating or replacing environment variables (stdio) or HTTP headers (streamable-http);
+    /// persisted values live in the OS keychain and are cleared before saving to SQLite or returning over IPC.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Sorted names of environment variables / headers stored in the OS keychain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_keys: Vec<String>,
+    /// Opaque OS keychain record identifier managed by `OllieEngine`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_secret_id: Option<String>,
+    /// Set to `true` when submitting a replacement `env` map (including clearing all entries with `{}`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub env_replace: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            transport: McpTransport::Stdio,
+            command: String::new(),
+            url: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            env_keys: Vec::new(),
+            env_secret_id: None,
+            env_replace: false,
+            enabled: true,
+        }
+    }
 }
 
 /// An exact, user-approved command for execution on a specific SSH project.

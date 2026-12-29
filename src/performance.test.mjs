@@ -2920,6 +2920,97 @@ test("Composer and ContextUsageRing store selectors remain Object.is-stable duri
   }
 });
 
+test("streaming turn_delta wakes only target thread turn subscribers, not global UI or sibling threads", async () => {
+  const {
+    getState,
+    handleEngineEvent,
+    subscribe,
+    subscribeThreadTurns,
+    subscribeUi,
+  } = await import("./ipc/store.ts");
+
+  const threadA = `th_stream_iso_a_${Date.now()}`;
+  const threadB = `th_stream_iso_b_${Date.now()}`;
+  const makeTurn = (threadId, turnId) => ({
+    turnId,
+    threadId,
+    seq: 1,
+    agentId: "codex",
+    modelId: "o3",
+    reasoningEffort: null,
+    inferenceSpeed: null,
+    executionMode: "supervised",
+    prompt: "hello",
+    attachments: [],
+    steeringNotes: [],
+    assistantText: "",
+    reasoningText: "",
+    toolCalls: [],
+    planItems: [],
+    status: "running",
+    errorMessage: null,
+    preSnapshotRef: null,
+    postSnapshotRef: null,
+    footprint: null,
+    usage: null,
+    contextMode: "native_resume",
+    reviewOfSeq: null,
+    handoffFromAgentId: null,
+    startedAt: "2026-12-29T10:00:00.000Z",
+    completedAt: null,
+  });
+
+  const turnA = makeTurn(threadA, `turn_iso_a_${Date.now()}`);
+  const turnB = makeTurn(threadB, `turn_iso_b_${Date.now()}`);
+  handleEngineEvent({ type: "turn_started", turn: turnA });
+  handleEngineEvent({ type: "turn_started", turn: turnB });
+
+  let allCount = 0;
+  let uiCount = 0;
+  let threadACount = 0;
+  let threadBCount = 0;
+
+  const offAll = subscribe(() => { allCount++; });
+  const offUi = subscribeUi(() => { uiCount++; });
+  const offA = subscribeThreadTurns(threadA, () => { threadACount++; });
+  const offB = subscribeThreadTurns(threadB, () => { threadBCount++; });
+
+  try {
+    for (let i = 0; i < 20; i++) {
+      handleEngineEvent({
+        type: "turn_delta",
+        threadId: threadB,
+        turnId: turnB.turnId,
+        textDelta: `chunk-${i} `,
+      });
+    }
+    assert.equal(threadBCount, 20, "target thread turn listener should receive every streaming delta");
+    assert.equal(allCount, 20, "legacy subscribe() stays notified");
+    assert.equal(uiCount, 0, "global UI listeners must NOT wake during streaming text deltas");
+    assert.equal(threadACount, 0, "sibling thread listener must NOT wake for thread B deltas");
+    assert.match(getState().turnsByThread[threadB][0].assistantText, /chunk-19/);
+
+    handleEngineEvent({
+      type: "turn_finished",
+      turn: {
+        ...getState().turnsByThread[threadB][0],
+        status: "completed",
+        completedAt: "2026-12-29T10:00:05.000Z",
+      },
+    });
+    assert.equal(uiCount, 1);
+    assert.equal(threadBCount, 21);
+    assert.equal(threadACount, 1);
+  } finally {
+    offAll();
+    offUi();
+    offA();
+    offB();
+    handleEngineEvent({ type: "thread_deleted", threadId: threadA });
+    handleEngineEvent({ type: "thread_deleted", threadId: threadB });
+  }
+});
+
 test("Computer-Use pure helpers parse blocked apps, shortcuts, byte sizes, and screenshot paths accurately", async () => {
   const {
     extractScreenshotPath,

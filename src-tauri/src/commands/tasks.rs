@@ -365,7 +365,11 @@ impl TaskRunner {
             let current = entry.state.lock();
             if current.task.status.active() {
                 running += 1;
-                if current.binding == binding && current.task.kind == kind {
+                let duplicate = current.binding == binding
+                    && current.task.kind == kind
+                    && (matches!(kind, TaskKind::Setup | TaskKind::Lint | TaskKind::Build)
+                        || current.task.command == command);
+                if duplicate {
                     return Err("A task of this kind is already running in this workspace".into());
                 }
             }

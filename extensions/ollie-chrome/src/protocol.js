@@ -39,6 +39,8 @@ const textDecoder = new TextDecoder("utf-8", { fatal: true });
  *   extensionId: string;
  *   extensionVersion: string;
  *   browser: string;
+ *   peerId?: string;
+ *   force?: boolean;
  * }} HelloMessage
  */
 
@@ -178,21 +180,31 @@ export function detectBrowserName(
 }
 
 /**
- * @param {{ extensionId: string; extensionVersion: string; browser?: string }} params
+ * @param {{ extensionId: string; extensionVersion: string; browser?: string; peerId?: string; force?: boolean }} params
  * @returns {HelloMessage}
  */
 export function createHelloMessage({
   extensionId,
   extensionVersion,
   browser = detectBrowserName(),
+  peerId,
+  force,
 }) {
-  return {
+  /** @type {HelloMessage} */
+  const msg = {
     type: "hello",
     protocolVersion: PROTOCOL_VERSION,
     extensionId,
     extensionVersion,
     browser,
   };
+  if (typeof peerId === "string" && peerId.length > 0) {
+    msg.peerId = peerId;
+  }
+  if (force === true) {
+    msg.force = true;
+  }
+  return msg;
 }
 
 /**

@@ -114,7 +114,7 @@ impl OllieStore {
         checked_dir(&root)?;
         for a in files {
             // Authenticate every field against the staging receipt before opening a path.
-            let digest: String = self.conn.lock().query_row(
+            let digest: String = self.read_conn().query_row(
                 "SELECT sha256 FROM attachments WHERE attachment_id=?1 AND name=?2 AND mime_type=?3
                     AND path=?4 AND size_bytes=?5",
                 params![a.attachment_id, a.name, a.mime_type, a.path, a.size_bytes],
@@ -130,5 +130,201 @@ impl OllieStore {
             read_blob(a)?;
         }
         Ok(())
+    }
+
+    /// Garbage-collect staged attachment rows and unreferenced blob files that are older than
+    /// `min_age` and no longer referenced by any turn or queued pending message.
+    ///
+    /// Returns the number of orphaned attachment rows removed. If any turn or queued message JSON
+    /// payload fails to parse, GC aborts conservatively and deletes nothing.
+    pub fn gc_orphaned_attachments(
+        &self,
+        blobs_dir: &Path,
+        min_age: std::time::Duration,
+    ) -> OllieResult<usize> {
+        let min_age_days = min_age.as_secs_f64() / 86_400.0;
+        let (removed_count, candidate_paths, still_referenced_paths) = {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction().map_err(storage_err)?;
+
+            let mut referenced_ids: HashSet<String> = HashSet::new();
+            {
+                let mut stmt = tx
+                    .prepare("SELECT attachments_json FROM turns WHERE attachments_json != '[]'")
+                    .map_err(storage_err)?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(storage_err)?;
+                for raw in rows {
+                    let raw = raw.map_err(storage_err)?;
+                    let parsed: Vec<AttachmentRef> = match serde_json::from_str(&raw) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "aborting attachment GC because a turn attachments_json row failed to parse"
+                            );
+                            return Ok(0);
+                        }
+                    };
+                    for att in parsed {
+                        referenced_ids.insert(att.attachment_id);
+                    }
+                }
+            }
+            {
+                let mut stmt = tx
+                    .prepare("SELECT payload FROM pending_messages")
+                    .map_err(storage_err)?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(storage_err)?;
+                for raw in rows {
+                    let raw = raw.map_err(storage_err)?;
+                    let entry: ollie_core::QueueEntry = match serde_json::from_str(&raw) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                "aborting attachment GC because a pending_messages payload failed to parse"
+                            );
+                            return Ok(0);
+                        }
+                    };
+                    for att in entry.input.attachments {
+                        referenced_ids.insert(att.attachment_id);
+                    }
+                }
+            }
+
+            let candidates: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT attachment_id, path FROM attachments
+                         WHERE ?1 <= 0.0 OR julianday(created_at) <= julianday('now') - ?1",
+                    )
+                    .map_err(storage_err)?;
+                let rows = stmt
+                    .query_map([min_age_days], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(storage_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(storage_err)?;
+                rows
+            };
+
+            let mut removed_count = 0usize;
+            let mut candidate_paths: HashSet<PathBuf> = HashSet::new();
+            for (attachment_id, path) in candidates {
+                if referenced_ids.contains(&attachment_id) {
+                    continue;
+                }
+                tx.execute(
+                    "DELETE FROM attachments WHERE attachment_id = ?1",
+                    params![attachment_id],
+                )
+                .map_err(storage_err)?;
+                removed_count += 1;
+                candidate_paths.insert(PathBuf::from(path));
+            }
+
+            if removed_count == 0 {
+                return Ok(0);
+            }
+
+            let still_referenced_paths: HashSet<PathBuf> = {
+                let mut stmt = tx
+                    .prepare("SELECT DISTINCT path FROM attachments")
+                    .map_err(storage_err)?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(storage_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(storage_err)?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+                rows
+            };
+
+            tx.commit().map_err(storage_err)?;
+            (removed_count, candidate_paths, still_referenced_paths)
+        };
+
+        // Remove unreferenced blob files outside the DB lock, strictly inside `blobs_dir`.
+        if let Ok(root) = std::path::absolute(blobs_dir) {
+            for path in candidate_paths {
+                if still_referenced_paths.contains(&path) {
+                    continue;
+                }
+                let Ok(abs_path) = std::path::absolute(&path) else {
+                    continue;
+                };
+                if !abs_path.starts_with(&root) {
+                    continue;
+                }
+                if fs::symlink_metadata(&abs_path)
+                    .map(|m| m.file_type().is_file())
+                    .unwrap_or(false)
+                {
+                    if let Err(err) = fs::remove_file(&abs_path) {
+                        warn!(path = %abs_path.display(), error = %err, "failed to remove orphaned attachment blob");
+                    } else if let Some(parent) = abs_path.parent() {
+                        if parent != root.as_path() {
+                            let _ = fs::remove_dir(parent);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(removed_count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::sample_turn;
+    use std::time::Duration;
+
+    #[test]
+    fn gc_orphaned_attachments_preserves_referenced_and_shared_blobs_and_prunes_orphans() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let blobs = tmp.path().join("blobs");
+        let store = OllieStore::open_in_memory().unwrap();
+        let thread = store.create_thread(Default::default()).unwrap();
+
+        let kept = store
+            .stage_attachment_bytes(&blobs, "kept.txt", b"shared-content")
+            .unwrap();
+        let orphan_shared = store
+            .stage_attachment_bytes(&blobs, "kept.txt", b"shared-content")
+            .unwrap();
+        let orphan_unique = store
+            .stage_attachment_bytes(&blobs, "orphan.txt", b"unique-orphan-content")
+            .unwrap();
+
+        let mut turn = sample_turn(&thread.thread_id, 1, "check file", "ok");
+        turn.attachments = vec![kept.clone()];
+        store.create_turn(&turn).unwrap();
+
+        // Respect min_age: brand-new orphans are kept when min_age is 1 hour.
+        let removed_recent = store
+            .gc_orphaned_attachments(&blobs, Duration::from_secs(3600))
+            .unwrap();
+        assert_eq!(removed_recent, 0);
+        assert!(Path::new(&orphan_unique.path).exists());
+
+        // With min_age = 0, both orphaned rows are pruned; shared blob stays on disk while unique blob is deleted.
+        let removed = store
+            .gc_orphaned_attachments(&blobs, Duration::ZERO)
+            .unwrap();
+        assert_eq!(removed, 2);
+        assert!(Path::new(&kept.path).exists());
+        assert_eq!(kept.path, orphan_shared.path);
+        assert!(!Path::new(&orphan_unique.path).exists());
+        store.validate_staged_attachments(&blobs, &[kept]).unwrap();
     }
 }

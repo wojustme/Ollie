@@ -23,6 +23,7 @@ fn sample_server(id: &str, command: &str, args: &[&str], env: &[(&str, &str)]) -
     ResolvedMcpServer {
         id: id.to_string(),
         command: command.to_string(),
+        url: None,
         args: args.iter().map(|s| (*s).to_string()).collect(),
         env: env
             .iter()

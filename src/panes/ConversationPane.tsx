@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 import {
   ChevronDown,
   ChevronRight,
@@ -45,7 +46,7 @@ import {
 } from "../i18n";
 import * as cmd from "../ipc/commands";
 import { extractScreenshotPath, getScreenshotFileName } from "../ipc/computer";
-import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
+import { pushToast, storeActions, useStoreSelector, useThreadTurns } from "../ipc/store";
 import { composerDrafts } from "../ipc/drafts";
 import { builtinModelName, isBuiltinAgent, isBuiltinContextFull, limitedChatgptVersion } from "../ipc/builtin";
 import { hasInterruptedSteps } from "../ipc/ollieUsage";
@@ -86,8 +87,6 @@ import { OllieTurnControls } from "../components/OllieTurnControls";
 import { QuickStartCards } from "../components/QuickStartCards";
 import { useProjectAgents } from "../components/useProjectAgents";
 import { useSshOnline } from "../components/SshStatus";
-
-const EMPTY_TURNS: TurnRecord[] = [];
 
 function toolKindIcon(kind: ToolCallKind) {
   switch (kind) {
@@ -1250,10 +1249,19 @@ export const ConversationPane: React.FC = () => {
   const thread = useStoreSelector((s) =>
     s.threads.find((th) => th.threadId === s.activeThreadId)
   );
-  const projects = useStoreSelector((s) => s.projects);
-  const turns = useStoreSelector((s) =>
-    s.activeThreadId ? s.turnsByThread[s.activeThreadId] ?? EMPTY_TURNS : EMPTY_TURNS
+  const project = useStoreSelector((s) => {
+    const active = s.threads.find((th) => th.threadId === s.activeThreadId);
+    return active?.projectId
+      ? s.projects.find((p) => p.projectId === active.projectId)
+      : undefined;
+  });
+  const draftProject = useStoreSelector((s) =>
+    s.draftThread?.projectId
+      ? s.projects.find((p) => p.projectId === s.draftThread!.projectId)
+      : undefined
   );
+  const hasProjects = useStoreSelector((s) => s.projects.length > 0);
+  const turns = useThreadTurns(activeThreadId);
   const pendingApprovals = useStoreSelector((s) => s.pendingApprovals);
   const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
   const scrollToTurnSeq = useStoreSelector((s) => s.scrollToTurnSeq);
@@ -1272,15 +1280,7 @@ export const ConversationPane: React.FC = () => {
   const discoveredModels = useStoreSelector((s) => s.discoveredModels);
 
   const isDirectChat = !!thread && thread.projectId === null;
-  const project =
-    thread && thread.projectId
-      ? projects.find((p) => p.projectId === thread.projectId)
-      : undefined;
   const { customAgents, doctorItems, agentOverrides } = useProjectAgents(project?.ssh);
-  const draftProject =
-    draftThread && draftThread.projectId
-      ? projects.find((p) => p.projectId === draftThread.projectId)
-      : undefined;
   const virtualDraftThread = useMemo<ThreadRecord | null>(() => {
     if (!draftThread) return null;
     return {
@@ -1472,28 +1472,29 @@ export const ConversationPane: React.FC = () => {
                 ? "will-discard"
                 : null;
         return (
-          <TurnView
-            key={turn.turnId}
-            turn={turn}
-            canStop={turn === runningTurn}
-            remote={!!project?.ssh}
-            busy={busy || !online}
-            hasQueue={hasQueue}
-            latest={turn === turns.at(-1)}
-            allowDiff={allowDiff}
-            {...historyActions(turn, turns, project, worktreePath)}
-            reEditState={reEditState}
-            customAgents={customAgents}
-            doctorItems={doctorItems}
-            discoveredModels={discoveredModels}
-            agentOverrides={agentOverrides}
-            threadFallbackModelId={threadFallbackModelId}
-            onFork={handleFork}
-            onRevert={handleRevert}
-            onViewDiff={handleViewDiff}
-            onRetry={handleRetry}
-            onOpenFile={handleOpenFile}
-          />
+          <ErrorBoundary key={turn.turnId} scope={`turn #${turn.seq}`} resetKey={`${turn.turnId}:${turn.status}`} compact>
+            <TurnView
+              turn={turn}
+              canStop={turn === runningTurn}
+              remote={!!project?.ssh}
+              busy={busy || !online}
+              hasQueue={hasQueue}
+              latest={turn === turns.at(-1)}
+              allowDiff={allowDiff}
+              {...historyActions(turn, turns, project, worktreePath)}
+              reEditState={reEditState}
+              customAgents={customAgents}
+              doctorItems={doctorItems}
+              discoveredModels={discoveredModels}
+              agentOverrides={agentOverrides}
+              threadFallbackModelId={threadFallbackModelId}
+              onFork={handleFork}
+              onRevert={handleRevert}
+              onViewDiff={handleViewDiff}
+              onRetry={handleRetry}
+              onOpenFile={handleOpenFile}
+            />
+          </ErrorBoundary>
         );
       }}
       footer={historyFooter}
@@ -1592,7 +1593,7 @@ export const ConversationPane: React.FC = () => {
             <Plus size={14} />
             <span>{t("newChat")}</span>
           </button>
-          {projects.length === 0 && (
+          {!hasProjects && (
             <button
               type="button"
               className="btn"

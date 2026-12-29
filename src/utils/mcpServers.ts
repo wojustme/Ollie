@@ -6,9 +6,22 @@ const RESERVED_MCP_IDS = new Set(["ollie_browser", "ollie_computer"]);
 export interface McpServerDraft {
   name: string;
   id: string;
+  transport?: "stdio" | "streamable-http";
   command: string;
+  url?: string;
   args: string;
   env: string;
+  clearEnv?: boolean;
+}
+
+export function storedMcpEnvKeys(server?: McpServerConfig): string[] {
+  if (!server) return [];
+  if (server.envKeys && server.envKeys.length > 0) return server.envKeys;
+  return Object.keys(server.env ?? {});
+}
+
+export function hasStoredMcpEnvSecrets(server?: McpServerConfig): boolean {
+  return Boolean(server && (server.envKeys?.length ?? 0) > 0 && Object.keys(server.env ?? {}).length === 0);
 }
 
 export interface McpDraftError {
@@ -74,15 +87,38 @@ export function mcpServerDraft(server?: McpServerConfig): McpServerDraft {
   const formattedArgs = multiline && args.length === 1
     ? JSON.stringify(args[0])
     : args.join(multiline ? "\n" : " ");
-  return {
+  const draft: McpServerDraft = {
     name: server?.name ?? "",
     id: server?.id ?? "",
     command: server?.command ?? "",
     args: formattedArgs,
-    env: Object.entries(server?.env ?? {})
-      .map(([key, value]) => `${key}=${value}`)
-      .join("\n"),
+    env: hasStoredMcpEnvSecrets(server)
+      ? ""
+      : Object.entries(server?.env ?? {})
+        .map(([key, value]) => `${key}=${value}`)
+        .join("\n"),
+    clearEnv: false,
   };
+  if (server?.transport === "streamable-http") {
+    draft.transport = "streamable-http";
+    draft.url = server.url ?? "";
+  }
+  return draft;
+}
+
+function isValidMcpHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username || parsed.password || parsed.hash) return false;
+    if (parsed.protocol === "https:") return true;
+    if (parsed.protocol === "http:") {
+      const host = parsed.hostname.toLowerCase();
+      return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function parseMcpServerDraft(
@@ -92,7 +128,9 @@ export function parseMcpServerDraft(
 ): McpServerConfig | McpDraftError {
   const id = draft.id.trim();
   const name = draft.name.trim();
+  const isHttp = draft.transport === "streamable-http";
   const command = draft.command.trim();
+  const url = (draft.url ?? "").trim();
   if (!id) return { field: "id", error: "mcpValidationIdRequired" };
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
     return { field: "id", error: "mcpValidationIdFormat" };
@@ -106,12 +144,22 @@ export function parseMcpServerDraft(
     return { field: "id", error: "mcpValidationIdDuplicate", vars: { id } };
   }
   if (!name) return { field: "name", error: "mcpValidationNameRequired" };
-  if (!command) return { field: "command", error: "mcpValidationCommandRequired" };
+  if (isHttp) {
+    if (!url || !isValidMcpHttpUrl(url)) {
+      return { field: "url", error: "mcpValidationUrlInvalid" };
+    }
+  } else if (!command) {
+    return { field: "command", error: "mcpValidationCommandRequired" };
+  }
 
   // Keep arguments and environment values byte-for-byte when editing other fields.
   const initial = mcpServerDraft(original);
+  const storedSecrets = hasStoredMcpEnvSecrets(original);
   const env = new Map<string, string>();
-  if (draft.env !== initial.env) {
+  const shouldParseEnv = storedSecrets
+    ? !draft.clearEnv && draft.env.trim().length > 0
+    : draft.env !== initial.env;
+  if (shouldParseEnv) {
     for (const [index, row] of draft.env.split(/\r?\n/).entries()) {
       const line = row.trim();
       if (!line) continue;
@@ -123,12 +171,42 @@ export function parseMcpServerDraft(
       env.set(key, line.slice(equals + 1));
     }
   }
-  return {
+
+  const next: McpServerConfig = {
     id,
     name,
-    command,
-    args: original && draft.args === initial.args ? original.args : parseMcpArgs(draft.args),
-    env: original && draft.env === initial.env ? original.env : Object.fromEntries(env),
+    command: isHttp ? "" : command,
+    args: isHttp
+      ? []
+      : original && draft.args === initial.args
+        ? original.args
+        : parseMcpArgs(draft.args),
+    env: storedSecrets
+      ? (shouldParseEnv ? Object.fromEntries(env) : {})
+      : (original && draft.env === initial.env ? original.env : Object.fromEntries(env)),
     enabled: original?.enabled ?? true,
   };
+  if (isHttp) {
+    next.transport = "streamable-http";
+    next.url = url;
+  } else if (original?.transport === "streamable-http") {
+    next.transport = "stdio";
+    next.url = null;
+  }
+  if (storedSecrets) {
+    if (draft.clearEnv) {
+      next.envKeys = [];
+      next.envSecretId = null;
+      next.envReplace = true;
+    } else if (shouldParseEnv) {
+      next.envKeys = Array.from(env.keys()).sort();
+      next.envReplace = true;
+    } else {
+      next.envKeys = original?.envKeys;
+      next.envSecretId = original?.envSecretId ?? null;
+    }
+  } else if (original && draft.env !== initial.env && env.size === 0) {
+    next.envReplace = true;
+  }
+  return next;
 }

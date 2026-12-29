@@ -3,41 +3,79 @@ import test from "node:test";
 import { gzipSync } from "node:zlib";
 import { build } from "vite";
 
-test("desktop and HUD entry graphs exclude the browser preview database", async (t) => {
+test("desktop and HUD entry graphs exclude the browser preview database and isolate HUD bundles", async (t) => {
   // Inspect the actual production graph, including shared/manual chunks.
   // A static import through another component would defeat a lazy IPC path.
   const { output } = await build({ logLevel: "error", build: { write: false } });
   const chunks = new Map(output.filter((file) => file.type === "chunk").map((c) => [c.fileName, c]));
-  const initial = new Set();
-  function visit(chunk, seen = initial) {
-    if (seen.has(chunk)) return;
-    seen.add(chunk);
-    for (const name of chunk.imports) {
-      const dependency = chunks.get(name);
-      if (dependency) visit(dependency, seen);
-    }
+  const hasModule = (chunk, suffix) =>
+    chunk.moduleIds.some((id) => id.replaceAll("\\", "/").endsWith(suffix));
+  const hasModuleSegment = (chunk, segment) =>
+    chunk.moduleIds.some((id) => id.replaceAll("\\", "/").includes(segment));
+
+  function collectGraph(roots) {
+    const seen = new Set();
+    const visit = (chunk) => {
+      if (!chunk || seen.has(chunk)) return;
+      seen.add(chunk);
+      for (const name of chunk.imports) {
+        const dependency = chunks.get(name);
+        if (dependency) visit(dependency);
+      }
+    };
+    for (const root of roots) visit(root);
+    return seen;
   }
-  for (const chunk of chunks.values()) {
-    if (chunk.isEntry) visit(chunk);
-  }
+
+  const entries = [...chunks.values()].filter((c) => c.isEntry);
+  const desktopRoot = [...chunks.values()].find((c) => hasModule(c, "/src/DesktopApp.tsx"));
+  assert.ok(desktopRoot?.isDynamicEntry, "desktop shell should load via a dedicated dynamic entry");
+  const initial = collectGraph([...entries, desktopRoot]);
   const bytes = [...initial].reduce((size, c) => size + Buffer.byteLength(c.code), 0);
   const zipped = [...initial].reduce((size, c) => size + gzipSync(c.code).length, 0);
-  t.diagnostic(`Static JavaScript: ${bytes} bytes, ${zipped} bytes gzipped`);
+  t.diagnostic(`Desktop startup JavaScript: ${bytes} bytes, ${zipped} bytes gzipped`);
   assert.ok(initial.size);
-  const preview = [...chunks.values()].filter((c) =>
-    c.moduleIds.some((id) => id.replaceAll("\\", "/").endsWith("/src/ipc/preview.ts")));
+
+  const preview = [...chunks.values()].filter((c) => hasModule(c, "/src/ipc/preview.ts"));
   assert.equal(preview.length, 1, "all browser IPC calls should share one preview module");
   assert.equal(initial.has(preview[0]), false, "the preview database is reachable at desktop startup");
   assert.ok(preview[0].isDynamicEntry);
-  const overview = [...chunks.values()].find((chunk) =>
-    chunk.moduleIds.some((id) => id.replaceAll("\\", "/").endsWith("/src/tasks/TaskOverview.tsx")));
+
+  const overview = [...chunks.values()].find((c) => hasModule(c, "/src/tasks/TaskOverview.tsx"));
   assert.ok(overview?.isDynamicEntry);
   assert.equal(initial.has(overview), false, "task polling must stay out of the startup graph");
-  const taskImports = new Set();
-  visit(overview, taskImports);
+  const taskImports = collectGraph([overview]);
   for (const chunk of taskImports) {
-    assert.equal(chunk.moduleIds.some((id) => id.replaceAll("\\", "/").includes("/@xterm/")), false,
-      "listing tasks must not load the terminal renderer");
+    assert.equal(
+      hasModuleSegment(chunk, "/@xterm/"),
+      false,
+      "listing tasks must not load the terminal renderer"
+    );
+  }
+
+  // HUD WebViews must stay isolated from the main desktop App shell and heavy chat dependencies.
+  const hudRoot = [...chunks.values()].find((c) => hasModule(c, "/src/components/ComputerHudWindow.tsx"));
+  assert.ok(hudRoot?.isDynamicEntry, "computer HUD must be a dynamic entry");
+  const hudGraph = collectGraph([...entries, hudRoot]);
+  const hudBytes = [...hudGraph].reduce((size, c) => size + Buffer.byteLength(c.code), 0);
+  t.diagnostic(`Computer HUD JavaScript: ${hudBytes} bytes`);
+  for (const chunk of hudGraph) {
+    assert.equal(hasModule(chunk, "/src/App.tsx"), false, "computer HUD must not load App.tsx");
+    assert.equal(hasModule(chunk, "/src/ipc/preview.ts"), false, "computer HUD must not load preview.ts");
+    assert.equal(hasModuleSegment(chunk, "/react-virtuoso/"), false, "computer HUD must not load react-virtuoso");
+    assert.equal(hasModuleSegment(chunk, "/marked/"), false, "computer HUD must not load marked");
+  }
+
+  const rippleRoot = [...chunks.values()].find((c) => hasModule(c, "/src/components/ComputerRippleWindow.tsx"));
+  assert.ok(rippleRoot?.isDynamicEntry, "click ripple HUD must be a dynamic entry");
+  const rippleGraph = collectGraph([...entries, rippleRoot]);
+  const rippleBytes = [...rippleGraph].reduce((size, c) => size + Buffer.byteLength(c.code), 0);
+  t.diagnostic(`Click Ripple HUD JavaScript: ${rippleBytes} bytes`);
+  for (const chunk of rippleGraph) {
+    assert.equal(hasModule(chunk, "/src/App.tsx"), false, "click ripple HUD must not load App.tsx");
+    assert.equal(hasModule(chunk, "/src/ipc/commands.ts"), false, "click ripple HUD must not load commands.ts");
+    assert.equal(hasModule(chunk, "/src/i18n/index.ts"), false, "click ripple HUD must not load i18n");
+    assert.equal(hasModuleSegment(chunk, "/lucide-react/"), false, "click ripple HUD must not load lucide-react");
   }
 });
 

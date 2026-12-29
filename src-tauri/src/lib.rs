@@ -129,6 +129,7 @@ pub fn run() {
             let bridge = Arc::new(TauriHostBridge::new(app_handle.clone()));
             #[cfg(target_os = "macos")]
             bridge.sync_theme(&initial_settings.theme);
+            let window_state = platform::window_state::WindowStateStore::new(&paths.state_dir());
             let engine = OllieEngine::new(
                 paths,
                 store,
@@ -154,14 +155,20 @@ pub fn run() {
                 }
             }
             #[cfg(target_os = "macos")]
-            if let Err(err) = platform::menu::setup_app_menu(&app_handle, &initial_settings.locale)
             {
-                warn!(error = %err, "failed to initialize macOS application menu");
+                bridge.set_initial_menu_locale(&initial_settings.locale);
+                if let Err(err) =
+                    platform::menu::setup_app_menu(&app_handle, &initial_settings.locale)
+                {
+                    warn!(error = %err, "failed to initialize macOS application menu");
+                }
             }
 
             if let Some(main) = app.get_webview_window("main") {
+                window_state.restore(&main);
                 engine.set_window_focused(main.is_focused().unwrap_or(true));
             }
+            app.manage(window_state);
             app.manage(commands::terminal::TerminalState::default());
             app.manage(commands::tasks::TaskRunner::default());
             app.manage(bridge);
@@ -189,7 +196,19 @@ pub fn run() {
                     engine::sync_background(window, *theme);
                 }
             }
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) if window.label() == "main" => {
+                if let Some(ws) = window.try_state::<platform::window_state::WindowStateStore>() {
+                    ws.record(window, false);
+                }
+            }
             WindowEvent::CloseRequested { api, .. } => {
+                if window.label() == "main" {
+                    if let Some(ws) =
+                        window.try_state::<platform::window_state::WindowStateStore>()
+                    {
+                        ws.record(window, true);
+                    }
+                }
                 if window.label() == COMPUTER_HUD_LABEL || window.label() == COMPUTER_RIPPLE_LABEL {
                     let quitting = window
                         .try_state::<Arc<OllieEngine>>()
@@ -274,11 +293,16 @@ pub fn run() {
             commands::workspace::preview_land_worktree,
             commands::workspace::landing_file_patch,
             commands::workspace::land_worktree,
+            commands::workspace::list_project_branches,
+            commands::workspace::push_project_branch,
+            commands::workspace::create_pull_request,
             commands::workspace::list_workspace_files,
             commands::workspace::export_thread_patch,
             // Local workbench
             commands::files::list_workbench_files,
             commands::files::read_workbench_file,
+            commands::files::search_workbench_content,
+            commands::files::write_workbench_file,
             commands::activity::list_global_tasks,
             commands::activity::stop_scheduled_task,
             commands::terminal::list_terminals,
@@ -345,6 +369,7 @@ pub fn run() {
             // Native OS Actions
             commands::native::open_in_ide,
             commands::native::reveal_in_file_manager,
+            commands::native::open_external_url,
         ])
         .build(context)
         .expect("error while building Ollie desktop application");

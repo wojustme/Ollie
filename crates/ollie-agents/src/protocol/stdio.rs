@@ -349,13 +349,19 @@ pub async fn run_stdio_turn(
                                         detail,
                                         options,
                                     };
-                                    let decision = evaluate_permission(
-                                        request.execution_mode,
-                                        permission_gate.as_ref(),
-                                        prompt,
-                                        &watchdog,
-                                    )
-                                    .await;
+                                    let decision = tokio::select! {
+                                        biased;
+                                        _ = cancel_token.cancelled() => {
+                                            cancelled = true;
+                                            break 'turn;
+                                        }
+                                        decision = evaluate_permission(
+                                            request.execution_mode,
+                                            permission_gate.as_ref(),
+                                            prompt,
+                                            &watchdog,
+                                        ) => decision,
+                                    };
                                     let resp = format_dsh_permission_response(
                                         &request_id,
                                         rpc_id.as_ref(),
@@ -387,12 +393,18 @@ pub async fn run_stdio_turn(
                                         allow_free_text,
                                         detail,
                                     };
-                                    let answer = evaluate_question(
-                                        question_gate.as_ref(),
-                                        q_prompt,
-                                        &watchdog,
-                                    )
-                                    .await;
+                                    let answer = tokio::select! {
+                                        biased;
+                                        _ = cancel_token.cancelled() => {
+                                            cancelled = true;
+                                            break 'turn;
+                                        }
+                                        answer = evaluate_question(
+                                            question_gate.as_ref(),
+                                            q_prompt,
+                                            &watchdog,
+                                        ) => answer,
+                                    };
                                     let resp = json!({
                                         "type": "question_response",
                                         "request_id": request_id,

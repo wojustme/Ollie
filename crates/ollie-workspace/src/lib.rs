@@ -45,8 +45,9 @@ pub enum WorkspaceError {
 pub type WorkspaceResult<T> = Result<T, WorkspaceError>;
 
 pub use git::{
-    current_branch, current_head_sha, detect_default_branch, git_version, is_git_repo,
-    repo_top_level, run_git, run_git_allow_failure, run_git_readonly, GitOutput,
+    create_pull_request, current_branch, current_head_sha, detect_default_branch, git_version,
+    is_git_repo, list_branches, push_branch, repo_top_level, run_git, run_git_allow_failure,
+    run_git_readonly, GitBranchesInfo, GitOutput, GitPushResult, PullRequestResult,
 };
 pub use landing::{prepare_landing_check, LandingCheckout};
 pub use snapshot::{
