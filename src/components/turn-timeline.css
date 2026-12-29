@@ -78,7 +78,6 @@
 .timeline-active { color: var(--status-running); font-weight: 600; }
 .timeline-error, .timeline-delta span:last-child { color: var(--status-danger); }
 .timeline-warn, .turn-working-inline.is-waiting, .turn-working-label.is-waiting { color: var(--status-warn); font-weight: 600; }
-.turn-status-pill.waiting { color: var(--status-warn); border-color: var(--status-warn-border); background: var(--status-warn-bg); white-space: normal; max-width: 44%; }
 .timeline-done, .timeline-delta span:first-child { color: var(--status-ok); }
 .timeline-file { flex-wrap: nowrap; font-family: var(--font-mono); }
 .timeline-file bdi { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

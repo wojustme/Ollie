@@ -35,6 +35,9 @@ import {
   HelpCircle,
   ExternalLink,
   X,
+  XCircle,
+  MinusCircle,
+  PauseCircle,
   ZoomIn,
 } from "lucide-react";
 import {
@@ -81,7 +84,7 @@ import { PendingRequests } from "../components/PendingRequests";
 import { TurnList } from "../components/TurnList";
 import { CopyTurnId } from "../components/ConversationIds";
 import { TurnTimeline } from "../components/TurnTimeline";
-import { turnWaitLabel, turnWaitState } from "../utils/turnTimeline";
+import { resolveTurnHeaderStatus, turnWaitLabel, turnWaitState } from "../utils/turnTimeline";
 import { Composer } from "../components/Composer";
 import { OllieTurnControls } from "../components/OllieTurnControls";
 import { QuickStartCards } from "../components/QuickStartCards";
@@ -598,6 +601,7 @@ interface TurnViewProps {
   onRevert: (seq: number) => void;
   onViewDiff: (seq: number) => void;
   onRetry: (turn: TurnRecord) => void;
+  onJumpToPending: () => void;
   onOpenFile?: (click: MarkdownFileClick) => void;
 }
 
@@ -622,20 +626,26 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     onRevert,
     onViewDiff,
     onRetry,
+    onJumpToPending,
     onOpenFile,
   }) => {
     const { locale, t } = useI18n();
     const isRunning = turn.status === "running" || turn.status === "pending";
     const planLimit = limitedChatgptVersion(turn, customAgents) !== null;
-    const waiting = useStoreSelector((s) => turnWaitLabel(
-      turnWaitState(turn, s.pendingApprovals, s.pendingQuestions), locale
-    )) ?? (isRunning && turn.olliePaused ? (locale === "zh-CN" ? "已设置暂停" : "Pause requested") : null);
+    const waitState = useStoreSelector((s) =>
+      turnWaitState(turn, s.pendingApprovals, s.pendingQuestions)
+    );
+    const waiting = turnWaitLabel(waitState, locale) ??
+      (isRunning && turn.olliePaused ? (locale === "zh-CN" ? "已设置暂停" : "Pause requested") : null);
     const hasTimeline = !!(turn.reasoningText || turn.planItems.length || turn.toolCalls.length ||
       turn.footprint?.filesModified.length);
     const [copiedPrompt, setCopiedPrompt] = useState(false);
     const [copiedAnswer, setCopiedAnswer] = useState(false);
+    const [highlightError, setHighlightError] = useState(false);
     const promptCopyTimer = useRef<number | null>(null);
     const answerCopyTimer = useRef<number | null>(null);
+    const errorHighlightTimer = useRef<number | null>(null);
+    const errorBannerRef = useRef<HTMLDivElement>(null);
     const [confirmingReview, setConfirmingReview] = useState(false);
     const reviewPanel = useRef<HTMLDivElement>(null);
     const reviewer = reviewerForTurn(turn);
@@ -661,6 +671,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
       return () => {
         if (promptCopyTimer.current !== null) window.clearTimeout(promptCopyTimer.current);
         if (answerCopyTimer.current !== null) window.clearTimeout(answerCopyTimer.current);
+        if (errorHighlightTimer.current !== null) window.clearTimeout(errorHighlightTimer.current);
       };
     }, []);
 
@@ -829,20 +840,63 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
       ? `${formatTokenMetric(turn.usage.inputTokens + turn.usage.outputTokens)} tok`
       : null;
 
-    const statusTone = isRunning
-      ? "running"
-      : turn.status === "completed"
-        ? "completed"
-        : turn.status === "cancelled"
-          ? "cancelled"
-          : "failed";
-    const statusLabel = isRunning
-      ? t("turnStatusRunning")
-      : turn.status === "completed"
-        ? t("turnStatusCompleted")
-        : turn.status === "cancelled"
-          ? t("turnStatusCancelled")
-          : t("turnStatusFailed");
+    const displayError =
+      turn.status === "failed" && turn.errorMessage
+        ? planLimit
+          ? t("chatgptUsageLimit")
+          : builtinModel !== null && isBuiltinContextFull(turn.errorMessage)
+            ? t("ollieContextFull")
+            : meter?.rateLimited
+              ? t("ollieRateLimit")
+              : turn.errorMessage
+        : null;
+
+    const headerStatus = useMemo(
+      () =>
+        resolveTurnHeaderStatus(turn, waitState, {
+          locale,
+          builtin: builtinModel !== null,
+          t,
+          durationText,
+          displayError,
+        }),
+      [turn, waitState, locale, builtinModel, t, durationText, displayError]
+    );
+
+    const handleStatusClick = useCallback(() => {
+      if (headerStatus.action === "jump_pending") {
+        onJumpToPending();
+        return;
+      }
+      if (headerStatus.action === "jump_error") {
+        const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        errorBannerRef.current?.scrollIntoView({
+          behavior: reducedMotion ? "auto" : "smooth",
+          block: "nearest",
+        });
+        setHighlightError(true);
+        if (errorHighlightTimer.current !== null) {
+          window.clearTimeout(errorHighlightTimer.current);
+        }
+        errorHighlightTimer.current = window.setTimeout(() => {
+          errorHighlightTimer.current = null;
+          setHighlightError(false);
+        }, 850);
+      }
+    }, [headerStatus.action, onJumpToPending]);
+
+    const statusIcon =
+      headerStatus.tone === "running" ? (
+        <span className="turn-status-dot" aria-hidden="true" />
+      ) : headerStatus.tone === "waiting" ? (
+        <PauseCircle size={12} className="turn-status-icon" aria-hidden="true" />
+      ) : headerStatus.tone === "completed" ? (
+        <Check size={12} strokeWidth={2.4} className="turn-status-icon" aria-hidden="true" />
+      ) : headerStatus.tone === "cancelled" ? (
+        <MinusCircle size={12} className="turn-status-icon" aria-hidden="true" />
+      ) : (
+        <XCircle size={12} className="turn-status-icon" aria-hidden="true" />
+      );
 
     const turnBlockClass =
       reEditState === "editing"
@@ -951,10 +1005,24 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
               </div>
             </div>
 
-            {statusTone !== "completed" && (
-              <span className={`turn-status-pill ${waiting ? "waiting" : statusTone}`}>
-                <span className="turn-status-dot" aria-hidden="true" />
-                <span>{waiting ?? statusLabel}</span>
+            {headerStatus.action ? (
+              <button
+                type="button"
+                className={`turn-status-pill ${headerStatus.tone} is-clickable`}
+                title={headerStatus.tooltip}
+                aria-label={`${headerStatus.label} — ${headerStatus.tooltip}`}
+                onClick={handleStatusClick}
+              >
+                {statusIcon}
+                <span className="turn-status-text">{headerStatus.label}</span>
+              </button>
+            ) : (
+              <span
+                className={`turn-status-pill ${headerStatus.tone}`}
+                title={headerStatus.tooltip}
+              >
+                {statusIcon}
+                <span className="turn-status-text">{headerStatus.label}</span>
               </span>
             )}
           </div>
@@ -1028,13 +1096,13 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
               </div>
             )}
 
-            {turn.status === "failed" && turn.errorMessage && (
-              <div className="turn-error-banner">
-                <span className="turn-error-text" title={planLimit || meter?.rateLimited ? turn.errorMessage : undefined}>
-                  {planLimit ? t("chatgptUsageLimit")
-                    : builtinModel !== null && isBuiltinContextFull(turn.errorMessage) ? t("ollieContextFull")
-                    : meter?.rateLimited ? t("ollieRateLimit")
-                    : turn.errorMessage}
+            {displayError && (
+              <div
+                ref={errorBannerRef}
+                className={`turn-error-banner${highlightError ? " is-highlighted" : ""}`}
+              >
+                <span className="turn-error-text" title={planLimit || meter?.rateLimited ? turn.errorMessage ?? undefined : undefined}>
+                  {displayError}
                   {backoff && <> {t("ollieBackoff", { time: backoff })}</>}
                 </span>
                 {planLimit ? <ChatgptUsageButton className="btn btn-xs btn-primary" /> : canRetry && (
@@ -1349,6 +1417,12 @@ export const ConversationPane: React.FC = () => {
   const preferredIde = useStoreSelector((s) => s.settings.preferredIde);
   const [atBottom, setAtBottom] = useState(true);
   const [scrollBottomSignal, setScrollBottomSignal] = useState(0);
+  const [pendingHighlightSignal, setPendingHighlightSignal] = useState(0);
+
+  const handleJumpToPending = useCallback(() => {
+    setScrollBottomSignal((n) => n + 1);
+    setPendingHighlightSignal((n) => n + 1);
+  }, []);
 
   const handleViewDiff = useCallback((seq: number) => {
     storeActions.toggleDiffDrawer(true, { turnSeq: seq });
@@ -1443,9 +1517,13 @@ export const ConversationPane: React.FC = () => {
   const historyFooter = useMemo(
     () =>
       threadApprovals.length > 0 || threadQuestions.length > 0 ? (
-        <PendingRequests approvals={threadApprovals} questions={threadQuestions} />
+        <PendingRequests
+          approvals={threadApprovals}
+          questions={threadQuestions}
+          highlightSignal={pendingHighlightSignal}
+        />
       ) : undefined,
-    [threadApprovals, threadQuestions]
+    [threadApprovals, threadQuestions, pendingHighlightSignal]
   );
   const history = useMemo(() => activeThreadId && turns.length ? (
     <TurnList
@@ -1492,6 +1570,7 @@ export const ConversationPane: React.FC = () => {
               onRevert={handleRevert}
               onViewDiff={handleViewDiff}
               onRetry={handleRetry}
+              onJumpToPending={handleJumpToPending}
               onOpenFile={handleOpenFile}
             />
           </ErrorBoundary>
@@ -1502,7 +1581,7 @@ export const ConversationPane: React.FC = () => {
   ) : null, [
     activeThreadId, turns, runningTurn, scrollToTurnSeq, scrollBottomSignal, busy, hasQueue, online, allowDiff, project, worktreePath,
     reEditSeq, customAgents, doctorItems, discoveredModels, agentOverrides, threadActiveAgentId, threadActiveModelId,
-    handleFork, handleRevert, handleViewDiff, handleRetry, handleOpenFile, historyFooter,
+    handleFork, handleRevert, handleViewDiff, handleRetry, handleJumpToPending, handleOpenFile, historyFooter,
   ]);
 
   if (!thread && draftThread && virtualDraftThread) {
@@ -1708,7 +1787,7 @@ export const ConversationPane: React.FC = () => {
           <button
             type="button"
             className="btn btn-xs btn-primary"
-            onClick={() => setScrollBottomSignal((n) => n + 1)}
+            onClick={handleJumpToPending}
           >
             {t("jumpToApproval")}
           </button>
