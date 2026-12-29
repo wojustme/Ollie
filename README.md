@@ -198,6 +198,8 @@ flowchart TB
 
 会话正文、元数据和搜索索引保存在桌面端的 SQLite 数据库中。附件原件保存在文件系统，代码快照保存在项目的 Git 仓库。即使 CLI 进程已经退出，也可以打开 Ollie 查看历史。
 
+排查日志时，可以在会话右上角的「…」菜单或侧栏会话的右键菜单中选择「复制会话 ID」，获取完整的 `thread_id`。点击回复标题旁的轮次按钮（如 `#4`）可复制该轮的完整 `turn_id`。执行中或已失败的轮次也能复制。
+
 ### 数据放在哪里
 
 [数据根目录](crates/ollie-core/src/paths.rs)在 macOS 上默认为 `~/.ollie`，Windows 上默认为 `%LOCALAPPDATA%\Ollie`，可通过环境变量 `OLLIE_HOME` 覆盖。下面列出常用路径，部分目录或文件按需创建。

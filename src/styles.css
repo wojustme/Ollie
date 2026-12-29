@@ -2040,6 +2040,11 @@ pre,
   color: var(--accent);
 }
 .header-preferences button[aria-pressed="true"] { font-weight: 650; box-shadow: var(--shadow-sm); }
+.header-preferences .dropdown-item {
+  justify-content: flex-start;
+  color: var(--ink-primary);
+}
+.header-preferences .dropdown-divider { margin: 0; }
 .header-more[aria-expanded="true"] { background: var(--bg-active); color: var(--accent); }
 
 .dropdown-item {
@@ -2783,6 +2788,26 @@ pre,
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.turn-id-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  padding: 3px 5px;
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  color: var(--ink-muted);
+  font-size: var(--text-xs);
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+
+.turn-id-copy:is(:hover, :focus-visible) {
+  background: var(--bg-hover);
+  color: var(--accent);
 }
 
 .assistant-card-name {
@@ -4269,10 +4294,6 @@ pre,
   border-radius: var(--radius-sm);
   background: var(--bg-muted);
   font-size: 12.5px;
-}
-
-.arena-prompt > .mono {
-  color: var(--ink-muted);
 }
 
 .turn-placeholder {

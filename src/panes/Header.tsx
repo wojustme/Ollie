@@ -20,6 +20,7 @@ import {
   ArrowLeft,
 } from "lucide-react";
 import { useI18n } from "../i18n";
+import { CopyThreadId } from "../components/ConversationIds";
 import { SshStatusMenu, useSshOnline } from "../components/SshStatus";
 import * as cmd from "../ipc/commands";
 import {
@@ -30,7 +31,7 @@ import {
 
 const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
 
-function DisplayPreferences() {
+function DisplayPreferences({ threadId }: { threadId?: string }) {
   const { t, locale } = useI18n();
   const theme = useStoreSelector(s => s.settings.theme);
   const awake = useStoreSelector(s => s.settings.keepAwakeMode);
@@ -49,7 +50,7 @@ function DisplayPreferences() {
       setOpen(false);
       trigger.current?.focus();
     };
-    root.current?.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus();
+    root.current?.querySelector<HTMLElement>('.dropdown-item, [aria-pressed="true"]')?.focus();
     document.addEventListener("pointerdown", closeOutside, true);
     document.addEventListener("focusin", closeOutside);
     document.addEventListener("keydown", closeEscape);
@@ -69,6 +70,13 @@ function DisplayPreferences() {
       </button>
       {open && (
         <div className="dropdown-menu header-preferences" role="dialog" aria-label={t("moreActions")}>
+          {threadId && <>
+            <CopyThreadId threadId={threadId} placement="header" onClose={() => {
+              setOpen(false);
+              trigger.current?.focus();
+            }} />
+            <div className="dropdown-divider" />
+          </>}
           <div className="preference-label"><Palette size={14} />{t("theme")}</div>
           <div role="group" aria-label={t("theme")}>
             {(["light", "dark", "system"] as const).map(value => (
@@ -461,7 +469,7 @@ export const Header: React.FC = () => {
           </>
         )}
 
-        <DisplayPreferences />
+        <DisplayPreferences threadId={isThreadView ? thread?.threadId : undefined} />
       </div>
     </header>
   );

@@ -77,6 +77,7 @@ import { AttachmentList } from "../components/AttachmentList";
 import { MarkdownView, type MarkdownFileClick } from "../components/MarkdownView";
 import { PendingRequests } from "../components/PendingRequests";
 import { TurnList } from "../components/TurnList";
+import { CopyTurnId } from "../components/ConversationIds";
 import { TurnTimeline } from "../components/TurnTimeline";
 import { turnWaitLabel, turnWaitState } from "../utils/turnTimeline";
 import { Composer } from "../components/Composer";
@@ -935,6 +936,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                       ))}
                     </div>
                   )}
+                  <CopyTurnId turn={turn} />
                 </div>
               </div>
             </div>

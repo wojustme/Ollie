@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Plus,
@@ -35,6 +35,7 @@ import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import { sshLabel } from "../ipc/ssh";
 import type { ThreadRecord } from "../ipc/types";
 import { AgentIcon } from "../components/AgentBadge";
+import { CopyThreadId } from "../components/ConversationIds";
 import { pendingByThread, threadStatus } from "../tasks/threadStatus";
 
 const sidebarWidth = (width: number) => Math.max(220, Math.min(420, Math.round(width)));
@@ -123,6 +124,14 @@ export const Sidebar: React.FC = () => {
     () => new Map(projects.map((p) => [p.projectId, p])),
     [projects]
   );
+
+  // The available actions depend on the thread and its workspace.
+  useLayoutEffect(() => {
+    const menu = contextMenuRef.current;
+    if (!contextMenu || !menu) return;
+    menu.style.left = `${Math.max(8, Math.min(contextMenu.x, window.innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(contextMenu.y, window.innerHeight - menu.offsetHeight - 8))}px`;
+  }, [contextMenu]);
 
   // Dismiss context menu on outside click, scroll, resize, or Escape
   useEffect(() => {
@@ -266,11 +275,7 @@ export const Sidebar: React.FC = () => {
   const openThreadContextMenu = (ev: React.MouseEvent, thread: ThreadRecord) => {
     ev.preventDefault();
     ev.stopPropagation();
-    const menuW = 204;
-    const menuH = 228;
-    const x = Math.max(8, Math.min(ev.clientX, window.innerWidth - menuW - 8));
-    const y = Math.max(8, Math.min(ev.clientY, window.innerHeight - menuH - 8));
-    setContextMenu({ thread, x, y });
+    setContextMenu({ thread, x: ev.clientX, y: ev.clientY });
   };
 
   const isDirectDraftActive =
@@ -830,7 +835,6 @@ export const Sidebar: React.FC = () => {
             ref={contextMenuRef}
             className="context-menu"
             role="menu"
-            style={{ top: contextMenu.y, left: contextMenu.x }}
           >
             <button
               type="button"
@@ -845,6 +849,9 @@ export const Sidebar: React.FC = () => {
               <Pencil size={13} />
               <span>{t("ctxRename")}</span>
             </button>
+
+            <CopyThreadId threadId={contextMenu.thread.threadId} placement="sidebar"
+              onClose={() => setContextMenu(null)} />
 
             <button
               type="button"

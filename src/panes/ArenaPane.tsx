@@ -29,6 +29,7 @@ import type { Phase } from "./arena/model";
 import "./arena/arena.css";
 import { AgentBadge } from "../components/AgentBadge";
 import { AttachmentList } from "../components/AttachmentList";
+import { CopyThreadId, CopyTurnId } from "../components/ConversationIds";
 import { TurnList } from "../components/TurnList";
 import { MarkdownView } from "../components/MarkdownView";
 import { Select } from "../components/Select";
@@ -95,7 +96,7 @@ const ArenaTurnView: React.FC<{ turn: TurnRecord; phase: Phase }> = React.memo((
     <div className="turn-block">
       <AttachmentList files={turn.attachments} agentId={turn.agentId} />
       <div className="arena-prompt">
-        <span className="mono">#{turn.seq}</span>
+        <CopyTurnId turn={turn} />
         {turn.reviewOfSeq != null ? (
           t("reviewOf", { seq: turn.reviewOfSeq })
         ) : (
@@ -169,6 +170,7 @@ function ArenaHeader({ label, side, onSelect }: {
       <Select size="compact" menuMinWidth={280} ariaLabel={sideName + " · " + t("selectThread")}
         value={id ?? ""} onChange={onSelect} placeholder={t("selectThread")} options={options} />
       {thread && <>
+        <CopyThreadId threadId={thread.threadId} placement="arena" />
         {canStop && <button type="button" className="btn btn-danger btn-xs"
           onClick={() => void storeActions.cancelTurn(thread.threadId)}>{t("stop")}</button>}
         <button type="button" className="icon-btn icon-btn-sm" aria-label={sideName + " · " + t("jumpToThread")}

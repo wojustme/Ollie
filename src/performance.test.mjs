@@ -87,6 +87,31 @@ test("approval cards and shortcuts only offer scopes explicitly supported by the
   await assert.rejects(previewBackend.resolveApproval("appr_1", "allow_always"), /permission scope/);
 });
 
+test("conversation ID controls distinguish the full turn ID from its visible number", async () => {
+  await loadStoreModule();
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { I18nContext } = await import("./i18n/index.ts");
+  const { CopyThreadId, CopyTurnId } = await import("./components/ConversationIds.tsx");
+  const turn = { threadId: "thr_weather", turnId: "turn_weather_abc", seq: 4 };
+  for (const locale of ["zh-CN", "en-US"]) {
+    const t = createTranslator(locale);
+    const render = (component, props) => renderToStaticMarkup(createElement(
+      I18nContext.Provider, { value: { locale, t } }, createElement(component, props)
+    ));
+    for (const placement of ["sidebar", "header", "arena"]) {
+      const thread = render(CopyThreadId, { threadId: turn.threadId, placement });
+      assert.ok(thread.includes(t("copyThreadId")) && thread.includes(turn.threadId));
+      assert.equal(thread.includes('role="menuitem"'), placement === "sidebar");
+    }
+    const row = render(CopyTurnId, { turn });
+    assert.ok(row.includes(t("copyTurnId")) && row.includes("#4") && row.includes(turn.turnId));
+    assert.ok(!row.includes(turn.threadId));
+    assert.equal(render(CopyThreadId, { threadId: "", placement: "header" }), "");
+    assert.equal(render(CopyTurnId, { turn: { ...turn, turnId: "" } }), "");
+  }
+});
+
 test("Codex and Antigravity use the selected model's live tiers, including explicit empty lists", () => {
   const catalog = {
     codex: [
