@@ -1,0 +1,490 @@
+//! Test the desktop entry point with in-memory credentials, mock CDP channels,
+//! a mock platform and a disposable JSON-RPC fixture. No user services.
+use super::{
+    action_tests::{approval, calls},
+    *,
+};
+use ollie_core::{
+    AgentExecutionMode as Mode, ApprovalDecision as Decision, BuiltinToolGrant as Grant,
+    ThreadComputerScope, ToolCallStatus,
+};
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+fn grant(t: &ThreadRecord, mode: Mode, grants: &[Grant]) -> SendMessageInput {
+    SendMessageInput {
+        agent_id: Some("ollie".into()),
+        model_id: Some(t.active_model_id.clone()),
+        execution_mode: Some(mode),
+        tool_grants: grants.to_vec(),
+        ..message(t, "Check the requested data.")
+    }
+}
+
+#[tokio::test]
+async fn web_is_independent_of_project_access_and_prompts_in_supervised_and_plan() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let (target, server) = mock(vec![
+        response("OK"),
+        calls(&[
+            ("one", "web_search", json!({"query":"private-query-xyz"})),
+            ("two", "web_fetch", json!({"url":"https://example.org/"})),
+        ]),
+        response("declined"),
+        calls(&[("three", "list_files", json!({}))]),
+        calls(&[("four", "web_fetch", json!({"url":"https://example.org/"}))]),
+        response("denied"),
+        response("new message"),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+    let turn = engine
+        .send_message(grant(&t, Mode::Supervised, &[Grant::Web]))
+        .await
+        .unwrap();
+    let req = approval(&bridge, &turn, "web_search").await;
+    assert_eq!(req.detail["category"], "web");
+    assert_eq!(req.detail["arguments"]["query"], "private-query-xyz");
+    assert!(req.detail["target"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://html.duckduckgo.com/html/"));
+    let saved = engine.store.list_pending_approvals(None).unwrap();
+    assert!(!serde_json::to_string(&saved)
+        .unwrap()
+        .contains("private-query-xyz"));
+    assert_eq!(
+        engine.bootstrap_state().unwrap().pending_approvals[0].detail,
+        req.detail
+    );
+    assert!(engine
+        .resolve_approval(&req.approval_id, Decision::AllowAlways, None)
+        .is_err());
+    engine
+        .resolve_approval(&req.approval_id, Decision::Deny, None)
+        .unwrap();
+    let done = finish(&bridge, &turn).await;
+    assert_eq!(done.tool_calls.len(), 1);
+    assert_eq!(done.tool_calls[0].status, ToolCallStatus::Denied);
+    assert!(!serde_json::to_string(&done)
+        .unwrap()
+        .contains("private-query-xyz"));
+    let next = engine
+        .send_message(grant(&t, Mode::Supervised, &[Grant::Web]))
+        .await
+        .unwrap();
+    let denied = finish(&bridge, &next).await;
+    assert_eq!(denied.status, TurnStatus::Failed);
+    assert!(denied.tool_calls.is_empty());
+    let plan = engine
+        .send_message(grant(&t, Mode::Plan, &[Grant::Web]))
+        .await
+        .unwrap();
+    let req = approval(&bridge, &plan, "web_fetch").await;
+    // Keep the simulated runner paused during this negative IPC check so even
+    // a regression in scope validation cannot dispatch a network request.
+    engine
+        .set_ollie_paused(&t.thread_id, &plan.turn_id, true)
+        .unwrap();
+    assert!(engine
+        .resolve_approval(&req.approval_id, Decision::AllowSession, None)
+        .is_err());
+    engine
+        .resolve_approval(&req.approval_id, Decision::Deny, None)
+        .unwrap();
+    engine
+        .set_ollie_paused(&t.thread_id, &plan.turn_id, false)
+        .unwrap();
+    finish(&bridge, &plan).await;
+    let next = engine.send_message(message(&t, "next")).await.unwrap();
+    finish(&bridge, &next).await;
+    let requests = server.await.unwrap();
+    let defs = &requests[1]["tools"];
+    assert_eq!(defs.as_array().unwrap().len(), 3);
+    assert_eq!(defs[0]["function"]["name"], "update_plan");
+    assert!(!defs.to_string().contains("list_files"));
+    assert!(requests[2].get("tools").is_none());
+    assert!(requests.last().unwrap().get("tools").is_none());
+    assert!(!requests
+        .last()
+        .unwrap()
+        .to_string()
+        .contains("private-query-xyz"));
+}
+
+#[tokio::test]
+async fn fallback_is_visible_in_approval_but_its_key_never_reaches_the_model_or_history() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let (target, server) = mock(vec![
+        response("OK"),
+        calls(&[("search", "web_search", json!({"query":"private-query-xyz"}))]),
+        response("declined"),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let key = "mock-search-key";
+    engine
+        .set_search_fallback(Some(ollie_core::SearchProvider::Tavily), Some(key.into()))
+        .await
+        .unwrap();
+    let turn = engine
+        .send_message(grant(&direct(&engine), Mode::Supervised, &[Grant::Web]))
+        .await
+        .unwrap();
+    let req = approval(&bridge, &turn, "web_search").await;
+    let target = req.detail["target"].as_str().unwrap();
+    assert!(target.contains("https://api.tavily.com/search"));
+    assert!(target.contains("https://html.duckduckgo.com/html/"));
+    assert_eq!(req.detail["arguments"]["query"], "private-query-xyz");
+    assert!(!req.detail.to_string().contains(key));
+    let saved = serde_json::to_string(&engine.store.list_pending_approvals(None).unwrap()).unwrap();
+    assert!(!saved.contains(key) && !saved.contains("private-query-xyz"));
+    engine
+        .resolve_approval(&req.approval_id, Decision::Deny, None)
+        .unwrap();
+    let done = finish(&bridge, &turn).await;
+    assert_eq!(done.tool_calls.len(), 1);
+    assert_eq!(done.tool_calls[0].status, ToolCallStatus::Denied);
+    let history = serde_json::to_string(&done).unwrap();
+    assert!(!history.contains(key) && !history.contains("private-query-xyz"));
+    let requests = server.await.unwrap();
+    assert!(requests.iter().all(|req| !req.to_string().contains(key)));
+    assert!(requests.last().unwrap().get("tools").is_none());
+}
+
+#[tokio::test]
+async fn missing_or_stale_grants_fail_before_dispatch() {
+    let (_tmp, engine, _) = make_test_engine();
+    let (target, server) = mock(vec![response("OK")]).await;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+    let web = grant(&t, Mode::Auto, &[Grant::Web]);
+    for input in [
+        SendMessageInput {
+            model_id: None,
+            ..web.clone()
+        },
+        SendMessageInput {
+            agent_id: None,
+            ..web.clone()
+        },
+        SendMessageInput {
+            execution_mode: None,
+            ..web.clone()
+        },
+        grant(&t, Mode::Plan, &[Grant::Browser]),
+        grant(&t, Mode::Supervised, &[Grant::Mcp]),
+        grant(&t, Mode::Auto, &[Grant::Computer]),
+        grant(&t, Mode::Auto, &[Grant::Web, Grant::Web]),
+    ] {
+        assert!(engine.send_message(input).await.is_err());
+    }
+    assert!(serde_json::from_value::<SendMessageInput>(
+        json!({"threadId":"unused","prompt":"hi","toolGrants":["unknown"]})
+    )
+    .is_err());
+    assert!(serde_json::to_value(message(&t, "old"))
+        .unwrap()
+        .get("toolGrants")
+        .is_none());
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+fn chrome(engine: &OllieEngine, id: u64) -> (mpsc::Receiver<String>, mpsc::Sender<String>) {
+    let (otx, orx) = mpsc::channel(4);
+    let (itx, irx) = mpsc::channel(4);
+    let cdp = ollie_browser::CdpClient::from_channels("mock-chrome".into(), otx, irx);
+    assert!(engine.activate_extension_connection(id, cdp, None, mpsc::channel(2).0));
+    (orx, itx)
+}
+
+#[tokio::test]
+async fn chrome_tabs_only_on_approved_transport_and_no_silent_retarget() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let (target, server) = mock(vec![
+        response("OK"),
+        calls(&[("first", "browser_tabs", json!({}))]),
+        response("observed"),
+        calls(&[("second", "browser_tabs", json!({}))]),
+        response("disconnected"),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+    let (mut out, tx) = chrome(&engine, 1);
+    let turn = engine
+        .send_message(grant(&t, Mode::Supervised, &[Grant::Browser]))
+        .await
+        .unwrap();
+    let req = approval(&bridge, &turn, "browser_tabs").await;
+    assert!(out.try_recv().is_err());
+    assert_eq!(req.detail["target"], "Chrome");
+    engine
+        .resolve_approval(&req.approval_id, Decision::AllowTurn, None)
+        .unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(3), out.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let msg: Value = serde_json::from_str(&msg).unwrap();
+    assert_eq!(msg["method"], "Target.getTargets");
+    tx.send(json!({"id":msg["id"],"result":{"targetInfos":[{"targetId":"tab-1","type":"page","title":"private-tab-xyz","url":"https://example.org"}]}}).to_string()).await.unwrap();
+    let done = finish(&bridge, &turn).await;
+    assert_eq!(done.tool_calls[0].status, ToolCallStatus::Completed);
+    assert!(!serde_json::to_string(&done)
+        .unwrap()
+        .contains("private-tab-xyz"));
+    let turn = engine
+        .send_message(grant(&t, Mode::Supervised, &[Grant::Browser]))
+        .await
+        .unwrap();
+    let req = approval(&bridge, &turn, "browser_tabs").await;
+    let (mut new_out, _tx) = chrome(&engine, 2);
+    engine
+        .resolve_approval(&req.approval_id, Decision::Allow, None)
+        .unwrap();
+    let done = finish(&bridge, &turn).await;
+    assert_eq!(done.tool_calls[0].status, ToolCallStatus::Failed);
+    assert!(new_out.try_recv().is_err());
+    let requests = server.await.unwrap();
+    let names = requests[1]["tools"].to_string();
+    assert!(names.contains("browser_tabs") && !names.contains("browser_evaluate"));
+    assert!(requests[2].to_string().contains("private-tab-xyz"));
+    assert!(!requests[3].to_string().contains("private-tab-xyz"));
+}
+
+fn mock_desktop() -> (tempfile::TempDir, Arc<OllieEngine>, Arc<MockHostBridge>) {
+    let (tmp, base, bridge) = make_test_engine();
+    let mut settings = base.store.get_settings().unwrap();
+    settings.computer_use.enabled = true;
+    base.store.save_settings(&settings).unwrap();
+    let backend = ollie_computer::MockPlatformBackend::with_state(Default::default());
+    let engine = OllieEngine::new_with_computer_backend(
+        base.paths.clone(),
+        base.store.clone(),
+        base.agents.clone(),
+        base.keep_awake.clone(),
+        bridge.clone(),
+        Arc::new(backend),
+    );
+    (tmp, engine, bridge)
+}
+
+#[tokio::test]
+async fn full_access_applies_to_this_thread_until_lowered_without_adding_tools() {
+    let (_tmp, engine, bridge) = mock_desktop();
+    let (target, server) = mock(vec![
+        response("OK"),
+        calls(&[
+            ("first", "computer_windows", json!({})),
+            ("second", "computer_status", json!({})),
+        ]),
+        response("checked"),
+        response("no tools"),
+        calls(&[("third", "computer_windows", json!({}))]),
+        response("checked again"),
+        calls(&[("fourth", "computer_windows", json!({}))]),
+        response("declined"),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+    let other = direct(&engine);
+    let request = |thread: &ThreadRecord| grant(thread, thread.execution_mode, &[Grant::Computer]);
+    let turn = engine.send_message(request(&t)).await.unwrap();
+    let req = approval(&bridge, &turn, "computer_windows").await;
+    engine
+        .resolve_approval(&req.approval_id, Decision::AllowSession, None)
+        .unwrap();
+    let done = finish(&bridge, &turn).await;
+    assert_eq!(done.tool_calls.len(), 2);
+    assert!(done
+        .tool_calls
+        .iter()
+        .all(|call| call.status == ToolCallStatus::Completed));
+    let current = engine.store.get_thread(&t.thread_id).unwrap();
+    assert_eq!(current.execution_mode, Mode::Auto);
+    assert_eq!(
+        engine
+            .store
+            .get_thread(&other.thread_id)
+            .unwrap()
+            .execution_mode,
+        Mode::Supervised
+    );
+    let plain = engine.send_message(message(&t, "no tools")).await.unwrap();
+    assert_eq!(plain.execution_mode, Mode::Auto);
+    finish(&bridge, &plain).await;
+    let next = engine.send_message(request(&current)).await.unwrap();
+    assert_eq!(
+        finish(&bridge, &next).await.tool_calls[0].status,
+        ToolCallStatus::Completed
+    );
+
+    let lowered = engine
+        .update_thread(ollie_core::UpdateThreadInput {
+            thread_id: t.thread_id,
+            execution_mode: Some(Mode::Supervised),
+            ..Default::default()
+        })
+        .unwrap();
+    let next = engine.send_message(request(&lowered)).await.unwrap();
+    let req = approval(&bridge, &next, "computer_windows").await;
+    engine
+        .resolve_approval(&req.approval_id, Decision::Deny, None)
+        .unwrap();
+    assert_eq!(
+        finish(&bridge, &next).await.tool_calls[0].status,
+        ToolCallStatus::Denied
+    );
+    assert!(server.await.unwrap()[3].get("tools").is_none());
+}
+
+#[tokio::test]
+async fn desktop_tools_use_the_turn_scope_and_recheck_it_after_approval() {
+    let (_tmp, engine, bridge) = mock_desktop();
+    let (target, server) = mock(vec![
+        response("OK"),
+        calls(&[("first", "computer_windows", json!({}))]),
+        response("checked"),
+        calls(&[("second", "computer_windows", json!({}))]),
+        response("paused"),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+    for paused in [false, true] {
+        let turn = engine
+            .send_message(grant(&t, Mode::Supervised, &[Grant::Computer]))
+            .await
+            .unwrap();
+        let req = approval(&bridge, &turn, "computer_windows").await;
+        assert_eq!(req.detail["category"], "computer");
+        assert_eq!(req.detail["target"], "Full desktop");
+        if paused {
+            engine
+                .set_thread_computer_scope(&t.thread_id, ThreadComputerScope::Paused)
+                .unwrap();
+        }
+        engine
+            .resolve_approval(&req.approval_id, Decision::Allow, None)
+            .unwrap();
+        let done = finish(&bridge, &turn).await;
+        assert_eq!(
+            done.tool_calls[0].status,
+            if paused {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            }
+        );
+    }
+    let bodies = server.await.unwrap();
+    assert!(bodies[2]["messages"].to_string().contains("windows"));
+    assert!(!bodies[1]["tools"].to_string().contains("computer_batch"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_single_use_approval_does_not_cover_the_next_operation_or_expose_secrets() {
+    let (tmp, engine, bridge) = make_test_engine();
+    let script = tmp.path().join("private-mock-server.sh");
+    let started = tmp.path().join("started");
+    std::fs::write(&script,r#"set -eu
+printf 'start\n' >> "$MARKER"
+read -r request
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}}}}'
+read -r initialized
+read -r list
+echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"lookup","inputSchema":{"type":"object","properties":{"q":{"type":"string"}}}}]}}'
+read -r args
+echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"MCP private answer"}]}}'
+"#).unwrap();
+    let mut settings = engine.store.get_settings().unwrap();
+    settings.mcp_servers = vec![ollie_core::McpServerConfig {
+        id: "lookup_server".into(),
+        name: "fixture".into(),
+        command: "/bin/sh".into(),
+        args: vec![script.to_string_lossy().into_owned()],
+        env: [
+            ("MARKER".into(), started.to_string_lossy().into_owned()),
+            ("API_KEY".into(), "mock-secret-853".into()),
+        ]
+        .into(),
+        enabled: true,
+    }];
+    engine.store.save_settings(&settings).unwrap();
+    let (target, server) = mock(vec![
+        response("OK"),
+        calls(&[(
+            "discover",
+            "mcp_list_tools",
+            json!({"server":"lookup_server"}),
+        )]),
+        calls(&[(
+            "call",
+            "mcp_call_tool",
+            json!({"server":"lookup_server","tool":"lookup","arguments":{"q":"mock input"}}),
+        )]),
+        response("answered"),
+        calls(&[(
+            "changed",
+            "mcp_list_tools",
+            json!({"server":"lookup_server"}),
+        )]),
+        response("changed"),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+    let turn = engine
+        .send_message(grant(&t, Mode::Supervised, &[Grant::Mcp]))
+        .await
+        .unwrap();
+    for name in ["mcp_list_tools", "mcp_call_tool"] {
+        let req = approval(&bridge, &turn, name).await;
+        if name == "mcp_list_tools" {
+            assert!(!started.exists());
+        } else {
+            assert_eq!(std::fs::read_to_string(&started).unwrap(), "start\n");
+            assert_eq!(req.detail["arguments"]["arguments"]["q"], "mock input");
+        }
+        assert_eq!(req.detail["category"], "mcp");
+        assert!(!req.detail.to_string().contains("mock-secret-853"));
+        engine
+            .resolve_approval(&req.approval_id, Decision::Allow, None)
+            .unwrap();
+    }
+    let done = finish(&bridge, &turn).await;
+    assert!(
+        done.tool_calls
+            .iter()
+            .all(|tool| tool.status == ToolCallStatus::Completed),
+        "{:?}",
+        done.tool_calls
+    );
+    assert!(!serde_json::to_string(&done)
+        .unwrap()
+        .contains("MCP private answer"));
+    let turn = engine
+        .send_message(grant(&t, Mode::Supervised, &[Grant::Mcp]))
+        .await
+        .unwrap();
+    let req = approval(&bridge, &turn, "mcp_list_tools").await;
+    settings.mcp_servers[0].enabled = false;
+    engine.store.save_settings(&settings).unwrap();
+    engine
+        .resolve_approval(&req.approval_id, Decision::Allow, None)
+        .unwrap();
+    assert_eq!(
+        finish(&bridge, &turn).await.tool_calls[0].status,
+        ToolCallStatus::Failed
+    );
+    assert_eq!(std::fs::read_to_string(started).unwrap(), "start\nstart\n");
+    let requests = server.await.unwrap();
+    assert!(requests[3].to_string().contains("MCP private answer"));
+    assert!(!requests[4].to_string().contains("MCP private answer"));
+    let all = serde_json::to_string(&requests).unwrap();
+    assert!(!all.contains("private-mock-server") && !all.contains("mock-secret-853"));
+}

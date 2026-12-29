@@ -26,10 +26,14 @@ mod attachments;
 #[path = "recovery.rs"]
 mod recovery;
 pub use recovery::RecoveryState;
+#[path = "usage.rs"]
+mod usage;
 #[path = "history.rs"]
 mod history;
 #[path = "llm.rs"]
 mod llm;
+#[path = "ollie_context.rs"]
+mod ollie_context;
 #[path = "queue.rs"]
 mod queue;
 pub use history::{SessionBinding, SnapshotRecord};
@@ -797,7 +801,11 @@ impl OllieStore {
             active_model_id: source.active_model_id.clone(),
             reasoning_effort: source.reasoning_effort.clone(),
             inference_speed: source.inference_speed.clone(),
-            execution_mode: source.execution_mode,
+            // A fork is a separate conversation. Full access stays with its owner.
+            execution_mode: match source.execution_mode {
+                AgentExecutionMode::Auto => AgentExecutionMode::Supervised,
+                mode => mode,
+            },
             native_session_id: None,
             native_session_agent_id: None,
             history_epoch: source.history_epoch + 1,
@@ -1195,45 +1203,112 @@ impl OllieStore {
         decision: ApprovalDecision,
         reason: Option<&str>,
     ) -> OllieResult<ApprovalRequest> {
-        let conn = self.conn.lock();
-        let mut approval = get_approval_tx(&conn, approval_id)?;
-        if approval.status != ApprovalStatus::Pending {
-            return Err(OllieError::InvalidInput(format!(
-                "approval {approval_id} is already {:?}",
-                approval.status
-            )));
-        }
+        self.resolve_approval_group(approval_id, &[], decision, reason)
+            .map(|(approval, _, _)| approval)
+    }
 
-        approval.status = match decision {
+    /// Commit the selected request, any matching pending calls and the thread
+    /// mode together. A stale request must never leave Full access enabled.
+    pub fn resolve_approval_group(
+        &self,
+        approval_id: &str,
+        siblings: &[String],
+        decision: ApprovalDecision,
+        reason: Option<&str>,
+    ) -> OllieResult<(ApprovalRequest, Vec<ApprovalRequest>, Option<ThreadRecord>)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(storage_err)?;
+        let status = match decision {
             ApprovalDecision::Allow
             | ApprovalDecision::AllowTurn
+            | ApprovalDecision::AllowSession
             | ApprovalDecision::AllowAlways => ApprovalStatus::Allowed,
             ApprovalDecision::Deny => ApprovalStatus::Denied,
         };
         let now = now_rfc3339();
-        approval.decided_at = Some(now.clone());
-
         let decision_str = match decision {
             ApprovalDecision::Allow => "allow",
             ApprovalDecision::AllowTurn => "allow_turn",
+            ApprovalDecision::AllowSession => "allow_session",
             ApprovalDecision::AllowAlways => "allow_always",
             ApprovalDecision::Deny => "deny",
         };
-
-        conn.execute(
-            "UPDATE approvals SET status = ?2, decision = ?3, reason = ?4, decided_at = ?5
-             WHERE approval_id = ?1",
-            params![
-                approval_id,
-                approval_status_to_str(approval.status),
-                decision_str,
-                reason,
-                now
-            ],
-        )
-        .map_err(storage_err)?;
-
-        Ok(approval)
+        let resolve = |id: &str| -> OllieResult<ApprovalRequest> {
+            let mut approval = get_approval_tx(&tx, id)?;
+            if approval.status != ApprovalStatus::Pending {
+                return Err(OllieError::InvalidInput(format!(
+                    "approval {id} is already {:?}",
+                    approval.status
+                )));
+            }
+            tx.execute(
+                "UPDATE approvals SET status = ?2, decision = ?3, reason = ?4, decided_at = ?5
+                 WHERE approval_id = ?1",
+                params![
+                    id,
+                    approval_status_to_str(status),
+                    decision_str,
+                    reason,
+                    now
+                ],
+            )
+            .map_err(storage_err)?;
+            approval.status = status;
+            approval.decided_at = Some(now.clone());
+            Ok(approval)
+        };
+        let first = resolve(approval_id)?;
+        let mut others = Vec::with_capacity(siblings.len());
+        for id in siblings {
+            let other = resolve(id)?;
+            if !matches!(
+                decision,
+                ApprovalDecision::AllowTurn | ApprovalDecision::AllowSession
+            ) || other.thread_id != first.thread_id
+                || other.turn_id != first.turn_id
+            {
+                return Err(OllieError::InvalidInput("unrelated approval".into()));
+            }
+            others.push(other);
+        }
+        let updated = if decision == ApprovalDecision::AllowSession {
+            let mut thread = get_thread_tx(&tx, &first.thread_id)?;
+            let project = thread
+                .project_id
+                .as_deref()
+                .map(|id| get_project_tx(&tx, id))
+                .transpose()?;
+            let active: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM turns WHERE turn_id=?1 AND thread_id=?2
+                     AND agent_id=?3 AND status='running' AND execution_mode!='plan' AND review_of_seq IS NULL)",
+                    params![first.turn_id, first.thread_id, first.agent_id],
+                    |row| row.get(0),
+                )
+                .map_err(storage_err)?;
+            if !active
+                || thread.archived
+                || thread.active_agent_id != first.agent_id
+                || thread.execution_mode == AgentExecutionMode::Plan
+                || project.is_some_and(|p| {
+                    p.ssh.is_some()
+                        || p.max_execution_mode
+                            .is_some_and(|max| max < AgentExecutionMode::Auto)
+                })
+            {
+                return Err(OllieError::PermissionDenied(
+                    "Full access is unavailable for this conversation".into(),
+                ));
+            }
+            thread.execution_mode = AgentExecutionMode::Auto;
+            thread.updated_at = now;
+            save_thread_tx(&tx, &thread)?;
+            Some(thread)
+        } else {
+            None
+        };
+        tx.commit().map_err(storage_err)?;
+        Ok((first, others, updated))
     }
 
     pub fn list_pending_approvals(

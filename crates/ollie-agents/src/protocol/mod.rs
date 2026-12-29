@@ -208,6 +208,12 @@ pub struct QuestionPrompt {
 pub trait PermissionGate: Send + Sync {
     async fn request_approval(&self, prompt: ApprovalPrompt) -> ApprovalDecision;
 
+    /// The embedded runner may be paused after approval. Check the current
+    /// ceiling again before dispatch, without asking a second time.
+    fn approval_still_valid(&self, _prompt: &ApprovalPrompt) -> bool {
+        false
+    }
+
     /// Expanding the sandbox needs a dedicated, explicit user decision. Ordinary
     /// auto-approval policies and non-interactive hosts must never opt into it.
     async fn request_turn_permissions(&self, _prompt: ApprovalPrompt) -> ApprovalDecision {
@@ -830,6 +836,7 @@ impl TurnAccumulator {
             plan_items: self.plan_items,
             usage,
             footprint: TurnArtifactFootprint {
+                builtin_meter: None,
                 builtin_context: None,
                 files_read,
                 files_modified,

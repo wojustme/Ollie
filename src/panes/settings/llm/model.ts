@@ -1,43 +1,18 @@
-import { deepseekFormats, supportedEfforts, type LlmModel, type LlmProtocol, type LlmProvider } from "../../../ipc/llm.ts";
+import { isBuiltinProviderConnected } from "../../../ipc/builtin.ts";
+import { deepseekFormats, supportedEfforts, supportedProvider, type LlmConfig, type LlmModel, type LlmProtocol, type LlmProvider } from "../../../ipc/llm.ts";
 
-const protocolNames: Record<LlmProtocol, string> = {
-  "openai-completions": "Chat Completions",
-  "openai-responses": "OpenAI Responses",
-  "anthropic-messages": "Anthropic Messages",
-  "google-generative-ai": "Google Generative AI",
-};
+export const deepseekProtocols = Object.keys(deepseekFormats) as LlmProtocol[];
 
-export function protocolLabel(providerId: string, protocol: LlmProtocol, zh: boolean) {
-  const format = providerId === "deepseek" && deepseekFormats[protocol];
-  return format ? format.name + (zh ? " 格式" : " format") : protocolNames[protocol];
+export function protocolLabel(protocol: LlmProtocol, zh: boolean) {
+  const format = deepseekFormats[protocol];
+  return format ? format.name + (zh ? " 格式" : " format") : protocol;
 }
 
-const presetProtocols: Record<string, LlmProtocol[]> = {
-  openai: ["openai-responses", "openai-completions"],
-  chatgpt: ["openai-responses"],
-  anthropic: ["anthropic-messages"],
-  google: ["google-generative-ai"],
-  deepseek: Object.keys(deepseekFormats) as LlmProtocol[],
-};
-
-// Keep the preset at the top without changing stored order or the selected model.
-export function providersForDisplay(providers: LlmProvider[]): LlmProvider[] {
-  const rank = (p: LlmProvider) => p.id === "deepseek" ? 0 : p.connected ? 1 : 2;
-  return [...providers].sort((a, b) => rank(a) - rank(b));
-}
-
-export function isPreset(id: string): boolean {
-  return Object.hasOwn(presetProtocols, id);
-}
-
-export function protocolsFor(id: string): LlmProtocol[] {
-  return isPreset(id) ? presetProtocols[id]! : Object.keys(protocolNames) as LlmProtocol[];
-}
-
-export function duplicateName(providers: LlmProvider[], draft: LlmProvider): boolean {
-  // Older releases allowed custom providers whose names now match a preset.
-  if (providers.some(provider => provider.id === draft.id && provider.name === draft.name)) return false;
-  return providers.some(provider => provider.id !== draft.id && provider.name.toLowerCase() === draft.name.toLowerCase());
+// Both settings pages must agree with chat on the active account and sharing grant.
+export function providersForDisplay(config: LlmConfig): LlmProvider[] {
+  return config.providers.filter(supportedProvider)
+    .map(p => p.connected && !isBuiltinProviderConnected(config, p) ? { ...p, connected: false } : p)
+    .sort((a, b) => Number(b.id === "deepseek") - Number(a.id === "deepseek"));
 }
 
 export function blankModel(id = ""): LlmModel {
@@ -51,42 +26,29 @@ export const deepseekModels: LlmModel[] = [
   ...model, context: 1_048_576, enabled: true, tools: true, efforts: supportedEfforts("openai-completions", "deepseek"),
 }));
 
-export function knownModel(providerId: string | undefined, id: string) {
+export function knownModel(providerId: string, id: string) {
   return providerId === "deepseek" ? deepseekModels.find(m => m.id === id.trim()) : undefined;
 }
 
 // The first enabled model becomes the default on the first connection.
 // A preset can have several candidates, including the one chosen for testing.
-export function modelsForProbe(provider: LlmProvider | undefined, probe: LlmModel) {
-  const models = provider?.models ?? [];
+export function modelsForProbe(provider: LlmProvider, probe: LlmModel) {
+  const models = provider.models;
   const id = probe.id.trim();
   if (!id) return models;
   const stored = models.find(model => model.id === id);
-  if (provider?.connected) return stored ? models : [...models, { ...probe, id }];
+  if (provider.connected) return stored ? models : [...models, { ...probe, id }];
   return [stored ?? { ...probe, id }, ...models.filter(model => model.id !== id)];
 }
 
-export function validEndpoint(value: string, development = import.meta.env?.DEV === true): boolean {
-  // Reject empty userinfo, query and fragment delimiters too, before URL normalization.
-  if (new TextEncoder().encode(value).length > 2048 || !/^https?:\/\/[^/@?#]+(?:\/.*)?$/i.test(value) || /[\s\\?#\p{Cc}]/u.test(value)) return false;
-  try {
-    const { protocol, hostname } = new URL(value);
-    const loopback = hostname === "localhost" || hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(hostname);
-    return protocol === "https:" || (development && protocol === "http:" && loopback);
-  } catch {
-    return false;
-  }
+export function validModelId(id: string): boolean {
+  return /^[^\s\p{Cc}]{1,200}$/u.test(id);
 }
 
-export function validModelId(id: string, protocol: LlmProtocol): boolean {
-  if (!/^[^\s\p{Cc}]{1,200}$/u.test(id)) return false;
-  return protocol !== "google-generative-ai" || (id !== "." && id !== ".." && /^[a-zA-Z0-9._-]+$/.test(id));
-}
-
-export function validModel(model: LlmModel, protocol: LlmProtocol = "openai-completions", providerId?: string): boolean {
+export function validModel(model: LlmModel, protocol: LlmProtocol, providerId: string): boolean {
   const supported = supportedEfforts(protocol, providerId);
   const known = knownModel(providerId, model.id);
-  return validModelId(model.id, protocol) && model.name.trim() === model.name && /^[^\p{Cc}]{1,100}$/u.test(model.name) &&
+  return validModelId(model.id) && model.name.trim() === model.name && /^[^\p{Cc}]{1,100}$/u.test(model.name) &&
     Number.isInteger(model.context) && model.context >= 1024 && model.context <= (known?.context ?? 10000000) &&
     !(known && model.vision && !known.vision) &&
     Array.isArray(model.efforts) && model.efforts.every(value => supported.includes(value)) &&

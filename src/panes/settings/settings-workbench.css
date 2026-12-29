@@ -3,6 +3,7 @@
    ========================================================================== */
 
 .settings-workbench {
+  container: settings / inline-size;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -148,9 +149,7 @@
 .sw-rail-item-label {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.4;
 }
 
 .sw-rail-badge {
@@ -258,10 +257,6 @@
 
 .sw-embedded-host .agents-pane.agents-pane-embedded .tools-heading .agents-pane-title {
   font-size: 16px;
-}
-
-.sw-embedded-host .agents-pane.agents-pane-embedded .agents-md-left {
-  width: 232px;
 }
 
 .sw-embedded-host .agents-pane.agents-pane-embedded .agents-pane-scroll {
@@ -420,6 +415,12 @@
   font-size: 11.8px;
   color: var(--ink-muted);
   line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.sw-agent-link {
+  color: var(--accent);
+  flex-shrink: 0;
 }
 
 .sw-setting-control {
@@ -796,6 +797,24 @@
 }
 
 /* Responsive Layout */
+@container settings (max-width: 850px) {
+  .sw-rail {
+    width: 56px;
+  }
+
+  .sw-rail-header-copy,
+  .sw-rail-item-label,
+  .sw-rail-badge,
+  .sw-rail-footer {
+    display: none;
+  }
+
+  .sw-rail-item {
+    justify-content: center;
+    padding: 10px;
+  }
+}
+
 @media (max-width: 980px) {
   .settings-workbench {
     flex-direction: column;
@@ -832,6 +851,7 @@
   }
 
   .sw-rail-item {
+    flex-shrink: 0;
     width: auto;
     padding: 6px 10px;
     white-space: nowrap;
@@ -852,6 +872,17 @@
 
   .sw-shortcuts-grid {
     grid-template-columns: 1fr;
+  }
+
+  @container settings (max-width: 850px) {
+    .sw-rail-header {
+      display: none;
+    }
+
+    .sw-rail-item {
+      flex: 1;
+      padding: 8px;
+    }
   }
 }
 

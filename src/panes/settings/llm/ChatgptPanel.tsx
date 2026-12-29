@@ -22,9 +22,9 @@ function SignIn({ disabled, onClick }: { disabled: boolean; onClick: () => void 
   );
 }
 
-export function ChatgptPanel({ status, preview, busy, setBusy, primary, affected, hasModels }: {
+export function ChatgptPanel({ status, preview, busy, setBusy, primary, affected, hasModels, disconnectWarning }: {
   status?: ChatgptStatus; preview: boolean; busy: boolean; setBusy: (busy: boolean) => void;
-  primary: string; affected: number; hasModels: boolean;
+  primary: string; affected: number; hasModels: boolean; disconnectWarning?: string;
 }) {
   const zh = useI18n().locale === "zh-CN";
   const [dialog, setDialog] = useState<Dialog | null>(null);
@@ -188,6 +188,7 @@ export function ChatgptPanel({ status, preview, busy, setBusy, primary, affected
           <button className="btn btn-danger" onClick={() => run(() => chatgptSignOut(selected.id))}>{zh ? "退出登录" : "Sign out"}</button>
         </>}>
         <p>{selected.label}</p>
+        {selected === active && disconnectWarning && <p>{disconnectWarning}</p>}
         {selected === active && <p>{zh ? `保留历史记录，${affected} 个会话需要重新选择模型。`
           : `History is kept. Choose a new model for ${affected} affected chats.`}</p>}
       </ModalShell>}

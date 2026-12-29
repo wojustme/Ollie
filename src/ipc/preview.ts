@@ -1,7 +1,12 @@
 import type { RecoveryPreview, RecoveryStamp, RecoveryTarget, Rescue } from "./recovery";
 import manifest from "../../package.json" with { type: "json" };
 import { approvalChoices } from "./approvals.ts";
-import { builtinDefault, builtinDefaultEffort, builtinInputIssue, findBuiltinModel, isBuiltinAgent } from "./builtin.ts";
+import { enabledMcpServices, toolStateIssue, toolsAvailable } from "./ollieTools.ts";
+import { documentMime } from "./attachmentBatch.ts";
+import { previewRevision, STEER_BYTES } from "./ollieSteering.ts";
+import { builtinDefault, builtinDefaultEffort, builtinInputIssue, executionGrantMatches, findBuiltinModel,
+  isBuiltinAgent, PROJECT_EXECUTION_VERSION } from "./builtin.ts";
+import { clampExecutionMode } from "../utils/agents.ts";
 import { getLlmConfig } from "./llmPreview.ts";
 import { handoffFrom, reviewerFor, reviewerForTurn } from "./collaboration.ts";
 import { supportsSshSteering, validPort } from "./ssh.ts";
@@ -57,8 +62,53 @@ import type {
 type EventListener = (event: EngineEvent) => void;
 
 const listeners = new Set<EventListener>();
-const activeStreams = new Map<string, { cancelled: boolean; turnId: string; autoReview?: boolean }>();
+interface PreviewStream {
+  cancelled: boolean;
+  turnId: string;
+  autoReview?: boolean;
+  paused: boolean;
+  resume?: () => void;
+}
+const activeStreams = new Map<string, PreviewStream>();
+
+function activeOllieStream(threadId: string, turnId?: string) {
+  const stream = activeStreams.get(threadId);
+  const turn = db.turnsByThread[threadId]?.at(-1);
+  if (!stream || !turn || turn.status !== "running" || stream.turnId !== turnId ||
+      turn.turnId !== turnId || !isBuiltinAgent(turn.agentId, db.customAgents)) {
+    throw new Error("This Ollie turn is no longer running.");
+  }
+  return stream;
+}
+
+function previewPlan(turn: TurnRecord, steps: string[]) {
+  const completed = new Set(turn.planItems.filter(item => item.status === "completed").map(item => item.title));
+  const next = steps.findIndex(title => !completed.has(title));
+  turn.planItems = steps.map((title, i) => ({
+    id: "step-" + i, title, status: completed.has(title) ? "completed" : i === next ? "in_progress" : "pending",
+  }));
+  emit({ type: "plan_updated", threadId: turn.threadId, turnId: turn.turnId, planItems: clone(turn.planItems) });
+}
 const queuedReviews = new Map<string, number>();
+const previewHealthPatch = '@@ -0,0 +1,4 @@\n+test("GET /health", async () => {\n+  const res = await app.request("/health");\n+  expect(res.status).toBe(200);\n+});';
+
+// Exercise the same tool approval card without contacting any website,
+// browser, application, MCP server or model provider.
+function previewTool(input: SendMessageInput) {
+  const group = input.toolGrants?.[0];
+  if (!group) return null;
+  const url = input.prompt.match(/https?:\/\/[^\s，。]+/i)?.[0];
+  const server = enabledMcpServices(db.settings)[0]?.id;
+  const [toolName, target, args] = {
+    web: url ? ["web_fetch", url, { url }] :
+      ["web_search", "DuckDuckGo", { query: input.prompt.trim() || "Ollie" }],
+    browser: ["browser_tabs", "Chrome · Preview", {}],
+    computer: ["computer_windows", "Desktop · Preview", {}],
+    mcp: ["mcp_list_tools", "MCP · " + server, { server }],
+    parallel: ["parallel_tasks", "Ollie · Preview × 2", {tasks: ["Identify constraints", "Check edge cases"]}],
+  }[group] as [string, string, Record<string, unknown>];
+  return { toolName, target, detail: { ollieAction: "external", category: group, target, arguments: args } };
+}
 
 function emit(event: EngineEvent) {
   for (const fn of listeners) {
@@ -1723,8 +1773,10 @@ export const previewBackend = {
     const activeAgentId = input.agentId ?? proj?.defaultAgentId ?? db.settings.defaultAgentId;
     const builtin = isBuiltinAgent(activeAgentId, db.customAgents);
     if (builtin && proj?.ssh) throw new Error("Ollie is available for local projects only.");
+    const desktop = !builtin && !proj && !input.agentId && !input.modelId
+      ? db.settings.agentOverrides?.[activeAgentId] : undefined;
     const defaultModel = builtin ? builtinDefault(getLlmConfig(), proj)
-      : proj?.defaultAgentId === activeAgentId ? proj.defaultModelId : null;
+      : proj?.defaultAgentId === activeAgentId ? proj.defaultModelId : desktop?.defaultModelId ?? null;
     const threadId = uid("thr");
     const defaultTitle = normalizedProjectId
       ? "New Thread"
@@ -1740,7 +1792,8 @@ export const previewBackend = {
       activeModelId: input.modelId ?? defaultModel,
       reasoningEffort: builtin
         ? input.reasoningEffort ?? (input.modelId ? null : builtinDefaultEffort(getLlmConfig(), proj))
-        : input.reasoningEffort ?? (proj?.ssh ? null : "medium"),
+        : input.reasoningEffort ?? (proj?.defaultAgentId === activeAgentId
+          ? proj.defaultReasoningEffort : desktop?.defaultReasoningEffort) ?? null,
       inferenceSpeed: builtin ? null : input.inferenceSpeed ?? null,
       executionMode: input.executionMode ?? proj?.defaultExecutionMode ?? "supervised",
       nativeSessionId: null,
@@ -1867,6 +1920,7 @@ export const previewBackend = {
     const forked: ThreadRecord = {
       ...clone(src),
       threadId: newId,
+      executionMode: src.executionMode === "auto" ? "supervised" : src.executionMode,
       title,
       status: "idle",
       pinned: false,
@@ -1958,7 +2012,7 @@ export const previewBackend = {
     }, source);
   },
 
-  async sendMessage(input: SendMessageInput, source?: TurnRecord): Promise<TurnRecord> {
+  async sendMessage(input: SendMessageInput, source?: TurnRecord, queued = false): Promise<TurnRecord> {
     const thread = db.threads.find((t) => t.threadId === input.threadId);
     if (!thread) throw new Error("Thread not found");
     if (activeStreams.has(thread.threadId) || queuedReviews.has(thread.threadId)) {
@@ -1980,8 +2034,17 @@ export const previewBackend = {
     }
     const agentId = input.agentId ?? thread.activeAgentId;
     const builtin = isBuiltinAgent(agentId, db.customAgents);
+    const project = db.projects.find(p => p.projectId === thread.projectId);
+    const execute = builtin && input.projectReadVersion === PROJECT_EXECUTION_VERSION;
+    if (!builtin && (input.toolGrants?.length || input.ollieSkill)) throw new Error("Expected an Ollie message.");
     if (builtin) {
-      const project = db.projects.find(p => p.projectId === thread.projectId);
+      if (input.ollieSkill) {
+        const { listOllieContext } = await import("./ollieContext.ts");
+        const items = await listOllieContext(thread.projectId, false);
+        if (!items.some(item => item.id === input.ollieSkill?.id && item.skillName === input.ollieSkill?.name)) {
+          throw new Error("技能已删除或变更，请重新选择。 / Skill changed or was deleted. Select it again.");
+        }
+      }
       const config = getLlmConfig();
       const selected = thread.activeAgentId === agentId ? thread.activeModelId : null;
       const modelId = input.modelId ?? selected ?? builtinDefault(config, project);
@@ -1990,6 +2053,9 @@ export const previewBackend = {
       const reasoningEffort = input.reasoningEffort !== undefined ? input.reasoningEffort :
         selected === modelId ? thread.reasoningEffort : !input.modelId ? builtinDefaultEffort(config, project) : null;
       if (project?.ssh || input.inferenceSpeed || input.autoReview ||
+          !executionGrantMatches(input, selected, clampExecutionMode(thread.executionMode, project?.maxExecutionMode)) ||
+          !toolsAvailable(input, db.settings, target.model.tools) ||
+          toolStateIssue(input.toolGrants, previewChrome, db.threadComputerScopes[thread.threadId]) ||
           builtinInputIssue(target, input.attachments, reasoningEffort) ||
           (input.allowProjectRead && (!project || !target.model.tools))) {
         throw new Error("Unsupported Ollie operation.");
@@ -2034,7 +2100,9 @@ export const previewBackend = {
       if (input.modelId !== undefined) thread.activeModelId = input.modelId;
       if (input.reasoningEffort !== undefined) thread.reasoningEffort = input.reasoningEffort;
       if (input.inferenceSpeed !== undefined) thread.inferenceSpeed = input.inferenceSpeed;
-      if (input.executionMode !== undefined) thread.executionMode = input.executionMode;
+      if (input.executionMode !== undefined && !(queued && thread.executionMode === "auto")) {
+        thread.executionMode = input.executionMode;
+      }
     }
     thread.status = "running";
     thread.updatedAt = nowIso();
@@ -2061,7 +2129,7 @@ export const previewBackend = {
       status: "running",
       errorMessage: null,
       preSnapshotRef:
-        source || isDirect || builtin
+        source || isDirect || (builtin && !(execute && project?.isGitRepo))
           ? null
           : `refs/ollie/snapshots/t${nextSeq}-pre-${Math.random().toString(16).slice(2, 6)}`,
       postSnapshotRef: null,
@@ -2078,17 +2146,38 @@ export const previewBackend = {
     emit({ type: "turn_started", turn: clone(turn) });
 
     // Simulate realistic streaming with reasoning + tool call + plan + markdown tokens
-    const streamToken = { cancelled: false, turnId: turn.turnId, autoReview: input.autoReview };
+    const streamToken: PreviewStream = { cancelled: false, turnId: turn.turnId, autoReview: input.autoReview, paused: false };
     activeStreams.set(thread.threadId, streamToken);
 
-    if (remote && turn.executionMode === "supervised") {
+    if (builtin && /\b(plan|todo|checklist)\b|计划|待办|分步/i.test(input.prompt)) {
+      previewPlan(turn, db.settings.locale === "zh-CN"
+        ? ["整理需求", "逐项分析", "汇总结果"] : ["Identify goals", "Review each item", "Summarize results"]);
+    }
+    const external = builtin ? previewTool(input) : null;
+    const simulatedGate = (!!external || execute) && turn.executionMode !== "auto";
+    if (simulatedGate || (remote && turn.executionMode === "supervised")) {
+      const command = !external && simulatedGate && turn.executionMode === "accept_edits";
+      const workspaceRoot = thread.worktreePath ?? project?.repoRootPath;
+      const path = "tests/health.test.ts";
       const approval: ApprovalRequest = {
-        approvalId: uid("appr"), shortCode: "SSH", threadId: thread.threadId, turnId: turn.turnId,
-        toolName: "apply_patch", agentId, riskLevel: "medium", status: "pending",
-        targetSummary: "tests/health.test.ts · GET /health → 200",
-        detail: { cwd: thread.worktreePath, path: "tests/health.test.ts" },
+        approvalId: uid("appr"), shortCode: simulatedGate ? "PREVIEW" : "SSH", threadId: thread.threadId, turnId: turn.turnId,
+        toolName: external?.toolName ?? (command ? "run_command" : simulatedGate ? "create_file" : "apply_patch"),
+        agentId, riskLevel: command || (external && external.detail.category !== "web") ? "high" : "medium", status: "pending",
+        targetSummary: external?.target ?? (command ? "npm test" : "tests/health.test.ts · GET /health → 200"),
+        detail: external ? external.detail : command ? { ollieAction: "shell", workspaceRoot, cwd: ".", command: "npm test", timeoutMs: 30000 }
+          : simulatedGate ? { ollieAction: "edit", workspaceRoot, path, diff: previewHealthPatch }
+          : { cwd: thread.worktreePath, path },
         createdAt: nowIso(), decidedAt: null,
       };
+      if (simulatedGate) {
+        const toolCall: TurnRecord["toolCalls"][number] = {
+          callId: uid("call"), name: approval.toolName, status: "running",
+          kind: external ? external.detail.category === "web" ? "web" : "mcp" : command ? "shell" : "edit",
+          inputSummary: approval.targetSummary, outputPreview: "", startedAt: nowIso(), completedAt: null,
+        };
+        turn.toolCalls.push(toolCall);
+        emit({ type: "tool_call_updated", threadId: thread.threadId, turnId: turn.turnId, toolCall: clone(toolCall) });
+      }
       thread.status = "awaiting_approval";
       db.pendingApprovals.push(approval);
       emit({ type: "thread_updated", thread: clone(thread) });
@@ -2136,6 +2225,7 @@ export const previewBackend = {
 
     void (async () => {
       const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      const waitWhilePaused = () => new Promise<void>(resume => { streamToken.resume = resume; });
       let metadataEmitted = false;
       for (const rc of reasoningChunks) {
         if (streamToken.cancelled) return;
@@ -2183,13 +2273,13 @@ export const previewBackend = {
       }
 
       if (streamToken.cancelled) return;
-      if (!source && !isDirect && (!builtin || input.allowProjectRead)) {
+      if (external || (!source && !isDirect && (!builtin || input.allowProjectRead))) {
         const toolCall: TurnRecord["toolCalls"][number] = {
           callId: uid("tc"),
-          name: builtin ? "read_file" : "search_workspace",
-          kind: builtin ? "read" : "search",
-          inputSummary: builtin ? "README.md · 1–8" : `rg --files "${input.prompt.slice(0, 28)}"`,
-          outputPreview: builtin ? "Preview only. No project files were read." : "Found 4 relevant files in src/ and crates/.",
+          name: external?.toolName ?? (builtin ? "read_file" : "search_workspace"),
+          kind: external ? external.detail.category === "web" ? "web" : "mcp" : builtin ? "read" : "search",
+          inputSummary: external?.target ?? (builtin ? "README.md · 1–8" : `rg --files "${input.prompt.slice(0, 28)}"`),
+          outputPreview: external ? "Preview · allowed" : builtin ? "Preview only. No project files were read." : "Found 4 relevant files in src/ and crates/.",
           status: "running",
           startedAt: nowIso(),
           completedAt: null,
@@ -2212,6 +2302,7 @@ export const previewBackend = {
         });
         await sleep(220);
 
+        while (streamToken.paused && !streamToken.cancelled) await waitWhilePaused();
         if (streamToken.cancelled) return;
         toolCall.status = "completed";
         toolCall.completedAt = nowIso();
@@ -2223,7 +2314,16 @@ export const previewBackend = {
         });
       }
 
+      while (builtin && turn.planItems.some(item => item.status !== "completed")) {
+        await sleep(1800);
+        while (streamToken.paused && !streamToken.cancelled) await waitWhilePaused();
+        if (streamToken.cancelled) return;
+        const current = turn.planItems.find(item => item.status === "in_progress");
+        if (current) current.status = "completed";
+        previewPlan(turn, turn.planItems.map(item => item.title));
+      }
       for (let i = 0; i < responseText.length; i += 10) {
+        while (streamToken.paused && !streamToken.cancelled) await waitWhilePaused();
         if (streamToken.cancelled) return;
         const slice = responseText.slice(i, i + 10);
         turn.assistantText += slice;
@@ -2236,15 +2336,16 @@ export const previewBackend = {
         await sleep(24);
       }
 
+      while (streamToken.paused && !streamToken.cancelled) await waitWhilePaused();
       if (streamToken.cancelled) return;
-      turn.planItems = source || isDirect || builtin ? [] : [
+      if (!builtin) turn.planItems = source || isDirect ? [] : [
         { id: "s1", title: "Analyze prompt & workspace context", status: "completed" },
         { id: "s2", title: "Draft verified implementation response", status: "completed" },
       ];
       turn.status = "completed";
       turn.completedAt = nowIso();
       turn.postSnapshotRef =
-        source || isDirect || builtin
+        !turn.preSnapshotRef
           ? null
           : `refs/ollie/snapshots/t${nextSeq}-post-${Math.random().toString(16).slice(2, 6)}`;
       turn.usage = {
@@ -2276,14 +2377,40 @@ export const previewBackend = {
     return clone(turn);
   },
 
-  async steerTurn(threadId: string, note: string): Promise<void> {
+  async getOlliePaused(threadId: string, turnId: string): Promise<boolean> {
+    const stream = activeStreams.get(threadId);
+    return stream?.turnId === turnId && stream.paused;
+  },
+
+  async setOlliePaused(threadId: string, turnId: string, paused: boolean): Promise<void> {
+    const stream = activeOllieStream(threadId, turnId);
+    stream.paused = paused;
+    emit({ type: "ollie_pause_changed", threadId, turnId, paused });
+    if (!paused) {
+      const resume = stream.resume;
+      stream.resume = undefined;
+      resume?.();
+    }
+  },
+
+  async steerTurn(threadId: string, note: string, turnId?: string): Promise<void> {
     const turns = db.turnsByThread[threadId] ?? [];
     const active = turns[turns.length - 1];
     if (active?.reviewOfSeq != null) throw new Error("Review is read-only");
-    if (isBuiltinAgent(active?.agentId, db.customAgents)) throw new Error("Ollie does not support steering.");
     if (requireSshOnline(db.threads.find((t) => t.threadId === threadId)) &&
         (!active || !supportsSshSteering(active.agentId))) throw new Error("Agent cannot be steered");
     if (!active || active.status !== "running" || !note.trim()) throw new Error("No active turn or empty note");
+    if (isBuiltinAgent(active.agentId, db.customAgents)) {
+      activeOllieStream(threadId, turnId);
+      const encoder = new TextEncoder();
+      const bytes = encoder.encode(note.trim()).length;
+      if (note.includes("\0") || bytes > STEER_BYTES || encoder.encode(active.steeringNotes.join("")).length + bytes > 16384) {
+        throw new Error("Shorten the instruction or send a new message.");
+      }
+      if (db.pendingApprovals.some(item => item.turnId === turnId)) throw new Error("Resolve the pending approval first.");
+      const steps = previewRevision(note.trim());
+      if (steps.length) previewPlan(active, steps);
+    }
     active.steeringNotes.push(note.trim());
   },
 
@@ -2336,7 +2463,7 @@ export const previewBackend = {
       attachmentId: uid("att"),
       name,
       mimeType: /\.png$/i.test(name) ? "image/png" : /\.jpe?g$/i.test(name) ? "image/jpeg" :
-        /\.webp$/i.test(name) ? "image/webp" : name.endsWith(".wav") ? "audio/wav" : "text/plain",
+        /\.webp$/i.test(name) ? "image/webp" : name.endsWith(".wav") ? "audio/wav" : documentMime(name) ?? "text/plain",
       path: sourcePath,
       sizeBytes: 4096,
     };
@@ -2356,27 +2483,40 @@ export const previewBackend = {
       ssh &&
       (decision === "allow_always" ||
         decision === "allow_turn" ||
+        decision === "allow_session" ||
         !sshConnections.has(ssh.identity))
     ) {
       throw new Error("Only a connected SSH session can grant a one-time approval");
     }
-    const { canAllow, canAllowTurn, canRemember } = approvalChoices(target);
+    const project = db.projects.find((p) => p.projectId === thread?.projectId);
+    const { action, canAllow, canAllowTurn, canAllowSession, canRemember } = approvalChoices(target, thread, project);
+    const active = db.turnsByThread[target.threadId]?.find((turn) => turn.turnId === target.turnId);
     if (
       (decision === "allow_always" && !canRemember) ||
       (decision === "allow_turn" && !canAllowTurn) ||
+      (decision === "allow_session" && (!canAllowSession || active?.status !== "running" ||
+        active.executionMode === "plan" || active.reviewOfSeq != null || active.agentId !== target.agentId)) ||
       (decision === "allow" && !canAllow)
     ) {
       throw new Error("The CLI did not offer that permission scope");
     }
-    target.status = decision === "deny" ? "denied" : "allowed";
+    if (decision === "allow_session" && thread) {
+      thread.executionMode = "auto";
+      thread.updatedAt = nowIso();
+      emit({ type: "thread_updated", thread: clone(thread) });
+    }
+    const approved = decision !== "deny";
+    target.status = approved ? "allowed" : "denied";
     target.decidedAt = nowIso();
     db.pendingApprovals.splice(idx, 1);
     emit({ type: "approval_resolved", approval: clone(target) });
 
-    if (decision === "allow_turn") {
+    if (decision === "allow_turn" || decision === "allow_session") {
       for (let i = db.pendingApprovals.length - 1; i >= 0; i--) {
         const sibling = db.pendingApprovals[i]!;
-        if (sibling.turnId === target.turnId && approvalChoices(sibling).canAllowTurn) {
+        if (sibling.threadId !== target.threadId || sibling.turnId !== target.turnId) continue;
+        const choices = approvalChoices(sibling);
+        if (choices.canAllowTurn || (decision === "allow_session" && choices.profile)) {
           sibling.status = "allowed";
           sibling.decidedAt = nowIso();
           db.pendingApprovals.splice(i, 1);
@@ -2385,45 +2525,63 @@ export const previewBackend = {
       }
     }
 
-    // Complete running turn in preview when resolved
-    const turns = db.turnsByThread[target.threadId] ?? [];
-    const turn = turns.find((t) => t.turnId === target.turnId);
-    if (turn && turn.status === "running") {
-      for (const tc of turn.toolCalls) {
-        if (tc.status === "running") {
-          tc.status = decision === "deny" ? "denied" : "completed";
-          tc.outputPreview =
-            decision === "deny"
-              ? "Denied by user via Fail-Closed approval gate."
-              : "test result: ok. 42 passed; 0 failed.\n✓ built in 1.18s";
-          tc.completedAt = nowIso();
+    // An approved step stays pending while paused. Resuming the same
+    // stream completes it once. Cancelling removes the stream instead.
+    const stream = activeStreams.get(target.threadId);
+    const finish = () => {
+      // Complete running turn in preview when resolved
+      const turns = db.turnsByThread[target.threadId] ?? [];
+      const turn = turns.find((t) => t.turnId === target.turnId);
+      if (turn && turn.status === "running") {
+        const skipped = action && approved && turn.steeringNotes.length > 0;
+        for (const tc of turn.toolCalls) {
+          if (tc.status === "running") {
+            tc.status = decision === "deny" ? "denied" : skipped ? "failed" : "completed";
+            tc.outputPreview = skipped ? "Skipped after user instruction." :
+              action ? (decision === "deny" ? "Preview · denied" : "Preview · allowed") : decision === "deny"
+                ? "Denied by user via Fail-Closed approval gate."
+                : "test result: ok. 42 passed; 0 failed.\n✓ built in 1.18s";
+            tc.completedAt = nowIso();
+          }
         }
+        turn.status = "completed";
+        turn.completedAt = nowIso();
+        turn.postSnapshotRef = action && !turn.preSnapshotRef ? null : `refs/ollie/snapshots/t${turn.seq}-post-9e12`;
+        if (action || ssh) {
+          if (activeStreams.get(target.threadId)?.autoReview) queuePeerReview(target.threadId, turn.seq, turn.agentId);
+          activeStreams.delete(target.threadId);
+          turn.footprint = {
+            filesRead: [], filesModified: !skipped && approved && (!action || action.kind === "edit") ? ["tests/health.test.ts"] : [],
+            commandsRun: !skipped && approved && action?.kind === "shell" ? [action.command] : [], summary: "Preview",
+          };
+        }
+        turn.assistantText +=
+          action?.kind === "external" ? db.settings.locale === "zh-CN"
+            ? "模拟审批已结束。预览模式不会联网、操控设备或调用外部服务。"
+            : "Simulated approval complete. Preview does not access the web, control devices or call external services."
+            : action ? db.settings.locale === "zh-CN" ? "浏览器模拟审批已结束。未联系服务商、修改文件或运行命令。"
+            : "Simulated approval complete. No provider was contacted, files changed or commands executed."
+            : decision === "deny"
+            ? "\n\n> Command execution was denied. No changes were executed."
+            : ssh ? "Added a test for `GET /health` in `tests/health.test.ts`."
+            : "\n\n**Verification passed**: `cargo test --workspace` (42/42 green) and `pnpm run build` completed cleanly.";
+        emit({ type: "turn_finished", turn: clone(turn) });
       }
-      turn.status = "completed";
-      turn.completedAt = nowIso();
-      turn.postSnapshotRef = `refs/ollie/snapshots/t${turn.seq}-post-9e12`;
-      if (ssh) {
-        if (activeStreams.get(target.threadId)?.autoReview) queuePeerReview(target.threadId, turn.seq, turn.agentId);
-        activeStreams.delete(target.threadId);
-        turn.footprint = {
-          filesRead: [], filesModified: decision === "allow" ? ["tests/health.test.ts"] : [],
-          commandsRun: [], summary: "Preview",
-        };
-      }
-      turn.assistantText +=
-        decision === "deny"
-          ? "\n\n> Command execution was denied. No changes were executed."
-          : ssh ? "Added a test for `GET /health` in `tests/health.test.ts`."
-          : "\n\n**Verification passed**: `cargo test --workspace` (42/42 green) and `pnpm run build` completed cleanly.";
-      emit({ type: "turn_finished", turn: clone(turn) });
-    }
 
-    if (thread) {
-      const stillHasQuestion = db.pendingQuestions.some(
-        (q) => q.threadId === thread.threadId
-      );
-      thread.status = stillHasQuestion ? "awaiting_question" : "idle";
+      if (thread) {
+        const stillHasQuestion = db.pendingQuestions.some(
+          (q) => q.threadId === thread.threadId
+        );
+        thread.status = stillHasQuestion ? "awaiting_question" : "idle";
+        emit({ type: "thread_updated", thread: clone(thread) });
+      }
+    };
+    if (stream?.paused && stream.turnId === target.turnId && thread) {
+      stream.resume = finish;
+      thread.status = "running";
       emit({ type: "thread_updated", thread: clone(thread) });
+    } else {
+      finish();
     }
     return clone(target);
   },
@@ -2455,12 +2613,13 @@ export const previewBackend = {
   ): Promise<WorktreeDiffResponse> {
     const thread = db.threads.find((t) => t.threadId === threadId);
     const ssh = previewSsh(thread);
-    if (ssh) {
-      if (!sshConnections.has(ssh.identity)) throw new Error("SSH disconnected");
+    const turn = db.turnsByThread[threadId]?.find((item) => item.seq === turnSeq);
+    if (ssh || isBuiltinAgent(turn?.agentId, db.customAgents)) {
+      if (ssh && !sshConnections.has(ssh.identity)) throw new Error("SSH disconnected");
       const changed = db.turnsByThread[threadId]?.some((turn) =>
         (turnSeq == null || turn.seq === turnSeq) && turn.footprint?.filesModified.length
       );
-      const patch = '@@ -0,0 +1,4 @@\n+test("GET /health", async () => {\n+  const res = await app.request("/health");\n+  expect(res.status).toBe(200);\n+});';
+      const patch = previewHealthPatch;
       return {
         threadId, baseRef: "main", headRef: "WORKTREE",
         files: changed ? [{ path: "tests/health.test.ts", oldPath: null, status: "added",
@@ -2544,7 +2703,14 @@ export const previewBackend = {
     const queue = pendingMessages.get(threadId) ?? [];
     const revision = JSON.stringify([threadId, thread.historyEpoch, latestSeq, target, queue]);
     const git = db.projects.find((p) => p.projectId === thread.projectId)?.isGitRepo;
-    const files = git ? (await previewBackend.getThreadDiff(threadId)).files : [];
+    if (target.kind === "before_turn") {
+      const latest = turns.at(-1);
+      if (!git || previewSsh(thread) || !latest?.preSnapshotRef || !latest.postSnapshotRef ||
+          latest.seq !== target.seq || !isBuiltinAgent(latest.agentId, db.customAgents)) {
+        throw new Error("Only the latest local Ollie turn with Git snapshots can be undone.");
+      }
+    }
+    const files = git ? (await previewBackend.getThreadDiff(threadId, target.kind === "before_turn" ? target.seq : null)).files : [];
     return {
       stamp: { threadId, target: clone(target), revision,
         trees: git ? { current: "WORKTREE", target: "snapshot", latest: "latest", head: "HEAD" } : null },
@@ -2567,9 +2733,9 @@ export const previewBackend = {
       updateTokenTotals(thread, remaining);
     }
     if (thread.projectId && plan.changes.length) {
-      const destination = target.kind === "turn"
-        ? `refs/ollie/threads/${threadId}/turns/${target.seq}/post`
-        : `refs/ollie/rescue/${target.commit}`;
+      const destination = target.kind === "rescue"
+        ? `refs/ollie/rescue/${target.commit}`
+        : `refs/ollie/threads/${threadId}/turns/${target.seq}/${target.kind === "before_turn" ? "pre" : "post"}`;
       recoveryPoints.set(thread.projectId, [
         { commit: uid("preview"), createdAt: Math.floor(Date.now() / 1000), destination },
         ...(recoveryPoints.get(thread.projectId) ?? []),

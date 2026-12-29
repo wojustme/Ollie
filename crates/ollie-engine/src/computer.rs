@@ -196,6 +196,7 @@ struct ActiveTurn {
     thread_id: String,
     turn_id: String,
     canonical_cwd: PathBuf,
+    builtin: bool,
     cancel_flag: CancelFlag,
     turn_cancel: CancellationToken,
 }
@@ -388,13 +389,16 @@ impl CoordinatorInner {
         let canonical = canonicalize_lossy(cwd?);
         let turns = self.active_turns.lock();
 
-        if let Some(exact) = turns.values().find(|t| t.canonical_cwd == canonical) {
+        if let Some(exact) = turns
+            .values()
+            .find(|t| !t.builtin && t.canonical_cwd == canonical)
+        {
             return Some(exact.clone());
         }
 
         turns
             .values()
-            .filter(|t| canonical.starts_with(&t.canonical_cwd))
+            .filter(|t| !t.builtin && canonical.starts_with(&t.canonical_cwd))
             .max_by_key(|t| t.canonical_cwd.as_os_str().len())
             .cloned()
     }
@@ -677,13 +681,41 @@ impl Drop for QueueWaiterGuard {
 struct CoordinatorLeaseProvider {
     inner: Arc<CoordinatorInner>,
     cwd: Option<PathBuf>,
+    builtin: Option<(String, ThreadComputerScope)>,
+}
+
+impl CoordinatorLeaseProvider {
+    fn active_turn(&self) -> Option<ActiveTurn> {
+        if let Some((id, _)) = &self.builtin {
+            return self
+                .inner
+                .active_turns
+                .lock()
+                .get(id)
+                .filter(|t| t.builtin)
+                .cloned();
+        }
+        self.inner.resolve_active_turn_by_cwd(self.cwd.as_deref())
+    }
+
+    fn scope(&self, id: &str) -> Result<ThreadComputerScope, String> {
+        let scope = self.inner.thread_scope(id);
+        if self
+            .builtin
+            .as_ref()
+            .is_some_and(|(_, approved)| approved != &scope || scope == ThreadComputerScope::Paused)
+        {
+            return Err("Computer scope changed. Review access and send a new message.".into());
+        }
+        Ok(scope)
+    }
 }
 
 #[async_trait]
 impl ComputerLeaseProvider for CoordinatorLeaseProvider {
     async fn resolve_context(&self) -> Result<ComputerToolContext, String> {
-        if let Some(turn) = self.inner.resolve_active_turn_by_cwd(self.cwd.as_deref()) {
-            let scope = self.inner.thread_scope(&turn.thread_id);
+        if let Some(turn) = self.active_turn() {
+            let scope = self.scope(&turn.thread_id)?;
             Ok(ComputerToolContext {
                 session_id: turn.thread_id,
                 scope: to_computer_scope(&scope),
@@ -698,9 +730,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
         &self,
         _tool_name: &str,
     ) -> Result<(ComputerToolContext, Box<dyn ComputerLeaseGuard>), String> {
-        let turn = self
-            .inner
-            .resolve_active_turn_by_cwd(self.cwd.as_deref())
+        let turn = self.active_turn()
             .ok_or_else(|| {
                 "No active Ollie turn found for this workspace; interactive desktop control is only permitted during an active local turn."
                     .to_string()
@@ -713,7 +743,7 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
             if turn.cancel_flag.is_cancelled() || turn.turn_cancel.is_cancelled() {
                 return Err("Desktop control cancelled by emergency stop or turn abort.".to_string());
             }
-            let scope = self.inner.thread_scope(&turn.thread_id);
+            let scope = self.scope(&turn.thread_id)?;
             if matches!(scope, ThreadComputerScope::Paused) {
                 return Err(
                     "Computer-Use is paused for this conversation. Resume or select a target window in Ollie before continuing."
@@ -968,6 +998,19 @@ impl ComputerCoordinator {
         self.inner.emergency_stop_shortcut.read().clone()
     }
 
+    pub(crate) fn builtin_suite(
+        &self,
+        thread_id: &str,
+        scope: ThreadComputerScope,
+    ) -> ComputerToolSuite {
+        let provider = Arc::new(CoordinatorLeaseProvider {
+            inner: Arc::clone(&self.inner),
+            cwd: None,
+            builtin: Some((thread_id.to_owned(), scope)),
+        });
+        ComputerToolSuite::with_provider(Arc::clone(&self.inner.manager), provider)
+    }
+
     /// Build a [`ComputerToolSuite`] bound directly to this coordinator for the given `cwd`
     /// (used by in-process unit tests).
     #[cfg(test)]
@@ -975,6 +1018,7 @@ impl ComputerCoordinator {
         let provider = Arc::new(CoordinatorLeaseProvider {
             inner: Arc::clone(&self.inner),
             cwd,
+            builtin: None,
         });
         ComputerToolSuite::with_provider(Arc::clone(&self.inner.manager), provider)
     }
@@ -1001,6 +1045,7 @@ impl ComputerCoordinator {
                     let provider = Arc::new(CoordinatorLeaseProvider {
                         inner: Arc::clone(&inner),
                         cwd,
+                        builtin: None,
                     });
                     ComputerToolSuite::with_provider(Arc::clone(&inner.manager), provider)
                 }) {
@@ -1062,12 +1107,24 @@ impl ComputerCoordinator {
 
     /// Register a local running turn so bridge connections from `workspace_root` dynamically map
     /// to `(thread_id, turn_id)` and release the exclusive lease automatically when dropped.
+    #[cfg(test)]
     pub(crate) fn register_active_turn(
         &self,
         thread_id: &str,
         turn_id: &str,
         workspace_root: &Path,
         turn_cancel: CancellationToken,
+    ) -> ComputerTurnGuard {
+        self.register_turn(thread_id, turn_id, workspace_root, turn_cancel, false)
+    }
+
+    pub(crate) fn register_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        workspace_root: &Path,
+        turn_cancel: CancellationToken,
+        builtin: bool,
     ) -> ComputerTurnGuard {
         let cancel_flag = CancelFlag::new();
         if turn_cancel.is_cancelled() {
@@ -1082,6 +1139,7 @@ impl ComputerCoordinator {
                 thread_id: thread_id.to_string(),
                 turn_id: turn_id.to_string(),
                 canonical_cwd,
+                builtin,
                 cancel_flag: cancel_flag.clone(),
                 turn_cancel: turn_cancel.clone(),
             },
@@ -1544,6 +1602,7 @@ mod tests {
         let provider = CoordinatorLeaseProvider {
             inner: Arc::clone(&engine.computer.inner),
             cwd: Some(tmp.path().to_owned()),
+            builtin: None,
         };
         assert_eq!(provider.resolve_context().await.unwrap().scope, to_computer_scope(&locked_window));
         backend.state.lock().windows[0].pid += 1;

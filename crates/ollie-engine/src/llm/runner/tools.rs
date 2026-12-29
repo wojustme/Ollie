@@ -1,8 +1,21 @@
-//! One-turn project reads. Only the model receives file contents; the durable
+//! One-turn project tools. Only the model receives file contents; the durable
 //! tool card contains an access receipt, not a second copy of the file.
+mod edit;
+mod external;
 mod git;
-use ollie_agents::{AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, CancellationToken};
-use ollie_core::{now_rfc3339, ToolCallKind, ToolCallRecord, ToolCallStatus};
+mod mcp;
+mod parallel;
+mod web;
+pub(crate) use external::External;
+mod shell;
+use ollie_agents::{
+    protocol::{ApprovalPrompt, PermissionGate},
+    AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest, CancellationToken,
+};
+use ollie_core::{
+    now_rfc3339, ApprovalDecision, PlanItem, PlanItemStatus, RiskLevel, ToolCallKind,
+    ToolCallRecord, ToolCallStatus,
+};
 use ollie_workspace::files::{
     check_path, generated_directory, list_filtered, read_lines_filtered, search_text_filtered,
     MAX_QUERY_BYTES,
@@ -16,7 +29,7 @@ const TRUNCATED: &str = "\n[truncated]";
 const INVALID: &str = "Invalid tool name or arguments.";
 const UNAVAILABLE: &str = "Path unavailable or not permitted.";
 
-pub(super) fn definitions() -> Value {
+pub(super) fn definitions(actions: bool) -> Value {
     let mut definitions = json!([
         {"type":"function","function":{
             "name":"list_files",
@@ -44,10 +57,76 @@ pub(super) fn definitions() -> Value {
         .as_array_mut()
         .unwrap()
         .append(git::definitions().as_array_mut().unwrap());
+    if actions {
+        let list = definitions.as_array_mut().unwrap();
+        list.append(edit::definitions().as_array_mut().unwrap());
+        list.append(shell::definitions().as_array_mut().unwrap());
+    }
     definitions
 }
 
-#[derive(Default)]
+pub(super) fn plan_definition() -> Value {
+    json!({"type":"function","function":{
+        "name":"update_plan",
+        "description":"Publish the current concise task checklist. Replace the full list after progress. At most one item in progress. Provide actions, never private reasoning.",
+        "parameters":{"type":"object","properties":{"steps":{"type":"array","minItems":1,"maxItems":12,
+            "items":{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},
+                "required":["title","status"],"additionalProperties":false}
+        }},"required":["steps"],"additionalProperties":false}
+    }})
+}
+
+pub(super) fn needs_actions(name: &str) -> bool {
+    matches!(
+        name,
+        "create_file" | "edit_file" | "delete_file" | "run_command"
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    steps: Vec<Step>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Step {
+    title: String,
+    status: PlanItemStatus,
+}
+
+fn parse_plan(args: &str) -> Result<Vec<PlanItem>, String> {
+    let plan: Plan = serde_json::from_str(args).map_err(|_| INVALID)?;
+    if !args.trim_start().starts_with('{')
+        || !(1..=12).contains(&plan.steps.len())
+        || plan
+            .steps
+            .iter()
+            .filter(|s| s.status == PlanItemStatus::InProgress)
+            .count()
+            > 1
+        || plan.steps.iter().any(|s| {
+            s.title.trim().is_empty()
+                || s.title.chars().any(char::is_control)
+                || s.title.chars().count() > 160
+        })
+    {
+        return Err(INVALID.into());
+    }
+    Ok(plan
+        .steps
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| PlanItem {
+            id: format!("step-{}", i + 1),
+            title: s.title,
+            status: s.status,
+        })
+        .collect())
+}
+
+#[derive(Default, Clone)]
 pub(super) struct Call {
     pub id: String,
     pub name: String,
@@ -87,6 +166,7 @@ enum Operation {
 struct Output {
     content: String,
     receipt: String,
+    image: Option<String>,
     files_read: Vec<String>,
 }
 
@@ -198,6 +278,7 @@ impl Operation {
                 return Ok(Output {
                     content,
                     receipt,
+                    image: None,
                     files_read,
                 });
             }
@@ -295,92 +376,384 @@ impl Operation {
         Ok(Output {
             content,
             receipt,
+            image: None,
             files_read,
         })
     }
 }
 
-pub(super) async fn execute(
-    root: &Path,
-    call: &Call,
-    events: &AgentEventCallback,
-    outcome: &mut AgentTurnOutcome,
-    cancel: &CancellationToken,
-) -> Value {
-    let operation = Operation::parse(call);
-    let kind = match operation {
-        Ok(Operation::List(_) | Operation::Search(_)) => ToolCallKind::Search,
-        Ok(Operation::Read(_) | Operation::Git(_)) => ToolCallKind::Read,
-        Err(_) => ToolCallKind::Other,
-    };
-    let mut tool = ToolCallRecord {
-        call_id: call.id.clone(),
-        name: if operation.is_ok() {
-            call.name.clone()
-        } else {
-            "invalid_tool".into()
-        },
-        kind,
-        input_summary: operation
+enum PreparedTool {
+    External(external::Action),
+    Read(Operation),
+    Edit(Box<edit::Edit>),
+    Shell(shell::Shell),
+    Plan(Vec<PlanItem>),
+}
+
+impl PreparedTool {
+    fn prepare(root: &Path, call: &Call) -> Result<Self, String> {
+        match call.name.as_str() {
+            "create_file" | "edit_file" | "delete_file" => {
+                edit::prepare(root, call).map(Box::new).map(Self::Edit)
+            }
+            "run_command" => shell::prepare(root, call).map(Self::Shell),
+            "update_plan" => parse_plan(&call.arguments).map(Self::Plan),
+            _ => Operation::parse(call).map(Self::Read).map_err(String::from),
+        }
+    }
+
+    fn describe(&self) -> (ToolCallKind, String) {
+        match self {
+            Self::External(action) => {
+                let kind = if action.category == ollie_core::BuiltinToolGrant::Web {
+                    ToolCallKind::Web
+                } else {
+                    ToolCallKind::Mcp
+                };
+                // The exact URL, window title and tool arguments only belong on
+                // the pending approval. Never echo them into a durable record.
+                (kind, action.name.clone())
+            }
+            Self::Read(op) => (
+                match op {
+                    Operation::List(_) | Operation::Search(_) => ToolCallKind::Search,
+                    _ => ToolCallKind::Read,
+                },
+                op.summary(),
+            ),
+            Self::Edit(edit) => (ToolCallKind::Edit, edit.path().into()),
+            Self::Shell(shell) => (ToolCallKind::Shell, shell.cwd().to_owned()),
+            Self::Plan(steps) => (ToolCallKind::Other, format!("{} steps", steps.len())),
+        }
+    }
+
+    fn prompt(&self, request: &AgentTurnRequest, name: &str) -> Option<ApprovalPrompt> {
+        if let Self::External(action) = self {
+            return Some(ApprovalPrompt {
+                thread_id: request.thread_id.clone(),
+                turn_id: request.turn_id.clone(),
+                agent_id: request.agent_id.clone(),
+                tool_name: name.into(),
+                risk_level: if action.category == ollie_core::BuiltinToolGrant::Web {
+                    RiskLevel::Medium
+                } else {
+                    RiskLevel::High
+                },
+                target_summary: name.into(),
+                detail: json!({"ollieAction":"external","category":action.category,
+                    "target":action.target, "arguments":action.arguments}),
+                options: vec![],
+            });
+        }
+        let (summary, mut detail) = match self {
+            Self::Edit(edit) => (
+                edit.path().to_owned(),
+                json!({
+                    "ollieAction":"edit","path":edit.path(),"diff":edit.diff(),
+                }),
+            ),
+            Self::Shell(shell) => (
+                shell.cwd().to_owned(),
+                json!({
+                    "ollieAction":"shell","command":shell.command(),"cwd":shell.cwd(),"timeoutMs":shell.timeout_ms(),
+                }),
+            ),
+            _ => return None,
+        };
+        detail["workspaceRoot"] = json!(request.workspace_root.to_string_lossy());
+        Some(ApprovalPrompt {
+            thread_id: request.thread_id.clone(),
+            turn_id: request.turn_id.clone(),
+            agent_id: request.agent_id.clone(),
+            tool_name: name.to_owned(),
+            risk_level: if matches!(name, "delete_file" | "run_command") {
+                RiskLevel::High
+            } else {
+                RiskLevel::Medium
+            },
+            target_summary: summary,
+            detail,
+            options: vec![],
+        })
+    }
+}
+
+const REJECTED: &str =
+    "Permission denied. Stop, report what remains, and do not try a different way to perform it.";
+const CANCELLED: &str = "Cancelled";
+
+pub(super) struct Session<'a> {
+    pub target: &'a super::Target,
+    pub request: &'a AgentTurnRequest,
+    pub gate: &'a dyn PermissionGate,
+    pub events: &'a AgentEventCallback,
+    pub cancel: &'a CancellationToken,
+    pub actions: bool,
+    pub control: std::sync::Arc<super::Control>,
+}
+
+impl Session<'_> {
+    pub(super) fn permits(&self, name: &str) -> bool {
+        if name == "update_plan" {
+            return self.target.can_plan();
+        }
+        if self
+            .target
+            .external
             .as_ref()
-            .map_or_else(|_| INVALID.into(), Operation::summary),
-        output_preview: String::new(),
-        status: ToolCallStatus::Running,
-        started_at: now_rfc3339(),
-        completed_at: None,
-    };
-    outcome.tool_calls.push(tool.clone());
-    let _ = events
-        .send(AgentRuntimeEvent::ToolCallStarted {
+            .is_some_and(|ext| ext.permits(name))
+        {
+            return true;
+        }
+        self.target.allow_read
+            && (super::legacy_tool(name)
+                || (self.target.extended_read
+                    && (matches!(name, "search_text" | "git_status" | "git_diff")
+                        || (self.actions && needs_actions(name)))))
+    }
+
+    async fn emit(&self, event: AgentRuntimeEvent) {
+        tokio::select! {
+            _ = self.cancel.cancelled() => {},
+            _ = self.events.send(event) => {},
+        }
+    }
+
+    async fn check_approval(&self, prompt: &ApprovalPrompt) -> Result<(), String> {
+        if !self.control.current(self.cancel).await? {
+            return Err("Skipped after user instruction.".into());
+        }
+        if !self.gate.approval_still_valid(prompt) {
+            return Err(REJECTED.into());
+        }
+        Ok(())
+    }
+
+    async fn run_tool(
+        &self,
+        operation: PreparedTool,
+        outcome: &mut AgentTurnOutcome,
+        tool: &mut ToolCallRecord,
+    ) -> Result<Output, String> {
+        if !self.control.current(self.cancel).await? {
+            return Err("Skipped after user instruction.".into());
+        }
+        let prompt = operation.prompt(self.request, &tool.name);
+        if let Some(prompt) = &prompt {
+            let decision = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(CANCELLED.into()),
+                decision = self.gate.request_approval(prompt.clone()) => decision,
+            };
+            if decision != ApprovalDecision::Allow {
+                return Err(REJECTED.into());
+            }
+            self.check_approval(prompt).await?;
+        }
+        let cancel = self.cancel.clone();
+        let content = match operation {
+            PreparedTool::External(action) => {
+                if action.category == ollie_core::BuiltinToolGrant::Parallel {
+                    return parallel::run(self, &action.arguments, outcome, tool).await;
+                }
+                let external = self.target.external.as_ref().ok_or(UNAVAILABLE)?;
+                let result = external
+                    .run(action, self, prompt.as_ref().ok_or(REJECTED)?)
+                    .await?;
+                if !result.ok {
+                    tool.status = ToolCallStatus::Failed;
+                }
+                return Ok(Output {
+                    receipt: result.receipt.unwrap_or_else(|| {
+                        if result.ok {
+                            "Completed"
+                        } else {
+                            "Tool failed"
+                        }
+                        .into()
+                    }),
+                    content: result.text,
+                    image: result.image,
+                    files_read: vec![],
+                });
+            }
+            PreparedTool::Read(op) => {
+                let root = self.request.workspace_root.clone();
+                return tokio::task::spawn_blocking(move || op.execute(&root, &cancel))
+                    .await
+                    .unwrap_or(Err(UNAVAILABLE))
+                    .map_err(String::from);
+            }
+            PreparedTool::Edit(edit) => {
+                // Await even on cancellation so post-turn snapshots cannot race
+                // an in-flight atomic replace.
+                let path = edit.path().to_owned();
+                let result = tokio::task::spawn_blocking(move || edit.apply(&cancel))
+                    .await
+                    .map_err(|_| UNAVAILABLE)??;
+                if !outcome.footprint.files_modified.contains(&path) {
+                    outcome.footprint.files_modified.push(path);
+                }
+                result
+            }
+            PreparedTool::Shell(shell) => {
+                // Keep rejected command text out of the persisted tool record.
+                tool.input_summary = shell.command().chars().take(240).collect();
+                outcome
+                    .footprint
+                    .commands_run
+                    .push(tool.input_summary.clone());
+                let (result, ok) = shell.run(&cancel).await?;
+                if !ok {
+                    tool.status = ToolCallStatus::Failed;
+                }
+                return Ok(Output {
+                    receipt: result.lines().next().unwrap_or_default().into(),
+                    content: result,
+                    image: None,
+                    files_read: vec![],
+                });
+            }
+            PreparedTool::Plan(items) => {
+                outcome.plan_items.clone_from(&items);
+                self.emit(AgentRuntimeEvent::PlanUpdated { plan_items: items })
+                    .await;
+                "Plan updated.".into()
+            }
+        };
+        Ok(Output {
+            receipt: content.clone(),
+            content,
+            image: None,
+            files_read: vec![],
+        })
+    }
+
+    pub(super) async fn execute(&self, call: &Call, outcome: &mut AgentTurnOutcome) -> Value {
+        // The model can request several searches in one batch. Complete the
+        // protocol without another approval or request to a challenged service.
+        if call.name == "web_search"
+            && self
+                .target
+                .external
+                .as_ref()
+                .is_some_and(|e| e.web.paused())
+        {
+            return json!({"role":"tool", "tool_call_id":call.id,
+                "content":"Skipped. DuckDuckGo requires human verification. Use web_fetch for known public source URLs."});
+        }
+        let root = self.request.workspace_root.clone();
+        let input = call.clone();
+        let operation = if !self.permits(&call.name) {
+            Err(UNAVAILABLE.to_owned())
+        } else if let Some(external) = self
+            .target
+            .external
+            .as_ref()
+            .filter(|e| e.permits(&call.name))
+        {
+            if call.name == "parallel_tasks"
+                && outcome
+                    .tool_calls
+                    .iter()
+                    .any(|record| record.name == "parallel_tasks")
+            {
+                Err(
+                    "Only one parallel batch is allowed per turn. Summarize the results directly."
+                        .into(),
+                )
+            } else {
+                external
+                    .action(call, &self.target.model.id)
+                    .map(PreparedTool::External)
+            }
+        } else {
+            tokio::task::spawn_blocking(move || PreparedTool::prepare(&root, &input))
+                .await
+                .unwrap_or_else(|_| Err(UNAVAILABLE.into()))
+        };
+        let (kind, input_summary) = operation.as_ref().map_or_else(
+            |_| (ToolCallKind::Other, INVALID.into()),
+            PreparedTool::describe,
+        );
+        let mut tool = ToolCallRecord {
+            call_id: call.id.clone(),
+            name: if operation.is_ok() || needs_actions(&call.name) {
+                call.name.clone()
+            } else {
+                "invalid_tool".into()
+            },
+            kind,
+            input_summary,
+            output_preview: String::new(),
+            status: ToolCallStatus::Running,
+            started_at: now_rfc3339(),
+            completed_at: None,
+        };
+        outcome.tool_calls.push(tool.clone());
+        self.emit(AgentRuntimeEvent::ToolCallStarted {
             tool_call: tool.clone(),
         })
         .await;
-    let mut files_read = vec![];
-    let result = match operation {
-        Err(error) => Err(error),
-        Ok(op) => {
-            let root = root.to_owned();
-            let cancel = cancel.clone();
-            tokio::task::spawn_blocking(move || op.execute(&root, &cancel))
-                .await
-                .unwrap_or(Err(UNAVAILABLE))
-        }
-    };
-    let content = match result {
-        Ok(output) => {
-            files_read = output.files_read;
-            for path in &files_read {
-                if !outcome.footprint.files_read.contains(path) {
-                    outcome.footprint.files_read.push(path.clone());
+        let before_commands = outcome.footprint.commands_run.len();
+        let result = match operation {
+            Err(error) => Err(error),
+            Ok(op) => self.run_tool(op, outcome, &mut tool).await,
+        };
+        let mut files_read = vec![];
+        let mut image = None;
+        let content = match result {
+            Ok(output) => {
+                files_read = output.files_read;
+                image = output.image;
+                for path in &files_read {
+                    if !outcome.footprint.files_read.contains(path) {
+                        outcome.footprint.files_read.push(path.clone());
+                    }
                 }
+                if tool.status == ToolCallStatus::Running {
+                    tool.status = ToolCallStatus::Completed;
+                }
+                tool.output_preview = output.receipt;
+                output.content
             }
-            tool.status = ToolCallStatus::Completed;
-            tool.output_preview = output.receipt;
-            output.content
+            Err(error) => {
+                tool.status = if matches!(error.as_str(), UNAVAILABLE | INVALID | REJECTED) {
+                    ToolCallStatus::Denied
+                } else {
+                    ToolCallStatus::Failed
+                };
+                tool.output_preview = error.clone();
+                format!("Error: {error}")
+            }
+        };
+        tool.completed_at = Some(now_rfc3339());
+        if let Some(slot) = outcome.tool_calls.last_mut() {
+            *slot = tool.clone();
         }
-        Err(error) => {
-            tool.status = if error == UNAVAILABLE || error == INVALID {
-                ToolCallStatus::Denied
+        let files_modified =
+            if tool.status == ToolCallStatus::Completed && tool.kind == ToolCallKind::Edit {
+                vec![tool.input_summary.clone()]
             } else {
-                ToolCallStatus::Failed
+                vec![]
             };
-            tool.output_preview = error.into();
-            format!("Error: {error}")
-        }
-    };
-    tool.completed_at = Some(now_rfc3339());
-    if let Some(slot) = outcome.tool_calls.last_mut() {
-        *slot = tool.clone();
-    }
-    let _ = events
-        .send(AgentRuntimeEvent::ToolCallCompleted {
+        self.emit(AgentRuntimeEvent::ToolCallCompleted {
             tool_call: tool,
             files_read,
-            files_modified: vec![],
-            command_run: None,
+            files_modified,
+            command_run: outcome.footprint.commands_run.get(before_commands).cloned(),
         })
         .await;
-    json!({"role":"tool","tool_call_id":call.id,"content":content})
+        let mut result = json!({"role":"tool","tool_call_id":call.id,"content":content});
+        if let Some(url) = image {
+            result["_screen"] = Value::String(url);
+        }
+        result
+    }
+}
+
+pub(super) fn was_declined(tool: &ToolCallRecord) -> bool {
+    tool.status == ToolCallStatus::Denied && tool.output_preview == REJECTED
 }
 
 #[cfg(test)]

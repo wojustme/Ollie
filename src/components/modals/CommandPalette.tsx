@@ -152,7 +152,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "open-llm",
         label: t("llmSettings"),
-        keywords: "LLM OpenAI Chat Completions API Key Ollie Agent 模型配置 服务商",
+        keywords: "LLM DeepSeek API Key ChatGPT Ollie Agent 模型配置 服务商",
         group: grpView,
         run: () => storeActions.openSettings("llm"),
       },

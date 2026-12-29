@@ -1,9 +1,20 @@
 use super::*;
 
+// A fresh gate is constructed for each turn. A session grant also updates
+// the stored thread mode used to construct subsequent gates.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum TurnGrant {
+    #[default]
+    Ask,
+    Tools,
+    FullAccess,
+}
+
 pub(super) struct EnginePermissionGate {
     engine: Arc<OllieEngine>,
     execution_mode: AgentExecutionMode,
-    allow_turn: Arc<AtomicBool>,
+    grant: Arc<Mutex<TurnGrant>>,
+    builtin: bool,
 }
 
 impl EnginePermissionGate {
@@ -11,8 +22,71 @@ impl EnginePermissionGate {
         Self {
             engine,
             execution_mode,
-            allow_turn: Arc::new(AtomicBool::new(false)),
+            grant: Arc::default(),
+            builtin: false,
         }
+    }
+
+    pub(super) fn builtin(engine: Arc<OllieEngine>, mode: AgentExecutionMode) -> Self {
+        Self {
+            builtin: true,
+            ..Self::new(engine, mode)
+        }
+    }
+
+    // Recheck live restrictions even when the user has already authorized
+    // the turn. Only an explicit Full access decision may raise its mode.
+    fn prompt_mode(&self, prompt: &ApprovalPrompt) -> Option<AgentExecutionMode> {
+        let external = self.builtin && prompt.detail["ollieAction"] == "external";
+        let thread = self.engine.store.get_thread(&prompt.thread_id).ok()?;
+        if thread.archived || (self.builtin && thread.active_agent_id != ollie_core::OLLIE_AGENT_ID)
+        {
+            return None;
+        }
+        let ceiling = if let Some(id) = thread.project_id.as_deref() {
+            let project = self.engine.store.get_project(id).ok()?;
+            if project.ssh.is_some() {
+                return None;
+            }
+            project.max_execution_mode
+        } else if self.builtin && !external {
+            return None;
+        } else {
+            None
+        };
+        let mode = if *self.grant.lock() == TurnGrant::FullAccess {
+            thread.execution_mode
+        } else {
+            self.execution_mode.min(thread.execution_mode)
+        }
+        .clamp_to_ceiling(ceiling);
+        let web = external
+            && prompt.detail["category"] == "web"
+            && matches!(prompt.tool_name.as_str(), "web_search" | "web_fetch");
+        (web || mode != AgentExecutionMode::Plan).then_some(mode)
+    }
+
+    fn automatic_decision(&self, prompt: &ApprovalPrompt, tool: bool) -> Option<ApprovalDecision> {
+        let mode = self.prompt_mode(prompt);
+        if self.builtin {
+            let Some(mode) = mode else {
+                return Some(ApprovalDecision::Deny);
+            };
+            if prompt.detail["ollieAction"] != "external" {
+                match prompt.tool_name.as_str() {
+                    "create_file" | "edit_file" if mode == AgentExecutionMode::AcceptEdits => {
+                        return Some(ApprovalDecision::Allow);
+                    }
+                    "create_file" | "edit_file" | "delete_file" | "run_command" => {}
+                    _ => return Some(ApprovalDecision::Deny),
+                }
+            }
+        }
+        // Even Full access only replies with single-use CLI permissions.
+        // Allowing all tools in a turn never expands a CLI sandbox.
+        let allowed = mode == Some(AgentExecutionMode::Auto)
+            || (tool && mode.is_some() && *self.grant.lock() == TurnGrant::Tools);
+        (allowed && can_allow_once(&prompt.options)).then_some(ApprovalDecision::Allow)
     }
 }
 
@@ -25,133 +99,105 @@ pub(super) fn can_allow_once(options: &[ollie_agents::ApprovalOptionHint]) -> bo
 
 #[async_trait]
 impl PermissionGate for EnginePermissionGate {
+    fn approval_still_valid(&self, prompt: &ApprovalPrompt) -> bool {
+        let required = if *self.grant.lock() == TurnGrant::FullAccess {
+            AgentExecutionMode::Auto
+        } else {
+            self.execution_mode
+        };
+        self.builtin
+            && self
+                .prompt_mode(prompt)
+                .is_some_and(|mode| mode >= required)
+    }
+
     async fn request_approval(&self, prompt: ApprovalPrompt) -> ApprovalDecision {
-        // Plan mode is strictly read-only and never approves tool escalations.
-        if self.execution_mode == AgentExecutionMode::Plan {
+        if !self.builtin && self.execution_mode == AgentExecutionMode::Plan {
             return ApprovalDecision::Deny;
         }
-        let can_once = can_allow_once(&prompt.options);
-        // Full access (`Auto`) auto-approves local tool & MCP approvals without
-        // prompting, using single-use CLI semantics (never silently escalating
-        // to persistent AllowAlways). SSH threads are always excluded.
-        if self.execution_mode == AgentExecutionMode::Auto
-            && can_once
-            && self.engine.require_local_thread(&prompt.thread_id).is_ok()
-        {
-            return ApprovalDecision::Allow;
-        }
-        if can_once && self.allow_turn.load(Ordering::Acquire) {
-            return ApprovalDecision::Allow;
-        }
-        self.ask_user(prompt, Some(Arc::clone(&self.allow_turn)))
-            .await
+        self.decide(prompt, true).await
     }
 
     async fn request_turn_permissions(&self, mut prompt: ApprovalPrompt) -> ApprovalDecision {
-        if self.execution_mode == AgentExecutionMode::Plan {
+        if self.execution_mode == AgentExecutionMode::Plan || self.builtin {
             return ApprovalDecision::Deny;
         }
-        // Full access (`Auto`) also grants local turn-scoped sandbox permission
-        // expansions without prompting. SSH threads are always excluded.
-        if self.execution_mode == AgentExecutionMode::Auto
-            && self.engine.require_local_thread(&prompt.thread_id).is_ok()
-        {
-            return ApprovalDecision::Allow;
-        }
-        // Only an explicit response to this prompt may authorize an expanded
-        // sandbox in Supervised/AcceptEdits. Restrict resolve_approval too,
-        // including direct IPC calls.
         prompt.options = vec![ollie_agents::ApprovalOptionHint {
             option_id: "turn".into(),
             label: "Allow for this turn".into(),
             kind: ollie_agents::ApprovalOptionKind::AllowOnce,
         }];
-        self.ask_user(prompt, None).await
+        self.decide(prompt, false).await
     }
 }
 
 impl EnginePermissionGate {
-    async fn ask_user(
-        &self,
-        prompt: ApprovalPrompt,
-        allow_turn: Option<Arc<AtomicBool>>,
-    ) -> ApprovalDecision {
-        // Fail-Closed interactive approval flow.
-        let approval_id = new_id("appr");
-        let short_code = build_short_code(&approval_id);
-        let approval = ApprovalRequest {
-            approval_id: approval_id.clone(),
-            short_code,
-            thread_id: prompt.thread_id.clone(),
-            turn_id: prompt.turn_id.clone(),
-            agent_id: prompt.agent_id.clone(),
-            tool_name: prompt.tool_name.clone(),
-            risk_level: prompt.risk_level,
-            target_summary: prompt.target_summary.clone(),
-            detail: prompt.detail.clone(),
-            status: ApprovalStatus::Pending,
-            created_at: now_rfc3339(),
-            decided_at: None,
-        };
-
-        if let Err(err) = self.engine.store.insert_approval(&approval) {
-            warn!(error = %err, "failed to persist approval request; failing closed (Deny)");
-            return ApprovalDecision::Deny;
-        }
-
-        let (tx, rx) = oneshot::channel::<ApprovalDecision>();
-        let already_allowed = {
+    async fn decide(&self, prompt: ApprovalPrompt, tool: bool) -> ApprovalDecision {
+        let (tx, rx) = oneshot::channel();
+        {
+            // Check the grant and register the request under the same lock as
+            // resolution. A concurrent scope change cannot miss a new sibling.
             let mut pending = self.engine.pending_approvals.lock();
-            if can_allow_once(&prompt.options)
-                && allow_turn
-                    .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::Acquire))
-            {
-                true
-            } else {
-                pending.insert(
-                    approval_id.clone(),
-                    PendingApprovalEntry {
-                        options: prompt.options,
-                        thread_id: prompt.thread_id.clone(),
-                        turn_id: prompt.turn_id.clone(),
-                        allow_turn,
-                        tx,
-                    },
-                );
-                false
+            if let Some(decision) = self.automatic_decision(&prompt, tool) {
+                return decision;
             }
-        };
-        if already_allowed {
-            let _ = self.engine.store.resolve_approval(
-                &approval_id,
-                ApprovalDecision::AllowTurn,
-                None,
+            let approval_id = new_id("appr");
+            let mut approval = ApprovalRequest {
+                short_code: build_short_code(&approval_id),
+                approval_id: approval_id.clone(),
+                thread_id: prompt.thread_id.clone(),
+                turn_id: prompt.turn_id.clone(),
+                agent_id: prompt.agent_id.clone(),
+                tool_name: prompt.tool_name.clone(),
+                risk_level: prompt.risk_level,
+                target_summary: prompt.target_summary.clone(),
+                detail: if self.builtin {
+                    serde_json::json!({"ollieAction":prompt.detail["ollieAction"]})
+                } else {
+                    prompt.detail.clone()
+                },
+                status: ApprovalStatus::Pending,
+                created_at: now_rfc3339(),
+                decided_at: None,
+            };
+
+            if let Err(err) = self.engine.store.insert_approval(&approval) {
+                warn!(error = %err, "failed to persist approval request; failing closed (Deny)");
+                return ApprovalDecision::Deny;
+            }
+            if self.builtin {
+                approval.detail.clone_from(&prompt.detail);
+            }
+            pending.insert(
+                approval_id,
+                PendingApprovalEntry {
+                    preview: self.builtin.then(|| approval.detail.clone()),
+                    options: prompt.options.clone(),
+                    thread_id: prompt.thread_id.clone(),
+                    turn_id: prompt.turn_id.clone(),
+                    grant: Arc::clone(&self.grant),
+                    tool,
+                    tx,
+                },
             );
-            return ApprovalDecision::Allow;
+            if let Ok(thread) = self.engine.store.update_thread_runtime_state(
+                &prompt.thread_id,
+                ThreadRuntimeUpdate {
+                    status: Some(ThreadStatus::AwaitingApproval),
+                    ..Default::default()
+                },
+            ) {
+                self.engine.emit(EngineEvent::ThreadUpdated { thread });
+            }
+            self.engine
+                .emit(EngineEvent::ApprovalRequested { approval });
         }
-
-        if let Ok(updated_thread) = self.engine.store.update_thread_runtime_state(
-            &prompt.thread_id,
-            ThreadRuntimeUpdate {
-                status: Some(ThreadStatus::AwaitingApproval),
-                ..Default::default()
-            },
-        ) {
-            self.engine.emit(EngineEvent::ThreadUpdated {
-                thread: updated_thread,
-            });
-        }
-
-        self.engine.emit(EngineEvent::ApprovalRequested {
-            approval: approval.clone(),
-        });
         self.engine.refresh_tray();
         self.engine.bridge.notify(
             "Ollie — Approval Required",
             &format!(
                 "{} requested {} ({})",
-                approval.agent_id, approval.tool_name, approval.target_summary
+                prompt.agent_id, prompt.tool_name, prompt.target_summary
             ),
         );
 
@@ -185,6 +231,9 @@ impl EnginePermissionGate {
             }
         }
         self.engine.refresh_tray();
+        if self.builtin && self.prompt_mode(&prompt).is_none() {
+            return ApprovalDecision::Deny;
+        }
         decision
     }
 }

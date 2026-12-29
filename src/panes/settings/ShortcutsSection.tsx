@@ -176,8 +176,8 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
         id: "chat-approvals",
         title: isZh ? "对话与审批" : "Chat & Approvals",
         description: isZh
-          ? "仅对已聚焦且目标可见的本地审批卡生效。高风险授权、额外沙箱权限和远端审批请使用卡片按钮。"
-          : "Approval keys require a focused local card with a visible target. Use the buttons for high-risk grants, sandbox requests and SSH.",
+          ? "仅对已聚焦且目标可见的本地审批卡生效。Ollie Agent 授权、完全访问、高风险授权、额外沙箱权限和远端审批请使用卡片按钮。"
+          : "Approval keys require a focused local card with a visible target. Use the buttons for Ollie Agent grants, Full access, high-risk grants, sandbox requests and SSH.",
         icon: <MessageSquare size={15} />,
         items: [
           {
@@ -188,12 +188,13 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
           },
           {
             id: "approve-turn",
-            label: isZh ? "允许本轮全部调用" : "Allow All Remaining This Turn",
+            label: isZh ? "允许本轮所有工具调用" : "Allow All Tool Calls This Turn",
             combos: [plainKey("T")],
           },
           {
             id: "approve-always",
-            label: isZh ? "始终允许（记住规则）" : "Allow Always (Remember Rule)",
+            label: isZh ? "始终允许（CLI 规则）" : "Allow Always (CLI Rule)",
+            note: isZh ? "仅在 CLI 只提供持久授权时可用" : "Only when the CLI offers a persistent grant alone",
             combos: [shiftCombo("A")],
           },
           {

@@ -87,7 +87,7 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(
     const badge = pct != null ? `${pct}%`
       : stats.effectivePromptTokens != null ? formatTokenMetric(stats.effectivePromptTokens) : "—";
     const history = stats.builtin;
-    const shortened = history && (history.compactedTurns > 0 || history.omittedTurns > 0);
+    const shortened = history && (history.compactedTurns > 0 || history.omittedTurns > 0 || !!history.compactedSteps);
     const usageLabel = !history ? "contextUsageUsed"
       : history.estimated ? "contextUsageEstimate" : "contextUsageRequest";
     const summaryLabel = stats.effectivePromptTokens == null ? t("contextUsageUnknown")
@@ -102,6 +102,7 @@ export const ContextUsageRing: React.FC<ContextUsageRingProps> = React.memo(
       [t("contextFullTurns"), history.historyTurns],
       [t("contextCompactedTurns"), history.compactedTurns],
       [t("contextOmittedTurns"), history.omittedTurns],
+      ...(history.compactedSteps ? [[t("ollieCompactedSteps"), history.compactedSteps] as const] : []),
     ] as const : [];
     const label = [t("contextUsageTitle"), summaryLabel, ...historyRows.map(([name, count]) => `${name} ${count}`)].join(" · ");
 

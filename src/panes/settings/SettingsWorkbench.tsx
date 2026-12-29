@@ -2,10 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Bot, Boxes, Keyboard, Plug, SlidersHorizontal } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { type SettingsSection, useStoreSelector } from "../../ipc/store";
-import { BUILTIN_AGENT_IDS } from "../../ipc/types";
-import { isDoctorReady } from "../../utils/agents";
 import { AgentsPane } from "../AgentsPane";
 import { enabledToolCount } from "../ToolsPane";
+import { useAgentReadiness } from "../useAgentReadiness";
 import { GeneralSettingsSection } from "./GeneralSettingsSection";
 import { ShortcutsSection } from "./ShortcutsSection";
 import "./settings-workbench.css";
@@ -59,9 +58,8 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
 
   const appVersion = useStoreSelector((s) => s.appVersion);
   const platform = useStoreSelector((s) => s.platform);
-  const doctorItems = useStoreSelector((s) => s.doctorItems);
-  const customAgents = useStoreSelector((s) => s.customAgents);
-  const activeMcpCount = useStoreSelector((s) => enabledToolCount(s.settings));
+  const agentReadiness = useAgentReadiness();
+  const activeMcpCount = useStoreSelector((s) => enabledToolCount(s.settings, !!s.llmConfig.searchFallback));
   const tabRefs = React.useRef<
     Partial<Record<SettingsSection, HTMLButtonElement | null>>
   >({});
@@ -72,24 +70,6 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
       typeof navigator !== "undefined" &&
       /Mac/i.test(navigator.platform));
 
-  const doctorReady = isDoctorReady(doctorItems);
-  const { totalAgentsCount, installedAgentsCount } = useMemo(() => {
-    const knownIds = new Set<string>([
-      ...BUILTIN_AGENT_IDS,
-      ...customAgents.map((cfg) => cfg.agentId),
-    ]);
-    let installed = 0;
-    for (const item of doctorItems) {
-      if (item.installed && knownIds.has(item.agentId)) {
-        installed += 1;
-      }
-    }
-    return {
-      totalAgentsCount: knownIds.size,
-      installedAgentsCount: installed,
-    };
-  }, [doctorItems, customAgents]);
-
   const navItems = useMemo<NavItem[]>(
     () => [
       {
@@ -99,12 +79,12 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
       },
       {
         id: "agents",
-        label: isZh ? "CLI 智能体与账号" : "CLI Agents & Accounts",
+        label: t("agentsModeCli"),
         icon: <Bot size={15} />,
-        badge: doctorReady
-          ? `${installedAgentsCount}/${totalAgentsCount}`
+        badge: agentReadiness
+          ? `${agentReadiness.ready}/${agentReadiness.total}`
           : undefined,
-        badgeWarn: doctorReady && installedAgentsCount === 0,
+        badgeWarn: agentReadiness?.ready === 0,
       },
       {
         id: "llm" as const,
@@ -126,9 +106,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
     [
       t,
       isZh,
-      doctorReady,
-      installedAgentsCount,
-      totalAgentsCount,
+      agentReadiness,
       activeMcpCount,
     ]
   );
@@ -191,6 +169,8 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
                 type="button"
                 role="tab"
                 id={`sw-tab-${item.id}`}
+                aria-label={item.label}
+                title={item.label}
                 tabIndex={isActive ? 0 : -1}
                 aria-selected={isActive}
                 aria-controls={`sw-panel-${item.id}`}

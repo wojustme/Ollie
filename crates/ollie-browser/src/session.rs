@@ -125,6 +125,7 @@ struct BrowserManagerInner {
 #[derive(Clone)]
 pub struct BrowserManager {
     inner: Arc<BrowserManagerInner>,
+    web_only: bool,
 }
 
 impl BrowserManager {
@@ -132,6 +133,7 @@ impl BrowserManager {
     /// Does not launch a browser until an active browser operation is called.
     pub fn new(config: BrowserConfig) -> Self {
         Self {
+            web_only: false,
             inner: Arc::new(BrowserManagerInner {
                 config,
                 shared_client: false,
@@ -150,11 +152,45 @@ impl BrowserManager {
             ..SessionState::default()
         };
         Self {
+            web_only: false,
             inner: Arc::new(BrowserManagerInner {
                 config,
                 shared_client: true,
                 state: Mutex::new(state),
             }),
+        }
+    }
+
+    /// Restrict the built-in agent to ordinary web pages. Existing CLI sessions
+    /// retain their original behavior. This doesn't change the shared transport.
+    pub fn web_only(mut self) -> Self {
+        self.web_only = true;
+        self
+    }
+
+    async fn page_tabs(
+        &self,
+        client: &CdpClient,
+        active_id: Option<&str>,
+    ) -> BrowserResult<Vec<TabInfo>> {
+        let mut tabs = fetch_page_tabs(client, active_id).await?;
+        if self.web_only {
+            tabs.retain_mut(|tab| {
+                let Some(url) = web_page_url(&tab.url) else {
+                    return false;
+                };
+                tab.url = url;
+                true
+            });
+        }
+        Ok(tabs)
+    }
+
+    fn page_url(&self, value: String) -> BrowserResult<String> {
+        if self.web_only {
+            web_page_url(&value).ok_or_else(web_page_required)
+        } else {
+            Ok(value)
         }
     }
 
@@ -171,7 +207,7 @@ impl BrowserManager {
     /// 1. Non-intrusive browser runtime status plus currently active tab info (if connected).
     pub async fn status(&self) -> BrowserStatusInfo {
         let mut runtime = probe_browser_status(&self.inner.config).await;
-        if self.inner.shared_client {
+        if self.inner.shared_client || self.web_only {
             // The application owns this connection. Do not send the debugging URL
             // to the agent or report a managed profile for the user's own Chrome.
             runtime.active_endpoint = None;
@@ -180,12 +216,11 @@ impl BrowserManager {
         let active_tab = {
             let guard = self.inner.state.lock().await;
             match (&guard.client, &guard.active_target_id) {
-                (Some(client), Some(active_id)) if client.is_alive() => {
-                    fetch_page_tabs(client, Some(active_id.as_str()))
-                        .await
-                        .ok()
-                        .and_then(|tabs| tabs.into_iter().find(|t| t.active))
-                }
+                (Some(client), Some(active_id)) if client.is_alive() => self
+                    .page_tabs(client, Some(active_id.as_str()))
+                    .await
+                    .ok()
+                    .and_then(|tabs| tabs.into_iter().find(|t| t.active)),
                 _ => None,
             }
         };
@@ -201,7 +236,7 @@ impl BrowserManager {
         let mut guard = self.inner.state.lock().await;
         let client = self.ensure_connected_locked(&mut guard).await?;
         let active_id = guard.active_target_id.as_deref();
-        fetch_page_tabs(&client, active_id).await
+        self.page_tabs(&client, active_id).await
     }
 
     /// 3. Capture a compact AXTree + live DOM snapshot of the active page, updating element refs.
@@ -209,7 +244,14 @@ impl BrowserManager {
         let mut guard = self.inner.state.lock().await;
         let (client, _target_id, session_id) =
             self.ensure_active_session_locked(&mut guard).await?;
-        let (snap, ref_map) = collect_page_snapshot(&client, &session_id, max_elements).await?;
+        let (mut snap, ref_map) = collect_page_snapshot(&client, &session_id, max_elements).await?;
+        if self.web_only {
+            let url = web_page_url(&snap.url).ok_or_else(web_page_required)?;
+            if url != snap.url {
+                snap.tree = snap.tree.replace(&snap.url, &url);
+                snap.url = url;
+            }
+        }
         guard.refs = ref_map;
         Ok(snap)
     }
@@ -239,11 +281,22 @@ impl BrowserManager {
         let mut guard = self.inner.state.lock().await;
         let (client, _target_id, session_id) =
             self.ensure_active_session_locked(&mut guard).await?;
-        Ok(client.console_messages(&session_id, limit))
+        let mut logs = client.console_messages(&session_id, limit);
+        if self.web_only {
+            for log in &mut logs {
+                log.url = log.url.as_deref().and_then(web_page_url);
+            }
+        }
+        Ok(logs)
     }
 
     /// 6. Navigate the active tab to a URL or execute `Back` / `Forward` / `Reload`, waiting until ready.
     pub async fn navigate(&self, target: NavigateTarget) -> BrowserResult<NavigationResult> {
+        if self.web_only {
+            if let NavigateTarget::Url(url) = &target {
+                web_page_url(url).ok_or_else(web_page_required)?;
+            }
+        }
         let mut guard = self.inner.state.lock().await;
         let (client, target_id, session_id) = self.ensure_active_session_locked(&mut guard).await?;
 
@@ -265,10 +318,10 @@ impl BrowserManager {
                 }
             }
             NavigateTarget::Back => {
-                navigate_history(&client, &session_id, -1).await?;
+                navigate_history(&client, &session_id, -1, self.web_only).await?;
             }
             NavigateTarget::Forward => {
-                navigate_history(&client, &session_id, 1).await?;
+                navigate_history(&client, &session_id, 1, self.web_only).await?;
             }
             NavigateTarget::Reload => {
                 client
@@ -282,7 +335,7 @@ impl BrowserManager {
 
         let (url, title) = fetch_url_and_title(&client, &session_id).await;
         Ok(NavigationResult {
-            url,
+            url: self.page_url(url)?,
             title,
             target_id,
         })
@@ -290,13 +343,15 @@ impl BrowserManager {
 
     /// 7. Open a new browser tab (optionally navigating to `url`) and make it the active tab.
     pub async fn tab_new(&self, url: Option<&str>) -> BrowserResult<TabInfo> {
-        let mut guard = self.inner.state.lock().await;
-        let client = self.ensure_connected_locked(&mut guard).await?;
-
         let initial_url = match url.map(str::trim).filter(|s| !s.is_empty()) {
             Some(u) => actions::normalize_navigation_url(u)?,
             None => "about:blank".to_string(),
         };
+        if self.web_only {
+            web_page_url(&initial_url).ok_or_else(web_page_required)?;
+        }
+        let mut guard = self.inner.state.lock().await;
+        let client = self.ensure_connected_locked(&mut guard).await?;
 
         let created = client
             .send("Target.createTarget", json!({ "url": initial_url }), None)
@@ -330,14 +385,24 @@ impl BrowserManager {
         Ok(TabInfo {
             target_id,
             title,
-            url: live_url,
+            url: self.page_url(live_url)?,
             active: true,
         })
     }
 
     /// 8. Select an open tab by `targetId` (exact or unambiguous prefix) or 0-based numeric index.
     pub async fn tab_select(&self, target_id_or_index: &str) -> BrowserResult<TabInfo> {
-        let needle = target_id_or_index.trim();
+        self.select_tab(target_id_or_index.trim(), self.web_only)
+            .await
+    }
+
+    /// Select exactly the reviewed page. Never reinterpret its ID as an index
+    /// or prefix if a tab disappears or the list changes during approval.
+    pub async fn tab_select_exact(&self, target_id: &str) -> BrowserResult<TabInfo> {
+        self.select_tab(target_id, true).await
+    }
+
+    async fn select_tab(&self, needle: &str, exact: bool) -> BrowserResult<TabInfo> {
         if needle.is_empty() {
             return Err(BrowserError::InvalidArgument(
                 "Tab target_id or index must not be empty".into(),
@@ -348,7 +413,17 @@ impl BrowserManager {
         let client = self.ensure_connected_locked(&mut guard).await?;
         let tabs = fetch_page_tabs(&client, guard.active_target_id.as_deref()).await?;
 
-        let chosen = resolve_tab_choice(&tabs, needle)?;
+        let chosen = if exact {
+            tabs.into_iter()
+                .find(|t| t.target_id == needle && web_page_url(&t.url).is_some())
+                .ok_or_else(|| {
+                    BrowserError::TabNotFound(
+                        "Select an exact web page ID from browser_tabs.".into(),
+                    )
+                })?
+        } else {
+            resolve_tab_choice(&tabs, needle)?
+        };
         let session_id = guard.attach(&client, &chosen.target_id).await?;
 
         let _ = client
@@ -366,13 +441,22 @@ impl BrowserManager {
         Ok(TabInfo {
             target_id: chosen.target_id,
             title,
-            url,
+            url: if exact {
+                web_page_url(&url).ok_or_else(web_page_required)?
+            } else {
+                url
+            },
             active: true,
         })
     }
 
     /// 9. Close the specified tab (`target_id`) or the currently active tab if `None`.
     pub async fn tab_close(&self, target_id: Option<&str>) -> BrowserResult<()> {
+        if self.web_only {
+            return Err(BrowserError::InvalidArgument(
+                "Closing tabs is unavailable in this session.".into(),
+            ));
+        }
         let mut guard = self.inner.state.lock().await;
         let client = self.ensure_connected_locked(&mut guard).await?;
 
@@ -430,6 +514,24 @@ impl BrowserManager {
     /// A shared connection stays open and only this manager's target sessions detach.
     pub async fn close_browser(&self) -> BrowserResult<bool> {
         let mut guard = self.inner.state.lock().await;
+        self.release_locked(&mut guard).await;
+        if self.inner.shared_client
+            || self.inner.config.external_endpoint().is_some()
+            || self.web_only
+        {
+            return Ok(false);
+        }
+        close_managed_browser(&self.inner.config.browser_dir).await
+    }
+
+    /// Release this manager's sessions without closing any browser or tab.
+    /// A shared Chrome connection may still be used by other conversations.
+    pub async fn release_session(&self) {
+        let mut guard = self.inner.state.lock().await;
+        self.release_locked(&mut guard).await;
+    }
+
+    async fn release_locked(&self, guard: &mut SessionState) {
         if self.inner.shared_client {
             guard.active_target_id = self.inner.config.external_target_id().map(str::to_owned);
             guard.refs.clear();
@@ -450,7 +552,7 @@ impl BrowserManager {
                     guard.attached_sessions.remove(&target);
                 }
             }
-            return Ok(false);
+            return;
         }
         if let Some(client) = guard.client.take() {
             client.close().await;
@@ -459,12 +561,6 @@ impl BrowserManager {
         guard.pending_attach = None;
         guard.attached_sessions.clear();
         guard.refs.clear();
-
-        if self.inner.config.external_endpoint().is_some() {
-            return Ok(false);
-        }
-
-        close_managed_browser(&self.inner.config.browser_dir).await
     }
 
     /// 11. Scroll an element into view and click its viewport center via CDP mouse events.
@@ -553,6 +649,11 @@ impl BrowserManager {
 
     /// 17. Evaluate a JavaScript expression in the active tab context and return the JSON result.
     pub async fn evaluate_js(&self, expression: &str) -> BrowserResult<Value> {
+        if self.web_only {
+            return Err(BrowserError::InvalidArgument(
+                "Script evaluation is unavailable in this session.".into(),
+            ));
+        }
         let mut guard = self.inner.state.lock().await;
         let (client, _target_id, session_id) =
             self.ensure_active_session_locked(&mut guard).await?;
@@ -589,7 +690,21 @@ impl BrowserManager {
     ) -> BrowserResult<(CdpClient, String, ToolSession)> {
         let client = self.ensure_connected_locked(guard).await?;
 
-        let tabs = fetch_page_tabs(&client, guard.active_target_id.as_deref()).await?;
+        let tabs = self
+            .page_tabs(&client, guard.active_target_id.as_deref())
+            .await?;
+
+        if self.web_only
+            && guard
+                .active_target_id
+                .as_deref()
+                .is_some_and(|id| !tabs.iter().any(|tab| tab.target_id == id))
+        {
+            guard.refs.clear();
+            return Err(BrowserError::TabNotFound(
+                "The selected page changed or closed. Select an available web page.".into(),
+            ));
+        }
 
         let target_id = if let Some(id) = guard.target_for_action(&tabs, &self.inner.config)? {
             id
@@ -738,7 +853,33 @@ fn resolve_tab_choice(tabs: &[TabInfo], needle: &str) -> BrowserResult<TabInfo> 
     )))
 }
 
-async fn navigate_history(client: &CdpClient, session_id: &str, delta: isize) -> BrowserResult<()> {
+fn web_page_required() -> BrowserError {
+    BrowserError::InvalidArgument("Select an HTTP(S) web page or about:blank.".into())
+}
+
+// Decide eligibility and return only the portion suitable for page metadata.
+// Navigation itself still uses the complete URL the user approved.
+fn web_page_url(value: &str) -> Option<String> {
+    if value == "about:blank" {
+        return Some(value.to_owned());
+    }
+    let mut url = url::Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    Some(url.into())
+}
+
+async fn navigate_history(
+    client: &CdpClient,
+    session_id: &str,
+    delta: isize,
+    web_only: bool,
+) -> BrowserResult<()> {
     let history = client
         .send("Page.getNavigationHistory", json!({}), Some(session_id))
         .await?;
@@ -760,6 +901,12 @@ async fn navigate_history(client: &CdpClient, session_id: &str, delta: isize) ->
         )));
     }
 
+    if web_only {
+        entries[next_index as usize]["url"]
+            .as_str()
+            .and_then(web_page_url)
+            .ok_or_else(web_page_required)?;
+    }
     let entry_id = entries[next_index as usize]
         .get("id")
         .and_then(Value::as_i64)
@@ -810,6 +957,98 @@ pub async fn shutdown_managed_if_headless(browser_dir: &std::path::Path) -> Brow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn web_only_requires_exact_web_tabs_and_detaches_only_its_own_session() {
+        use tokio::sync::mpsc;
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(8);
+        let (in_tx, in_rx) = mpsc::channel::<String>(8);
+        let client = CdpClient::from_channels("extension://fixture".into(), out_tx, in_rx);
+        let manager = BrowserManager::from_shared_client(
+            BrowserConfig::from_browser_dir("unused"),
+            client.clone(),
+        )
+        .web_only();
+        let peer = tokio::spawn(async move {
+            let mut selected = false;
+            let mut detached = false;
+            while let Some(raw) = out_rx.recv().await {
+                let req: Value = serde_json::from_str(&raw).unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "Target.getTargets" => json!({"targetInfos":[
+                        {"type":"page","targetId":"other","url":"about:blank"},
+                        {"type":"page","targetId":"blocked","url":"file:///private"},
+                        {"type":"page","targetId":"settings","url":"chrome://settings"},
+                        {"type":"page","targetId":"tab-web","url": if selected {
+                            "data:text/html,changed"
+                        } else {
+                            "https://username:pw@example.org/page?code=private#frag"
+                        }}
+                    ]}),
+                    "Target.attachToTarget" => {
+                        assert_eq!(req["params"]["targetId"], "tab-web");
+                        assert!(!selected);
+                        json!({"sessionId":"session-web"})
+                    }
+                    "Target.activateTarget" => {
+                        assert_eq!(req["params"]["targetId"], "tab-web");
+                        selected = true;
+                        json!({})
+                    }
+                    "Target.detachFromTarget" => {
+                        assert_eq!(req["params"]["sessionId"], "session-web");
+                        assert!(!detached);
+                        detached = true;
+                        json!({})
+                    }
+                    "Runtime.evaluate" => json!({"result":{"type":"object","value":{
+                        "url":"https://example.org/page?code=private#frag","title":"Page"
+                    }}}),
+                    "Page.enable" | "Runtime.enable" | "Log.enable" => json!({}),
+                    method => panic!("Unexpected browser action {method}"),
+                };
+                in_tx
+                    .send(json!({"id":req["id"],"result":result}).to_string())
+                    .await
+                    .unwrap();
+            }
+            assert!(selected && detached);
+        });
+        let tabs = manager.list_tabs().await.unwrap();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[1].url, "https://example.org/page");
+        for id in ["", "0", "tab-", "blocked", "settings", " tab-web"] {
+            assert!(manager.tab_select_exact(id).await.is_err());
+        }
+        assert!(manager.tab_new(Some("file:///private")).await.is_err());
+        assert!(manager.tab_close(None).await.is_err());
+        let selected = manager.tab_select_exact("tab-web").await.unwrap();
+        assert_eq!(selected.url, "https://example.org/page");
+        // The target changed to a non-web document. It must not redirect
+        // this action to the other surviving tab, even without a pinned ID.
+        assert!(matches!(
+            manager.snapshot(None).await,
+            Err(BrowserError::TabNotFound(_))
+        ));
+        manager.release_session().await;
+        manager.release_session().await;
+        assert!(client.is_alive());
+        client.disconnect();
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn web_only_releases_owned_transport_without_shutting_down_browser() {
+        use tokio::sync::mpsc;
+        let (out_tx, _out_rx) = mpsc::channel::<String>(4);
+        let (_in_tx, in_rx) = mpsc::channel::<String>(4);
+        let client = CdpClient::from_channels("fixture".into(), out_tx, in_rx);
+        let manager = BrowserManager::new(BrowserConfig::from_browser_dir("unused")).web_only();
+        manager.inner.state.lock().await.client = Some(client.clone());
+        manager.release_session().await;
+        assert!(!client.is_alive());
+        assert!(manager.inner.state.lock().await.client.is_none());
+    }
 
     #[test]
     fn a_missing_selected_target_never_falls_back_to_a_prefix_or_index() {
@@ -883,11 +1122,8 @@ mod tests {
 
         let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
         let (in_tx, in_rx) = mpsc::channel::<String>(32);
-        let client = CdpClient::from_channels(
-            "extension://com.ollie.browser_bridge".into(),
-            out_tx,
-            in_rx,
-        );
+        let client =
+            CdpClient::from_channels("extension://com.ollie.browser_bridge".into(), out_tx, in_rx);
 
         let peer = tokio::spawn(async move {
             let mut tabs = vec![json!({

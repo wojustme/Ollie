@@ -37,6 +37,7 @@ import type { ThreadRecord } from "../ipc/types";
 import { AgentIcon } from "../components/AgentBadge";
 import { CopyThreadId } from "../components/ConversationIds";
 import { pendingByThread, threadStatus } from "../tasks/threadStatus";
+import { useAgentReadiness } from "./useAgentReadiness";
 
 const sidebarWidth = (width: number) => Math.max(220, Math.min(420, Math.round(width)));
 const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
@@ -87,11 +88,7 @@ export const Sidebar: React.FC = () => {
   const isPreviewMode = useStoreSelector((s) => s.isPreviewMode);
   const activeTab = useStoreSelector((s) => s.activeTab);
   const settingsSection = useStoreSelector((s) => s.settingsSection);
-  const doctorItems = useStoreSelector((s) => s.doctorItems);
-  const readyAgentsCount = useMemo(
-    () => doctorItems.filter((d) => d.installed).length,
-    [doctorItems]
-  );
+  const agentReadiness = useAgentReadiness();
   const totalPendingGates = pendingApprovals.length + pendingQuestions.length;
 
   const width = sidebarWidth(savedWidth || 272);
@@ -756,14 +753,14 @@ export const Sidebar: React.FC = () => {
               <Bot size={14} />
               <span>{t("agentsManageTitle")}</span>
             </span>
-            {doctorItems.length > 0 && (
+            {agentReadiness && (
               <span
                 className={`badge ${
-                  readyAgentsCount === 0 ? "badge-danger" : "badge-ok"
+                  agentReadiness.ready === 0 ? "badge-danger" : "badge-ok"
                 }`}
                 style={{ fontSize: 10.5, padding: "1px 6px" }}
               >
-                {readyAgentsCount}/{doctorItems.length}
+                {agentReadiness.ready}/{agentReadiness.total}
               </span>
             )}
           </button>

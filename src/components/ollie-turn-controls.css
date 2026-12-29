@@ -1,0 +1,86 @@
+.conversation-column.ollie-turn-controls {
+  container-type: inline-size;
+  flex: none;
+  gap: 4px;
+  padding: 4px 0 0;
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+
+.ollie-turn-actions,
+.ollie-turn-progress,
+.ollie-turn-actions button,
+.ollie-instruction-footer,
+.ollie-instruction label {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.ollie-turn-actions,
+.ollie-instruction-footer,
+.ollie-instruction label { flex-wrap: wrap; }
+.ollie-turn-progress {
+  flex: 1 1 120px;
+  min-width: 0;
+  padding-inline-start: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.ollie-turn-progress progress { width: 58px; height: 6px; accent-color: var(--accent); }
+.ollie-turn-progress span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ollie-turn-actions button {
+  background: transparent;
+  color: var(--ink-secondary);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  padding: 4px 7px;
+}
+.ollie-turn-actions button:hover:enabled { color: var(--accent); background: var(--bg-hover); }
+.ollie-turn-actions button.is-resume {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.ollie-turn-hint,
+.ollie-instruction-footer .is-warn { color: var(--status-warn); }
+.ollie-turn-hint { padding-inline: 6px; }
+.ollie-instruction {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  padding: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  max-height: 30vh;
+  overflow: auto;
+}
+.ollie-instruction textarea {
+  flex-basis: 100%;
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  max-height: 18vh;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  padding: 7px;
+  color: var(--ink-primary);
+  background: var(--bg-canvas);
+}
+.ollie-instruction textarea:focus { outline: 1px solid var(--accent); }
+.ollie-instruction-footer > span { flex: 1 1 100px; }
+@container (max-width: 410px) {
+  .ollie-turn-progress { flex-basis: 100%; }
+  .ollie-turn-actions { gap: 3px; }
+  .ollie-turn-actions button { padding-inline: 4px; gap: 4px; }
+  .ollie-instruction-footer > span { flex-basis: 100%; }
+}

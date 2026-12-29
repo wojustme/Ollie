@@ -5,8 +5,7 @@ import type { ChatgptStatus } from "./chatgpt.ts";
 export type LlmProtocol =
   | "openai-completions"
   | "openai-responses"
-  | "anthropic-messages"
-  | "google-generative-ai";
+  | "anthropic-messages";
 
 export const deepseekFormats: Partial<Record<LlmProtocol, { name: string; url: string }>> = {
   "openai-completions": { name: "OpenAI", url: "https://api.deepseek.com" },
@@ -33,11 +32,22 @@ export interface LlmProvider {
   models: LlmModel[];
 }
 
+export const searchProviders = {
+  brave: { label: "Brave Search API", url: "https://api.search.brave.com/res/v1/web/search" },
+  tavily: { label: "Tavily", url: "https://api.tavily.com/search" },
+} as const;
+export type SearchProvider = keyof typeof searchProviders;
+
 export interface LlmConfig {
   providers: LlmProvider[];
   primary: string;
   reasoningEffort: string | null;
   chatgpt?: ChatgptStatus;
+  searchFallback?: { provider: SearchProvider; version: string } | null;
+}
+
+export function supportedProvider(provider: LlmProvider): boolean {
+  return provider.id === "deepseek" || provider.id === "chatgpt";
 }
 
 export function providerLabel(provider: LlmProvider, zh = false): string {
@@ -48,22 +58,14 @@ export function providerLabel(provider: LlmProvider, zh = false): string {
 
 export function modelProviderLabel(provider: LlmProvider, model: LlmModel, zh = false): string {
   // "DeepSeek Flash" identifies the official preset on its own. Keep the
-  // provider visible on renamed models and on all third-party gateways.
+  // provider visible on renamed models.
   if (provider.id === "deepseek" && model.name.startsWith("DeepSeek ")) return "";
   return providerLabel(provider, zh);
 }
 
-export function supportedEfforts(protocol: LlmProtocol, providerId?: string): string[] {
+export function supportedEfforts(protocol: LlmProtocol, providerId: string): string[] {
   if (providerId === "deepseek") return deepseekFormats[protocol] ? ["none", "low", "high", "max"] : [];
-  switch (protocol) {
-    case "openai-completions":
-    case "openai-responses":
-    case "anthropic-messages":
-    case "google-generative-ai":
-      return ["low", "medium", "high"];
-    default:
-      return [];
-  }
+  return providerId === "chatgpt" && protocol === "openai-responses" ? ["low", "medium", "high"] : [];
 }
 
 export function availableEfforts(provider: LlmProvider, model: LlmModel): string[] {
@@ -79,6 +81,12 @@ export function modelKey(provider: LlmProvider, model: LlmModel): string {
 export async function getLlmConfig(): Promise<LlmConfig> {
   if (!isTauriRuntime()) return (await import("./llmPreview.ts")).getLlmConfig();
   return invoke("get_llm_config");
+}
+
+export async function setSearchFallback(provider: SearchProvider | null, apiKey: string | null): Promise<LlmConfig> {
+  if (!isTauriRuntime()) throw new Error("Search credentials require the desktop app.");
+  if (provider === null ? apiKey !== null : !apiKey?.trim()) throw new Error("Enter a new API key.");
+  return invoke("set_search_fallback", { provider, apiKey });
 }
 
 export async function listLlmModels(provider: LlmProvider, apiKey: string | null = null): Promise<LlmModel[]> {
@@ -99,11 +107,6 @@ export async function saveLlmProvider(provider: LlmProvider, apiKey: string | nu
 export async function disconnectLlmProvider(providerId: string): Promise<LlmConfig> {
   if (!isTauriRuntime()) return (await import("./llmPreview.ts")).disconnectLlmProvider(providerId);
   return invoke("disconnect_llm_provider", { providerId });
-}
-
-export async function deleteLlmProvider(providerId: string): Promise<LlmConfig> {
-  if (!isTauriRuntime()) return (await import("./llmPreview.ts")).deleteLlmProvider(providerId);
-  return invoke("delete_llm_provider", { providerId });
 }
 
 export async function setLlmDefaults(primary: string, reasoningEffort: string | null = null): Promise<LlmConfig> {

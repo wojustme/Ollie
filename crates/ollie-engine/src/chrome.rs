@@ -198,7 +198,73 @@ impl ActiveChrome {
     }
 }
 
+// Bind the approved transport and initial tab for one in-process turn.
+// Never silently retarget a pending action to a reconnected browser.
+pub(crate) struct BrowserBinding {
+    client: Option<Arc<CdpClient>>,
+    selected: Option<String>,
+}
+
+impl BrowserBinding {
+    pub(crate) fn current(&self, session: &ChromeSession) -> bool {
+        match (session, &self.client) {
+            (ChromeSession::Disconnected, None) => true,
+            (ChromeSession::Connected(active), Some(client)) => {
+                Arc::ptr_eq(client, &active.client)
+                    && client.is_alive()
+                    && self.selected == active.selected
+            }
+            _ => false,
+        }
+    }
+}
+
 impl ChromeSession {
+    pub(crate) fn builtin_browser(
+        &self,
+        paths: &OlliePaths,
+        settings: &ollie_core::BrowserUseSettings,
+    ) -> Option<(BrowserBinding, ollie_browser::BrowserManager, String)> {
+        use ollie_browser::BrowserManager;
+        match self {
+            Self::Disconnected => {
+                let config = crate::mcp::browser_config_from_settings(paths, settings);
+                let target = if config.cdp_endpoint.is_some() {
+                    "Configured CDP browser"
+                } else {
+                    "Ollie Browser"
+                };
+                Some((
+                    BrowserBinding {
+                        client: None,
+                        selected: None,
+                    },
+                    BrowserManager::new(config),
+                    target.into(),
+                ))
+            }
+            Self::Connected(active) if active.client.is_alive() => {
+                let mut config = BrowserConfig::from_browser_dir(paths.browser_dir());
+                config.preferred_target_id = active.selected.clone();
+                config.auto_create_tab =
+                    active.source == ChromeConnectionSource::Extension && active.selected.is_none();
+                if active.selected.is_none() && !config.auto_create_tab {
+                    return None;
+                }
+                let binding = BrowserBinding {
+                    client: Some(Arc::clone(&active.client)),
+                    selected: active.selected.clone(),
+                };
+                Some((
+                    binding,
+                    BrowserManager::from_shared_client(config, active.client.as_ref().clone()),
+                    "Chrome".into(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn set_indicator_locale(&self, locale: &str) {
         if let Self::Connected(active) = self {
             active.client.set_indicator_locale(locale);

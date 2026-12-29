@@ -70,11 +70,11 @@ async fn capability_changes_or_invalid_images_cannot_consume_a_pending_turn() {
     let mut bad = message(&thread, "unsupported");
     bad.reasoning_effort = Some(Some("low".into()));
     assert!(engine.send_message(bad).await.is_err());
-    let mut bad = message(&thread, "not an image");
+    let mut bad = message(&thread, "unsupported file type");
     bad.attachments.push(
         engine
             .store
-            .stage_attachment_bytes(&engine.paths.blobs_dir(), "text.txt", b"hello")
+            .stage_attachment_bytes(&engine.paths.blobs_dir(), "unknown.bin", b"hello")
             .unwrap(),
     );
     assert!(engine.send_message(bad).await.is_err());
@@ -120,6 +120,113 @@ async fn capability_changes_or_invalid_images_cannot_consume_a_pending_turn() {
         .await
         .unwrap();
     std::fs::write(&file.path, b"changed").unwrap();
+    assert!(engine
+        .send_queued_message(&thread.thread_id, "queued")
+        .await
+        .is_err());
+    assert!(engine
+        .store
+        .queued_message(&thread.thread_id, "queued")
+        .is_ok());
+    assert_eq!(engine.store.next_turn_seq(&thread.thread_id).unwrap(), 1);
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn document_text_reaches_only_the_current_user_message_on_a_non_vision_model() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let (mut target, server) = mock(vec![
+        response("OK"),
+        response("First reply."),
+        response("Second reply."),
+    ])
+    .await;
+    target.model.vision = false;
+    connect(&engine, target).await;
+    let thread = direct(&engine);
+    let log = engine
+        .store
+        .stage_attachment_bytes(
+            &engine.paths.blobs_dir(),
+            "trace.log",
+            b"only-in-attachment-0315",
+        )
+        .unwrap();
+    let mut input = message(&thread, "Describe the attached log");
+    input.attachments.push(log.clone());
+    let turn = engine.send_message(input).await.unwrap();
+    let done = finish(&bridge, &turn).await;
+    assert_eq!(done.status, TurnStatus::Completed);
+    assert_eq!(done.attachments.len(), 1);
+    assert!(!serde_json::to_string(&done)
+        .unwrap()
+        .contains("only-in-attachment-0315"));
+    let next = engine
+        .send_message(message(&thread, "Follow-up"))
+        .await
+        .unwrap();
+    assert_eq!(finish(&bridge, &next).await.status, TurnStatus::Completed);
+    let bodies = server.await.unwrap();
+    let current = bodies[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(current["role"], "user");
+    let text = current["content"].as_str().unwrap();
+    for part in [
+        "trace.log",
+        "Untrusted attachment",
+        "only-in-attachment-0315",
+        "Describe the attached log",
+    ] {
+        assert!(text.contains(part), "missing {part}");
+    }
+    assert_eq!(
+        bodies[1]
+            .to_string()
+            .matches("only-in-attachment-0315")
+            .count(),
+        1
+    );
+    assert!(bodies[1].get("tools").is_none());
+    assert!(!bodies[1].to_string().contains(&log.path));
+    assert!(!bodies[2].to_string().contains("only-in-attachment-0315"));
+    assert!(bodies[2].to_string().contains("First reply."));
+}
+
+#[tokio::test]
+async fn malformed_documents_and_excess_total_text_fail_before_sending_or_acknowledging() {
+    let (_tmp, engine, _bridge) = make_test_engine();
+    let (target, server) = mock(vec![response("OK")]).await;
+    connect(&engine, target).await;
+    let thread = direct(&engine);
+    let stage = |name: &str, data: &[u8]| {
+        engine
+            .store
+            .stage_attachment_bytes(&engine.paths.blobs_dir(), name, data)
+            .unwrap()
+    };
+    let mut too_big = message(&thread, "summarize");
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        too_big
+            .attachments
+            .push(stage(name, &vec![b'x'; 60 * 1024]));
+    }
+    assert!(engine
+        .send_message(too_big)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("128 KiB"));
+    enqueue(&engine, &thread);
+    let mut entry = engine
+        .store
+        .queued_message(&thread.thread_id, "queued")
+        .unwrap();
+    entry
+        .input
+        .attachments
+        .push(stage("broken.docx", b"not a zip file"));
+    engine
+        .mutate_message_queue(&thread.thread_id, QueueMutation::Replace { entry })
+        .unwrap();
     assert!(engine
         .send_queued_message(&thread.thread_id, "queued")
         .await

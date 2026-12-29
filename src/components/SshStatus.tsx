@@ -17,7 +17,7 @@ export function useThreadDestination(threadId: string) {
   const connected = useSshOnline(ssh);
   const path = thread?.worktreePath;
   const ready = !!thread && (!thread.projectId || !!project) && connected && (!ssh || !!path);
-  return { ssh, path, ready, thread };
+  return { ssh, path, ready, thread, project };
 }
 
 export function SshLocation({ ssh, path, branch }: {

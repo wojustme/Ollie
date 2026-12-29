@@ -132,7 +132,7 @@ mod local {
 
     // Keep every directory handle open without FILE_SHARE_DELETE until the
     // operation finishes, and reject junctions as well as ordinary symlinks.
-    fn pin(root: &Path, path: &str, directory: bool) -> io::Result<Vec<File>> {
+    pub(super) fn pin(root: &Path, path: &str, directory: bool) -> io::Result<Vec<File>> {
         check_path(path, directory)?;
         let mut current = root.to_path_buf();
         let mut handles = Vec::new();
@@ -195,6 +195,38 @@ mod local {
         }
         Ok(())
     }
+}
+
+/// Keep this guard alive until the operation completes. On Unix perform
+/// operations relative to the descriptor. Windows pins the directory chain
+/// against renames and junctions while callers use the checked path.
+pub struct PinnedDirectory {
+    #[cfg(unix)]
+    dir: File,
+    #[cfg(windows)]
+    chain: Vec<File>,
+}
+
+impl PinnedDirectory {
+    pub fn handle(&self) -> &File {
+        #[cfg(unix)]
+        return &self.dir;
+        #[cfg(windows)]
+        return self.chain.last().expect("pin always includes the root");
+    }
+}
+
+pub fn pin_directory(root: &Path, path: &str) -> io::Result<PinnedDirectory> {
+    let guard = PinnedDirectory {
+        #[cfg(unix)]
+        dir: local::open_path(root, path, true)?,
+        #[cfg(windows)]
+        chain: local::pin(root, path, true)?,
+    };
+    if !guard.handle().metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    Ok(guard)
 }
 
 pub fn list(root: &Path, path: &str, query: &str) -> io::Result<Listing> {

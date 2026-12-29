@@ -24,6 +24,34 @@ pub(super) enum TurnRole {
     },
 }
 
+// Do not infer execution consent from a saved thread mode, CLI session,
+// or earlier read-only queue entry. A grant pins a model and a permission tier.
+fn action_grant(input: &SendMessageInput) -> OllieResult<bool> {
+    let project = input.project_read_version == Some(3);
+    if !project && input.tool_grants.is_empty() && input.ollie_skill.is_none() {
+        return Ok(false);
+    }
+    if (project && !input.allow_project_read)
+        || input
+            .tool_grants
+            .iter()
+            .enumerate()
+            .any(|(index, grant)| input.tool_grants[..index].contains(grant))
+        || input.agent_id.as_deref() != Some(ollie_core::OLLIE_AGENT_ID)
+        || input
+            .model_id
+            .as_ref()
+            .and_then(Option::as_deref)
+            .is_none_or(|id| id.trim().is_empty())
+        || input.execution_mode.is_none()
+    {
+        return Err(OllieError::PermissionDenied(
+            "Confirm the project, model and execution permissions for this message.".into(),
+        ));
+    }
+    Ok(project)
+}
+
 fn preference(
     patch: Option<Option<String>>,
     prior: &Option<String>,
@@ -36,6 +64,21 @@ fn preference(
 }
 
 impl OllieEngine {
+    fn check_builtin_enabled(&self) -> OllieResult<()> {
+        if self
+            .store
+            .get_settings()?
+            .agent_overrides
+            .get(ollie_core::OLLIE_AGENT_ID)
+            .is_some_and(|config| !config.enabled)
+        {
+            return Err(OllieError::InvalidInput(
+                "Ollie Agent 已停用。 / Ollie Agent is disabled.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn list_pending_messages(&self, thread_id: Option<&str>) -> OllieResult<Vec<QueueEntry>> {
         self.store.list_pending_messages(thread_id)
     }
@@ -43,7 +86,9 @@ impl OllieEngine {
     pub fn mutate_message_queue(&self, thread_id: &str, change: QueueMutation) -> OllieResult<()> {
         if let QueueMutation::Add { entry, .. } | QueueMutation::Replace { entry } = &change {
             let input = &entry.input;
+            action_grant(input)?;
             if self.is_llm_agent(input.agent_id.as_deref().unwrap_or_default())? {
+                self.check_builtin_enabled()?;
                 let key = input
                     .model_id
                     .as_ref()
@@ -142,7 +187,16 @@ impl OllieEngine {
             .unwrap_or_else(|| thread.active_agent_id.clone());
 
         let in_process = self.is_llm_agent(&agent_id)?;
+        let actions = action_grant(&input)?;
+        if in_process {
+            self.check_builtin_enabled()?;
+        }
         let ssh = project.as_ref().and_then(|p| p.ssh.as_ref());
+        if (!input.tool_grants.is_empty() || input.ollie_skill.is_some()) && !in_process {
+            return Err(OllieError::PermissionDenied(
+                "External grants require the built-in Ollie Agent.".into(),
+            ));
+        }
         if input.allow_project_read && (!in_process || project.is_none() || ssh.is_some()) {
             return Err(OllieError::PermissionDenied(
                 "File access requires Ollie in a local project.".into(),
@@ -194,6 +248,11 @@ impl OllieEngine {
 
         // Resolve and authorize before creating a turn, replacing history or consuming
         // the outbox. An expired explicit key must never fall through to the default.
+        let execution_mode = input
+            .execution_mode
+            .unwrap_or(thread.execution_mode)
+            .clamp_to_ceiling(project.as_ref().and_then(|p| p.max_execution_mode));
+
         let llm = if in_process {
             if inference_speed.is_some() {
                 return Err(OllieError::InvalidInput(
@@ -239,13 +298,28 @@ impl OllieEngine {
                     .prepare_input(reasoning_effort.as_deref(), &input.attachments)
                     .await?;
                 target.extended_read =
-                    input.allow_project_read && input.project_read_version == Some(2);
+                    input.allow_project_read && (input.project_read_version == Some(2) || actions);
+                target.allow_actions = actions && execution_mode != AgentExecutionMode::Plan;
+                if !input.tool_grants.is_empty() {
+                    target.external = Some(Box::new(llm::runner::External::prepare(
+                        self,
+                        &thread.thread_id,
+                        &input.tool_grants,
+                        execution_mode,
+                        &target.model,
+                    )?));
+                }
+                target.plan_for(&input.prompt);
                 // Prepare exactly the body we will send. A deterministic input
                 // failure must not create a workspace, replace history, or
                 // acknowledge an outbox item.
                 let store = Arc::clone(&self.store);
                 let id = input.thread_id.clone();
-                let prompt = input.prompt.clone();
+                let prompt = self.ollie_context_prompt(
+                    thread.project_id.as_deref(),
+                    input.ollie_skill.as_ref(),
+                    &input.prompt,
+                )?;
                 let instructions = project.as_ref().and_then(|p| p.system_prompt.clone());
                 let effort = reasoning_effort.clone();
                 let before = input.edit_from_seq;
@@ -270,11 +344,6 @@ impl OllieEngine {
         } else {
             None
         };
-
-        let execution_mode = input
-            .execution_mode
-            .unwrap_or(thread.execution_mode)
-            .clamp_to_ceiling(project.as_ref().and_then(|p| p.max_execution_mode));
 
         lease.check()?;
         let turn_id = new_id("turn");
@@ -562,6 +631,9 @@ impl OllieEngine {
             }
         }
 
+        if let Some(prepared) = &llm {
+            self.llm.controls.lock().insert(persisted_turn.turn_id.clone(), prepared.control());
+        }
         self.announce_turn(&persisted_turn, updated_thread);
 
         // Spawn asynchronous turn runner task.
@@ -663,19 +735,33 @@ impl OllieEngine {
         };
         let is_review = binding.is_none();
         let builtin = llm.is_some();
-        let computer_turn_guard = if remote.is_none() && !is_review && llm.is_none() {
-            self.computer.restore_thread_scope(&self.store, &thread_id);
-            Some(self.computer.register_active_turn(
-                &thread_id,
-                &turn_id,
-                &request.workspace_root,
-                lease.cancel.clone(),
-            ))
-        } else {
-            None
-        };
+        let desktop_authorized = llm
+            .as_ref()
+            .and_then(|task| task.target.external.as_deref())
+            .is_some_and(llm::runner::External::uses_computer);
+        let computer_turn_guard =
+            if remote.is_none() && !is_review && (!builtin || desktop_authorized) {
+                self.computer.restore_thread_scope(&self.store, &thread_id);
+                Some(self.computer.register_turn(
+                    &thread_id,
+                    &turn_id,
+                    &request.workspace_root,
+                    lease.cancel.clone(),
+                    builtin,
+                ))
+            } else {
+                None
+            };
         let (permission_gate, question_gate): (Arc<dyn PermissionGate>, Arc<dyn QuestionGate>) =
-            if is_review || llm.is_some() {
+            if builtin {
+                (
+                    Arc::new(EnginePermissionGate::builtin(
+                        Arc::clone(self),
+                        request.execution_mode,
+                    )),
+                    Arc::new(CancelQuestionGate),
+                )
+            } else if is_review {
                 (
                     Arc::new(FailClosedPermissionGate),
                     Arc::new(CancelQuestionGate),
@@ -699,6 +785,7 @@ impl OllieEngine {
                 return Ok(llm::runner::run_prepared(
                     *target,
                     &request,
+                    permission_gate.as_ref(),
                     event_tx,
                     lease.cancel.clone(),
                 )
@@ -770,6 +857,9 @@ impl OllieEngine {
             result
         };
         let (result, ()) = tokio::join!(drive, self.forward_events(&thread_id, &turn_id, event_rx));
+        if builtin {
+            self.llm.controls.lock().remove(&turn_id);
+        }
         // Release any active Computer-Use turn lease and hide the HUD as soon as the agent finishes.
         drop(computer_turn_guard);
         let selected_account = request.account;
@@ -1001,6 +1091,10 @@ impl OllieEngine {
         self.steer_inner(thread_id, note, None).await
     }
 
+    pub async fn steer_active_turn(&self, thread_id: &str, turn_id: &str, note: String) -> OllieResult<()> {
+        self.steer_inner(thread_id, note, Some(turn_id)).await
+    }
+
     pub async fn steer_queued(&self, thread_id: &str, id: &str, turn_id: &str) -> OllieResult<()> {
         if self.queue_receipt(thread_id, id)?.is_some() {
             return Ok(());
@@ -1013,7 +1107,7 @@ impl OllieEngine {
         }
         if self.is_llm_agent(&turn.agent_id)? {
             return Err(OllieError::InvalidInput(
-                "Ollie only accepts follow-up messages after the current turn.".into(),
+                "Use a plain-text instruction to steer Ollie. Queued messages run separately.".into(),
             ));
         }
         let entry = self.store.begin_queued_steer(&turn, id)?;
@@ -1047,9 +1141,10 @@ impl OllieEngine {
         }
         let turn = self.store.get_turn(&turn_id)?;
         if self.is_llm_agent(&turn.agent_id)? {
-            return Err(OllieError::InvalidInput(
-                "Ollie only accepts follow-up messages after the current turn.".into(),
-            ));
+            if expected.is_none() {
+                return Err(OllieError::InvalidInput("Missing active turn ID.".into()));
+            }
+            return self.steer_ollie(thread_id, &turn_id, trimmed);
         }
         if turn.review_of_seq.is_some() {
             return Err(OllieError::PermissionDenied(

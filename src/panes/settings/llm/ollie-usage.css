@@ -1,0 +1,20 @@
+.ollie-usage-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.ollie-usage-actions select, .ollie-price-fields input {
+  border: 1px solid var(--border-default); border-radius: 6px; color: inherit;
+  font-size: 12px; padding: 5px 7px; background: var(--bg-elevated);
+}
+.ollie-usage-totals, .ollie-price-fields {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(116px, 100%), 1fr)); gap: 8px;
+  margin: 16px 0 8px;
+}
+.ollie-usage-totals div { border: 1px solid var(--border-subtle); border-radius: 8px; padding: 10px 12px; }
+.ollie-usage-totals dt, .ollie-price-fields label, .ollie-rates span { font-size: 12px; color: var(--ink-muted); }
+.ollie-usage-totals dd { font-size: 16px; margin: 5px 0 0; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.ollie-usage-model { padding: 14px 0 0; margin-top: 14px; border-top: 1px solid var(--border-subtle); }
+.ollie-usage-model h4 { overflow-wrap: anywhere; }
+.ollie-usage-model p { font-variant-numeric: tabular-nums; }
+.ollie-rates { margin-top: 8px; }
+.ollie-rates summary { color: var(--accent); cursor: pointer; font-size: 12px; }
+.ollie-price-fields { margin: 8px 0; }
+.ollie-price-fields label { display: grid; gap: 4px; }
+.ollie-price-fields input { min-width: 0; width: 100%; }

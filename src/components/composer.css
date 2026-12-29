@@ -82,7 +82,7 @@
   white-space: nowrap;
   overflow: hidden;
 }
-.ollie-model-warning, .ollie-project-read {
+.ollie-model-warning, .ollie-access-row {
   display: flex;
   flex: none;
   flex-wrap: wrap;
@@ -90,16 +90,142 @@
   gap: 4px 8px;
   padding-inline: 7px;
 }
-.ollie-project-read {
+.ollie-project-access {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+}
+.ollie-access-row {
   font-size: 12px;
   color: var(--ink-secondary);
-  cursor: pointer;
 }
-.ollie-project-read input {
-  margin: 0;
-  accent-color: var(--accent);
+.ollie-access-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--bg-muted);
 }
-.ollie-project-read .field-hint { overflow-wrap: anywhere; }
+.ollie-access-choices button {
+  border: 1px solid transparent;
+  padding: 3px 9px;
+  border-radius: 6px;
+  color: var(--ink-secondary);
+  background: transparent;
+  font-size: inherit;
+}
+.ollie-access-choices button:hover:enabled { color: var(--accent); }
+.ollie-access-choices button[aria-pressed=true] {
+  border-color: var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+.ollie-access-info {
+  padding-inline: 7px;
+  max-height: 13vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.ollie-project-access[data-executing=true] :is(.ollie-access-mode, .ollie-access-info) {
+  color: var(--status-warn);
+}
+
+/* Optional model tools stay separate from project file access. */
+.ollie-tools-trigger, .ollie-tool-selection button, .ollie-tools-settings {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.ollie-tools-trigger:is(:hover, [aria-expanded="true"]),
+.ollie-tools-settings:hover, .ollie-tools-option:hover:enabled { background: var(--bg-hover); }
+.ollie-tools-trigger.has-tools, .ollie-tool-selection button {
+  border-color: var(--accent-border);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.ollie-tool-selection { gap: 5px; }
+.ollie-tool-selection button { padding-block: 2px; border-radius: 12px; }
+.ollie-tool-selection button:hover:enabled { border-color: var(--accent); }
+.ollie-tool-selection > span, .ollie-tool-edit {
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
+}
+.composer-anchor:has(.ollie-tools-trigger) { position: static; }
+.composer-popover.ollie-tools-panel {
+  width: min(342px, 100cqw);
+  max-height: min(460px, calc(100vh - 115px));
+  gap: 2px;
+  padding: 7px;
+}
+.ollie-tools-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-left: 10px;
+  font-size: 13px;
+}
+.ollie-tools-panel > p {
+  margin: 0 10px 5px;
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
+  white-space: normal;
+}
+.ollie-tools-option {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) 16px;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--ink-secondary);
+  background: transparent;
+  text-align: left;
+  font-size: 13px;
+  white-space: normal;
+  line-height: 1.45;
+}
+.ollie-tools-option span { min-width: 0; }
+.ollie-tools-option strong { color: var(--ink-primary); font-weight: 550; }
+.ollie-tools-option small {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  margin-top: 2px;
+  color: var(--ink-secondary);
+  font-size: var(--text-xs);
+}
+.ollie-tools-option i {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--border-default);
+  border-radius: 5px;
+}
+.ollie-tools-option:disabled { opacity: .65; }
+.ollie-tools-option[aria-pressed="true"] { background: var(--accent-soft); }
+.ollie-tools-option[aria-pressed="true"] :is(strong, svg) { color: var(--accent); }
+.ollie-tools-option[aria-pressed="true"] i { border-color: var(--accent); }
+.ollie-tools-settings { margin-top: 3px; color: var(--accent); padding: 7px 10px; }
 .composer-box .reedit-banner {
   align-items: center;
   padding: 5px 8px;
@@ -1083,6 +1209,7 @@
   .composer-config-trigger > strong { max-width: 104px; }
 }
 @container (max-width: 680px) {
+  .ollie-tools-trigger span, .ollie-tools-trigger > svg:last-child { display: none; }
   .compose-queue-attach-hint { display: none; }
   .composer-toolbar { --tool-gap: 3px; }
   .compose-fold span, .compose-send-main kbd, .compose-send-kbd { display: none; }
@@ -1103,6 +1230,10 @@
   .config-pill-detail { display: none; }
   .composer-toolbar { flex-wrap: wrap; }
   .composer-controls { max-width: 100%; }
+}
+@container (max-width: 760px) {
+  .composer-toolbar:has(.ollie-tools-trigger) { flex-wrap: wrap; }
+  .composer-toolbar:has(.ollie-tools-trigger) .composer-controls { max-width: 100%; }
 }
 @container (max-width: 460px) {
   .compose-queue-attach span { display: none; }
@@ -1442,3 +1573,8 @@
     max-width: 116px;
   }
 }
+
+.ollie-picked-skill button { max-width: 100%; }
+.ollie-picked-skill bdi { overflow: hidden; text-overflow: ellipsis; }
+.ollie-skills-panel .ollie-tools-option strong { overflow-wrap: anywhere; }
+.ollie-tools-trigger small { color: var(--accent); font-weight: 600; }

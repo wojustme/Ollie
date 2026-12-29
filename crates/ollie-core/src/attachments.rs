@@ -87,6 +87,9 @@ pub fn mime_type(name: &str) -> &'static str {
         Some("m4a") => "audio/mp4",
         Some("aac") => "audio/aac",
         Some("pdf") => "application/pdf",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("xls") => "application/vnd.ms-excel",
         Some("json") => "application/json",
         Some("md" | "markdown") => "text/markdown",
         Some("csv") => "text/csv",
@@ -102,6 +105,17 @@ pub fn mime_type(name: &str) -> &'static str {
         Some("zip") => "application/zip",
         _ => "application/octet-stream",
     }
+}
+
+/// Office files staged before the MIME catalog was expanded retain their
+/// original receipts. The staging table still authenticates every field.
+pub fn matches_staged_mime(file: &AttachmentRef) -> bool {
+    mime_type(&file.name) == file.mime_type
+        || (file.mime_type == "application/octet-stream"
+            && matches!(
+                extension(&file.name).as_deref(),
+                Some("docx" | "xlsx" | "xls")
+            ))
 }
 
 pub fn is_text(mime: &str) -> bool {
@@ -173,7 +187,7 @@ pub fn read_blob(file: &AttachmentRef) -> OllieResult<Vec<u8>> {
     let parent = path
         .parent()
         .ok_or_else(|| OllieError::InvalidInput("Invalid attachment path".into()))?;
-    if !fs::symlink_metadata(parent)?.is_dir() || mime_type(&file.name) != file.mime_type {
+    if !fs::symlink_metadata(parent)?.is_dir() || !matches_staged_mime(file) {
         return Err(OllieError::InvalidInput(
             "Invalid staged attachment metadata".into(),
         ));

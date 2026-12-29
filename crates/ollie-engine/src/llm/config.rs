@@ -3,6 +3,7 @@ use super::{runner, Target};
 mod catalog;
 #[path = "chatgpt/mod.rs"]
 mod chatgpt;
+mod search;
 use ollie_core::{deepseek_model, CHATGPT_PROVIDER_ID, DEEPSEEK_PROVIDER_ID};
 #[cfg(test)]
 #[path = "integration_tests.rs"]
@@ -16,7 +17,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use url::{Host, Url};
 use uuid::Uuid;
 
 const STALE: &str =
@@ -32,6 +32,7 @@ struct Verification {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) controls: Mutex<std::collections::HashMap<String, Arc<runner::Control>>>,
     // Serialize credential and database changes. Never hold this guard during HTTP.
     verified: Mutex<Option<Verification>>,
     vault: Vault,
@@ -40,38 +41,6 @@ pub(crate) struct State {
 
 fn invalid(msg: &str) -> OllieError {
     OllieError::InvalidInput(msg.into())
-}
-
-fn validate_url(value: &str) -> OllieResult<()> {
-    let bad = || {
-        invalid("请使用不含凭据、查询参数或锚点的 HTTPS 地址。 / Use HTTPS without credentials, query or fragment.")
-    };
-    if value.len() > 2048
-        || value.contains(['\\', '?', '#'])
-        || value
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
-        return Err(bad());
-    }
-    let authority = value
-        .split_once("://")
-        .and_then(|(_, rest)| rest.split('/').next())
-        .ok_or_else(bad)?;
-    if authority.is_empty() || authority.contains('@') {
-        return Err(bad());
-    }
-    let url = Url::parse(value).map_err(|_| bad())?;
-    let local = match url.host().ok_or_else(bad)? {
-        Host::Domain(name) => name == "localhost",
-        Host::Ipv4(ip) => ip.is_loopback(),
-        Host::Ipv6(ip) => ip.is_loopback(),
-    };
-    let dev_loopback = cfg!(any(debug_assertions, test)) && local && url.scheme() == "http";
-    if url.scheme() != "https" && !dev_loopback {
-        return Err(bad());
-    }
-    Ok(())
 }
 
 fn valid_label(value: &str, max: usize) -> bool {
@@ -92,26 +61,19 @@ fn valid_model_id(protocol: LlmProtocol, id: &str) -> bool {
 }
 
 fn validate(p: &LlmProvider) -> OllieResult<()> {
-    validate_url(&p.url)?;
-    let permitted = match LlmConfig::default()
-        .providers
-        .iter()
-        .find(|preset| preset.id == p.id)
-    {
-        Some(preset) => {
-            let endpoint = match p.id.as_str() {
-                DEEPSEEK_PROVIDER_ID => p.protocol.deepseek_base_url(),
-                "openai" if p.protocol == LlmProtocol::OpenaiCompletions => {
-                    Some(preset.url.as_str())
-                }
-                _ if p.protocol == preset.protocol => Some(preset.url.as_str()),
-                _ => None,
-            };
-            p.name == preset.name && endpoint == Some(p.url.as_str())
-        }
-        None => Uuid::parse_str(&p.id).is_ok(),
-    };
-    if !permitted || !valid_label(&p.name, 60) || p.models.len() > 128 {
+    let permitted = LlmConfig::default().providers.iter().any(|preset| {
+        let endpoint = if p.id == DEEPSEEK_PROVIDER_ID {
+            p.protocol.deepseek_base_url()
+        } else if p.protocol == preset.protocol {
+            Some(preset.url.as_str())
+        } else {
+            None
+        };
+        preset.id == p.id && preset.name == p.name && endpoint == Some(p.url.as_str())
+    });
+    #[cfg(test)]
+    let permitted = permitted || integration_tests::is_mock_deepseek(p);
+    if !permitted || p.models.len() > 128 {
         return Err(invalid("Invalid service provider."));
     }
     let mut ids = HashSet::new();
@@ -142,37 +104,35 @@ fn validate(p: &LlmProvider) -> OllieResult<()> {
     Ok(())
 }
 
-fn existing<'a>(config: &'a LlmConfig, p: &LlmProvider) -> OllieResult<Option<&'a LlmProvider>> {
+fn existing<'a>(config: &'a mut LlmConfig, p: &LlmProvider) -> OllieResult<&'a mut LlmProvider> {
     if p.id == CHATGPT_PROVIDER_ID {
         return Err(invalid(
             "请通过 ChatGPT 登录管理订阅。 / Use Sign in with ChatGPT to manage this connection.",
         ));
     }
     validate(p)?;
-    let old = config.providers.iter().find(|q| q.id == p.id);
-    // A pre-existing custom provider may already use a newly added preset name.
-    if old.is_none_or(|q| q.name != p.name)
-        && config
-            .providers
-            .iter()
-            .any(|q| q.id != p.id && q.name.to_lowercase() == p.name.to_lowercase())
-    {
-        return Err(invalid("Provider name already in use."));
-    }
-    if old.map_or("", |q| q.version.as_str()) != p.version
-        || old.is_some_and(|q| q.connected) != p.connected
-    {
+    let old = config
+        .providers
+        .iter_mut()
+        .find(|q| q.id == p.id)
+        .ok_or_else(|| invalid(STALE))?;
+    if old.version != p.version || old.connected != p.connected {
         return Err(invalid(STALE));
     }
     Ok(old)
 }
 
-fn key_input(key: Option<String>) -> OllieResult<Option<String>> {
-    let Some(key) = key else { return Ok(None) };
-    let key = key.trim();
+fn validate_key(key: &str) -> OllieResult<()> {
     if key.is_empty() || key.len() > 2000 || !key.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(invalid("Invalid API key."));
     }
+    Ok(())
+}
+
+fn key_input(key: Option<String>) -> OllieResult<Option<String>> {
+    let Some(key) = key else { return Ok(None) };
+    let key = key.trim();
+    validate_key(key)?;
     Ok(Some(key.to_owned()))
 }
 
@@ -195,6 +155,16 @@ fn credential_id(p: &LlmProvider) -> String {
     hex::encode(hash.finalize())
 }
 
+trait VaultKey {
+    fn location(&self) -> (&'static str, String);
+}
+
+impl VaultKey for LlmProvider {
+    fn location(&self) -> (&'static str, String) {
+        ("dev.ollie.desktop.llm", credential_id(self))
+    }
+}
+
 #[cfg(not(test))]
 type Vault = SystemVault;
 
@@ -202,11 +172,11 @@ type Vault = SystemVault;
 struct SystemVault;
 
 impl SystemVault {
-    fn entry(p: &LlmProvider) -> OllieResult<keychain::Entry> {
-        keychain::entry("dev.ollie.desktop.llm", &credential_id(p))
-            .map_err(|_| OllieError::Config(KEYCHAIN.into()))
+    fn entry(p: &impl VaultKey) -> OllieResult<keychain::Entry> {
+        let (service, account) = p.location();
+        keychain::entry(service, &account).map_err(|_| OllieError::Config(KEYCHAIN.into()))
     }
-    fn read(&self, p: &LlmProvider) -> OllieResult<String> {
+    fn read(&self, p: &impl VaultKey) -> OllieResult<String> {
         Self::entry(p)?.get_password().map_err(|e| match e {
             keyring::Error::NoEntry => {
                 invalid("未找到密钥，请重新连接。 / API key missing. Reconnect this provider.")
@@ -214,12 +184,12 @@ impl SystemVault {
             _ => OllieError::Config(KEYCHAIN.into()),
         })
     }
-    fn write(&self, p: &LlmProvider, key: &str) -> OllieResult<()> {
+    fn write(&self, p: &impl VaultKey, key: &str) -> OllieResult<()> {
         Self::entry(p)?
             .set_password(key)
             .map_err(|_| OllieError::Config(KEYCHAIN.into()))
     }
-    fn remove(&self, p: &LlmProvider) -> OllieResult<()> {
+    fn remove(&self, p: &impl VaultKey) -> OllieResult<()> {
         match Self::entry(p)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => Err(OllieError::Config(KEYCHAIN.into())),
@@ -231,32 +201,32 @@ impl SystemVault {
 #[cfg(test)]
 #[derive(Default)]
 struct Vault {
-    entries: Mutex<std::collections::HashMap<String, String>>,
+    entries: Mutex<std::collections::HashMap<(&'static str, String), String>>,
     fail_write: std::sync::atomic::AtomicBool,
     fail_remove: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
 impl Vault {
-    fn read(&self, p: &LlmProvider) -> OllieResult<String> {
+    fn read(&self, p: &impl VaultKey) -> OllieResult<String> {
         self.entries
             .lock()
-            .get(&credential_id(p))
+            .get(&p.location())
             .cloned()
             .ok_or_else(|| invalid(KEYCHAIN))
     }
-    fn write(&self, p: &LlmProvider, key: &str) -> OllieResult<()> {
+    fn write(&self, p: &impl VaultKey, key: &str) -> OllieResult<()> {
         if self.fail_write.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(invalid(KEYCHAIN));
         }
-        self.entries.lock().insert(credential_id(p), key.into());
+        self.entries.lock().insert(p.location(), key.into());
         Ok(())
     }
-    fn remove(&self, p: &LlmProvider) -> OllieResult<()> {
+    fn remove(&self, p: &impl VaultKey) -> OllieResult<()> {
         if self.fail_remove.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(invalid(KEYCHAIN));
         }
-        self.entries.lock().remove(&credential_id(p));
+        self.entries.lock().remove(&p.location());
         Ok(())
     }
 }
@@ -270,24 +240,6 @@ fn fingerprint(p: &LlmProvider, key: &str) -> OllieResult<[u8; 32]> {
 
 fn same_connection(saved: &LlmProvider, draft: &LlmProvider) -> bool {
     saved.connected && saved.url == draft.url && saved.protocol == draft.protocol
-}
-
-fn clear_stale_defaults(config: &mut LlmConfig) {
-    match config.resolve(&config.primary) {
-        None => {
-            config.primary.clear();
-            config.reasoning_effort = None;
-        }
-        Some((_, model))
-            if config
-                .reasoning_effort
-                .as_deref()
-                .is_some_and(|level| !model.supports_effort(level)) =>
-        {
-            config.reasoning_effort = None;
-        }
-        _ => {}
-    }
 }
 
 impl OllieEngine {
@@ -310,13 +262,14 @@ impl OllieEngine {
     // Caller holds the configuration lock. Both the probe and model discovery
     // may use a saved key only for the connection originally verified.
     fn draft_key(&self, provider: &LlmProvider, input: Option<String>) -> OllieResult<String> {
-        let config = self.get_llm_config()?;
-        let old = existing(&config, provider)?;
+        let mut config = self.get_llm_config()?;
+        let saved = existing(&mut config, provider)?;
         if let Some(key) = key_input(input)? {
             return Ok(key);
         }
-        let saved = old.filter(|p| same_connection(p, provider))
-            .ok_or_else(|| invalid("请为当前地址和协议输入 API Key。 / Enter an API key for this endpoint and protocol."))?;
+        if !same_connection(saved, provider) {
+            return Err(invalid("请为当前地址和协议输入 API Key。 / Enter an API key for this endpoint and protocol."));
+        }
         self.llm.vault.read(saved)
     }
 
@@ -364,6 +317,10 @@ impl OllieEngine {
                         model,
                         allow_read: false,
                         extended_read: false,
+                        allow_actions: false,
+                        planning: false,
+                        documents: String::new(),
+                        external: None,
                     },
                     fingerprint,
                 ))
@@ -388,10 +345,10 @@ impl OllieEngine {
         self.llm_blocking(move |engine| {
             let mut verified = engine.llm.verified.lock();
             let mut config = engine.get_llm_config()?;
-            let old = existing(&config, &provider)?.cloned();
+            let first = !config.providers.iter().any(|p| p.connected);
+            let saved = existing(&mut config, &provider)?;
             let key = key_input(api_key)?;
-            let reconnect =
-                old.as_ref().is_none_or(|p| !same_connection(p, &provider)) || key.is_some();
+            let reconnect = !same_connection(saved, &provider) || key.is_some();
             if reconnect {
                 let key = key
                     .as_deref()
@@ -409,12 +366,7 @@ impl OllieEngine {
             }
             // Trust storage and verified credentials only, never the client's connected flag.
             provider.connected = true;
-            let first = !config.providers.iter().any(|p| p.connected);
-            if let Some(existing) = config.providers.iter_mut().find(|p| p.id == provider.id) {
-                *existing = provider.clone();
-            } else {
-                config.providers.push(provider.clone());
-            }
+            let previous = std::mem::replace(saved, provider.clone());
             if first {
                 config.primary = provider
                     .models
@@ -423,7 +375,7 @@ impl OllieEngine {
                     .map(|m| provider.model_key(m))
                     .unwrap_or_default();
             }
-            clear_stale_defaults(&mut config);
+            config.clear_stale_defaults();
             if let Err(err) = engine.store.save_llm_config(&config) {
                 if reconnect {
                     let _ = engine.llm.vault.remove(&provider);
@@ -431,30 +383,21 @@ impl OllieEngine {
                 return Err(err);
             }
             *verified = None;
-            if let Some(previous) = old.filter(|p| reconnect && p.connected) {
-                if engine.llm.vault.remove(&previous).is_err() {
-                    tracing::warn!("Could not remove an obsolete LLM credential generation");
-                }
+            if reconnect && previous.connected && engine.llm.vault.remove(&previous).is_err() {
+                tracing::warn!("Could not remove an obsolete LLM credential generation");
             }
             Ok(config)
         })
         .await
     }
 
-    pub async fn remove_llm_connection(
-        self: &Arc<Self>,
-        id: String,
-        delete: bool,
-    ) -> OllieResult<LlmConfig> {
+    pub async fn disconnect_llm_provider(self: &Arc<Self>, id: String) -> OllieResult<LlmConfig> {
         self.llm_blocking(move |engine| {
             let mut verified = engine.llm.verified.lock();
             let original = engine.get_llm_config()?;
             let mut config = original.clone();
             if id == CHATGPT_PROVIDER_ID {
                 return Err(invalid("请通过 ChatGPT 退出登录。 / Use ChatGPT sign out."));
-            }
-            if delete && LlmConfig::default().providers.iter().any(|p| p.id == id) {
-                return Err(invalid("Cannot remove the built-in provider."));
             }
             let p = config
                 .providers
@@ -464,10 +407,7 @@ impl OllieEngine {
             let previous = p.connected.then(|| p.clone());
             p.connected = false;
             p.version.clear();
-            if delete {
-                config.providers.retain(|p| p.id != id);
-            }
-            clear_stale_defaults(&mut config);
+            config.clear_stale_defaults();
             // Never delete the only credential while the persisted connection
             // still depends on it. Callers share the configuration lock.
             engine.store.save_llm_config(&config)?;
@@ -547,6 +487,10 @@ impl OllieEngine {
             model,
             allow_read,
             extended_read: false,
+            allow_actions: false,
+            planning: false,
+            documents: String::new(),
+            external: None,
         })
     }
 }

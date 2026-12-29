@@ -4,64 +4,95 @@ Ollie 是一款面向 macOS 和 Windows 的多智能体编程桌面应用。你�
 
 | 想做什么 | 在哪里配置 | 谁来执行 |
 | --- | --- | --- |
-| 直接连接模型、看图、理解本地项目 | 应用设置 → 模型与服务商 | 内置 **Ollie Agent**，在桌面进程内请求模型，无需安装智能体 CLI |
-| 改代码、跑命令、使用 MCP 或远端开发机 | 本机用「CLI 智能体与账号」，远端用「新建项目 → 远端 SSH」 | **`ollie-agents`** 适配 Codex、Claude Code、Antigravity、DeepSeek Harness 和自定义 CLI |
+| 直接连接模型、分析附件、联网、操作浏览器或电脑、调用 MCP、读写项目和跑命令 | 应用设置 → 模型与服务商、工具与 MCP | 内置 **Ollie Agent**，在桌面进程内请求模型，无需安装智能体 CLI |
+| 改代码、跑命令、使用 MCP 或远端开发机 | 本机用「智能体与账号」，远端用「新建项目 → 远端 SSH」 | **`ollie-agents`** 适配 Codex、Claude Code、Antigravity、DeepSeek Harness 和自定义 CLI |
+
+在「应用设置 → 智能体与账号」里选中已就绪的智能体，点击「设为桌面默认」。点击列表只会查看详情。新建单聊使用桌面默认值，已有会话、含内容的草稿、待发消息和项目指定的智能体保留原选择。要停用当前默认智能体，请先选择其他默认智能体。
 
 [快速开始](#ollie-内置-agent) · [内置架构](#ollie-agent-架构) · [CLI 架构](#ollie-agents-架构) · [跨 Agent 上下文](#跨-agent-上下文) · [本地存储](#本地存储) · [开发与测试](#开发与测试)
 
 ## Ollie 内置 Agent
 
-从 [GitHub Releases](https://github.com/wojustme/Ollie/releases) 下载桌面端。macOS 13.5+ 支持 Apple Silicon 和 Intel，Windows 11 支持 x64。下面以 **DeepSeek Flash** 为例，走一遍从连接服务商到查询代码的过程。
+从 [GitHub Releases](https://github.com/wojustme/Ollie/releases) 下载桌面端。macOS 13.5+ 支持 Apple Silicon 和 Intel，Windows 11 支持 x64。下面以 **DeepSeek Flash** 为例，走一遍从连接服务商到查询、修改代码的过程。
 
-1. 打开「应用设置 → 模型与服务商」，选中 DeepSeek，点击「连接设置」。保留默认的「OpenAI 格式」，填写 DeepSeek API Key，选择 `deepseek-flash` 测试连接。测试会发出固定的短请求，可能产生费用，内容不含会话或项目数据。
+1. 打开「应用设置 → 模型与服务商」，选中 DeepSeek，点击「连接」。保留默认的「OpenAI 格式」，填写 DeepSeek API Key，选择 `deepseek-flash` 测试连接。测试会发出固定的短请求，可能产生费用，内容不含会话或项目数据。
 2. 测试通过后保存。在模型列表中启用 DeepSeek Flash，设为「默认模型」，将「默认推理强度」设为「自动」。可以用「获取模型」导入目录，也可以手动添加模型。更改默认值只影响尚未指定模型的新会话，已有会话和待发消息保留原选择。
-3. 打开本地项目，在「对话配置」中选择「Ollie · 内置」和模型，勾选「允许本轮只读访问项目」。在 Ollie 源码仓库中可以试试下面这个问题。
+3. 打开本地项目，在「对话配置」中选择「Ollie Agent · 内置」和模型，将「本轮项目权限」设为「只读」。在 Ollie 源码仓库中可以试试下面这个问题。
 
    > 待发消息开始执行时，Ollie 如何避免重复创建轮次？请查找 `message_receipts`，给出文件、函数和行号。
 
    对照 [queue.rs 中的 `create_queued_turn`](crates/ollie-storage/src/queue.rs) 可以看到，创建轮次与记录消息回执在同一事务中完成。追问时若还要查文件，需再次授权。
 
+4. 需要修改代码时，选择「请求批准」和「本轮项目权限 → 编辑与终端」。例如让 Ollie 为刚才的函数补一条回归测试并运行它。如果想逐项检查，可以在看完补丁后点击「允许本次」，再核对命令和工作目录。若最后一轮有完整的 Git 快照，可选择「撤销本轮文件更改」预览恢复范围，保留对话。
+
+**终端命令以你的本机权限运行，没有沙箱隔离**，可以访问项目外的文件和网络。撤销只恢复 Git 快照覆盖的工作区文件，无法撤回命令造成的其他影响。
+
 ### 模型与服务商
 
-内置 Agent 支持四种请求协议。使用兼容网关时，点击「添加服务商」，选择协议并填写 Base URL、密钥和模型信息。Ollie 会自动追加请求路径。
+内置 Agent 目前仅支持 **DeepSeek** 和 **ChatGPT 套餐**。DeepSeek 的「OpenAI 格式」和「Anthropic 格式」都连接到 DeepSeek 官方服务。
 
 | 服务商或连接方式 | 协议 | Base URL | 追加路径 |
 | --- | --- | --- | --- |
 | DeepSeek · OpenAI 格式 | Chat Completions | `https://api.deepseek.com` | `/chat/completions` |
 | DeepSeek · Anthropic 格式 | Anthropic Messages | `https://api.deepseek.com/anthropic/v1` | `/messages` |
-| OpenAI API Key | OpenAI Responses（默认）或 Chat Completions | `https://api.openai.com/v1` | `/responses` 或 `/chat/completions` |
-| Anthropic | Anthropic Messages | `https://api.anthropic.com/v1` | `/messages` |
-| Google | Google Generative AI | `https://generativelanguage.googleapis.com/v1beta` | `/models/{id}:streamGenerateContent?alt=sse` |
 | ChatGPT 套餐（预览） | OpenAI Responses | 限 OpenAI 官方地址 | `/responses` |
 
 - **DeepSeek** 预置 `deepseek-flash` 和 `deepseek-v4-pro`。两者均可调用项目工具，推理强度可选自动、关闭、低、高、极限。图片输入仅对 Flash 开放。两种协议都使用 DeepSeek API Key，无需安装 DeepSeek Harness。
 - **ChatGPT 套餐** 通过「Continue with ChatGPT」在系统浏览器登录，还需授权使用套餐。可以刷新模型、切换账户和查看用量。达到限额时不会自动改用 API Key。切换或退出账户会中断该账户的请求，历史保留，受影响的会话和待发消息需重新选择模型。
-- **自定义服务商** 在发布版中须使用 HTTPS，开发版还允许本机回环 HTTP。Google 模型 ID 省略 `models/` 前缀。更换密钥、协议或服务地址后需要重新验证。手动添加模型时，请按实际能力设置上下文窗口、工具、图片和推理选项。
 
-四种协议和套餐流程均有本地模拟测试。根据[验证记录](docs/builtin-agent-plan.md)，DeepSeek Flash 的 OpenAI 格式已通过真实 API 测试，DeepSeek 的 Anthropic 格式、ChatGPT 套餐、其他服务商和 Windows 桌面仍待实测。
+升级后，其他服务商和自定义网关的配置与凭据会保留，但暂不可用。如果默认模型来自这些连接，请重新选择默认模型。已有会话和待发消息不会自动切换服务商。
+
+根据[验证记录](docs/builtin-agent-plan.md)，DeepSeek Flash 的 OpenAI 格式已通过对话和只读工具的真实 API 测试。新增项目执行、外部工具和文档附件使用本地样例与模拟服务验证。DeepSeek 的 Anthropic 格式、ChatGPT 套餐和 Windows 桌面仍待实测。
 
 ### 目前能做什么
 
 | 场景 | 内置 Agent 的范围 |
 | --- | --- |
-| 无项目直聊 | 多轮对话、流式回复、停止、待发队列、按模型选择推理强度。只使用对话和显式输入，无项目工具 |
-| 图片输入 | 视觉模型可接收 PNG、JPEG、WebP。每轮最多 8 张，单张最多 8 MiB，总计最多 12 MiB。Anthropic Messages 单张另限 7.5 MB |
-| 本地项目 | 模型支持工具且本条消息已获授权时，可在当前工作树或共享项目目录内使用下面五个只读工具。`@文件` 只插入路径 |
-| 暂未支持 | 写文件、执行任意命令、MCP、浏览器或桌面操控、SSH、运行中追加指令、推理速度覆盖、独立互审和新建 Arena 对比任务 |
+| 无项目直聊 | 多轮对话、流式回复、停止、待发队列、按模型选择推理强度。可以添加附件或选择本轮工具，无项目文件和终端工具 |
+| 附件 | 在本机提取文字型 PDF、Word（DOCX）、Excel（XLSX、XLS）、CSV、日志、文本和代码内容。视觉模型另支持 PNG、JPEG、WebP。每轮最多 8 个附件，单个最多 8 MiB，合计最多 12 MiB。Anthropic 格式单张图片另限 7.5 MB |
+| 本轮工具 | 单聊和本地项目都可选择联网搜索与读取、浏览器、电脑控制、MCP 服务和并行子任务。模型需支持工具调用，规划模式仅开放联网搜索与读取 |
+| 本地项目 | 模型支持工具时，每条消息可选择「关闭」「只读」或「编辑与终端」。规划模式最多只读。`@文件` 只插入路径 |
+| 任务计划与干预 | 查看多步任务清单和进度，在输入框上方暂停、继续、追加指令或调整计划。暂停在下一步前生效 |
+| 记忆与技能 | 在「智能体与账号 → Ollie Agent → 记忆与技能」添加或删除个人偏好与项目记忆，导入本地 `SKILL.md` 后可从输入框选用 |
+| 用量与恢复 | 在「用量统计」查看请求数、Token、耗时、缓存命中和可用的费用与额度信息。遇到中断时可核对续做草稿 |
+| 暂未支持 | SSH、推理速度覆盖、独立互审和新建 Arena 对比任务 |
 
-| 只读工具 | 用法示例 |
+### 在单聊或项目里使用工具
+
+点击输入框的「工具」选择本条消息可用的工具。浏览器、电脑控制和 MCP 服务还需在「应用设置 → 工具与 MCP」中启用。**下一条消息需重新选择工具。**
+
+收到审批卡时，核对目标和参数后选择[审批范围](docs/permissions.md#工具审批范围)。「允许本次」只放行当前调用。「允许本轮」放行这一轮的所有工具调用。「完全访问」从当前调用起自动批准本会话的工具请求，直到你在输入框切换权限。选择「拒绝」会停止内置 Agent 本轮剩余的工具调用。
+
+| 选择 | 可以这样问 |
+| --- | --- |
+| 联网搜索与读取 | 查询新加坡未来七天的天气，列出预报日期和来源链接。也可以给出公开网址，请 Ollie 总结正文 |
+| 浏览器 | 在[已连接的 Chrome](docs/architecture.md#connecting-to-an-existing-chrome-session) 中查看当前标签页，检查是否显示登录提示 |
+| 电脑控制 | 在会话允许的应用或窗口中查找导出按钮 |
+| MCP 服务 | 列出某个已启用的本地 stdio 服务提供的工具，再调用其中一个 |
+| 并行子任务 | 让当前模型从两个角度分别评估一个方案，再汇总结果。每批额外调用模型 2–3 次 |
+
+联网搜索默认使用 DuckDuckGo。需要备用服务时，打开「应用设置 → 工具与 MCP → 内置工具 → 备用搜索」，选择 Brave Search API 或 Tavily，填入 API Key 并保存。**备用搜索默认关闭。** 启用后，遇到人机验证或搜索服务不可用时，Ollie 会将同一搜索词发给所选服务，可能消耗其 API 额度。正常返回零条结果时不会切换。
+
+工具结果、可能含登录信息的页面或截图、附件提取的文字会发给当前模型服务商。扫描件需先做文字识别。每个文档最多提供 64 KiB 的文字和标记，超长内容会注明截断，合计超过 128 KiB 时请分开发送。详见[附件与本轮工具权限](docs/permissions.md#附件与本轮工具)。
+
+### 本地项目工具
+
+| 项目工具 | 用法示例 |
 | --- | --- |
 | `list_files` | 哪些路径包含 `queue`？ |
 | `search_text` | 按字面量搜索 `message_receipts`，区分大小写，列出文件和行号 |
 | `read_file` | 请按行读取 `queue.rs` 中创建轮次的函数，标出事务边界 |
 | `git_status` | 当前工作树有哪些已暂存、未暂存、未跟踪或冲突的文件？ |
 | `git_diff` | 分别检查已暂存和未暂存的补丁。默认比较工作区与索引，`staged: true` 比较索引与 HEAD |
+| `update_plan` | 把任务拆成定位、修复和验证三步，随进度更新计划 |
+| `create_file`、`edit_file`、`delete_file` | 新建测试文件、精确替换一段代码或删除过时文本文件 |
+| `run_command` | 在项目根目录运行测试，检查退出码和报错 |
 
-**工具结果会发给当前模型服务商**，可能包含源码和差异中已删除的文本。工具会限制路径、过滤常见凭据文件，但无法识别所有敏感内容。CLI 的「完全访问」不会扩大内置 Agent 的权限。详见[本轮授权与数据范围](docs/permissions.md#ollie-内置-agent)。
+项目工具结果可能包含源码、差异中已删除的文本和命令输出。文件工具会过滤常见凭据路径，无法识别所有敏感内容。选择「编辑与终端」后，「自动改码」默认询问删除和命令操作，「完全访问」会自动批准项目文件更改和终端命令。详见[项目授权与数据范围](docs/permissions.md#本轮项目权限)。
 
 ## Ollie Agent 架构
 
-Ollie Desktop 使用 React 19、Tauri 2 和进程内 Rust 引擎。内置 Agent 的运行时 ID 是 `ollie`，实现位于 [`ollie-engine/src/llm`](crates/ollie-engine/src/llm/)。它在本机选择上下文、执行只读工具，通过 HTTP 直接请求模型服务商，不启动 CLI 或读取 CLI 登录凭据。
+Ollie Desktop 使用 React 19、Tauri 2 和进程内 Rust 引擎。内置 Agent 的运行时 ID 是 `ollie`，实现位于 [`ollie-engine/src/llm`](crates/ollie-engine/src/llm/)。它在本机选择上下文、按授权调用项目与外部工具，通过 HTTP 直接请求模型服务商。模型接入无需启动智能体 CLI 或读取其登录凭据。
 
 ```mermaid
 flowchart TB
@@ -72,13 +103,15 @@ flowchart TB
     C --> H["context · 历史与预算"]
     H --> R["Ollie Agent · 请求循环"]
     R <--> W["payload / wire · 协议适配"]
-    R <--> T["tools · 只读工具"]
+    R <--> T["tools · 本轮授权与审批"]
     W <-->|HTTPS / SSE| M["模型服务商"]
     T --> P["本轮工作区 · 文件与 Git"]
+    T --> S["本机终端"]
+    T --> X["公开网页、浏览器、电脑控制、stdio MCP"]
 ```
 
 1. **选择连接。** [设置页](src/panes/settings/llm/LlmSection.tsx)管理连接和模型清单。[配置模块](crates/ollie-engine/src/llm/config.rs)用服务商 ID、连接版本和模型 ID 定位请求目标，按需读取 API Key 或 [ChatGPT 授权](crates/ollie-engine/src/llm/chatgpt/)并校验能力。旧连接失效时，已排队的请求不会自动投给新连接。
-2. **构造首个请求。** [上下文模块](crates/ollie-engine/src/llm/runner/context.rs)先为系统与项目指令、本轮问题、图片、工具定义和模型输出预留空间，再放入历史问答。[轮次引擎](crates/ollie-engine/src/turns.rs)在创建工作树、替换旧历史或确认待发消息前检查首个请求能否放入模型窗口。超出窗口时可以缩短消息或换用更大窗口的模型。
+2. **构造首个请求。** [上下文模块](crates/ollie-engine/src/llm/runner/context.rs)先为系统与项目指令、本轮问题、附件文字、图片、工具定义和模型输出预留空间，再放入历史问答。[轮次引擎](crates/ollie-engine/src/turns.rs)在创建工作树、替换旧历史或确认待发消息前检查首个请求能否放入模型窗口。超出窗口时可以缩短消息或换用更大窗口的模型。
 3. **执行工具循环。** [请求编码](crates/ollie-engine/src/llm/runner/payload.rs)适配各协议的角色、图片和工具格式，[流式解码](crates/ollie-engine/src/llm/runner/wire.rs)解析文本增量、工具调用和用量。[运行器](crates/ollie-engine/src/llm/runner.rs)在本机执行获准的工具，把结果与调用 ID 配对，重新计算预算后继续请求。
 4. **完成轮次。** 引擎把文本增量和工具状态通过 [`ollie://event`](src-tauri/src/engine.rs) 推到界面，结束后保存回答、状态、工具摘要和用量。用户停止或连接中断时，内置 Agent 会保留已收到的部分回答。
 
@@ -110,7 +143,7 @@ sequenceDiagram
     E->>E: 更新同一条轮次记录
 ```
 
-每轮最多 **6 次模型请求、8 次工具调用**，每次工具结果最多 **16 KiB**。工具卡保存访问摘要，原始结果只用于本轮续接。下次追问能看到回答里引用的代码，若需要最新文件内容，应重新授权读取。
+每轮最多 **24 次模型请求、48 次工具调用**，单次模型响应最多 8 个调用，每个工具的文本结果最多 16 KiB。窗口紧张时会在本机压缩较早的工具步骤。达到轮次预算后，Ollie 会请求模型总结进展和待办。「继续任务」只填入草稿，核对后需重新授权并发送。工具卡保存操作摘要，原始结果只用于本轮续接。
 
 ## ollie-agents 架构
 
@@ -136,7 +169,7 @@ flowchart TB
 
 ### CLI 支持范围
 
-先在执行任务的主机安装并登录相应 CLI。本地通过「应用设置 → CLI 智能体与账号」检查状态或添加自定义命令。模型、附件类型和原生会话能力还取决于安装版本及协议握手，详见[兼容性记录](docs/cli-compatibility.md)。
+先在执行任务的主机安装并登录相应 CLI。本地通过「应用设置 → 智能体与账号」检查状态或添加自定义命令。模型、附件类型和原生会话能力还取决于安装版本及协议握手，详见[兼容性记录](docs/cli-compatibility.md)。
 
 | Agent | 入口与协议 | 执行位置 | 会话与控制能力 |
 | --- | --- | --- | --- |
@@ -182,11 +215,11 @@ flowchart TB
 | 3 | Ollie Agent | 检查刚才的改动，看看是否遗漏了重启场景 | 按预算读取前两轮问答。再次授权后可用 `git_diff` 检查工作树里的实际改动 |
 | 4 | Codex | 按刚才的建议调整测试 | 恢复第 2 轮创建的 Codex 会话，只补入第 3 轮的问题和回答，避免重发前两轮 |
 
-第 3 轮能查到最新代码，是因为两个 Agent 使用同一个工作树。若没有授予读取权限，Ollie Agent 只能根据对话中已出现的内容回答。切换服务商前请确认可见文字适合共享，其中可能已经包含源码、图片描述或敏感信息。
+第 3 轮能查到最新代码，是因为两个 Agent 使用同一个工作树。若没有授予项目读取权限，Ollie Agent 无法通过项目工具检查工作树。切换服务商前请确认可见文字适合共享，其中可能已经包含源码、图片描述或敏感信息。
 
 ### 接续规则
 
-- **内置 Agent** 每次都从[可见历史](crates/ollie-storage/src/history.rs)构建请求，优先保留最近的完整问答，较早问答可只取首尾摘录，超出预算的部分省略。原始记录仍留在本机。历史附件只保留省略提示，旧图片、原始工具输出和私有推理不会作为历史重新发送。
+- **内置 Agent** 每次都从[可见历史](crates/ollie-storage/src/history.rs)构建请求，优先保留最近的完整问答，较早问答可只取首尾摘录，超出预算的部分省略。原始记录仍留在本机。历史附件只保留省略提示，旧图片、旧文档原文、原始工具输出和私有推理不会作为历史重新发送。
 - **原生恢复 `native_resume`** 要求绑定指向成功的编写轮。引擎核对历史版本、工作区、项目指令和账号，还会检查之前指定的模型、推理强度或速度是否已清回默认值。只有 Codex 和 Antigravity 可跨过 **1 至 10 轮**恢复，期间不能有同一 Agent 的其他编写轮或未成功的编写轮。引擎通过 `peer_handoff` 补入已完成的可见问答、追加指令、审查意见、部分改动路径及附件名称、类型和大小。
 - **折叠重放 `replay_folded`** 用于 CLI 首次接手、绑定失效、间隔不符合条件或编辑历史后重发。默认保留最近 4 轮的对话，再往前 6 轮折叠长代码和工具预览，更早内容使用本地滚动摘要，追加指令单独保留。其他 Agent 的原始工具记录、私有推理和附件原件不随交接发送。本地 CLI 仅在提交前明确报告原生会话不存在时才自动重放一次。
 - **独立审查** 仅支持 Codex 与 Antigravity 互审。可以手动发起，或在发送前开启自动审查。每次审查会额外调用另一套 CLI，在独立临时目录用规划权限检查该轮请求、追加说明、回答、附件元数据和可用的限长补丁。审查不注入 MCP，也不更新编写会话的绑定。
@@ -234,7 +267,7 @@ flowchart TB
 | `attachments` | 记录附件 ID、哈希、文件名、MIME、路径和大小。轮次的 `attachments_json` 保留引用，发送前会[校验暂存文件](crates/ollie-storage/src/attachments.rs) |
 | `settings`、`accounts`、`custom_agents` | 应用设置和 `llm_config_v1` 模型配置保存在 `settings`。另两表记录 CLI 账号元数据和自定义命令配置 |
 | `pending_messages`、`message_receipts` | 待发消息保留目标、参数和附件引用。开始执行时，在同一事务中创建轮次、移除待发项并写入 `request_id → turn_id` 回执，防止同一请求重复创建轮次 |
-| `approvals`、`questions` | 保存 CLI 审批、提问与处理结果，可追溯到会话和轮次 |
+| `approvals`、`questions` | 保存内置 Agent 和 CLI 的审批记录、提问与处理结果，可追溯到会话和轮次 |
 | `search_documents`、`search_index` | FTS5 索引覆盖标题、用户提问、追加指令和回答，排除私有推理与工具日志 |
 
 以第 1 轮的 DeepSeek Flash 为例，`turns.model_id` 保存的[组合键](crates/ollie-core/src/llm.rs)形如 `["deepseek","<连接版本>","deepseek-flash"]`。假设三次请求分别使用 1,000、1,500、2,400 个输入 token，`usage_json.inputTokens` 记录整轮累计的 **4,900**，`footprint_json.builtinContext.inputTokens` 记录最后一次请求的 **2,400**。输入框旁的上下文占用使用后一个数，缺少服务商用量时显示估算值。

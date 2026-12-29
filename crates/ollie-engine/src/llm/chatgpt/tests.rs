@@ -249,7 +249,7 @@ async fn plan_route_is_sealed_and_never_accepts_api_key_operations() {
         .await
         .is_err());
     assert!(engine
-        .remove_llm_connection(provider.id.clone(), false)
+        .disconnect_llm_provider(provider.id.clone())
         .await
         .is_err());
     let i = config

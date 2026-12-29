@@ -310,7 +310,7 @@ async fn recover_files(
     }
     if strict && latest_tree.is_some_and(|current| current != before) {
         return Err(WorkspaceError::Other(
-            "The remote worktree has edits outside the latest snapshot. Save them before reverting.".into(),
+            "The worktree has edits outside the latest snapshot. Save them before reverting.".into(),
         ));
     }
 

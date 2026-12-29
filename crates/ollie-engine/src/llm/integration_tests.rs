@@ -1,9 +1,17 @@
+#[path = "coordination_tests.rs"]
+mod coordination_tests;
+#[path = "external_tests.rs"]
+mod external_tests;
+#[path = "action_tests.rs"]
+mod action_tests;
 #[path = "input_tests.rs"]
 mod input_tests;
+#[path = "memory_tests.rs"]
+mod memory_tests;
 
 use super::*;
 use crate::{
-    llm::runner::tests::{mock, sse, text, DONE, KEY, USAGE},
+    llm::runner::tests::{mock_endpoint, sse, text, DONE, KEY, USAGE},
     tests::{make_test_engine, MockHostBridge},
 };
 use ollie_core::{
@@ -35,15 +43,39 @@ fn mock_credential_roundtrip() {
     assert!(SystemVault.read(&p).is_err());
 }
 
+async fn mock(responses: Vec<String>) -> (Target, tokio::task::JoinHandle<Vec<serde_json::Value>>) {
+    mock_endpoint(
+        LlmProtocol::OpenaiCompletions,
+        Some("deepseek-flash"),
+        responses,
+    )
+    .await
+}
+
+// Test builds use a loopback HTTP fixture and an in-memory credential vault.
+pub(super) fn is_mock_deepseek(p: &LlmProvider) -> bool {
+    p.id == DEEPSEEK_PROVIDER_ID
+        && p.name == "DeepSeek"
+        && p.protocol == LlmProtocol::OpenaiCompletions
+        && p.url
+            .strip_prefix("http://127.0.0.1:")
+            .is_some_and(|port| port.parse::<u16>().is_ok())
+}
+
+fn deepseek(config: &LlmConfig) -> &LlmProvider {
+    config
+        .providers
+        .iter()
+        .find(|p| p.id == DEEPSEEK_PROVIDER_ID)
+        .unwrap()
+}
+
 fn provider(target: Target) -> LlmProvider {
     LlmProvider {
-        id: Uuid::new_v4().to_string(),
-        name: "Test Gateway".into(),
         url: target.url,
         protocol: target.protocol,
-        version: String::new(),
-        connected: false,
         models: vec![target.model],
+        ..deepseek(&LlmConfig::default()).clone()
     }
 }
 
@@ -118,44 +150,20 @@ async fn finish(bridge: &MockHostBridge, turn: &TurnRecord) -> TurnRecord {
 }
 
 #[test]
-fn non_local_urls_require_https_and_never_embed_credentials() {
-    for value in [
-        "https://company.example/v1/",
-        "http://127.0.0.1:8001/api",
-        "http://[::1]:8080",
-        "http://localhost:9988",
-    ] {
-        validate_url(value).unwrap();
-    }
-    for value in [
-        "http://service.example",
-        "https://name@host",
-        "https://key:pw@host/v1",
-        "https://@host",
-        "https://host?k=a",
-        "https://host#",
-        "https:///host",
-        "https://ho st",
-        "http://localhost.example",
-        "file:///tmp",
-    ] {
-        assert!(validate_url(value).is_err(), "{value}");
-    }
-}
-
-#[tokio::test]
-async fn preset_endpoints_are_fixed_and_legacy_gateway_names_remain_editable() {
-    let (_tmp, engine, _) = make_test_engine();
-    let mut config = LlmConfig::default();
-    for preset in &config.providers {
-        validate(preset).unwrap();
-        assert!(engine
-            .remove_llm_connection(preset.id.clone(), true)
-            .await
-            .is_err());
-        let mut moved = preset.clone();
-        moved.url.push_str("/changed");
-        assert!(validate(&moved).is_err());
+fn preset_endpoints_are_fixed() {
+    for preset in LlmConfig::default().providers {
+        validate(&preset).unwrap();
+        for url in [
+            "https://company.example/v1/",
+            "https://key@example.org",
+            "http://localhost",
+            "https://api.deepseek.com?key=bad",
+            "https://api.deepseek.com/#frag",
+        ] {
+            let mut moved = preset.clone();
+            moved.url = url.into();
+            assert!(validate(&moved).is_err());
+        }
         for protocol in [
             LlmProtocol::OpenaiCompletions,
             LlmProtocol::OpenaiResponses,
@@ -164,32 +172,97 @@ async fn preset_endpoints_are_fixed_and_legacy_gateway_names_remain_editable() {
         ] {
             let mut switched = preset.clone();
             switched.protocol = protocol;
-            let allowed = protocol == preset.protocol
-                || (preset.id == "openai" && protocol == LlmProtocol::OpenaiCompletions);
             assert_eq!(
                 validate(&switched).is_ok(),
-                allowed,
+                protocol == preset.protocol,
                 "{} {protocol:?}",
                 preset.id
             );
         }
     }
-    let mut gateway = config
-        .providers
-        .iter()
-        .find(|p| p.id == "google")
-        .unwrap()
-        .clone();
-    gateway.id = Uuid::new_v4().to_string();
-    gateway.url = "https://gateway.example".into();
-    assert!(existing(&config, &gateway).is_err());
-    config.providers.push(gateway.clone());
-    gateway.models[0].name = "Mine".into();
-    existing(&config, &gateway).unwrap();
-    for id in ["models/abc", "..", "abc:streamGenerateContent", "a%2Fb"] {
-        gateway.models[0].id = id.into();
-        assert!(validate(&gateway).is_err());
+}
+
+#[tokio::test]
+async fn legacy_providers_cannot_be_used_or_reactivated() {
+    let (_tmp, engine, _) = make_test_engine();
+    let mut config = LlmConfig::default();
+    for id in ["openai", "anthropic", "google", &Uuid::new_v4().to_string()] {
+        let mut legacy = deepseek(&config).clone();
+        legacy.id = id.into();
+        legacy.version = "legacy".into();
+        legacy.connected = true;
+        legacy.url = "http://127.0.0.1:1".into();
+        legacy.models.truncate(1);
+        legacy.models[0].efforts = vec!["high".into()];
+        config.primary = legacy.model_key(&legacy.models[0]);
+        config.reasoning_effort = Some("high".into());
+        config.providers.push(legacy.clone());
+        engine.store.save_llm_config(&config).unwrap();
+        engine.llm.vault.write(&legacy, KEY).unwrap();
+        assert_eq!(engine.get_llm_config().unwrap(), LlmConfig::default());
+        assert!(engine
+            .llm_target(config.primary.clone(), false)
+            .await
+            .is_err());
+        assert!(engine
+            .set_llm_defaults(config.primary.clone(), None)
+            .await
+            .is_err());
+        // A network error would mean the unsupported provider reached the transport.
+        assert!(matches!(
+            engine
+                .list_llm_models(legacy.clone(), Some(KEY.into()))
+                .await,
+            Err(OllieError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            engine
+                .test_llm_connection(
+                    legacy.clone(),
+                    Some(KEY.into()),
+                    legacy.models[0].id.clone()
+                )
+                .await,
+            Err(OllieError::InvalidInput(_))
+        ));
+        assert!(engine
+            .save_llm_provider(legacy.clone(), None, None)
+            .await
+            .is_err());
+        assert!(engine.disconnect_llm_provider(id.into()).await.is_err());
+        assert_eq!(engine.llm.vault.read(&legacy).unwrap(), KEY);
     }
+    // Seed the conversation and its outbox as they existed before the upgrade.
+    let thread = engine
+        .store
+        .create_thread(CreateThreadInput {
+            agent_id: Some("ollie".into()),
+            model_id: Some(config.primary.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = &thread.thread_id;
+    assert!(engine
+        .mutate_message_queue(id, queued_message(&thread))
+        .is_err());
+    engine
+        .store
+        .mutate_message_queue(id, queued_message(&thread))
+        .unwrap();
+    let (target, server) = mock(vec![response("OK")]).await;
+    let active = connect(&engine, target).await;
+    assert_eq!(active.providers.len(), 2);
+    assert_eq!(
+        active.resolve(&active.primary).unwrap().0.id,
+        DEEPSEEK_PROVIDER_ID
+    );
+    assert!(active.reasoning_effort.is_none());
+    let err = engine.send_queued_message(id, "queued").await.unwrap_err();
+    assert!(err.to_string().contains(STALE));
+    let pending = engine.store.queued_message(id, "queued").unwrap();
+    assert_eq!(pending.input.model_id, Some(Some(config.primary)));
+    assert!(engine.queue_receipt(id, "queued").unwrap().is_none());
+    assert_eq!(server.await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -199,17 +272,22 @@ async fn switching_protocol_requires_a_new_verified_key_and_invalidates_old_targ
     let mut saved = provider(target);
     saved.connected = true;
     saved.version = Uuid::new_v4().to_string();
-    saved.protocol = LlmProtocol::OpenaiResponses;
+    saved.protocol = LlmProtocol::AnthropicMessages;
+    let mock_url = std::mem::replace(
+        &mut saved.url,
+        ollie_core::DEEPSEEK_ANTHROPIC_BASE_URL.into(),
+    );
     let primary = saved.model_key(&saved.models[0]);
     let mut config = LlmConfig {
         primary: primary.clone(),
         ..Default::default()
     };
-    config.providers.push(saved.clone());
+    config.providers[0] = saved.clone();
     engine.store.save_llm_config(&config).unwrap();
     engine.llm.vault.write(&saved, "old-key").unwrap();
     let mut draft = saved.clone();
     draft.protocol = LlmProtocol::OpenaiCompletions;
+    draft.url = mock_url;
     let p0_id = format!("{}\0{}\0{}", draft.version, draft.id, draft.url);
     assert_eq!(
         credential_id(&draft),
@@ -238,7 +316,7 @@ async fn switching_protocol_requires_a_new_verified_key_and_invalidates_old_targ
         .save_llm_provider(draft, Some(KEY.into()), Some(ticket))
         .await
         .unwrap();
-    let current = updated.providers.last().unwrap();
+    let current = deepseek(&updated);
     assert_ne!(current.version, saved.version);
     assert!(engine.llm.vault.read(&saved).is_err());
     assert_eq!(engine.llm.vault.read(current).unwrap(), KEY);
@@ -268,7 +346,7 @@ async fn default_effort_tracks_the_selected_models_capabilities() {
         .await
         .unwrap();
     assert_eq!(updated.reasoning_effort.as_deref(), Some("high"));
-    let mut p = updated.providers.last().unwrap().clone();
+    let mut p = deepseek(&updated).clone();
     for level in ["invalid", "low"] {
         p.models[0].efforts = vec!["low".into(), level.into()];
         assert!(engine
@@ -313,7 +391,7 @@ async fn verification_binds_configuration_and_credential_and_rotation_is_fail_cl
         .save_llm_provider(p, Some(KEY.into()), Some(ticket))
         .await
         .unwrap();
-    let p = config.providers.last().unwrap().clone();
+    let p = deepseek(&config).clone();
     assert!(p.connected);
     assert!(!config.primary.is_empty());
     assert!(!serde_json::to_string(&config).unwrap().contains(KEY));
@@ -347,20 +425,13 @@ async fn verification_binds_configuration_and_credential_and_rotation_is_fail_cl
         .await
         .unwrap();
     assert!(updated.primary.is_empty());
-    assert_ne!(p.version, updated.providers.last().unwrap().version);
+    assert_ne!(p.version, deepseek(&updated).version);
     assert!(engine.llm.vault.read(&p).is_err());
     assert!(engine.llm_target(config.primary, false).await.is_err());
-    let disconnected = engine
-        .remove_llm_connection(p.id.clone(), false)
-        .await
-        .unwrap();
-    assert_eq!(disconnected.providers.last().unwrap().models, p.models);
-    assert!(!disconnected.providers.last().unwrap().connected);
+    let disconnected = engine.disconnect_llm_provider(p.id.clone()).await.unwrap();
+    assert_eq!(deepseek(&disconnected).models, p.models);
+    assert!(!deepseek(&disconnected).connected);
     assert!(engine.llm.vault.entries.lock().is_empty());
-    assert_eq!(
-        engine.remove_llm_connection(p.id, true).await.unwrap(),
-        LlmConfig::default()
-    );
     assert_eq!(server.await.unwrap().len(), 2);
 }
 
@@ -516,7 +587,7 @@ async fn check_project_reads(policy: WorktreePolicy) {
     assert_eq!(std::fs::read(root.join("demo.txt")).unwrap(), before);
 }
 
-fn enqueue(engine: &OllieEngine, t: &ThreadRecord) {
+fn queued_message(t: &ThreadRecord) -> QueueMutation {
     let entry = QueueEntry {
         request_id: "queued".into(),
         input: SendMessageInput {
@@ -535,15 +606,72 @@ fn enqueue(engine: &OllieEngine, t: &ThreadRecord) {
         ssh_identity: None,
         uncertain: false,
     };
+    QueueMutation::Add {
+        entry,
+        front: false,
+    }
+}
+
+fn enqueue(engine: &OllieEngine, t: &ThreadRecord) {
     engine
-        .mutate_message_queue(
-            &t.thread_id,
-            QueueMutation::Add {
-                entry,
-                front: false,
-            },
-        )
+        .mutate_message_queue(&t.thread_id, queued_message(t))
         .unwrap();
+}
+
+#[tokio::test]
+async fn desktop_default_applies_to_new_chats_and_disabling_keeps_queued_input() {
+    let (_tmp, engine, _) = make_test_engine();
+    let (target, server) = mock(vec![response("OK")]).await;
+    let config = connect(&engine, target).await;
+    assert_eq!(server.await.unwrap().len(), 1);
+    let mut settings = engine.store.get_settings().unwrap();
+    settings.default_agent_id = "ollie".into();
+    engine.update_settings(settings.clone()).unwrap();
+    let first = engine.create_thread(Default::default()).unwrap();
+    assert_eq!(first.active_agent_id, "ollie");
+    assert_eq!(
+        first.active_model_id.as_deref(),
+        Some(config.primary.as_str())
+    );
+    enqueue(&engine, &first);
+
+    settings.default_agent_id = "codex".into();
+    let cli = settings.agent_overrides.entry("codex".into()).or_default();
+    cli.default_model_id = Some("fixture".into());
+    cli.default_reasoning_effort = Some("high".into());
+    settings
+        .agent_overrides
+        .entry("ollie".into())
+        .or_default()
+        .enabled = false;
+    engine.update_settings(settings).unwrap();
+    let second = engine.create_thread(Default::default()).unwrap();
+    assert_eq!(second.active_agent_id, "codex");
+    assert_eq!(second.active_model_id.as_deref(), Some("fixture"));
+    assert_eq!(second.reasoning_effort.as_deref(), Some("high"));
+    let explicit = engine
+        .create_thread(CreateThreadInput {
+            agent_id: Some("codex".into()),
+            model_id: Some("other".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(explicit.active_model_id.as_deref(), Some("other"));
+    assert!(explicit.reasoning_effort.is_none());
+
+    let id = &first.thread_id;
+    let error = engine.send_queued_message(id, "queued").await.unwrap_err();
+    assert!(error.to_string().contains("disabled"));
+    assert!(engine
+        .mutate_message_queue(id, queued_message(&first))
+        .unwrap_err()
+        .to_string()
+        .contains("disabled"));
+    assert_eq!(
+        engine.store.get_thread(id).unwrap().active_agent_id,
+        "ollie"
+    );
+    assert_eq!(engine.list_pending_messages(Some(id)).unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -666,11 +794,7 @@ async fn restart_keeps_the_pinned_target_and_queued_sends_are_idempotent() {
     drop(engine);
     let engine = open();
     // The test vault is per-engine. Restore its one test entry explicitly.
-    engine
-        .llm
-        .vault
-        .write(config.providers.last().unwrap(), KEY)
-        .unwrap();
+    engine.llm.vault.write(deepseek(&config), KEY).unwrap();
     assert!(engine.get_llm_config().unwrap().primary.is_empty());
     assert_eq!(engine.list_pending_messages(None).unwrap().len(), 1);
     let next = engine
@@ -698,7 +822,7 @@ async fn stale_provider_does_not_consume_or_redirect_outbox() {
     let t = direct(&engine);
     enqueue(&engine, &t);
     engine
-        .remove_llm_connection(config.providers.last().unwrap().id.clone(), false)
+        .disconnect_llm_provider(deepseek(&config).id.clone())
         .await
         .unwrap();
     let err = engine
@@ -866,11 +990,6 @@ async fn deepseek_preset_pins_credentials_and_validates_its_own_model_capabiliti
     custom.id = Uuid::new_v4().to_string();
     custom.name = "Legacy gateway".into();
     assert!(validate(&custom).is_err());
-    custom
-        .models
-        .iter_mut()
-        .for_each(|m| m.efforts = vec!["medium".into()]);
-    validate(&custom).unwrap();
 
     // Supply a probe receipt for exactly this draft, with no external API call.
     assert!(engine
@@ -900,14 +1019,7 @@ async fn deepseek_preset_pins_credentials_and_validates_its_own_model_capabiliti
         .set_llm_defaults(key.clone(), Some("medium".into()))
         .await
         .is_err());
-    assert!(engine
-        .remove_llm_connection(p.id.clone(), true)
-        .await
-        .is_err());
-    let cleared = engine
-        .remove_llm_connection(p.id.clone(), false)
-        .await
-        .unwrap();
+    let cleared = engine.disconnect_llm_provider(p.id.clone()).await.unwrap();
     assert!(cleared.primary.is_empty() && cleared.reasoning_effort.is_none());
     assert!(engine.llm_target(key, false).await.is_err());
 }
@@ -1060,7 +1172,8 @@ async fn builtin_v2_git_tool_context_is_per_request_not_cumulative() {
     let next = engine.send_message(message(&t, "next")).await.unwrap();
     finish(&bridge, &next).await;
     let bodies = server.await.unwrap();
-    assert_eq!(bodies[1]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(bodies[1]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(bodies[1]["tools"][5]["function"]["name"], "update_plan");
     assert!(bodies[2].to_string().contains("changed.txt"));
     assert!(!bodies[2].to_string().contains(".env.local"));
     assert!(bodies[3].get("tools").is_none());
@@ -1125,7 +1238,7 @@ async fn failed_disconnect_keeps_the_saved_connection_and_allows_retry() {
     let (target, server) = mock(vec![response("OK")]).await;
     let original = connect(&engine, target).await;
     server.await.unwrap();
-    let saved = original.providers.last().unwrap();
+    let saved = deepseek(&original);
     let conn = rusqlite::Connection::open(&db).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER reject_disconnect BEFORE UPDATE ON settings
@@ -1133,7 +1246,7 @@ async fn failed_disconnect_keeps_the_saved_connection_and_allows_retry() {
     )
     .unwrap();
     assert!(engine
-        .remove_llm_connection(saved.id.clone(), false)
+        .disconnect_llm_provider(saved.id.clone())
         .await
         .is_err());
     assert_eq!(engine.get_llm_config().unwrap(), original);
@@ -1143,14 +1256,14 @@ async fn failed_disconnect_keeps_the_saved_connection_and_allows_retry() {
     let fail = &engine.llm.vault.fail_remove;
     fail.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(engine
-        .remove_llm_connection(saved.id.clone(), true)
+        .disconnect_llm_provider(saved.id.clone())
         .await
         .is_err());
     assert_eq!(engine.get_llm_config().unwrap(), original);
     assert_eq!(engine.llm.vault.read(saved).unwrap(), KEY);
     fail.store(false, std::sync::atomic::Ordering::Relaxed);
     engine
-        .remove_llm_connection(saved.id.clone(), true)
+        .disconnect_llm_provider(saved.id.clone())
         .await
         .unwrap();
     assert!(engine.llm.vault.read(saved).is_err());

@@ -196,7 +196,8 @@ async fn private_tool_continuations_usage_and_multimodal_input_are_protocol_spec
                 "read_file",
                 "search_text",
                 "git_status",
-                "git_diff"
+                "git_diff",
+                "update_plan"
             ]
         );
         assert!(!first.to_string().contains(SIGNATURE));
@@ -674,4 +675,63 @@ async fn chatgpt_sign_out_cuts_the_shared_session_without_cancelling_the_turn_le
     assert_eq!(outcome.answer_text, "回复");
     assert!(!observed.is_cancelled());
     server.await.unwrap();
+}
+
+#[test]
+fn chatgpt_screen_is_an_image_only_on_the_next_tool_followup() {
+    let mut t = target(String::new());
+    t.protocol = OpenaiResponses;
+    t.chatgpt = true;
+    t.allow_read = false;
+    let mut conversation = Conversation::new(&input(Path::new(".")), false);
+    let record = |conversation: &mut Conversation, id: &str, result: Value| {
+        conversation.record(
+            &t,
+            vec![json!({
+                "type":"function_call","name":"browser_screenshot","namespace":"ollie_project",
+                "call_id":id,"arguments":"{}"
+            })],
+            vec![result],
+            &[],
+            &[],
+        );
+    };
+    record(
+        &mut conversation,
+        "one",
+        json!({"role":"tool","tool_call_id":"one","content":"Screenshot","_screen":IMAGE}),
+    );
+    let replay = conversation.frame(&t, false).unwrap().body;
+    assert_eq!(replay["input"][2]["type"], "function_call_output");
+    assert_eq!(replay["input"][3]["content"][0]["type"], "input_image");
+    assert_eq!(replay["input"][3]["content"][0]["image_url"], IMAGE);
+    assert!(replay["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item.get("_screen").is_none()));
+    conversation.steer(&["Updated instruction".to_owned()]);
+    assert!(!conversation
+        .frame(&t, false)
+        .unwrap()
+        .body
+        .to_string()
+        .contains(IMAGE));
+    record(
+        &mut conversation,
+        "two",
+        json!({"role":"tool","tool_call_id":"two","content":"No screenshot"}),
+    );
+    assert!(!conversation
+        .frame(&t, false)
+        .unwrap()
+        .body
+        .to_string()
+        .contains(IMAGE));
+    assert!(!conversation
+        .close_frame(&t, context::Closing::Budget)
+        .unwrap()
+        .body
+        .to_string()
+        .contains(IMAGE));
 }

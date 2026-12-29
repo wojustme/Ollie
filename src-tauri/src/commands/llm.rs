@@ -1,6 +1,8 @@
 //! Only main-window settings can change an HTTP destination or supply a key.
 use crate::{commands::err_to_string, engine::OllieEngine};
-use ollie_core::{ChatgptResult, LlmConfig, LlmModel, LlmProvider};
+use ollie_core::{
+    ChatgptResult, LlmConfig, LlmModel, LlmProvider, OllieContextItem, SearchProvider,
+};
 use std::sync::Arc;
 use tauri::{State, WebviewWindow};
 
@@ -12,12 +14,83 @@ fn ensure_main(window: &WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn list_ollie_context(
+    window: WebviewWindow,
+    engine: State<'_, Arc<OllieEngine>>,
+    project_id: Option<String>,
+    with_content: bool,
+) -> Result<Vec<OllieContextItem>, String> {
+    ensure_main(&window)?;
+    engine
+        .list_ollie_context(project_id.as_deref(), with_content)
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub fn save_ollie_context_item(
+    window: WebviewWindow,
+    engine: State<'_, Arc<OllieEngine>>,
+    id: Option<String>,
+    project_id: Option<String>,
+    skill_name: Option<String>,
+    content: String,
+) -> Result<(), String> {
+    ensure_main(&window)?;
+    engine
+        .save_ollie_context_item(
+            id.as_deref(),
+            project_id.as_deref(),
+            skill_name.as_deref(),
+            &content,
+        )
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub fn delete_ollie_context_item(
+    window: WebviewWindow,
+    engine: State<'_, Arc<OllieEngine>>,
+    id: String,
+) -> Result<(), String> {
+    ensure_main(&window)?;
+    engine.delete_ollie_context_item(&id).map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn builtin_usage(
+    window: WebviewWindow,
+    engine: State<'_, Arc<OllieEngine>>,
+    days: u32,
+) -> Result<ollie_core::BuiltinUsage, String> {
+    ensure_main(&window)?;
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.builtin_usage(days))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
 pub fn get_llm_config(
     window: WebviewWindow,
     engine: State<'_, Arc<OllieEngine>>,
 ) -> Result<LlmConfig, String> {
     ensure_main(&window)?;
     engine.get_llm_config().map_err(err_to_string)
+}
+
+#[tauri::command]
+pub async fn set_search_fallback(
+    window: WebviewWindow,
+    engine: State<'_, Arc<OllieEngine>>,
+    provider: Option<SearchProvider>,
+    api_key: Option<String>,
+) -> Result<LlmConfig, String> {
+    ensure_main(&window)?;
+    engine
+        .set_search_fallback(provider, api_key)
+        .await
+        .map_err(err_to_string)
 }
 
 #[tauri::command]
@@ -72,20 +145,7 @@ pub async fn disconnect_llm_provider(
 ) -> Result<LlmConfig, String> {
     ensure_main(&window)?;
     engine
-        .remove_llm_connection(provider_id, false)
-        .await
-        .map_err(err_to_string)
-}
-
-#[tauri::command]
-pub async fn delete_llm_provider(
-    window: WebviewWindow,
-    engine: State<'_, Arc<OllieEngine>>,
-    provider_id: String,
-) -> Result<LlmConfig, String> {
-    ensure_main(&window)?;
-    engine
-        .remove_llm_connection(provider_id, true)
+        .disconnect_llm_provider(provider_id)
         .await
         .map_err(err_to_string)
 }

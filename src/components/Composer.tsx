@@ -32,6 +32,8 @@ import {
 import "./composer.css";
 import { Select } from "./Select";
 import { ComposerPopover } from "./ComposerPopover";
+import { OllieToolPicker, OllieToolSelection } from "./OllieTools";
+import { OllieSkillPicker, type SelectedSkill } from "./OllieSkillPicker";
 import { ChatgptUsageButton } from "./ChatgptUsageButton";
 import { ComputerScopePill } from "./ComputerScopePill";
 import { ContextUsageRing } from "./ContextUsageRing";
@@ -45,7 +47,8 @@ import {
 } from "./RichMarkdownInput";
 import { QueuedMessages } from "./QueuedMessages";
 import { AttachmentList } from "./AttachmentList";
-import { MAX_ATTACHMENTS } from "../ipc/attachmentBatch";
+import { isOllieDocument, MAX_ATTACHMENTS } from "../ipc/attachmentBatch";
+import { toolDisabledReason, toolStateIssue } from "../ipc/ollieTools";
 import { useComposerAttachments } from "./useComposerAttachments";
 import { SshOffline, useSshOnline } from "./SshStatus";
 import { useProjectAgents } from "./useProjectAgents";
@@ -54,7 +57,7 @@ import { useI18n } from "../i18n";
 import { providerLabel } from "../ipc/llm";
 import * as cmd from "../ipc/commands";
 import { handoffFrom, reviewerFor } from "../ipc/collaboration";
-import { builtinInputIssue, findBuiltinModel, isBuiltinAgent, PROJECT_READ_VERSION, sharesHistoryWithNewProvider } from "../ipc/builtin";
+import { builtinInputIssue, editableProjectGrant, findBuiltinModel, isBuiltinAgent, PROJECT_EXECUTION_VERSION, PROJECT_READ_VERSION, sharesHistoryWithNewProvider } from "../ipc/builtin";
 import { composerDrafts } from "../ipc/drafts";
 import {
   isDraftThreadId,
@@ -65,7 +68,7 @@ import {
   usePendingThreadUpdate,
   useStoreSelector,
 } from "../ipc/store";
-import type { AgentExecutionMode, ProjectRecord, ThreadRecord } from "../ipc/types";
+import type { AgentExecutionMode, OllieToolGrant, ProjectRecord, ThreadRecord } from "../ipc/types";
 import {
   clampExecutionMode,
   executionModeOptions,
@@ -128,14 +131,21 @@ interface ComposerProps {
   isTurnRunning: boolean;
 }
 
+const ollieModeHints = {
+  plan: "olliePlanScope",
+  supervised: "ollieSupervisedScope",
+  accept_edits: "ollieEditsScope",
+  auto: "ollieAutoScope",
+} as const;
+
 export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, isTurnRunning }) => {
   const { t, locale } = useI18n();
   const ssh = project?.ssh;
   const online = useSshOnline(ssh);
-  const sendShortcut = useStoreSelector((s) => s.settings.sendShortcut);
-  const computerUseEnabled = useStoreSelector((s) =>
-    Boolean(s.settings.computerUse?.enabled)
-  );
+  const settings = useStoreSelector((s) => s.settings);
+  const sendShortcut = settings.sendShortcut;
+  const controlsComputer = useStoreSelector((s) => s.computerControlStatus?.active &&
+    s.computerControlStatus.threadId === thread.threadId);
   const doctorLoading = useStoreSelector((s) => s.doctorLoading);
   const preparing = useStoreSelector((s) => s.preparingThreads[thread.threadId]);
   const queue = useStoreSelector((s) => s.messageQueues[thread.threadId]);
@@ -198,31 +208,59 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const usingChatgptPlan = composingBuiltin && readTarget?.provider.id === "chatgpt";
   const plan = useStoreSelector(s => usingChatgptPlan ? s.llmConfig.chatgpt : undefined);
   const planAccount = plan?.accounts.find(account => account.id === plan.activeId && account.signedIn);
-  const attachmentPolicy = !composingBuiltin ? "all" : readTarget?.model.vision ? "images" : "none";
+  const attachmentPolicy = !composingBuiltin ? "all" : readTarget?.model.vision ? "documentsAndImages" : "documents";
   const fileInput = useComposerAttachments(draft, forking || pickingFolder, attachmentPolicy);
   const attachmentLabel = t(composingBuiltin ? "ollieAttach" : queueEdit ? "queueAttach" : "attachFiles");
+  const attachmentHint = t(attachmentPolicy === "documentsAndImages" ? "ollieAllFiles" : "ollieDocuments");
   const inputIssue = composingBuiltin && (readTarget || queueEdit)
     ? builtinInputIssue(readTarget, attachments, queueEdit ? queueEdit.input.reasoningEffort : options.reasoningEffort)
     : null;
-  const canRead = !!project && !ssh && composingBuiltin && !!readTarget?.model.tools &&
+  const toolsSupported = !ssh && composingBuiltin && !!readTarget?.model.tools &&
     (!queueEdit || !queueContextChanged(queueEdit, thread, project));
+  const canRead = !!project && toolsSupported;
+  const mode = clampExecutionMode(options.executionMode, project?.maxExecutionMode);
+  const canUseTools = toolsSupported && !pendingChoice &&
+    (!queueEdit || (queueEdit.settings.executionMode === mode && queueEdit.settings.modelId === modelId && builtin));
+  const canExecute = canRead && canUseTools && mode !== "plan";
   const readScope = JSON.stringify([thread.threadId, queueContext(thread, project),
-    queueEdit?.id, queueEdit?.settings.modelId ?? modelId, reEdit?.turnSeq]);
+    queueEdit?.id, queueEdit?.settings.modelId, reEdit?.turnSeq, agentId, modelId, mode, composerFocusSeq]);
+  const [external, setExternal] = useState<{ scope: string; groups: OllieToolGrant[] } | null>(null);
+  const [pickedSkill, setPickedSkill] = useState<{ scope: string; skill: SelectedSkill } | null>(null);
+  const canPickSkill = composingBuiltin && !!readTarget && !pendingChoice && (!queueEdit ||
+    (builtin && queueEdit.settings.modelId === modelId && !queueContextChanged(queueEdit, thread, project)));
+  const ollieSkill = canPickSkill && pickedSkill?.scope === readScope ? pickedSkill.skill : undefined;
+  useEffect(() => { if (!ollieSkill) setPickedSkill(null); }, [ollieSkill]);
+  // Nothing carries over when switching conversation, model, access tier, or queue editor.
+  const validExternal = canUseTools && external?.scope === readScope &&
+    external.groups.every(group => !toolDisabledReason(group, settings, mode));
+  const selectedTools = validExternal ? external.groups : [];
+  const toolGrants = selectedTools.length ? selectedTools : undefined;
+  const currentScope = useStoreSelector(s => s.threadComputerScopes[thread.threadId]);
+  const toolIssue = useStoreSelector(s => toolStateIssue(toolGrants, s.chromeStatus, s.threadComputerScopes[thread.threadId]));
+  const checkingScope = !isDraft && selectedTools.includes("computer") && !currentScope;
+  const computerSelected = selectedTools.includes("computer") || queue?.items.some(item => item.input.toolGrants?.includes("computer"));
+  useEffect(() => { if (!validExternal) setExternal(null); }, [validExternal]);
+  const toggleTool = (group: OllieToolGrant) => {
+    if (!canUseTools || toolDisabledReason(group, settings, mode)) return;
+    setExternal({ scope: readScope, groups: selectedTools.includes(group)
+      ? selectedTools.filter(g => g !== group) : [...selectedTools, group] });
+  };
+  const toolOptions = { selected: selectedTools, toggle: toggleTool, disabled: !canUseTools || !!pending || forking };
   const [grant, setGrant] = useState<{ scope: string; version?: number } | null>(null);
-  const allowProjectRead = canRead && grant?.scope === readScope;
+  const allowProjectRead = canRead && grant?.scope === readScope &&
+    (grant.version !== PROJECT_EXECUTION_VERSION || canExecute);
   const projectReadVersion = allowProjectRead ? grant.version : undefined;
-  const legacyRead = allowProjectRead && projectReadVersion !== PROJECT_READ_VERSION;
+  const executing = projectReadVersion === PROJECT_EXECUTION_VERSION;
+  const legacyRead = allowProjectRead && !executing && projectReadVersion !== PROJECT_READ_VERSION;
   useEffect(() => {
-    // Editing or resuming an older queued prompt cannot expand its permission.
-    setGrant(canRead && queueEdit?.input.allowProjectRead
-      ? { scope: readScope, version: queueEdit.input.projectReadVersion } : null);
-  }, [canRead, readScope, queueEdit?.input.allowProjectRead, queueEdit?.input.projectReadVersion]);
+    const saved = editableProjectGrant(queueEdit?.input);
+    setGrant(canRead && saved ? { scope: readScope, ...saved } : null);
+  }, [canRead, readScope, queueEdit?.input]);
   const sharesHistory = useStoreSelector((s) => !!target && sharesHistoryWithNewProvider(
     s.turnsByThread[thread.threadId], target.provider, reEdit?.turnSeq,
   ));
   const effort = options.reasoningEffort ?? "";
   const speed = options.inferenceSpeed ?? "";
-  const mode = clampExecutionMode(options.executionMode, project?.maxExecutionMode);
   const queueSettings = useMemo(() => ({
     agentId, modelId: modelId || null, executionMode: mode,
   }), [agentId, modelId, mode]);
@@ -309,15 +347,15 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     }
   }, [doctorItems.length, doctorLoading, ssh]);
 
-  // Focus composer immediately whenever user opens or re-clicks a draft entry point
+  // Explicit draft entry points and task continuation request focus.
   useEffect(() => {
-    if (!isDraft || composerFocusSeq <= lastConsumedFocusSeq) return;
+    if (composerFocusSeq <= lastConsumedFocusSeq) return;
     const frame = requestAnimationFrame(() => {
       lastConsumedFocusSeq = Math.max(lastConsumedFocusSeq, composerFocusSeq);
       editorRef.current?.focus("end");
     });
     return () => cancelAnimationFrame(frame);
-  }, [composerFocusSeq, isDraft]);
+  }, [composerFocusSeq]);
 
   const reviewer = reviewerFor(agentId);
   const reviewAvailable =
@@ -349,7 +387,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     !staging &&
     (!autoReview || reviewAvailable);
   const hasContent = !!prompt.trim() || attachments.length > 0;
-  const canSubmit = hasContent && (queueEdit
+  const canSubmit = hasContent && !toolIssue && !checkingScope && (queueEdit
     ? !pending && !pickingFolder && !inputIssue
     : readyToSend && !forking && !(queueing && (reEdit || isDraft)));
 
@@ -363,15 +401,17 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const handleModeChange = (nextMode: AgentExecutionMode) => {
     if (nextMode === mode) return;
     const clamped = clampExecutionMode(nextMode, project?.maxExecutionMode);
+    setGrant(null);
+    setExternal(null);
     void storeActions.updateThread({ threadId: thread.threadId, executionMode: clamped });
   };
 
   const slashItems = useMemo<SlashItem[]>(() => {
-    const items: SlashItem[] = builtin ? [] : [
+    const items: SlashItem[] = builtin && !canRead ? [] : [
       { cmd: "/plan", desc: t("slashPlanDesc"), run: () => handleModeChange("plan") },
       { cmd: "/supervised", desc: t("slashSupervisedDesc"), run: () => handleModeChange("supervised") },
     ];
-    if (!ssh && !builtin) {
+    if (!ssh && (!builtin || canRead)) {
       items.push(
         { cmd: "/auto-edit", desc: t("slashAutoEditDesc"), run: () => handleModeChange("accept_edits") },
         { cmd: "/full-access", desc: t("slashFullAccessDesc"), run: () => handleModeChange("auto") }
@@ -424,6 +464,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   }, [
     activeSlashQuery,
     builtin,
+    canRead,
     draft,
     isDraft,
     lastTurnSeq,
@@ -449,7 +490,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     const before = prompt.slice(0, activeMention.startIndex);
     const reference = `\`${filePath}\``;
     draft.setPrompt(`${before}${reference} `);
-    // A file reference is plain text. Only the separate checkbox grants access.
+    // A file reference is plain text. Only the per-message controls grant access.
     setMention({ draft, reference });
     requestAnimationFrame(() => editorRef.current?.focus("end"));
   };
@@ -531,7 +572,9 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const finishQueuedEdit = (save: boolean) => {
     if (!queueEdit) return;
     storeActions.finishQueuedEdit(thread.threadId, queueEdit.id, save,
-      composingBuiltin ? { allowProjectRead, projectReadVersion } : undefined);
+      composingBuiltin ? { allowProjectRead, projectReadVersion, toolGrants, ollieSkill } : undefined);
+    setPickedSkill(null);
+    setExternal(null);
     setExpanded(false);
     editorRef.current?.focus("end");
   };
@@ -552,6 +595,10 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     if (!canSubmit) return;
     const finish = draft.begin(current, "send");
     if (!finish) return;
+    // Even a failed submission can leave a different prompt in the editor.
+    if (executing) setGrant(null);
+    setPickedSkill(null);
+    setExternal(null);
     let accepted = false;
     try {
       accepted = await storeActions.sendOrQueueMessage({
@@ -563,7 +610,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
         executionMode: mode,
         attachments: attachments.length > 0 ? attachments : undefined,
         autoReview,
-        ...(builtin && { allowProjectRead, projectReadVersion }),
+        ...(builtin && { allowProjectRead, projectReadVersion, toolGrants, ollieSkill }),
         ...(current.reEdit ? { editFromSeq: current.reEdit.turnSeq } : {}),
       });
       if (accepted) {
@@ -582,12 +629,12 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     else if (reEdit && !pending) draft.cancelReEdit();
   };
 
-  const modeOptions = useMemo(
-    () => executionModeOptions(t, project?.maxExecutionMode, { remote: !!ssh, agentId }),
-    [project?.maxExecutionMode, ssh, agentId, t]
-  );
+  const modeOptions = useMemo(() => {
+    const items = executionModeOptions(t, project?.maxExecutionMode, { remote: !!ssh, agentId });
+    return builtin ? items.map(item => ({ ...item, description: t(ollieModeHints[item.value]) })) : items;
+  }, [project?.maxExecutionMode, ssh, agentId, builtin, t]);
   const genericStdio = customAgents.some((a) => a.agentId === agentId && a.protocol === "generic-stdio");
-  const permissionScope = genericStdio
+  const permissionScope = builtin ? "olliePermissionScope" : genericStdio
     ? "modeStdioScope"
     : agentId === "dsh"
       ? "modeDshScope"
@@ -769,7 +816,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           </div>
         ) : composingBuiltin && readTarget && !!attachments.length && (
           <div className="collaboration-note" role="status">
-            <Paperclip size={14} />{t("ollieImageScope", { provider: providerLabel(readTarget.provider, locale === "zh-CN") })}
+            <Paperclip size={14} />{t(attachments.some(isOllieDocument) ? "ollieDocumentScope" : "ollieImageScope",
+              { provider: providerLabel(readTarget.provider, locale === "zh-CN") })}
           </div>
         )}
 
@@ -832,31 +880,80 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           <div className="collaboration-note" role="status"><AtSign size={13} />{mentionHint}</div>
         )}
         {canRead && readTarget && (
-          <label className="ollie-project-read">
-            <input type="checkbox" checked={allowProjectRead} disabled={!!pending || forking}
-              onChange={(event) => setGrant(event.target.checked ? { scope: readScope, version: PROJECT_READ_VERSION } : null)} />
-            <span>{t(legacyRead ? "ollieReadLegacy" : "ollieRead")}</span>
-            <span className="field-hint">{t(legacyRead ? "ollieReadLegacyScope" : "ollieReadScope", {
-              provider: providerLabel(readTarget.provider, locale === "zh-CN"),
-            })}</span>
-          </label>
+          <div className="ollie-project-access" data-executing={executing}>
+            <div className="ollie-access-row">
+              <strong>{t("ollieThisMessage")}</strong>
+              <div className="ollie-access-choices" role="group" aria-label={t("ollieThisMessage")}>
+                <button type="button" aria-pressed={!allowProjectRead} disabled={!!pending || forking}
+                  onClick={() => setGrant(null)}>{t("ollieOff")}</button>
+                <button type="button" aria-pressed={allowProjectRead && !executing}
+                  disabled={!!pending || forking} title={t(legacyRead ? "ollieReadLegacy" : "ollieRead")}
+                  onClick={() => !legacyRead && setGrant({ scope: readScope, version: PROJECT_READ_VERSION })}>
+                  {t(legacyRead ? "ollieReadLegacy" : "ollieReadOnly")}
+                </button>
+                <button type="button" aria-pressed={executing} disabled={!canExecute || !!pending || forking}
+                  title={t(!canExecute ? mode === "plan" ? "olliePlanScope" : "ollieReauthorize" : ollieModeHints[mode])}
+                  onClick={() => setGrant({ scope: readScope, version: PROJECT_EXECUTION_VERSION })}>
+                  {t("ollieExecute")}
+                </button>
+              </div>
+              {executing && <strong className="ollie-access-mode">{formatModeLabel(mode, t)}</strong>}
+            </div>
+            <div className="ollie-access-info" role="status">
+              {executing && <strong>{t(ollieModeHints[mode])} </strong>}
+              {t(executing ? "ollieExecuteScope" : legacyRead ? "ollieReadLegacyScope"
+                : allowProjectRead ? "ollieReadScope" : mode === "plan" ? "olliePlanScope"
+                : queueEdit?.input.projectReadVersion === PROJECT_EXECUTION_VERSION ? "ollieReauthorize" : "ollieOffScope",
+              { provider: providerLabel(readTarget.provider, locale === "zh-CN") })}
+              {executing && !project.isGitRepo && <strong> {t("ollieNoUndo")}</strong>}
+            </div>
+          </div>
+        )}
+        {toolGrants && readTarget ? (
+          <OllieToolSelection {...toolOptions} provider={providerLabel(readTarget.provider, locale === "zh-CN")} />
+        ) : queueEdit?.input.toolGrants?.length ? (
+          <div className="ollie-access-info ollie-tool-edit">{t("ollieToolsEdit")}</div>
+        ) : null}
+        {ollieSkill ? (
+          <div className="ollie-access-row ollie-tool-selection ollie-picked-skill">
+            <button type="button" disabled={!!pending || forking} onClick={() => setPickedSkill(null)}>
+              <BookOpen size={13} /><bdi>{ollieSkill.name}</bdi><X size={12} />
+            </button>
+            <span>{locale === "zh-CN" ? "完整技能文字将随本条消息发给模型。" : "The full skill text goes to the model with this message."}</span>
+          </div>
+        ) : queueEdit?.input.ollieSkill ? (
+          <div className="ollie-access-info ollie-tool-edit">{locale === "zh-CN" ? "编辑后如需使用原技能，请重新选择。" : "Reselect a skill to include it in this edit."}</div>
+        ) : null}
+        {toolIssue && (
+          <div className="collaboration-note ollie-model-warning" role="status">
+            <AlertTriangle size={14} /><span>{t(toolIssue)}</span>
+            {toolIssue !== "ollieComputerPaused" && (
+              <button className="config-link-btn" type="button" onClick={() => storeActions.openSettings("mcp")}>
+                {t("ollieToolSettings")}
+              </button>
+            )}
+          </div>
         )}
         <div className="composer-toolbar">
           <div className="composer-controls">
-            {attachmentPolicy !== "none" && <button
+            <button
               type="button"
               className={queueEdit ? "btn btn-sm compose-queue-attach" : "icon-btn"}
-              title={`${attachmentLabel} (${t("attachmentsLimit")})`}
+              title={`${attachmentLabel} · ${composingBuiltin ? attachmentHint + "\n" : ""}${t("attachmentsLimit")}`}
               aria-label={attachmentLabel}
               disabled={forking || !!pending || attachments.length >= MAX_ATTACHMENTS}
               onClick={() => void fileInput.pickFiles()}
             >
               <Paperclip size={15} />
               {queueEdit && <span>{attachmentLabel}</span>}
-            </button>}
+            </button>
+            {toolsSupported && <OllieToolPicker {...toolOptions} settings={settings} mode={mode} />}
+            {composingBuiltin && <OllieSkillPicker projectId={thread.projectId} selected={ollieSkill}
+              disabled={!canPickSkill || !!pending || forking}
+              pick={skill => setPickedSkill(skill ? { scope: readScope, skill } : null)} />}
 
             {queueEdit ? (
-              <span className="compose-queue-attach-hint">{t(attachmentPolicy === "images" ? "ollieImages" : composingBuiltin ? "ollieTextOnly" : "queueAttachHint")}</span>
+              <span className="compose-queue-attach-hint">{composingBuiltin ? attachmentHint : t("queueAttachHint")}</span>
             ) : (
               <>
                 {(canMentionWorkspace || (!ssh && !composingBuiltin) || reviewer) && (
@@ -929,12 +1026,11 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           </div>
 
           <div className="composer-actions">
+            {settings.computerUse?.enabled && !ssh && ((!builtin && !queueEdit) || controlsComputer || computerSelected) && (
+              <ComputerScopePill threadId={thread.threadId} />
+            )}
             {!queueEdit && (
               <>
-                {computerUseEnabled && !ssh && !builtin && (
-                  <ComputerScopePill threadId={thread.threadId} />
-                )}
-
                 {!isDraft && (
                   <ContextUsageRing
                     thread={thread}
@@ -945,7 +1041,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                   />
                 )}
 
-                {!builtin && <Select
+                {(!builtin || toolsSupported) && <Select
                   className={`compose-permissions mode-${mode}`}
                   size="compact"
                   prefix={modeIcon}

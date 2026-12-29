@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Headless session, workspace and agent orchestration for Ollie"
 
 [dependencies]
+dom_query = "0.30.1"
 ollie-remote.workspace = true
 serde.workspace = true
 base64 = "0.23"
@@ -34,14 +35,25 @@ keyring.workspace = true
 which.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
+calamine = { version = "0.41", default-features = false }
+lopdf = { version = "0.48", default-features = false }
+quick-xml = "0.42"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Power", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_System_Power", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 
 [dev-dependencies]
+cfb = "0.17"
 rusqlite.workspace = true
 rsa = "0.10"
 

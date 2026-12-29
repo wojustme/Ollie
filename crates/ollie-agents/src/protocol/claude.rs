@@ -173,7 +173,10 @@ pub fn format_claude_permission_response(
 ) -> Value {
     let is_allow = matches!(
         decision,
-        ApprovalDecision::Allow | ApprovalDecision::AllowTurn | ApprovalDecision::AllowAlways
+        ApprovalDecision::Allow
+            | ApprovalDecision::AllowTurn
+            | ApprovalDecision::AllowSession
+            | ApprovalDecision::AllowAlways
     );
     let msg = reason
         .filter(|s| !s.trim().is_empty())

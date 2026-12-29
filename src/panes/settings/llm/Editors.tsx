@@ -7,7 +7,7 @@ import {
   deepseekFormats, listLlmModels, providerLabel, supportedEfforts, testLlmConnection, type LlmModel, type LlmProvider, type LlmProtocol,
 } from "../../../ipc/llm";
 import {
-  blankModel, duplicateName, effortLabels, isPreset, knownModel, modelsForProbe, protocolLabel, protocolsFor, validEndpoint, validModel, validModelId,
+  blankModel, deepseekProtocols, effortLabels, knownModel, modelsForProbe, protocolLabel, validModel, validModelId,
 } from "./model";
 import { ModelPicker } from "./ModelPicker";
 
@@ -54,19 +54,15 @@ function Editor({ title, close, apply, action, children, danger, error, disabled
   );
 }
 
-function invalidIdMessage(protocol: LlmProtocol, zh: boolean) {
-  if (protocol === "google-generative-ai") {
-    return zh ? "Google 模型 ID 只支持字母、数字、点、下划线和连字符。请移除 models/ 前缀，修改或移除不兼容的 ID。"
-      : "Use only letters, digits, dots, underscores and hyphens in Google model IDs. Remove the models/ prefix and edit or remove incompatible IDs.";
-  }
+function invalidIdMessage(zh: boolean) {
   return zh ? "请输入不含空格的模型 ID" : "Enter a model ID without whitespace";
 }
 
 function Capabilities({ model, update, protocol, providerId }: {
-  model: LlmModel; update: (model: LlmModel) => void; protocol?: LlmProtocol; providerId: string;
+  model: LlmModel; update: (model: LlmModel) => void; protocol: LlmProtocol; providerId: string;
 }) {
   const zh = useI18n().locale === "zh-CN";
-  const efforts = protocol ? supportedEfforts(protocol, providerId) : [];
+  const efforts = supportedEfforts(protocol, providerId);
   const noVision = knownModel(providerId, model.id)?.vision === false;
   const labels = effortLabels(zh);
   return <>
@@ -107,45 +103,34 @@ export function ImportEditor({ provider, models, save, ...props }: Omit<EditorPr
   );
 }
 
-export function ConnectionEditor({ provider, providers, save, disconnect, preview, remove, busy, error, ...props }: EditorProps & {
-  provider?: LlmProvider; providers: LlmProvider[]; preview: boolean; disconnect: () => void;
+export function ConnectionEditor({ provider, save, disconnect, preview, busy, error, disconnectWarning, ...props }: Omit<EditorProps, "remove"> & {
+  provider: LlmProvider; preview: boolean; disconnect: () => void; disconnectWarning?: string;
   save: (provider: LlmProvider, apiKey: string | null, ticket: string | null) => void;
 }) {
   const zh = useI18n().locale === "zh-CN";
-  const [id] = useState(() => provider?.id ?? crypto.randomUUID());
-  const protocols = protocolsFor(id);
-  const protocolTitle = zh ? id === "deepseek" ? "通信协议" : "API 协议" : "API format";
-  const custom = !isPreset(id);
-  const [protocol, setProtocol] = useState<LlmProtocol>(provider?.protocol ?? "openai-completions");
-  const [name, setName] = useState(provider?.name ?? "");
-  const [baseUrl, setUrl] = useState(provider?.url ?? "");
-  const url = id === "deepseek" ? deepseekFormats[protocol]?.url ?? "" : baseUrl;
+  const { id, models } = provider;
+  const protocolTitle = zh ? "通信协议" : "API format";
+  const [protocol, setProtocol] = useState(provider.protocol);
+  const url = deepseekFormats[protocol]?.url ?? "";
   const [key, setKey] = useState("");
-  const suggested = provider?.models.find(m => m.enabled) ?? provider?.models[0];
+  const suggested = models.find(m => m.enabled) ?? models[0];
   const [probe, setProbe] = useState(suggested ?? blankModel());
   const [candidates, setCandidates] = useState<LlmModel[]>();
   const [loading, setLoading] = useState(false);
   const [listError, setListError] = useState("");
   const modelId = probe.id.trim();
-  const stored = provider?.models.find(m => m.id === modelId);
-  const models = provider?.models ?? [];
+  const stored = models.find(m => m.id === modelId);
   const [testing, setTesting] = useState(false);
   const [testError, setTestError] = useState("");
   const [ticket, setTicket] = useState<string | null>(null);
-  const needsKey = !provider?.connected || provider.url !== url.trim() || provider.protocol !== protocol;
+  const needsKey = !provider.connected || provider.url !== url || provider.protocol !== protocol;
   const needsTest = needsKey || !!key;
-  const draft: LlmProvider = {
-    id, name: name.trim(), url: url.trim(), protocol, version: provider?.version ?? "", connected: !!provider?.connected,
-    models: modelsForProbe(provider, probe),
-  };
-  const invalid = duplicateName(providers, draft) ? zh ? "服务商名称已存在" : "Provider name already in use"
-    : url && !validEndpoint(draft.url) ? zh ? "请使用不含凭据、查询参数或锚点的 HTTPS 地址。" : "Use HTTPS without credentials, query or fragment."
-    : /[^!-~]/.test(key) ? zh ? "密钥只能包含可见的 ASCII 字符" : "Use a key with printable ASCII characters and no spaces"
-    : "";
+  const draft = { ...provider, url, protocol, models: modelsForProbe(provider, probe) };
+  const invalid = /[^!-~]/.test(key) ? zh ? "密钥只能包含可见的 ASCII 字符" : "Use a key with printable ASCII characters and no spaces" : "";
   const modelError = draft.models.length > 128 ? zh ? "每个服务商最多添加 128 个模型。" : "Limit of 128 models per provider."
-    : !draft.models.every(model => validModelId(model.id, protocol)) ? invalidIdMessage(protocol, zh)
+    : !draft.models.every(model => validModelId(model.id)) ? invalidIdMessage(zh)
     : "";
-  const incomplete = !!invalid || !draft.name || !draft.url || (needsKey && !key);
+  const incomplete = !!invalid || !url || (needsKey && !key);
   const canTest = !incomplete && !!modelId && !modelError;
   const pending = testing || loading || busy;
 
@@ -206,53 +191,39 @@ export function ConnectionEditor({ provider, providers, save, disconnect, previe
     }
   }
 
-  const title = provider ? providerLabel(provider, zh) + (zh ? " · 连接设置" : " · Connection")
-    : zh ? "添加自定义服务商" : "Add custom provider";
+  const title = providerLabel(provider, zh) + (zh ? " · 连接设置" : " · Connection");
   const danger = [];
-  if (provider?.connected) danger.push({
+  if (provider.connected) danger.push({
     label: zh ? "断开连接" : "Disconnect", run: disconnect,
-    hint: zh ? "密钥将被清除，模型配置会保留。" : "The key will be cleared while keeping model settings. ",
+    hint: (disconnectWarning ? disconnectWarning + (zh ? "" : " ") : "") +
+      (zh ? "密钥将被清除，模型配置会保留。" : "The key will be cleared while keeping model settings. "),
   });
-  if (provider && custom) danger.push({ label: zh ? "删除服务商" : "Delete provider", run: remove });
   return (
     <Editor {...props} title={title} danger={danger} busy={pending} error={testError || invalid || modelError || error}
       apply={() => save(draft, key || null, ticket)}
       disabled={incomplete || !!modelError || (needsTest && !ticket) || !!testError}
       action={zh ? "保存" : "Save"}>
-      {protocols.length > 1 && <div className={custom ? "llm-form-pair" : undefined}>
-        {custom && <label className="field-group">
-          <span className="field-label">{zh ? "服务商名称" : "Provider name"}</span>
-          <input autoFocus className="input" value={name} required maxLength={60}
-            onChange={e => { invalidate(); setName(e.target.value); }} placeholder={zh ? "例如 公司网关" : "e.g. Team gateway"} />
-        </label>}
-        <div className="field-group">
-          <span className="field-label">{protocolTitle}</span>
-          <Select<LlmProtocol> ariaLabel={protocolTitle} disabled={pending} value={protocol}
-            options={protocols.map(value => ({ value, label: protocolLabel(id, value, zh) }))}
-            onChange={value => {
-              if (value === protocol) return;
-              if (id === "deepseek") invalidate(true);
-              else changeCredentials("");
-              setProtocol(value);
-            }} />
-        </div>
-      </div>}
+      <div className="field-group">
+        <span className="field-label">{protocolTitle}</span>
+        <Select<LlmProtocol> ariaLabel={protocolTitle} disabled={pending} value={protocol}
+          options={deepseekProtocols.map(value => ({ value, label: protocolLabel(value, zh) }))}
+          onChange={value => {
+            if (value === protocol) return;
+            invalidate(true);
+            setProtocol(value);
+          }} />
+      </div>
       <label className="field-group">
-        <span className="field-label">{zh ? "服务地址" : "Base URL"}
-          {protocols.length === 1 && <span>{protocolLabel(id, protocol, zh)}</span>}</span>
-        <input className="input" value={url} onChange={e => { changeCredentials(""); setUrl(e.target.value); }}
-          type="url" required readOnly={!custom} maxLength={2048} placeholder="https://gateway.example.com/v1" />
-        {custom && <span className="field-hint">{zh
-          ? "配置 Kimi 或 OpenRouter 时，请按服务商文档选择兼容协议，填写基础地址。"
-          : "For Kimi or OpenRouter, check the provider’s documentation for the compatible format and base URL."}</span>}
+        <span className="field-label">{zh ? "服务地址" : "Base URL"}</span>
+        <input className="input" value={url} type="url" readOnly />
       </label>
       <label className="field-group">
         <span className="field-label">API Key<span>{preview ? zh ? "仅输入虚构值" : "Dummy values only"
           : zh ? "保存在系统凭据库" : "Stored in the system keychain"}</span></span>
-        <input className="input" autoFocus={!custom} type="password" autoComplete="new-password"
+        <input className="input" autoFocus type="password" autoComplete="new-password"
           required={needsKey} maxLength={2000} value={key} onChange={e => changeCredentials(e.target.value)}
           placeholder={!needsKey ? zh ? "已保存，留空不更换" : "Saved. Leave blank to keep"
-            : provider?.connected ? zh ? "地址或协议已变更，请重新输入密钥" : "URL or format changed. Re-enter your key"
+            : provider.connected ? zh ? "地址或协议已变更，请重新输入密钥" : "URL or format changed. Re-enter your key"
             : zh ? "输入 API Key" : "Enter API key"} />
       </label>
       <div className="field-group">
@@ -274,9 +245,9 @@ export function ConnectionEditor({ provider, providers, save, disconnect, previe
           : <span className="field-hint">{zh ? "未返回模型，请手动填写 ID。" : "No models returned. Enter an ID manually."}</span>)}
         {modelId && !stored && <span className="field-hint">{zh ? "保存时将添加此模型。未知能力默认关闭。" : "Saving adds this model. Unknown capabilities default to off."}</span>}
       </div>
-      {modelId && !stored && <Capabilities model={probe} providerId={id} protocol={id === "deepseek" ? protocol : undefined}
+      {modelId && !stored && <Capabilities model={probe} providerId={id} protocol={protocol}
         update={value => { invalidate(); setProbe(value); }} />}
-      {provider?.connected && needsTest && <div className="field-hint">{zh
+      {provider.connected && needsTest && <div className="field-hint">{zh
         ? "更换密钥、协议或地址后，原有会话需重新选择模型。"
         : "Choose the model again in existing chats after changing the key, format or URL."}</div>}
       <div className="llm-test">
@@ -311,7 +282,7 @@ export function ModelEditor({ provider, model, save, remove, ...props }: EditorP
       apply={() => save(updated)} disabled={duplicate || !validModel(updated, provider.protocol, provider.id)}
       error={duplicate ? zh ? "当前服务商已有该模型 ID" : "Model ID already in use for this provider"
         : updated.context > maxContext ? zh ? `上下文窗口不能超过 ${maxContext} tokens。` : `Context window cannot exceed ${maxContext} tokens.`
-        : updated.id && !validModelId(updated.id, provider.protocol) ? invalidIdMessage(provider.protocol, zh) : props.error}
+        : updated.id && !validModelId(updated.id) ? invalidIdMessage(zh) : props.error}
       danger={model ? [{ label: zh ? "移除模型" : "Remove model", run: remove }] : []}>
       <label className="field-group">
         <span className="field-label">{zh ? "模型 ID" : "Model ID"}</span>

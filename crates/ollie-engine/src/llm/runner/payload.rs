@@ -16,12 +16,25 @@ pub(super) struct Prompt<'a> {
 }
 
 pub(super) fn definitions(target: &Target) -> Value {
-    let mut tools = tools::definitions();
+    let mut tools = if target.allow_read {
+        tools::definitions(target.allow_actions)
+    } else {
+        json!([])
+    };
     if !target.extended_read {
         tools
             .as_array_mut()
             .unwrap()
             .retain(|t| super::legacy_tool(t["function"]["name"].as_str().unwrap_or_default()));
+    }
+    if target.can_plan() {
+        tools.as_array_mut().unwrap().push(tools::plan_definition());
+    }
+    if let Some(external) = &target.external {
+        tools
+            .as_array_mut()
+            .unwrap()
+            .extend(external.definitions().cloned());
     }
     if target.protocol == OpenaiCompletions {
         return tools;
@@ -53,7 +66,7 @@ pub(super) fn definitions(target: &Target) -> Value {
     if target.chatgpt {
         json!([{
             "type":"namespace", "name":PROJECT_NAMESPACE,
-            "description":"Read-only file access for this project during this turn.",
+            "description": if target.external.is_some() { "Ollie tools authorized for this message only, subject to the conversation's approval settings." } else if target.allow_actions { "Tools for this local project, subject to this turn's approvals." } else if target.allow_read { "Read-only file access for this project during this turn." } else { "Maintain the task checklist only. No file or external access." },
             "tools":tools,
         }])
     } else if target.protocol == GoogleGenerativeAi {
@@ -77,6 +90,17 @@ fn image(target: &Target, url: &str) -> Result<Value, &'static str> {
             json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}})
         }
         GoogleGenerativeAi => json!({"inlineData":{"mimeType":mime,"data":data}}),
+    })
+}
+
+// A screenshot is transient visual context, never a tool's text field or a
+// public event. Follow the native tool results with the current observation.
+pub(super) fn observation(target: &Target, url: &str) -> Result<Value, &'static str> {
+    let part = image(target, url)?;
+    Ok(if target.protocol == GoogleGenerativeAi {
+        json!({"role":"user","parts":[part]})
+    } else {
+        json!({"role":"user","content":[part]})
     })
 }
 

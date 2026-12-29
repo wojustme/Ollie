@@ -71,18 +71,13 @@ async fn server(
 }
 
 #[tokio::test]
-async fn discovery_is_explicit_paginated_and_leaves_no_credentials_or_settings() {
-    let (_tmp, engine, _) = make_test_engine();
+async fn openai_catalogue_paginates_and_deduplicates_model_ids() {
     for protocol in [OpenaiCompletions, OpenaiResponses] {
         let (draft, task) = server(protocol, vec![
             page(json!({"data":[{"id":"org/a"},{"id":"invalid id"}],"has_more":true,"last_id":"org/a"})),
             page(json!({"data":[{"id":"org/a"},{"id":"b","context_length":32768,"name":"Beta"}]})),
         ]).await;
-        assert!(engine.list_llm_models(draft.clone(), None).await.is_err());
-        let models = engine
-            .list_llm_models(draft, Some(KEY.into()))
-            .await
-            .unwrap();
+        let models = list(&draft, KEY).await.unwrap();
         assert_eq!(
             task.await.unwrap(),
             ["/v1/models", "/v1/models?after=org%2Fa"]
@@ -95,15 +90,11 @@ async fn discovery_is_explicit_paginated_and_leaves_no_credentials_or_settings()
         assert!(models
             .iter()
             .all(|m| m.enabled && !m.vision && !m.tools && m.efforts.is_empty()));
-        assert_eq!(engine.get_llm_config().unwrap(), LlmConfig::default());
-        assert!(engine.llm.vault.entries.lock().is_empty());
-        assert!(engine.llm.verified.lock().is_none());
     }
 }
 
 #[tokio::test]
 async fn openrouter_catalogue_imports_only_advertised_inputs_and_tools() {
-    let (_tmp, engine, _) = make_test_engine();
     let (draft, task) = server(
         OpenaiCompletions,
         vec![page(json!({"data":[
@@ -114,10 +105,7 @@ async fn openrouter_catalogue_imports_only_advertised_inputs_and_tools() {
         ]}))],
     )
     .await;
-    let models = engine
-        .list_llm_models(draft, Some(KEY.into()))
-        .await
-        .unwrap();
+    let models = list(&draft, KEY).await.unwrap();
     assert_eq!(task.await.unwrap(), ["/v1/models"]);
     assert!(models[0].vision && models[0].tools && models[0].efforts.is_empty());
     assert!(!models[1].vision && !models[1].tools);
@@ -145,7 +133,19 @@ async fn deepseek_catalogue_uses_the_official_route_and_optional_capability_fiel
     .await;
     provider.id = DEEPSEEK_PROVIDER_ID.into();
     provider.url = provider.url.trim_end_matches("/v1/").into();
-    let models = list(&provider, KEY).await.unwrap();
+    provider.name = "DeepSeek".into();
+    let (_tmp, engine, _) = make_test_engine();
+    assert!(engine
+        .list_llm_models(provider.clone(), None)
+        .await
+        .is_err());
+    let models = engine
+        .list_llm_models(provider, Some(KEY.into()))
+        .await
+        .unwrap();
+    assert_eq!(engine.get_llm_config().unwrap(), LlmConfig::default());
+    assert!(engine.llm.vault.entries.lock().is_empty());
+    assert!(engine.llm.verified.lock().is_none());
     assert_eq!(task.await.unwrap(), ["/models"]);
     assert_eq!(models.len(), 4);
     assert_eq!(models[0].name, "DeepSeek-V4.1-Flash");
@@ -169,6 +169,28 @@ async fn deepseek_catalogue_uses_the_official_route_and_optional_capability_fiel
         .unwrap();
     official.models = models;
     super::super::validate(&official).unwrap();
+}
+
+#[tokio::test]
+async fn deepseek_can_list_with_a_saved_key_without_changing_the_connection() {
+    let (_tmp, engine, _) = make_test_engine();
+    let (draft, task) = server(
+        OpenaiCompletions,
+        vec![page(json!({"data":[{"id":"deepseek-flash"}]}))],
+    )
+    .await;
+    let mut config = LlmConfig::default();
+    let saved = &mut config.providers[0];
+    saved.url = draft.url.trim_end_matches("/v1/").into();
+    saved.connected = true;
+    saved.version = Uuid::new_v4().to_string();
+    engine.llm.vault.write(saved, KEY).unwrap();
+    let provider = saved.clone();
+    engine.store.save_llm_config(&config).unwrap();
+    let models = engine.list_llm_models(provider, None).await.unwrap();
+    assert_eq!(models, [deepseek_model("deepseek-flash").unwrap()]);
+    assert_eq!(task.await.unwrap(), ["/models"]);
+    assert_eq!(engine.get_llm_config().unwrap(), config);
 }
 
 #[tokio::test]
@@ -240,9 +262,8 @@ async fn deepseek_presets_fill_missing_data_only_for_the_official_provider() {
 }
 
 #[tokio::test]
-async fn anthropic_uses_saved_key_and_only_explicit_capabilities() {
-    let (_tmp, engine, _) = make_test_engine();
-    let (mut saved, task) = server(
+async fn anthropic_catalogue_uses_only_explicit_capabilities() {
+    let (draft, task) = server(
         AnthropicMessages,
         vec![
             page(
@@ -255,20 +276,13 @@ async fn anthropic_uses_saved_key_and_only_explicit_capabilities() {
         ],
     )
     .await;
-    saved.connected = true;
-    saved.version = Uuid::new_v4().to_string();
-    let mut config = LlmConfig::default();
-    config.providers.push(saved.clone());
-    engine.store.save_llm_config(&config).unwrap();
-    engine.llm.vault.write(&saved, KEY).unwrap();
-    let models = engine.list_llm_models(saved, None).await.unwrap();
+    let models = list(&draft, KEY).await.unwrap();
     assert_eq!(task.await.unwrap(), ["/v1/models", "/v1/models?after_id=a"]);
     assert_eq!(models[0].name, "Alpha");
     assert_eq!(models[0].context, 200000);
     assert!(models[0].vision && !models[0].tools);
     assert_eq!(models[0].efforts, ["high"]);
     assert!(models[1].efforts.is_empty() && !models[1].vision);
-    assert_eq!(engine.get_llm_config().unwrap(), config);
 }
 
 #[tokio::test]

@@ -1,6 +1,5 @@
-import React, { useEffect, useMemo, useRef } from "react";
+import React from "react";
 import {
-  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Cpu,
@@ -17,10 +16,7 @@ import {
 import { useI18n } from "../../i18n";
 import { storeActions, useStoreSelector } from "../../ipc/store";
 import type { AppSettings, KeepAwakeMode } from "../../ipc/types";
-import {
-  getSelectableAgents,
-  toAgentSelectOption,
-} from "../../utils/agents";
+import { getAgentMeta } from "../../utils/agents";
 import { Select } from "../../components/Select";
 import { Switch } from "../../components/Switch";
 import type { SettingsSection } from "./SettingsWorkbench";
@@ -42,61 +38,11 @@ export const GeneralSettingsSection: React.FC<GeneralSettingsSectionProps> = ({
   const arch = useStoreSelector((s) => s.arch);
   const appVersion = useStoreSelector((s) => s.appVersion);
   const customAgents = useStoreSelector((s) => s.customAgents);
-  const doctorItems = useStoreSelector((s) => s.doctorItems);
-  const doctorLoading = useStoreSelector((s) => s.doctorLoading);
-  const doctorRequestedRef = useRef(false);
-
-  useEffect(() => {
-    if (
-      doctorItems.length === 0 &&
-      !doctorLoading &&
-      !doctorRequestedRef.current
-    ) {
-      doctorRequestedRef.current = true;
-      void storeActions.runDoctor();
-    }
-  }, [doctorItems.length, doctorLoading]);
-
-  const doctorReady = useStoreSelector((s) => s.doctorChecked);
-  const detectingAgents = !doctorReady && doctorLoading;
-
-  const selectableAgents = useMemo(
-    () =>
-      getSelectableAgents({
-        doctorItems,
-        settings,
-        customAgents,
-        includeBuiltin: true,
-        currentAgentId: settings.defaultAgentId,
-      }),
-    [doctorItems, settings, customAgents]
-  );
-
-  const runnableAgentsCount = useMemo(
-    () => selectableAgents.filter((a) => a.unavailableReason === null).length,
-    [selectableAgents]
-  );
-  const noInstalledAgents = doctorReady && runnableAgentsCount === 0;
-  const savedAgentUnavailable =
-    doctorReady &&
-    selectableAgents.some(
-      (a) => a.id === settings.defaultAgentId && a.unavailableReason !== null
-    );
-
-  const agentOptions = useMemo(
-    () =>
-      detectingAgents
-        ? []
-        : selectableAgents.map((item) => toAgentSelectOption(item, t)),
-    [detectingAgents, selectableAgents, t]
-  );
+  const defaultAgent = getAgentMeta(settings.defaultAgentId, customAgents);
 
   const openAgentsSection = () => {
-    if (onNavigateSection) {
-      onNavigateSection("agents");
-    } else {
-      storeActions.setActiveTab("agents");
-    }
+    if (onNavigateSection) onNavigateSection("agents");
+    else storeActions.openSettings("agents");
   };
 
   const themeChoices: Array<{
@@ -279,7 +225,7 @@ export const GeneralSettingsSection: React.FC<GeneralSettingsSectionProps> = ({
                 <p className="sw-card-desc">
                   {isZh
                     ? "配置发送按键、默认对话智能体以及外部编辑器联动"
-                    : "Configure message sending, default CLI agent, and external IDE integration"}
+                    : "Configure message sending, the desktop default agent, and external IDE integration"}
                 </p>
               </div>
             </div>
@@ -314,83 +260,19 @@ export const GeneralSettingsSection: React.FC<GeneralSettingsSectionProps> = ({
 
             <div className="sw-row-divider" />
 
-            <div className="sw-setting-block">
-              <div className="sw-setting-row">
-                <div className="sw-setting-copy">
-                  <span className="sw-setting-label">{t("defaultAgent")}</span>
-                  <span className="sw-setting-desc">
-                    {isZh
-                      ? "新建直接对话或未单独配置的本地项目中默认选用的智能体。"
-                      : "Default agent for new direct chats and local projects without an override."}
-                  </span>
-                </div>
-                <div className="sw-setting-control">
-                  <Select
-                    ariaLabel={t("defaultAgent")}
-                    value={settings.defaultAgentId}
-                    onChange={(val) =>
-                      void storeActions.updateSettings({ defaultAgentId: val })
-                    }
-                    loading={detectingAgents}
-                    disabled={detectingAgents}
-                    placeholder={
-                      detectingAgents
-                        ? t("detectingAgents")
-                        : noInstalledAgents
-                          ? t("noInstalledAgents")
-                          : undefined
-                    }
-                    options={agentOptions}
-                    footer={(close) => (
-                      <button
-                        type="button"
-                        className="ui-select-footer-btn"
-                        onClick={() => {
-                          close();
-                          openAgentsSection();
-                        }}
-                      >
-                        <span>{t("manageAgentsLink")}</span>
-                        <ArrowRight size={12} />
-                      </button>
-                    )}
-                  />
-                </div>
+            <div className="sw-setting-row">
+              <div className="sw-setting-copy">
+                <span className="sw-setting-label">{t("desktopDefaultAgent")}</span>
+                <span className="sw-setting-desc">{defaultAgent.name}</span>
               </div>
-
-              {noInstalledAgents ? (
-                <div className="agent-inline-alert danger">
-                  <div className="agent-inline-alert-body">
-                    <AlertTriangle size={14} />
-                    <span>{t("noInstalledAgentsHint")}</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    onClick={openAgentsSection}
-                    style={{ flexShrink: 0 }}
-                  >
-                    <span>{t("openAgentsManager")}</span>
-                    <ArrowRight size={11} />
-                  </button>
-                </div>
-              ) : savedAgentUnavailable ? (
-                <div className="agent-inline-alert warn">
-                  <div className="agent-inline-alert-body">
-                    <AlertTriangle size={14} />
-                    <span>{t("savedAgentMissingHint")}</span>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-xs"
-                    onClick={openAgentsSection}
-                    style={{ flexShrink: 0 }}
-                  >
-                    <span>{t("openAgentsManager")}</span>
-                    <ArrowRight size={11} />
-                  </button>
-                </div>
-              ) : null}
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm sw-agent-link"
+                onClick={openAgentsSection}
+              >
+                {t("goToAgents")}
+                <ArrowRight size={13} />
+              </button>
             </div>
 
             <div className="sw-row-divider" />

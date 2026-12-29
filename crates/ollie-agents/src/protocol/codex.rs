@@ -1709,6 +1709,7 @@ async fn handle_codex_line(
                 let decision_str = match decision {
                     ApprovalDecision::Allow
                     | ApprovalDecision::AllowTurn
+                    | ApprovalDecision::AllowSession
                     | ApprovalDecision::AllowAlways => "accept",
                     ApprovalDecision::Deny => "decline",
                 };

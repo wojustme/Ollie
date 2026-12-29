@@ -48,6 +48,7 @@ import { extractScreenshotPath, getScreenshotFileName } from "../ipc/computer";
 import { pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import { composerDrafts } from "../ipc/drafts";
 import { builtinModelName, isBuiltinAgent, isBuiltinContextFull, limitedChatgptVersion } from "../ipc/builtin";
+import { hasInterruptedSteps } from "../ipc/ollieUsage";
 import { ChatgptUsageButton } from "../components/ChatgptUsageButton";
 import { historyActions, isThreadRunning, reviewerForTurn, shouldShowContextTag } from "../ipc/collaboration";
 import {
@@ -81,6 +82,7 @@ import { CopyTurnId } from "../components/ConversationIds";
 import { TurnTimeline } from "../components/TurnTimeline";
 import { turnWaitLabel, turnWaitState } from "../utils/turnTimeline";
 import { Composer } from "../components/Composer";
+import { OllieTurnControls } from "../components/OllieTurnControls";
 import { QuickStartCards } from "../components/QuickStartCards";
 import { useProjectAgents } from "../components/useProjectAgents";
 import { useSshOnline } from "../components/SshStatus";
@@ -583,6 +585,7 @@ interface TurnViewProps {
   remote: boolean;
   busy: boolean;
   hasQueue: boolean;
+  latest: boolean;
   allowDiff: boolean;
   canFork: boolean;
   canRevert: boolean;
@@ -606,6 +609,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     remote,
     busy,
     hasQueue,
+    latest,
     allowDiff,
     canFork,
     canRevert,
@@ -626,7 +630,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     const planLimit = limitedChatgptVersion(turn, customAgents) !== null;
     const waiting = useStoreSelector((s) => turnWaitLabel(
       turnWaitState(turn, s.pendingApprovals, s.pendingQuestions), locale
-    ));
+    )) ?? (isRunning && turn.olliePaused ? (locale === "zh-CN" ? "已设置暂停" : "Pause requested") : null);
     const hasTimeline = !!(turn.reasoningText || turn.planItems.length || turn.toolCalls.length ||
       turn.footprint?.filesModified.length);
     const [copiedPrompt, setCopiedPrompt] = useState(false);
@@ -644,6 +648,10 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     const reviewSeq = turn.reviewOfSeq;
     const canRetry = !planLimit && (turn.status === "failed" || turn.status === "cancelled") &&
       reviewSeq == null && (!!turn.prompt.trim() || turn.attachments.length > 0);
+    const meter = turn.footprint?.builtinMeter;
+    const resume = canRetry && hasInterruptedSteps(turn) && isBuiltinAgent(turn.agentId, customAgents);
+    const backoff = useRetryAfter(canRetry ? meter?.retryAfter ?? null : null);
+    const retryDisabled = busy || !!backoff || (resume && hasQueue);
     const from = turn.handoffFromAgentId;
     const agentMeta = getAgentMeta(turn.agentId, customAgents);
     const builtinModel = useStoreSelector((s) =>
@@ -773,6 +781,9 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
       ? formatTurnUsageTooltip(turn.usage, locale)
       : undefined;
     const hasSnapshot = allowDiff && !!(turn.preSnapshotRef && turn.postSnapshotRef);
+    const latestBuiltin = latest && builtinModel !== null && !isRunning && !remote;
+    const canUndoFiles = latestBuiltin && hasSnapshot && (!!turn.footprint?.filesModified.length ||
+      turn.toolCalls.some((call) => (call.kind === "edit" || call.kind === "shell") && call.status !== "denied"));
     const snapshotShortRef = (turn.postSnapshotRef ?? turn.preSnapshotRef ?? "").slice(-7);
     const headerMeta = useMemo(
       () => {
@@ -979,6 +990,14 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
               />
             )}
 
+            {latestBuiltin && turn.footprint?.builtinContext?.builtin?.canContinue && (
+              <div className="turn-meta-bar">
+                <span>{t("ollieContinueHint")}</span>
+                <button type="button" className="btn btn-primary btn-sm" disabled={busy || hasQueue}
+                  onClick={() => storeActions.prepareContinuation(turn)}>{t("ollieContinue")}</button>
+              </div>
+            )}
+
             {isRunning && (
               <div className={turn.assistantText ? "turn-meta-bar is-live" : "turn-working-indicator"}>
                 <span className={`${turn.assistantText ? "turn-working-inline" : "turn-working-label"}${waiting ? " is-waiting" : ""}`} role="status">
@@ -1012,21 +1031,23 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
 
             {turn.status === "failed" && turn.errorMessage && (
               <div className="turn-error-banner">
-                <span className="turn-error-text" title={planLimit ? turn.errorMessage : undefined}>
+                <span className="turn-error-text" title={planLimit || meter?.rateLimited ? turn.errorMessage : undefined}>
                   {planLimit ? t("chatgptUsageLimit")
                     : builtinModel !== null && isBuiltinContextFull(turn.errorMessage) ? t("ollieContextFull")
+                    : meter?.rateLimited ? t("ollieRateLimit")
                     : turn.errorMessage}
+                  {backoff && <> {t("ollieBackoff", { time: backoff })}</>}
                 </span>
                 {planLimit ? <ChatgptUsageButton className="btn btn-xs btn-primary" /> : canRetry && (
                   <button
                     type="button"
                     className="btn btn-xs btn-danger turn-retry-btn"
-                    disabled={busy}
-                    title={t("retryTurnHint")}
+                    disabled={retryDisabled}
+                    title={t(resume ? "ollieResumeHint" : "retryTurnHint")}
                     onClick={() => onRetry(turn)}
                   >
                     <RotateCw size={12} />
-                    <span>{t("retryTurn")}</span>
+                    <span>{t(resume ? "ollieResumeDraft" : "retryTurn")}</span>
                   </button>
                 )}
               </div>
@@ -1038,16 +1059,16 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                 className={`turn-meta-bar${confirmingReview ? " is-confirming" : ""}`}
               >
                 <div className="turn-meta-actions">
-                  {canRetry && (
+                  {canRetry && (turn.status !== "failed" || !turn.errorMessage) && (
                       <button
                         type="button"
                         className="btn btn-xs turn-meta-retry-btn"
-                        disabled={busy}
-                        title={t("retryTurnHint")}
+                        disabled={retryDisabled}
+                        title={t(resume ? "ollieResumeHint" : "retryTurnHint")}
                         onClick={() => onRetry(turn)}
                       >
                         <RotateCw size={12} />
-                        <span>{t("retryTurn")}</span>
+                        <span>{t(resume ? "ollieResumeDraft" : "retryTurn")}</span>
                       </button>
                     )}
 
@@ -1078,6 +1099,16 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                     </button>
                   )}
 
+                  {canUndoFiles && (
+                    <button type="button" className="btn btn-ghost btn-xs turn-meta-action-btn"
+                      title={t("ollieUndoHint")} disabled={busy}
+                      onClick={() => storeActions.openModal({
+                        type: "recovery", threadId: turn.threadId, seq: turn.seq, undoFiles: true,
+                      })}>
+                      <RotateCcw size={12.5} />
+                      <span>{t("ollieUndoFiles")}</span>
+                    </button>
+                  )}
                   <span className="turn-meta-secondary">
                     {reviewer && (
                       <button
@@ -1137,8 +1168,14 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                   </span>
                 </div>
 
-                {(durationText || compactTokenText) && (
+                {(durationText || compactTokenText || meter) && (
                   <div className="turn-meta-stats">
+                    {meter && meter.requests > 1 && (
+                      <span className="turn-meta-stat">
+                        {t("ollieRequests", { count: meter.requests })}
+                        {meter.retries > 0 && <> · {t("ollieRetries", { count: meter.retries })}</>}
+                      </span>
+                    )}
                     {durationText && (
                       <span
                         className="turn-meta-stat turn-meta-duration"
@@ -1194,6 +1231,17 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     );
   }
 );
+
+function useRetryAfter(iso: string | null) {
+  const [, refresh] = useState(0);
+  const ms = iso ? Date.parse(iso) - Date.now() : 0;
+  useEffect(() => {
+    if (!(ms > 0)) return;
+    const handle = window.setTimeout(() => refresh(n => n + 1), Math.min(ms + 1, 2_000_000_000));
+    return () => window.clearTimeout(handle);
+  }, [ms]);
+  return iso && ms > 0 ? formatTurnTimestamp(iso) : null;
+}
 
 export const ConversationPane: React.FC = () => {
   const { t } = useI18n();
@@ -1314,6 +1362,10 @@ export const ConversationPane: React.FC = () => {
         pushToast(t("ollieRetryChanged"), "warn");
         return;
       }
+      if (hasInterruptedSteps(turn) && isBuiltinAgent(turn.agentId, customAgents)) {
+        storeActions.prepareInterruptedTurn(turn);
+        return;
+      }
       void storeActions.sendMessage({
         threadId: thread.threadId,
         prompt: turn.prompt,
@@ -1427,6 +1479,7 @@ export const ConversationPane: React.FC = () => {
             remote={!!project?.ssh}
             busy={busy || !online}
             hasQueue={hasQueue}
+            latest={turn === turns.at(-1)}
             allowDiff={allowDiff}
             {...historyActions(turn, turns, project, worktreePath)}
             reEditState={reEditState}
@@ -1661,6 +1714,13 @@ export const ConversationPane: React.FC = () => {
         </div>
       )}
 
+      <OllieTurnControls
+        key={"control-" + thread.threadId}
+        threadId={thread.threadId}
+        turn={runningTurn?.status === "running" && isBuiltinAgent(runningTurn.agentId, customAgents)
+          ? runningTurn : null}
+        awaitingApproval={threadApprovals.some(gate => gate.turnId === runningTurn?.turnId)}
+      />
       <Composer
         key={thread.threadId}
         thread={thread}

@@ -2,7 +2,7 @@ import type { RecoveryPreview, RecoveryStamp, RecoveryTarget, Rescue } from "./r
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
-import { attachmentName, type AttachmentSource } from "./attachmentBatch.ts";
+import { attachmentName, documentMime, ollieExtensions, type AttachmentPolicy, type AttachmentSource } from "./attachmentBatch.ts";
 import type {
   AgentDoctorItem,
   AppSettings,
@@ -231,7 +231,7 @@ export async function queueReceipt(threadId: string, requestId: string): Promise
 
 export async function sendMessage(input: SendMessageInput, requestId?: string): Promise<TurnRecord> {
   if (!isTauriRuntime()) return withPreview(async (api) => {
-    const turn = await api.sendMessage(input);
+    const turn = await api.sendMessage(input, undefined, !!requestId);
     if (requestId) api.acknowledgeMessage(input.threadId, requestId, turn.turnId);
     return turn;
   });
@@ -245,10 +245,20 @@ export async function reviewTurn(threadId: string, turnSeq: number): Promise<Tur
 
 export async function steerTurn(threadId: string, note: string, requestId?: string, turnId?: string): Promise<void> {
   if (!isTauriRuntime()) return withPreview(async (api) => {
-    await api.steerTurn(threadId, note);
+    await api.steerTurn(threadId, note, turnId);
     if (requestId && turnId) api.acknowledgeMessage(threadId, requestId, turnId);
   });
   return invoke<void>("steer_turn", { threadId, note, requestId, turnId });
+}
+
+export async function setOlliePaused(threadId: string, turnId: string, paused: boolean): Promise<void> {
+  if (!isTauriRuntime()) return withPreview((api) => api.setOlliePaused(threadId, turnId, paused));
+  return invoke<void>("set_ollie_paused", { threadId, turnId, paused });
+}
+
+export async function getOlliePaused(threadId: string, turnId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return withPreview((api) => api.getOlliePaused(threadId, turnId));
+  return invoke<boolean>("get_ollie_paused", { threadId, turnId });
 }
 
 export async function cancelTurn(threadId: string): Promise<void> {
@@ -264,7 +274,7 @@ export async function stageAttachment(source: AttachmentSource): Promise<Attachm
   const name = attachmentName(source);
   if (!isTauriRuntime()) {
     const file = await withPreview((api) => api.stageAttachment(name));
-    return { ...file, sizeBytes: source.size, mimeType: source.type || file.mimeType };
+    return { ...file, sizeBytes: source.size, mimeType: documentMime(name) ?? (source.type || file.mimeType) };
   }
   return invoke<AttachmentRef>("stage_attachment_bytes", new Uint8Array(await source.arrayBuffer()), {
     headers: { "x-ollie-filename": encodeURIComponent(name) },
@@ -667,16 +677,16 @@ export async function pickDirectory(defaultPath?: string): Promise<string | null
   return typeof selected === "string" ? selected : null;
 }
 
-export async function pickFiles(imagesOnly = false): Promise<string[]> {
+export async function pickFiles(policy: AttachmentPolicy = "all"): Promise<string[]> {
   if (!isTauriRuntime()) {
-    return (imagesOnly ? ["layout.png"] : ["README.md", "layout.png", "feedback.wav"]).map((name) =>
+    return (policy === "all" ? ["README.md", "layout.png", "feedback.wav"] : ["report.pdf", "metrics.xlsx", "server.log"]).map((name) =>
       `/Users/dev/workspace/ollie-desktop/${name}`
     );
   }
   const selected = await openNativeDialog({
     directory: false,
     multiple: true,
-    filters: imagesOnly ? [{ name: "PNG, JPEG, WebP", extensions: ["png", "jpeg", "jpg", "webp"] }] : undefined,
+    filters: policy === "all" ? undefined : [{ name: "Ollie Agent", extensions: ollieExtensions(policy === "documentsAndImages") }],
   });
   if (!selected) return [];
   return Array.isArray(selected) ? selected : [selected];

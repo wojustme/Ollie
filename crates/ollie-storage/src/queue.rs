@@ -216,7 +216,11 @@ impl OllieStore {
         }
         let mut thread = validate(&tx, entry)?;
         insert_turn_tx(&tx, turn)?;
-        thread.execution_mode = turn.execution_mode;
+        // A message queued before a Full access decision keeps its original
+        // limit for that turn, without reverting the conversation preference.
+        if thread.execution_mode != AgentExecutionMode::Auto {
+            thread.execution_mode = turn.execution_mode;
+        }
         thread.reasoning_effort.clone_from(&turn.reasoning_effort);
         thread.inference_speed.clone_from(&turn.inference_speed);
         thread.status = ThreadStatus::Running;
@@ -406,6 +410,30 @@ mod tests {
         store.delete_thread(&id).unwrap();
         assert_eq!(store.queue_receipt(&id, "b").unwrap(), None);
         assert_eq!(store.list_pending_messages(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn queued_turn_preserves_a_later_full_access_choice_without_elevating_the_message() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let id = fixture(&store);
+        let queued = entry(&id, "first");
+        add(&store, &queued).unwrap();
+        store
+            .update_thread(UpdateThreadInput {
+                thread_id: id.clone(),
+                execution_mode: Some(AgentExecutionMode::Auto),
+                ..Default::default()
+            })
+            .unwrap();
+        let turn = sample_turn(&id, 1, "first", "");
+        let thread = store
+            .create_queued_turn(&queued, &turn, Default::default())
+            .unwrap();
+        assert_eq!(thread.execution_mode, AgentExecutionMode::Auto);
+        assert_eq!(
+            store.get_turn(&turn.turn_id).unwrap().execution_mode,
+            AgentExecutionMode::Supervised
+        );
     }
 
     #[test]

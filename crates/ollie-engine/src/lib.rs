@@ -64,7 +64,7 @@ use ollie_workspace::{
     SnapshotPhase, WorktreeEngine,
 };
 use parking_lot::Mutex;
-use permissions::{EnginePermissionGate, EngineQuestionGate};
+use permissions::{EnginePermissionGate, EngineQuestionGate, TurnGrant};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -106,10 +106,14 @@ pub trait HostBridge: Send + Sync {
 }
 
 struct PendingApprovalEntry {
+    // Built-in patches and command lines are visible to the user while
+    // pending. Never make the approval database a copy of project contents.
+    preview: Option<serde_json::Value>,
     options: Vec<ollie_agents::ApprovalOptionHint>,
     thread_id: String,
     turn_id: String,
-    allow_turn: Option<Arc<AtomicBool>>,
+    grant: Arc<Mutex<TurnGrant>>,
+    tool: bool,
     tx: oneshot::Sender<ApprovalDecision>,
 }
 
@@ -290,7 +294,18 @@ impl OllieEngine {
         let settings = self.store.get_settings()?;
         let projects = self.store.list_projects()?;
         let threads = self.store.list_threads(None, true)?;
-        let pending_approvals = self.store.list_pending_approvals(None)?;
+        let mut pending_approvals = self.store.list_pending_approvals(None)?;
+        {
+            let pending = self.pending_approvals.lock();
+            for approval in &mut pending_approvals {
+                if let Some(preview) = pending
+                    .get(&approval.approval_id)
+                    .and_then(|p| p.preview.as_ref())
+                {
+                    approval.detail.clone_from(preview);
+                }
+            }
+        }
         let pending_questions = self.store.list_pending_questions(None)?;
         let accounts = self.store.list_accounts(None)?;
         let custom_agents = self.store.list_custom_agents()?;
@@ -474,7 +489,24 @@ impl OllieEngine {
                 .or_else(|| project_default.as_ref().map(|p| p.0.as_str()));
             let use_builtin = match selected {
                 Some(id) => self.is_llm_agent(id)?,
-                None => self.is_llm_agent(&self.store.get_settings()?.default_agent_id)?,
+                None => {
+                    // A direct chat without a selection inherits desktop defaults.
+                    // An explicit CLI selection already carries the draft's
+                    // choices, including a deliberate return to CLI defaults.
+                    let settings = self.store.get_settings()?;
+                    let id = settings.default_agent_id;
+                    let builtin = self.is_llm_agent(&id)?;
+                    if !builtin {
+                        if let Some(defaults) = settings.agent_overrides.get(&id) {
+                            input.model_id = defaults.default_model_id.clone();
+                            if input.reasoning_effort.is_none() {
+                                input.reasoning_effort = defaults.default_reasoning_effort.clone();
+                            }
+                        }
+                    }
+                    input.agent_id = Some(id);
+                    builtin
+                }
             };
             if use_builtin {
                 input.model_id = project_default
@@ -525,6 +557,10 @@ impl OllieEngine {
         self.store.list_snapshot_seqs(thread_id)
     }
 
+    pub fn builtin_usage(&self, days: u32) -> OllieResult<ollie_core::BuiltinUsage> {
+        self.store.builtin_usage(days)
+    }
+
     pub fn thread_usage(&self, thread_id: &str) -> OllieResult<ollie_core::ThreadUsage> {
         self.store.thread_usage(thread_id)
     }
@@ -572,91 +608,82 @@ impl OllieEngine {
             let mut pending = self.pending_approvals.lock();
             let entry = pending
                 .get(approval_id)
+                .filter(|entry| !entry.tx.is_closed())
                 .ok_or_else(|| OllieError::InvalidInput("approval is no longer active".into()))?;
+            let grant = match decision {
+                ApprovalDecision::AllowTurn => Some(TurnGrant::Tools),
+                ApprovalDecision::AllowSession => Some(TurnGrant::FullAccess),
+                _ => None,
+            };
             if let Some(ssh) = self.ssh_for_thread(&entry.thread_id)? {
-                if matches!(
-                    decision,
-                    ApprovalDecision::AllowAlways | ApprovalDecision::AllowTurn
-                ) || !self.ssh_status(&ssh)
+                if grant.is_some()
+                    || decision == ApprovalDecision::AllowAlways
+                    || !self.ssh_status(&ssh)
                 {
                     return Err(OllieError::PermissionDenied(
                         "SSH approvals apply only to the current connected request".into(),
                     ));
                 }
             }
-            if decision == ApprovalDecision::AllowTurn && entry.allow_turn.is_none() {
-                return Err(OllieError::PermissionDenied(
-                    "the CLI did not offer that permission scope".into(),
-                ));
-            }
-            // Only a native option may carry a persistent grant. An Ollie
-            // rule keyed by tool name would also match other commands or paths.
-            let required = match decision {
-                ApprovalDecision::Allow | ApprovalDecision::AllowTurn
-                    if entry.options.is_empty() =>
-                {
-                    None
+            // Wider Ollie scopes still use the CLI's single-use option. Never
+            // turn a native "remember" option into a conversation-wide grant.
+            let supported = match decision {
+                ApprovalDecision::AllowTurn | ApprovalDecision::AllowSession => {
+                    entry.tool && permissions::can_allow_once(&entry.options)
                 }
-                ApprovalDecision::Allow | ApprovalDecision::AllowTurn => {
-                    Some(ApprovalOptionKind::AllowOnce)
+                ApprovalDecision::Allow => permissions::can_allow_once(&entry.options),
+                ApprovalDecision::AllowAlways => {
+                    !permissions::can_allow_once(&entry.options)
+                        && entry
+                            .options
+                            .iter()
+                            .any(|item| item.kind == ApprovalOptionKind::AllowAlways)
                 }
-                ApprovalDecision::AllowAlways => Some(ApprovalOptionKind::AllowAlways),
-                ApprovalDecision::Deny => None,
+                ApprovalDecision::Deny => true,
             };
-            if required.is_some_and(|kind| !entry.options.iter().any(|item| item.kind == kind)) {
+            if !supported {
                 return Err(OllieError::PermissionDenied(
-                    "the CLI did not offer that permission scope".into(),
+                    "this request does not support that permission scope".into(),
                 ));
             }
-            let approval = self.store.resolve_approval(approval_id, decision, reason)?;
-            let mut auto_resolved = Vec::new();
-            if let Some(entry) = pending.remove(approval_id) {
-                let sent_decision = if decision == ApprovalDecision::AllowTurn {
-                    if let Some(flag) = &entry.allow_turn {
-                        flag.store(true, Ordering::Release);
+            let mut siblings = Vec::new();
+            if let Some(scope) = grant {
+                for (id, other) in pending.iter() {
+                    if id != approval_id
+                        && !other.tx.is_closed()
+                        && other.thread_id == entry.thread_id
+                        && other.turn_id == entry.turn_id
+                        && Arc::ptr_eq(&other.grant, &entry.grant)
+                        && (other.tool || scope == TurnGrant::FullAccess)
+                        && permissions::can_allow_once(&other.options)
+                    {
+                        siblings.push(id.clone());
                     }
-                    ApprovalDecision::Allow
-                } else {
-                    decision
-                };
-                let _ = entry.tx.send(sent_decision);
-
-                if decision == ApprovalDecision::AllowTurn {
-                    let sibling_ids: Vec<String> = pending
-                        .iter()
-                        .filter(|(_, other)| {
-                            other.turn_id == entry.turn_id
-                                && permissions::can_allow_once(&other.options)
-                                && other.allow_turn.as_ref().is_some_and(|other_flag| {
-                                    entry
-                                        .allow_turn
-                                        .as_ref()
-                                        .is_some_and(|flag| Arc::ptr_eq(other_flag, flag))
-                                })
-                        })
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    for sibling_id in sibling_ids {
-                        if let Ok(sibling_approval) = self.store.resolve_approval(
-                            &sibling_id,
-                            ApprovalDecision::AllowTurn,
-                            reason,
-                        ) {
-                            if let Some(sibling_entry) = pending.remove(&sibling_id) {
-                                let _ = sibling_entry.tx.send(ApprovalDecision::Allow);
-                            }
-                            auto_resolved.push(sibling_approval);
-                        }
-                    }
+                }
+            }
+            let (approval, auto_resolved, updated_thread) =
+                self.store
+                    .resolve_approval_group(approval_id, &siblings, decision, reason)?;
+            if let Some(scope) = grant {
+                *entry.grant.lock() = scope;
+            }
+            if let Some(thread) = updated_thread {
+                self.emit(EngineEvent::ThreadUpdated { thread });
+            }
+            let reply = if grant.is_some() {
+                ApprovalDecision::Allow
+            } else {
+                decision
+            };
+            for id in std::iter::once(approval_id).chain(siblings.iter().map(String::as_str)) {
+                if let Some(entry) = pending.remove(id) {
+                    let _ = entry.tx.send(reply);
                 }
             }
             (approval, auto_resolved)
         };
 
-        if matches!(
-            decision,
-            ApprovalDecision::Allow | ApprovalDecision::AllowTurn | ApprovalDecision::AllowAlways
-        ) {
+        if decision != ApprovalDecision::Deny {
             self.computer.reset_takeover(&approval.thread_id);
         }
         self.emit(EngineEvent::ApprovalResolved {
@@ -1012,6 +1039,7 @@ fn merge_footprints(
     };
 
     TurnArtifactFootprint {
+        builtin_meter: None,
         builtin_context: None,
         files_read: files_read.into_iter().collect(),
         files_modified: files_modified.into_iter().collect(),

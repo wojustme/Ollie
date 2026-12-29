@@ -8,6 +8,7 @@ pub mod error;
 pub mod llm;
 pub mod paths;
 pub mod types;
+pub mod usage;
 
 pub use byos::*;
 pub use context::*;
@@ -15,6 +16,7 @@ pub use error::*;
 pub use llm::*;
 pub use paths::*;
 pub use types::*;
+pub use usage::*;
 
 use chrono::{SecondsFormat, Utc};
 use uuid::Uuid;

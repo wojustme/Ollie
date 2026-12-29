@@ -1,15 +1,19 @@
 //! Local, stateless model runner. The engine owns persistence,
 //! scheduling and the final turn event, including on interruption.
 mod context;
+mod control;
 pub(crate) use context::{prepare, Prepared};
 use context::{Conversation, Frame};
+pub(crate) use control::Control;
 mod payload;
 #[cfg(test)]
 pub(in crate::llm) mod tests;
 mod tools;
+pub(crate) use tools::External;
 pub(in crate::llm) mod wire;
 
 use super::Target;
+use ollie_agents::protocol::PermissionGate;
 use ollie_agents::{
     AgentEventCallback, AgentTurnOutcome, AgentTurnRequest, CancellationToken, TurnOutcomeStatus,
 };
@@ -19,11 +23,14 @@ use serde_json::json;
 use serde_json::Value;
 use std::time::Duration;
 
-const MAX_STEPS: usize = 6;
+// Reserve the final model request for a tool-free progress report.
+const MAX_STEPS: usize = 24;
+const TURN_TOOL_BUDGET: usize = 48;
+// Independent wire bound for a single batch, before any of it runs.
 const MAX_TOOLS: usize = 8;
-const TOOL_LIMIT: &str = "Ollie reached the limit of 8 tool calls for this turn.";
-const STEP_LIMIT: &str = "Ollie reached the limit of 6 model requests for this turn.";
-const NO_TOOLS: &str = "Project file access is not available for this turn.";
+const TOOL_LIMIT: &str = "Ollie accepts up to 8 tool calls in one model response.";
+const STEP_LIMIT: &str = "The model requested more tools during the final summary.";
+const NO_TOOLS: &str = "此消息未授权该工具。 / This tool is not authorized for this message.";
 const CONTEXT_FULL: &str =
     "[ollie_context_full] 当前消息超出模型上下文，请缩短内容或选择更大窗口的模型。 / The current request exceeds the model context. Shorten it or select a larger model.";
 
@@ -83,26 +90,44 @@ fn legacy_tool(name: &str) -> bool {
 
 async fn drive(
     target: &Target,
-    request: &AgentTurnRequest,
+    session: &tools::Session<'_>,
     conversation: &mut Conversation,
     mut first: Option<Frame>,
-    events: &AgentEventCallback,
     outcome: &mut AgentTurnOutcome,
-    cancel: &CancellationToken,
 ) -> Result<(), wire::Failure> {
     let client = wire::client()?;
-    let allow_tools = target.allow_read && target.model.tools;
+    let mut allow_tools = target.has_tools();
+    let mut closing = None;
     for step in 1..=MAX_STEPS {
-        let frame = match first.take() {
-            Some(prepared) => prepared,
-            None => conversation.frame(target, allow_tools)?,
-        };
-        if cancel.is_cancelled() {
-            return Err("Cancelled".into());
+        if step == MAX_STEPS || outcome.tool_calls.len() >= TURN_TOOL_BUDGET {
+            closing.get_or_insert(context::Closing::Budget);
         }
+        let notes = session
+            .control
+            .take_notes(session.cancel, closing.is_some())
+            .await?;
+        if !notes.is_empty() {
+            if !allow_tools && target.can_plan() {
+                conversation.enable_checklist();
+                allow_tools = true;
+            }
+            conversation.steer(&notes);
+            first = None;
+        }
+        let frame = if let Some(reason) = closing {
+            conversation.close_frame(target, reason)?
+        } else if let Some(prepared) = first.take() {
+            prepared
+        } else {
+            conversation.frame(target, allow_tools)?
+        };
         let previous = outcome.usage.clone().unwrap_or_default();
-        let wire::Reply { calls, replay } =
-            wire::request(&client, target, &frame.body, outcome, Some(events)).await?;
+        let answer_start = outcome.answer_text.len();
+        let wire::Reply { calls, replay } = tokio::select! {
+            biased;
+            _ = session.cancel.cancelled() => return Err("Cancelled".into()),
+            result = wire::request(&client, target, &frame.body, outcome, Some(session)) => result?,
+        };
         // The turn's usage is cumulative, but context occupancy belongs to
         // the final individual request, including only its own tool inputs.
         let total = outcome.usage.as_ref();
@@ -110,7 +135,7 @@ async fn drive(
         let mut stats = frame.usage;
         stats.estimated = measured == 0;
         outcome.footprint.builtin_context = Some(WriterContextUsage {
-            model_id: request.model_id.clone(),
+            model_id: session.request.model_id.clone(),
             input_tokens: if measured == 0 {
                 frame.input_tokens
             } else {
@@ -123,18 +148,26 @@ async fn drive(
             builtin: Some(stats),
         });
         if calls.is_empty() {
-            return Ok(());
+            if session.control.finish(session.cancel).await? {
+                return Ok(());
+            }
+            // The previous request completed while the user was steering.
+            // Carry forward only the visible answer, never private reasoning.
+            conversation.interrupted_answer(&outcome.answer_text[answer_start..]);
+            if outcome.answer_text.len() > answer_start {
+                outcome.answer_text.push_str("\n\n");
+            }
+            continue;
         }
-        if !allow_tools
-            || (!target.extended_read && calls.iter().any(|call| !legacy_tool(&call.name)))
-        {
-            return Err(NO_TOOLS.into());
-        }
-        if step == MAX_STEPS {
+        if closing.is_some() {
             return Err(STEP_LIMIT.into());
         }
-        if calls.len() + outcome.tool_calls.len() > MAX_TOOLS {
-            return Err(TOOL_LIMIT.into());
+        if !allow_tools || calls.iter().any(|call| !session.permits(&call.name)) {
+            return Err(NO_TOOLS.into());
+        }
+        if calls.len() + outcome.tool_calls.len() > TURN_TOOL_BUDGET {
+            closing = Some(context::Closing::Budget);
+            continue;
         }
         if calls.iter().any(|call| {
             outcome
@@ -144,17 +177,47 @@ async fn drive(
         }) {
             return Err("Repeated tool call ID.".into());
         }
-        conversation.followup.extend(replay);
+        let start = outcome.tool_calls.len();
         let mut results = Vec::with_capacity(calls.len());
         for call in calls {
-            if cancel.is_cancelled() {
+            if session.cancel.is_cancelled() {
                 return Err("Cancelled".into());
             }
-            results.push(
-                tools::execute(&request.workspace_root, &call, events, outcome, cancel).await,
-            );
+            // Complete the protocol batch with explicit skipped results. A
+            // superseded tool call cannot run after a change of direction.
+            if !session.control.current(session.cancel).await? {
+                results.push(json!({"role":"tool","tool_call_id":call.id,"content":"Skipped. The user changed the task; follow the updated instruction."}));
+                continue;
+            }
+            results.push(session.execute(&call, outcome).await);
+            // A child can receive a service-wide rate limit. Do not make a
+            // synthesis request or start more actions during that backoff.
+            if let Some(meter) = &outcome.footprint.builtin_meter {
+                if meter.rate_limited || meter.retry_after.is_some() {
+                    return Err(wire::Failure {
+                        rate_limited: meter.rate_limited,
+                        message: if meter.rate_limited {
+                            wire::RATE_LIMIT.into()
+                        } else {
+                            "The model service requested a delay. Try again later.".into()
+                        },
+                    });
+                }
+            }
+            if outcome.tool_calls.last().is_some_and(tools::was_declined) {
+                // Do not execute sibling calls or give the model another route
+                // to perform an action after the user has declined it.
+                closing = Some(context::Closing::Declined);
+                break;
+            }
         }
-        payload::append_results(target, &mut conversation.followup, results);
+        conversation.record(
+            target,
+            replay,
+            results,
+            &outcome.tool_calls[start..],
+            &outcome.plan_items,
+        );
     }
     Err(STEP_LIMIT.into())
 }
@@ -162,6 +225,7 @@ async fn drive(
 pub(crate) async fn run_prepared(
     prepared: Prepared,
     request: &AgentTurnRequest,
+    gate: &dyn PermissionGate,
     events: AgentEventCallback,
     cancel: CancellationToken,
 ) -> AgentTurnOutcome {
@@ -170,6 +234,7 @@ pub(crate) async fn run_prepared(
         request,
         prepared.conversation,
         Some(prepared.first),
+        gate,
         events,
         cancel,
     )
@@ -183,8 +248,17 @@ async fn run(
     events: AgentEventCallback,
     cancel: CancellationToken,
 ) -> AgentTurnOutcome {
-    let conversation = Conversation::new(request, target.allow_read && target.model.tools);
-    run_inner(target, request, conversation, None, events, cancel).await
+    let conversation = Conversation::new(request, target.has_tools());
+    run_inner(
+        target,
+        request,
+        conversation,
+        None,
+        &ollie_agents::protocol::FailClosedPermissionGate,
+        events,
+        cancel,
+    )
+    .await
 }
 
 async fn run_inner(
@@ -192,6 +266,7 @@ async fn run_inner(
     request: &AgentTurnRequest,
     mut conversation: Conversation,
     first: Option<Frame>,
+    gate: &dyn PermissionGate,
     events: AgentEventCallback,
     cancel: CancellationToken,
 ) -> AgentTurnOutcome {
@@ -202,18 +277,34 @@ async fn run_inner(
             None => std::future::pending().await,
         }
     };
-    // Either stop signal must also reach a blocking file reader without
-    // cancelling the caller's lease or other turns in the same session.
+    // Notify the active tool before returning. This also drains pending file
+    // commits and process cleanup before the engine records its Git snapshot.
     let stop = CancellationToken::new();
-    // Dropping the drive future aborts a blocked connect, response read or
-    // channel send. Keep the accumulated text even when the stream is cut.
-    let result = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => None,
-        _ = signed_out => None,
-        result = drive(target, request, &mut conversation, first, &events, &mut outcome, &stop) =>
-            (!cancel.is_cancelled() && !target.chatgpt_session.as_ref().is_some_and(CancellationToken::is_cancelled)).then_some(result),
+    let result = {
+        let session = tools::Session {
+            target,
+            request,
+            gate,
+            control: conversation.control.clone(),
+            events: &events,
+            cancel: &stop,
+            actions: target.allow_actions
+                && request.execution_mode != ollie_core::AgentExecutionMode::Plan,
+        };
+        let work = drive(target, &session, &mut conversation, first, &mut outcome);
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => { stop.cancel(); let _ = work.await; None },
+            _ = signed_out => { stop.cancel(); let _ = work.await; None },
+            result = &mut work =>
+                (!cancel.is_cancelled() && !target.chatgpt_session.as_ref().is_some_and(CancellationToken::is_cancelled)).then_some(result),
+        }
     };
+    conversation.control.close();
+    if let Some(external) = &target.external {
+        external.release().await;
+    }
     match result {
         Some(Ok(())) => {}
         Some(Err(failure)) => {

@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Bot,
+  ShieldCheck,
+  BookOpen,
+  ChartColumn,
+  X,
   RefreshCw,
   CheckCircle2,
   AlertTriangle,
   Plus,
   Trash2,
-  KeyRound,
   Star,
   Copy,
   Check,
@@ -19,7 +21,6 @@ import {
   RotateCcw,
   Save,
   Clock,
-  ArrowRight,
   Plug,
 } from "lucide-react";
 import { useI18n } from "../i18n";
@@ -41,6 +42,7 @@ import {
   getAgentMeta,
   getAgentOverride,
   getEffortsForAgent,
+  getEffortsForModel,
   getModelsForAgent,
   getSpeedsForAgent,
   isAgentEnabled,
@@ -48,17 +50,20 @@ import {
 } from "../utils/agents";
 import { AgentIcon } from "../components/AgentBadge";
 import { Select } from "../components/Select";
-import { enabledToolCount, ToolsPane } from "./ToolsPane";
+import { ToolsPane } from "./ToolsPane";
+import { findBuiltinModel, isBuiltinAgent } from "../ipc/builtin";
+import { useAgentReadiness } from "./useAgentReadiness";
+import { OllieAgentDetails } from "./settings/llm/OllieAgentDetails";
 
-type PaneMode = "cli" | "mcp";
-type DetailSubTab = "overview" | "models" | "accounts";
+type DetailSubTab = "models" | "capabilities" | "accounts" | "context" | "usage";
 
 interface AgentListEntry {
   id: string;
   displayName: string;
   custom: boolean;
-  protocol: AgentProtocolKind;
-  installed: boolean;
+  /** The in-process agent has no CLI protocol or binary. */
+  protocol: AgentProtocolKind | null;
+  available: boolean;
   version: string | null;
   binaryPath: string | null;
   error: string | null;
@@ -67,11 +72,29 @@ interface AgentListEntry {
 }
 
 export interface AgentsPaneProps {
-  embeddedMode?: "cli" | "mcp";
+  embeddedMode: "cli" | "mcp";
 }
 
 export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
   const { t } = useI18n();
+  if (embeddedMode === "cli") return <AgentDirectory />;
+  return (
+    <div className="agents-pane agents-pane-embedded">
+      <div className="agents-pane-toolbar tools-heading">
+        <div className="agents-title-wrap">
+          <Plug size={16} style={{ color: "var(--accent)" }} />
+          <h2 className="agents-pane-title">{t("agentsModeMcp")}</h2>
+        </div>
+      </div>
+      <ToolsPane />
+    </div>
+  );
+};
+
+function AgentDirectory() {
+  const { t } = useI18n();
+  const readiness = useAgentReadiness();
+  const llmConfig = useStoreSelector((s) => s.llmConfig);
   const doctorItems = useStoreSelector((s) => s.doctorItems);
   const doctorLoading = useStoreSelector((s) => s.doctorLoading);
   const customAgents = useStoreSelector((s) => s.customAgents);
@@ -81,16 +104,20 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
   const accounts = useStoreSelector((s) => s.accounts);
   const settings = useStoreSelector((s) => s.settings);
 
-  const [internalPaneMode, setInternalPaneMode] = useState<PaneMode>(
-    embeddedMode ?? "cli"
-  );
-  const paneMode: PaneMode = embeddedMode ?? internalPaneMode;
-  const isEmbedded = embeddedMode !== undefined;
   const [search, setSearch] = useState("");
-  const [selectedId, setSelectedId] = useState<string>(
-    settings.defaultAgentId || "codex"
+  const [selectedId, setSelectedId] = useState(
+    isBuiltinAgent("ollie", customAgents) ? "ollie" : settings.defaultAgentId
   );
-  const [subTab, setSubTab] = useState<DetailSubTab>("overview");
+  const requestedTab = useStoreSelector(s => s.agentSettingsTab);
+  const [subTab, setSubTab] = useState<DetailSubTab>(
+    isBuiltinAgent(selectedId, customAgents) && requestedTab ? requestedTab : "models"
+  );
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<{
+    id: string;
+    previousId?: string;
+    warning?: boolean;
+  } | null>(null);
 
   // Custom agent registration / editing mode
   const [editingCustomMode, setEditingCustomMode] = useState<
@@ -156,11 +183,25 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
             : id === "claude"
               ? "claude-stream-json"
               : "acp"),
-        installed: doc?.installed ?? false,
+        available: doc?.installed ?? false,
         version: doc?.version ?? null,
         binaryPath: doc?.binaryPath ?? null,
         error: doc?.error ?? null,
         enabled: isAgentEnabled(id, settings, customAgents),
+      });
+    }
+    if (isBuiltinAgent("ollie", customAgents)) {
+      const model = findBuiltinModel(llmConfig, llmConfig.primary)?.model;
+      list.push({
+        id: "ollie",
+        displayName: getAgentMeta("ollie").name,
+        custom: false,
+        protocol: null,
+        available: !!model,
+        version: model?.name || model?.id || null,
+        binaryPath: null,
+        error: null,
+        enabled: isAgentEnabled("ollie", settings, customAgents),
       });
     }
     for (const cfg of customAgents) {
@@ -170,7 +211,7 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
         displayName: cfg.displayName,
         custom: true,
         protocol: cfg.protocol,
-        installed: doc?.installed ?? false,
+        available: doc?.installed ?? false,
         version: doc?.version ?? null,
         binaryPath: doc?.binaryPath ?? cfg.command.join(" "),
         error: doc?.error ?? null,
@@ -179,7 +220,7 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
       });
     }
     return list;
-  }, [doctorItems, customAgents, settings]);
+  }, [doctorItems, customAgents, settings, llmConfig]);
 
   const filteredEntries = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -188,9 +229,10 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
       (e) =>
         e.displayName.toLowerCase().includes(q) ||
         e.id.toLowerCase().includes(q) ||
-        e.protocol.toLowerCase().includes(q)
+        (e.protocol ?? t("inProcessAgent")).toLowerCase().includes(q) ||
+        e.version?.toLowerCase().includes(q)
     );
-  }, [entries, search]);
+  }, [entries, search, t]);
 
   const selectedEntry = useMemo(
     () => entries.find((e) => e.id === selectedId) ?? entries[0] ?? null,
@@ -199,10 +241,10 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
 
   // Live-fetch models when opening the Models sub-tab for an installed agent
   useEffect(() => {
-    if (subTab === "models" && selectedEntry?.installed) {
+    if (subTab === "models" && selectedEntry?.protocol && selectedEntry.available && selectedEntry.enabled) {
       void storeActions.refreshAgentModels(selectedEntry.id);
     }
-  }, [subTab, selectedEntry?.id, selectedEntry?.installed]);
+  }, [subTab, selectedEntry?.id, selectedEntry?.protocol, selectedEntry?.available, selectedEntry?.enabled]);
 
   const selectedOverride = useMemo<AgentOverrideConfig>(
     () =>
@@ -230,7 +272,7 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
     const currentMap = settings.agentOverrides ?? {};
     const cur = getAgentOverride(targetId, currentMap);
     const nextOverride = updater(cur);
-    await storeActions.updateSettings({
+    return storeActions.updateSettings({
       agentOverrides: {
         ...currentMap,
         [targetId]: nextOverride,
@@ -238,37 +280,48 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
     });
   };
 
-  const handleToggleEnabled = async (entry: AgentListEntry, nextEnabled: boolean) => {
-    if (entry.custom && entry.customConfig) {
-      await storeActions.upsertCustomAgent({
-        ...entry.customConfig,
-        enabled: nextEnabled,
-      });
-    } else {
-      await updateAgentOverride(entry.id, (cur) => ({
-        ...cur,
-        enabled: nextEnabled,
-      }));
-    }
-    pushToast(
-      t(nextEnabled ? "agentEnabledToast" : "agentHiddenToast", {
-        name: entry.displayName,
-      }),
-      "info"
-    );
+  const selectAgent = (id: string) => {
+    setEditingCustomMode(null);
+    setSelectedId(id);
+    setSubTab("models");
+    setNotice(null);
   };
 
-  const handleSetDefault = async (entry: AgentListEntry) => {
-    await storeActions.updateSettings({ defaultAgentId: entry.id });
-    pushToast(t("agentDefaultUpdated", { name: entry.displayName }), "info");
+  const handleToggleEnabled = async (entry: AgentListEntry) => {
+    if (entry.enabled && entry.id === settings.defaultAgentId) {
+      setNotice({ id: entry.id, warning: true });
+      return;
+    }
+    setNotice(null);
+    setSaving(true);
+    try {
+      if (entry.customConfig) {
+        await storeActions.upsertCustomAgent({ ...entry.customConfig, enabled: !entry.enabled });
+      } else {
+        const saved = await updateAgentOverride(entry.id, (cur) => ({ ...cur, enabled: !entry.enabled }));
+        if (saved && !entry.enabled && entry.protocol && !entry.available) void storeActions.runDoctor();
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSetDefault = async (entry: AgentListEntry, undo = false) => {
+    if (saving || !entry.available || !entry.enabled || entry.id === settings.defaultAgentId) return;
+    setSaving(true);
+    try {
+      const previousId = settings.defaultAgentId;
+      if (await storeActions.updateSettings({ defaultAgentId: entry.id })) {
+        setNotice(undo ? null : { id: entry.id, previousId });
+      }
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleSaveBinaryOverride = async (entry: AgentListEntry, value: string | null) => {
     const trimmed = value?.trim() || null;
-    await updateAgentOverride(entry.id, (cur) => ({
-      ...cur,
-      binaryPath: trimmed,
-    }));
+    if (!await updateAgentOverride(entry.id, (cur) => ({ ...cur, binaryPath: trimmed }))) return;
     pushToast(t("binaryOverrideSaved", { name: entry.displayName }), "info");
     void storeActions.runDoctor();
   };
@@ -285,13 +338,14 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
       contextWindow: null,
       isDefault: false,
     };
-    await updateAgentOverride(selectedEntry.id, (cur) => {
+    const saved = await updateAgentOverride(selectedEntry.id, (cur) => {
       if (cur.customModels.some((m) => m.id === id)) return cur;
       return {
         ...cur,
         customModels: [...cur.customModels, descriptor],
       };
     });
+    if (!saved) return;
     setNewModelId("");
     setNewModelName("");
     pushToast(t("modelAddedToast", { id }), "info");
@@ -302,6 +356,7 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
     await updateAgentOverride(selectedEntry.id, (cur) => ({
       ...cur,
       customModels: cur.customModels.filter((m) => m.id !== modelId),
+      ...(cur.defaultModelId === modelId && { defaultModelId: null, defaultReasoningEffort: null }),
     }));
   };
 
@@ -372,9 +427,7 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
       enabled: existing?.enabled ?? true,
       createdAt: existing?.createdAt ?? new Date().toISOString(),
     });
-    setEditingCustomMode(null);
-    setSelectedId(cleanId);
-    setSubTab("overview");
+    selectAgent(cleanId);
   };
 
   const handleCopyPath = async (text: string) => {
@@ -387,17 +440,8 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
     }
   };
 
-  const builtinFiltered = useMemo(() => {
-    const list = filteredEntries.filter((e) => !e.custom);
-    if (!doctorReady) return list;
-    return [...list].sort((a, b) => Number(b.installed) - Number(a.installed));
-  }, [filteredEntries, doctorReady]);
-
-  const customFiltered = useMemo(() => {
-    const list = filteredEntries.filter((e) => e.custom);
-    if (!doctorReady) return list;
-    return [...list].sort((a, b) => Number(b.installed) - Number(a.installed));
-  }, [filteredEntries, doctorReady]);
+  const builtinFiltered = filteredEntries.filter((e) => !e.custom);
+  const customFiltered = filteredEntries.filter((e) => e.custom);
 
   const selectedModels = useMemo(
     () =>
@@ -433,7 +477,44 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
     ? accountsByAgent[selectedEntry.id] ?? []
     : [];
 
-  const installedCount = entries.filter((e) => e.installed).length;
+  const desktopDefault = entries.find((entry) => entry.id === settings.defaultAgentId);
+  const isCurrentDefault = selectedEntry?.id === settings.defaultAgentId;
+  const isOllie = selectedEntry?.protocol === null;
+  const previousDefault = entries.find((entry) => entry.id === notice?.previousId);
+  const canUndo = previousDefault?.enabled && previousDefault.available;
+
+  const tabs = [
+    { id: "models", label: t("agentTabModels"), Icon: Cpu },
+    { id: "capabilities", label: t("agentTabCapabilities"), Icon: ShieldCheck },
+    ...(isOllie ? [
+      { id: "context", label: t("agentTabContext"), Icon: BookOpen },
+      { id: "usage", label: t("agentTabUsage"), Icon: ChartColumn },
+    ] as const : [{ id: "accounts", label: t("agentTabPathAccounts"), Icon: Terminal }] as const),
+  ] as const;
+  const cliEfforts = selectedEntry?.protocol
+    ? getEffortsForModel(selectedEntry.id, selectedOverride.defaultModelId, doctorItems, discoveredModels, settings.agentOverrides).efforts
+    : [];
+
+  const renderStatus = (entry: AgentListEntry, detail = false) => {
+    const checking = !!entry.protocol && isDetecting;
+    const ready = entry.enabled && entry.available;
+    const label = !entry.enabled ? t("agentOff")
+      : checking ? t("checking")
+      : !entry.available ? t(entry.protocol ? "notInstalled" : "agentNeedsModel")
+      : !detail && entry.version ? entry.version : t("agentReady");
+    return (
+      <span className="agents-master-item-sub">
+        <span className="ui-select-dot" style={{
+          background: !entry.enabled || checking ? "var(--border-strong)"
+            : ready ? "var(--status-ok)" : "var(--status-warn)",
+        }} />
+        <span className={detail && ready ? "agent-ready" : "agents-master-ver"} title={label}>
+          {label}
+        </span>
+        {detail && ready && <span className="agents-master-ver">· {entry.protocol ?? t("agentNoCli")}</span>}
+      </span>
+    );
+  };
 
   const renderLeftItem = (entry: AgentListEntry) => {
     const isSelected = !editingCustomMode && selectedEntry?.id === entry.id;
@@ -445,45 +526,22 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
         key={entry.id}
         type="button"
         className={`agents-master-item${isSelected ? " selected" : ""}${!entry.enabled ? " dimmed" : ""}`}
-        onClick={() => {
-          setEditingCustomMode(null);
-          setSelectedId(entry.id);
-        }}
+        aria-pressed={isSelected}
+        onClick={() => selectAgent(entry.id)}
       >
-        <AgentIcon agentId={entry.id} size="sm" />
-        <div className="agents-master-item-body">
-          <div className="agents-master-item-top">
-            <span className="agents-master-item-name">{entry.displayName}</span>
+        <AgentIcon agentId={entry.id} />
+        <span className="agents-master-item-body">
+          <span className="agents-master-item-top">
+            <span className="agents-master-item-name" title={entry.displayName}>{entry.displayName}</span>
             {isDefault && (
-              <Star
-                size={11}
-                fill="currentColor"
-                style={{ color: "var(--accent)", flexShrink: 0 }}
-              />
+              <span className="badge badge-accent agent-default-star" aria-label={t("defaultBadge")} title={t("desktopDefaultAgent")}>
+                <Star size={10} fill="currentColor" />
+                {entry.displayName.length < 14 && <span>{t("defaultBadge")}</span>}
+              </span>
             )}
-          </div>
-          <div className="agents-master-item-sub">
-            <span
-              className="ui-select-dot"
-              style={{
-                background: !entry.enabled || isDetecting
-                  ? "var(--border-strong)"
-                  : entry.installed
-                    ? "var(--status-ok)"
-                    : "var(--status-danger)",
-              }}
-            />
-            <span className="agents-master-ver">
-              {!entry.enabled
-                ? t("disabled")
-                : isDetecting
-                  ? t("checking")
-                  : entry.installed
-                    ? entry.version || t("installed")
-                    : t("notInstalled")}
-            </span>
-          </div>
-        </div>
+          </span>
+          {renderStatus(entry)}
+        </span>
         {accCount > 0 && (
           <span className="badge badge-neutral" style={{ fontSize: 10.5, padding: "1px 6px" }}>
             {accCount}
@@ -494,136 +552,82 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
   };
 
   return (
-    <div className={`agents-pane${isEmbedded ? " agents-pane-embedded" : ""}`}>
-      {/* Top Toolbar */}
-      <div className={`agents-pane-toolbar${paneMode === "mcp" ? " tools-heading" : ""}`}>
-        <div className="agents-toolbar-left">
-          <div className="agents-title-wrap">
-            {isEmbedded && paneMode === "mcp" ? (
-              <Plug size={16} style={{ color: "var(--accent)" }} />
-            ) : (
-              <Bot size={17} style={{ color: "var(--accent)" }} />
-            )}
-            <h2 className="agents-pane-title">
-              {isEmbedded
-                ? paneMode === "mcp"
-                  ? t("agentsModeMcp")
-                  : t("agentsModeCli")
-                : t("agentsManageTitle")}
-            </h2>
-          </div>
-
-          {!isEmbedded && (
-            <div
-              className="agents-mode-tabs"
-              role="tablist"
-              aria-label={t("agentsManageTitle")}
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={paneMode === "cli"}
-                className={`agents-mode-tab${paneMode === "cli" ? " active" : ""}`}
-                onClick={() => setInternalPaneMode("cli")}
-              >
-                <Bot size={13} />
-                <span>{t("agentsModeCli")}</span>
-                <span className="tab-count">
-                  {isDetecting ? "…" : `${installedCount}/${entries.length}`}
-                </span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={paneMode === "mcp"}
-                className={`agents-mode-tab${paneMode === "mcp" ? " active" : ""}`}
-                onClick={() => setInternalPaneMode("mcp")}
-              >
-                <Plug size={13} />
-                <span>{t("agentsModeMcp")}</span>
-                <span className="tab-count">{enabledToolCount(settings)}</span>
-              </button>
-            </div>
-          )}
-        </div>
-
-        {paneMode === "cli" && (
-          <div className="agents-toolbar-right">
-            {isDetecting ? (
-              <span className="badge badge-neutral">{t("checking")}</span>
-            ) : (
-              <span
-                className={`badge ${
-                  installedCount === 0 ? "badge-danger" : "badge-ok"
-                }`}
-              >
-                {installedCount}/{entries.length} {t("installed")}
-              </span>
-            )}
-            <span className="badge badge-neutral">
-              {t("customAgentsShort")}: {customAgents.length}
-            </span>
+    <div className="agents-pane agents-pane-embedded agent-directory">
+      <div className="agents-pane-toolbar agents-desktop-summary">
+        <div className="agents-desktop-copy">
+          <div className="agents-desktop-title">
+            <h2 className="agents-pane-title">{t("desktopDefaultAgent")}</h2>
+            <span className="agent-rule" />
             <button
               type="button"
-              className="btn btn-sm"
+              className="agent-default-link"
+              aria-live="polite"
+              disabled={!desktopDefault}
+              onClick={() => { setSearch(""); selectAgent(settings.defaultAgentId); }}
+            >
+              <AgentIcon agentId={settings.defaultAgentId} />
+              <span>{desktopDefault?.displayName ?? settings.defaultAgentId}</span>
+            </button>
+          </div>
+          <p>{t("desktopDefaultHint")}</p>
+        </div>
+        <button
+          type="button"
+          className="btn"
+          disabled={saving}
+          onClick={() => storeActions.startDraftThread(null)}
+        >
+          <Plus size={15} />
+          {t("newChat")}
+        </button>
+      </div>
+      <div className="agents-md-split">
+        <aside className="agents-md-left">
+          <div className="agents-search-wrap">
+            <Search size={14} className="agents-search-icon" />
+            <input
+              type="search"
+              className="input agents-search-input"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              aria-label={t("filterAgentsPlaceholder")}
+              placeholder={t("filterAgentsPlaceholder")}
+            />
+          </div>
+          <div className="agents-md-list-scroll">
+            <div className="agents-md-group-label">
+              <span>{t("builtinAgentsTitle")}</span>
+              <span>{builtinFiltered.length}</span>
+            </div>
+            <div className="agents-md-list">{builtinFiltered.map(renderLeftItem)}</div>
+            {customFiltered.length > 0 && (
+              <>
+                <div className="agents-md-group-label" style={{ marginTop: 12 }}>
+                  <span>{t("customAgents")}</span>
+                  <span>{customFiltered.length}</span>
+                </div>
+                <div className="agents-md-list">{customFiltered.map(renderLeftItem)}</div>
+              </>
+            )}
+            {!filteredEntries.length && <div className="agents-md-empty-custom">{t("noMatchingAgents")}</div>}
+            <button type="button" className="btn btn-ghost btn-sm agents-add-custom" onClick={openNewCustomForm}>
+              <Plus size={13} /> {t("addCustomAgent")}
+            </button>
+          </div>
+          <div className="agents-md-left-footer">
+            {readiness && (
+              <span className={`badge ${readiness.ready ? "badge-ok" : "badge-neutral"}`}>
+                {readiness.ready}/{readiness.total} {t("agentReady")}
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
               disabled={doctorLoading}
               onClick={() => void storeActions.runDoctor()}
             >
               <RefreshCw size={13} className={doctorLoading ? "spin" : ""} />
-              <span>{doctorLoading ? t("checking") : t("runDoctor")}</span>
-            </button>
-          </div>
-        )}
-      </div>
-
-      {paneMode === "mcp" ? (
-        <ToolsPane />
-      ) : (
-        /* Master-Detail Split */
-        <div className="agents-md-split">
-        {/* Left Master Directory */}
-        <aside className="agents-md-left">
-          <div className="agents-search-wrap">
-            <Search size={13} className="agents-search-icon" />
-            <input
-              type="text"
-              className="input agents-search-input"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={t("filterAgentsPlaceholder")}
-            />
-          </div>
-
-          <div className="agents-md-list-scroll">
-            <div className="agents-md-group-label">{t("builtinAgentsTitle")}</div>
-            <div className="agents-md-list">
-              {builtinFiltered.map(renderLeftItem)}
-            </div>
-
-            <div className="agents-md-group-label" style={{ marginTop: 12 }}>
-              <span>{t("customAgents")}</span>
-              <span>{customAgents.length}</span>
-            </div>
-            {customFiltered.length > 0 ? (
-              <div className="agents-md-list">
-                {customFiltered.map(renderLeftItem)}
-              </div>
-            ) : (
-              <div className="agents-md-empty-custom">
-                {t("noCustomAgentsHint")}
-              </div>
-            )}
-          </div>
-
-          <div className="agents-md-left-footer">
-            <button
-              type="button"
-              className="btn btn-sm"
-              style={{ width: "100%" }}
-              onClick={openNewCustomForm}
-            >
-              <Plus size={13} />
-              <span>{t("addCustomAgent")}</span>
+              {doctorLoading ? t("checking") : t("runDoctor")}
             </button>
           </div>
         </aside>
@@ -768,79 +772,26 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
                     <AgentIcon agentId={selectedEntry.id} />
                     <div className="agent-card-titles">
                       <div className="agent-card-name-row">
-                        <span className="agents-detail-name">
-                          {selectedEntry.displayName}
-                        </span>
-                        <span className="badge badge-neutral mono">
-                          {selectedEntry.protocol}
-                        </span>
-                        {settings.defaultAgentId === selectedEntry.id && (
-                          <span className="badge badge-accent">
-                            <Star size={10} fill="currentColor" />
-                            <span>{t("defaultBadge")}</span>
-                          </span>
-                        )}
+                        <h2 className="agents-detail-name">{selectedEntry.displayName}</h2>
+                        <span className="badge badge-neutral">{isOllie ? t("inProcessAgent") : "CLI"}</span>
                       </div>
-                      <div className="agent-card-status-row">
-                        {isDetecting ? (
-                          <span className="badge badge-neutral">
-                            <RefreshCw size={11} className="spin" />
-                            <span>{t("checking")}</span>
-                          </span>
-                        ) : selectedEntry.installed ? (
-                          <span className="badge badge-ok">
-                            <CheckCircle2 size={11} />
-                            <span>
-                              {t("installed")}
-                              {selectedEntry.version
-                                ? ` · ${selectedEntry.version}`
-                                : ""}
-                            </span>
-                          </span>
-                        ) : (
-                          <span className="badge badge-danger">
-                            <AlertTriangle size={11} />
-                            <span>{t("notInstalled")}</span>
-                          </span>
-                        )}
-                        {selectedEntry.binaryPath && (
-                          <span
-                            className="mono"
-                            style={{
-                              fontSize: 11.5,
-                              color: "var(--ink-muted)",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                              maxWidth: 340,
-                            }}
-                            title={selectedEntry.binaryPath}
-                          >
-                            {selectedEntry.binaryPath}
-                          </span>
-                        )}
-                      </div>
+                      {renderStatus(selectedEntry, true)}
                     </div>
                   </div>
 
                   <div className="agents-detail-head-actions">
-                    {settings.defaultAgentId !== selectedEntry.id && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={!selectedEntry.enabled || !selectedEntry.installed}
-                        title={
-                          !selectedEntry.enabled || !selectedEntry.installed
-                            ? t("installToSetDefault")
-                            : undefined
-                        }
-                        onClick={() => void handleSetDefault(selectedEntry)}
-                      >
-                        <Star size={12} />
-                        <span>{t("setAsDefault")}</span>
-                      </button>
-                    )}
-
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${isCurrentDefault ? "agent-current-default" : "btn-primary"}`}
+                      disabled={saving || isCurrentDefault || !selectedEntry.enabled || !selectedEntry.available}
+                      title={!isCurrentDefault && (!selectedEntry.enabled || !selectedEntry.available)
+                        ? t(isOllie ? "connectToSetDefault" : "installToSetDefault") : undefined}
+                      onClick={() => void handleSetDefault(selectedEntry)}
+                    >
+                      <Star size={14} fill={isCurrentDefault ? "currentColor" : "none"} />
+                      <span>{t(isCurrentDefault ? "desktopDefaultBadge" : "setAsDefault")}</span>
+                    </button>
+                    <span className="agent-rule" />
                     {selectedEntry.custom && selectedEntry.customConfig && (
                       <>
                         <button
@@ -856,18 +807,11 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
                         <button
                           type="button"
                           className="icon-btn"
-                          title={t("deleteThread")}
+                          title={t(isCurrentDefault ? "changeDefaultFirst" : "deleteAgent", { name: selectedEntry.displayName })}
+                          disabled={saving || isCurrentDefault}
                           onClick={() => {
-                            const idToDelete = selectedEntry.id;
-                            const fallback =
-                              entries.find(
-                                (e) =>
-                                  e.id !== idToDelete && e.installed && e.enabled
-                              )?.id ??
-                              entries.find((e) => e.id !== idToDelete)?.id ??
-                              "codex";
-                            setSelectedId(fallback);
-                            void storeActions.deleteCustomAgent(idToDelete);
+                            selectAgent(desktopDefault?.id ?? "codex");
+                            void storeActions.deleteCustomAgent(selectedEntry.id);
                           }}
                         >
                           <Trash2 size={14} />
@@ -879,57 +823,248 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
                       type="button"
                       role="switch"
                       aria-checked={selectedEntry.enabled}
+                      aria-label={t("enableAgentName", { name: selectedEntry.displayName })}
                       title={selectedEntry.enabled ? t("enabled") : t("disabled")}
+                      disabled={saving}
                       className={`ui-switch${selectedEntry.enabled ? " checked" : ""}`}
-                      onClick={() =>
-                        void handleToggleEnabled(
-                          selectedEntry,
-                          !selectedEntry.enabled
-                        )
-                      }
+                      onClick={() => void handleToggleEnabled(selectedEntry)}
                     >
                       <span className="ui-switch-thumb" />
                     </button>
                   </div>
                 </div>
 
-                {/* Sub-Tab Strip */}
                 <div className="agents-subtabs">
-                  <button
-                    type="button"
-                    className={`agents-subtab${subTab === "overview" ? " active" : ""}`}
-                    onClick={() => setSubTab("overview")}
-                  >
-                    <Terminal size={13} />
-                    <span>{t("agentTabOverview")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`agents-subtab${subTab === "models" ? " active" : ""}`}
-                    onClick={() => setSubTab("models")}
-                  >
-                    <Cpu size={13} />
-                    <span>
-                      {t("agentTabModels")} ({selectedModels.length})
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`agents-subtab${subTab === "accounts" ? " active" : ""}`}
-                    onClick={() => setSubTab("accounts")}
-                  >
-                    <KeyRound size={13} />
-                    <span>
-                      {t("agentTabAccounts")} ({selectedAccounts.length})
-                    </span>
-                  </button>
+                  {tabs.map(({ id, label, Icon }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-pressed={subTab === id}
+                      className={`agents-subtab${subTab === id ? " active" : ""}`}
+                      onClick={() => { setSubTab(id); setNotice(null); }}
+                    >
+                      <Icon size={14} />
+                      <span>{label}</span>
+                    </button>
+                  ))}
                 </div>
               </div>
+              {notice?.id === selectedEntry.id && isCurrentDefault && (
+                <div className={`agent-change-notice${notice.warning ? " warning" : ""}`} role="status">
+                  {notice.warning ? <AlertTriangle size={15} /> : <CheckCircle2 size={15} />}
+                  <span>{t(notice.warning ? "changeDefaultFirst" : "agentDefaultUpdated", { name: selectedEntry.displayName })}</span>
+                  {canUndo && (
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      disabled={saving}
+                      onClick={() => void handleSetDefault(previousDefault, true)}
+                    >
+                      {t("undo")}
+                    </button>
+                  )}
+                  <button className="icon-btn" aria-label={t("dismissAgentNotice")} onClick={() => setNotice(null)}>
+                    <X size={14} />
+                  </button>
+                </div>
+              )}
 
-              {/* Sub-Tab Scrollable Body */}
-              <div className="agents-detail-scroll">
+              <div className="agents-detail-scroll" key={selectedEntry.id + ":" + subTab}>
                 <div className="agents-detail-inner">
-                  {subTab === "overview" && (
+                  {isOllie && <OllieAgentDetails tab={subTab} />}
+                  {!isOllie && subTab === "capabilities" && (
+                    <div className="agents-detail-card">
+                      <div className="field-label" style={{ fontSize: 13 }}>
+                        {t("nativeCapabilities")}
+                      </div>
+                      <div className="agent-cap-rows">
+                        <div className="agent-cap-row">
+                          <span className="agent-cap-label">
+                            <Terminal size={12} />
+                            <span>{t("protocolLabel")}</span>
+                          </span>
+                          <span className="agent-cap-val mono">
+                            {selectedEntry.protocol}
+                          </span>
+                        </div>
+                        <div className="agent-cap-row">
+                          <span className="agent-cap-label">
+                            <ShieldCheck size={12} />
+                            <span>{t("agentFilesTerminal")}</span>
+                          </span>
+                          <span className="agent-cap-val">{t("agentCliPermissions")}</span>
+                        </div>
+                        <div className="agent-cap-row">
+                          <span className="agent-cap-label">
+                            <Gauge size={12} />
+                            <span>{t("defaultEffort")}</span>
+                          </span>
+                          <span className="agent-cap-val">
+                            {selectedEfforts.length > 0
+                              ? selectedEfforts
+                                  .map((ef) => formatEffortLabel(ef, t))
+                                  .join(" · ")
+                              : t("noEffortParamHint")}
+                          </span>
+                        </div>
+                        <div className="agent-cap-row">
+                          <span className="agent-cap-label">
+                            <Zap size={12} />
+                            <span>{t("defaultSpeed")}</span>
+                          </span>
+                          <span className="agent-cap-val">
+                            {selectedSpeeds.length > 0
+                              ? selectedSpeeds
+                                  .map((sp) => formatSpeedLabel(sp, t))
+                                  .join(" · ")
+                              : t("noSpeedTierHint")}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                  {!isOllie && subTab === "models" && (
+                    <>
+                      <CliModelDefaults
+                        models={selectedModels}
+                        defaults={selectedOverride}
+                        efforts={cliEfforts}
+                        onChange={(patch) => updateAgentOverride(selectedEntry.id, (cur) => ({ ...cur, ...patch }))}
+                      />
+                      {/* Model & Effort Table */}
+                      <div className="agents-detail-card">
+                        <div className="card-row">
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <span className="field-label" style={{ fontSize: 13, marginBottom: 0 }}>
+                              {t("modelsCount", { count: selectedModels.length })}
+                            </span>
+                            {modelsLiveByAgent[selectedEntry.id] ? (
+                              <span className="badge badge-ok">{t("modelsLiveBadge")}</span>
+                            ) : (
+                              <span className="badge badge-neutral">{t("modelsFallbackBadge")}</span>
+                            )}
+                          </div>
+                          {selectedEntry.available && selectedEntry.enabled && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={Boolean(modelsLoadingByAgent[selectedEntry.id])}
+                              onClick={() =>
+                                void storeActions.refreshAgentModels(selectedEntry.id, true)
+                              }
+                            >
+                              <RefreshCw
+                                size={12}
+                                className={modelsLoadingByAgent[selectedEntry.id] ? "spin" : ""}
+                              />
+                              <span>
+                                {modelsLoadingByAgent[selectedEntry.id]
+                                  ? t("checking")
+                                  : t("refreshModels")}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="agents-model-list">
+                          {selectedModels.map((m) => {
+                            const isCustomModel = customModelIdSet.has(m.id);
+                            const modelEfforts = m.supportedEfforts;
+                            return (
+                              <div key={m.id} className="agents-model-row">
+                                <div className="agents-model-row-main">
+                                  <div className="agents-model-row-top">
+                                    <span className="agents-model-title">
+                                      {m.displayName}
+                                    </span>
+                                    <span className="mono agents-model-id">
+                                      {m.id}
+                                    </span>
+                                    {m.contextWindow && (
+                                      <span className="badge badge-neutral mono">
+                                        {Math.round(m.contextWindow / 1000)}k
+                                      </span>
+                                    )}
+                                    {(selectedOverride.defaultModelId ? m.id === selectedOverride.defaultModelId : m.isDefault) && (
+                                      <span className="badge badge-accent">
+                                        {t("defaultBadge")}
+                                      </span>
+                                    )}
+                                    {isCustomModel && (
+                                      <span className="badge badge-info">
+                                        {t("customModelBadge")}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="agents-model-efforts">
+                                    {modelEfforts === undefined
+                                      ? selectedEfforts
+                                          .map((ef) => formatEffortLabel(ef, t))
+                                          .join(" · ")
+                                      : modelEfforts.length === 0
+                                        ? t("noEffortParamHint")
+                                        : `${modelEfforts
+                                            .map((ef) =>
+                                              formatEffortLabel(ef, t)
+                                            )
+                                            .join(" · ")}${
+                                            m.defaultEffort
+                                              ? ` (${t("recommendedEffort")}: ${formatEffortLabel(m.defaultEffort, t)})`
+                                              : ""
+                                          }`}
+                                  </div>
+                                </div>
+                                {isCustomModel && (
+                                  <button
+                                    type="button"
+                                    className="icon-btn icon-btn-sm"
+                                    title={t("deleteThread")}
+                                    onClick={() =>
+                                      void handleRemoveCustomModel(m.id)
+                                    }
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {/* Inline Add Custom Model */}
+                        <form
+                          className="agents-inline-form"
+                          onSubmit={(e) => void handleAddCustomModel(e)}
+                        >
+                          <input
+                            type="text"
+                            className="input mono"
+                            value={newModelId}
+                            onChange={(e) => setNewModelId(e.target.value)}
+                            placeholder={t("customModelSlugPlaceholder")}
+                            required
+                          />
+                          <input
+                            type="text"
+                            className="input"
+                            style={{ maxWidth: 200 }}
+                            value={newModelName}
+                            onChange={(e) => setNewModelName(e.target.value)}
+                            placeholder={t("customModelNameOptional")}
+                          />
+                          <button
+                            type="submit"
+                            className="btn btn-primary btn-sm"
+                            style={{ height: 34 }}
+                            disabled={!newModelId.trim()}
+                          >
+                            <Plus size={13} />
+                            <span>{t("addCustomModel")}</span>
+                          </button>
+                        </form>
+                      </div>
+                    </>
+                  )}
+                  {!isOllie && subTab === "accounts" && (
                     <>
                       {/* Binary Path Override Card */}
                       <div className="agents-detail-card">
@@ -1018,216 +1153,8 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
                           </div>
                         )}
                       </div>
-
-                      {/* Native Capabilities Matrix Card */}
                       <div className="agents-detail-card">
-                        <div className="field-label" style={{ fontSize: 13 }}>
-                          {t("nativeCapabilities")}
-                        </div>
-                        <div className="agent-cap-rows">
-                          <div className="agent-cap-row">
-                            <span className="agent-cap-label">
-                              <Terminal size={12} />
-                              <span>{t("protocolLabel")}</span>
-                            </span>
-                            <span className="agent-cap-val mono">
-                              {selectedEntry.protocol}
-                            </span>
-                          </div>
-                          <div className="agent-cap-row">
-                            <span className="agent-cap-label">
-                              <Gauge size={12} />
-                              <span>{t("defaultEffort")}</span>
-                            </span>
-                            <span className="agent-cap-val">
-                              {selectedEfforts.length > 0
-                                ? selectedEfforts
-                                    .map((ef) => formatEffortLabel(ef, t))
-                                    .join(" · ")
-                                : t("noEffortParamHint")}
-                            </span>
-                          </div>
-                          <div className="agent-cap-row">
-                            <span className="agent-cap-label">
-                              <Zap size={12} />
-                              <span>{t("defaultSpeed")}</span>
-                            </span>
-                            <span className="agent-cap-val">
-                              {selectedSpeeds.length > 0
-                                ? selectedSpeeds
-                                    .map((sp) => formatSpeedLabel(sp, t))
-                                    .join(" · ")
-                                : t("noSpeedTierHint")}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Quick Jump to BYOS Accounts */}
-                      <div className="agents-detail-card">
-                        <div className="card-row">
-                          <div>
-                            <div style={{ fontWeight: 600, fontSize: 13 }}>
-                              {t("agentTabAccounts")} ({selectedAccounts.length})
-                            </div>
-                            <div className="field-hint" style={{ marginTop: 2 }}>
-                              {t("noAgentAccountsHint")}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => setSubTab("accounts")}
-                          >
-                            <span>{t("manageByosAccounts")}</span>
-                            <ArrowRight size={13} />
-                          </button>
-                        </div>
-                      </div>
-                    </>
-                  )}
-
-                  {subTab === "models" && (
-                    <>
-                      {/* Model & Effort Table */}
-                      <div className="agents-detail-card">
-                        <div className="card-row">
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                            <span className="field-label" style={{ fontSize: 13, marginBottom: 0 }}>
-                              {t("modelsCount", { count: selectedModels.length })}
-                            </span>
-                            {modelsLiveByAgent[selectedEntry.id] ? (
-                              <span className="badge badge-ok">{t("modelsLiveBadge")}</span>
-                            ) : (
-                              <span className="badge badge-neutral">{t("modelsFallbackBadge")}</span>
-                            )}
-                          </div>
-                          {selectedEntry.installed && (
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              disabled={Boolean(modelsLoadingByAgent[selectedEntry.id])}
-                              onClick={() =>
-                                void storeActions.refreshAgentModels(selectedEntry.id, true)
-                              }
-                            >
-                              <RefreshCw
-                                size={12}
-                                className={modelsLoadingByAgent[selectedEntry.id] ? "spin" : ""}
-                              />
-                              <span>
-                                {modelsLoadingByAgent[selectedEntry.id]
-                                  ? t("checking")
-                                  : t("refreshModels")}
-                              </span>
-                            </button>
-                          )}
-                        </div>
-
-                        <div className="agents-model-list">
-                          {selectedModels.map((m) => {
-                            const isCustomModel = customModelIdSet.has(m.id);
-                            const modelEfforts = m.supportedEfforts;
-                            return (
-                              <div key={m.id} className="agents-model-row">
-                                <div className="agents-model-row-main">
-                                  <div className="agents-model-row-top">
-                                    <span className="agents-model-title">
-                                      {m.displayName}
-                                    </span>
-                                    <span className="mono agents-model-id">
-                                      {m.id}
-                                    </span>
-                                    {m.contextWindow && (
-                                      <span className="badge badge-neutral mono">
-                                        {Math.round(m.contextWindow / 1000)}k
-                                      </span>
-                                    )}
-                                    {m.isDefault && (
-                                      <span className="badge badge-accent">
-                                        {t("defaultBadge")}
-                                      </span>
-                                    )}
-                                    {isCustomModel && (
-                                      <span className="badge badge-info">
-                                        {t("customModelBadge")}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="agents-model-efforts">
-                                    {modelEfforts === undefined
-                                      ? selectedEfforts
-                                          .map((ef) => formatEffortLabel(ef, t))
-                                          .join(" · ")
-                                      : modelEfforts.length === 0
-                                        ? t("noEffortParamHint")
-                                        : `${modelEfforts
-                                            .map((ef) =>
-                                              formatEffortLabel(ef, t)
-                                            )
-                                            .join(" · ")}${
-                                            m.defaultEffort
-                                              ? ` (${t("recommendedEffort")}: ${formatEffortLabel(m.defaultEffort, t)})`
-                                              : ""
-                                          }`}
-                                  </div>
-                                </div>
-                                {isCustomModel && (
-                                  <button
-                                    type="button"
-                                    className="icon-btn icon-btn-sm"
-                                    title={t("deleteThread")}
-                                    onClick={() =>
-                                      void handleRemoveCustomModel(m.id)
-                                    }
-                                  >
-                                    <Trash2 size={13} />
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-
-                        {/* Inline Add Custom Model */}
-                        <form
-                          className="agents-inline-form"
-                          onSubmit={(e) => void handleAddCustomModel(e)}
-                        >
-                          <input
-                            type="text"
-                            className="input mono"
-                            value={newModelId}
-                            onChange={(e) => setNewModelId(e.target.value)}
-                            placeholder={t("customModelSlugPlaceholder")}
-                            required
-                          />
-                          <input
-                            type="text"
-                            className="input"
-                            style={{ maxWidth: 200 }}
-                            value={newModelName}
-                            onChange={(e) => setNewModelName(e.target.value)}
-                            placeholder={t("customModelNameOptional")}
-                          />
-                          <button
-                            type="submit"
-                            className="btn btn-primary btn-sm"
-                            style={{ height: 34 }}
-                            disabled={!newModelId.trim()}
-                          >
-                            <Plus size={13} />
-                            <span>{t("addCustomModel")}</span>
-                          </button>
-                        </form>
-                      </div>
-                    </>
-                  )}
-
-                  {subTab === "accounts" && (
-                    <>
-                      {/* Embedded BYOS Account Pool for Selected Agent */}
-                      <div className="agents-detail-card">
+                        <div className="field-label">{t("agentTabAccounts")} ({selectedAccounts.length})</div>
                         <div className="field-hint">
                           {t("noAgentAccountsHint")}
                         </div>
@@ -1412,7 +1339,54 @@ export const AgentsPane: React.FC<AgentsPaneProps> = ({ embeddedMode }) => {
           ) : null}
         </section>
       </div>
-      )}
     </div>
   );
-};
+}
+
+function CliModelDefaults({ models, defaults, efforts, onChange }: {
+  models: AgentModelDescriptor[];
+  defaults: AgentOverrideConfig;
+  efforts: string[];
+  onChange: (patch: Partial<AgentOverrideConfig>) => Promise<boolean>;
+}) {
+  const { t } = useI18n();
+  const current = defaults.defaultModelId || "";
+  const options = models.map((m) => ({ value: m.id, label: m.displayName || m.id }));
+  // Keep a saved model visible when discovery changes the catalog.
+  if (current && !options.some((opt) => opt.value === current)) {
+    options.unshift({ value: current, label: current });
+  }
+  options.unshift({ value: "", label: t("followCliModel") });
+  return (
+    <section className="agents-detail-card llm-defaults">
+      <div>
+        <h3>{t("defaultModel")}</h3>
+        <Select
+          value={current}
+          options={options}
+          ariaLabel={t("defaultModel")}
+          onChange={(value) => {
+            if (value !== current) void onChange({ defaultModelId: value || null, defaultReasoningEffort: null });
+          }}
+        />
+      </div>
+      {efforts.length > 0 && (
+        <div>
+          <h3>{t("agentDefaultEffort")}</h3>
+          <div className="llm-effort" role="group" aria-label={t("agentDefaultEffort")}>
+            {[null, ...efforts].map((effort) => (
+              <button
+                key={effort ?? ""}
+                type="button"
+                aria-pressed={(defaults.defaultReasoningEffort ?? null) === effort}
+                onClick={() => void onChange({ defaultReasoningEffort: effort })}
+              >
+                {effort ? formatEffortLabel(effort, t).replace(/\s+\([^()]+\)$/, "") : t("agentAutoEffort")}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

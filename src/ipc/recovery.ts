@@ -1,5 +1,6 @@
 export type RecoveryTarget =
   | { kind: "turn"; seq: number }
+  | { kind: "before_turn"; seq: number }
   | { kind: "rescue"; commit: string };
 
 export interface RecoveryStamp {

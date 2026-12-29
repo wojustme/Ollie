@@ -1,0 +1,34 @@
+.ollie-context-card h3, .ollie-context-actions, .ollie-context-scope {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ollie-context-card h3 svg { color: var(--accent); }
+.ollie-context-card header { margin-bottom: 6px; }
+.ollie-context-card .ollie-detail-row:first-of-type { margin-top: 7px; }
+.ollie-context-card .ollie-detail-row { gap: 5px; font-size: 13px; }
+.ollie-context-card details, .ollie-context-note {
+  min-width: 0;
+  flex: 1 1 150px;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+  user-select: text;
+}
+.ollie-context-note { white-space: pre-wrap; }
+.ollie-context-card summary { cursor: pointer; font-weight: 550; }
+.ollie-context-card pre, .ollie-context-form textarea[readonly] {
+  color: var(--ink-secondary);
+  background: var(--bg-muted);
+  white-space: pre-wrap;
+  overflow: auto;
+  max-height: 230px;
+  font-size: 12px;
+  border-radius: var(--radius-md);
+  padding: 10px;
+}
+.ollie-context-form { display: grid; gap: 9px; margin-top: 12px; }
+.ollie-context-form textarea { min-height: 80px; resize: vertical; }
+.ollie-context-form textarea[readonly] { min-height: 180px; }
+.ollie-context-actions, .ollie-context-scope { flex-wrap: wrap; }
+.ollie-context-actions small { margin-right: auto; color: var(--ink-muted); }
+.ollie-context-scope { margin: 14px 0 5px; color: var(--ink-secondary); font-size: 12px; }

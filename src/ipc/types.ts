@@ -237,6 +237,8 @@ export interface WriterContextUsage {
     historyTurns: number;
     compactedTurns: number;
     omittedTurns: number;
+    compactedSteps?: number;
+    canContinue?: boolean;
   } | null;
 }
 
@@ -248,6 +250,14 @@ export interface ThreadUsage {
 }
 
 export interface TurnArtifactFootprint {
+  builtinMeter?: {
+    requests: number;
+    retries: number;
+    meteredRequests: number;
+    pricedRequests: number;
+    rateLimited: boolean;
+    retryAfter: string | null;
+  } | null;
   filesRead: string[];
   filesModified: string[];
   commandsRun: string[];
@@ -267,6 +277,8 @@ export interface TurnRecord {
   prompt: string;
   attachments: AttachmentRef[];
   steeringNotes: string[];
+  /** Runtime-only, cleared when the canonical finished turn arrives. */
+  olliePaused?: boolean;
   assistantText: string;
   reasoningText: string;
   toolCalls: ToolCallRecord[];
@@ -284,6 +296,8 @@ export interface TurnRecord {
   completedAt: string | null;
 }
 
+export type OllieToolGrant = "web" | "browser" | "computer" | "mcp" | "parallel";
+
 export interface SendMessageInput {
   threadId: string;
   prompt: string;
@@ -296,8 +310,12 @@ export interface SendMessageInput {
   autoReview?: boolean;
   /** One request only. Absent means the built-in agent cannot read the project. */
   allowProjectRead?: boolean;
-  /** Version 2 adds content search and Git. Older grants allow listing and reading files only. */
+  /** v1 lists/reads files, v2 adds search and Git, v3 explicitly enables edits and shell for this message. */
   projectReadVersion?: number;
+  /** Optional tool groups for this message only. Each invocation still requires approval. */
+  toolGrants?: OllieToolGrant[];
+  /** One immutable, locally imported SKILL.md snapshot for this message. */
+  ollieSkill?: { id: string; name: string };
   editFromSeq?: number | null;
 }
 
@@ -326,7 +344,7 @@ export type QueueMutation =
 
 export type RiskLevel = "low" | "medium" | "high";
 export type ApprovalStatus = "pending" | "allowed" | "denied" | "expired";
-export type ApprovalDecision = "allow" | "allow_turn" | "allow_always" | "deny";
+export type ApprovalDecision = "allow" | "allow_turn" | "allow_session" | "allow_always" | "deny";
 
 export interface ApprovalRequest {
   approvalId: string;
@@ -495,6 +513,8 @@ export type KeepAwakeMode = "auto" | "on" | "off";
 export interface AgentOverrideConfig {
   enabled: boolean;
   binaryPath?: string | null;
+  defaultModelId?: string | null;
+  defaultReasoningEffort?: string | null;
   customModels: AgentModelDescriptor[];
 }
 
@@ -715,6 +735,7 @@ export type EngineEvent =
   | { type: "review_queued"; threadId: string; turnSeq: number; agentId: string }
   | { type: "review_skipped"; threadId: string; turnSeq: number; reason: string }
   | { type: "turn_started"; turn: TurnRecord }
+  | { type: "ollie_pause_changed"; threadId: string; turnId: string; paused: boolean }
   | {
       type: "turn_metadata_updated";
       threadId: string;

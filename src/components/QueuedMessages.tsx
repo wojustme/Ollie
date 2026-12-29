@@ -1,7 +1,8 @@
 import React, { useEffect, useRef } from "react";
 import { Compass, GripVertical, ListOrdered, Loader2, Paperclip, Pencil, Play, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { builtinInputIssue, builtinModelName, findBuiltinModel, isBuiltinAgent, PROJECT_READ_VERSION } from "../ipc/builtin";
+import { TOOL_LABELS, toolStateIssue, toolsAvailable } from "../ipc/ollieTools";
+import { builtinInputIssue, builtinModelName, findBuiltinModel, isBuiltinAgent, PROJECT_EXECUTION_VERSION, PROJECT_READ_VERSION } from "../ipc/builtin";
 import { queueContextChanged, queueNeedsReview, storeActions, useStoreSelector, type MessageQueue, type QueueSettings } from "../ipc/store";
 import { formatEffortLabel, formatModeLabel, getAgentMeta } from "../utils/agents";
 
@@ -116,6 +117,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
   const { t } = useI18n();
   const agents = useStoreSelector((s) => s.customAgents);
   const config = useStoreSelector((s) => s.llmConfig);
+  const appSettings = useStoreSelector((s) => s.settings);
   const runningAgent = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.agentId);
   const runningModel = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.modelId);
   const runningMode = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.executionMode);
@@ -123,6 +125,8 @@ export const QueuedMessages = React.memo(function QueuedMessages({
     ? { agentId: runningAgent, modelId: runningModel ?? null, executionMode: runningMode }
     : null;
   const first = queue.items[0];
+  const toolIssue = useStoreSelector(s => queue.paused && first &&
+    toolStateIssue(first.input.toolGrants, s.chromeStatus, s.threadComputerScopes[threadId]));
   const thread = useStoreSelector((s) => s.draftThread?.draftKey === threadId
     ? s.draftThread : s.threads.find((th) => th.threadId === threadId));
   const project = useStoreSelector((s) => s.projects.find((p) => p.projectId === thread?.projectId));
@@ -130,9 +134,10 @@ export const QueuedMessages = React.memo(function QueuedMessages({
   const savedTarget = first && isBuiltinAgent(first.settings.agentId, agents)
     ? findBuiltinModel(config, first.settings.modelId) : undefined;
   const lostCapability = savedTarget && first &&
-    ((first.input.allowProjectRead && !savedTarget.model.tools) ||
+    (!toolsAvailable(first.input, appSettings, savedTarget.model.tools) || (first.input.allowProjectRead && !savedTarget.model.tools) ||
       builtinInputIssue(savedTarget, [], first.input.reasoningEffort));
-  const settingsChanged = first && (lostCapability || queueNeedsReview(first.settings, current));
+  const settingsChanged = first && (lostCapability ||
+    queueNeedsReview(first.settings, current, first.input.projectReadVersion, first.input.toolGrants));
   const conflict = first && queue.paused && !first.uncertain && !first.unsaved && (contextChanged || settingsChanged);
   const startDrag = useQueueDrag(threadId);
   const editingIndex = queue.items.findIndex((item) => item.editDraft);
@@ -163,7 +168,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
           <button
             type="button"
             className="btn btn-xs"
-            disabled={!canResume || first?.uncertain || editingIndex === 0}
+            disabled={!canResume || first?.uncertain || editingIndex === 0 || (!!toolIssue && !first?.unsaved)}
             onClick={() => storeActions.resumeMessageQueue(threadId)}
           >
             <Play size={11} />
@@ -171,11 +176,11 @@ export const QueuedMessages = React.memo(function QueuedMessages({
           </button>
         )}
       </div>
-      {(first?.unsaved || first?.uncertain || conflict || queue.restored) && (
+      {(first?.unsaved || first?.uncertain || conflict || toolIssue || queue.restored) && (
         <div className="compose-queue-warning" role="status">
           {first?.unsaved ? t("queueUnsaved") : first?.uncertain ? t("queueUncertain") : conflict
             ? [contextChanged && t("queueContextChanged"), settingsChanged && t("queueSettingsChanged")].filter(Boolean).join(" ")
-            : t("queueRestored")}
+            : t(toolIssue || "queueRestored")}
         </div>
       )}
       <ol>
@@ -193,9 +198,14 @@ export const QueuedMessages = React.memo(function QueuedMessages({
           const builtin = isBuiltinAgent(settings.agentId, agents);
           const model = builtin ? builtinModelName(config, settings.modelId) : settings.modelId;
           const readLabel = input.projectReadVersion === PROJECT_READ_VERSION ? "ollieRead" : "ollieReadLegacy";
-          const mode = builtin ? t(input.allowProjectRead ? readLabel : files.length ? "ollieImages" : "ollieTextOnly")
-            : formatModeLabel(settings.executionMode, t);
+          const mode = !builtin ? formatModeLabel(settings.executionMode, t)
+            : input.allowProjectRead && input.projectReadVersion === PROJECT_EXECUTION_VERSION
+              ? `${t("ollieExecute")} · ${formatModeLabel(settings.executionMode, t)}`
+              : input.allowProjectRead ? t(readLabel)
+                : files.length ? t("ollieFiles") : !input.toolGrants?.length && !input.ollieSkill && t("ollieTextOnly");
           const details = [agent, model || t("modelDefault"), mode,
+            builtin && input.toolGrants?.map(g => t(TOOL_LABELS[g])).join(" + "),
+            builtin && input.ollieSkill?.name,
             builtin && input.reasoningEffort && formatEffortLabel(input.reasoningEffort, t),
             input.autoReview && t("reviewOnce")].filter(Boolean).join(" · ");
           return (
@@ -214,7 +224,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
               <bdi title={uncertain ? t("queueUncertain") : preview}>{uncertain && "⚠ "}{preview}</bdi>
               <span className="compose-queue-config" title={details} aria-label={details}>
                 <span>{agent}{model && " · " + model}</span>
-                <span>{mode}{input.autoReview && " · " + t("reviewOnce")}</span>
+                <span>{mode}{builtin && input.ollieSkill && (mode ? " · " : "") + input.ollieSkill.name}{input.autoReview && " · " + t("reviewOnce")}</span>
               </span>
               {files.length > 0 && (
                 <span className="compose-queue-files" title={names}>

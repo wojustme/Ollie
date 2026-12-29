@@ -253,6 +253,8 @@ pub fn run() {
             commands::threads::send_message,
             commands::threads::review_turn,
             commands::threads::steer_turn,
+            commands::threads::get_ollie_paused,
+            commands::threads::set_ollie_paused,
             commands::threads::cancel_turn,
             commands::threads::stage_attachment,
             commands::threads::stage_attachment_bytes,
@@ -318,6 +320,11 @@ pub fn run() {
             commands::computer::clear_computer_screenshots,
             // Built-in agent model providers
             commands::llm::get_llm_config,
+            commands::llm::set_search_fallback,
+            commands::llm::builtin_usage,
+            commands::llm::list_ollie_context,
+            commands::llm::save_ollie_context_item,
+            commands::llm::delete_ollie_context_item,
             commands::llm::chatgpt_sign_in,
             commands::llm::chatgpt_cancel_sign_in,
             commands::llm::chatgpt_select,
@@ -328,7 +335,6 @@ pub fn run() {
             commands::llm::test_llm_connection,
             commands::llm::save_llm_provider,
             commands::llm::disconnect_llm_provider,
-            commands::llm::delete_llm_provider,
             commands::llm::set_llm_defaults,
             // BYOS Accounts & Keychain
             commands::accounts::create_account,

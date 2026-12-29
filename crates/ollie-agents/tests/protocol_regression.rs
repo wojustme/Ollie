@@ -68,6 +68,10 @@ fn acp_never_upgrades_single_permission_or_treats_rejection_as_an_allow() {
             format_acp_permission_response(options, ApprovalDecision::AllowTurn),
             cancelled
         );
+        assert_eq!(
+            format_acp_permission_response(options, ApprovalDecision::AllowSession),
+            cancelled
+        );
         if kind != "allow_always" {
             assert_eq!(
                 format_acp_permission_response(options, ApprovalDecision::AllowAlways),
@@ -89,6 +93,10 @@ fn acp_never_upgrades_single_permission_or_treats_rejection_as_an_allow() {
     };
     assert_eq!(
         format_acp_permission_response(options, ApprovalDecision::AllowTurn),
+        serde_json::json!({"outcome":{"outcome":"selected","optionId":"once"}})
+    );
+    assert_eq!(
+        format_acp_permission_response(options, ApprovalDecision::AllowSession),
         serde_json::json!({"outcome":{"outcome":"selected","optionId":"once"}})
     );
 }

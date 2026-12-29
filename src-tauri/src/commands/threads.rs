@@ -190,10 +190,32 @@ pub async fn steer_turn(
         let turn = turn_id.ok_or("Missing active turn")?;
         return engine.steer_queued(&thread_id, &id, &turn).await.map_err(err_to_string);
     }
+    if let Some(turn) = turn_id {
+        return engine.steer_active_turn(&thread_id, &turn, note).await.map_err(err_to_string);
+    }
     engine
         .steer_turn(&thread_id, note)
         .await
         .map_err(err_to_string)
+}
+
+#[tauri::command]
+pub fn set_ollie_paused(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    turn_id: String,
+    paused: bool,
+) -> Result<(), String> {
+    engine.set_ollie_paused(&thread_id, &turn_id, paused).map_err(err_to_string)
+}
+
+#[tauri::command]
+pub fn get_ollie_paused(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    turn_id: String,
+) -> bool {
+    engine.get_ollie_paused(&thread_id, &turn_id)
 }
 
 #[tauri::command]

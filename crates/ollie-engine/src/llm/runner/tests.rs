@@ -14,7 +14,7 @@ pub(in crate::llm) const KEY: &str = "fixture-only";
 pub(in crate::llm) const DONE: &str = "data: [DONE]\r\n\r\n";
 pub(in crate::llm) const USAGE: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n";
 
-fn target(url: String) -> Target {
+pub(in crate::llm) fn target(url: String) -> Target {
     Target {
         url,
         deepseek: false,
@@ -34,6 +34,10 @@ fn target(url: String) -> Target {
         },
         allow_read: true,
         extended_read: true,
+        allow_actions: false,
+        planning: false,
+        documents: String::new(),
+        external: None,
     }
 }
 
@@ -73,7 +77,7 @@ async fn mock_protocol(
     mock_endpoint(protocol, None, responses).await
 }
 
-async fn mock_endpoint(
+pub(in crate::llm) async fn mock_endpoint(
     protocol: LlmProtocol,
     deepseek: Option<&'static str>,
     responses: Vec<String>,
@@ -271,10 +275,9 @@ async fn errors_are_classified_without_echoing_upstream_bodies() {
         (429, "429"),
         (500, "unavailable"),
     ] {
-        let (t, server) = mock(vec![format!(
-            "HTTP/1.1 {code} Error\r\nConnection: close\r\n\r\n{KEY}"
-        )])
-        .await;
+        let attempts = if matches!(code, 408 | 500) { 2 } else { 1 };
+        let response = format!("HTTP/1.1 {code} Error\r\nConnection: close\r\n\r\n{KEY}");
+        let (t, server) = mock(vec![response; attempts]).await;
         let out = execute(&t, Path::new(".")).await;
         assert_eq!(
             out.status,
@@ -283,6 +286,10 @@ async fn errors_are_classified_without_echoing_upstream_bodies() {
             } else {
                 TurnOutcomeStatus::Failed
             }
+        );
+        assert_eq!(
+            out.footprint.builtin_meter.as_ref().unwrap().requests as usize,
+            attempts
         );
         assert!(out.error_message.as_ref().unwrap().contains(needle));
         assert!(!serde_json::to_string(&out).unwrap().contains(KEY));
@@ -349,7 +356,8 @@ async fn fragmented_parallel_calls_run_in_index_order_then_feed_the_followup() {
             "read_file",
             "search_text",
             "git_status",
-            "git_diff"
+            "git_diff",
+            "update_plan"
         ]
     );
     let msgs = bodies[1]["messages"].as_array().unwrap();
@@ -450,6 +458,120 @@ async fn repeated_tools_cannot_loop_forever() {
 }
 
 #[test]
+fn action_schemas_are_scoped_to_project_consent_on_both_supported_providers() {
+    for (protocol, chatgpt) in [(OpenaiCompletions, false), (OpenaiResponses, true)] {
+        let mut t = target(String::new());
+        t.protocol = protocol;
+        t.chatgpt = chatgpt;
+        t.deepseek = !chatgpt;
+        for allowed in [true, false] {
+            t.allow_actions = allowed;
+            let body = Conversation::new(&input(Path::new(".")), true)
+                .body(&t, true)
+                .unwrap();
+            let tools = if chatgpt {
+                assert_eq!(body["tools"][0]["name"], "ollie_project");
+                &body["tools"][0]["tools"]
+            } else {
+                &body["tools"]
+            };
+            let names: Vec<_> = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| {
+                    let function = if chatgpt { tool } else { &tool["function"] };
+                    function["name"].as_str().unwrap()
+                })
+                .collect();
+            assert_eq!(names.len(), if allowed { 10 } else { 6 });
+            assert!(names.contains(&"update_plan"));
+            for name in ["create_file", "edit_file", "delete_file", "run_command"] {
+                assert_eq!(names.contains(&name), allowed);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn action_and_step_budgets_reserve_a_tool_free_checkpoint() {
+    for batch in [1, MAX_TOOLS] {
+        let root = tempfile::tempdir().unwrap();
+        let steps = (MAX_STEPS - 1).min(TURN_TOOL_BUDGET / batch);
+        let mut replies = Vec::new();
+        for i in 0..steps {
+            let calls: Vec<_> = (0..batch)
+                .map(|j| {
+                    json!({
+                        "index": j, "id": format!("id{i}-{j}"), "type":"function",
+                        "function":{"name":"list_files","arguments":"{}"}
+                    })
+                })
+                .collect();
+            let event = choice(json!({"tool_calls":calls}), Some("tool_calls"));
+            replies.push(sse(&format!("{event}{DONE}")));
+        }
+        replies.push(sse(&format!("{}{DONE}", text("Progress and next steps"))));
+        let (t, server) = mock(replies).await;
+        let out = execute(&t, root.path()).await;
+        assert_eq!(
+            out.status,
+            TurnOutcomeStatus::Completed,
+            "{:?}",
+            out.error_message
+        );
+        assert_eq!(out.tool_calls.len(), steps * batch);
+        let stats = out.footprint.builtin_context.unwrap().builtin.unwrap();
+        assert!(stats.can_continue);
+        assert_eq!(stats.compacted_steps as usize, steps);
+        let last = server.await.unwrap().pop().unwrap();
+        assert!(last.get("tools").is_none());
+        let summary = last["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(summary.contains("list_files") && summary.ends_with("current prompt"));
+    }
+}
+
+#[tokio::test]
+async fn bulky_replay_is_folded_once_without_losing_recent_tool_pairs() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("big.txt"), "字".repeat(5000)).unwrap();
+    let event = choice(
+        json!({"tool_calls":[{
+            "index":0, "id":"large", "type":"function",
+            "function":{"name":"read_file","arguments":json!({"path":"big.txt"}).to_string()}
+        }]}),
+        Some("tool_calls"),
+    );
+    let (mut t, server) = mock(vec![
+        sse(&format!("{event}{DONE}")),
+        sse(&tool("recent")),
+        sse(&format!("{}{DONE}", text("done"))),
+    ])
+    .await;
+    t.model.context = 4096;
+    let out = execute(&t, root.path()).await;
+    assert_eq!(
+        out.status,
+        TurnOutcomeStatus::Completed,
+        "{:?}",
+        out.error_message
+    );
+    let stats = out.footprint.builtin_context.unwrap().builtin.unwrap();
+    assert_eq!(stats.compacted_steps, 1);
+    assert!(!stats.can_continue);
+    let bodies = server.await.unwrap();
+    for body in &bodies[1..] {
+        let content = body["messages"][1]["content"].as_str().unwrap();
+        assert!(content.contains("read_file big.txt") && content.ends_with("current prompt"));
+        assert!(!body["messages"].to_string().contains("large"));
+    }
+    assert_eq!(bodies[2]["messages"][2]["tool_calls"][0]["id"], "recent");
+    assert_eq!(bodies[2]["messages"][3]["tool_call_id"], "recent");
+}
+
+#[test]
 fn context_preserves_prompt_and_instructions_and_compacts_old_exchanges() {
     let mut t = target(String::new());
     t.model.context = 1024;
@@ -526,3 +648,4 @@ async fn excessive_or_incomplete_tool_requests_never_start_reading() {
 
 mod deepseek;
 mod protocols;
+mod recovery;

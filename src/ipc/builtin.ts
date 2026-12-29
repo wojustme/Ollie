@@ -1,7 +1,29 @@
-import { availableEfforts, modelKey, modelProviderLabel, providerLabel, type LlmConfig, type LlmModel, type LlmProvider } from "./llm.ts";
-import type { AgentModelDescriptor, AttachmentRef, CustomAgentConfig, ProjectRecord, TurnRecord } from "./types";
+import { availableEfforts, modelKey, modelProviderLabel, providerLabel, supportedProvider, type LlmConfig, type LlmModel, type LlmProvider } from "./llm.ts";
+import type { AgentModelDescriptor, AttachmentRef, CustomAgentConfig, ProjectRecord, SendMessageInput, TurnRecord } from "./types";
+import { isOllieDocument } from "./attachmentBatch.ts";
 
 export const PROJECT_READ_VERSION = 2;
+export const PROJECT_EXECUTION_VERSION = 3;
+
+// An execution grant is tied to one message. Editing a pending message
+// requires a fresh opt-in. Never upgrade older read-only grants.
+export function editableProjectGrant(input?: Pick<SendMessageInput, "allowProjectRead" | "projectReadVersion">) {
+  if (!input?.allowProjectRead || input.projectReadVersion === PROJECT_EXECUTION_VERSION) return null;
+  return { version: input.projectReadVersion };
+}
+
+export function executionGrantMatches(
+  input: SendMessageInput, model: string | null | undefined, mode: SendMessageInput["executionMode"],
+) {
+  const execution = input.projectReadVersion === PROJECT_EXECUTION_VERSION;
+  if (input.toolGrants !== undefined && !Array.isArray(input.toolGrants)) return false;
+  if (input.ollieSkill && (!input.ollieSkill.id || !input.ollieSkill.name || input.agentId !== "ollie" ||
+    !input.modelId || input.modelId !== model || !input.executionMode)) return false;
+  if (!execution && !input.toolGrants?.length) return true;
+  return (!execution || !!input.allowProjectRead) && input.agentId === "ollie" && !!input.modelId && input.modelId === model &&
+    input.executionMode === mode && (mode === "supervised" || mode === "accept_edits" || mode === "auto" ||
+      (!execution && mode === "plan" && input.toolGrants?.every(group => group === "web") === true));
+}
 
 export function isBuiltinContextFull(message?: string | null) {
   return !!message && /^(?:invalid input:\s*)?\[ollie_context_full\]/i.test(message);
@@ -29,9 +51,12 @@ export function builtinInputIssue(
   if (!target) return "ollieModelMissing";
   if (effort && !availableEfforts(target.provider, target.model).includes(effort)) return "ollieEffortUnavailable";
   if (!files.length) return null;
-  if (!target.model.vision) return "ollieNoAttachments";
-  if (files.some(file => !["image/png", "image/jpeg", "image/webp"].includes(file.mimeType))) return "ollieImageTypes";
-  if (target.provider.protocol === "anthropic-messages" && files.some(file => file.sizeBytes > 7_500_000)) return "ollieImageSize";
+  for (const file of files) {
+    if (isOllieDocument(file)) continue;
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.mimeType)) return "ollieImageTypes";
+    if (!target.model.vision) return "ollieNoAttachments";
+    if (target.provider.protocol === "anthropic-messages" && file.sizeBytes > 7_500_000) return "ollieImageSize";
+  }
   return null;
 }
 
@@ -57,8 +82,8 @@ export function limitedChatgptVersion(turn: TurnRecord, customAgents: CustomAgen
   return parts?.[0] === "chatgpt" && parts[1] ? parts[1] : null;
 }
 
-function connected(config: LlmConfig, provider: LlmProvider) {
-  if (!provider.connected || !provider.version) return false;
+export function isBuiltinProviderConnected(config: LlmConfig, provider: LlmProvider) {
+  if (!supportedProvider(provider) || !provider.connected || !provider.version) return false;
   if (provider.id !== "chatgpt") return true;
   const status = config.chatgpt;
   return !!status?.accounts.some(account => account.id === status.activeId && account.signedIn && account.sharing);
@@ -70,7 +95,7 @@ export function findBuiltinModel(config: LlmConfig, key?: string | null) {
   if (!parts) return undefined;
   const [providerId, version, modelId] = parts;
   if (!version) return undefined;
-  const provider = config.providers.find((p) => p.id === providerId && p.version === version && connected(config, p));
+  const provider = config.providers.find((p) => p.id === providerId && p.version === version && isBuiltinProviderConnected(config, p));
   const model = provider?.models.find((m) => m.enabled && m.id === modelId);
   return provider && model && modelKey(provider, model) === key ? { provider, model } : undefined;
 }
@@ -104,7 +129,7 @@ export function sharesHistoryWithNewProvider(
 }
 
 export function builtinModels(config: LlmConfig): AgentModelDescriptor[] {
-  return config.providers.flatMap((provider) => !connected(config, provider) ? [] :
+  return config.providers.flatMap((provider) => !isBuiltinProviderConnected(config, provider) ? [] :
     provider.models.filter((model) => model.enabled).map((model) => {
       const id = modelKey(provider, model);
       return {

@@ -93,6 +93,10 @@ pub fn deepseek_model(id: &str) -> Option<LlmModel> {
 }
 
 impl LlmProvider {
+    pub fn is_supported(&self) -> bool {
+        matches!(self.id.as_str(), DEEPSEEK_PROVIDER_ID | CHATGPT_PROVIDER_ID)
+    }
+
     pub fn effort_options(&self) -> &'static [&'static str] {
         if self.id == DEEPSEEK_PROVIDER_ID {
             &DEEPSEEK_EFFORTS
@@ -132,6 +136,21 @@ pub struct ChatgptResult {
     pub warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchProvider {
+    Brave,
+    Tavily,
+}
+
+/// Public identity of the optional search credential, including its generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchFallback {
+    pub provider: SearchProvider,
+    pub version: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmConfig {
@@ -141,34 +160,8 @@ pub struct LlmConfig {
     pub primary: String,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
-}
-
-fn preset(
-    id: &str,
-    name: &str,
-    url: &str,
-    protocol: LlmProtocol,
-    model_id: &str,
-    model_name: &str,
-    context: u32,
-) -> LlmProvider {
-    LlmProvider {
-        id: id.into(),
-        name: name.into(),
-        url: url.into(),
-        protocol,
-        connected: false,
-        version: String::new(),
-        models: vec![LlmModel {
-            id: model_id.into(),
-            name: model_name.into(),
-            context,
-            tools: true,
-            vision: true,
-            enabled: true,
-            efforts: EFFORTS.into_iter().map(str::to_owned).collect(),
-        }],
-    }
+    #[serde(default)]
+    pub search_fallback: Option<SearchFallback>,
 }
 
 impl Default for LlmConfig {
@@ -177,43 +170,8 @@ impl Default for LlmConfig {
             chatgpt: ChatgptStatus::default(),
             primary: String::new(),
             reasoning_effort: None,
+            search_fallback: None,
             providers: vec![
-                preset(
-                    "openai",
-                    "OpenAI",
-                    OPENAI_BASE_URL,
-                    LlmProtocol::OpenaiResponses,
-                    "gpt-5.4-mini",
-                    "GPT-5.4 mini",
-                    400_000,
-                ),
-                preset(
-                    "anthropic",
-                    "Anthropic",
-                    "https://api.anthropic.com/v1",
-                    LlmProtocol::AnthropicMessages,
-                    "claude-sonnet-4-6",
-                    "Claude Sonnet 4.6",
-                    1_000_000,
-                ),
-                preset(
-                    "google",
-                    "Google",
-                    "https://generativelanguage.googleapis.com/v1beta",
-                    LlmProtocol::GoogleGenerativeAi,
-                    "gemini-3.5-flash-lite",
-                    "Gemini 3.5 Flash-Lite",
-                    1_048_576,
-                ),
-                LlmProvider {
-                    id: CHATGPT_PROVIDER_ID.into(),
-                    name: "ChatGPT".into(),
-                    url: OPENAI_BASE_URL.into(),
-                    protocol: LlmProtocol::OpenaiResponses,
-                    connected: false,
-                    version: String::new(),
-                    models: vec![],
-                },
                 LlmProvider {
                     id: DEEPSEEK_PROVIDER_ID.into(),
                     name: "DeepSeek".into(),
@@ -226,18 +184,47 @@ impl Default for LlmConfig {
                         .filter_map(deepseek_model)
                         .collect(),
                 },
+                LlmProvider {
+                    id: CHATGPT_PROVIDER_ID.into(),
+                    name: "ChatGPT".into(),
+                    url: OPENAI_BASE_URL.into(),
+                    protocol: LlmProtocol::OpenaiResponses,
+                    connected: false,
+                    version: String::new(),
+                    models: vec![],
+                },
             ],
         }
     }
 }
 
 impl LlmConfig {
-    /// Keep saved provider order, versioned targets and user edits across upgrades.
+    /// Expose only active presets. Never redirect a saved choice to a different account.
     pub fn ensure_presets(&mut self) {
+        self.providers.retain(LlmProvider::is_supported);
         for preset in Self::default().providers {
             if !self.providers.iter().any(|p| p.id == preset.id) {
                 self.providers.push(preset);
             }
+        }
+        self.clear_stale_defaults();
+    }
+
+    pub fn clear_stale_defaults(&mut self) {
+        match self.resolve(&self.primary) {
+            None => {
+                self.primary.clear();
+                self.reasoning_effort = None;
+            }
+            Some((_, model))
+                if self
+                    .reasoning_effort
+                    .as_deref()
+                    .is_some_and(|level| !model.supports_effort(level)) =>
+            {
+                self.reasoning_effort = None;
+            }
+            _ => {}
         }
     }
 
@@ -252,10 +239,13 @@ impl LlmConfig {
         {
             return None;
         }
-        let p = self
-            .providers
-            .iter()
-            .find(|p| p.id == id && p.connected && !version.is_empty() && p.version == version)?;
+        let p = self.providers.iter().find(|p| {
+            p.id == id
+                && p.is_supported()
+                && p.connected
+                && !version.is_empty()
+                && p.version == version
+        })?;
         let m = p.models.iter().find(|m| m.enabled && m.id == model_id)?;
         (p.model_key(m) == key).then_some((p, m))
     }
@@ -266,80 +256,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn p0_connection_keeps_its_protocol_identity_and_capabilities() {
-        let key = r#"["openai","old","gpt-4.1-mini"]"#;
-        let mut config: LlmConfig = serde_json::from_value(serde_json::json!({
-            "primary": key, "providers": [{
-                "id":"openai", "name":"OpenAI","url":OPENAI_BASE_URL,
-                "version":"old","connected":true,"models":[{
-                    "id":"gpt-4.1-mini","name":"My model","context":8192,"enabled":true,"tools":true
-                }]
-            }]
-        }))
-        .unwrap();
-        config.ensure_presets();
-        config.ensure_presets();
-        assert_eq!(config.providers.len(), 5);
-        assert_eq!(config.primary, key);
-        assert_eq!(config.reasoning_effort, None);
-        let (p, m) = config.resolve(key).unwrap();
-        assert_eq!(p.protocol, LlmProtocol::OpenaiCompletions);
-        assert_eq!(m.context, 8192);
-        assert!(m.tools && !m.vision && m.efforts.is_empty());
-        assert_eq!(
-            serde_json::to_value(p.protocol).unwrap(),
-            "openai-completions"
-        );
+    fn legacy_connections_cannot_resolve_or_replace_a_preset() {
+        for id in [
+            "openai",
+            "anthropic",
+            "google",
+            "f20358c6-b53c-438c-9e8d-7513eca1e844",
+        ] {
+            let mut config = LlmConfig::default();
+            let mut legacy = config.providers.remove(0);
+            legacy.id = id.into();
+            legacy.version = "old".into();
+            legacy.connected = true;
+            config.primary = legacy.model_key(&legacy.models[0]);
+            config.reasoning_effort = Some("high".into());
+            config.providers.push(legacy);
+            assert!(config.resolve(&config.primary).is_none());
+            config.ensure_presets();
+            config.ensure_presets();
+            assert!(config.primary.is_empty() && config.reasoning_effort.is_none());
+            assert_eq!(config.providers.len(), 2);
+            assert_eq!(config.providers[1], LlmConfig::default().providers[0]);
+        }
     }
 
     #[test]
-    fn deepseek_preset_does_not_take_over_a_saved_gateway() {
-        let mut config = LlmConfig::default();
-        let mut custom = config.providers.pop().unwrap();
-        assert_eq!(custom.id, DEEPSEEK_PROVIDER_ID);
-        assert_eq!(custom.models.len(), 2);
-        assert!(custom.models[0].vision && !custom.models[1].vision);
-        custom.id = "f20358c6-b53c-438c-9e8d-7513eca1e844".into();
-        custom.url = "https://gateway.example/v1".into();
-        custom.connected = true;
-        custom.version = "old".into();
-        custom.models[0].efforts = vec!["medium".into()];
-        config.primary = custom.model_key(&custom.models[0]);
-        config.providers.push(custom.clone());
-        config.ensure_presets();
-        config.ensure_presets();
-        let (saved, m) = config.resolve(&config.primary).unwrap();
-        assert_eq!(saved, &custom);
-        assert!(m.supports_effort("medium"));
-        let preset = config.providers.last().unwrap();
-        assert_eq!(config.providers.len(), 6);
-        assert_eq!(preset.id, DEEPSEEK_PROVIDER_ID);
-        assert!(!preset.connected && preset.version.is_empty());
-        assert_eq!(preset.url, DEEPSEEK_BASE_URL);
-        assert!(preset
-            .models
-            .iter()
-            .all(|m| m.tools && m.context == 1_048_576 && m.efforts == DEEPSEEK_EFFORTS));
-    }
-
-    #[test]
-    fn new_presets_have_explicit_protocols_and_no_keys() {
+    fn only_deepseek_and_chatgpt_are_available_on_first_use() {
         let config = LlmConfig::default();
         assert!(config.primary.is_empty());
+        let [deepseek, chatgpt] = config.providers.as_slice() else {
+            panic!("expected two presets");
+        };
         assert!(config
             .providers
             .iter()
             .all(|p| !p.connected && p.version.is_empty()));
-        let protocols: Vec<_> = config.providers.iter().map(|p| p.protocol).collect();
-        assert_eq!(
-            serde_json::to_value(protocols).unwrap(),
-            serde_json::json!([
-                "openai-responses",
-                "anthropic-messages",
-                "google-generative-ai",
-                "openai-responses",
-                "openai-completions"
-            ])
-        );
+        assert_eq!(deepseek.id, DEEPSEEK_PROVIDER_ID);
+        assert_eq!(deepseek.protocol, LlmProtocol::OpenaiCompletions);
+        assert_eq!(deepseek.url, DEEPSEEK_BASE_URL);
+        assert_eq!(deepseek.models.len(), 2);
+        assert!(deepseek.models[0].vision && !deepseek.models[1].vision);
+        assert!(deepseek
+            .models
+            .iter()
+            .all(|m| m.tools && m.context == 1_048_576 && m.efforts == DEEPSEEK_EFFORTS));
+        assert_eq!(chatgpt.id, CHATGPT_PROVIDER_ID);
+        assert_eq!(chatgpt.protocol, LlmProtocol::OpenaiResponses);
+        assert!(chatgpt.models.is_empty());
     }
 }

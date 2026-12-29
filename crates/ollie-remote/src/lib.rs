@@ -135,6 +135,7 @@ pub enum Request {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecoveryTarget {
     Turn { seq: i64 },
+    BeforeTurn { seq: i64 },
     Rescue { commit: String },
 }
 
@@ -229,6 +230,15 @@ impl Workspace {
                     SnapshotPhase::Post
                 };
                 (self.snapshot_ref((*seq).max(1), phase), remote)
+            }
+            RecoveryTarget::BeforeTurn { seq } => {
+                if remote
+                    || *seq <= 0
+                    || !matches!(request.latest, Some((tip, SnapshotPhase::Post)) if tip == *seq)
+                {
+                    return Err(invalid());
+                }
+                (self.snapshot_ref(*seq, SnapshotPhase::Pre), true)
             }
             RecoveryTarget::Rescue { commit } => (rescue_ref(commit)?, false),
         };

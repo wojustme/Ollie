@@ -3,10 +3,13 @@ import {
   Bug,
   Code2,
   Compass,
+  FileText,
   FlaskConical,
   GitCompareArrows,
+  Globe2,
   History,
   Layers,
+  PanelsTopLeft,
   Play,
   Terminal,
 } from "lucide-react";
@@ -133,6 +136,39 @@ function readOnlyCards(zh: boolean): QuickStartCardItem[] {
       description: zh ? "查看 Git 状态和差异，找出潜在风险" : "Check Git status and diffs for risks",
       prompt: zh ? "请查看 Git 状态和差异，概括当前工作区的改动，指出潜在风险并引用具体文件和行号。"
         : "Check Git status and diffs in this workspace. Summarize the changes and flag risks with file and line references.",
+    },
+  ];
+}
+
+function directToolCards(zh: boolean): QuickStartCardItem[] {
+  return [
+    {
+      id: "direct-web", tone: "accent", icon: Globe2,
+      title: zh ? "查询一周天气" : "Look up the forecast",
+      description: zh ? "选择联网搜索，查看天气与出行建议" : "Select web search to check the weather",
+      prompt: zh ? "请联网查询新加坡未来七天的天气，列出日期、气温和降雨情况，附上来源链接。"
+        : "Search the web for Singapore’s seven-day forecast. List dates, temperatures and rain chances with source links.",
+    },
+    {
+      id: "direct-document", tone: "teal", icon: FileText,
+      title: zh ? "提炼文档要点" : "Summarize a document",
+      description: zh ? "添加 PDF、Word 或 Excel 附件" : "Attach a PDF, Word file or spreadsheet",
+      prompt: zh ? "请总结附件中的主要结论和关键数据，列出值得进一步核对的问题。"
+        : "Summarize the main conclusions and figures in the attachment. Flag anything that needs verification.",
+    },
+    {
+      id: "direct-browser", tone: "violet", icon: PanelsTopLeft,
+      title: zh ? "整理 Chrome 标签页" : "Review Chrome tabs",
+      description: zh ? "连接 Chrome 并选择浏览器工具" : "Connect Chrome and select Browser",
+      prompt: zh ? "请只读查看当前 Chrome 已打开的标签页，按主题归类并列出标题，不要关闭或切换页面。"
+        : "List the titles of my open Chrome tabs by topic. Do not switch or close any tabs.",
+    },
+    {
+      id: "direct-log", tone: "amber", icon: Terminal,
+      title: zh ? "排查日志错误" : "Diagnose a log file",
+      description: zh ? "添加日志或粘贴异常堆栈" : "Attach logs or paste a stack trace",
+      prompt: zh ? "请从日志中找出首个关键错误，按可能性列出原因和验证步骤。"
+        : "Identify the first significant error in the log, rank likely causes and suggest how to check each one.",
     },
   ];
 }
@@ -341,15 +377,16 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
     const choices = useModelChoices(agentId, modelId, ssh ? doctorItems : undefined);
 
     const isBusy = Boolean(busy || preparing || forking || snapshot.pending);
-    // Project prompts should go through the composer so the user can grant file access.
+    // Tool suggestions only populate the draft. Selecting a card never grants access.
     const readOnly = !isDirect && !!choices.target?.model.tools;
+    const directTools = isDirect && !!choices.target?.model.tools;
     const canSendNow = online && !unavailable && !isBusy &&
-      (!choices.builtin || (!readOnly && !builtinInputIssue(choices.target, snapshot.attachments, effort)));
+      (!choices.builtin || (!readOnly && !directTools && !builtinInputIssue(choices.target, snapshot.attachments, effort)));
 
     const cards = useMemo(
-      () => readOnly ? readOnlyCards(isZh)
+      () => readOnly ? readOnlyCards(isZh) : directTools ? directToolCards(isZh)
         : buildQuickStartCards(locale, isDirect || choices.builtin, project?.name ?? "", Boolean(ssh)),
-      [locale, isDirect, project?.name, ssh, readOnly, isZh, choices.builtin]
+      [locale, isDirect, project?.name, ssh, readOnly, directTools, isZh, choices.builtin]
     );
 
     const knownPrompts = useMemo(() => new Set(cards.map((c) => c.prompt)), [cards]);
@@ -454,7 +491,7 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
       ? isZh
         ? "点击填入 · Shift+点击直接发送"
         : "Click to fill · Shift+Click to send"
-      : readOnly ? (isZh ? `点击填入后，勾选「${t("ollieRead")}」` : "Fill the composer, then allow read-only project access")
+      : readOnly ? (isZh ? "点击填入后，选择本轮项目权限「只读」" : "Fill the composer, then choose read-only access for this message")
       : isZh
         ? "点击填入输入框"
         : "Click to fill composer";

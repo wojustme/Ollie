@@ -247,7 +247,7 @@ export function getAgentMeta(
   const custom = customAgents?.find((c) => c.agentId === agentId);
   if (agentId === "ollie" && !custom) {
     return {
-      id: agentId, name: "Ollie", short: "OL",
+      id: agentId, name: "Ollie Agent", short: "OL",
       colorVar: "var(--accent)", solidColorVar: "var(--accent)", fallbackColor: "#0f766e",
       defaultModels: [], defaultEfforts: [], defaultSpeeds: [],
     };
@@ -272,6 +272,7 @@ export function getAgentOverride(
 ): AgentOverrideConfig {
   const ov = agentOverrides?.[agentId];
   return {
+    ...ov,
     enabled: ov?.enabled ?? true,
     binaryPath: ov?.binaryPath ?? null,
     customModels: ov?.customModels ?? [],
@@ -335,10 +336,12 @@ export function getSelectableAgents(params: GetSelectableAgentsParams): Selectab
   const cli = getSelectableCliAgents({
     ...params, currentAgentId: params.currentAgentId === "ollie" ? null : params.currentAgentId,
   });
+  const enabled = isAgentEnabled("ollie", params.settings);
+  if (!enabled && params.currentAgentId !== "ollie") return cli;
   const meta = getAgentMeta("ollie");
   return [...cli, {
     id: meta.id, name: meta.name, colorVar: meta.colorVar,
-    installed: true, enabled: true, version: null, unavailableReason: null,
+    installed: true, enabled, version: null, unavailableReason: enabled ? null : "disabled",
   }];
 }
 

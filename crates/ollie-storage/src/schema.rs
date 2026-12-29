@@ -454,6 +454,17 @@ CREATE TABLE message_receipts (
 CREATE INDEX message_receipts_thread ON message_receipts(thread_id);
 "#;
 
+const SCHEMA_V12_SQL: &str = r#"
+CREATE TABLE ollie_context (
+    id TEXT PRIMARY KEY NOT NULL,
+    project_id TEXT REFERENCES projects(project_id) ON DELETE CASCADE,
+    skill_name TEXT UNIQUE COLLATE NOCASE,
+    content TEXT NOT NULL,
+    CHECK (skill_name IS NULL OR project_id IS NULL)
+);
+CREATE INDEX ollie_context_project ON ollie_context(project_id);
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -479,6 +490,7 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         (9, "unfinished_turns", SCHEMA_V9_SQL, false),
         (10, "search_documents", SCHEMA_V10_SQL, false),
         (11, "pending_messages", SCHEMA_V11_SQL, false),
+        (12, "ollie_context", SCHEMA_V12_SQL, false),
     ];
 
     for &(version, name, sql, disable_foreign_keys) in migrations {

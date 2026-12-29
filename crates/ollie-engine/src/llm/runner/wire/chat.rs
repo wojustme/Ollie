@@ -53,7 +53,7 @@ impl Chat {
                 cache_read_tokens: cached.min(input),
                 cache_write_tokens: number(&usage["prompt_tokens_details"], "cache_write_tokens")
                     .min(input),
-                ..Default::default()
+                total_cost_usd: cost_usd(usage),
             });
         }
         for choice in event["choices"].as_array().into_iter().flatten() {

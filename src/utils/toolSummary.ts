@@ -1,5 +1,6 @@
 import type { ToolCallRecord, ToolCallStatus, TurnStatus } from "../ipc/types";
 import type { I18nContextValue } from "../i18n";
+import { externalGroup, TOOL_LABELS } from "../ipc/ollieTools.ts";
 
 export function toolDisplayName(name: string, builtin: boolean, t: I18nContextValue["t"]) {
   if (name === "subAgentActivity") return t("subAgentActivity");
@@ -11,7 +12,18 @@ export function toolDisplayName(name: string, builtin: boolean, t: I18nContextVa
       case "search_text": return t("ollieSearchText");
       case "git_status": return t("ollieGitStatus");
       case "git_diff": return t("ollieGitDiff");
+      case "create_file": return t("ollieCreateFile");
+      case "edit_file": return t("ollieEditFile");
+      case "delete_file": return t("ollieDeleteFile");
+      case "run_command": return t("ollieRunCommand");
+      case "update_plan": return t("ollieUpdatePlan");
+      case "web_search": return t("ollieSearchWeb");
+      case "web_fetch": return t("ollieFetchPage");
+      case "mcp_list_tools": return t("ollieMcpList");
+      case "mcp_call_tool": return t("ollieMcpCall");
     }
+    const group = externalGroup(name);
+    if (group) return t(TOOL_LABELS[group]);
   }
   return name;
 }

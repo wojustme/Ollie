@@ -196,6 +196,9 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
             assert!(engine
                 .resolve_approval(&id, ApprovalDecision::AllowTurn, None)
                 .is_err());
+            assert!(engine
+                .resolve_approval(&id, ApprovalDecision::AllowSession, None)
+                .is_err());
             ApprovalDecision::AllowAlways
         } else {
             ApprovalDecision::Deny
@@ -239,10 +242,66 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
     assert!(engine
         .resolve_approval(&id, ApprovalDecision::AllowTurn, None)
         .is_err());
+    assert!(engine
+        .resolve_approval(&id, ApprovalDecision::AllowSession, None)
+        .is_err());
     engine
         .resolve_approval(&id, ApprovalDecision::Allow, None)
         .unwrap();
     assert_eq!(pending.await, ApprovalDecision::Allow);
+
+    // Selecting Full access on a tool answers that request and a concurrent
+    // sandbox request, and updates this thread before either resumes.
+    let pending = accept_edits.request_approval(request("codex", "run"));
+    let sandbox = accept_edits.request_turn_permissions(prompt.clone());
+    tokio::pin!(pending, sandbox);
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("tool needs a decision"),
+        _ = &mut sandbox => panic!("sandbox needs a decision"),
+        _ = tokio::task::yield_now() => {}
+    }
+    let requests = engine
+        .store
+        .list_pending_approvals(Some(&thread.thread_id))
+        .unwrap();
+    assert_eq!(requests.len(), 2);
+    let tool_id = &requests
+        .iter()
+        .find(|a| a.tool_name == "run")
+        .unwrap()
+        .approval_id;
+    engine
+        .resolve_approval(tool_id, ApprovalDecision::AllowSession, None)
+        .unwrap();
+    assert_eq!(pending.await, ApprovalDecision::Allow);
+    assert_eq!(sandbox.await, ApprovalDecision::Allow);
+    assert_eq!(
+        engine
+            .store
+            .get_thread(&thread.thread_id)
+            .unwrap()
+            .execution_mode,
+        AgentExecutionMode::Auto
+    );
+    assert_eq!(
+        engine
+            .store
+            .fork_thread(&thread.thread_id, None)
+            .unwrap()
+            .execution_mode,
+        AgentExecutionMode::Supervised
+    );
+    assert_eq!(
+        accept_edits.request_turn_permissions(prompt.clone()).await,
+        ApprovalDecision::Allow
+    );
+    assert_eq!(
+        accept_edits
+            .request_approval(request("codex", "another"))
+            .await,
+        ApprovalDecision::Allow
+    );
 
     // Full access (`Auto`) on a local thread auto-approves single-use tool, MCP,
     // and Codex turn-permission requests without prompting or sending notifications.
@@ -400,6 +459,15 @@ async fn native_approval_requests_never_inherit_workspace_or_tool_wide_grants() 
         _ = &mut ssh_pending => panic!("SSH threads must never auto-approve under Auto"),
         _ = tokio::task::yield_now() => {}
     }
+    let ssh_id = engine
+        .store
+        .list_pending_approvals(Some(&ssh_thread.thread_id))
+        .unwrap()
+        .remove(0)
+        .approval_id;
+    assert!(engine
+        .resolve_approval(&ssh_id, ApprovalDecision::AllowSession, None)
+        .is_err());
     engine.clear_pending_gates_for_thread(&ssh_thread.thread_id);
     assert_eq!(ssh_pending.await, ApprovalDecision::Deny);
 

@@ -37,6 +37,7 @@ impl Messages {
                     &event["usage"]
                 };
                 if usage.is_object() {
+                    self.usage.total_cost_usd = cost_usd(usage).or(self.usage.total_cost_usd);
                     let read = usage["cache_read_input_tokens"]
                         .as_u64()
                         .unwrap_or(self.usage.cache_read_tokens);

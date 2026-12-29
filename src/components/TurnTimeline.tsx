@@ -56,7 +56,8 @@ export function TurnTimeline({ turn, live, waiting, builtin, hasSnapshot, render
     [toolCalls, turn.status, live]
   );
   const currentStep = live ? planItems.find((item) => item.status === "in_progress") : null;
-  const open = manualOpen ?? (live && !waiting && (!turn.assistantText || !!runningTools.length || !!currentStep));
+  const open = manualOpen ?? (live && ((builtin && planItems.length > 0) ||
+    (!waiting && (!turn.assistantText || !!runningTools.length || !!currentStep))));
   const shownTools = useMemo(() => open ? timelineToolRows(toolCalls, live, showAll) : [], [toolCalls, live, showAll, open]);
   const canInspect = hasSnapshot && !live;
   const { summary: saved, failed, retry } = useTurnChanges(turn.threadId, turn.seq, open && canInspect);

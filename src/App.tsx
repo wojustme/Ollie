@@ -453,7 +453,7 @@ export const App: React.FC = () => {
         {activeModal && typeof activeModal === "object" && activeModal.type === "delete-thread" &&
           <DeleteThreadModal threadId={activeModal.threadId} />}
         {activeModal && typeof activeModal === "object" && activeModal.type === "recovery" &&
-          <RecoveryModal key={`${activeModal.threadId}:${activeModal.seq}`} {...activeModal} />}
+          <RecoveryModal key={`${activeModal.threadId}:${activeModal.seq}:${activeModal.undoFiles}`} {...activeModal} />}
         {activeModal === "search" && <SearchModal />}
         {activeModal === "tasks" && <TaskOverview />}
         {activeModal === "command" && <CommandPalette />}

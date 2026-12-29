@@ -1,30 +1,43 @@
 use super::*;
 use ollie_core::LlmConfig;
 
+fn stored_config(conn: &Connection) -> OllieResult<LlmConfig> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key='llm_config_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?;
+    match json {
+        Some(json) => Ok(serde_json::from_str(&json)?),
+        None => Ok(LlmConfig::default()),
+    }
+}
+
 impl OllieStore {
     pub fn llm_config(&self) -> OllieResult<LlmConfig> {
-        let json: Option<String> = self
-            .read_conn()
-            .query_row(
-                "SELECT value_json FROM settings WHERE key='llm_config_v1'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(storage_err)?;
-        let mut config = match json {
-            Some(json) => serde_json::from_str(&json)?,
-            None => LlmConfig::default(),
-        };
+        let mut config = stored_config(&self.read_conn())?;
         config.ensure_presets();
         Ok(config)
     }
 
     pub fn save_llm_config(&self, config: &LlmConfig) -> OllieResult<()> {
-        self.conn.lock().execute(
+        let conn = self.conn.lock();
+        // Keep inactive connections and their credential versions for a future
+        // release, without exposing them to the picker or the request runner.
+        let mut saved = config.clone();
+        saved.providers.extend(
+            stored_config(&conn)?
+                .providers
+                .into_iter()
+                .filter(|p| !p.is_supported() && !config.providers.iter().any(|q| q.id == p.id)),
+        );
+        conn.execute(
             "INSERT INTO settings (key, value_json, updated_at) VALUES ('llm_config_v1', ?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-            params![serde_json::to_string(config)?, now_rfc3339()],
+            params![serde_json::to_string(&saved)?, now_rfc3339()],
         ).map_err(storage_err)?;
         Ok(())
     }
@@ -57,7 +70,7 @@ fn config_survives_upgrades_and_independent_settings_updates() {
 }
 
 #[test]
-fn reading_a_legacy_connection_appends_missing_presets_without_replacing_it() {
+fn legacy_connections_stay_on_disk_but_cannot_be_selected() {
     let tmp = tempfile::tempdir().unwrap();
     let store = OllieStore::open(&tmp.path().join("legacy.db")).unwrap();
     let primary = r#"["openai","first","legacy"]"#;
@@ -74,15 +87,18 @@ fn reading_a_legacy_connection_appends_missing_presets_without_replacing_it() {
         "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('llm_config_v1', ?1, ?2)",
         params![raw.to_string(), now_rfc3339()],
     ).unwrap();
-    let loaded = store.llm_config().unwrap();
-    assert_eq!(loaded.primary, primary);
-    let (provider, model) = loaded.resolve(primary).unwrap();
-    assert_eq!(
-        provider.protocol,
-        ollie_core::LlmProtocol::OpenaiCompletions
-    );
-    assert_eq!(model.name, "Custom label");
-    assert_eq!(loaded.providers[1..], LlmConfig::default().providers[1..]);
+    let mut loaded = store.llm_config().unwrap();
+    assert_eq!(loaded, LlmConfig::default());
+    assert!(loaded.resolve(primary).is_none());
+    loaded.providers[0].models[0].name = "My DeepSeek model".into();
     store.save_llm_config(&loaded).unwrap();
     assert_eq!(store.llm_config().unwrap(), loaded);
+
+    let saved = stored_config(&store.read_conn()).unwrap();
+    let legacy = saved.providers.iter().find(|p| p.id == "openai").unwrap();
+    assert!(legacy.connected);
+    assert_eq!(legacy.version, "first");
+    assert_eq!(legacy.protocol, ollie_core::LlmProtocol::OpenaiCompletions);
+    assert_eq!(legacy.models[0].name, "Custom label");
+    assert!(!legacy.models[0].vision && legacy.models[0].efforts.is_empty());
 }

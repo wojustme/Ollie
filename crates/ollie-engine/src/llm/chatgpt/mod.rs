@@ -7,7 +7,7 @@ mod vault;
 
 #[cfg(not(test))]
 use super::catalog;
-use super::{clear_stale_defaults, invalid, validate, OllieEngine, Target, STALE};
+use super::{invalid, validate, OllieEngine, Target, STALE};
 use oauth::{RefreshError, Tokens};
 use ollie_agents::CancellationToken;
 use ollie_core::{
@@ -182,7 +182,7 @@ impl OllieEngine {
                 .unwrap_or_default();
         }
         config.chatgpt = data.public();
-        clear_stale_defaults(&mut config);
+        config.clear_stale_defaults();
         self.store.save_llm_config(&config)?;
         Ok(ChatgptResult {
             config,
@@ -469,6 +469,10 @@ impl OllieEngine {
                 model,
                 allow_read,
                 extended_read: false,
+                allow_actions: false,
+                planning: false,
+                documents: String::new(),
+                external: None,
             })
         })
         .await

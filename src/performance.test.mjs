@@ -18,7 +18,7 @@ import {
 import { PAGE_SIZE, seekPage, mergeLatestPage, mergeTurnPage } from "./ipc/history.ts";
 import { reviewerFor, reviewerForTurn, clearPreparing, handoffFrom, historyActions, shouldShowContextTag } from "./ipc/collaboration.ts";
 import { previewBackend } from "./ipc/preview.ts";
-import { approvalChoices, TURN_PERMISSIONS } from "./ipc/approvals.ts";
+import { approvalChoices, approvalShortcut, TURN_PERMISSIONS } from "./ipc/approvals.ts";
 import { createThreadUpdates, shouldApplyThreadUpdate } from "./ipc/threadUpdates.ts";
 import {
   compactSpeedLabel,
@@ -74,6 +74,10 @@ test("approval cards and shortcuts only offer scopes explicitly supported by the
   assert.equal(onceOnly.canAllowTurn, true);
   assert.equal(onceOnly.canRemember, false);
   assert.equal(onceOnly.allowLabel, "Allow");
+  const mixed = { status: "pending", toolName: "execute",
+    detail: { options: [{ kind: "allow_once" }, { kind: "allow_always" }] } };
+  assert.equal(approvalChoices(mixed).canRemember, false);
+  assert.equal(approvalShortcut(mixed, { key: "A", shiftKey: true }), null);
   const detail = { options: [{ kind: "allow_always", name: "Remember this command" }] };
   const native = approvalChoices({ toolName: "execute", detail });
   assert.equal(native.canAllow, false);
@@ -85,6 +89,26 @@ test("approval cards and shortcuts only offer scopes explicitly supported by the
   assert.equal(profile.canRemember, false);
   assert.equal(profile.profile, true);
   await assert.rejects(previewBackend.resolveApproval("appr_1", "allow_always"), /permission scope/);
+});
+
+test("full access is scoped to an eligible local conversation, separate from CLI rules", () => {
+  const thread = { threadId: "chat", activeAgentId: "claude", executionMode: "supervised", archived: false };
+  const approval = { threadId: "chat", agentId: "claude", toolName: "Bash", detail: {} };
+  assert.equal(approvalChoices(approval).canAllowSession, false);
+  assert.equal(approvalChoices(approval, thread).canAllowSession, true);
+  for (const change of [{ threadId: "other" }, { activeAgentId: "codex" }, { archived: true },
+      { executionMode: "plan" }, { projectId: "p" }]) {
+    assert.equal(approvalChoices(approval, { ...thread, ...change }).canAllowSession, false);
+  }
+  for (const change of [{ toolName: TURN_PERMISSIONS }, { detail: { options: [{ kind: "allow_always" }] } }]) {
+    assert.equal(approvalChoices({ ...approval, ...change }, thread).canAllowSession, false);
+  }
+  for (const maxExecutionMode of [null, "plan", "supervised", "accept_edits", "auto"]) {
+    const project = { projectId: "p", maxExecutionMode };
+    const local = { ...thread, projectId: "p" };
+    assert.equal(approvalChoices(approval, local, project).canAllowSession, !maxExecutionMode || maxExecutionMode === "auto");
+    assert.equal(approvalChoices(approval, local, { ...project, ssh: {} }).canAllowSession, false);
+  }
 });
 
 test("conversation ID controls distinguish the full turn ID from its visible number", async () => {
@@ -109,6 +133,84 @@ test("conversation ID controls distinguish the full turn ID from its visible num
     assert.ok(!row.includes(turn.threadId));
     assert.equal(render(CopyThreadId, { threadId: "", placement: "header" }), "");
     assert.equal(render(CopyTurnId, { turn: { ...turn, turnId: "" } }), "");
+  }
+});
+
+test("web approval cards offer the four scopes in order in both languages", async () => {
+  const { handleEngineEvent } = await loadStoreModule();
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { I18nContext } = await import("./i18n/index.ts");
+  const { ApprovalCard } = await import("./components/ApprovalCard.tsx");
+  const threadId = "web-approval";
+  const approval = { threadId, agentId: "ollie", status: "pending", riskLevel: "medium", toolName: "web_fetch",
+    detail: { ollieAction: "external", category: "web", target: "https://example.org/", arguments: { url: "https://example.org/" } } };
+  const buttons = locale => {
+    const html = renderToStaticMarkup(createElement(I18nContext.Provider, { value: { locale, t: createTranslator(locale) } },
+      createElement(ApprovalCard, { approval })));
+    return [...html.matchAll(/<button\b[^>]*>(.*?)<\/button>/gs)].map(([, content]) => content.replace(/<[^>]+>/g, ""));
+  };
+  const thread = { threadId, projectId: null, activeAgentId: "ollie", status: "awaiting_approval", executionMode: "supervised" };
+  try {
+    handleEngineEvent({ type: "thread_updated", thread });
+    assert.deepEqual(buttons("zh-CN"), ["允许本次", "允许本轮", "完全访问", "拒绝"]);
+    assert.deepEqual(buttons("en-US"), ["Allow once", "Allow this turn", "Full access", "Deny"]);
+    handleEngineEvent({ type: "thread_updated", thread: { ...thread, executionMode: "plan" } });
+    assert.deepEqual(buttons("zh-CN"), ["允许本次", "允许本轮", "拒绝"]);
+  } finally {
+    handleEngineEvent({ type: "thread_deleted", threadId });
+  }
+});
+
+test("Ollie approvals require complete previews for every scope and explicit clicks for grants", () => {
+  const thread = { threadId: "chat", activeAgentId: "ollie", executionMode: "supervised" };
+  const base = { status: "pending", agentId: "ollie", riskLevel: "medium", threadId: "chat" };
+  const requests = [
+    { toolName: "run_command", detail: { ollieAction: "shell", command: "npm test", cwd: ".", timeoutMs: 5000 } },
+    ...["create_file", "edit_file", "delete_file"].map(toolName =>
+      ({ toolName, detail: { ollieAction: "edit", path: "src/one.ts", diff: "-a\n+b" } })),
+  ];
+  for (const { toolName, detail } of requests) {
+    const request = { ...base, toolName, detail: { ...detail, workspaceRoot: "/project", options: [{ kind: "allow_always" }] } };
+    const choices = approvalChoices(request, thread);
+    assert.equal(choices.action.kind, detail.ollieAction);
+    assert.equal(choices.canAllow, true);
+    assert.equal(choices.canAllowTurn, true);
+    assert.equal(choices.canAllowSession, true);
+    assert.equal(choices.canRemember, false);
+    for (const key of ["a", "t", "A"]) assert.equal(approvalShortcut(request, { key, shiftKey: key === "A" }), null);
+    assert.equal(approvalShortcut(request, { key: "d" }), "deny");
+    for (const missing of [{}, detail, { ollieAction: detail.ollieAction, workspaceRoot: "/project" }]) {
+      const incomplete = approvalChoices({ ...request, detail: missing }, thread);
+      assert.equal(incomplete.canAllow || incomplete.canAllowTurn || incomplete.canAllowSession || incomplete.canRemember, false);
+    }
+  }
+});
+
+test("Ollie external tools offer turn and session grants only for matching, complete previews", () => {
+  const thread = { threadId: "chat", activeAgentId: "ollie", executionMode: "supervised" };
+  for (const [toolName, category] of [["web_search", "web"], ["web_fetch", "web"],
+      ["browser_tabs", "browser"], ["computer_windows", "computer"], ["mcp_list_tools", "mcp"], ["mcp_call_tool", "mcp"],
+      ["parallel_tasks", "parallel"]]) {
+    const args = { server: "local", tool: "inspect", arguments: { name: "demo" } };
+    const detail = { ollieAction: "external", category, target: "fixture", arguments: args, options: [{ kind: "allow_always" }] };
+    const request = { status: "pending", agentId: "ollie", toolName, detail, threadId: "chat" };
+    const choices = approvalChoices(request, thread);
+    assert.deepEqual(choices.action, { kind: "external", category, target: "fixture", args });
+    assert.equal(choices.canAllow, true);
+    assert.equal(choices.canAllowTurn, true);
+    assert.equal(choices.canAllowSession, true);
+    assert.equal(choices.canRemember, false);
+    if (category === "web") {
+      const plan = approvalChoices(request, { ...thread, executionMode: "plan" });
+      assert.equal(plan.canAllowTurn, true);
+      assert.equal(plan.canAllowSession, false);
+    }
+    for (const key of ["a", "t", "A"]) assert.equal(approvalShortcut(request, { key, shiftKey: key === "A" }), null);
+    for (const change of [{ arguments: null }, { arguments: [] }, { category: "unknown" }, { target: "" }, { ollieAction: undefined }]) {
+      const invalid = approvalChoices({ ...request, detail: { ...detail, ...change } }, thread);
+      assert.equal(invalid.canAllow || invalid.canAllowTurn || invalid.canAllowSession || invalid.canRemember, false);
+    }
   }
 });
 
@@ -1550,6 +1652,7 @@ test("queue dispatch rechecks settings after an in-flight write and keeps strict
     actions.resumeMessageQueue(threadId);
     await t.waitFor(() => assert.equal(send.mock.callCount(), 1));
     assert.equal(send.mock.calls[0].arguments[0].executionMode, "plan");
+    assert.equal(getState().threads.find(th => th.threadId === threadId).executionMode, "auto");
   } finally {
     gate.resolve();
     await actions.cancelTurn(threadId);
@@ -2413,6 +2516,7 @@ test("remote Codex preview isolates SSH identity, approvals, snapshots and offli
     await assert.rejects(previewBackend.disconnectSsh(ssh));
     await assert.rejects(previewBackend.resolveApproval(req.approvalId, "allow_always"));
     await assert.rejects(previewBackend.resolveApproval(req.approvalId, "allow_turn"));
+    await assert.rejects(previewBackend.resolveApproval(req.approvalId, "allow_session"));
     assert.equal((await previewBackend.getThreadDiff(thread.threadId)).files.length, 0);
     await storeActions.resolveApproval(req.approvalId, "allow");
     assert.deepEqual(await previewBackend.listSnapshotSeqs(thread.threadId), [1]);
@@ -3593,40 +3697,156 @@ test("a lost native acknowledgement uses the receipt and never restores a delive
   }
 });
 
+test("desktop readiness counts enabled CLIs and the usable Ollie default once", async () => {
+  const { getAgentReadiness } = await import("./utils/agentReadiness.ts");
+  const { modelKey } = await import("./ipc/llm.ts");
+  const doctor = ["codex", "claude", "antigravity", "dsh"].map(agentId => ({ agentId, installed: true }));
+  const model = { id: "demo", enabled: true };
+  const provider = { id: "chatgpt", connected: true, version: "1", models: [model] };
+  const primary = modelKey(provider, model);
+  const account = { id: "mock", signedIn: true, sharing: true };
+  const config = { providers: [provider], primary, chatgpt: { activeId: "mock", accounts: [account] } };
+  assert.deepEqual(getAgentReadiness(doctor, {}, [], config), { ready: 5, total: 5 });
+  assert.deepEqual(getAgentReadiness(doctor, {}, [], { ...config, primary: "" }), { ready: 4, total: 5 });
+  const settings = { agentOverrides: { ollie: { enabled: false }, codex: { enabled: false } } };
+  assert.deepEqual(getAgentReadiness(doctor, settings, [], config), { ready: 3, total: 5 });
+  const legacy = [{ agentId: "ollie", enabled: true }];
+  assert.deepEqual(getAgentReadiness(doctor, {}, legacy, config), { ready: 4, total: 5 });
+  account.sharing = false;
+  assert.deepEqual(getAgentReadiness(doctor, {}, [], config), { ready: 4, total: 5 });
+  doctor.push({ agentId: "ollie", installed: true });
+  assert.deepEqual(getAgentReadiness(doctor, {}, legacy, config), { ready: 5, total: 5 });
+});
+
 test("Ollie identifies the exact enabled connection and preserves a legacy custom CLI", async () => {
   const { builtinDefault, builtinModelName, builtinModels, findBuiltinModel, isBuiltinAgent } = await import("./ipc/builtin.ts");
   const { getSelectableAgents, resolveDefaultSelectableAgent } = await import("./utils/agents.ts");
   const { modelKey } = await import("./ipc/llm.ts");
   const model = { id: 'gateway/a"b', name: "Shared", context: 32000, enabled: true, tools: true };
-  const first = { id: "one", name: "First", version: "v1", connected: true, models: [model] };
-  const second = { ...first, name: "Second", id: "two" };
+  const first = { id: "deepseek", name: "DeepSeek", protocol: "openai-completions", version: "v1", connected: true, models: [model] };
+  const second = { ...first, name: "ChatGPT", id: "chatgpt", protocol: "openai-responses" };
+  const chatgpt = { activeId: "account", accounts: [{ id: "account", signedIn: true, sharing: true }] };
   const a = modelKey(first, model);
   const b = modelKey(second, model);
-  const config = { providers: [first, second], primary: b };
+  const config = { providers: [first, second], primary: b, chatgpt };
   assert.equal(builtinDefault(config), b);
   assert.equal(builtinDefault(config, { defaultAgentId: "ollie", defaultModelId: a }), a);
   assert.equal(builtinDefault(config, { defaultAgentId: "codex", defaultModelId: "cli-model" }), b);
   assert.deepEqual(builtinModels(config).map((m) => [m.id, m.isDefault]), [[a, false], [b, true]]);
-  assert.equal(builtinModelName(config, a), "First · Shared");
+  assert.equal(builtinModelName(config, a), "DeepSeek · Shared");
   assert.equal(builtinModelName({ providers: [second] }, a), `Ollie · ${model.id}`);
-  assert.equal(findBuiltinModel(config, b).provider.id, "two");
-  for (const key of [null, "missing", JSON.stringify(["one", "v2", model.id]), " " + a]) {
+  assert.equal(findBuiltinModel(config, b).provider.id, "chatgpt");
+  for (const key of [null, "missing", JSON.stringify(["deepseek", "v2", model.id]), " " + a]) {
     assert.equal(findBuiltinModel(config, key), undefined);
   }
   for (const patch of [{ version: "v2" }, { connected: false }, { models: [{ ...model, enabled: false }] }]) {
     const changed = { ...config, providers: [{ ...first, ...patch }, second] };
     assert.equal(findBuiltinModel(changed, a), undefined);
-    assert.equal(builtinModelName(changed, a), `First · ${model.id}`);
+    assert.equal(builtinModelName(changed, a), `DeepSeek · ${model.id}`);
     assert.deepEqual(builtinModels(changed).some((item) => item.id === a), false);
   }
   const params = { customAgents: [], doctorItems: [], settings: {} };
   assert.deepEqual(getSelectableAgents(params), []); // CLI-only lists like SSH and Arena
   assert.equal(resolveDefaultSelectableAgent(["codex"], [], {}, [], true), "ollie");
+  assert.equal(getSelectableAgents({ ...params, includeBuiltin: true })[0].name, "Ollie Agent");
+  const disabled = { agentOverrides: { ollie: { enabled: false } } };
+  const local = { ...params, settings: disabled, includeBuiltin: true };
+  assert.deepEqual(getSelectableAgents(local), []);
+  assert.equal(resolveDefaultSelectableAgent(["ollie"], [], disabled, [], true), null);
+  assert.equal(getSelectableAgents({ ...local, currentAgentId: "ollie" })[0].unavailableReason, "disabled");
   const legacy = [{ agentId: "ollie", displayName: "Existing CLI", enabled: true }];
   assert.equal(isBuiltinAgent("ollie", legacy), false);
-  const agents = getSelectableAgents({ ...params, customAgents: legacy, includeBuiltin: true,
+  const agents = getSelectableAgents({ ...local, customAgents: legacy,
     doctorItems: [{ agentId: "ollie", installed: true }] });
   assert.deepEqual(agents.map((item) => item.name), ["Existing CLI"]);
+});
+
+test("desktop defaults apply to blank direct chats without rerouting unsent work, projects or existing chats", async (t) => {
+  ensureTsHooks();
+  const { getState, handleEngineEvent, storeActions: actions } = await import("./ipc/store.ts?desktop-defaults");
+  const { getAgentOverride } = await import("./utils/agents.ts");
+  const { modelKey } = await import("./ipc/llm.ts");
+  await actions.init();
+  await actions.runDoctor();
+  const { settings, threads } = getState();
+  const models = ["first", "second"].map(id => ({ id, enabled: true, efforts: ["low", "high"] }));
+  const provider = { id: "deepseek", protocol: "anthropic-messages", version: "1", connected: true, models };
+  const [first, second] = models.map(model => modelKey(provider, model));
+  actions.setLlmConfig({ providers: [provider], primary: first, reasoningEffort: "high" });
+  const cli = { enabled: true, binaryPath: null, customModels: [], defaultModelId: "gpt-5.3-codex", defaultReasoningEffort: "low" };
+  const project = await actions.createProject({
+    name: "Pinned agent", repoRootPath: "/tmp/pinned-agent", defaultAgentId: "ollie", defaultModelId: first,
+  });
+  const create = t.mock.method(previewBackend, "createThread");
+  const { draftKey } = actions.startDraftThread();
+  const editor = composerDrafts.forThread(draftKey);
+  const selection = (draft) => [draft.activeAgentId, draft.activeModelId, draft.reasoningEffort];
+  try {
+    await actions.updateSettings({ defaultAgentId: "codex", agentOverrides: { codex: cli } });
+    assert.deepEqual(getAgentOverride("codex", getState().settings.agentOverrides), cli);
+    assert.deepEqual(selection(actions.startDraftThread()), ["codex", cli.defaultModelId, "low"]);
+    actions.openSettings("agents");
+    assert.equal(await actions.updateSettings({ defaultAgentId: "ollie" }), true);
+    assert.equal((await previewBackend.bootstrapState()).settings.defaultAgentId, "ollie");
+    handleEngineEvent({ type: "project_updated", project: {
+      ...project, projectId: "offline", defaultAgentId: "missing-cli", defaultModelId: "pinned",
+    } });
+    const pinned = ["missing-cli", "pinned", null];
+    assert.deepEqual(selection(actions.startDraftThread("offline")), pinned);
+    await actions.runDoctor();
+    assert.deepEqual(selection(getState().draftThread), pinned);
+    assert.deepEqual(selection(actions.startDraftThread()), ["ollie", first, "high"]);
+    assert.equal(getState().activeTab, "chat");
+    actions.setLlmConfig({ providers: [provider], primary: second, reasoningEffort: "low" });
+    assert.deepEqual(selection(actions.startDraftThread()), ["ollie", second, "low"]);
+    editor.setPrompt("unsent");
+    await actions.updateSettings({ defaultAgentId: "codex" });
+    assert.deepEqual(selection(actions.startDraftThread()), ["ollie", second, "low"]);
+    assert.equal(editor.read().prompt, "unsent");
+    await actions.updateSettings({ agentOverrides: { codex: cli, ollie: { enabled: false, customModels: [] } } });
+    assert.equal(await actions.sendMessage({ threadId: draftKey, prompt: "unsent" }), false);
+    assert.equal(editor.read().prompt, "unsent");
+    assert.deepEqual(selection(actions.startDraftThread(project.projectId)), ["ollie", first, null]);
+    editor.setPrompt("");
+    assert.deepEqual(selection(actions.startDraftThread()), ["codex", cli.defaultModelId, "low"]);
+    const updated = { ...cli, defaultModelId: "o3", defaultReasoningEffort: "high" };
+    await actions.updateSettings({ agentOverrides: { codex: updated } });
+    assert.deepEqual(selection(actions.startDraftThread()), ["codex", "o3", "high"]);
+    assert.deepEqual(getState().threads, threads);
+    assert.equal(create.mock.callCount(), 0);
+  } finally {
+    composerDrafts.discard(draftKey);
+    await actions.deleteProject(project.projectId);
+    await previewBackend.updateSettings(settings);
+  }
+});
+
+test("direct thread creation respects CLI defaults, explicit model choices and Arena's native defaults", async (t) => {
+  ensureTsHooks();
+  const { storeActions: actions } = await import("./ipc/store.ts?desktop-cli-defaults");
+  const create = t.mock.method(previewBackend, "createThread");
+  await actions.init();
+  await actions.runDoctor();
+  const saved = (await previewBackend.bootstrapState()).settings;
+  const cli = { enabled: true, customModels: [], defaultModelId: "o3", defaultReasoningEffort: "high" };
+  const created = [];
+  try {
+    await actions.updateSettings({ defaultAgentId: "codex", agentOverrides: { codex: cli } });
+    for (const [input, modelId, effort] of [
+      [{}, "o3", "high"],
+      [{ reasoningEffort: "low" }, "o3", "low"],
+      [{ modelId: "another" }, "another", undefined],
+      [{ agentId: "codex", modelId: null }, null, undefined],
+    ]) {
+      const thread = await actions.createThread(input, false);
+      created.push(thread.threadId);
+      const sent = create.mock.calls.at(-1).arguments[0];
+      assert.deepEqual([sent.agentId, sent.modelId, sent.reasoningEffort], ["codex", modelId, effort]);
+    }
+  } finally {
+    for (const id of created) await actions.deleteThread(id);
+    await previewBackend.updateSettings(saved);
+  }
 });
 
 test("Ollie warns when partial replies cross providers and scopes read access to the workspace", async () => {
@@ -3655,11 +3875,329 @@ test("Ollie warns when partial replies cross providers and scopes read access to
   assert.equal(queueContextChanged(context, thread, { ...project, worktreePolicy: "isolated_worktree" }), true);
 });
 
+test("Ollie execution grants require the same mode and versioned model and never survive edits", async () => {
+  ensureTsHooks();
+  const { queueNeedsReview } = await import("./ipc/store.ts?ollie-grants");
+  const { editableProjectGrant, executionGrantMatches } = await import("./ipc/builtin.ts");
+  const saved = { agentId: "ollie", modelId: "version-one", executionMode: "supervised" };
+  const input = { ...saved, allowProjectRead: true, projectReadVersion: 3 };
+  assert.equal(executionGrantMatches(input, saved.modelId, saved.executionMode), true);
+  for (const change of [{ agentId: "codex" }, { modelId: "version-two" }, { executionMode: undefined },
+    { executionMode: "plan" }, { executionMode: "auto" }, { allowProjectRead: false }]) {
+    assert.equal(executionGrantMatches({ ...input, ...change }, saved.modelId, saved.executionMode), false);
+  }
+  assert.equal(executionGrantMatches({ ...input, executionMode: "plan" }, saved.modelId, "plan"), false);
+  assert.equal(editableProjectGrant(input), null);
+  for (const version of [undefined, 1, 2]) {
+    assert.deepEqual(editableProjectGrant({ ...input, projectReadVersion: version }), { version });
+  }
+  assert.equal(queueNeedsReview(saved, saved, 3), false);
+  for (const executionMode of ["plan", "accept_edits", "auto"]) {
+    assert.equal(queueNeedsReview(saved, { ...saved, executionMode }, 3), true);
+  }
+});
+
+test("Ollie external tool grants pin the mode and model, check availability, and stay separate from project access", async () => {
+  ensureTsHooks();
+  const { queueNeedsReview } = await import("./ipc/store.ts?external-grants");
+  const { executionGrantMatches } = await import("./ipc/builtin.ts");
+  const { enabledMcpServices, toolsAvailable, toolStateIssue } = await import("./ipc/ollieTools.ts");
+  const saved = { agentId: "ollie", modelId: "version-one", executionMode: "supervised" };
+  const external = { ...saved, toolGrants: ["web", "browser", "computer", "mcp"] };
+  const settings = { browserUse: { enabled: true }, computerUse: { enabled: true },
+    mcpServers: ["OLLIE_COMPUTER", "ollie_browser", "local", "LOCAL", "bad.id", "x".repeat(129)]
+      .map(id => ({ id, name: id, enabled: true, command: "demo" })) };
+  assert.deepEqual(enabledMcpServices(settings), [{ id: "local", name: "local" }]);
+  assert.equal(toolStateIssue(["computer"], null, { mode: "paused" }), "ollieComputerPaused");
+  assert.equal(toolStateIssue(["web"], { state: "lost" }, { mode: "paused" }), null);
+  assert.equal(toolStateIssue(["browser"], { state: "disconnected" }), null);
+  assert.equal(toolStateIssue(["browser"], { state: "lost" }), "chromeLostHint");
+  assert.equal(toolStateIssue(["browser"], { state: "connecting" }), "chromeConnecting");
+  assert.equal(toolStateIssue(["browser"], { state: "connected", source: "extension" }), null);
+  assert.equal(toolStateIssue(["browser"], { state: "connected", source: "remote_debugging" }), "ollieChromeTab");
+  assert.equal(toolStateIssue(["browser"], { state: "connected", source: "remote_debugging", selectedTargetId: "tab" }), null);
+  assert.equal(executionGrantMatches(external, saved.modelId, saved.executionMode), true);
+  assert.equal(executionGrantMatches(external, "other", saved.executionMode), false);
+  assert.equal(executionGrantMatches(external, saved.modelId, "auto"), false);
+  assert.equal(executionGrantMatches({ ...external, agentId: undefined }, saved.modelId, saved.executionMode), false);
+  assert.equal(queueNeedsReview(saved, { ...saved, executionMode: "auto" }, 2, ["web"]), true);
+  assert.equal(toolsAvailable(external, settings, true), true);
+  assert.equal(toolsAvailable(external, settings, false), false);
+  for (const changed of [{ mcpServers: [] }, { computerUse: { enabled: false } }, { browserUse: { enabled: false } }]) {
+    assert.equal(toolsAvailable(external, { ...settings, ...changed }, true), false);
+  }
+  for (const toolGrants of [["web", "web"], ["unknown"], "web"]) {
+    assert.equal(toolsAvailable({ ...external, toolGrants }, settings, true), false);
+  }
+  for (const group of external.toolGrants) {
+    const plan = { ...external, executionMode: "plan", toolGrants: [group] };
+    assert.equal(toolsAvailable(plan, settings, true), group === "web");
+    assert.equal(executionGrantMatches(plan, saved.modelId, "plan"), group === "web");
+  }
+});
+
+test("Ollie direct tool preview distinguishes turn and session approvals and clears tools on queue edits", async (t) => {
+  ensureTsHooks();
+  const { saveOllieContextItem, listOllieContext, deleteOllieContextItem } = await import("./ipc/ollieContext.ts");
+  const { getState, storeActions: actions, handleEngineEvent } = await import("./ipc/store.ts?external-preview");
+  const { getLlmConfig, testLlmConnection, saveLlmProvider, disconnectLlmProvider } = await import("./ipc/llm.ts");
+  t.mock.method(previewBackend, "runAgentDoctor", async () => []);
+  await actions.init();
+  const provider = (await getLlmConfig()).providers.find(p => p.id === "deepseek");
+  const savedSettings = getState().settings;
+  const create = t.mock.method(previewBackend, "createThread");
+  let threadId;
+  await saveOllieContextItem({ id: null, projectId: null, skillName: "queue-skill", content: "private skill body" });
+  const skill = (await listOllieContext(null, false)).find(item => item.skillName === "queue-skill");
+  const ollieSkill = { id: skill.id, name: skill.skillName };
+  try {
+    const ticket = await testLlmConnection(provider, "preview-test", provider.models[0].id);
+    const config = await saveLlmProvider(provider, "preview-test", ticket);
+    actions.setLlmConfig(config);
+    const draft = actions.startDraftThread(null);
+    await actions.updateThread({ threadId: draft.draftKey, activeAgentId: "ollie", activeModelId: config.primary, executionMode: "supervised" });
+    const input = { threadId: draft.draftKey, prompt: "sample", agentId: "ollie", modelId: config.primary,
+      toolGrants: ["web"], executionMode: "supervised" };
+    assert.equal(await actions.sendOrQueueMessage({ ...input, agentId: undefined }), false);
+    assert.equal(await actions.sendOrQueueMessage({ ...input, toolGrants: ["mcp"] }), false);
+    handleEngineEvent({ type: "settings_updated", settings: { ...savedSettings,
+      computerUse: { ...savedSettings.computerUse, enabled: true }, browserUse: { ...savedSettings.browserUse, enabled: true } } });
+    handleEngineEvent({ type: "chrome_status_changed", status: { state: "lost" } });
+    handleEngineEvent({ type: "thread_computer_scope_changed", threadId: draft.draftKey, scope: { mode: "paused" } });
+    assert.equal(await actions.sendOrQueueMessage({ ...input, toolGrants: ["browser"] }), false);
+    assert.equal(await actions.sendOrQueueMessage({ ...input, toolGrants: ["computer"] }), false);
+    assert.equal(create.mock.callCount(), 0);
+    handleEngineEvent({ type: "settings_updated", settings: savedSettings });
+    handleEngineEvent({ type: "chrome_status_changed", status: { state: "disconnected" } });
+    handleEngineEvent({ type: "thread_computer_scope_changed", threadId: draft.draftKey, scope: { mode: "full_desktop" } });
+    assert.equal(await actions.sendOrQueueMessage({ ...input, attachments: [await previewBackend.stageAttachment("data.xlsx")] }), true);
+    threadId = getState().activeThreadId;
+    const gate = () => getState().pendingApprovals.find(a => a.threadId === threadId);
+    assert.equal(gate().toolName, "web_search");
+    assert.equal(approvalChoices(gate()).action.args.query, "sample");
+    await assert.rejects(previewBackend.resolveApproval(gate().approvalId, "allow_always"), /permission scope/);
+    assert.equal(await actions.sendOrQueueMessage({ ...input, threadId, ollieSkill }), true);
+    const item = getState().messageQueues[threadId].items[0];
+    assert.deepEqual(item.input.toolGrants, ["web"]);
+    assert.deepEqual(item.input.ollieSkill, ollieSkill);
+    assert.equal(JSON.stringify(item.input).includes("private skill body"), false);
+    assert.ok(!item.input.allowProjectRead);
+    actions.beginQueuedEdit(threadId, item.id).setPrompt("changed");
+    actions.finishQueuedEdit(threadId, item.id, true);
+    await actions.flushMessageQueue(threadId);
+    assert.equal((await previewBackend.listPendingMessages(threadId))[0].input.toolGrants, undefined);
+    assert.equal((await previewBackend.listPendingMessages(threadId))[0].input.ollieSkill, undefined);
+    actions.removeQueuedMessage(threadId, item.id);
+    await actions.flushMessageQueue(threadId);
+    await actions.resolveApproval(gate().approvalId, "deny");
+    assert.equal(await actions.sendOrQueueMessage({ ...input, threadId, prompt: "read https://example.org/" }), true);
+    assert.equal(gate().toolName, "web_fetch");
+    assert.equal(approvalChoices(gate()).action.target, "https://example.org/");
+    const mode = () => getState().threads.find(t => t.threadId === threadId).executionMode;
+    await actions.resolveApproval(gate().approvalId, "allow_turn");
+    assert.equal(getState().turnsByThread[threadId].at(-1).toolCalls[0].status, "completed");
+    assert.equal(mode(), "supervised");
+    assert.equal(await actions.sendOrQueueMessage({ ...input, threadId }), true);
+    assert.equal(gate().toolName, "web_search");
+    await actions.resolveApproval(gate().approvalId, "allow_session");
+    assert.equal(getState().turnsByThread[threadId].at(-1).toolCalls[0].status, "completed");
+    assert.equal(mode(), "auto");
+    assert.equal(await actions.sendOrQueueMessage({ ...input, threadId, executionMode: mode() }), true);
+    assert.equal(gate(), undefined);
+  } finally {
+    await deleteOllieContextItem(skill.id);
+    if (threadId) {
+      await actions.cancelTurn(threadId);
+      await actions.deleteThread(threadId);
+    }
+    await disconnectLlmProvider(provider.id);
+  }
+});
+
+test("Ollie runtime controls stay pinned through approval, paused plan revisions and a later turn", async (t) => {
+  ensureTsHooks();
+  const { getState, storeActions: actions, handleEngineEvent } = await import("./ipc/store.ts?ollie-controls");
+  const { steeringInput } = await import("./ipc/ollieSteering.ts");
+  const api = await import("./ipc/llm.ts");
+  t.mock.method(previewBackend, "runAgentDoctor", async () => []);
+  await actions.init();
+  const preset = (await api.getLlmConfig()).providers.find(p => p.id === "deepseek");
+  const ticket = await api.testLlmConnection(preset, "preview-only", preset.models[0].id);
+  const config = await api.saveLlmProvider(preset, "preview-only", ticket);
+  actions.setLlmConfig(config);
+  const { threadId } = await actions.createThread({ agentId: "ollie", modelId: config.primary });
+  const last = () => getState().turnsByThread[threadId].at(-1);
+  const pause = (turnId, paused) => actions.setOlliePaused(threadId, turnId, paused);
+  const steer = (turnId, note) => actions.steerTurn(threadId, note, undefined, turnId);
+  const input = { threadId, agentId: "ollie", modelId: config.primary, prompt: "分步搜索", executionMode: "supervised",
+    toolGrants: ["web"] };
+  try {
+    assert.equal(await actions.sendMessage(input), true);
+    const first = last().turnId;
+    assert.deepEqual(last().planItems.map(s => s.status), ["in_progress", "pending", "pending"]);
+    assert.equal(await steer(first, "wait for approval"), false);
+    assert.equal(await pause(first, true), true);
+    assert.equal(last().olliePaused, true);
+    assert.equal(await previewBackend.getOlliePaused(threadId, first), true);
+    const gate = getState().pendingApprovals.find(a => a.turnId === first);
+    await actions.resolveApproval(gate.approvalId, "allow");
+    assert.equal(last().status, "running");
+    assert.equal(last().toolCalls[0].status, "running");
+    assert.equal(await steer(first, "中".repeat(1366)), false);
+    assert.equal(await steer(first, "  "), false);
+    assert.equal(await steer(first, "  limit output  "), true);
+    const revision = steeringInput("one\n\n two", true, true);
+    assert.equal(revision.issue, null);
+    assert.equal(await steer(first, revision.note), true);
+    assert.deepEqual(last().planItems.map(s => s.title), ["one", "two"]);
+    assert.deepEqual(last().steeringNotes, ["limit output", revision.note]);
+    assert.equal(await pause(first, false), true);
+    assert.equal(last().status, "completed");
+    assert.equal(last().toolCalls[0].status, "failed");
+    assert.match(last().toolCalls[0].outputPreview, /Skipped/);
+    assert.equal(last().olliePaused, undefined);
+    assert.deepEqual(last().steeringNotes, ["limit output", revision.note]);
+    assert.equal(await actions.sendMessage({ threadId, prompt: "continue" }), true);
+    const second = last().turnId;
+    const hydrate = actions.loadOlliePause(threadId, second);
+    await previewBackend.setOlliePaused(threadId, second, true);
+    await hydrate;
+    assert.equal(last().olliePaused, true);
+    assert.equal(await pause(first, false), false);
+    assert.equal(await steer(first, "wrong turn"), false);
+    await assert.rejects(previewBackend.setOlliePaused(threadId, first, false), /no longer/);
+    handleEngineEvent({ type: "ollie_pause_changed", threadId, turnId: first, paused: false });
+    assert.equal(last().olliePaused, true);
+    assert.deepEqual(last().steeringNotes, []);
+    assert.equal(await actions.sendOrQueueMessage({ threadId, prompt: "queue" }), true);
+    const head = getState().messageQueues[threadId].items[0];
+    assert.equal(await actions.steerQueuedMessage(threadId, head.id), false);
+    await actions.cancelTurn(threadId);
+    assert.equal(last().status, "cancelled");
+    assert.equal(last().olliePaused, undefined);
+    assert.equal(getState().messageQueues[threadId].paused, true);
+    assert.equal(await pause(second, false), false);
+    handleEngineEvent({ type: "ollie_pause_changed", threadId, turnId: second, paused: true });
+    assert.equal(last().olliePaused, undefined);
+    actions.removeQueuedMessage(threadId, head.id);
+    await actions.flushMessageQueue(threadId);
+    assert.equal(await actions.sendMessage(input), true);
+    const third = last().turnId;
+    const waiting = getState().pendingApprovals.find(a => a.turnId === third);
+    assert.equal(await pause(third, true), true);
+    await actions.cancelTurn(threadId);
+    assert.equal(last().status, "cancelled");
+    assert.equal(await previewBackend.getOlliePaused(threadId, third), false);
+    await assert.rejects(previewBackend.resolveApproval(waiting.approvalId, "allow"), /not found/);
+  } finally {
+    await actions.cancelTurn(threadId);
+    await actions.deleteThread(threadId);
+    await api.disconnectLlmProvider(preset.id);
+  }
+});
+
+test("Ollie steering checks UTF-8 size including the plan instruction, line count and Unicode titles", async () => {
+  const { steeringInput } = await import("./ipc/ollieSteering.ts");
+  assert.equal(steeringInput("  ", false, true).issue, "empty");
+  assert.equal(steeringInput("🧪".repeat(1024), false, false).issue, null);
+  assert.equal(steeringInput("🧪".repeat(1024) + "a", false, false).issue, "size");
+  assert.equal(steeringInput("🧪".repeat(160), true, true).issue, null);
+  assert.equal(steeringInput("x".repeat(161), true, false).issue, "steps");
+  assert.equal(steeringInput("a\tb", true, false).issue, "steps");
+  assert.equal(steeringInput("step\n".repeat(13), true, false).issue, "steps");
+  assert.equal(steeringInput(("字".repeat(113) + "\n").repeat(12), true, true).issue, "size");
+});
+
+test("Ollie simulated execution checks approvals, retains chat on undo and only drafts continuation", async (t) => {
+  ensureTsHooks();
+  const { getState, storeActions: actions } = await import("./ipc/store.ts?ollie-execute");
+  const { getLlmConfig, testLlmConnection, saveLlmProvider, disconnectLlmProvider } = await import("./ipc/llm.ts");
+  t.mock.method(previewBackend, "runAgentDoctor", async () => []);
+  const send = t.mock.method(previewBackend, "sendMessage");
+  await actions.init();
+  const provider = (await getLlmConfig()).providers.find(p => p.id === "deepseek");
+  let projectId, threadId;
+  try {
+    const ticket = await testLlmConnection(provider, "preview-test", provider.models[0].id);
+    const config = await saveLlmProvider(provider, "preview-test", ticket);
+    actions.setLlmConfig(config);
+    const project = await actions.createProject({
+      name: "Execute", repoRootPath: "/tmp/ollie-simulated", defaultAgentId: "ollie", defaultModelId: config.primary,
+    });
+    projectId = project.projectId;
+    const draft = actions.startDraftThread(projectId);
+    const input = { threadId: draft.draftKey, prompt: "test", agentId: "ollie", modelId: config.primary,
+      allowProjectRead: true, projectReadVersion: 3 };
+    assert.equal(await actions.sendOrQueueMessage(input), false);
+    assert.equal(await actions.sendOrQueueMessage({ ...input, executionMode: "auto" }), false);
+    assert.equal(send.mock.callCount(), 0);
+    const supervised = { ...input, executionMode: "supervised" };
+    assert.equal(await actions.sendOrQueueMessage(supervised), true);
+    threadId = getState().activeThreadId;
+    const gate = () => getState().pendingApprovals.find(a => a.threadId === threadId);
+    assert.equal(approvalChoices(gate()).action.kind, "edit");
+    await assert.rejects(previewBackend.resolveApproval(gate().approvalId, "allow_always"), /permission scope/);
+    assert.equal(await actions.sendOrQueueMessage({ ...supervised, threadId }), true);
+    const head = getState().messageQueues[threadId].items[0];
+    actions.beginQueuedEdit(threadId, head.id).setPrompt("edited");
+    actions.finishQueuedEdit(threadId, head.id, true);
+    await actions.flushMessageQueue(threadId);
+    const [edited] = await previewBackend.listPendingMessages(threadId);
+    assert.equal(edited.input.allowProjectRead, false);
+    assert.equal(edited.input.projectReadVersion, undefined);
+    actions.removeQueuedMessage(threadId, head.id);
+    await actions.flushMessageQueue(threadId);
+    await actions.resolveApproval(gate().approvalId, "allow");
+    const latest = () => getState().turnsByThread[threadId].at(-1);
+    assert.equal(latest().toolCalls[0].status, "completed");
+    const undo = await actions.previewRecovery(threadId, { kind: "before_turn", seq: 1 });
+    assert.equal(undo.removedTurns, 0);
+    assert.deepEqual(undo.changes.map(file => file.path), ["tests/health.test.ts"]);
+    await actions.applyRecovery(undo.stamp);
+    assert.equal(latest().seq, 1);
+    await actions.updateThread({ threadId, executionMode: "accept_edits" });
+    assert.equal(await actions.sendOrQueueMessage({ ...input, threadId, executionMode: "accept_edits" }), true);
+    assert.equal(approvalChoices(gate()).action.kind, "shell");
+    await actions.resolveApproval(gate().approvalId, "deny");
+    assert.equal(latest().toolCalls[0].status, "denied");
+    await assert.rejects(actions.previewRecovery(threadId, { kind: "before_turn", seq: 1 }), /latest/);
+    latest().footprint.builtinContext = { builtin: { canContinue: true } };
+    const editor = composerDrafts.forThread(threadId);
+    editor.setPrompt("do not overwrite");
+    actions.prepareContinuation(latest());
+    assert.equal(editor.read().prompt, "do not overwrite");
+    editor.setPrompt("");
+    actions.prepareContinuation(latest());
+    assert.equal(editor.read().prompt, createTranslator(getState().settings.locale)("ollieContinuePrompt"));
+    const interrupted = { ...latest(), status: "failed", steeringNotes: ["keep this instruction"],
+      attachments: [{ name: "input.log", attachmentId: "fixture" }] };
+    const existing = editor.read();
+    actions.prepareInterruptedTurn(interrupted);
+    assert.equal(editor.read(), existing);
+    editor.setPrompt("");
+    actions.prepareInterruptedTurn({ ...interrupted, modelId: "different-connection" });
+    assert.equal(editor.read().prompt, "");
+    actions.prepareInterruptedTurn(interrupted);
+    assert.match(editor.read().prompt, /keep this instruction/);
+    assert.deepEqual(editor.read().attachments, interrupted.attachments);
+    assert.equal(editor.read().toolGrants, undefined);
+    assert.equal(send.mock.callCount(), 2);
+  } finally {
+    if (threadId) {
+      await actions.cancelTurn(threadId);
+      composerDrafts.discard(threadId);
+    }
+    if (projectId) await actions.deleteProject(projectId, true, threadId ? [threadId] : []);
+    await disconnectLlmProvider(provider.id);
+  }
+});
+
 test("Ollie works without CLIs, pins first send and queue, and requires new read consent on rerouting", async (t) => {
   ensureTsHooks();
   const { getState, storeActions: actions } = await import("./ipc/store.ts?builtin-agent");
   const { getLlmConfig, testLlmConnection, saveLlmProvider, setLlmDefaults,
-    disconnectLlmProvider, deleteLlmProvider, modelKey } = await import("./ipc/llm.ts");
+    disconnectLlmProvider, modelKey } = await import("./ipc/llm.ts");
+  const { chatgptSignIn, chatgptSignOut } = await import("./ipc/chatgpt.ts");
   t.mock.method(previewBackend, "runAgentDoctor", async () => []);
   const send = t.mock.method(previewBackend, "sendMessage");
   const create = t.mock.method(previewBackend, "createThread");
@@ -3674,20 +4212,18 @@ test("Ollie works without CLIs, pins first send and queue, and requires new read
   assert.equal(await actions.sendMessage({ threadId: draft.draftKey, prompt: "not configured" }), false);
   assert.equal(create.mock.callCount(), 0);
   actions.openSettings("llm");
-  const first = (await getLlmConfig()).providers[0];
-  const next = { ...first, id: crypto.randomUUID(), name: "Second", url: "https://example.org/v1" };
-  const connect = async (provider) => {
-    const ticket = await testLlmConnection(provider, "preview-test", provider.models[0].id);
-    const config = await saveLlmProvider(provider, "preview-test", ticket);
-    actions.setLlmConfig(config);
-    return config.providers.find((p) => p.id === provider.id);
-  };
-  let direct, projectId, threadId;
+  const first = (await getLlmConfig()).providers.find(p => p.id === "deepseek");
+  let direct, projectId, threadId, accountId;
   try {
-    const original = await connect(first);
-    const a = modelKey(original, first.models[0]);
-    const second = await connect(next);
-    const b = modelKey(second, next.models[0]);
+    const ticket = await testLlmConnection(first, "preview-test", first.models[0].id);
+    const config = await saveLlmProvider(first, "preview-test", ticket);
+    actions.setLlmConfig(config);
+    const a = config.primary;
+    const plan = await chatgptSignIn();
+    accountId = plan.config.chatgpt.activeId;
+    actions.setLlmConfig(plan.config);
+    const second = plan.config.providers.find(p => p.id === "chatgpt");
+    const b = modelKey(second, second.models[0]);
     actions.setActiveTab("chat");
     assert.equal(editor.read().prompt, "Keep my prompt");
     assert.equal(getState().draftThread.activeModelId, a);
@@ -3702,7 +4238,7 @@ test("Ollie works without CLIs, pins first send and queue, and requires new read
     direct = getState().activeThreadId;
     assert.equal(create.mock.calls.at(-1).arguments[0].modelId, a);
     assert.equal(send.mock.calls.at(-1).arguments[0].modelId, a);
-    assert.equal(await actions.steerTurn(direct, "stop"), false);
+    assert.equal(await actions.steerTurn(direct, "focus on tests"), true);
     await actions.cancelTurn(direct);
     assert.equal(await actions.sendMessage({ threadId: direct, prompt: "again" }), true);
     await actions.cancelTurn(direct);
@@ -3757,7 +4293,7 @@ test("Ollie works without CLIs, pins first send and queue, and requires new read
     if (direct) await actions.deleteThread(direct);
     if (projectId) await actions.deleteProject(projectId, true, threadId ? [threadId] : []);
     await disconnectLlmProvider(first.id);
-    await deleteLlmProvider(next.id).catch(() => {});
+    if (accountId) await chatgptSignOut(accountId);
     composerDrafts.discard(draft.draftKey);
   }
 });
@@ -3839,7 +4375,7 @@ test("rapid agent changes restore Ollie defaults instead of carrying over the pr
   const { modelKey } = await import("./ipc/llm.ts");
   await actions.init();
   const models = ["primary", "other"].map(id => ({ id, name: id, enabled: true, efforts: ["low", "high"] }));
-  const provider = { id: "anthropic", protocol: "anthropic-messages", name: "Anthropic", version: "1", connected: true, models };
+  const provider = { id: "deepseek", protocol: "anthropic-messages", name: "DeepSeek", version: "1", connected: true, models };
   const primary = modelKey(provider, models[0]);
   const other = modelKey(provider, models[1]);
   actions.setLlmConfig({ providers: [provider], primary, reasoningEffort: "high" });
@@ -3866,7 +4402,7 @@ test("Ollie applies effort only to the selected model and distinguishes omitted 
   const { builtinDefaultEffort, builtinInputIssue, builtinModels, sharesHistoryWithNewProvider } = await import("./ipc/builtin.ts");
   const { modelKey } = await import("./ipc/llm.ts");
   const model = { id: "vision", name: "Vision", enabled: true, vision: true, efforts: ["low", "high"] };
-  const provider = { id: "anthropic", protocol: "anthropic-messages", name: "Anthropic", version: "1", connected: true, models: [model] };
+  const provider = { id: "deepseek", protocol: "anthropic-messages", name: "DeepSeek", version: "1", connected: true, models: [model] };
   const primary = modelKey(provider, model);
   const config = { primary, providers: [provider], reasoningEffort: "high" };
   const project = { defaultAgentId: "ollie", defaultModelId: primary, defaultReasoningEffort: "low" };
@@ -3887,14 +4423,34 @@ test("Ollie applies effort only to the selected model and distinguishes omitted 
   assert.equal(sharesHistoryWithNewProvider(turns, { ...provider, version: "2" }), true);
 });
 
+test("Ollie accepts documents without vision and restricts images separately in mixed batches", async () => {
+  const { builtinInputIssue } = await import("./ipc/builtin.ts");
+  const { attachmentIssue } = await import("./ipc/attachmentBatch.ts");
+  const textModel = { provider: { protocol: "anthropic-messages" }, model: { vision: false } };
+  const vision = { ...textModel, model: { vision: true } };
+  const files = await Promise.all(["notes.PDF", "report.docx", "data.xlsx", "old.xls", "error.log", "one.csv",
+    "info.md", "code.tsx", "config.json", "text.txt"].map(name => previewBackend.stageAttachment(name)));
+  for (const file of files) assert.equal(attachmentIssue(file.name, "documents"), null);
+  assert.equal(builtinInputIssue(textModel, files), null);
+  assert.equal(builtinInputIssue(vision, [{ ...files[1], sizeBytes: 8_000_000 }]), null);
+  assert.equal(builtinInputIssue(textModel, [{ ...files[2], mimeType: "application/octet-stream" }]), null);
+  const image = await previewBackend.stageAttachment("photo.jpeg");
+  assert.equal(builtinInputIssue(vision, [...files, image]), null);
+  assert.equal(builtinInputIssue(textModel, [image, ...files]), "ollieNoAttachments");
+  assert.equal(builtinInputIssue(textModel, [{ ...files[0], name: "untrusted.txt" }]), "ollieImageTypes");
+  for (const name of ["unknown", "script.svg", "binary.zip", "legacy.doc", "macro.xlsm"]) {
+    assert.equal(attachmentIssue(name, "documentsAndImages"), "ollieImageTypes");
+  }
+});
+
 test("Ollie pins image and effort on first send and freezes queued capabilities across edits", async (t) => {
   ensureTsHooks();
   const { getState, storeActions: actions } = await import("./ipc/store.ts?ollie-vision");
   const api = await import("./ipc/llm.ts");
-  const preset = (await api.getLlmConfig()).providers.find(p => p.id === "google");
+  const preset = (await api.getLlmConfig()).providers.find(p => p.id === "deepseek");
   const ticket = await api.testLlmConnection(preset, "preview-only", preset.models[0].id);
   const connected = await api.saveLlmProvider(preset, "preview-only", ticket);
-  const provider = connected.providers.find(p => p.id === "google");
+  const provider = connected.providers.find(p => p.id === preset.id);
   const modelId = api.modelKey(provider, provider.models[0]);
   await api.setLlmDefaults(modelId, "high");
   const send = t.mock.method(previewBackend, "sendMessage");

@@ -98,7 +98,9 @@ impl Decoder {
 mod anthropic;
 mod chat;
 mod google;
+mod recovery;
 mod responses;
+pub(super) use recovery::{merge_child, request};
 pub(in crate::llm) mod subscription;
 
 use super::TOOL_LIMIT;
@@ -158,6 +160,7 @@ struct Update {
     usage: Option<TokenUsage>,
     failure: Option<Failure>,
     done: bool,
+    plan: Option<ollie_core::PlanSnapshot>,
 }
 
 fn field(value: &Value, key: &str) -> ResultOf<String> {
@@ -168,6 +171,13 @@ fn number(value: &Value, key: &str) -> u64 {
     value[key].as_u64().unwrap_or(0)
 }
 
+fn cost_usd(usage: &Value) -> Option<f64> {
+    usage["total_cost_usd"]
+        .as_f64()
+        .or_else(|| usage["cost_usd"].as_f64())
+        .filter(|v| v.is_finite() && (0.0..=1e9).contains(v))
+}
+
 // All protocols report cumulative usage snapshots within a request. Accumulate
 // only increases, including updates on interrupted or rate-limited requests.
 fn meter(total: &mut Option<TokenUsage>, prev: &mut TokenUsage, next: TokenUsage) {
@@ -176,6 +186,11 @@ fn meter(total: &mut Option<TokenUsage>, prev: &mut TokenUsage, next: TokenUsage
         *prev = next.max(*prev);
     }
     let total = total.get_or_insert_with(TokenUsage::default);
+    if let Some(usd) = next.total_cost_usd {
+        let last = prev.total_cost_usd.unwrap_or_default();
+        *total.total_cost_usd.get_or_insert(0.0) += (usd - last).max(0.0);
+        prev.total_cost_usd = Some(usd.max(last));
+    }
     add(
         &mut total.input_tokens,
         &mut prev.input_tokens,
@@ -246,6 +261,12 @@ impl Stream {
                 },
             );
         }
+        if plan.is_some() && event["type"] == "codex.rate_limits" {
+            return Ok(Update {
+                plan: recovery::event_plan(&event),
+                ..Default::default()
+            });
+        }
         match self {
             Stream::Chat(s) => s.accept(event),
             Stream::Responses(s) => s.accept(event),
@@ -266,12 +287,13 @@ impl Stream {
     }
 }
 
-pub(super) async fn request(
+async fn request_once(
     client: &Client,
     target: &Target,
     body: &Value,
     outcome: &mut AgentTurnOutcome,
     events: Option<&AgentEventCallback>,
+    attempt: &mut recovery::Attempt,
 ) -> Result<Reply, Failure> {
     if target.chatgpt {
         subscription::validate(&target.url, target.protocol, &target.api_key)?;
@@ -307,12 +329,14 @@ pub(super) async fn request(
         .send()
         .await
         .map_err(|e| {
+            attempt.retryable = e.is_timeout() || e.is_connect() || e.is_request();
             if e.is_timeout() {
                 TIMEOUT
             } else {
                 "Cannot connect to the model service."
             }
         })?;
+    attempt.headers(&response, target.chatgpt, outcome);
     if !response.status().is_success() {
         return Err(if target.chatgpt {
             subscription::http_failure(response, &target.api_key).await
@@ -327,12 +351,14 @@ pub(super) async fn request(
     let mut meter_snapshot = TokenUsage::default();
     let mut received = 0;
     let start = outcome.answer_text.len();
-    while let Some(chunk) =
-        response
-            .chunk()
-            .await
-            .map_err(|e| if e.is_timeout() { TIMEOUT } else { INTERRUPTED })?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        attempt.retryable = received == 0;
+        if e.is_timeout() {
+            TIMEOUT
+        } else {
+            INTERRUPTED
+        }
+    })? {
         received += chunk.len();
         if received > MAX_RESPONSE_BYTES {
             return Err(TOO_LARGE.into());
@@ -343,7 +369,10 @@ pub(super) async fn request(
             };
             let update = stream.accept(&data, plan.as_ref())?;
             if let Some(usage) = update.usage {
-                meter(&mut outcome.usage, &mut meter_snapshot, usage);
+                attempt.usage(outcome, &mut meter_snapshot, usage);
+            }
+            if let Some(snapshot) = update.plan {
+                outcome.footprint.builtin_meter.get_or_insert_default().plan = Some(snapshot);
             }
             if let Some(failure) = update.failure {
                 return Err(failure);
@@ -363,5 +392,6 @@ pub(super) async fn request(
             }
         }
     }
+    attempt.retryable = received == 0;
     Err(INTERRUPTED.into())
 }

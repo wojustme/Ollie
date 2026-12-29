@@ -379,6 +379,12 @@ pub struct BuiltinContext {
     pub history_turns: u64,
     pub compacted_turns: u64,
     pub omitted_turns: u64,
+    /// Earlier groups of tool calls condensed during this same turn.
+    #[serde(default)]
+    pub compacted_steps: u32,
+    /// The runner saved a checkpoint instead of claiming the task is finished.
+    #[serde(default)]
+    pub can_continue: bool,
 }
 
 /// Approximate context occupancy from the last prompt in the writing session.
@@ -405,6 +411,8 @@ pub struct ThreadUsage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnArtifactFootprint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_meter: Option<crate::BuiltinMeter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin_context: Option<WriterContextUsage>,
     pub files_read: Vec<String>,
@@ -447,6 +455,16 @@ pub struct TurnRecord {
     pub completed_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinToolGrant {
+    Web,
+    Browser,
+    Computer,
+    Mcp,
+    Parallel,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageInput {
@@ -455,9 +473,16 @@ pub struct SendMessageInput {
     /// Applies only to this message. Keep legacy outbox payloads byte-identical.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_project_read: bool,
-    /// Only v2 grants content search and Git reads. Absent on legacy queued messages.
+    /// v1/absent: list and read. v2: also search and Git reads.
+    /// v3: explicit per-message project actions, subject to the execution mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_read_version: Option<u8>,
+    /// Independent of project access. Each external call still needs its own approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_grants: Vec<BuiltinToolGrant>,
+    /// A local, immutable SKILL.md snapshot selected for this message only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollie_skill: Option<OllieSkillRef>,
     pub thread_id: String,
     pub prompt: String,
     pub agent_id: Option<String>,
@@ -474,6 +499,24 @@ pub struct SendMessageInput {
     /// conversation context) before running the new message in place at this `seq`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_from_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OllieSkillRef {
+    pub id: String,
+    pub name: String,
+}
+
+/// A skill is global and opt-in per turn. Notes are scoped to all Ollie
+/// chats or a single local project. Neither is part of the CLI settings.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OllieContextItem {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub skill_name: Option<String>,
+    pub content: String,
 }
 
 /// Immutable delivery context captured when the user queues or reconfirms a message.
@@ -544,6 +587,9 @@ pub struct ApprovalRequest {
 pub enum ApprovalDecision {
     Allow,
     AllowTurn,
+    /// Switch this conversation to Full access. Reply to the CLI with a single-use grant.
+    AllowSession,
+    /// An explicit persistent option offered and managed by the CLI.
     AllowAlways,
     Deny,
 }
@@ -1102,8 +1148,8 @@ pub struct ChromeExtensionCheckReport {
 
 /// Per-agent user overrides stored inside `AppSettings.agent_overrides`.
 ///
-/// Supports enabling/hiding builtin agents in pickers, overriding the CLI executable path
-/// (`binary_path`), and injecting user-defined `custom_models` (e.g. proxy or preview slugs).
+/// CLI model and effort preferences apply to new direct chats only. Ollie Agent
+/// stores its versioned model and effort in the provider configuration instead.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentOverrideConfig {
@@ -1111,6 +1157,10 @@ pub struct AgentOverrideConfig {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
     #[serde(default)]
     pub custom_models: Vec<AgentModelDescriptor>,
 }
@@ -1120,6 +1170,8 @@ impl Default for AgentOverrideConfig {
         Self {
             enabled: true,
             binary_path: None,
+            default_model_id: None,
+            default_reasoning_effort: None,
             custom_models: Vec::new(),
         }
     }
@@ -1260,6 +1312,12 @@ pub enum EngineEvent {
         thread_id: String,
         turn_id: String,
         tool_call: ToolCallRecord,
+    },
+    #[serde(rename_all = "camelCase")]
+    OlliePauseChanged {
+        thread_id: String,
+        turn_id: String,
+        paused: bool,
     },
     #[serde(rename_all = "camelCase")]
     PlanUpdated {

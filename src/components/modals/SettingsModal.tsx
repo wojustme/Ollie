@@ -1,13 +1,9 @@
-import React, { useEffect, useMemo, useRef } from "react";
-import { AlertTriangle, ArrowRight, SlidersHorizontal } from "lucide-react";
+import React from "react";
+import { ArrowRight, SlidersHorizontal } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { storeActions, useStoreSelector } from "../../ipc/store";
 import type { AppSettings, KeepAwakeMode } from "../../ipc/types";
-import {
-  getSelectableAgents,
-  isDoctorReady,
-  toAgentSelectOption,
-} from "../../utils/agents";
+import { getAgentMeta } from "../../utils/agents";
 import { ModalShell } from "./ModalShell";
 import { Select } from "../Select";
 import { Switch } from "../Switch";
@@ -20,55 +16,6 @@ export const SettingsModal: React.FC = () => {
   const arch = useStoreSelector((s) => s.arch);
   const appVersion = useStoreSelector((s) => s.appVersion);
   const customAgents = useStoreSelector((s) => s.customAgents);
-  const doctorItems = useStoreSelector((s) => s.doctorItems);
-  const doctorLoading = useStoreSelector((s) => s.doctorLoading);
-  const doctorRequestedRef = useRef(false);
-
-  useEffect(() => {
-    if (doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
-      doctorRequestedRef.current = true;
-      void storeActions.runDoctor();
-    }
-  }, [doctorItems.length, doctorLoading]);
-
-  const doctorReady = isDoctorReady(doctorItems);
-  const detectingAgents = !doctorReady && doctorLoading;
-
-  const selectableAgents = useMemo(
-    () =>
-      getSelectableAgents({
-        doctorItems,
-        settings,
-        customAgents,
-        currentAgentId: settings.defaultAgentId,
-      }),
-    [doctorItems, settings, customAgents]
-  );
-
-  const runnableAgentsCount = useMemo(
-    () => selectableAgents.filter((a) => a.unavailableReason === null).length,
-    [selectableAgents]
-  );
-  const noInstalledAgents = doctorReady && runnableAgentsCount === 0;
-  const savedAgentUnavailable =
-    doctorReady &&
-    selectableAgents.some(
-      (a) => a.id === settings.defaultAgentId && a.unavailableReason !== null
-    );
-
-  const agentOptions = useMemo(
-    () =>
-      detectingAgents
-        ? []
-        : selectableAgents.map((item) => toAgentSelectOption(item, t)),
-    [detectingAgents, selectableAgents, t]
-  );
-
-  const openAgentsManager = () => {
-    storeActions.closeModal();
-    storeActions.setActiveTab("agents");
-  };
-
   return (
     <ModalShell
       title={
@@ -159,72 +106,18 @@ export const SettingsModal: React.FC = () => {
         </div>
 
         <div className="field-group">
-          <label className="field-label">{t("defaultAgent")}</label>
-          <Select
-            value={settings.defaultAgentId}
-            onChange={(val) =>
-              void storeActions.updateSettings({ defaultAgentId: val })
-            }
-            loading={detectingAgents}
-            disabled={detectingAgents}
-            placeholder={
-              detectingAgents
-                ? t("detectingAgents")
-                : noInstalledAgents
-                  ? t("noInstalledAgents")
-                  : undefined
-            }
-            options={agentOptions}
-            footer={(close) => (
-              <button
-                type="button"
-                className="ui-select-footer-btn"
-                onClick={() => {
-                  close();
-                  openAgentsManager();
-                }}
-              >
-                <span>{t("manageAgentsLink")}</span>
-                <ArrowRight size={12} />
-              </button>
-            )}
-          />
+          <span className="field-label">{t("desktopDefaultAgent")}</span>
+          <button
+            type="button"
+            className="btn"
+            title={t("goToAgents")}
+            onClick={() => storeActions.openSettings("agents")}
+          >
+            {getAgentMeta(settings.defaultAgentId, customAgents).name}
+            <ArrowRight size={12} />
+          </button>
         </div>
       </div>
-
-      {noInstalledAgents ? (
-        <div className="agent-inline-alert danger">
-          <div className="agent-inline-alert-body">
-            <AlertTriangle size={14} />
-            <span>{t("noInstalledAgentsHint")}</span>
-          </div>
-          <button
-            type="button"
-            className="btn btn-xs"
-            onClick={openAgentsManager}
-            style={{ flexShrink: 0 }}
-          >
-            <span>{t("openAgentsManager")}</span>
-            <ArrowRight size={11} />
-          </button>
-        </div>
-      ) : savedAgentUnavailable ? (
-        <div className="agent-inline-alert warn">
-          <div className="agent-inline-alert-body">
-            <AlertTriangle size={14} />
-            <span>{t("savedAgentMissingHint")}</span>
-          </div>
-          <button
-            type="button"
-            className="btn btn-xs"
-            onClick={openAgentsManager}
-            style={{ flexShrink: 0 }}
-          >
-            <span>{t("openAgentsManager")}</span>
-            <ArrowRight size={11} />
-          </button>
-        </div>
-      ) : null}
 
       <div className="form-grid-2">
         <div className="field-group">

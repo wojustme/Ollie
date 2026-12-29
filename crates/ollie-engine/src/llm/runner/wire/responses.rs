@@ -17,6 +17,7 @@ pub(super) fn usage(response: &Value) -> Option<TokenUsage> {
         input_tokens: input,
         output_tokens: number(u, "output_tokens"),
         cache_read_tokens: number(&u["input_tokens_details"], "cached_tokens").min(input),
+        total_cost_usd: cost_usd(u),
         ..Default::default()
     })
 }

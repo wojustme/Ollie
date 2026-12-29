@@ -109,7 +109,7 @@ impl OllieEngine {
         let thread = self.store.get_thread(thread_id)?;
         let after = match target {
             RecoveryTarget::Turn { seq } => Some(*seq),
-            RecoveryTarget::Rescue { .. } => None,
+            RecoveryTarget::BeforeTurn { .. } | RecoveryTarget::Rescue { .. } => None,
         };
         let state = self.store.recovery_state(thread_id, after)?;
         let mut plan = Plan {
@@ -141,6 +141,20 @@ impl OllieEngine {
             };
         };
         let project = self.store.get_project(project_id)?;
+        // The previous turn's post snapshot may predate the user's own edits.
+        // Use this turn's exact pre snapshot and keep the conversation intact.
+        if let RecoveryTarget::BeforeTurn { seq } = target {
+            if project.ssh.is_some() || *seq < 1 || *seq != plan.state.tip {
+                return Err(stale());
+            }
+            let turn = self.store.turn_at(thread_id, *seq)?;
+            if !self.is_llm_agent(&turn.agent_id)?
+                || turn.pre_snapshot_ref.is_none()
+                || turn.post_snapshot_ref.is_none()
+            {
+                return Err(stale());
+            }
+        }
         let mut ws = remote::workspace(&project, &thread);
         let git = if let Some(ssh) = &project.ssh {
             self.ensure_ssh_writable(ssh, thread_id).await?;
@@ -263,8 +277,8 @@ impl OllieEngine {
             since_latest = files.since_latest;
             plan.request.reviewed = Some(files.trees);
         }
-        let blocked = plan.ssh.is_some()
-            && matches!(target, RecoveryTarget::Turn { .. })
+        let blocked = (matches!(target, RecoveryTarget::BeforeTurn { .. })
+            || (plan.ssh.is_some() && matches!(target, RecoveryTarget::Turn { .. })))
             && !since_latest.is_empty()
             && !changes.is_empty();
         let revision = plan.revision(thread_id, &target)?;
@@ -296,7 +310,7 @@ impl OllieEngine {
         plan.files(self).await?;
         let after = match stamp.target {
             RecoveryTarget::Turn { seq } => Some(seq),
-            RecoveryTarget::Rescue { .. } => None,
+            RecoveryTarget::BeforeTurn { .. } | RecoveryTarget::Rescue { .. } => None,
         };
         let store = self.store.clone();
         let (updated, archive) = tokio::task::spawn_blocking(move || {

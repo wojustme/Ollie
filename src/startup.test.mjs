@@ -58,6 +58,14 @@ test("native commands use IPC and preserve empty project and false archive filte
     await cmd.searchThreads("term", 24, { projectId: "", agentId: "codex", archived: false });
     assert.deepEqual(calls.map(([name]) => name), ["bootstrap_state", "get_computer_control_status", "search_threads"]);
     assert.deepEqual(calls.at(-1)[1], { query: "term", limit: 24, projectId: "", agentId: "codex", archived: false });
+    await cmd.getOlliePaused("chat", "current");
+    await cmd.setOlliePaused("chat", "current", false);
+    await cmd.steerTurn("chat", "add tests", undefined, "current");
+    assert.deepEqual(calls.slice(-3), [
+      ["get_ollie_paused", { threadId: "chat", turnId: "current" }],
+      ["set_ollie_paused", { threadId: "chat", turnId: "current", paused: false }],
+      ["steer_turn", { threadId: "chat", turnId: "current", note: "add tests", requestId: undefined }],
+    ]);
   } finally {
     delete globalThis.window;
   }

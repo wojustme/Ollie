@@ -12,7 +12,7 @@ interface ToolRowProps {
   status: string;
   tone: Tone;
   enabled: boolean;
-  onToggle: (enabled: boolean) => void;
+  onToggle?: (enabled: boolean) => void;
   toggleDisabled?: boolean;
   expanded: boolean;
   onExpand: () => void;
@@ -56,7 +56,7 @@ export function ToolRow({
           <span className={`tool-row-status badge badge-${tone}`}>{status}</span>
         </button>
         {action && <div className="tool-row-action">{action}</div>}
-        <button
+        {onToggle && <button
           type="button"
           className={`ui-switch${enabled ? " checked" : ""}`}
           role="switch"
@@ -67,7 +67,7 @@ export function ToolRow({
           onClick={() => onToggle(!enabled)}
         >
           <span className="ui-switch-thumb" />
-        </button>
+        </button>}
         <ChevronRight className="tool-row-chevron" size={16} aria-hidden />
       </div>
       <div id={id} className="tool-row-content" hidden={!expanded}>

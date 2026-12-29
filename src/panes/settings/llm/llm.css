@@ -15,8 +15,8 @@
 .llm-inner h2, .llm-inner h3, .llm-inner p { margin: 0; }
 .llm-inner p { font-size: 12.5px; color: var(--ink-muted); }
 .llm-inner h3 { font-size: 13px; font-weight: 600; }
-.llm-inner :is(h2,h3,.llm-note,.llm-legend,.llm-connected,.llm-brand,.llm-auth,.llm-source,.llm-caption,.llm-chosen,.llm-cell,.llm-features,.llm-search,.llm-top,.llm-model-heading),
-.llm-probe, .llm-buttons, .llm-actions, .llm-test, .llm-checks, .llm-checks label {
+.llm-inner :is(h2,h3,.llm-note,.llm-legend,.llm-connected,.llm-brand,.llm-auth,.llm-source,.llm-caption,.llm-cell,.llm-features,.llm-search,.llm-top,.llm-model-heading),
+.llm-chosen, .llm-probe, .llm-buttons, .llm-actions, .llm-test, .llm-checks, .llm-checks label {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -260,6 +260,48 @@
 .llm-checks label { font-size: 12.5px; gap: 5px; cursor: pointer; }
 .llm-checks input { margin: 0; accent-color: var(--accent); }
 .llm-form .input[readonly] { color: var(--ink-muted); background: var(--bg-muted); }
+
+/* The agent pane stacks the same default controls in its narrower detail column. */
+.agents-detail-card.llm-defaults, .agents-detail-card.ollie-detail {
+  background: var(--bg-elevated);
+  padding: 16px;
+}
+.agents-detail-card.llm-defaults {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 15px;
+  margin: 0;
+}
+.agents-detail-card.llm-defaults h3, .ollie-detail :is(h3, h4) {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0;
+}
+.agents-detail-card.llm-defaults h3 { margin-bottom: 7px; }
+.agents-detail-card.llm-defaults .llm-effort { height: auto; min-height: 36px; flex-wrap: wrap; }
+.agents-detail-card.llm-defaults .llm-effort button { flex: 1 0 auto; min-height: 29px; }
+.agents-detail-card.ollie-detail { gap: 0; }
+.ollie-detail p, .ollie-detail-row > span:not(.badge) { font-size: 12px; color: var(--ink-muted); }
+.ollie-detail p { margin: 3px 0 0; line-height: 1.5; }
+.ollie-detail-empty .btn { margin-top: 12px; align-self: flex-start; }
+.ollie-detail header, .ollie-detail-row, .ollie-detail-manage, .ollie-detail-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ollie-detail header, .ollie-detail-row { justify-content: space-between; flex-wrap: wrap; }
+.ollie-detail-manage { gap: 4px; background: transparent; border: 0; color: var(--accent); font-size: 12px; padding: 0; }
+.ollie-detail-manage:hover { text-decoration: underline; }
+.ollie-detail-row { padding: 11px 0; }
+.ollie-detail-row + .ollie-detail-row { border-top: 1px solid var(--border-subtle); }
+.ollie-detail-row:last-child { padding-bottom: 0; }
+.ollie-detail-row > div { flex: 1 1 180px; }
+.ollie-detail-row strong { flex: 1; font-size: 13px; font-weight: 550; }
+.ollie-detail-status { gap: 5px; white-space: nowrap; }
+.ollie-detail-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--border-strong); }
+.ollie-detail-row .ollie-detail-status[data-connected=true] { color: var(--status-ok); }
+.ollie-detail-status[data-connected=true]::before { background: currentColor; }
+
 @container llm (max-width: 800px) {
   .llm-top { flex-wrap: wrap; }
   .llm-detail { padding: 16px; }

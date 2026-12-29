@@ -10,6 +10,7 @@ import type { AppSettings } from "../ipc/types";
 import { BrowserUseSection } from "./BrowserUseSection";
 import { ComputerUseSection } from "./ComputerUseSection";
 import { ExternalMcpSection } from "./ExternalMcpSection";
+import { SearchFallbackSection } from "./SearchFallbackSection";
 import "./tools-pane.css";
 
 const categories = ["builtin", "external"] as const;
@@ -26,23 +27,29 @@ const builtins = [
     section: ComputerUseSection,
     enabled: (s: AppSettings) => s.computerUse?.enabled ?? DEFAULT_COMPUTER_USE_SETTINGS.enabled,
   },
+  {
+    id: "search",
+    section: SearchFallbackSection,
+    enabled: (_: AppSettings, searchEnabled: boolean) => searchEnabled,
+  },
 ] as const;
 
-function enabledCounts(settings: AppSettings) {
+function enabledCounts(settings: AppSettings, searchEnabled: boolean) {
   return {
-    builtin: builtins.filter((item) => item.enabled(settings)).length,
+    builtin: builtins.filter((item) => item.enabled(settings, searchEnabled)).length,
     external: settings.mcpServers?.filter((server) => server.enabled).length ?? 0,
   };
 }
 
-export function enabledToolCount(settings: AppSettings) {
-  const counts = enabledCounts(settings);
+export function enabledToolCount(settings: AppSettings, searchEnabled: boolean) {
+  const counts = enabledCounts(settings, searchEnabled);
   return counts.builtin + counts.external;
 }
 
 export function ToolsPane() {
   const { t } = useI18n();
   const settings = useStoreSelector((s) => s.settings);
+  const searchEnabled = useStoreSelector((s) => !!s.llmConfig.searchFallback);
   const servers = settings.mcpServers ?? [];
   const id = useId();
   const [category, setCategory] = useState<Category>("builtin");
@@ -97,7 +104,7 @@ export function ToolsPane() {
           ))}
         </div>
         <div className="tools-actions">
-          <span aria-live="polite">{t("mcpEnabledCount", { count: enabledCounts(settings)[category] })}</span>
+          <span aria-live="polite">{t("mcpEnabledCount", { count: enabledCounts(settings, searchEnabled)[category] })}</span>
           {category === "external" && (
             <button
               type="button"

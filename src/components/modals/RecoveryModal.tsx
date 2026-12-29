@@ -27,14 +27,14 @@ function Changes({ title, items }: { title: string; items: RecoveryChange[] }) {
   );
 }
 
-export default function RecoveryModal({ threadId, seq }: { threadId: string; seq?: number }) {
+export default function RecoveryModal({ threadId, seq, undoFiles }: { threadId: string; seq?: number; undoFiles?: boolean }) {
   const { locale, t } = useI18n();
   const zh = locale === "zh-CN";
   const thread = useStoreSelector((s) => s.threads.find((th) => th.threadId === threadId));
   const project = useStoreSelector((s) => s.projects.find((p) => p.projectId === thread?.projectId));
   const queue = useStoreSelector((s) => s.messageQueues[threadId]?.items);
   const [target, setTarget] = useState<RecoveryTarget | null>(
-    seq == null ? null : { kind: "turn", seq }
+    seq == null ? null : { kind: undoFiles ? "before_turn" : "turn", seq }
   );
   const [rescues, setRescues] = useState<Rescue[] | null>(null);
   const [plan, setPlan] = useState<RecoveryPreview | null>(null);
@@ -90,7 +90,9 @@ export default function RecoveryModal({ threadId, seq }: { threadId: string; seq
   const drop = plan?.removedTurns ?? 0;
   return (
     <ModalShell
-      title={<><History size={16} />{target?.kind === "turn"
+      title={<><History size={16} />{target?.kind === "before_turn"
+        ? `${t("ollieUndoFiles")} · #${target.seq}`
+        : target?.kind === "turn"
         ? target.seq === 0 ? zh ? "回滚预览 · 首轮之前" : "Rollback preview · Before the first turn"
           : zh ? `回滚预览 · 第 ${target.seq} 轮` : `Rollback preview · Turn #${target.seq}`
         : zh ? "Git 救援快照" : "Git rescue snapshots"}</>}
@@ -107,7 +109,7 @@ export default function RecoveryModal({ threadId, seq }: { threadId: string; seq
             <RefreshCw size={13} />{t("retryLoad")}
           </button>
         ) : target && (
-          <button className="btn btn-danger btn-sm" disabled={busy || !plan || !thread}
+          <button className="btn btn-danger btn-sm" disabled={busy || !plan || !thread || (undoFiles && !plan.changes.length)}
             onClick={() => void confirm()}>
             <RotateCcw size={13} />
             {target.kind === "turn" ? zh ? "确认回滚" : "Roll back" : zh ? "恢复文件" : "Restore files"}
@@ -138,6 +140,9 @@ export default function RecoveryModal({ threadId, seq }: { threadId: string; seq
         </> : plan && <>
           <div className="recovery-details">
             {target?.kind === "rescue" && <bdi className="mono">{target.commit}</bdi>}
+            {undoFiles && <span>{zh
+              ? "仅将下列文件恢复到本轮开始前的状态。Git 忽略的文件等快照外的内容和命令产生的其他影响无法撤销。"
+              : "Restore the files below to their state before this turn. This cannot undo changes outside the snapshot, including Git-ignored files, or other command effects."}</span>}
             <strong>{drop > 0 && target?.kind === "turn"
               ? zh ? `将移除 ${drop} 轮记录（#${target.seq + 1}–#${plan.latestSeq}）`
                 : `Remove ${drop} turn(s) (#${target.seq + 1}–#${plan.latestSeq})`
@@ -160,7 +165,9 @@ export default function RecoveryModal({ threadId, seq }: { threadId: string; seq
             )}
           </>}
           {plan.blocked && <div role="alert" className="agent-error-text">
-            {zh ? "远端工作区有额外改动。请先另存并还原，再刷新预览。" :
+            {undoFiles ? zh ? "本轮结束后工作区又有改动。为避免覆盖，已阻止撤销。"
+              : "The worktree has changed since this turn. Undo is blocked to protect those edits."
+              : zh ? "远端工作区有额外改动。请先另存并还原，再刷新预览。" :
               "Save and undo the extra edits in the remote worktree, then refresh this preview."}
           </div>}
           {seq === 1 && target?.kind === "turn" && (
