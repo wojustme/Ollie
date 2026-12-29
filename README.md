@@ -534,6 +534,20 @@ cargo clippy --workspace --all-targets -- -D warnings
 - `pnpm run build:extension` 在 `dist/` 生成 ZIP 和 CRX3。未设置 `CHROME_EXTENSION_PEM` 时，[打包脚本](scripts/build-chrome-extension.mjs)使用临时签名密钥，CRX 的 ID 可能与预期不符。本地调试可直接加载桌面端提供的已解压目录。
 - 正式桌面包会嵌入 Linux x64 静态助手。自行构建时，在编译前将 `OLLIE_BUNDLE_LINUX_HELPER` 指向助手的绝对路径。也可以在运行时用 `OLLIE_LINUX_HELPER` 指定本地文件。交叉编译命令见 [SSH 开发与验证](docs/remote-ssh.md#开发与验证)。
 
+#### macOS 本地签名与安装
+
+`pnpm tauri:build`、`pnpm tauri build` 和 `pnpm tauri bundle` 在生成磁盘映像前签名。默认从钥匙串选择唯一有效的 `Apple Development` 或 `Ollie Local Signing` 身份。没有匹配项或有多个候选时，构建会停止。用 `security find-identity -v -p codesigning` 查看可用证书，将选定的指纹设为环境变量 `OLLIE_SIGNING_IDENTITY`。显式传入的 `APPLE_SIGNING_IDENTITY` 或 `APPLE_CERTIFICATE` 仍由 Tauri 处理。直接运行 `pnpm exec tauri` 会跳过项目的自动选择逻辑。
+
+```bash
+# 构建并安装到 /Applications/Ollie.app，更新前请先完全退出 Ollie
+pnpm tauri:install:mac
+
+# 如果已用 pnpm tauri:build 打包，可直接校验并安装现有应用
+pnpm tauri:install:mac --skip-build
+```
+
+从临时签名切换后，首次启动安装版可能需要重新授予屏幕录制和辅助功能权限。授权后按 ⌘Q 退出再重新打开。后续更新请保持同一签名身份，安装脚本默认保留系统授权记录。
+
 [Release Desktop](.github/workflows/release-desktop.yml) 校验 `v<version>` 标签与 [package.json](package.json)、[Cargo.toml](Cargo.toml)、[Tauri 配置](src-tauri/tauri.conf.json)、[扩展清单](extensions/ollie-chrome/manifest.json) 的版本一致，构建 macOS 安装镜像、Windows 安装包、Chrome 扩展和 `SHA256SUMS.txt`。扩展也可通过[独立工作流](.github/workflows/chrome-extension.yml)验证与打包。
 
 更多开发资料见[架构设计](docs/architecture.md)、[持续集成配置](.github/workflows/ci.yml)和[性能测试](docs/performance.md)。

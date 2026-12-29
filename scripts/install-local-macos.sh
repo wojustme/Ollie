@@ -6,7 +6,7 @@ APP_NAME="Ollie.app"
 BUNDLE_ID="dev.ollie.desktop"
 APP_SRC="${ROOT_DIR}/target/release/bundle/macos/${APP_NAME}"
 INSTALL_DIR="${OLLIE_INSTALL_DIR:-/Applications}"
-IDENTITY="${OLLIE_SIGNING_IDENTITY:-Ollie Local Signing}"
+IDENTITY="${APPLE_SIGNING_IDENTITY:-${OLLIE_SIGNING_IDENTITY:-}}"
 
 SKIP_BUILD=0
 NO_INSTALL=0
@@ -21,15 +21,15 @@ certificate (so Screen Recording & Accessibility TCC permissions persist across
 rebuilds), and install it to /Applications/Ollie.app.
 
 Options:
-  --identity <name>   Code-signing identity name (default: "${IDENTITY}",
-                      or env OLLIE_SIGNING_IDENTITY)
+  --identity <id>     Exact name or fingerprint (otherwise use APPLE_SIGNING_IDENTITY,
+                      OLLIE_SIGNING_IDENTITY, or auto-detect a local identity)
   --install-dir <dir> Destination directory (default: "${INSTALL_DIR}",
                       or env OLLIE_INSTALL_DIR)
-  --skip-build        Skip 'pnpm exec tauri build --bundles app' and sign/install
-                      the existing bundle at target/release/bundle/macos/${APP_NAME}
+  --skip-build        Skip the build and verify or sign the existing bundle
+                      at target/release/bundle/macos/${APP_NAME}
   --no-install        Build and sign only; do not copy to ${INSTALL_DIR}
   --reset-tcc         Reset macOS ScreenCapture & Accessibility TCC records for
-                      ${BUNDLE_ID} (only needed once when switching from ad-hoc)
+                      ${BUNDLE_ID} (optional, clears both grants)
   -h, --help          Show this help message
 EOF
 }
@@ -78,52 +78,19 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-# 1. Verify the local signing identity exists and is trusted BEFORE building.
-VALID_IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-if ! grep -Fq "\"${IDENTITY}\"" <<< "$VALID_IDENTITIES"; then
-  ALL_IDENTITIES="$(security find-identity -p codesigning 2>/dev/null || true)"
-  if grep -Fq "\"${IDENTITY}\"" <<< "$ALL_IDENTITIES"; then
-    cat >&2 <<EOF
-Error: Found certificate "${IDENTITY}", but it is not trusted for Code Signing yet.
+# Pin a single certificate across the build, optional re-signing, and install.
+IDENTITY="$(node "$ROOT_DIR/scripts/macos-signing.mjs" "$IDENTITY")"
+REQUIREMENT="identifier \"$BUNDLE_ID\" and certificate leaf = H\"$IDENTITY\""
 
-Fix:
-  1. Open Keychain Access (钥匙串访问) -> Login (登录) keychain.
-  2. Double-click "${IDENTITY}".
-  3. Expand "Trust" (信任) -> set "Code Signing" (代码签名) to "Always Trust" (始终信任).
-  4. Re-run this script.
-EOF
-  else
-    cat >&2 <<EOF
-Error: No valid code-signing certificate named "${IDENTITY}" was found in your Keychain.
+verify_app() {
+  codesign --verify --deep --strict -R="$REQUIREMENT" "$1"
+}
 
-One-time setup (takes ~30 seconds):
-  1. Open Keychain Access (钥匙串访问).
-  2. Menu bar: Keychain Access -> Certificate Assistant -> Create a Certificate...
-     (钥匙串访问 -> 证书助理 -> 创建证书...)
-  3. Set:
-       - Name (名称):             ${IDENTITY}
-       - Identity Type (身份类型): Self Signed Root (自签名根证书)
-       - Certificate Type (证书类型): Code Signing (代码签名)
-     Then click Create.
-  4. In the Login (登录) keychain, double-click "${IDENTITY}" -> expand Trust (信任)
-     -> set Code Signing (代码签名) to "Always Trust" (始终信任).
-  5. Re-run this script (or pass --identity "<existing cert name>").
-EOF
-  fi
-  exit 1
-fi
-
-echo "==> Using code-signing identity: ${IDENTITY}"
-
-# 2. Build Ollie.app (ad-hoc during Tauri bundle step, then explicitly re-signed below).
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  echo "==> Building ${APP_NAME}..."
   (
     cd "$ROOT_DIR"
-    APPLE_SIGNING_IDENTITY="-" pnpm exec tauri build --bundles app
+    APPLE_SIGNING_IDENTITY="$IDENTITY" pnpm run tauri:build --bundles app
   )
-else
-  echo "==> Skipping build (--skip-build)."
 fi
 
 if [[ ! -d "$APP_SRC" ]]; then
@@ -131,40 +98,51 @@ if [[ ! -d "$APP_SRC" ]]; then
   exit 1
 fi
 
-# 3. Sign with the stable local certificate (--timestamp=none avoids TSA failures on self-signed certs).
-echo "==> Signing ${APP_SRC} with \"${IDENTITY}\"..."
-codesign --force --deep --sign "$IDENTITY" --timestamp=none "$APP_SRC"
-
-echo "==> Verifying signature..."
-codesign --verify --deep --strict --verbose=2 "$APP_SRC"
-
-REQ_OUTPUT="$(codesign -d -r - "$APP_SRC" 2>&1)"
-echo "$REQ_OUTPUT"
-if grep -q "cdhash" <<< "$REQ_OUTPUT"; then
-  echo "Warning: Designated Requirement still references cdhash; TCC permissions may not persist." >&2
+# Keep Tauri's original signature whenever it already matches the selected identity.
+if [[ "$SKIP_BUILD" -eq 1 ]] && ! verify_app "$APP_SRC" 2>/dev/null; then
+  codesign --verify --deep --strict -R="identifier \"$BUNDLE_ID\"" "$APP_SRC"
+  codesign --force --sign "$IDENTITY" --timestamp=none --options runtime \
+    --preserve-metadata=entitlements "$APP_SRC"
+fi
+verify_app "$APP_SRC"
+if codesign -d -r- "$APP_SRC" 2>&1 | grep -q 'cdhash'; then
+  echo "Error: Ollie's signature still depends on the build hash." >&2
+  exit 1
 fi
 
-# 4. Install to /Applications/Ollie.app.
 if [[ "$NO_INSTALL" -eq 0 ]]; then
   DEST_APP="${INSTALL_DIR}/${APP_NAME}"
 
-  if pgrep -f "${DEST_APP}/Contents/MacOS/ollie-desktop" >/dev/null 2>&1; then
+  if ps -axo comm= | grep -Fx "${DEST_APP}/Contents/MacOS/ollie-desktop" >/dev/null; then
     echo "Error: ${DEST_APP} is currently running. Please quit Ollie first and re-run with --skip-build." >&2
     exit 1
   fi
 
   echo "==> Installing to ${DEST_APP}..."
-  rm -rf "$DEST_APP"
-  ditto "$APP_SRC" "$DEST_APP"
-  xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
-
-  codesign --verify --deep --strict "$DEST_APP"
+  mkdir -p "$INSTALL_DIR"
+  stage="$(mktemp -d "$INSTALL_DIR/.ollie-install.XXXXXX")"
+  ditto "$APP_SRC" "$stage/$APP_NAME"
+  verify_app "$stage/$APP_NAME"
+  if [[ -e "$DEST_APP" ]]; then
+    mv "$DEST_APP" "$stage/previous.app"
+  fi
+  if ! mv "$stage/$APP_NAME" "$DEST_APP" || ! verify_app "$DEST_APP"; then
+    if [[ -d "$DEST_APP" ]]; then
+      mv "$DEST_APP" "$stage/failed.app"
+    fi
+    if [[ -d "$stage/previous.app" ]]; then
+      mv "$stage/previous.app" "$DEST_APP"
+    fi
+    echo "Error: Installation failed. Staged files retained in $stage." >&2
+    exit 1
+  fi
+  rm -rf "$stage"
   echo "==> Installed successfully: ${DEST_APP}"
 else
   echo "==> Skipping install (--no-install). Signed bundle is at: ${APP_SRC}"
 fi
 
-# 5. Optional one-time TCC reset when migrating from ad-hoc signing.
+# Optional one-time TCC reset when migrating from ad-hoc signing.
 if [[ "$RESET_TCC" -eq 1 ]]; then
   echo "==> Resetting macOS ScreenCapture and Accessibility TCC permissions for ${BUNDLE_ID}..."
   tccutil reset ScreenCapture "$BUNDLE_ID"
