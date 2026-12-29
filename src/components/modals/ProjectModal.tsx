@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   FolderOpen,
   FolderGit2,
@@ -14,7 +14,7 @@ import { useI18n } from "../../i18n";
 import * as cmd from "../../ipc/commands";
 import { storeActions, useStoreSelector } from "../../ipc/store";
 import { builtinModelName, builtinModels, isBuiltinAgent } from "../../ipc/builtin";
-import type { AgentExecutionMode, WorktreePolicy } from "../../ipc/types";
+import type { AgentExecutionMode, ProjectRecord, WorktreePolicy } from "../../ipc/types";
 import {
   executionModeOptions,
   formatEffortLabel,
@@ -29,15 +29,16 @@ import {
 } from "../../utils/agents";
 import { ModalShell } from "./ModalShell";
 import { DeleteProjectModal } from "./DeleteThreadModal";
-import { ProjectLocation } from "./SshModal";
+import { useSshConnection } from "./SshModal";
 import { Select, type SelectOption } from "../Select";
 
 const CUSTOM_MODEL_SENTINEL = "__custom__";
 
-export const ProjectModal: React.FC = () => {
+export function ProjectModal({ project, remote }: { project?: ProjectRecord; remote: boolean }) {
   const { t } = useI18n();
-  const editingProjectId = useStoreSelector((s) => s.editingProjectId);
-  const projects = useStoreSelector((s) => s.projects);
+  const formId = useId();
+  const existing = remote ? undefined : project;
+  const ssh = useSshConnection(remote, project?.ssh ?? undefined);
   const customAgents = useStoreSelector((s) => s.customAgents);
   const doctorItems = useStoreSelector((s) => s.doctorItems);
   const llmConfig = useStoreSelector((s) => s.llmConfig);
@@ -46,11 +47,6 @@ export const ProjectModal: React.FC = () => {
   const modelsLoadingByAgent = useStoreSelector((s) => s.modelsLoadingByAgent);
   const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
   const defaultAgentSetting = useStoreSelector((s) => s.settings.defaultAgentId);
-
-  const existing = useMemo(
-    () => projects.find((p) => p.projectId === editingProjectId) ?? null,
-    [projects, editingProjectId]
-  );
 
   const doctorReady = useStoreSelector((s) => s.doctorChecked);
   const detectingAgents = !doctorReady && doctorLoading;
@@ -110,11 +106,11 @@ export const ProjectModal: React.FC = () => {
 
   // Trigger doctor on mount if not yet loaded
   useEffect(() => {
-    if (doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
+    if (!remote && doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
       doctorRequestedRef.current = true;
       void storeActions.runDoctor();
     }
-  }, [doctorItems.length, doctorLoading]);
+  }, [remote, doctorItems.length, doctorLoading]);
 
   // Create mode: auto-resolve default agent once doctor completes (if user hasn't manually picked one)
   useEffect(() => {
@@ -146,10 +142,10 @@ export const ProjectModal: React.FC = () => {
 
   // Live-fetch models only when the selected agent is locally installed
   useEffect(() => {
-    if (selectedAgentInstalled && defaultAgentId) {
+    if (!remote && selectedAgentInstalled && defaultAgentId) {
       void storeActions.refreshAgentModels(defaultAgentId);
     }
-  }, [defaultAgentId, selectedAgentInstalled]);
+  }, [remote, defaultAgentId, selectedAgentInstalled]);
 
   const selectableAgents = useMemo(
     () =>
@@ -414,6 +410,7 @@ export const ProjectModal: React.FC = () => {
     }
   };
 
+  if (ssh.dialog) return ssh.dialog;
   if (existing && confirmDelete) {
     return <DeleteProjectModal project={existing} onCancel={() => setConfirmDelete(false)} />;
   }
@@ -425,55 +422,57 @@ export const ProjectModal: React.FC = () => {
       : CUSTOM_MODEL_SENTINEL;
 
   return (
-    <form onSubmit={(e) => void handleSave(e)}>
-      <ModalShell
-        title={
-          <>
-            <FolderGit2 size={16} />
-            <span>{existing ? t("editProject") : t("createProject")}</span>
-          </>
-        }
-        onClose={() => storeActions.closeModal()}
-        footer={
-          <>
-            <div>
-              {existing && (
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  disabled={saving}
-                  onClick={() => setConfirmDelete(true)}
-                >
-                  <Trash2 size={13} />
-                  <span>{t("deleteProject")}</span>
-                </button>
-              )}
-            </div>
-            <div style={{ display: "flex", gap: 8 }}>
+    <ModalShell
+      className={existing ? undefined : "project-create"}
+      toolbar={!existing && ssh.toolbar}
+      title={
+        <>
+          <FolderGit2 size={16} />
+          <span>{existing ? t("editProject") : t("createProject")}</span>
+        </>
+      }
+      onClose={() => storeActions.closeModal()}
+      footer={remote ? ssh.footer : (
+        <>
+          <div>
+            {existing && (
               <button
                 type="button"
-                className="btn"
-                onClick={() => storeActions.closeModal()}
+                className="btn btn-danger btn-sm"
+                disabled={saving}
+                onClick={() => setConfirmDelete(true)}
               >
-                {t("cancel")}
+                <Trash2 size={13} />
+                <span>{t("deleteProject")}</span>
               </button>
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={
-                  saving ||
-                  !name.trim() ||
-                  (!existing &&
-                    (!repoRootPath.trim() || detectingAgents || !defaultAgentId))
-                }
-              >
-                {t("saveChanges")}
-              </button>
-            </div>
-          </>
-        }
-      >
-        {!existing && <ProjectLocation remote={false} />}
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => storeActions.closeModal()}
+            >
+              {t("cancel")}
+            </button>
+            <button
+              type="submit"
+              form={formId}
+              className="btn btn-primary"
+              disabled={
+                saving ||
+                !name.trim() ||
+                (!existing &&
+                  (!repoRootPath.trim() || detectingAgents || !defaultAgentId))
+              }
+            >
+              {t("saveChanges")}
+            </button>
+          </div>
+        </>
+      )}
+    >
+      <form id={formId} className="project-fields" hidden={remote} onSubmit={(e) => void handleSave(e)}>
         <div className="field-group">
           <label className="field-label">{t("repoPath")}</label>
           <div style={{ display: "flex", gap: 8 }}>
@@ -694,7 +693,8 @@ export const ProjectModal: React.FC = () => {
             placeholder="Optional instructions prepended to every turn in this project…"
           />
         </div>
-      </ModalShell>
-    </form>
+      </form>
+      {!existing && <div className="project-fields" hidden={!remote}>{ssh.fields}</div>}
+    </ModalShell>
   );
-};
+}

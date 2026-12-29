@@ -28,9 +28,6 @@ const SettingsWorkbench = lazy(() =>
 const ProjectModal = lazy(() =>
   import("./components/modals/ProjectModal").then((m) => ({ default: m.ProjectModal }))
 );
-const SshModal = lazy(() =>
-  import("./components/modals/SshModal").then((m) => ({ default: m.SshModal }))
-);
 const EditSshProject = lazy(() =>
   import("./components/modals/SshModal").then((m) => ({ default: m.EditSshProject }))
 );
@@ -443,10 +440,9 @@ export const App: React.FC = () => {
       </div>
 
       <Suspense fallback={null}>
-        {activeModal === "project" && (modalProject?.ssh
+        {(activeModal === "project" || activeModal === "ssh") && (activeModal === "project" && modalProject?.ssh
           ? <EditSshProject project={modalProject} />
-          : <ProjectModal />)}
-        {activeModal === "ssh" && <SshModal key={modalProject?.projectId} project={modalProject} />}
+          : <ProjectModal key={modalProject?.projectId} project={modalProject} remote={activeModal === "ssh"} />)}
         {activeModal === "ssh-disconnect" && modalProject?.ssh && <DisconnectSsh ssh={modalProject.ssh} />}
         {activeModal && typeof activeModal === "object" && activeModal.type === "ssh-delete-thread" &&
           <DeleteSshThread threadId={activeModal.threadId} />}

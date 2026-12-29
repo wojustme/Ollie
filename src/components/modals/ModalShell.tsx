@@ -6,6 +6,8 @@ const FOCUSABLE_SELECTOR =
 
 interface ModalShellProps {
   title: React.ReactNode;
+  className?: string;
+  toolbar?: React.ReactNode;
   wide?: boolean;
   onClose: () => void;
   children: React.ReactNode;
@@ -14,6 +16,8 @@ interface ModalShellProps {
 
 export const ModalShell: React.FC<ModalShellProps> = ({
   title,
+  className,
+  toolbar,
   wide = false,
   onClose,
   children,
@@ -72,7 +76,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className={`modal-dialog${wide ? " wide" : ""}`}
+        className={`modal-dialog${wide ? " wide" : ""}${className ? ` ${className}` : ""}`}
       >
         <div className="modal-header">
           <h3 id={titleId} className="modal-title">
@@ -87,6 +91,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
             <X size={16} />
           </button>
         </div>
+        {toolbar}
         <div className="modal-body">{children}</div>
         {footer && <div className="modal-footer">{footer}</div>}
       </div>

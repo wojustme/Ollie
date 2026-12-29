@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   AlertTriangle, ArrowLeft, ArrowRight, ArrowUp, Check, CheckCircle2, ChevronRight,
   Download, FileText, Fingerprint, Folder, FolderGit2, Home, Loader2, Monitor, Package,
@@ -23,14 +23,15 @@ import { DeleteProjectModal } from "./DeleteThreadModal";
 const close = () => storeActions.closeModal();
 const errorText = (e: unknown) => e instanceof Error ? e.message : String(e);
 
-export function ProjectLocation({ remote }: { remote: boolean }) {
+function ProjectLocation({ remote, prepareHosts }: { remote: boolean; prepareHosts: () => void }) {
   const { t } = useI18n();
   return (
     <div className="ssh-switch" role="group" aria-label={t("sshLocation")}>
       <button type="button" aria-pressed={!remote} onClick={() => storeActions.openModal("project")}>
         <Monitor size={15} />{t("sshLocal")}
       </button>
-      <button type="button" aria-pressed={remote} onClick={() => storeActions.openModal("ssh")}>
+      <button type="button" aria-pressed={remote} onPointerDown={prepareHosts}
+        onClick={() => storeActions.openModal("ssh")}>
         <SquareTerminal size={15} />{t("sshRemote")}
       </button>
     </div>
@@ -50,9 +51,8 @@ function Destination({ ssh }: { ssh: SshBinding }) {
   );
 }
 
-export function SshModal({ project }: { project?: ProjectRecord }) {
+export function useSshConnection(active: boolean, binding?: SshBinding) {
   const { t } = useI18n();
-  const binding = project?.ssh;
   const [hosts, setHosts] = useState<string[] | null>(null);
   const [alias, setAlias] = useState("");
   const [manual, setManual] = useState(false);
@@ -62,7 +62,11 @@ export function SshModal({ project }: { project?: ProjectRecord }) {
   const [probe, setProbe] = useState<SshProbe | null>(null);
   const [busy, setBusy] = useState<ConnectSshInput | null>(null);
   const [error, setError] = useState("");
+  const hostsRequested = useRef(false);
   const mounted = useRef(false);
+  const focusHost = useCallback((input: HTMLInputElement | null) => {
+    if (active) input?.focus({ preventScroll: true });
+  }, [active]);
 
   async function connect(input: ConnectSshInput) {
     setError("");
@@ -90,11 +94,10 @@ export function SshModal({ project }: { project?: ProjectRecord }) {
     }
   }
 
-  const start = useEffectEvent(() => {
-    if (binding) {
-      void connect({ target: binding.target, expectedIdentity: binding.identity });
-      return;
-    }
+  // Read local aliases once per dialog, even if the user switches back mid-read.
+  function prepareHosts() {
+    if (binding || hostsRequested.current) return;
+    hostsRequested.current = true;
     void cmd.listSshHosts().then((list) => {
       setHosts(list);
       setAlias(list[0] ?? "");
@@ -104,16 +107,25 @@ export function SshModal({ project }: { project?: ProjectRecord }) {
       setManual(true);
       setHosts([]);
     });
+  }
+
+  const start = useEffectEvent(() => {
+    if (binding) void connect({ target: binding.target, expectedIdentity: binding.identity });
+    else prepareHosts();
   });
   useEffect(() => {
+    if (!active) return;
     mounted.current = true;
     // React StrictMode replays mount effects. Only issue one SSH request.
     const timer = window.setTimeout(start, 0);
-    return () => { window.clearTimeout(timer); mounted.current = false; };
-  }, []);
+    return () => {
+      window.clearTimeout(timer);
+      mounted.current = false;
+    };
+  }, [active]);
 
-  if (probe?.state === "ready") {
-    return <RemoteRepository ssh={sshBinding(probe)} onBack={() => setProbe(null)} />;
+  if (active && probe?.state === "ready") {
+    return { dialog: <RemoteRepository ssh={sshBinding(probe)} onBack={() => setProbe(null)} /> };
   }
 
   const trust = probe?.state === "untrusted";
@@ -133,33 +145,26 @@ export function SshModal({ project }: { project?: ProjectRecord }) {
       else setError(t("sshInvalid"));
     }
   };
-  return (
-    <ModalShell
-      onClose={close}
-      title={probe ? trust
-        ? <><Fingerprint size={17} />{t("sshVerify")}</>
-        : <><Package size={17} />{t("sshInstallTitle")}</>
-        : binding ? <><Server size={17} />{t("sshReconnect")}</>
-        : <><FolderGit2 size={17} />{t("createProject")}</>}
-      footer={
-        <>
-          {!busy && !binding && (probe || (manual && !!hosts?.length)) ? (
-            <button className="btn btn-ghost" onClick={back}><ArrowLeft size={14} />{t("sshBack")}</button>
-          ) : <span className="ssh-subtle">{!probe && !busy && !binding && t("sshProjectHint")}</span>}
-          <div className="ssh-row">
-            <button className="btn" onClick={close}>{t("cancel")}</button>
-            {!busy && (!probe || confirm) && (
-              <button className="btn btn-primary" onClick={submit}
-                disabled={!probe && !binding && (manual ? !host.trim() : !alias)}>
-                {probe && !trust && <Download size={14} />}
-                {t(probe ? trust ? "sshTrust" : "sshInstall" : binding ? "sshReconnect" : "sshConnect")}
-                {!probe && <ArrowRight size={14} />}
-              </button>
-            )}
-          </div>
-        </>
-      }
-    >
+  const footer = (
+    <>
+      {!busy && !binding && (probe || (manual && !!hosts?.length)) ? (
+        <button className="btn btn-ghost" onClick={back}><ArrowLeft size={14} />{t("sshBack")}</button>
+      ) : <span className="ssh-subtle">{!probe && !busy && !binding && t("sshProjectHint")}</span>}
+      <div className="ssh-row">
+        <button className="btn" onClick={close}>{t("cancel")}</button>
+        {!busy && (!probe || confirm) && (
+          <button className="btn btn-primary" onClick={submit}
+            disabled={!probe && !binding && (manual ? !host.trim() : !alias)}>
+            {probe && !trust && <Download size={14} />}
+            {t(probe ? trust ? "sshTrust" : "sshInstall" : binding ? "sshReconnect" : "sshConnect")}
+            {!probe && <ArrowRight size={14} />}
+          </button>
+        )}
+      </div>
+    </>
+  );
+  const fields = (
+    <>
       {busy ? (
         <div className="ssh-progress" role="status">
           <Loader2 className="spin" size={22} />
@@ -182,12 +187,11 @@ export function SshModal({ project }: { project?: ProjectRecord }) {
         </>
       ) : binding ? <Destination ssh={binding} /> : (
         <>
-          <ProjectLocation remote />
           {manual ? (
             <form className="ssh-stack" autoComplete="off" onSubmit={(ev) => { ev.preventDefault(); submit(); }}>
               <label className="field-group">
                 <span className="field-label">{t("sshHost")}</span>
-                <input className="input mono" autoFocus value={host} placeholder="dev.example.com"
+                <input className="input mono" ref={focusHost} value={host} placeholder="dev.example.com"
                   spellCheck={false} onChange={(ev) => setHost(ev.target.value)} />
               </label>
               <div className="form-grid-2">
@@ -229,8 +233,19 @@ export function SshModal({ project }: { project?: ProjectRecord }) {
         </>
       )}
       <SshError error={error} />
-    </ModalShell>
+    </>
   );
+
+  if (!active || (!binding && !busy && !probe)) {
+    return { toolbar: <ProjectLocation remote={active} prepareHosts={prepareHosts} />, fields, footer };
+  }
+
+  const title = probe ? trust
+    ? <><Fingerprint size={17} />{t("sshVerify")}</>
+    : <><Package size={17} />{t("sshInstallTitle")}</>
+    : binding ? <><Server size={17} />{t("sshReconnect")}</>
+    : <><FolderGit2 size={16} />{t("createProject")}</>;
+  return { dialog: <ModalShell onClose={close} title={title} footer={footer}>{fields}</ModalShell> };
 }
 
 type ProxyDraft = ReturnType<typeof sshProxyDraft>;
