@@ -34,6 +34,69 @@ struct Browser {
     manager: Arc<ollie_browser::BrowserManager>,
 }
 
+fn validate_schema_args<'a>(
+    name: &str,
+    schema: &Value,
+    args: &'a Value,
+) -> Result<&'a serde_json::Map<String, Value>, String> {
+    let mut allowed: Vec<&str> = schema["properties"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k.as_str())
+        .collect();
+    allowed.sort_unstable();
+    let allowed_hint = if allowed.is_empty() {
+        String::new()
+    } else {
+        format!(" Allowed keys: {}.", allowed.join(", "))
+    };
+    let Some(fields) = args.as_object() else {
+        return Err(format!(
+            "{INVALID} Arguments for {name} must be a JSON object.{allowed_hint}"
+        ));
+    };
+    let missing: Vec<&str> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|k| !fields.contains_key(*k))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{INVALID} Missing required argument(s) for {name}: {}.{allowed_hint}",
+            missing.join(", ")
+        ));
+    }
+    if schema["additionalProperties"] == false {
+        let mut unexpected: Vec<String> = fields
+            .keys()
+            .filter(|k| schema["properties"].get(*k).is_none())
+            .take(4)
+            .map(|k| {
+                if !k.is_empty()
+                    && k.len() <= 40
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    k.clone()
+                } else {
+                    "<invalid-key>".to_string()
+                }
+            })
+            .collect();
+        if !unexpected.is_empty() {
+            unexpected.sort();
+            return Err(format!(
+                "{INVALID} Unexpected argument(s) for {name}: {}.{allowed_hint}",
+                unexpected.join(", ")
+            ));
+        }
+    }
+    Ok(fields)
+}
+
 fn check_navigation(name: &str, args: &Value) -> Result<(), String> {
     if name != "browser_navigate" && name != "browser_tab_new" {
         return Ok(());
@@ -286,8 +349,6 @@ impl External {
     }
 
     pub(super) fn action(&self, call: &Call, model_id: &str) -> Result<Action, String> {
-        let args: Value = serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;
-        let fields = args.as_object().ok_or(INVALID)?;
         let name = call.name.as_str();
         let spec = self
             .definitions
@@ -295,17 +356,9 @@ impl External {
             .find(|s| s["function"]["name"] == name)
             .ok_or(INVALID)?;
         let schema = &spec["function"]["parameters"];
-        if schema["required"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|k| !fields.contains_key(k))
-            || (schema["additionalProperties"] == false
-                && fields.keys().any(|k| schema["properties"].get(k).is_none()))
-        {
-            return Err(INVALID.into());
-        }
+        let args: Value = serde_json::from_str(&call.arguments)
+            .map_err(|_| format!("{INVALID} Arguments for {name} must be valid JSON."))?;
+        let _fields = validate_schema_args(name, schema, &args)?;
         let (category, target) = match name {
             "parallel_tasks" => {
                 let count = super::parallel::tasks(&args)?.len();
@@ -346,7 +399,9 @@ impl External {
                             .is_some_and(|v| !matches!(v.trim(), "none" | "snapshot"))
                     })
                 {
-                    return Err(INVALID.into());
+                    return Err(format!(
+                        "{INVALID} This model does not support images; set capture_after to \"none\" or \"snapshot\"."
+                    ));
                 }
                 let scope = &self.computer.as_ref().ok_or(INVALID)?.1;
                 let target = match scope {
@@ -567,5 +622,41 @@ mod tests {
         let result = suite_result(huge, true);
         assert!(result.image.is_none());
         assert!(result.text.len() <= MAX_RESULT && result.text.ends_with(TRUNCATED));
+    }
+
+    #[test]
+    fn schema_validation_reports_missing_and_unexpected_keys_without_echoing_unsafe_names() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "window_id": {"type": "integer"},
+                "app": {"type": "string"}
+            },
+            "required": ["app"],
+            "additionalProperties": false
+        });
+        let missing = validate_schema_args("computer_focus_window", &schema, &json!({})).unwrap_err();
+        assert!(missing.starts_with(INVALID));
+        assert!(missing.contains("Missing required argument(s) for computer_focus_window: app."));
+        assert!(missing.contains("Allowed keys: app, window_id."));
+
+        let unexpected = validate_schema_args(
+            "computer_focus_window",
+            &schema,
+            &json!({"app": "Feishu", "windowId": 12}),
+        )
+        .unwrap_err();
+        assert!(unexpected.starts_with(INVALID));
+        assert!(unexpected.contains("Unexpected argument(s) for computer_focus_window: windowId."));
+        assert!(unexpected.contains("Allowed keys: app, window_id."));
+
+        let unsafe_key = validate_schema_args(
+            "computer_focus_window",
+            &schema,
+            &json!({"app": "Feishu", "secret token with spaces": 1}),
+        )
+        .unwrap_err();
+        assert!(unsafe_key.contains("<invalid-key>"));
+        assert!(!unsafe_key.contains("secret token"));
     }
 }

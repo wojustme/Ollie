@@ -519,6 +519,49 @@ async fn computer_use_auto_exposes_when_enabled_and_respects_approval_scope_and_
 }
 
 #[tokio::test]
+async fn invalid_external_tool_arguments_return_schema_hint_to_model_without_leaking_to_record() {
+    let (_tmp, engine, bridge) = mock_desktop();
+    let (target, server) = mock(vec![
+        response("OK"),
+        calls(&[(
+            "bad",
+            "computer_focus_window",
+            json!({"windowId": 123, "secret value": "private-arg-xyz"}),
+        )]),
+        response("corrected"),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+    let turn = engine.send_message(message(&t, "聚焦飞书")).await.unwrap();
+    let done = finish(&bridge, &turn).await;
+    assert_eq!(done.tool_calls.len(), 1);
+    assert_eq!(done.tool_calls[0].name, "invalid_tool");
+    assert_eq!(done.tool_calls[0].status, ToolCallStatus::Denied);
+    assert_eq!(
+        done.tool_calls[0].output_preview,
+        "Invalid tool name or arguments."
+    );
+    assert!(!serde_json::to_string(&done)
+        .unwrap()
+        .contains("private-arg-xyz"));
+    let requests = server.await.unwrap();
+    let tool_msg = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(tool_msg.contains("Unexpected argument(s) for computer_focus_window"));
+    assert!(tool_msg.contains("windowId"));
+    assert!(tool_msg.contains("<invalid-key>"));
+    assert!(tool_msg.contains("window_id"));
+    assert!(!tool_msg.contains("private-arg-xyz") && !tool_msg.contains("secret value"));
+}
+
+#[tokio::test]
 async fn desktop_tools_use_the_turn_scope_and_recheck_it_after_approval() {
     let (_tmp, engine, bridge) = mock_desktop();
     let (target, server) = mock(vec![

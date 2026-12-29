@@ -718,12 +718,17 @@ impl Session<'_> {
                 output.content
             }
             Err(error) => {
-                tool.status = if matches!(error.as_str(), UNAVAILABLE | INVALID | REJECTED) {
+                let invalid = error == INVALID || error.starts_with(INVALID);
+                tool.status = if invalid || matches!(error.as_str(), UNAVAILABLE | REJECTED) {
                     ToolCallStatus::Denied
                 } else {
                     ToolCallStatus::Failed
                 };
-                tool.output_preview = error.clone();
+                tool.output_preview = if invalid {
+                    INVALID.into()
+                } else {
+                    error.clone()
+                };
                 format!("Error: {error}")
             }
         };

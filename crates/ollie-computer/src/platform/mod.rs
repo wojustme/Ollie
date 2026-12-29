@@ -189,10 +189,13 @@ pub fn default_platform_backend() -> Arc<dyn PlatformBackend> {
 pub(crate) mod enigo_common {
     use enigo::{Axis, Button, Direction, Key, Keyboard, Mouse};
 
-    use crate::config::{KeyModifier, MouseButton, ScrollDirection};
+    #[cfg(target_os = "windows")]
+    use crate::config::MouseButton;
+    use crate::config::{KeyModifier, ScrollDirection};
     use crate::error::{ComputerError, ComputerResult};
     use crate::input::KeySpec;
 
+    #[cfg(target_os = "windows")]
     pub fn map_button(button: MouseButton) -> Button {
         match button {
             MouseButton::Left => Button::Left,

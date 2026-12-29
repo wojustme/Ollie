@@ -1,7 +1,7 @@
 //! macOS 13.5+ desktop automation backend using CoreGraphics, ApplicationServices (TCC/AX),
 //! AppKit (`NSRunningApplication` / `NSWorkspace`), `xcap`, and `enigo`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -16,22 +16,21 @@ use core_foundation::dictionary::{
 use core_foundation::number::{CFNumber, CFNumberGetTypeID};
 use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
 use core_graphics::event::{
-    CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
+    CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
-use enigo::{Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
+use enigo::{Direction, Enigo, Keyboard, Settings};
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 use parking_lot::Mutex;
 
 use crate::config::{
-    CaptureRegion, DisplayInfo, MouseButton, PermissionKind, ScrollDirection, WindowInfo,
+    CaptureRegion, DisplayInfo, KeyModifier, MouseButton, PermissionKind, ScrollDirection,
+    WindowInfo,
 };
 use crate::error::{ComputerError, ComputerResult};
 use crate::input::KeySpec;
-use crate::platform::enigo_common::{
-    map_button, map_key, release_common_inputs, scroll_with_enigo,
-};
+use crate::platform::enigo_common::{map_key, release_common_inputs, scroll_with_enigo};
 use crate::platform::{PermissionStatus, PlatformBackend, RawCapture};
 use crate::snapshot::{AccessibilityNode, SnapshotOptions};
 
@@ -118,14 +117,48 @@ struct RawCgWindow {
     alpha: f64,
 }
 
+#[derive(Debug, Default)]
+struct PointerState {
+    last_pos: Option<(i32, i32)>,
+    held_button: Option<MouseButton>,
+    active_modifiers: CGEventFlags,
+}
+
 pub struct MacosBackend {
     enigo: Mutex<Option<Enigo>>,
+    pointer: Mutex<PointerState>,
 }
 
 impl MacosBackend {
     pub fn new() -> Self {
         Self {
             enigo: Mutex::new(None),
+            pointer: Mutex::new(PointerState::default()),
+        }
+    }
+
+    fn ensure_accessibility_trusted(&self) -> ComputerResult<()> {
+        if !unsafe { AXIsProcessTrusted() } {
+            return Err(ComputerError::PermissionDenied {
+                permission: PermissionKind::Accessibility,
+                detail: "macOS Accessibility permission is required to synthesize mouse and keyboard input. Grant access in System Settings -> Privacy & Security -> Accessibility.".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn wait_for_cursor_arrival(&self, target_x: i32, target_y: i32, max_wait: Duration) {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if let Ok(actual) = self.cursor_position() {
+                if cursor_within_tolerance(actual, (target_x, target_y)) {
+                    return;
+                }
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -133,12 +166,7 @@ impl MacosBackend {
     where
         F: FnOnce(&mut Enigo) -> ComputerResult<T>,
     {
-        if !unsafe { AXIsProcessTrusted() } {
-            return Err(ComputerError::PermissionDenied {
-                permission: PermissionKind::Accessibility,
-                detail: "macOS Accessibility permission is required to synthesize mouse and keyboard input. Grant access in System Settings -> Privacy & Security -> Accessibility.".to_string(),
-            });
-        }
+        self.ensure_accessibility_trusted()?;
 
         let mut guard = self.enigo.lock();
         if guard.is_none() {
@@ -228,6 +256,33 @@ fn build_window_infos_from_raw<F>(
 where
     F: FnMut(u32, &str) -> String,
 {
+    // Track normal titled layer-0 windows per PID so transparent same-bounds overlays
+    // (e.g. Feishu/Lark full-screen watermark layers) and tiny helper strips do not
+    // steal `is_focused` or shadow the real main window in `list_windows`.
+    let mut titled_layer0_by_pid: HashMap<u32, Vec<(i32, i32, u32, u32)>> = HashMap::new();
+    let mut pids_with_titled_window: HashSet<u32> = HashSet::new();
+    if !for_hit_test {
+        for raw in &raw_windows {
+            if raw.alpha <= 0.01 || raw.layer != 0 || raw.title.trim().is_empty() {
+                continue;
+            }
+            if raw.width < 100 || raw.height < 100 {
+                continue;
+            }
+            if matches!(
+                raw.owner_name.as_str(),
+                "Dock" | "Control Center" | "SystemUIServer" | "Window Server" | "WindowManager"
+            ) {
+                continue;
+            }
+            pids_with_titled_window.insert(raw.pid);
+            titled_layer0_by_pid
+                .entry(raw.pid)
+                .or_default()
+                .push((raw.x, raw.y, raw.width, raw.height));
+        }
+    }
+
     let mut proc_cache: HashMap<u32, String> = HashMap::new();
     let mut assigned_focus = false;
     let mut out = Vec::with_capacity(raw_windows.len());
@@ -287,6 +342,20 @@ where
             {
                 continue;
             }
+            if raw.layer == 0 && raw.title.trim().is_empty() {
+                if let Some(titled_bounds) = titled_layer0_by_pid.get(&raw.pid) {
+                    let is_thin_strip = raw.width < 60 || raw.height < 60;
+                    let shadows_titled_window = titled_bounds.iter().any(|&(tx, ty, tw, th)| {
+                        (raw.x - tx).abs() <= 4
+                            && (raw.y - ty).abs() <= 4
+                            && raw.width.abs_diff(tw) <= 4
+                            && raw.height.abs_diff(th) <= 4
+                    });
+                    if is_thin_strip || shadows_titled_window {
+                        continue;
+                    }
+                }
+            }
         }
 
         let process_name = proc_cache
@@ -304,7 +373,15 @@ where
         // High-layer OS security modals (SecurityAgent, TCC, LocalAuthentication) hold
         // effective focus even when NSWorkspace still reports the underlying layer-0 app;
         // mark the topmost security overlay focused so `frontmost_window()` fails closed.
+        // For normal apps that have a titled window, skip untitled helper windows when
+        // assigning focus so focus lands on the app's real main window.
+        let skip_untitled_focus = !for_hit_test
+            && !is_high_layer_security
+            && raw.layer == 0
+            && raw.title.trim().is_empty()
+            && pids_with_titled_window.contains(&raw.pid);
         let is_focused = if !assigned_focus
+            && !skip_untitled_focus
             && (is_high_layer_security
                 || (raw.layer == 0 && frontmost_pid.is_some_and(|fp| fp == raw.pid)))
         {
@@ -329,6 +406,14 @@ where
             is_minimized: false,
             blocked_reason: None,
         });
+    }
+
+    if !assigned_focus {
+        if let Some(fp) = frontmost_pid {
+            if let Some(win) = out.iter_mut().find(|w| w.pid == fp) {
+                win.is_focused = true;
+            }
+        }
     }
 
     out
@@ -608,44 +693,113 @@ impl PlatformBackend for MacosBackend {
     }
 
     fn mouse_move(&self, x: i32, y: i32) -> ComputerResult<()> {
-        self.with_enigo(|enigo| {
-            enigo
-                .move_mouse(x, y, Coordinate::Abs)
-                .map_err(|err| ComputerError::InputFailed(format!("mouse_move failed: {err}")))
-        })
+        self.ensure_accessibility_trusted()?;
+        let (held, flags) = {
+            let state = self.pointer.lock();
+            (state.held_button, state.active_modifiers)
+        };
+        let (event_type, cg_button) = pointer_move_event_type(held);
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|()| {
+            ComputerError::InputFailed("Failed to create CGEventSource for mouse_move".to_string())
+        })?;
+        let point = CGPoint::new(f64::from(x), f64::from(y));
+        post_cg_mouse_event(&source, event_type, point, cg_button, flags, 0)?;
+        self.pointer.lock().last_pos = Some((x, y));
+        self.wait_for_cursor_arrival(x, y, Duration::from_millis(30));
+        Ok(())
     }
 
     fn mouse_down(&self, button: MouseButton) -> ComputerResult<()> {
-        self.with_enigo(|enigo| {
-            enigo
-                .button(map_button(button), Direction::Press)
-                .map_err(|err| ComputerError::InputFailed(format!("mouse_down failed: {err}")))
-        })
+        self.ensure_accessibility_trusted()?;
+        let (pos_opt, flags) = {
+            let state = self.pointer.lock();
+            (state.last_pos, state.active_modifiers)
+        };
+        let (x, y) = match pos_opt {
+            Some(pos) => pos,
+            None => self.cursor_position()?,
+        };
+        let (down_type, _, cg_button) = cg_mouse_event_types(button);
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|()| {
+            ComputerError::InputFailed("Failed to create CGEventSource for mouse_down".to_string())
+        })?;
+        post_cg_mouse_event(
+            &source,
+            down_type,
+            CGPoint::new(f64::from(x), f64::from(y)),
+            cg_button,
+            flags,
+            1,
+        )?;
+        let mut state = self.pointer.lock();
+        state.last_pos = Some((x, y));
+        state.held_button = Some(button);
+        Ok(())
     }
 
     fn mouse_up(&self, button: MouseButton) -> ComputerResult<()> {
-        self.with_enigo(|enigo| {
-            enigo
-                .button(map_button(button), Direction::Release)
-                .map_err(|err| ComputerError::InputFailed(format!("mouse_up failed: {err}")))
-        })
+        self.ensure_accessibility_trusted()?;
+        let (pos_opt, flags) = {
+            let state = self.pointer.lock();
+            (state.last_pos, state.active_modifiers)
+        };
+        let (x, y) = match pos_opt {
+            Some(pos) => pos,
+            None => self.cursor_position()?,
+        };
+        let (_, up_type, cg_button) = cg_mouse_event_types(button);
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|()| {
+            ComputerError::InputFailed("Failed to create CGEventSource for mouse_up".to_string())
+        })?;
+        post_cg_mouse_event(
+            &source,
+            up_type,
+            CGPoint::new(f64::from(x), f64::from(y)),
+            cg_button,
+            flags,
+            1,
+        )?;
+        let mut state = self.pointer.lock();
+        state.last_pos = Some((x, y));
+        if state.held_button == Some(button) {
+            state.held_button = None;
+        }
+        Ok(())
     }
 
     fn mouse_click(&self, x: i32, y: i32, button: MouseButton, clicks: u8) -> ComputerResult<()> {
+        self.ensure_accessibility_trusted()?;
         let count = clicks.clamp(1, 3);
-        if count > 1 {
-            return post_cg_multi_click(x, y, button, count);
+        let flags = self.pointer.lock().active_modifiers;
+        let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|()| {
+            ComputerError::InputFailed("Failed to create CGEventSource for click".to_string())
+        })?;
+        let point = CGPoint::new(f64::from(x), f64::from(y));
+        let (down_type, up_type, cg_button) = cg_mouse_event_types(button);
+
+        // Move cursor explicitly to `(x, y)` and wait for WindowServer convergence before
+        // pressing so hover-dependent UIs (Electron/Feishu) hit-test the target and
+        // subsequent takeover checks see the cursor settled at `(x, y)`.
+        post_cg_mouse_event(&source, CGEventType::MouseMoved, point, cg_button, flags, 0)?;
+        self.wait_for_cursor_arrival(x, y, Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(8));
+
+        for click_state in 1..=count {
+            post_cg_mouse_event(&source, down_type, point, cg_button, flags, i64::from(click_state))?;
+            std::thread::sleep(Duration::from_millis(12));
+            post_cg_mouse_event(&source, up_type, point, cg_button, flags, i64::from(click_state))?;
+            if click_state < count {
+                std::thread::sleep(Duration::from_millis(15));
+            }
         }
-        self.with_enigo(|enigo| {
-            enigo
-                .move_mouse(x, y, Coordinate::Abs)
-                .map_err(|err| ComputerError::InputFailed(format!("mouse_move failed: {err}")))?;
-            let mapped = map_button(button);
-            enigo
-                .button(mapped, Direction::Click)
-                .map_err(|err| ComputerError::InputFailed(format!("mouse_click failed: {err}")))?;
-            Ok(())
-        })
+
+        {
+            let mut state = self.pointer.lock();
+            state.last_pos = Some((x, y));
+            state.held_button = None;
+        }
+        self.wait_for_cursor_arrival(x, y, Duration::from_millis(40));
+        Ok(())
     }
 
     fn mouse_scroll(&self, direction: ScrollDirection, amount: i32) -> ComputerResult<()> {
@@ -658,11 +812,24 @@ impl PlatformBackend for MacosBackend {
             enigo
                 .key(mapped, Direction::Press)
                 .map_err(|err| ComputerError::InputFailed(format!("key_down failed: {err}")))
-        })
+        })?;
+        if let KeySpec::Modifier(modifier) = key {
+            self.pointer
+                .lock()
+                .active_modifiers
+                .insert(modifier_to_cg_flag(modifier));
+        }
+        Ok(())
     }
 
     fn key_up(&self, key: KeySpec) -> ComputerResult<()> {
         let mapped = map_key(key)?;
+        if let KeySpec::Modifier(modifier) = key {
+            self.pointer
+                .lock()
+                .active_modifiers
+                .remove(modifier_to_cg_flag(modifier));
+        }
         self.with_enigo(|enigo| {
             enigo
                 .key(mapped, Direction::Release)
@@ -691,6 +858,26 @@ impl PlatformBackend for MacosBackend {
     }
 
     fn release_all_inputs(&self) -> ComputerResult<()> {
+        let (held, pos) = {
+            let mut state = self.pointer.lock();
+            state.active_modifiers = CGEventFlags::CGEventFlagNull;
+            (state.held_button.take(), state.last_pos)
+        };
+        if let Some(button) = held {
+            if let Some((x, y)) = pos.or_else(|| self.cursor_position().ok()) {
+                if let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) {
+                    let (_, up_type, cg_button) = cg_mouse_event_types(button);
+                    let _ = post_cg_mouse_event(
+                        &source,
+                        up_type,
+                        CGPoint::new(f64::from(x), f64::from(y)),
+                        cg_button,
+                        CGEventFlags::CGEventFlagNull,
+                        1,
+                    );
+                }
+            }
+        }
         let mut guard = self.enigo.lock();
         if let Some(enigo) = guard.as_mut() {
             release_common_inputs(enigo);
@@ -1362,37 +1549,46 @@ fn cg_mouse_event_types(button: MouseButton) -> (CGEventType, CGEventType, CGMou
     }
 }
 
-fn post_cg_multi_click(x: i32, y: i32, button: MouseButton, clicks: u8) -> ComputerResult<()> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|_| {
-        ComputerError::InputFailed("Failed to create CGEventSource for multi-click".to_string())
-    })?;
-    let point = CGPoint::new(f64::from(x), f64::from(y));
-    let (down_type, up_type, cg_button) = cg_mouse_event_types(button);
-
-    // Move cursor to the target first so hover state matches the click location.
-    if let Ok(move_ev) =
-        CGEvent::new_mouse_event(source.clone(), CGEventType::MouseMoved, point, cg_button)
-    {
-        move_ev.post(CGEventTapLocation::HID);
+fn modifier_to_cg_flag(modifier: KeyModifier) -> CGEventFlags {
+    match modifier {
+        KeyModifier::Meta => CGEventFlags::CGEventFlagCommand,
+        KeyModifier::Ctrl => CGEventFlags::CGEventFlagControl,
+        KeyModifier::Alt => CGEventFlags::CGEventFlagAlternate,
+        KeyModifier::Shift => CGEventFlags::CGEventFlagShift,
     }
+}
 
-    for click_state in 1..=clicks.clamp(1, 3) {
-        let down = CGEvent::new_mouse_event(source.clone(), down_type, point, cg_button).map_err(
-            |_| ComputerError::InputFailed("Failed to create CGEvent mouse down".to_string()),
-        )?;
-        down.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(click_state));
-        down.post(CGEventTapLocation::HID);
-
-        let up = CGEvent::new_mouse_event(source.clone(), up_type, point, cg_button).map_err(
-            |_| ComputerError::InputFailed("Failed to create CGEvent mouse up".to_string()),
-        )?;
-        up.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, i64::from(click_state));
-        up.post(CGEventTapLocation::HID);
-
-        if click_state < clicks {
-            std::thread::sleep(Duration::from_millis(15));
-        }
+fn pointer_move_event_type(held: Option<MouseButton>) -> (CGEventType, CGMouseButton) {
+    match held {
+        Some(MouseButton::Left) => (CGEventType::LeftMouseDragged, CGMouseButton::Left),
+        Some(MouseButton::Right) => (CGEventType::RightMouseDragged, CGMouseButton::Right),
+        Some(MouseButton::Middle) => (CGEventType::OtherMouseDragged, CGMouseButton::Center),
+        None => (CGEventType::MouseMoved, CGMouseButton::Left),
     }
+}
+
+fn cursor_within_tolerance(actual: (i32, i32), target: (i32, i32)) -> bool {
+    (actual.0 - target.0).abs() <= 2 && (actual.1 - target.1).abs() <= 2
+}
+
+fn post_cg_mouse_event(
+    source: &CGEventSource,
+    event_type: CGEventType,
+    point: CGPoint,
+    cg_button: CGMouseButton,
+    flags: CGEventFlags,
+    click_state: i64,
+) -> ComputerResult<()> {
+    let event = CGEvent::new_mouse_event(source.clone(), event_type, point, cg_button).map_err(
+        |()| ComputerError::InputFailed("Failed to create CGEvent mouse event".to_string()),
+    )?;
+    if click_state > 0 {
+        event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
+    }
+    if !flags.is_empty() {
+        event.set_flags(flags);
+    }
+    event.post(CGEventTapLocation::HID);
     Ok(())
 }
 
@@ -1577,5 +1773,81 @@ mod tests {
         );
         let ids: Vec<u32> = hit_windows.iter().map(|w| w.window_id).collect();
         assert_eq!(ids, vec![1069, 1077, 893]);
+    }
+
+    #[test]
+    fn list_windows_skips_same_bounds_untitled_watermark_overlay_and_thin_strips_and_focuses_main_window() {
+        let self_pid = 78068;
+        let feishu_pid = 4200;
+        let untitled_only_pid = 4300;
+        let raw = vec![
+            // Watermark overlay sitting above Feishu's titled main window with identical bounds
+            raw_win(7264, feishu_pid, "飞书", "", (0, 33, 1728, 1084), 0),
+            // Thin untitled helper strip for Feishu
+            raw_win(187, feishu_pid, "飞书", "", (0, 0, 1728, 33), 0),
+            // Legitimate smaller untitled modal/popover for Feishu (different bounds)
+            raw_win(901, feishu_pid, "飞书", "", (400, 200, 500, 320), 0),
+            // Real Feishu main window
+            raw_win(198, feishu_pid, "飞书", "飞书", (0, 33, 1728, 1084), 0),
+            // Unrelated app with only an untitled window must still be kept
+            raw_win(505, untitled_only_pid, "MinimalApp", "", (100, 100, 640, 480), 0),
+        ];
+
+        let windows = build_window_infos_from_raw(
+            raw,
+            &primary_display(),
+            Some(feishu_pid),
+            self_pid,
+            false,
+            |_, owner| owner.to_string(),
+        );
+        let ids: Vec<u32> = windows.iter().map(|w| w.window_id).collect();
+        assert_eq!(ids, vec![901, 198, 505]);
+
+        let frontmost = select_frontmost_window(&windows).expect("frontmost window");
+        assert_eq!(frontmost.window_id, 198);
+        assert_eq!(frontmost.title, "飞书");
+        assert!(frontmost.is_focused);
+    }
+
+    #[test]
+    fn pointer_helpers_map_modifiers_drag_events_and_arrival_tolerance() {
+        assert_eq!(
+            modifier_to_cg_flag(KeyModifier::Meta),
+            CGEventFlags::CGEventFlagCommand
+        );
+        assert_eq!(
+            modifier_to_cg_flag(KeyModifier::Ctrl),
+            CGEventFlags::CGEventFlagControl
+        );
+        assert_eq!(
+            modifier_to_cg_flag(KeyModifier::Alt),
+            CGEventFlags::CGEventFlagAlternate
+        );
+        assert_eq!(
+            modifier_to_cg_flag(KeyModifier::Shift),
+            CGEventFlags::CGEventFlagShift
+        );
+
+        assert_eq!(
+            pointer_move_event_type(None).0 as u32,
+            CGEventType::MouseMoved as u32
+        );
+        assert_eq!(
+            pointer_move_event_type(Some(MouseButton::Left)).0 as u32,
+            CGEventType::LeftMouseDragged as u32
+        );
+        assert_eq!(
+            pointer_move_event_type(Some(MouseButton::Right)).0 as u32,
+            CGEventType::RightMouseDragged as u32
+        );
+        assert_eq!(
+            pointer_move_event_type(Some(MouseButton::Middle)).0 as u32,
+            CGEventType::OtherMouseDragged as u32
+        );
+
+        assert!(cursor_within_tolerance((100, 200), (100, 200)));
+        assert!(cursor_within_tolerance((102, 198), (100, 200)));
+        assert!(!cursor_within_tolerance((103, 200), (100, 200)));
     }
 }

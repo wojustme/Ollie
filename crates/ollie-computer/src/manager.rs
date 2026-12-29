@@ -831,13 +831,20 @@ impl ComputerManager {
             let needle_raw = app.unwrap_or("").trim().to_ascii_lowercase();
             windows
                 .into_iter()
-                .find(|w| {
+                .enumerate()
+                .filter(|(_, w)| {
                     !w.is_minimized
                         && (normalize_app_identifier(&w.app_name) == needle
                             || normalize_app_identifier(&w.process_name) == needle
                             || w.app_name.to_ascii_lowercase().contains(&needle_raw)
                             || w.title.to_ascii_lowercase().contains(&needle_raw))
                 })
+                .max_by(|(idx_a, a), (idx_b, b)| {
+                    focus_window_match_rank(a, &needle)
+                        .cmp(&focus_window_match_rank(b, &needle))
+                        .then_with(|| idx_b.cmp(idx_a))
+                })
+                .map(|(_, w)| w)
                 .ok_or_else(|| {
                     ComputerError::WindowNotFound(format!(
                         "No visible window matching '{}'",
@@ -2100,6 +2107,15 @@ impl ComputerManager {
 
         Ok(frontmost)
     }
+}
+
+fn focus_window_match_rank(window: &WindowInfo, normalized_needle: &str) -> (bool, bool, bool, u64) {
+    let exact_app = normalize_app_identifier(&window.app_name) == normalized_needle
+        || normalize_app_identifier(&window.process_name) == normalized_needle;
+    let has_title = !window.title.trim().is_empty();
+    let normal_size = window.width >= 200 && window.height >= 120;
+    let area = u64::from(window.width).saturating_mul(u64::from(window.height));
+    (exact_app, has_title, normal_size, area)
 }
 
 async fn sleep_or_cancel(duration: Duration, cancel: Option<&CancelFlag>) -> ComputerResult<()> {
@@ -3409,5 +3425,23 @@ mod tests {
         .unwrap();
 
         assert_eq!(hook.events(), vec![(720, 450, MouseButton::Right, 2)]);
+    }
+
+    #[test]
+    fn focus_window_prefers_titled_main_window_over_untitled_overlay_or_strip() {
+        let (_tmp, backend, mgr) = setup_manager(vec![
+            win(7264, 500, "飞书", "Lark", "", 0, 33, 1728, 1084, true),
+            win(187, 500, "飞书", "Lark", "", 0, 0, 1728, 33, false),
+            win(198, 500, "飞书", "Lark", "飞书", 0, 33, 1728, 1084, false),
+        ]);
+
+        let focused = mgr
+            .focus_window("s1", &ComputerScope::FullDesktop, None, Some("飞书"))
+            .unwrap();
+        assert_eq!(focused.window_id, 198);
+        assert_eq!(focused.title, "飞书");
+        assert!(backend
+            .actions()
+            .contains(&MockAction::FocusWindow(198)));
     }
 }
