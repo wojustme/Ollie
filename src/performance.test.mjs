@@ -4014,12 +4014,18 @@ test("Ollie external tool grants pin the mode and model, check availability, and
   ensureTsHooks();
   const { queueNeedsReview } = await import("./ipc/store.ts?external-grants");
   const { executionGrantMatches } = await import("./ipc/builtin.ts");
-  const { enabledMcpServices, toolsAvailable, toolStateIssue } = await import("./ipc/ollieTools.ts");
+  const { computerAutoAvailable, enabledMcpServices, toolsAvailable, toolStateIssue } = await import("./ipc/ollieTools.ts");
   const saved = { agentId: "ollie", modelId: "version-one", executionMode: "supervised" };
   const external = { ...saved, toolGrants: ["web", "browser", "computer", "mcp"] };
   const settings = { browserUse: { enabled: true }, computerUse: { enabled: true },
     mcpServers: ["OLLIE_COMPUTER", "ollie_browser", "local", "LOCAL", "bad.id", "x".repeat(129)]
       .map(id => ({ id, name: id, enabled: true, command: "demo" })) };
+  assert.equal(computerAutoAvailable(settings, "supervised"), true);
+  assert.equal(computerAutoAvailable(settings, "supervised", { mode: "full_desktop" }), true);
+  assert.equal(computerAutoAvailable(settings, "auto", { mode: "locked_app", appName: "Feishu" }), true);
+  assert.equal(computerAutoAvailable(settings, "supervised", { mode: "paused" }), false);
+  assert.equal(computerAutoAvailable(settings, "plan", { mode: "full_desktop" }), false);
+  assert.equal(computerAutoAvailable({ ...settings, computerUse: { enabled: false } }, "supervised", { mode: "full_desktop" }), false);
   assert.deepEqual(enabledMcpServices(settings), [{ id: "local", name: "local" }]);
   assert.equal(toolStateIssue(["computer"], null, { mode: "paused" }), "ollieComputerPaused");
   assert.equal(toolStateIssue(["web"], { state: "lost" }, { mode: "paused" }), null);
@@ -4117,7 +4123,23 @@ test("Ollie direct tool preview distinguishes turn and session approvals and cle
     assert.equal(mode(), "auto");
     assert.equal(await actions.sendOrQueueMessage({ ...input, threadId, executionMode: mode() }), true);
     assert.equal(gate(), undefined);
+    // Automatic computer-use in preview: requires enabled + non-paused + non-plan, gated in supervised mode.
+    await actions.cancelTurn(threadId);
+    await actions.updateThread({ threadId, executionMode: "supervised" });
+    await previewBackend.updateSettings({ ...savedSettings, computerUse: { ...savedSettings.computerUse, enabled: true } });
+    handleEngineEvent({ type: "settings_updated", settings: { ...savedSettings, computerUse: { ...savedSettings.computerUse, enabled: true } } });
+    await previewBackend.setThreadComputerScope(threadId, { mode: "full_desktop" });
+    handleEngineEvent({ type: "thread_computer_scope_changed", threadId, scope: { mode: "full_desktop" } });
+    assert.equal(await actions.sendOrQueueMessage({ threadId, prompt: "打开飞书" }), true);
+    assert.equal(gate().toolName, "computer_windows");
+    await actions.resolveApproval(gate().approvalId, "deny");
+    await previewBackend.setThreadComputerScope(threadId, { mode: "paused" });
+    handleEngineEvent({ type: "thread_computer_scope_changed", threadId, scope: { mode: "paused" } });
+    assert.equal(await actions.sendOrQueueMessage({ threadId, prompt: "打开飞书" }), true);
+    assert.equal(gate(), undefined);
   } finally {
+    await previewBackend.updateSettings(savedSettings);
+    handleEngineEvent({ type: "settings_updated", settings: savedSettings });
     await deleteOllieContextItem(skill.id);
     if (threadId) {
       await actions.cancelTurn(threadId);

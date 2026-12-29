@@ -154,7 +154,7 @@
 
 | 场景 | 验收标准 |
 | --- | --- |
-| [逐条授权](../crates/ollie-engine/src/llm/external_tests.rs) | 单聊无项目权限也能单独开启联网。未选工具不能调用。「允许本轮」在下一轮失效，「完全访问」自动批准同一会话后续各轮已选工具。规划只可选择联网。审批中更换 Chrome 连接或电脑控制范围时拒绝本次动作 |
+| [逐条授权](../crates/ollie-engine/src/llm/external_tests.rs) | 单聊无项目权限也能单独开启联网。未选的按轮工具不能调用；启用桌面操控后在非规划且未暂停时自动提供电脑控制，仍受审批与范围保护。「允许本轮」在下一轮失效，「完全访问」自动批准同一会话后续各轮可用工具。规划只可选择联网。审批中更换 Chrome 连接或电脑控制范围时拒绝本次动作 |
 | [网页](../crates/ollie-engine/src/llm/runner/tools/web/tests.rs) | 检查查询与链接、公开地址限制、结果提取和重定向。没有浏览器登录态，不运行脚本 |
 | [MCP](../crates/ollie-engine/src/llm/runner/tools/mcp/tests.rs) | 临时进程检查握手、目录查询与调用。拒绝越权工具，限制响应大小，处理停止和超时 |
 | [文档](../crates/ollie-engine/src/llm/documents/tests.rs)与[入队发送](../crates/ollie-engine/src/llm/input_tests.rs) | PDF、DOCX、XLSX、XLS、日志和 CSV 样例可提取。拒绝坏文档和超限压缩包。超过 128 KiB 总预算时不发出请求，不消费队列。非视觉模型可接收文字，下一轮不重放原文 |

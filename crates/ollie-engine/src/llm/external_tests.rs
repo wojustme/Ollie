@@ -282,7 +282,7 @@ async fn full_access_applies_to_this_thread_until_lowered_without_adding_tools()
             ("second", "computer_status", json!({})),
         ]),
         response("checked"),
-        response("no tools"),
+        response("paused no tools"),
         calls(&[("third", "computer_windows", json!({}))]),
         response("checked again"),
         calls(&[("fourth", "computer_windows", json!({}))]),
@@ -314,10 +314,18 @@ async fn full_access_applies_to_this_thread_until_lowered_without_adding_tools()
             .execution_mode,
         Mode::Supervised
     );
+    // Pausing computer control removes automatic desktop tools even in Full access,
+    // and Full access never adds unrelated tools such as web, browser or file access.
+    engine
+        .set_thread_computer_scope(&t.thread_id, ThreadComputerScope::Paused)
+        .unwrap();
     let plain = engine.send_message(message(&t, "no tools")).await.unwrap();
     assert_eq!(plain.execution_mode, Mode::Auto);
     finish(&bridge, &plain).await;
-    let next = engine.send_message(request(&current)).await.unwrap();
+    engine
+        .set_thread_computer_scope(&t.thread_id, ThreadComputerScope::FullDesktop)
+        .unwrap();
+    let next = engine.send_message(message(&current, "auto desktop")).await.unwrap();
     assert_eq!(
         finish(&bridge, &next).await.tool_calls[0].status,
         ToolCallStatus::Completed
@@ -330,7 +338,7 @@ async fn full_access_applies_to_this_thread_until_lowered_without_adding_tools()
             ..Default::default()
         })
         .unwrap();
-    let next = engine.send_message(request(&lowered)).await.unwrap();
+    let next = engine.send_message(message(&lowered, "supervised desktop")).await.unwrap();
     let req = approval(&bridge, &next, "computer_windows").await;
     engine
         .resolve_approval(&req.approval_id, Decision::Deny, None)
@@ -339,7 +347,175 @@ async fn full_access_applies_to_this_thread_until_lowered_without_adding_tools()
         finish(&bridge, &next).await.tool_calls[0].status,
         ToolCallStatus::Denied
     );
-    assert!(server.await.unwrap()[3].get("tools").is_none());
+    let requests = server.await.unwrap();
+    assert!(requests[3].get("tools").is_none());
+    let auto_tools = requests[4]["tools"].to_string();
+    assert!(auto_tools.contains("computer_windows"));
+    assert!(!auto_tools.contains("web_search") && !auto_tools.contains("list_files"));
+}
+
+#[tokio::test]
+async fn computer_use_auto_exposes_when_enabled_and_respects_approval_scope_and_mode() {
+    let (_tmp, engine, bridge) = mock_desktop();
+    let (target, server) = mock(vec![
+        response("OK"),
+        calls(&[("first", "computer_windows", json!({}))]),
+        response("declined"),
+        calls(&[("second", "computer_windows", json!({}))]),
+        response("observed"),
+        response("paused chat"),
+        response("plan chat"),
+        response("disabled chat"),
+        response("OK"),
+        response("no-tools model chat"),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+
+    // 1. Supervised turn without explicit tool_grants auto-exposes computer_* and prompts approval.
+    let turn = engine.send_message(message(&t, "打开飞书")).await.unwrap();
+    let req = approval(&bridge, &turn, "computer_windows").await;
+    assert_eq!(req.detail["category"], "computer");
+    assert_eq!(req.detail["target"], "Full desktop");
+    engine
+        .resolve_approval(&req.approval_id, Decision::Deny, None)
+        .unwrap();
+    let denied = finish(&bridge, &turn).await;
+    assert_eq!(denied.tool_calls.len(), 1);
+    assert_eq!(denied.tool_calls[0].status, ToolCallStatus::Denied);
+
+    // 2. Approving executes the automatically exposed desktop tool and returns observations.
+    let turn = engine
+        .send_message(message(&t, "打开和「徐仁和」的聊天界面"))
+        .await
+        .unwrap();
+    let req = approval(&bridge, &turn, "computer_windows").await;
+    engine
+        .resolve_approval(&req.approval_id, Decision::Allow, None)
+        .unwrap();
+    let allowed = finish(&bridge, &turn).await;
+    assert_eq!(allowed.tool_calls.len(), 1);
+    assert_eq!(allowed.tool_calls[0].status, ToolCallStatus::Completed);
+
+    // 3. Paused thread scope omits computer_* on plain messages without failing,
+    //    while explicit Grant::Computer still fails closed.
+    engine
+        .set_thread_computer_scope(&t.thread_id, ThreadComputerScope::Paused)
+        .unwrap();
+    assert!(engine
+        .send_message(grant(&t, Mode::Supervised, &[Grant::Computer]))
+        .await
+        .is_err());
+    let paused = engine.send_message(message(&t, "普通提问")).await.unwrap();
+    assert_eq!(finish(&bridge, &paused).await.status, TurnStatus::Completed);
+
+    // 4. Plan mode omits computer_* on plain messages without failing,
+    //    while explicit Grant::Computer still fails closed.
+    engine
+        .set_thread_computer_scope(&t.thread_id, ThreadComputerScope::FullDesktop)
+        .unwrap();
+    assert!(engine
+        .send_message(grant(&t, Mode::Plan, &[Grant::Computer]))
+        .await
+        .is_err());
+    let plan = engine
+        .send_message(SendMessageInput {
+            execution_mode: Some(Mode::Plan),
+            ..message(&t, "随便聊聊")
+        })
+        .await
+        .unwrap();
+    assert_eq!(finish(&bridge, &plan).await.status, TurnStatus::Completed);
+
+    // 5. Disabling global computer_use omits computer_* on plain messages without failing,
+    //    while explicit Grant::Computer still fails closed.
+    let mut settings = engine.store.get_settings().unwrap();
+    settings.computer_use.enabled = false;
+    engine.store.save_settings(&settings).unwrap();
+    assert!(engine
+        .send_message(grant(&t, Mode::Supervised, &[Grant::Computer]))
+        .await
+        .is_err());
+    let disabled = engine
+        .send_message(SendMessageInput {
+            execution_mode: Some(Mode::Supervised),
+            ..message(&t, "关闭后继续聊")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        finish(&bridge, &disabled).await.status,
+        TurnStatus::Completed
+    );
+
+    // 6. Re-enabling computer_use on a non-tool model omits computer_* without failing,
+    //    while explicit Grant::Computer still fails closed.
+    settings.computer_use.enabled = true;
+    engine.store.save_settings(&settings).unwrap();
+    let mut no_tools_provider = engine
+        .get_llm_config()
+        .unwrap()
+        .providers
+        .into_iter()
+        .find(|p| p.id == "deepseek")
+        .unwrap();
+    no_tools_provider.models[0].tools = false;
+    let ticket = engine
+        .test_llm_connection(
+            no_tools_provider.clone(),
+            Some(KEY.into()),
+            "deepseek-flash".into(),
+        )
+        .await
+        .unwrap();
+    let cfg = engine
+        .save_llm_provider(no_tools_provider, Some(KEY.into()), Some(ticket))
+        .await
+        .unwrap();
+    let no_tools_key = cfg
+        .providers
+        .iter()
+        .find(|p| p.id == "deepseek")
+        .map(|p| format!("[\"{}\",\"{}\",\"deepseek-flash\"]", p.id, p.version))
+        .unwrap();
+    assert!(engine
+        .send_message(SendMessageInput {
+            agent_id: Some("ollie".into()),
+            model_id: Some(Some(no_tools_key.clone())),
+            execution_mode: Some(Mode::Supervised),
+            tool_grants: vec![Grant::Computer],
+            ..message(&t, "显式电脑控制")
+        })
+        .await
+        .is_err());
+    let no_tools_turn = engine
+        .send_message(SendMessageInput {
+            model_id: Some(Some(no_tools_key)),
+            execution_mode: Some(Mode::Supervised),
+            ..message(&t, "纯文本模型")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        finish(&bridge, &no_tools_turn).await.status,
+        TurnStatus::Completed
+    );
+
+    let requests = server.await.unwrap();
+    let first_tools = requests[1]["tools"].to_string();
+    assert!(first_tools.contains("computer_windows"));
+    assert!(first_tools.contains("computer_click"));
+    assert!(!first_tools.contains("computer_batch"));
+    assert!(!first_tools.contains("web_search"));
+    assert!(!first_tools.contains("browser_tabs"));
+    assert!(!first_tools.contains("list_files"));
+    assert!(requests[4]["messages"].to_string().contains("windows"));
+    // requests[5]: paused, requests[6]: plan, requests[7]: disabled, requests[8]: probe, requests[9]: no-tools model
+    assert!(requests[5].get("tools").is_none());
+    assert!(requests[6].get("tools").is_none());
+    assert!(requests[7].get("tools").is_none());
+    assert!(requests.last().unwrap().get("tools").is_none());
 }
 
 #[tokio::test]

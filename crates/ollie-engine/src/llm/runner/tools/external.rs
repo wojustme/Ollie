@@ -121,20 +121,43 @@ impl External {
         engine: &Arc<OllieEngine>,
         thread: &str,
         grants: &[Grant],
+        auto_computer: bool,
         mode: Mode,
         model: &LlmModel,
-    ) -> OllieResult<Self> {
+    ) -> OllieResult<Option<Self>> {
         let unavailable = || {
             OllieError::PermissionDenied(
             "所选工具不可用，请检查模型、桌面工具开关和执行权限。 / Check the model, tool settings and execution mode.".into())
         };
-        if !model.tools
-            || grants.is_empty()
-            || (mode == Mode::Plan && grants.iter().any(|g| *g != Grant::Web))
+        if !grants.is_empty()
+            && (!model.tools || (mode == Mode::Plan && grants.iter().any(|g| *g != Grant::Web)))
         {
             return Err(unavailable());
         }
         let settings = engine.store.get_settings()?;
+        let explicit_computer = grants.contains(&Grant::Computer);
+        let computer = if explicit_computer {
+            if !settings.computer_use.enabled {
+                return Err(unavailable());
+            }
+            let scope = engine.get_thread_computer_scope(thread);
+            if scope == ThreadComputerScope::Paused {
+                return Err(unavailable());
+            }
+            Some((settings.computer_use.clone(), scope))
+        } else if auto_computer
+            && model.tools
+            && mode != Mode::Plan
+            && settings.computer_use.enabled
+        {
+            let scope = engine.get_thread_computer_scope(thread);
+            (scope != ThreadComputerScope::Paused).then(|| (settings.computer_use.clone(), scope))
+        } else {
+            None
+        };
+        if grants.is_empty() && computer.is_none() {
+            return Ok(None);
+        }
         let mut registry = ToolRegistry::new();
         let mut definitions = Vec::new();
         if grants.contains(&Grant::Parallel) {
@@ -170,21 +193,11 @@ impl External {
         } else {
             None
         };
-        let computer = if grants.contains(&Grant::Computer) {
-            if !settings.computer_use.enabled {
-                return Err(unavailable());
-            }
-            let scope = engine.get_thread_computer_scope(thread);
-            if scope == ThreadComputerScope::Paused {
-                return Err(unavailable());
-            }
+        if let Some((_, ref scope)) = computer {
             registry.register_suite(Box::new(
                 engine.computer.builtin_suite(thread, scope.clone()),
             ));
-            Some((settings.computer_use.clone(), scope))
-        } else {
-            None
-        };
+        }
         for spec in registry.list_specs() {
             // No unbounded script execution or batches behind a single confirmation.
             if matches!(
@@ -225,7 +238,7 @@ impl External {
         } else {
             Vec::new()
         };
-        Ok(Self {
+        Ok(Some(Self {
             engine: Arc::clone(engine),
             registry,
             definitions,
@@ -235,7 +248,7 @@ impl External {
             servers,
             mode,
             vision: model.vision,
-        })
+        }))
     }
 
     pub(crate) fn uses_computer(&self) -> bool {

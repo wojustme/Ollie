@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from "react";
 import { Compass, GripVertical, ListOrdered, Loader2, Paperclip, Pencil, Play, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { TOOL_LABELS, toolStateIssue, toolsAvailable } from "../ipc/ollieTools";
+import { computerAutoAvailable, TOOL_LABELS, toolStateIssue, toolsAvailable } from "../ipc/ollieTools";
 import { builtinInputIssue, builtinModelName, findBuiltinModel, isBuiltinAgent, PROJECT_EXECUTION_VERSION, PROJECT_READ_VERSION } from "../ipc/builtin";
 import { queueContextChanged, queueNeedsReview, storeActions, useStoreSelector, type MessageQueue, type QueueSettings } from "../ipc/store";
 import { formatEffortLabel, formatModeLabel, getAgentMeta } from "../utils/agents";
@@ -118,6 +118,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
   const agents = useStoreSelector((s) => s.customAgents);
   const config = useStoreSelector((s) => s.llmConfig);
   const appSettings = useStoreSelector((s) => s.settings);
+  const threadComputerScope = useStoreSelector((s) => s.threadComputerScopes[threadId]);
   const runningAgent = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.agentId);
   const runningModel = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.modelId);
   const runningMode = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.executionMode);
@@ -196,15 +197,23 @@ export const QueuedMessages = React.memo(function QueuedMessages({
             && !queueNeedsReview(settings, current) && !queueNeedsReview(running, settings);
           const agent = getAgentMeta(settings.agentId, agents).name;
           const builtin = isBuiltinAgent(settings.agentId, agents);
+          const itemTarget = builtin ? findBuiltinModel(config, settings.modelId) : undefined;
+          const explicitGrants = input.toolGrants ?? [];
+          const autoComputer = builtin && !!itemTarget?.model.tools && !explicitGrants.includes("computer") &&
+            computerAutoAvailable(appSettings, settings.executionMode, threadComputerScope);
+          const effectiveGrants = autoComputer ? [...explicitGrants, "computer" as const] : explicitGrants;
           const model = builtin ? builtinModelName(config, settings.modelId) : settings.modelId;
           const readLabel = input.projectReadVersion === PROJECT_READ_VERSION ? "ollieRead" : "ollieReadLegacy";
           const mode = !builtin ? formatModeLabel(settings.executionMode, t)
             : input.allowProjectRead && input.projectReadVersion === PROJECT_EXECUTION_VERSION
               ? `${t("ollieExecute")} · ${formatModeLabel(settings.executionMode, t)}`
               : input.allowProjectRead ? t(readLabel)
-                : files.length ? t("ollieFiles") : !input.toolGrants?.length && !input.ollieSkill && t("ollieTextOnly");
+                : files.length ? t("ollieFiles") : !effectiveGrants.length && !input.ollieSkill && t("ollieTextOnly");
+          const grantSummary = builtin && effectiveGrants.length
+            ? effectiveGrants.map(g => t(TOOL_LABELS[g])).join(" + ") : "";
+          const visibleMode = mode || grantSummary;
           const details = [agent, model || t("modelDefault"), mode,
-            builtin && input.toolGrants?.map(g => t(TOOL_LABELS[g])).join(" + "),
+            grantSummary,
             builtin && input.ollieSkill?.name,
             builtin && input.reasoningEffort && formatEffortLabel(input.reasoningEffort, t),
             input.autoReview && t("reviewOnce")].filter(Boolean).join(" · ");
@@ -224,7 +233,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
               <bdi title={uncertain ? t("queueUncertain") : preview}>{uncertain && "⚠ "}{preview}</bdi>
               <span className="compose-queue-config" title={details} aria-label={details}>
                 <span>{agent}{model && " · " + model}</span>
-                <span>{mode}{builtin && input.ollieSkill && (mode ? " · " : "") + input.ollieSkill.name}{input.autoReview && " · " + t("reviewOnce")}</span>
+                <span>{visibleMode}{builtin && input.ollieSkill && (visibleMode ? " · " : "") + input.ollieSkill.name}{input.autoReview && " · " + t("reviewOnce")}</span>
               </span>
               {files.length > 0 && (
                 <span className="compose-queue-files" title={names}>

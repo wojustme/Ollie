@@ -257,6 +257,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const computerSelected = selectedTools.includes("computer") || queue?.items.some(item => item.input.toolGrants?.includes("computer"));
   useEffect(() => { if (!validExternal) setExternal(null); }, [validExternal]);
   const toggleTool = (group: OllieToolGrant) => {
+    if (group === "computer" && !selectedTools.includes(group)) return;
     if (!canUseTools || toolDisabledReason(group, settings, mode)) return;
     setExternal({ scope: readScope, groups: selectedTools.includes(group)
       ? selectedTools.filter(g => g !== group) : [...selectedTools, group] });
@@ -1056,7 +1057,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               <Paperclip size={15} />
               {queueEdit && <span>{attachmentLabel}</span>}
             </button>
-            {toolsSupported && <OllieToolPicker {...toolOptions} settings={settings} mode={mode} />}
+            {toolsSupported && <OllieToolPicker {...toolOptions} settings={settings} mode={mode} computerScope={currentScope} />}
             {composingBuiltin && <OllieSkillPicker projectId={thread.projectId} selected={ollieSkill}
               disabled={!canPickSkill || !!pending || forking}
               pick={skill => setPickedSkill(skill ? { scope: readScope, skill } : null)} />}
@@ -1135,7 +1136,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           </div>
 
           <div className="composer-actions">
-            {settings.computerUse?.enabled && !ssh && ((!builtin && !queueEdit) || controlsComputer || computerSelected) && (
+            {settings.computerUse?.enabled && !ssh && ((!queueEdit && (!builtin || toolsSupported)) || controlsComputer || computerSelected) && (
               <ComputerScopePill threadId={thread.threadId} />
             )}
             {!queueEdit && (

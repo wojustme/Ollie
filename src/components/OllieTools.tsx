@@ -1,9 +1,9 @@
 import { Check, ChevronDown, Globe2, GitFork, Monitor, PanelsTopLeft, Plug, Settings2, Wrench, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { enabledMcpServices, toolDisabledReason, TOOL_GROUPS, TOOL_LABELS } from "../ipc/ollieTools";
+import { computerAutoAvailable, enabledMcpServices, toolDisabledReason, TOOL_GROUPS, TOOL_LABELS } from "../ipc/ollieTools";
 import { searchProviders } from "../ipc/llm";
 import { storeActions, useStoreSelector } from "../ipc/store";
-import type { AgentExecutionMode, AppSettings, OllieToolGrant } from "../ipc/types";
+import type { AgentExecutionMode, AppSettings, OllieToolGrant, ThreadComputerScope } from "../ipc/types";
 import { ComposerPopover } from "./ComposerPopover";
 
 const icons = { web: Globe2, browser: PanelsTopLeft, computer: Monitor, mcp: Plug, parallel: GitFork };
@@ -17,9 +17,10 @@ interface Options {
   toggle: (group: OllieToolGrant) => void;
 }
 
-export function OllieToolPicker({ selected, disabled, toggle, mode, settings }: Options & {
+export function OllieToolPicker({ selected, disabled, toggle, mode, settings, computerScope }: Options & {
   settings: AppSettings;
   mode: AgentExecutionMode;
+  computerScope?: ThreadComputerScope;
 }) {
   const { t, locale } = useI18n();
   const fallback = useStoreSelector(s => s.llmConfig.searchFallback?.provider);
@@ -42,6 +43,27 @@ export function OllieToolPicker({ selected, disabled, toggle, mode, settings }: 
           <p>{t("ollieToolOnce")}</p>
           {TOOL_GROUPS.map(group => {
             const Icon = icons[group];
+            if (group === "computer") {
+              const unavailable = toolDisabledReason(group, settings, mode) ||
+                (computerScope?.mode === "paused" ? "ollieComputerAutoPaused" : null);
+              const autoActive = !unavailable && computerAutoAvailable(settings, mode, computerScope);
+              const detail = unavailable ? t(unavailable) : t("ollieComputerAutoHint");
+              return (
+                <div key={group}
+                  className={`ollie-tools-option ollie-tools-status${autoActive ? " is-auto" : " is-unavailable"}`}
+                  aria-disabled={!autoActive}>
+                  <Icon size={16} />
+                  <span>
+                    <strong className="ollie-tools-title-row">
+                      {t(TOOL_LABELS[group])}
+                      {autoActive && <em className="ollie-tools-auto-badge">{t("ollieAuto")}</em>}
+                    </strong>
+                    <small title={detail}>{detail}</small>
+                  </span>
+                  <i aria-hidden="true">{autoActive && <Check size={12} strokeWidth={3} />}</i>
+                </div>
+              );
+            }
             const unavailable = toolDisabledReason(group, settings, mode);
             const active = selected.includes(group);
             const detail = unavailable ? t(unavailable) : group === "mcp"

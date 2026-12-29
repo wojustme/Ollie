@@ -1,7 +1,7 @@
 import type { RecoveryPreview, RecoveryStamp, RecoveryTarget, Rescue } from "./recovery";
 import manifest from "../../package.json" with { type: "json" };
 import { approvalChoices } from "./approvals.ts";
-import { enabledMcpServices, toolStateIssue, toolsAvailable } from "./ollieTools.ts";
+import { computerAutoAvailable, enabledMcpServices, toolStateIssue, toolsAvailable } from "./ollieTools.ts";
 import { documentMime } from "./attachmentBatch.ts";
 import { previewRevision, STEER_BYTES } from "./ollieSteering.ts";
 import { builtinDefault, builtinDefaultEffort, builtinInputIssue, executionGrantMatches, findBuiltinModel,
@@ -94,8 +94,15 @@ const previewHealthPatch = '@@ -0,0 +1,4 @@\n+test("GET /health", async () => {\
 
 // Exercise the same tool approval card without contacting any website,
 // browser, application, MCP server or model provider.
-function previewTool(input: SendMessageInput) {
-  const group = input.toolGrants?.[0];
+function previewTool(
+  input: SendMessageInput,
+  mode: TurnRecord["executionMode"],
+  scope: ThreadComputerScope | undefined,
+  modelTools: boolean,
+) {
+  const autoComputer = modelTools && computerAutoAvailable(db.settings, mode, scope) &&
+    /\b(desktop|window|app|screen|screenshot|click|open)\b|桌面|窗口|应用|屏幕|截图|截屏|点击|打开/i.test(input.prompt);
+  const group = input.toolGrants?.[0] ?? (autoComputer ? "computer" : undefined);
   if (!group) return null;
   const url = input.prompt.match(/https?:\/\/[^\s，。]+/i)?.[0];
   const server = enabledMcpServices(db.settings)[0]?.id;
@@ -2050,6 +2057,7 @@ export const previewBackend = {
     const builtin = isBuiltinAgent(agentId, db.customAgents);
     const project = db.projects.find(p => p.projectId === thread.projectId);
     const execute = builtin && input.projectReadVersion === PROJECT_EXECUTION_VERSION;
+    let builtinModelTools = false;
     if (!builtin && (input.toolGrants?.length || input.ollieSkill)) throw new Error("Expected an Ollie message.");
     if (builtin) {
       if (input.ollieSkill) {
@@ -2064,6 +2072,7 @@ export const previewBackend = {
       const modelId = input.modelId ?? selected ?? builtinDefault(config, project);
       const target = findBuiltinModel(config, modelId);
       if (!target) throw new Error("Select an available model before sending.");
+      builtinModelTools = target.model.tools;
       const reasoningEffort = input.reasoningEffort !== undefined ? input.reasoningEffort :
         selected === modelId ? thread.reasoningEffort : !input.modelId ? builtinDefaultEffort(config, project) : null;
       if (project?.ssh || input.inferenceSpeed || input.autoReview ||
@@ -2167,7 +2176,9 @@ export const previewBackend = {
       previewPlan(turn, db.settings.locale === "zh-CN"
         ? ["整理需求", "逐项分析", "汇总结果"] : ["Identify goals", "Review each item", "Summarize results"]);
     }
-    const external = builtin ? previewTool(input) : null;
+    const external = builtin
+      ? previewTool(input, turn.executionMode, db.threadComputerScopes[thread.threadId], builtinModelTools)
+      : null;
     const simulatedGate = (!!external || execute) && turn.executionMode !== "auto";
     if (simulatedGate || (remote && turn.executionMode === "supervised")) {
       const command = !external && simulatedGate && turn.executionMode === "accept_edits";

@@ -221,10 +221,26 @@
   border: 1px solid var(--border-default);
   border-radius: 5px;
 }
-.ollie-tools-option:disabled { opacity: .65; }
-.ollie-tools-option[aria-pressed="true"] { background: var(--accent-soft); }
-.ollie-tools-option[aria-pressed="true"] :is(strong, svg) { color: var(--accent); }
-.ollie-tools-option[aria-pressed="true"] i { border-color: var(--accent); }
+.ollie-tools-option:disabled, .ollie-tools-status.is-unavailable { opacity: .65; }
+.ollie-tools-option[aria-pressed="true"], .ollie-tools-status.is-auto { background: var(--accent-soft); }
+.ollie-tools-option[aria-pressed="true"] :is(strong, svg), .ollie-tools-status.is-auto :is(strong, svg) { color: var(--accent); }
+.ollie-tools-option[aria-pressed="true"] i, .ollie-tools-status.is-auto i { border-color: var(--accent); }
+.ollie-tools-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ollie-tools-auto-badge {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 550;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  background: var(--bg-surface);
+}
 .ollie-tools-settings { margin-top: 3px; color: var(--accent); padding: 7px 10px; }
 .composer-box .reedit-banner {
   align-items: center;

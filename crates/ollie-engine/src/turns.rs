@@ -300,15 +300,15 @@ impl OllieEngine {
                 target.extended_read =
                     input.allow_project_read && (input.project_read_version == Some(2) || actions);
                 target.allow_actions = actions && execution_mode != AgentExecutionMode::Plan;
-                if !input.tool_grants.is_empty() {
-                    target.external = Some(Box::new(llm::runner::External::prepare(
-                        self,
-                        &thread.thread_id,
-                        &input.tool_grants,
-                        execution_mode,
-                        &target.model,
-                    )?));
-                }
+                target.external = llm::runner::External::prepare(
+                    self,
+                    &thread.thread_id,
+                    &input.tool_grants,
+                    target.can_plan(),
+                    execution_mode,
+                    &target.model,
+                )?
+                .map(Box::new);
                 target.plan_for(&input.prompt);
                 // Prepare exactly the body we will send. A deterministic input
                 // failure must not create a workspace, replace history, or

@@ -16,6 +16,14 @@ export function enabledMcpServices(settings: AppSettings) {
   return [...servers.values()];
 }
 
+export function computerAutoAvailable(
+  settings: AppSettings,
+  mode: AgentExecutionMode,
+  scope?: ThreadComputerScope,
+) {
+  return !!settings.computerUse?.enabled && mode !== "plan" && scope?.mode !== "paused";
+}
+
 export function toolDisabledReason(group: OllieToolGrant, settings: AppSettings, mode: AgentExecutionMode) {
   if (mode === "plan" && group !== "web") return "ollieToolPlan";
   if (group === "browser" && settings.browserUse?.enabled === false) return "ollieBrowserOff";
