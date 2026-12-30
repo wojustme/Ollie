@@ -1,6 +1,6 @@
 //! System OpenSSH transport. Only the preflight, installer and helper entrypoint
 //! run through the remote shell. Project fields travel over the helper protocol.
-use ollie_core::{OllieError, OllieResult, SshProbe, SshTarget};
+use ollie_core::{OllieError, OllieResult, RemoteAgentSync, SshProbe, SshTarget};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
@@ -19,9 +19,35 @@ use tokio::{
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const PROTOCOL_VERSION: u32 = ollie_remote::PROTOCOL_VERSION;
 const EXPECTED: &str = "OLLIE_SSH_EXPECTED_IDENTITY";
 const RECEIPT: &str = "OLLIE_SSH_RECEIPT";
 const CONFIRM: &str = "OLLIE_SSH_CONFIRM_FINGERPRINT";
+
+/// Target architecture slots for remote Linux agent binaries.
+/// v1 packages Linux x86_64 while keeping arch lookup extensible for future ARM64 builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum RemoteArch {
+    LinuxX86_64,
+    LinuxAarch64,
+}
+
+impl RemoteArch {
+    const fn uname_m(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "x86_64",
+            Self::LinuxAarch64 => "aarch64",
+        }
+    }
+
+    const fn elf_machine(self) -> [u8; 2] {
+        match self {
+            Self::LinuxX86_64 => [62, 0],   // EM_X86_64
+            Self::LinuxAarch64 => [183, 0], // EM_AARCH64
+        }
+    }
+}
 
 fn config_err(msg: &str) -> OllieError {
     OllieError::Config(msg.to_owned())
@@ -346,58 +372,69 @@ fn ssh_with_forward(
 }
 
 struct Helper {
+    arch: RemoteArch,
     bytes: Cow<'static, [u8]>,
     hash: String,
 }
 
 #[cfg(not(ollie_bundled_helper))]
-fn local_artifact() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("OLLIE_LINUX_HELPER") {
+fn local_artifact(arch: RemoteArch) -> Option<PathBuf> {
+    if arch != RemoteArch::LinuxX86_64 {
+        return None;
+    }
+    if let Some(path) = env::var_os("OLLIE_LINUX_X64_AGENT")
+        .or_else(|| env::var_os("OLLIE_LINUX_HELPER"))
+    {
         return Some(PathBuf::from(path));
     }
     // In a development checkout, use only the build output of this crate's
     // own workspace. Never look for an executable in the selected project.
     #[cfg(all(debug_assertions, not(test)))]
     {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()?
-            .parent()?
-            .join("target/x86_64-unknown-linux-musl/release/ollie-remote");
-        if path.is_file() {
-            return Some(path);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+        for name in ["ollie-agent", "ollie-remote"] {
+            let path = root
+                .join("target/x86_64-unknown-linux-musl/release")
+                .join(name);
+            if path.is_file() {
+                return Some(path);
+            }
         }
     }
     None
 }
 
-fn local_helper() -> OllieResult<Option<&'static Helper>> {
+fn local_helper(arch: RemoteArch) -> OllieResult<Option<&'static Helper>> {
+    if arch != RemoteArch::LinuxX86_64 {
+        return Ok(None);
+    }
     static BINARY: OnceLock<Helper> = OnceLock::new();
     if let Some(v) = BINARY.get() {
         return Ok(Some(v));
     }
     #[cfg(ollie_bundled_helper)]
     let bytes: Cow<'static, [u8]> =
-        Cow::Borrowed(include_bytes!(env!("OLLIE_BUNDLE_LINUX_HELPER")));
+        Cow::Borrowed(include_bytes!(env!("OLLIE_BUNDLED_LINUX_X64_AGENT_PATH")));
     #[cfg(not(ollie_bundled_helper))]
     let bytes: Cow<'static, [u8]> = {
-        let Some(path) = local_artifact() else {
+        let Some(path) = local_artifact(arch) else {
             return Ok(None);
         };
         if !path.is_absolute() || !path.is_file() || fs::metadata(&path)?.len() > 128 * 1024 * 1024
         {
             return Err(config_err(
-                "OLLIE_LINUX_HELPER must be an absolute path to the Linux x64 executable",
+                "OLLIE_LINUX_X64_AGENT / OLLIE_LINUX_HELPER must be an absolute path to the Linux x64 executable",
             ));
         }
         Cow::Owned(fs::read(path)?)
     };
-    if !bytes.starts_with(b"\x7fELF\x02\x01") || bytes.get(18..20) != Some(&[62, 0]) {
+    if !bytes.starts_with(b"\x7fELF\x02\x01") || bytes.get(18..20) != Some(&arch.elf_machine()) {
         return Err(config_err(
-            "Invalid Ollie helper. Expected a Linux x86_64 ELF executable",
+            "Invalid Ollie remote agent. Expected a Linux x86_64 ELF executable",
         ));
     }
     let hash = hex::encode(Sha256::digest(&bytes));
-    Ok(Some(BINARY.get_or_init(|| Helper { bytes, hash })))
+    Ok(Some(BINARY.get_or_init(|| Helper { arch, bytes, hash })))
 }
 
 enum Operation {
@@ -406,39 +443,192 @@ enum Operation {
     Start,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProbeReply {
+    Ready,
+    InstallRequired {
+        reason: String,
+        remote_version: Option<String>,
+    },
+}
+
+fn valid_semver_label(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+fn parse_probe_reply(stdout: &[u8]) -> Option<ProbeReply> {
+    let text = std::str::from_utf8(stdout).ok()?.trim();
+    if text == "ready" {
+        return Some(ProbeReply::Ready);
+    }
+    if text == "install_required" {
+        return Some(ProbeReply::InstallRequired {
+            reason: "missing".into(),
+            remote_version: None,
+        });
+    }
+    let rest = text.strip_prefix("install_required:")?;
+    let (reason, version) = match rest.split_once(':') {
+        Some((r, v)) if valid_semver_label(v) => (r, Some(v.to_owned())),
+        Some((r, _)) => (r, None),
+        None => (rest, None),
+    };
+    if !matches!(reason, "missing" | "version_mismatch" | "checksum_mismatch") {
+        return None;
+    }
+    Some(ProbeReply::InstallRequired {
+        reason: reason.to_owned(),
+        remote_version: version,
+    })
+}
+
 // No hostname, path, project, user or key input is interpolated here. The version
-// comes from Cargo, the digest from the trusted local artifact.
-fn remote_command(op: Operation, hash: Option<&str>) -> String {
-    let check = hash
-        .map(|h| format!(r#"test "$(sha256sum "$bin" | cut -d " " -f 1)" = "{h}""#))
+// and protocol come from Cargo, the digest from the trusted local artifact.
+// IMPORTANT: Never embed literal single quotes inside `{body}` because the outer
+// shell command is wrapped in `exec sh -c '...'`.
+fn remote_command(op: Operation, arch: RemoteArch, hash: Option<&str>) -> String {
+    let uname_m = arch.uname_m();
+    let check_hash = hash
+        .map(|h| format!(r#"test "$(sha256sum "$agent" | cut -d " " -f 1)" = "{h}""#))
         .unwrap_or_else(|| "true".into());
+    let ver_helpers = format!(
+        r#"extract_ver() {{
+  printf "%s" "$1" | sed -n "s/.*\"version\":\"\([^\"]*\)\".*/\1/p"
+}}
+ver_ok() {{
+  out=$("$1" --version --json 2>/dev/null) || return 1
+  case "$out" in
+    *"\"version\":\"{VERSION}\""*"\"protocolVersion\":{PROTOCOL_VERSION}"*|*"\"protocolVersion\":{PROTOCOL_VERSION}"*"\"version\":\"{VERSION}\""*) return 0 ;;
+    *) return 1 ;;
+  esac
+}}
+ver_ge() {{
+  a_core=${{1%%-*}}; b_core=${{2%%-*}}
+  a1=${{a_core%%.*}}; rest=${{a_core#*.}}; a2=${{rest%%.*}}; a3=${{rest#*.}}
+  b1=${{b_core%%.*}}; rest=${{b_core#*.}}; b2=${{rest%%.*}}; b3=${{rest#*.}}
+  case "$a1$a2$a3$b1$b2$b3" in *[!0-9]*) return 0 ;; esac
+  if [ "$a1" -ne "$b1" ]; then [ "$a1" -gt "$b1" ]; return; fi
+  if [ "$a2" -ne "$b2" ]; then [ "$a2" -gt "$b2" ]; return; fi
+  [ "$a3" -ge "$b3" ]
+}}"#
+    );
     let body = match op {
         Operation::Probe => format!(
-            r#"if test -x "$bin" && {check}; then echo ready; else echo install_required; fi"#
+            r#"{ver_helpers}
+if test -x "$agent" && test -x "$helper" && {check_hash} && ver_ok "$agent"; then
+  echo ready
+elif test -e "$agent" || test -e "$helper"; then
+  cur=""
+  if test -x "$agent"; then
+    cur=$(extract_ver "$("$agent" --version --json 2>/dev/null || true)")
+  fi
+  if [ -n "$cur" ] && [ "$cur" != "{VERSION}" ]; then
+    echo "install_required:version_mismatch:$cur"
+  else
+    echo "install_required:checksum_mismatch:{VERSION}"
+  fi
+else
+  cur=""
+  if test -x "$bin_link"; then
+    cur=$(extract_ver "$("$bin_link" --version --json 2>/dev/null || true)")
+  fi
+  if [ -z "$cur" ] && [ -d "$base" ]; then
+    for d in $(ls -1dt "$base"/[0-9]* 2>/dev/null || true); do
+      if [ -d "$d" ]; then
+        cur=$(basename "$d")
+        break
+      fi
+    done
+  fi
+  if [ -n "$cur" ] && [ "$cur" != "{VERSION}" ]; then
+    echo "install_required:version_mismatch:$cur"
+  else
+    echo "install_required:missing"
+  fi
+fi"#
         ),
-        Operation::Install => format!(
-            r#"
+        Operation::Install => {
+            let digest = hash.expect("installer always has a checksum");
+            format!(
+                r#"{ver_helpers}
 umask 077
-mkdir -p "$dir"
+mkdir -p "$dir" "$bin_dir"
 tmp=$(mktemp "$dir/.install.XXXXXXXX")
-trap "rm -f -- \"\$tmp\"" EXIT
+tmp_link=""
+trap "rm -f -- \"\$tmp\" \"\$tmp_link\"" EXIT
 cat > "$tmp"
-test "$(sha256sum "$tmp" | cut -d " " -f 1)" = "{}" || exit 43
+test "$(sha256sum "$tmp" | cut -d " " -f 1)" = "{digest}" || exit 43
 chmod 700 "$tmp"
-mv -fT "$tmp" "$bin"
-echo ready"#,
-            hash.expect("installer always has a checksum")
-        ),
+ver_ok "$tmp" || exit 44
+mv -fT "$tmp" "$agent" 2>/dev/null || (test ! -d "$agent" && mv -f "$tmp" "$agent")
+ln -f "$agent" "$helper"
+printf "{{\"version\":\"{VERSION}\",\"protocolVersion\":{PROTOCOL_VERSION},\"arch\":\"{uname_m}\",\"sha256\":\"{digest}\"}}\n" > "$dir/manifest.json"
+chmod 600 "$dir/manifest.json"
+update_link=1
+if [ -L "$bin_link" ] || [ -e "$bin_link" ]; then
+  cur_ver=""
+  if test -x "$bin_link"; then
+    cur_ver=$(extract_ver "$("$bin_link" --version --json 2>/dev/null || true)")
+  fi
+  if [ -n "$cur_ver" ] && [ "$cur_ver" != "{VERSION}" ]; then
+    if ! ver_ge "{VERSION}" "$cur_ver"; then
+      update_link=0
+    fi
+  fi
+fi
+if [ "$update_link" = 1 ]; then
+  tmp_link=$(mktemp "$bin_dir/.ollie-agent.link.XXXXXXXX")
+  rm -f -- "$tmp_link"
+  ln -s "../remote/{VERSION}/ollie-agent" "$tmp_link"
+  mv -fT "$tmp_link" "$bin_link" 2>/dev/null || (test ! -d "$bin_link" && mv -f "$tmp_link" "$bin_link")
+  tmp_link=""
+fi
+kept=0
+for old in $(ls -1dt "$base"/[0-9]* 2>/dev/null || true); do
+  [ -d "$old" ] || continue
+  name=$(basename "$old")
+  [ "$name" = "{VERSION}" ] && continue
+  kept=$((kept + 1))
+  if [ "$kept" -le 2 ]; then
+    continue
+  fi
+  busy=0
+  for exe in /proc/[0-9]*/exe; do
+    [ -L "$exe" ] || continue
+    target=$(readlink "$exe" 2>/dev/null || true)
+    case "$target" in
+      "$old"/*) busy=1; break ;;
+    esac
+  done
+  if [ "$busy" = 0 ]; then
+    rm -rf -- "$old" 2>/dev/null || true
+  fi
+done
+echo ready"#
+            )
+        }
         Operation::Start => format!(
-            r#"{check} || exit 43
-exec "$bin" stdio"#
+            r#"{ver_helpers}
+test -x "$agent" || exit 43
+{check_hash} || exit 43
+ver_ok "$agent" || exit 44
+exec "$agent" remote-stdio"#
         ),
     };
+    debug_assert!(!body.contains('\''), "remote_command body must not contain single quotes");
     format!(
         r#"exec sh -c 'set -eu
-test "$(uname -s)" = Linux && test "$(uname -m)" = x86_64 || exit 42
-dir="$HOME/.ollie/remote/{VERSION}"
-bin="$dir/ollie-remote"
+test "$(uname -s)" = Linux && test "$(uname -m)" = {uname_m} || exit 42
+base="$HOME/.ollie/remote"
+dir="$base/{VERSION}"
+agent="$dir/ollie-agent"
+helper="$dir/ollie-remote"
+bin_dir="$HOME/.ollie/bin"
+bin_link="$bin_dir/ollie-agent"
 {body}'"#
     )
 }
@@ -503,7 +693,8 @@ fn failure(output: &Output) -> OllieError {
     // Never copy banners, command lines or arbitrary remote stderr into the UI.
     let message = match output.status.code() {
         Some(42) => "The remote host must run Linux x86_64.",
-        Some(43) => "Remote helper checksum mismatch. Reinstall the matching helper.",
+        Some(43) => "Remote ollie-agent checksum or version mismatch. Reconnect to sync the matching version.",
+        Some(44) => "Remote ollie-agent failed self-check. Verify that the remote home directory allows executing binaries (not mounted noexec) and matches the desktop version.",
         _ if log.contains("identification has changed") || log.contains("revoked host key") => {
             "SSH host key changed or revoked. Check with the server administrator before updating known_hosts."
         }
@@ -538,10 +729,12 @@ pub async fn probe(
         ));
     }
     let receipt = tempfile::NamedTempFile::new()?;
-    let helper = local_helper()?;
+    let arch = RemoteArch::LinuxX86_64;
+    let helper = local_helper(arch)?;
     let mut cmd = ssh_command(target, expected_identity, fingerprint, Some(receipt.path()))?;
     cmd.arg(remote_command(
         Operation::Probe,
+        arch,
         helper.map(|h| h.hash.as_str()),
     ));
     let out = exchange(cmd, None).await?;
@@ -567,6 +760,8 @@ pub async fn probe(
         message: String::new(),
         fingerprint: None,
         home: None,
+        ollie_agent_version: None,
+        agent_sync: None,
     };
     if !out.status.success() {
         let log = String::from_utf8_lossy(&out.stderr);
@@ -584,29 +779,69 @@ pub async fn probe(
         }
         return Err(failure(&out));
     }
-    match out.stdout.trim_ascii() {
-        b"ready" => return Ok(probe),
-        b"install_required" => {}
-        _ => {
+    let (reason, remote_version) = match parse_probe_reply(&out.stdout) {
+        Some(ProbeReply::Ready) => {
+            probe.ollie_agent_version = Some(VERSION.into());
+            probe.agent_sync = Some(RemoteAgentSync {
+                reason: "up_to_date".into(),
+                remote_version: Some(VERSION.into()),
+                desktop_version: VERSION.into(),
+                auto_updated: false,
+            });
+            return Ok(probe);
+        }
+        Some(ProbeReply::InstallRequired {
+            reason,
+            remote_version,
+        }) => (reason, remote_version),
+        None => {
             return Err(config_err(
                 "Unexpected SSH output. Disable shell banners for non-interactive commands.",
             ))
         }
-    }
-    if !install {
+    };
+    // Trusted reconnects for existing bound projects auto-sync ollie-agent when a
+    // matching local artifact is available. First-time connections still confirm.
+    let auto_sync = !install && expected_identity.is_some() && fingerprint.is_none() && helper.is_some();
+    if !install && !auto_sync {
         probe.state = "install_required".into();
-        probe.message = format!("Install ollie-remote in ~/.ollie/remote/{VERSION}/");
+        probe.message = match (reason.as_str(), remote_version.as_deref()) {
+            ("version_mismatch", Some(old)) => format!(
+                "Remote ollie-agent is v{old}; install v{VERSION} in ~/.ollie/remote/{VERSION}/"
+            ),
+            ("checksum_mismatch", _) => format!(
+                "Remote ollie-agent v{VERSION} does not match this desktop build; reinstall in ~/.ollie/remote/{VERSION}/"
+            ),
+            _ => format!("Install ollie-agent v{VERSION} in ~/.ollie/remote/{VERSION}/"),
+        };
+        probe.agent_sync = Some(RemoteAgentSync {
+            reason,
+            remote_version,
+            desktop_version: VERSION.into(),
+            auto_updated: false,
+        });
         return Ok(probe);
     }
     let helper = helper.ok_or_else(|| {
-        config_err("No bundled Linux helper. Set OLLIE_LINUX_HELPER to the absolute path of the Linux x64 ollie-remote executable before starting Ollie.")
+        config_err("No bundled Linux ollie-agent. Set OLLIE_LINUX_X64_AGENT (or OLLIE_LINUX_HELPER) to the absolute path of the Linux x64 ollie-agent executable before starting Ollie.")
     })?;
     let mut install_cmd = ssh_command(target, Some(id), None, None)?;
-    install_cmd.arg(remote_command(Operation::Install, Some(&helper.hash)));
+    install_cmd.arg(remote_command(
+        Operation::Install,
+        helper.arch,
+        Some(&helper.hash),
+    ));
     let out = exchange(install_cmd, Some(&helper.bytes)).await?;
     if !out.status.success() || out.stdout.trim_ascii() != b"ready" {
         return Err(failure(&out));
     }
+    probe.ollie_agent_version = Some(VERSION.into());
+    probe.agent_sync = Some(RemoteAgentSync {
+        reason,
+        remote_version,
+        desktop_version: VERSION.into(),
+        auto_updated: auto_sync,
+    });
     Ok(probe)
 }
 
@@ -648,7 +883,12 @@ pub(super) async fn spawn_forwarded(
     local: u16,
 ) -> OllieResult<(Child, u16)> {
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let command = remote_command(Operation::Start, local_helper()?.map(|h| h.hash.as_str()));
+    let arch = RemoteArch::LinuxX86_64;
+    let command = remote_command(
+        Operation::Start,
+        arch,
+        local_helper(arch)?.map(|h| h.hash.as_str()),
+    );
     let build = |inspect| {
         let mut cmd = ssh_with_forward(target, Some(identity), None, None, Some((local, inspect)))?;
         cmd.arg(&command);
@@ -690,10 +930,12 @@ pub(super) async fn spawn_forwarded(
 }
 
 pub async fn spawn(target: &SshTarget, identity: &str) -> OllieResult<Child> {
+    let arch = RemoteArch::LinuxX86_64;
     let mut cmd = ssh_command(target, Some(identity), None, None)?;
     cmd.arg(remote_command(
         Operation::Start,
-        local_helper()?.map(|h| h.hash.as_str()),
+        arch,
+        local_helper(arch)?.map(|h| h.hash.as_str()),
     ));
     launch(&mut cmd)
 }
@@ -849,31 +1091,168 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn parses_probe_replies_for_missing_version_and_checksum_states() {
+        assert_eq!(parse_probe_reply(b"ready\n"), Some(ProbeReply::Ready));
+        assert_eq!(
+            parse_probe_reply(b"install_required:missing\n"),
+            Some(ProbeReply::InstallRequired {
+                reason: "missing".into(),
+                remote_version: None,
+            })
+        );
+        assert_eq!(
+            parse_probe_reply(b"install_required:version_mismatch:1.6.0\n"),
+            Some(ProbeReply::InstallRequired {
+                reason: "version_mismatch".into(),
+                remote_version: Some("1.6.0".into()),
+            })
+        );
+        assert_eq!(
+            parse_probe_reply(b"install_required:checksum_mismatch:1.7.0\n"),
+            Some(ProbeReply::InstallRequired {
+                reason: "checksum_mismatch".into(),
+                remote_version: Some("1.7.0".into()),
+            })
+        );
+        assert_eq!(parse_probe_reply(b"welcome banner\nready\n"), None);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn never_replace_a_valid_helper_after_an_incomplete_upload() {
+    async fn remote_script_handles_install_version_check_forward_symlink_and_gc() {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let content = b"#!/bin/sh\necho ok";
-        let digest = hex::encode(Sha256::digest(content));
-        let upload = || {
+        let shims = tmp.path().join("shims");
+        fs::create_dir_all(&shims).unwrap();
+        // Stub uname (Linux x86_64) and sha256sum (delegating to shasum -a 256 on macOS).
+        let write_shim = |name: &str, body: &str| {
+            let path = shims.join(name);
+            fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        write_shim(
+            "uname",
+            r#"case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; *) exit 1 ;; esac"#,
+        );
+        write_shim(
+            "sha256sum",
+            r#"if command -v /usr/bin/sha256sum >/dev/null 2>&1; then exec /usr/bin/sha256sum "$@"; else exec shasum -a 256 "$@"; fi"#,
+        );
+        let path_env = format!(
+            "{}:/usr/bin:/bin",
+            shims.display()
+        );
+        let run_sh = |op: Operation, hash: Option<&str>, payload: Option<&[u8]>| {
             let mut cmd = Command::new("/bin/sh");
-            cmd.env("HOME", tmp.path())
+            cmd.env_clear()
+                .env("HOME", tmp.path())
+                .env("PATH", &path_env)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .arg("-c")
-                .arg(remote_command(Operation::Install, Some(&digest)));
-            cmd
+                .arg(remote_command(op, RemoteArch::LinuxX86_64, hash));
+            let data = payload.map(|b| b.to_vec());
+            async move { exchange(cmd, data.as_deref()).await.unwrap() }
         };
-        assert!(exchange(upload(), Some(content))
-            .await
-            .unwrap()
-            .status
-            .success());
-        let bad = exchange(upload(), Some(&content[..3])).await.unwrap();
-        assert_eq!(bad.status.code(), Some(43));
-        let dir = tmp.path().join(".ollie/remote").join(VERSION);
-        assert_eq!(fs::read(dir.join("ollie-remote")).unwrap(), content);
-        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+
+        let valid_agent = format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then printf '{{\"name\":\"ollie-agent\",\"version\":\"{VERSION}\",\"protocolVersion\":{PROTOCOL_VERSION}}}\\n'; exit 0; fi\necho started\n"
+        );
+        let valid_bytes = valid_agent.as_bytes();
+        let digest = hex::encode(Sha256::digest(valid_bytes));
+
+        // 1. Fresh host -> install_required:missing
+        let out = run_sh(Operation::Probe, Some(&digest), None).await;
+        assert!(out.status.success(), "{:?}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            parse_probe_reply(&out.stdout),
+            Some(ProbeReply::InstallRequired {
+                reason: "missing".into(),
+                remote_version: None,
+            })
+        );
+
+        // 2. Seed 4 older versions so GC keeps newest 2 + current (3 total)
+        let remote_base = tmp.path().join(".ollie/remote");
+        for (idx, old_ver) in ["1.1.0", "1.2.0", "1.3.0", "1.4.0"].iter().enumerate() {
+            let d = remote_base.join(old_ver);
+            fs::create_dir_all(&d).unwrap();
+            let p = d.join("ollie-agent");
+            fs::write(
+                &p,
+                format!("#!/bin/sh\nprintf '{{\"version\":\"{old_ver}\",\"protocolVersion\":3}}\\n'\n"),
+            )
+            .unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+            // Touch monotonically increasing mtimes
+            let stamp = format!("2025010{}0000", idx + 1);
+            let _ = std::process::Command::new("touch")
+                .args(["-t", &stamp])
+                .arg(&d)
+                .status();
+        }
+        let out = run_sh(Operation::Probe, Some(&digest), None).await;
+        assert_eq!(
+            parse_probe_reply(&out.stdout),
+            Some(ProbeReply::InstallRequired {
+                reason: "version_mismatch".into(),
+                remote_version: Some("1.4.0".into()),
+            })
+        );
+
+        // 3. Broken binary fails self-check with exit 44 before replacing anything
+        let bad_agent = b"#!/bin/sh\necho wrong\nexit 1\n";
+        let bad_digest = hex::encode(Sha256::digest(bad_agent));
+        let out = run_sh(Operation::Install, Some(&bad_digest), Some(bad_agent)).await;
+        assert_eq!(out.status.code(), Some(44));
+
+        // 4. Valid install succeeds, creates hardlinked ollie-remote, symlink, manifest, and GCs oldest 2
+        let out = run_sh(Operation::Install, Some(&digest), Some(valid_bytes)).await;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout.trim_ascii(), b"ready");
+        let dir = remote_base.join(VERSION);
+        assert!(dir.join("ollie-agent").is_file());
+        assert!(dir.join("ollie-remote").is_file());
+        assert!(dir.join("manifest.json").is_file());
+        assert_eq!(
+            fs::read_link(tmp.path().join(".ollie/bin/ollie-agent")).unwrap(),
+            PathBuf::from(format!("../remote/{VERSION}/ollie-agent"))
+        );
+        assert!(!remote_base.join("1.1.0").exists());
+        assert!(!remote_base.join("1.2.0").exists());
+        assert!(remote_base.join("1.3.0").exists());
+        assert!(remote_base.join("1.4.0").exists());
+
+        // 5. Probe now reports ready
+        let out = run_sh(Operation::Probe, Some(&digest), None).await;
+        assert_eq!(parse_probe_reply(&out.stdout), Some(ProbeReply::Ready));
+
+        // 6. Truncated re-upload fails with exit 43 and preserves existing valid binary
+        let out = run_sh(Operation::Install, Some(&digest), Some(&valid_bytes[..5])).await;
+        assert_eq!(out.status.code(), Some(43));
+        assert_eq!(fs::read(dir.join("ollie-agent")).unwrap(), valid_bytes);
+
+        // 7. Forward-only symlink: when bin/ollie-agent points to a newer version (99.0.0),
+        // reinstalling VERSION must NOT downgrade bin/ollie-agent.
+        let future_dir = remote_base.join("99.0.0");
+        fs::create_dir_all(&future_dir).unwrap();
+        let future_bin = future_dir.join("ollie-agent");
+        fs::write(
+            &future_bin,
+            format!("#!/bin/sh\nprintf '{{\"version\":\"99.0.0\",\"protocolVersion\":{PROTOCOL_VERSION}}}\\n'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&future_bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let bin_link = tmp.path().join(".ollie/bin/ollie-agent");
+        fs::remove_file(&bin_link).unwrap();
+        std::os::unix::fs::symlink("../remote/99.0.0/ollie-agent", &bin_link).unwrap();
+        let out = run_sh(Operation::Install, Some(&digest), Some(valid_bytes)).await;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            fs::read_link(&bin_link).unwrap(),
+            PathBuf::from("../remote/99.0.0/ollie-agent")
+        );
     }
 }

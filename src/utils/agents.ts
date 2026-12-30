@@ -856,7 +856,7 @@ export function executionModeOptions(
 ): SelectOption<AgentExecutionMode>[] {
   const acp = agentId === "antigravity" || agentId === "dsh";
   return EXECUTION_MODE_ORDER
-    .filter((mode) => !remote || mode === "plan" || mode === "supervised")
+    .filter((mode) => !remote || agentId === "ollie" || mode === "plan" || mode === "supervised")
     .map((mode) => {
       const locked = !isModeAllowedByCeiling(mode, ceiling);
       return {

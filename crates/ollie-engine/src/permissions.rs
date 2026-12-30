@@ -45,8 +45,10 @@ impl EnginePermissionGate {
         }
         let ceiling = if let Some(id) = thread.project_id.as_deref() {
             let project = self.engine.store.get_project(id).ok()?;
-            if project.ssh.is_some() {
-                return None;
+            if let Some(ssh) = &project.ssh {
+                if !self.builtin || !self.engine.ssh_status(ssh) {
+                    return None;
+                }
             }
             project.max_execution_mode
         } else if self.builtin && !external {

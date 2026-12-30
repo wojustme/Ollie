@@ -132,15 +132,37 @@ test("browser preview keeps the project model on its agent and closes cancelled 
   await disconnectLlmProvider("deepseek");
 });
 
-test("browser preview rejects Ollie on SSH and unbound messages in the queue", async () => {
+test("browser preview enables Ollie on SSH with 4-tier modes, auto-sync, and rejects unbound queue entries", async () => {
+  const { executionModeOptions } = await import("../../../utils/agents.ts");
+  const { supportsSshSteering } = await import("../../../ipc/ssh.ts");
+  const { toolDisabledReason } = await import("../../../ipc/ollieTools.ts");
+  const { createTranslator } = await import("../../../i18n/index.ts");
+  const t = createTranslator("en-US");
+
   await assert.rejects(api.upsertCustomAgent({ agentId: "ollie", command: [] }), /Reserved/);
   const ssh = await api.connectSsh({ target: { host: "gpu-lab" } });
+  assert.equal(ssh.state, "ready");
+  assert.equal(ssh.ollieAgentVersion, "1.7.0");
+  assert.equal(ssh.agentSync?.reason, "up_to_date");
+
+  assert.equal(supportsSshSteering("ollie"), true);
+  assert.deepEqual(
+    executionModeOptions(t, null, { remote: true, agentId: "ollie" }).map((m) => m.value),
+    ["plan", "supervised", "accept_edits", "auto"]
+  );
+  assert.equal(toolDisabledReason("browser", { browserUse: { enabled: true } }, "supervised", ssh), "ollieSshLocalToolOff");
+  assert.equal(toolDisabledReason("computer", { computerUse: { enabled: true } }, "supervised", ssh), "ollieSshLocalToolOff");
+  assert.equal(toolDisabledReason("mcp", {}, "supervised", ssh), "ollieSshMcpOff");
+  assert.equal(toolDisabledReason("mcp", {}, "supervised", { ...ssh, mcpServers: [{ id: "srv", command: "mcp", args: [] }] }), null);
+
   const { projectId } = await api.createProject({
     name: "Remote", repoRootPath: "/home/lin/code/atlas-api", ssh,
   });
-  await assert.rejects(api.createThread({ projectId, agentId: "ollie" }), /local projects/);
+  const ollieThread = await api.createThread({ projectId, agentId: "ollie" });
+  assert.equal(ollieThread.activeAgentId, "ollie");
   const { threadId } = await api.createThread({ projectId, agentId: "codex" });
-  await assert.rejects(api.updateThread({ threadId, activeAgentId: "ollie" }), /local projects/);
+  const switched = await api.updateThread({ threadId, activeAgentId: "ollie" });
+  assert.equal(switched.activeAgentId, "ollie");
   await assert.rejects(api.mutateMessageQueue(threadId, {
     kind: "add", entry: { input: { threadId, agentId: "ollie", prompt: "test" } },
   }), /specific model/);

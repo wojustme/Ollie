@@ -126,6 +126,18 @@ pub struct SshBinding {
     pub address: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSync {
+    /// One of `"up_to_date"`, `"missing"`, `"version_mismatch"`, `"checksum_mismatch"`.
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_version: Option<String>,
+    pub desktop_version: String,
+    #[serde(default)]
+    pub auto_updated: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshProbe {
@@ -139,6 +151,10 @@ pub struct SshProbe {
     pub message: String,
     pub fingerprint: Option<String>,
     pub home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ollie_agent_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_sync: Option<RemoteAgentSync>,
 }
 
 /// Project paths are meaningful only within their bound execution target.

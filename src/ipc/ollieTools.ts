@@ -1,4 +1,4 @@
-import type { AgentExecutionMode, AppSettings, CurrentChromeStatus, OllieToolGrant, SendMessageInput, ThreadComputerScope } from "./types";
+import type { AgentExecutionMode, AppSettings, CurrentChromeStatus, OllieToolGrant, SendMessageInput, SshBinding, ThreadComputerScope } from "./types";
 
 export const TOOL_LABELS = {
   web: "ollieWeb", browser: "ollieBrowser", computer: "ollieComputer", mcp: "ollieMcp", parallel: "ollieParallel",
@@ -20,15 +20,25 @@ export function computerAutoAvailable(
   settings: AppSettings,
   mode: AgentExecutionMode,
   scope?: ThreadComputerScope,
+  remote?: SshBinding | null,
 ) {
-  return !!settings.computerUse?.enabled && mode !== "plan" && scope?.mode !== "paused";
+  return !remote && !!settings.computerUse?.enabled && mode !== "plan" && scope?.mode !== "paused";
 }
 
-export function toolDisabledReason(group: OllieToolGrant, settings: AppSettings, mode: AgentExecutionMode) {
+export function toolDisabledReason(
+  group: OllieToolGrant,
+  settings: AppSettings,
+  mode: AgentExecutionMode,
+  remote?: SshBinding | null,
+) {
   if (mode === "plan" && group !== "web") return "ollieToolPlan";
+  if (remote && (group === "browser" || group === "computer")) return "ollieSshLocalToolOff";
   if (group === "browser" && settings.browserUse?.enabled === false) return "ollieBrowserOff";
   if (group === "computer" && !settings.computerUse?.enabled) return "ollieComputerOff";
-  if (group === "mcp" && !enabledMcpServices(settings).length) return "ollieMcpOff";
+  if (group === "mcp") {
+    if (remote) return (remote.mcpServers?.length ?? 0) === 0 ? "ollieSshMcpOff" : null;
+    if (!enabledMcpServices(settings).length) return "ollieMcpOff";
+  }
   return null;
 }
 
@@ -49,13 +59,18 @@ export function toolStateIssue(groups: SendMessageInput["toolGrants"], chrome: C
 
 // Validate again on dispatch. A queued request must never gain a new category
 // or silently fall back to another set of tools.
-export function toolsAvailable(input: SendMessageInput, settings: AppSettings, hasTools: boolean) {
+export function toolsAvailable(
+  input: SendMessageInput,
+  settings: AppSettings,
+  hasTools: boolean,
+  remote?: SshBinding | null,
+) {
   const groups = input.toolGrants;
   if (groups === undefined) return true;
   if (!Array.isArray(groups)) return false;
   if (!groups.length) return true;
   return hasTools && !!input.executionMode && groups.length === new Set(groups).size &&
-    groups.every(group => TOOL_GROUPS.includes(group) && !toolDisabledReason(group, settings, input.executionMode!));
+    groups.every(group => TOOL_GROUPS.includes(group) && !toolDisabledReason(group, settings, input.executionMode!, remote));
 }
 
 export function externalGroup(name: string): OllieToolGrant | null {

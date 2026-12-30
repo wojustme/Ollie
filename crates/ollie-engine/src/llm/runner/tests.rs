@@ -38,6 +38,7 @@ pub(in crate::llm) fn target(url: String) -> Target {
         planning: false,
         documents: String::new(),
         external: None,
+        remote_session: None,
     }
 }
 

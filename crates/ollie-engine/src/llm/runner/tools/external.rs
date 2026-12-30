@@ -23,6 +23,7 @@ pub(crate) struct External {
     browser: Option<Browser>,
     computer: Option<(ComputerUseSettings, ThreadComputerScope)>,
     servers: Vec<ResolvedMcpServer>,
+    remote_ssh: Option<ollie_core::SshBinding>,
     mode: Mode,
     vision: bool,
 }
@@ -187,11 +188,20 @@ impl External {
         auto_computer: bool,
         mode: Mode,
         model: &LlmModel,
+        remote_ssh: Option<&ollie_core::SshBinding>,
     ) -> OllieResult<Option<Self>> {
         let unavailable = || {
             OllieError::PermissionDenied(
             "所选工具不可用，请检查模型、桌面工具开关和执行权限。 / Check the model, tool settings and execution mode.".into())
         };
+        if remote_ssh.is_some()
+            && (grants.contains(&Grant::Browser) || grants.contains(&Grant::Computer))
+        {
+            return Err(OllieError::PermissionDenied(
+                "SSH 项目不支持本机浏览器与电脑控制工具。 / Browser and computer control are unavailable for SSH projects.".into(),
+            ));
+        }
+        let auto_computer = auto_computer && remote_ssh.is_none();
         if !grants.is_empty()
             && (!model.tools || (mode == Mode::Plan && grants.iter().any(|g| *g != Grant::Web)))
         {
@@ -292,7 +302,21 @@ impl External {
             }}));
         }
         let servers = if grants.contains(&Grant::Mcp) {
-            let servers = servers(&engine.paths, &settings, mode);
+            let servers = if let Some(ssh) = remote_ssh {
+                engine.check_remote_mcp(&ssh.mcp_servers)?;
+                ssh.mcp_servers
+                    .iter()
+                    .map(|server| ResolvedMcpServer {
+                        id: server.id.clone(),
+                        command: server.command.clone(),
+                        url: None,
+                        args: server.args.clone(),
+                        env: Default::default(),
+                    })
+                    .collect()
+            } else {
+                servers(&engine.paths, &settings, mode)
+            };
             if servers.is_empty() {
                 return Err(unavailable());
             }
@@ -309,9 +333,14 @@ impl External {
             browser,
             computer,
             servers,
+            remote_ssh: remote_ssh.cloned(),
             mode,
             vision: model.vision,
         }))
+    }
+
+    pub(crate) fn is_remote_mcp(&self) -> bool {
+        self.remote_ssh.is_some() && !self.servers.is_empty()
     }
 
     pub(crate) fn uses_computer(&self) -> bool {
@@ -438,8 +467,15 @@ impl External {
                 settings.computer_use == *cfg
                     && self.engine.get_thread_computer_scope(thread) == *scope
             }),
-            Grant::Mcp => servers(&self.engine.paths, &settings, self.mode)
-                .contains(self.server(&action.arguments)?),
+            Grant::Mcp => {
+                let target_server = self.server(&action.arguments)?;
+                if let Some(ssh) = &self.remote_ssh {
+                    self.engine.check_remote_mcp(&ssh.mcp_servers).is_ok()
+                        && ssh.mcp_servers.iter().any(|s| s.id == target_server.id)
+                } else {
+                    servers(&self.engine.paths, &settings, self.mode).contains(target_server)
+                }
+            }
         };
         if !current {
             return Err(CHANGED.into());

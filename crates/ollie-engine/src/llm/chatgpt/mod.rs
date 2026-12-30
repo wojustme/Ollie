@@ -473,6 +473,7 @@ impl OllieEngine {
                 planning: false,
                 documents: String::new(),
                 external: None,
+                remote_session: None,
             })
         })
         .await

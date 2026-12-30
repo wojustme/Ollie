@@ -2,10 +2,19 @@
 name = "ollie-remote"
 version.workspace = true
 edition.workspace = true
-description = "Ollie SSH protocol and on-demand remote Codex workspace helper"
+description = "Ollie SSH protocol and unified remote ollie-agent / workspace helper"
+
+[[bin]]
+name = "ollie-agent"
+path = "src/bin/ollie-agent.rs"
+
+[[bin]]
+name = "ollie-remote"
+path = "src/bin/ollie-remote.rs"
 
 [dependencies]
 base64 = "0.23"
+ollie-agent.workspace = true
 ollie-core.workspace = true
 ollie-workspace.workspace = true
 ollie-agents.workspace = true

@@ -1,14 +1,21 @@
-//! One invocation handles one SSH request. Only the framed protocol goes to stdout.
+//! Unified multicall runtime for `ollie-agent` (standalone CLI/REPL + desktop SSH remote helper)
+//! and its backward-compatible hardlink alias `ollie-remote`.
+#[path = "agent_session.rs"]
+mod agent_session;
+#[path = "proxy.rs"]
 mod proxy;
+#[path = "turns.rs"]
 mod turns;
+#[path = "uploads.rs"]
 mod uploads;
+#[path = "workspace.rs"]
 mod workspace;
 
+use crate::{read_frame, write_frame, Probe, Request, Response, PROTOCOL_VERSION};
 use ollie_agents::{
     build_sanitized_env, builtin_manifest, current_host_env, run_doctor, spawn_probe_process,
 };
-use ollie_remote::{read_frame, write_frame, Probe, Request, Response};
-use std::{env, io, time::Duration};
+use std::{env, io, path::Path, time::Duration};
 use tokio::io::{BufReader, Stdin, Stdout};
 use tokio::time::timeout;
 
@@ -31,8 +38,6 @@ impl Output {
             Some(redactor) => redactor.scrub(message)?,
             None => message,
         };
-        // A timed-out write may have sent a partial line. Do not append
-        // another frame to it. Reconnection can still fetch the receipt.
         let result = timeout(
             Duration::from_secs(30),
             write_frame(&mut self.stream, &message),
@@ -49,7 +54,6 @@ async fn codex_logged_in(binary: &str) -> bool {
         return false;
     };
     let env = build_sanitized_env(&manifest, &current_host_env(), None, None, None);
-    // Status output may identify the user's account. Only forward the exit status.
     match spawn_probe_process(binary.as_ref(), &["login", "status"], &env) {
         Ok(child) => {
             matches!(timeout(Duration::from_secs(8), child.wait_with_output()).await, Ok(Ok(out)) if out.status.success())
@@ -59,8 +63,6 @@ async fn codex_logged_in(binary: &str) -> bool {
 }
 
 async fn probe() -> Result<Probe> {
-    // Run the builtin Doctor on this host only. Never forward executable paths,
-    // diagnostic output, account details or a desktop binary override.
     let (git, installed) = tokio::join!(ollie_workspace::git_version(), run_doctor(&[]));
     let codex = installed
         .iter()
@@ -85,12 +87,18 @@ async fn probe() -> Result<Probe> {
         codex_version: codex.and_then(|a| a.version.clone()),
         os: env::consts::OS.to_owned(),
         arch: env::consts::ARCH.to_owned(),
+        ollie_agent_version: ollie_agent::AGENT_VERSION.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
     })
 }
 
-async fn dispatch(input: &mut Input, output: &mut Output) -> Result<Response> {
+async fn dispatch(input: &mut Input, output: &mut Output) -> Result<Option<Response>> {
     let request = timeout(Duration::from_secs(30), read_frame(input)).await??;
-    Ok(match request {
+    Ok(Some(match request {
+        Request::BeginAgentSession(init) => {
+            agent_session::run(*init, input, output).await?;
+            return Ok(None);
+        }
         Request::BeginStream | Request::BeginProxiedStream(_) => {
             let proxy = if let Request::BeginProxiedStream(p) = request {
                 proxy::validate(&p)?;
@@ -135,7 +143,7 @@ async fn dispatch(input: &mut Input, output: &mut Output) -> Result<Response> {
             Response::Worktree(timeout(GIT_TIMEOUT, workspace::operate(workspace, action)).await??)
         }
         Request::Status { turn_id } => Response::Status(turns::status(&turn_id)?),
-    })
+    }))
 }
 
 async fn serve() -> io::Result<()> {
@@ -145,34 +153,73 @@ async fn serve() -> io::Result<()> {
         broken: false,
         redactor: None,
     };
-    let response = dispatch(&mut stdin, &mut stdout)
-        .await
-        .unwrap_or_else(|err| Response::Error(err.to_string().chars().take(2048).collect()));
-    match stdout.send(response).await {
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+    match dispatch(&mut stdin, &mut stdout).await {
+        Ok(Some(response)) => match stdout.send(response).await {
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                stdout
+                    .send(Response::Error(
+                        "SSH response exceeded the frame limit".into(),
+                    ))
+                    .await
+            }
+            res => res,
+        },
+        Ok(None) => Ok(()),
+        Err(err) => {
             stdout
-                .send(Response::Error(
-                    "SSH response exceeded the frame limit".into(),
-                ))
+                .send(Response::Error(err.to_string().chars().take(2048).collect()))
                 .await
         }
-        res => res,
     }
 }
 
-fn main() -> io::Result<()> {
-    if env::args().nth(1).as_deref() != Some("stdio") {
-        eprintln!("usage: ollie-remote stdio");
+fn invoked_as_remote_helper(arg0: Option<&str>) -> bool {
+    arg0.and_then(|s| Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "ollie-remote" || name == "ollie-remote.exe")
+}
+
+pub fn run() -> io::Result<()> {
+    let mut iter = env::args();
+    let arg0 = iter.next();
+    let args: Vec<String> = iter.collect();
+
+    if args
+        .first()
+        .is_some_and(|a| matches!(a.as_str(), "--version" | "-V"))
+        && args.iter().skip(1).all(|a| a == "--json")
+    {
+        let as_json = args.iter().any(|a| a == "--json");
+        println!("{}", ollie_agent::format_version(as_json));
+        return Ok(());
+    }
+
+    let is_remote_stdio = matches!(
+        args.first().map(String::as_str),
+        Some("remote-stdio") | Some("stdio")
+    );
+    if is_remote_stdio {
+        env::remove_var("SSH_AUTH_SOCK");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let result = runtime.block_on(serve());
+        runtime.shutdown_background();
+        return result;
+    }
+
+    if invoked_as_remote_helper(arg0.as_deref()) {
+        eprintln!("usage: ollie-remote stdio | ollie-remote --version [--json]");
         std::process::exit(2);
     }
-    // Don't expose a forwarded agent socket to agent subprocesses.
-    env::remove_var("SSH_AUTH_SOCK");
-    let runtime = tokio::runtime::Builder::new_current_thread()
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(serve());
-    // The CLI has already been reaped and stdout flushed. A blocking stdin read
-    // used by Tokio may still be waiting for EOF from SSH. Do not wait for it.
+    let code = runtime.block_on(ollie_agent::cli::run_cli(args));
     runtime.shutdown_background();
-    result
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }

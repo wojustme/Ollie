@@ -45,9 +45,12 @@ def setup(temp):
     if not LINUX:
         # On a developer Mac we run the native binary and stub only uname.
         # CI starts with no helper and exercises installation on Linux.
-        helper = user / ".ollie" / "remote" / VERSION / "ollie-remote"
-        helper.parent.mkdir(parents=True)
-        shutil.copy(DEBUG / "ollie-remote", helper)
+        ver_dir = user / ".ollie" / "remote" / VERSION
+        ver_dir.mkdir(parents=True)
+        agent = ver_dir / "ollie-agent"
+        helper = ver_dir / "ollie-remote"
+        shutil.copy(DEBUG / "ollie-agent", agent)
+        os.link(agent, helper)
         executable(bins / "uname", """case "$1" in
 -s) echo Linux ;;
 -m) echo x86_64 ;;
@@ -136,7 +139,7 @@ async def run_ssh(temp, proxy_port):
 
     async def session(process):
         command = process.command or ""
-        if not command.startswith("exec sh -c 'set -eu") or "ollie-remote" not in command:
+        if not command.startswith("exec sh -c 'set -eu") or "ollie-agent" not in command:
             process.exit(1)
             return
         child = await asyncio.create_subprocess_exec(
@@ -200,12 +203,17 @@ async def run_ssh(temp, proxy_port):
 
 if __name__ == "__main__":
     os.chdir(ROOT)
-    for key in ("OLLIE_LINUX_HELPER", "OLLIE_BUNDLE_LINUX_HELPER"):
+    for key in (
+        "OLLIE_LINUX_HELPER",
+        "OLLIE_BUNDLE_LINUX_HELPER",
+        "OLLIE_LINUX_X64_AGENT",
+        "OLLIE_BUNDLE_LINUX_X64_AGENT",
+    ):
         os.environ.pop(key, None)
-    subprocess.run(["cargo", "build", "--locked", "-p", "ollie-remote", "--bin", "ollie-remote"],
+    subprocess.run(["cargo", "build", "--locked", "-p", "ollie-remote", "--bin", "ollie-agent"],
                    check=True)
     if LINUX:
-        os.environ["OLLIE_BUNDLE_LINUX_HELPER"] = str(DEBUG / "ollie-remote")
+        os.environ["OLLIE_BUNDLE_LINUX_X64_AGENT"] = str(DEBUG / "ollie-agent")
     subprocess.run(["cargo", "build", "--locked", "-p", "ollie-engine", "--example", "ssh-auth"],
                    check=True)
     with tempfile.TemporaryDirectory(prefix="ollie-ssh-") as directory:

@@ -632,7 +632,8 @@ impl OllieEngine {
                 _ => None,
             };
             if let Some(ssh) = self.ssh_for_thread(&entry.thread_id)? {
-                if grant.is_some()
+                let is_builtin = entry.preview.is_some();
+                if (!is_builtin && grant.is_some())
                     || decision == ApprovalDecision::AllowAlways
                     || !self.ssh_status(&ssh)
                 {

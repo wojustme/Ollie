@@ -1,5 +1,5 @@
 //! A stream owns its uploads. A disconnect, protocol error or normal exit removes them.
-use crate::Result;
+use super::Result;
 use base64::Engine as _;
 use ollie_core::{attachments, sha256_hex, AttachmentRef};
 use std::fs;

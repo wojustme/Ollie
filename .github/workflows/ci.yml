@@ -31,6 +31,7 @@ jobs:
       - name: Test SSH identity, helper install, approvals and Git Diff
         run: |
           python -m pip install uv
+          cargo test --locked -p ollie-agent
           cargo test --locked -p ollie-engine ssh_transport::tests
           cargo test --locked -p ollie-remote
           uv run scripts/check-ssh.py

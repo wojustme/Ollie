@@ -1,7 +1,7 @@
 //! Validate the SSH-assigned listener before sending any Codex traffic.
-use crate::Result;
+use super::Result;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use ollie_remote::ForwardedProxy;
+use crate::ForwardedProxy;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{collections::BTreeMap, io};
 

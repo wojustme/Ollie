@@ -135,7 +135,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
   const savedTarget = first && isBuiltinAgent(first.settings.agentId, agents)
     ? findBuiltinModel(config, first.settings.modelId) : undefined;
   const lostCapability = savedTarget && first &&
-    (!toolsAvailable(first.input, appSettings, savedTarget.model.tools) || (first.input.allowProjectRead && !savedTarget.model.tools) ||
+    (!toolsAvailable(first.input, appSettings, savedTarget.model.tools, project?.ssh) || (first.input.allowProjectRead && !savedTarget.model.tools) ||
       builtinInputIssue(savedTarget, [], first.input.reasoningEffort));
   const settingsChanged = first && (lostCapability ||
     queueNeedsReview(first.settings, current, first.input.projectReadVersion, first.input.toolGrants));

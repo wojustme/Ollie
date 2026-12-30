@@ -6,6 +6,7 @@ members = [
   "crates/ollie-workspace",
   "crates/ollie-mcp",
   "crates/ollie-agents",
+  "crates/ollie-agent",
   "crates/ollie-browser",
   "crates/ollie-computer",
   "crates/ollie-engine",
@@ -25,6 +26,7 @@ ollie-storage = { path = "crates/ollie-storage" }
 ollie-workspace = { path = "crates/ollie-workspace" }
 ollie-mcp = { path = "crates/ollie-mcp" }
 ollie-agents = { path = "crates/ollie-agents" }
+ollie-agent = { path = "crates/ollie-agent" }
 ollie-browser = { path = "crates/ollie-browser" }
 ollie-computer = { path = "crates/ollie-computer" }
 

@@ -49,7 +49,7 @@ export function approvalChoices(approval: ApprovalRequest, thread?: ThreadRecord
   const canAllowTurn = !profile && canAllowOnce;
   const canAllowSession = canAllowTurn && !!thread && thread.threadId === approval.threadId &&
     thread.activeAgentId === approval.agentId &&
-    !thread.archived && thread.executionMode !== "plan" && !project?.ssh &&
+    !thread.archived && thread.executionMode !== "plan" && (!project?.ssh || !!action) &&
     (!thread.projectId || project?.projectId === thread.projectId) &&
     (!project?.maxExecutionMode || project.maxExecutionMode === "auto");
   return {

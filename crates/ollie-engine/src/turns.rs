@@ -64,7 +64,7 @@ fn preference(
 }
 
 impl OllieEngine {
-    fn check_builtin_enabled(&self) -> OllieResult<()> {
+    pub(super) fn check_builtin_enabled(&self) -> OllieResult<()> {
         if self
             .store
             .get_settings()?
@@ -197,20 +197,21 @@ impl OllieEngine {
                 "External grants require the built-in Ollie Agent.".into(),
             ));
         }
-        if input.allow_project_read && (!in_process || project.is_none() || ssh.is_some()) {
+        if input.allow_project_read && (!in_process || project.is_none()) {
             return Err(OllieError::PermissionDenied(
-                "File access requires Ollie in a local project.".into(),
+                "File access requires Ollie in a project.".into(),
             ));
         }
-        if in_process && (ssh.is_some() || input.auto_review) {
+        if in_process && input.auto_review {
             return Err(OllieError::InvalidInput(
-                "Ollie supports local conversations without automatic reviews.".into(),
+                "Ollie does not support automatic reviews.".into(),
             ));
         }
         if let Some(ssh) = ssh {
             self.check_ssh_agent(ssh, Some(&agent_id))?;
-            if input.execution_mode.unwrap_or(thread.execution_mode)
-                > AgentExecutionMode::Supervised
+            if !in_process
+                && input.execution_mode.unwrap_or(thread.execution_mode)
+                    > AgentExecutionMode::Supervised
             {
                 return Err(OllieError::PermissionDenied(
                     "SSH supports Plan or Supervised mode only".into(),
@@ -307,6 +308,7 @@ impl OllieEngine {
                     target.can_plan(),
                     execution_mode,
                     &target.model,
+                    ssh,
                 )?
                 .map(Box::new);
                 target.plan_for(&input.prompt);
@@ -781,7 +783,67 @@ impl OllieEngine {
         let mut remote_confirmed = false;
         let mut remote_post = None;
         let drive = async {
-            if let Some(target) = llm {
+            if let Some(mut target) = llm {
+                if let Some(run) = remote {
+                    let remote_sess = match self
+                        .open_remote_agent_session(
+                            run,
+                            &turn_id,
+                            target.target.allow_actions,
+                            &lease.cancel,
+                        )
+                        .await
+                    {
+                        Ok(sess) => sess,
+                        Err(e) => {
+                            drop(event_tx);
+                            return Err(if matches!(e, OllieError::Cancelled(_)) {
+                                AgentError::Cancelled
+                            } else {
+                                AgentError::Protocol(e.to_string())
+                            });
+                        }
+                    };
+                    request.workspace_root = PathBuf::from(remote_sess.worktree_path());
+                    target.target.remote_session = Some(Arc::clone(&remote_sess));
+                    let ping_sess = Arc::clone(&remote_sess);
+                    let ping_task = tokio::spawn(async move {
+                        let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        tick.tick().await;
+                        loop {
+                            tick.tick().await;
+                            if ping_sess.ping().await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let outcome = llm::runner::run_prepared(
+                        *target,
+                        &request,
+                        permission_gate.as_ref(),
+                        event_tx,
+                        lease.cancel.clone(),
+                    )
+                    .await;
+                    ping_task.abort();
+                    let done = remote_sess
+                        .finish(
+                            self,
+                            Some(outcome.clone()),
+                            outcome.error_message.clone(),
+                            outcome.status == TurnOutcomeStatus::Cancelled,
+                        )
+                        .await;
+                    return match done {
+                        Ok(finished) => {
+                            remote_confirmed = true;
+                            remote_post = finished.post_snapshot_ref;
+                            Ok(outcome)
+                        }
+                        Err(e) => Err(AgentError::Protocol(e.to_string())),
+                    };
+                }
                 return Ok(llm::runner::run_prepared(
                     *target,
                     &request,

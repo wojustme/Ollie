@@ -43,12 +43,21 @@ export interface SshBinding {
   proxy?: SshProxy | null;
 }
 
+export interface RemoteAgentSync {
+  reason: "up_to_date" | "missing" | "version_mismatch" | "checksum_mismatch" | string;
+  remoteVersion?: string | null;
+  desktopVersion: string;
+  autoUpdated: boolean;
+}
+
 export interface SshProbe extends SshBinding {
   agents: AgentDoctorItem[];
   state: "untrusted" | "install_required" | "ready";
   fingerprint?: string | null;
   message: string;
   home?: string | null;
+  ollieAgentVersion?: string | null;
+  agentSync?: RemoteAgentSync | null;
 }
 
 export interface ConnectSshInput {

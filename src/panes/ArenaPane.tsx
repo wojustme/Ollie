@@ -364,7 +364,7 @@ export const ArenaPane: React.FC = () => {
   const { doctorReady, doctorItems, customAgents, selectableAgents, noInstalledAgents } = useProjectAgents(
     ssh,
     undefined,
-    { includeBuiltin: !ssh && availableBuiltinModels.length > 0 }
+    { includeBuiltin: availableBuiltinModels.length > 0 }
   );
   const detectingAgents = !doctorReady && doctorLoading;
   const [agentA, setAgentA] = useState(
@@ -380,7 +380,12 @@ export const ArenaPane: React.FC = () => {
   const [modelB, setModelB] = useState("");
   const [ollieProjectAccess, setOllieProjectAccess] = useState<"off" | "read" | "exec">("read");
   const [selectedMode, setMode] = useState<AgentExecutionMode>("supervised");
-  const ceiling = ssh ? (project?.maxExecutionMode === "plan" ? "plan" : "supervised") : project?.maxExecutionMode;
+  const bothBuiltin =
+    isBuiltinAgent(agentA, customAgents) && isBuiltinAgent(agentB, customAgents);
+  const ceiling =
+    ssh && !bothBuiltin
+      ? (project?.maxExecutionMode === "plan" ? "plan" : "supervised")
+      : project?.maxExecutionMode;
   const mode = clampExecutionMode(selectedMode, ceiling);
   const [prompt, setPrompt] = useState("");
   const [launching, setLaunching] = useState(false);
@@ -410,8 +415,7 @@ export const ArenaPane: React.FC = () => {
     [agentA, agentB, modelB, modelsB, customAgents, resolvedModelA]
   );
   const hasBuiltinSide =
-    !ssh &&
-    (isBuiltinAgent(agentA, customAgents) || isBuiltinAgent(agentB, customAgents));
+    isBuiltinAgent(agentA, customAgents) || isBuiltinAgent(agentB, customAgents);
   const effectiveOllieAccess =
     scopeId === DIRECT_CHAT_SCOPE
       ? "off"
@@ -438,11 +442,12 @@ export const ArenaPane: React.FC = () => {
     if (nextA !== agentA) {
       setAgentA(nextA);
     }
-    if (!validIds.includes(agentB) || (ssh && nextA === agentB)) {
+    const allowSameBuiltin = isBuiltinAgent(nextA, customAgents) && availableBuiltinModels.length >= 2;
+    if (!validIds.includes(agentB) || (ssh && nextA === agentB && !allowSameBuiltin)) {
       const nextB = validIds.find((id) => id !== nextA) ?? nextA;
       setAgentB(nextB);
     }
-  }, [doctorReady, selectableAgents, agentA, agentB, ssh]);
+  }, [doctorReady, selectableAgents, agentA, agentB, ssh, customAgents, availableBuiltinModels.length]);
 
   useEffect(() => {
     if (resolvedModelA !== modelA) setModelA(resolvedModelA);
@@ -460,7 +465,7 @@ export const ArenaPane: React.FC = () => {
 
   const canLaunch = !!prompt.trim() && !launching && online && doctorReady &&
     (scopeId === DIRECT_CHAT_SCOPE || !!project) &&
-    (!ssh || agentA !== agentB) &&
+    (!ssh || agentA !== agentB || bothBuiltin) &&
     sideReady(agentA, resolvedModelA) &&
     sideReady(agentB, resolvedModelB);
 
@@ -668,7 +673,10 @@ export const ArenaPane: React.FC = () => {
               ariaLabel={t("composePermissions")}
               menuMinWidth={296}
               disabled={launching}
-              options={executionModeOptions(t, ceiling, { remote: !!ssh })}
+              options={executionModeOptions(t, ceiling, {
+                remote: !!ssh,
+                agentId: bothBuiltin ? "ollie" : undefined,
+              })}
             />
 
             {hasBuiltinSide && scopeId !== DIRECT_CHAT_SCOPE && (

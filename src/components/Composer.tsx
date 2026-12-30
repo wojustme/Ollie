@@ -218,7 +218,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const modelId = options.activeModelId ?? "";
   const choices = useModelChoices(agentId, modelId, ssh ? doctorItems : undefined);
   const { builtin, target } = choices;
-  const composingBuiltin = !ssh && isBuiltinAgent(queueEdit?.settings.agentId ?? agentId, customAgents);
+  const composingBuiltin = isBuiltinAgent(queueEdit?.settings.agentId ?? agentId, customAgents);
   const queuedTarget = useStoreSelector((s) => queueEdit && composingBuiltin ? s.llmConfig : undefined);
   const readTarget = queuedTarget ? findBuiltinModel(queuedTarget, queueEdit?.settings.modelId) : target;
   const usingChatgptPlan = composingBuiltin && readTarget?.provider.id === "chatgpt";
@@ -231,7 +231,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   const inputIssue = composingBuiltin && (readTarget || queueEdit)
     ? builtinInputIssue(readTarget, attachments, queueEdit ? queueEdit.input.reasoningEffort : options.reasoningEffort)
     : null;
-  const toolsSupported = !ssh && composingBuiltin && !!readTarget?.model.tools &&
+  const toolsSupported = composingBuiltin && !!readTarget?.model.tools &&
     (!queueEdit || !queueContextChanged(queueEdit, thread, project));
   const canRead = !!project && toolsSupported;
   const mode = clampExecutionMode(options.executionMode, project?.maxExecutionMode);
@@ -248,7 +248,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   useEffect(() => { if (!ollieSkill) setPickedSkill(null); }, [ollieSkill]);
   // Nothing carries over when switching conversation, model, access tier, or queue editor.
   const validExternal = canUseTools && external?.scope === readScope &&
-    external.groups.every(group => !toolDisabledReason(group, settings, mode));
+    external.groups.every(group => !toolDisabledReason(group, settings, mode, ssh));
   const selectedTools = validExternal ? external.groups : [];
   const toolGrants = selectedTools.length ? selectedTools : undefined;
   const currentScope = useStoreSelector(s => s.threadComputerScopes[thread.threadId]);
@@ -258,7 +258,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   useEffect(() => { if (!validExternal) setExternal(null); }, [validExternal]);
   const toggleTool = (group: OllieToolGrant) => {
     if (group === "computer" && !selectedTools.includes(group)) return;
-    if (!canUseTools || toolDisabledReason(group, settings, mode)) return;
+    if (!canUseTools || toolDisabledReason(group, settings, mode, ssh)) return;
     setExternal({ scope: readScope, groups: selectedTools.includes(group)
       ? selectedTools.filter(g => g !== group) : [...selectedTools, group] });
   };
@@ -1057,7 +1057,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
               <Paperclip size={15} />
               {queueEdit && <span>{attachmentLabel}</span>}
             </button>
-            {toolsSupported && <OllieToolPicker {...toolOptions} settings={settings} mode={mode} computerScope={currentScope} />}
+            {toolsSupported && <OllieToolPicker {...toolOptions} settings={settings} mode={mode} computerScope={currentScope} ssh={ssh} />}
             {composingBuiltin && <OllieSkillPicker projectId={thread.projectId} selected={ollieSkill}
               disabled={!canPickSkill || !!pending || forking}
               pick={skill => setPickedSkill(skill ? { scope: readScope, skill } : null)} />}

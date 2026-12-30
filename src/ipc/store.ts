@@ -1432,7 +1432,7 @@ function prepareMessage(input: SendMessageInput, thread?: ThreadRecord | DraftTh
     pushToast(t(issue), "warn");
     return;
   }
-  if (!toolsAvailable(input, state.settings, target.model.tools)) {
+  if (!toolsAvailable(input, state.settings, target.model.tools, project?.ssh)) {
     pushToast(t("ollieToolsChanged"), "warn");
     return;
   }
@@ -1441,7 +1441,7 @@ function prepareMessage(input: SendMessageInput, thread?: ThreadRecord | DraftTh
     pushToast(t(toolIssue), "warn");
     return;
   }
-  if (project?.ssh || input.autoReview || input.inferenceSpeed ||
+  if (input.autoReview || input.inferenceSpeed ||
     (input.allowProjectRead && (!project || !target.model.tools))) {
     pushToast(t("ollieUnsupported"), "warn");
     return;
@@ -1721,11 +1721,14 @@ export const storeActions = {
       draftThread: prev.draftThread && (draftConfigsByKey.get(prev.draftThread.draftKey) ?? prev.draftThread),
     }));
     for (const [id, queue] of Object.entries(state.messageQueues)) {
+      const queueProjectId = state.threads.find((t) => t.threadId === id)?.projectId
+        ?? (state.draftThread?.draftKey === id ? state.draftThread.projectId : undefined);
+      const queueSsh = state.projects.find((p) => p.projectId === queueProjectId)?.ssh;
       if (queue.items.some(({ settings, input }) => {
         if (!isBuiltinAgent(settings.agentId, state.customAgents)) return false;
         const found = findBuiltinModel(llmConfig, settings.modelId);
         return !found || !!builtinInputIssue(found, input.attachments, input.reasoningEffort) ||
-          !toolsAvailable(input, state.settings, found.model.tools) || (input.allowProjectRead && !found.model.tools);
+          !toolsAvailable(input, state.settings, found.model.tools, queueSsh) || (input.allowProjectRead && !found.model.tools);
       })) pauseMessageQueue(id);
     }
   },

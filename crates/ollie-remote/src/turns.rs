@@ -1,12 +1,12 @@
 //! Run one builtin agent turn and relay gates over its private SSH stream.
-use crate::{workspace, Input, Output, Result, GIT_TIMEOUT};
+use super::{proxy, uploads, workspace, Input, Output, Result, GIT_TIMEOUT};
 use async_trait::async_trait;
 use ollie_agents::{
     AgentError, AgentRuntime, AgentTurnOutcome, AgentTurnRequest, ApprovalPrompt,
     CancellationToken, PermissionGate, QuestionGate, QuestionPrompt, TurnOutcomeStatus,
 };
 use ollie_core::{AgentExecutionMode, ApprovalDecision};
-use ollie_remote::{read_frame, Control, Finished, Response, Run, Status, MAX_FRAME_BYTES};
+use crate::{read_frame, Control, Finished, Response, Run, Status, MAX_FRAME_BYTES};
 use ollie_workspace::{snapshot::capture_snapshot_for, SnapshotPhase};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read};
@@ -156,7 +156,7 @@ async fn drive(
                         // gates and events while waiting for the actual CLI ack.
                         steering.spawn(async move {
                             let error = if !can_steer || note.trim().is_empty()
-                                || note.len() > ollie_remote::MAX_STEERING_BYTES
+                                || note.len() > crate::MAX_STEERING_BYTES
                             {
                                 Some("Invalid or unsupported remote steering note".into())
                             } else {
@@ -230,7 +230,7 @@ pub fn status(turn_id: &str) -> Result<Status> {
     Ok(Status::Finished(Box::new(finished)))
 }
 
-fn claim(path: &Path) -> io::Result<File> {
+pub(crate) fn claim(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
     #[cfg(unix)]
@@ -244,7 +244,7 @@ fn claim(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn save_result(path: &Path, finished: &mut Finished) -> Result<()> {
+pub(crate) fn save_result(path: &Path, finished: &mut Finished) -> Result<()> {
     let mut bytes = serde_json::to_vec(finished)?;
     if bytes.len() > MAX_FRAME_BYTES - 1024 {
         finished.outcome = None;
@@ -265,8 +265,8 @@ pub async fn execute(
     run: Run,
     input: &mut Input,
     output: &mut Output,
-    proxy: Option<ollie_remote::ForwardedProxy>,
-    mut uploads: crate::uploads::Uploads,
+    proxy: Option<crate::ForwardedProxy>,
+    mut uploads: uploads::Uploads,
 ) -> Result<Box<Finished>> {
     if !ollie_core::BUILTIN_AGENT_IDS.contains(&run.agent_id.as_str()) {
         return Err("Unknown remote agent".into());
@@ -346,7 +346,7 @@ pub async fn execute(
             env: Default::default(),
         })
         .collect();
-    output.redactor = proxy.map(|p| crate::proxy::apply(p, &mut req.extra_env));
+    output.redactor = proxy.map(|p| proxy::apply(p, &mut req.extra_env));
     let result = drive(&req, input, output).await;
     let post_snapshot_ref = if run.review {
         None

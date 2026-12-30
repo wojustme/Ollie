@@ -629,7 +629,226 @@ impl Session<'_> {
         })
     }
 
+    async fn execute_remote(
+        &self,
+        remote: &crate::remote::RemoteAgentSession,
+        call: &Call,
+        outcome: &mut AgentTurnOutcome,
+    ) -> Value {
+        let agent_call = ollie_agent::tools::Call {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        };
+        let is_read = matches!(
+            call.name.as_str(),
+            "list_files" | "read_file" | "search_text" | "git_status" | "git_diff"
+        );
+        if is_read {
+            let parsed = ollie_agent::tools::ReadOperation::parse(&agent_call);
+            let (kind, input_summary) = parsed.as_ref().map_or_else(
+                |_| (ToolCallKind::Other, INVALID.into()),
+                |op| (op.kind(), op.summary()),
+            );
+            let tool = ToolCallRecord {
+                call_id: call.id.clone(),
+                name: if parsed.is_ok() {
+                    call.name.clone()
+                } else {
+                    "invalid_tool".into()
+                },
+                kind,
+                input_summary,
+                output_preview: String::new(),
+                status: ToolCallStatus::Running,
+                started_at: now_rfc3339(),
+                completed_at: None,
+            };
+            outcome.tool_calls.push(tool.clone());
+            self.emit(AgentRuntimeEvent::ToolCallStarted {
+                tool_call: tool.clone(),
+            })
+            .await;
+
+            let result = match parsed {
+                Err(err) => Err(err.to_owned()),
+                Ok(_) => match self.control.current(self.cancel).await {
+                    Ok(true) => remote.run_read(&agent_call, self.cancel).await,
+                    Ok(false) => Err("Skipped after user instruction.".into()),
+                    Err(e) => Err(e.to_owned()),
+                },
+            };
+            return self.finish_remote_tool(call, tool, outcome, result).await;
+        }
+
+        // Mutating workspace tools & remote MCP: prepare on remote -> approve on desktop -> execute on remote.
+        let prepared = match self.control.current(self.cancel).await {
+            Ok(true) => remote.prepare_action(&agent_call, self.cancel).await,
+            Ok(false) => Err("Skipped after user instruction.".into()),
+            Err(e) => Err(e.to_owned()),
+        };
+        let (kind, input_summary, approval_detail) = match prepared {
+            Ok(tuple) => tuple,
+            Err(error) => {
+                let tool = ToolCallRecord {
+                    call_id: call.id.clone(),
+                    name: if needs_actions(&call.name)
+                        || matches!(call.name.as_str(), "mcp_list_tools" | "mcp_call_tool")
+                    {
+                        call.name.clone()
+                    } else {
+                        "invalid_tool".into()
+                    },
+                    kind: ToolCallKind::Other,
+                    input_summary: INVALID.into(),
+                    output_preview: String::new(),
+                    status: ToolCallStatus::Running,
+                    started_at: now_rfc3339(),
+                    completed_at: None,
+                };
+                outcome.tool_calls.push(tool.clone());
+                self.emit(AgentRuntimeEvent::ToolCallStarted {
+                    tool_call: tool.clone(),
+                })
+                .await;
+                return self
+                    .finish_remote_tool(call, tool, outcome, Err(error))
+                    .await;
+            }
+        };
+
+        let tool = ToolCallRecord {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            kind,
+            input_summary,
+            output_preview: String::new(),
+            status: ToolCallStatus::Running,
+            started_at: now_rfc3339(),
+            completed_at: None,
+        };
+        outcome.tool_calls.push(tool.clone());
+        self.emit(AgentRuntimeEvent::ToolCallStarted {
+            tool_call: tool.clone(),
+        })
+        .await;
+
+        if let Some(detail) = approval_detail {
+            let (target_summary, risk_level, detail_json) = detail.to_prompt_parts(&call.name);
+            let prompt = ApprovalPrompt {
+                thread_id: self.request.thread_id.clone(),
+                turn_id: self.request.turn_id.clone(),
+                agent_id: self.request.agent_id.clone(),
+                tool_name: call.name.clone(),
+                risk_level,
+                target_summary,
+                detail: detail_json,
+                options: vec![],
+            };
+            let decision = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    remote.discard_action(&call.id).await;
+                    return self.finish_remote_tool(call, tool, outcome, Err(CANCELLED.into())).await;
+                }
+                decision = self.gate.request_approval(prompt.clone()) => decision,
+            };
+            if decision != ApprovalDecision::Allow {
+                remote.discard_action(&call.id).await;
+                return self
+                    .finish_remote_tool(call, tool, outcome, Err(REJECTED.into()))
+                    .await;
+            }
+            if let Err(err) = self.check_approval(&prompt).await {
+                remote.discard_action(&call.id).await;
+                return self.finish_remote_tool(call, tool, outcome, Err(err)).await;
+            }
+        }
+
+        let result = remote.execute_action(&call.id, self.cancel).await;
+        self.finish_remote_tool(call, tool, outcome, result).await
+    }
+
+    async fn finish_remote_tool(
+        &self,
+        call: &Call,
+        mut tool: ToolCallRecord,
+        outcome: &mut AgentTurnOutcome,
+        result: Result<ollie_agent::tools::ToolOutput, String>,
+    ) -> Value {
+        let mut files_read = vec![];
+        let mut files_modified = vec![];
+        let mut command_run = None;
+        let content = match result {
+            Ok(output) => {
+                files_read = output.files_read;
+                for path in &files_read {
+                    if !outcome.footprint.files_read.contains(path) {
+                        outcome.footprint.files_read.push(path.clone());
+                    }
+                }
+                files_modified = output.files_modified;
+                for path in &files_modified {
+                    if !outcome.footprint.files_modified.contains(path) {
+                        outcome.footprint.files_modified.push(path.clone());
+                    }
+                }
+                if let Some(cmd) = output.command_summary {
+                    tool.input_summary = cmd.clone();
+                    outcome.footprint.commands_run.push(cmd.clone());
+                    command_run = Some(cmd);
+                }
+                tool.status = if output.ok {
+                    ToolCallStatus::Completed
+                } else {
+                    ToolCallStatus::Failed
+                };
+                tool.output_preview = output.receipt;
+                output.content
+            }
+            Err(error) => {
+                let invalid = error == INVALID || error.starts_with(INVALID);
+                tool.status = if invalid || matches!(error.as_str(), UNAVAILABLE | REJECTED) {
+                    ToolCallStatus::Denied
+                } else {
+                    ToolCallStatus::Failed
+                };
+                tool.output_preview = if invalid {
+                    INVALID.into()
+                } else {
+                    error.clone()
+                };
+                format!("Error: {error}")
+            }
+        };
+        tool.completed_at = Some(now_rfc3339());
+        if let Some(slot) = outcome.tool_calls.last_mut() {
+            *slot = tool.clone();
+        }
+        self.emit(AgentRuntimeEvent::ToolCallCompleted {
+            tool_call: tool,
+            files_read,
+            files_modified,
+            command_run,
+        })
+        .await;
+        json!({"role":"tool","tool_call_id":call.id,"content":content})
+    }
+
     pub(super) async fn execute(&self, call: &Call, outcome: &mut AgentTurnOutcome) -> Value {
+        if let Some(remote) = &self.target.remote_session {
+            let is_remote_mcp = matches!(call.name.as_str(), "mcp_list_tools" | "mcp_call_tool")
+                && self
+                    .target
+                    .external
+                    .as_deref()
+                    .is_some_and(|e| e.is_remote_mcp());
+            if self.permits(&call.name)
+                && (ollie_agent::tools::is_workspace_tool(&call.name) || is_remote_mcp)
+            {
+                return self.execute_remote(remote, call, outcome).await;
+            }
+        }
         // The model can request several searches in one batch. Complete the
         // protocol without another approval or request to a challenged service.
         if call.name == "web_search"

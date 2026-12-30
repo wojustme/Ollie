@@ -1299,7 +1299,7 @@ impl OllieStore {
                 || thread.active_agent_id != first.agent_id
                 || thread.execution_mode == AgentExecutionMode::Plan
                 || project.is_some_and(|p| {
-                    p.ssh.is_some()
+                    (p.ssh.is_some() && first.agent_id != ollie_core::OLLIE_AGENT_ID)
                         || p.max_execution_mode
                             .is_some_and(|max| max < AgentExecutionMode::Auto)
                 })

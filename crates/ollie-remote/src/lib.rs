@@ -1,6 +1,9 @@
 //! Versioned NDJSON shared by the desktop and the one-shot SSH helper.
 //! Frames omit local credentials and paths. Only approved MCP commands and staged blobs are portable.
 
+#[doc(hidden)]
+pub mod runtime;
+
 use ollie_agents::{
     AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest, ApprovalPrompt, ContextBlock,
     QuestionPrompt,
@@ -12,8 +15,9 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-// A v2 helper would ignore snapshot_edits and overwrite the original reference.
-pub const PROTOCOL_VERSION: u32 = 3;
+// Protocol v4 adds `BeginAgentSession` for remote `ollie-agent` workspace tool execution
+// and `ollie_agent_version` verification on `Probe`.
+pub const PROTOCOL_VERSION: u32 = ollie_agent::REMOTE_PROTOCOL_VERSION;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_STEERING_BYTES: usize = 64 * 1024;
 
@@ -96,9 +100,72 @@ impl std::fmt::Debug for ForwardedProxy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSessionInit {
+    pub workspace: Workspace,
+    pub seq: i64,
+    pub turn_id: String,
+    #[serde(default)]
+    pub mcp_servers: Vec<ollie_core::SshMcpServer>,
+    #[serde(default)]
+    pub allow_actions: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AgentToolCommand {
+    RunRead {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    PrepareAction {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+    ExecuteAction {
+        call_id: String,
+    },
+    DiscardAction {
+        call_id: String,
+    },
+    CancelTool,
+    Ping,
+    Finish {
+        outcome: Option<Box<AgentTurnOutcome>>,
+        error: Option<String>,
+        cancelled: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AgentToolReply {
+    Prepared {
+        call_id: String,
+        kind: ollie_core::ToolCallKind,
+        input_summary: String,
+        approval: Option<ollie_agent::tools::ApprovalDetail>,
+    },
+    Output {
+        call_id: String,
+        output: ollie_agent::tools::ToolOutput,
+    },
+    ToolError {
+        call_id: String,
+        message: String,
+    },
+    Discarded {
+        call_id: String,
+    },
+    Pong,
+    Finished(Box<Finished>),
+    Fatal(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Request {
     BeginStream,
     BeginProxiedStream(ForwardedProxy),
+    BeginAgentSession(Box<AgentSessionInit>),
     Probe,
     List {
         path: String,
@@ -232,8 +299,7 @@ impl Workspace {
                 (self.snapshot_ref((*seq).max(1), phase), remote)
             }
             RecoveryTarget::BeforeTurn { seq } => {
-                if remote
-                    || *seq <= 0
+                if *seq <= 0
                     || !matches!(request.latest, Some((tip, SnapshotPhase::Post)) if tip == *seq)
                 {
                     return Err(invalid());
@@ -374,6 +440,10 @@ pub enum Response {
         error: Option<String>,
     },
     Ready,
+    AgentSessionReady {
+        worktree_path: String,
+        agent_version: String,
+    },
     Probe(Probe),
     Directories(Directories),
     Repository(Repository),
@@ -405,6 +475,10 @@ pub struct Probe {
     pub codex_logged_in: bool,
     pub os: String,
     pub arch: String,
+    #[serde(default)]
+    pub ollie_agent_version: String,
+    #[serde(default)]
+    pub protocol_version: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -144,7 +144,7 @@ impl OllieEngine {
         // The previous turn's post snapshot may predate the user's own edits.
         // Use this turn's exact pre snapshot and keep the conversation intact.
         if let RecoveryTarget::BeforeTurn { seq } = target {
-            if project.ssh.is_some() || *seq < 1 || *seq != plan.state.tip {
+            if *seq < 1 || *seq != plan.state.tip {
                 return Err(stale());
             }
             let turn = self.store.turn_at(thread_id, *seq)?;

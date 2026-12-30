@@ -1650,15 +1650,56 @@ export const previewBackend = {
       sshTrusted.add(identity);
     }
     if (host !== "gpu-lab" && !sshInstalled.has(identity)) {
-      if (!install || expectedIdentity !== identity) {
-        return { ...binding, state: "install_required", message: "~/.ollie/remote/" };
+      const autoSync = !install && expectedIdentity === identity && !fingerprint;
+      if (!install && !autoSync) {
+        return {
+          ...binding,
+          state: "install_required",
+          message: "~/.ollie/remote/",
+          agentSync: {
+            reason: "missing",
+            remoteVersion: null,
+            desktopVersion: "1.7.0",
+            autoUpdated: false,
+          },
+        };
       }
       sshInstalled.add(identity);
+      sshConnections.add(identity);
+      const agents = clone(previewRemoteAgents);
+      emit({ type: "ssh_status_changed", identity, connected: true, agents });
+      return {
+        ...binding,
+        state: "ready",
+        message: "",
+        home: "/home/lin",
+        agents,
+        ollieAgentVersion: "1.7.0",
+        agentSync: {
+          reason: "missing",
+          remoteVersion: null,
+          desktopVersion: "1.7.0",
+          autoUpdated: autoSync,
+        },
+      };
     }
     sshConnections.add(identity);
     const agents = clone(previewRemoteAgents);
     emit({ type: "ssh_status_changed", identity, connected: true, agents });
-    return { ...binding, state: "ready", message: "", home: "/home/lin", agents };
+    return {
+      ...binding,
+      state: "ready",
+      message: "",
+      home: "/home/lin",
+      agents,
+      ollieAgentVersion: "1.7.0",
+      agentSync: {
+        reason: "up_to_date",
+        remoteVersion: "1.7.0",
+        desktopVersion: "1.7.0",
+        autoUpdated: false,
+      },
+    };
   },
 
   async sshAgents(ssh: SshBinding): Promise<AgentDoctorItem[]> {
@@ -1793,7 +1834,6 @@ export const previewBackend = {
       : undefined;
     const activeAgentId = input.agentId ?? proj?.defaultAgentId ?? db.settings.defaultAgentId;
     const builtin = isBuiltinAgent(activeAgentId, db.customAgents);
-    if (builtin && proj?.ssh) throw new Error("Ollie is available for local projects only.");
     const desktop = !builtin && !proj && !input.agentId && !input.modelId
       ? db.settings.agentOverrides?.[activeAgentId] : undefined;
     const defaultModel = builtin ? builtinDefault(getLlmConfig(), proj)
@@ -1864,7 +1904,6 @@ export const previewBackend = {
     const thread = db.threads.find((t) => t.threadId === input.threadId);
     if (!thread) throw new Error("Thread not found");
     const builtin = isBuiltinAgent(input.activeAgentId ?? thread.activeAgentId, db.customAgents);
-    if (builtin && previewSsh(thread)) throw new Error("Ollie is available for local projects only.");
     if (input.title !== undefined) thread.title = input.title;
     if (builtin) {
       const project = db.projects.find(p => p.projectId === thread.projectId);
@@ -2075,9 +2114,9 @@ export const previewBackend = {
       builtinModelTools = target.model.tools;
       const reasoningEffort = input.reasoningEffort !== undefined ? input.reasoningEffort :
         selected === modelId ? thread.reasoningEffort : !input.modelId ? builtinDefaultEffort(config, project) : null;
-      if (project?.ssh || input.inferenceSpeed || input.autoReview ||
+      if (input.inferenceSpeed || input.autoReview ||
           !executionGrantMatches(input, selected, clampExecutionMode(thread.executionMode, project?.maxExecutionMode)) ||
-          !toolsAvailable(input, db.settings, target.model.tools) ||
+          !toolsAvailable(input, db.settings, target.model.tools, project?.ssh) ||
           toolStateIssue(input.toolGrants, previewChrome, db.threadComputerScopes[thread.threadId]) ||
           builtinInputIssue(target, input.attachments, reasoningEffort) ||
           (input.allowProjectRead && (!project || !target.model.tools))) {
@@ -2087,8 +2126,8 @@ export const previewBackend = {
     }
     const remote = requireSshOnline(thread);
     if (remote) {
-      if (!previewRemoteAgents.some((a) => a.agentId === agentId) ||
-          !["plan", "supervised"].includes(input.executionMode ?? thread.executionMode)) {
+      if (!builtin && (!previewRemoteAgents.some((a) => a.agentId === agentId) ||
+          !["plan", "supervised"].includes(input.executionMode ?? thread.executionMode))) {
         throw new Error("Remote projects require a remote agent in Plan or Supervised mode");
       }
       if (input.autoReview && !reviewerFor(agentId)) throw new Error("No peer reviewer");
@@ -2504,11 +2543,11 @@ export const previewBackend = {
     const target = db.pendingApprovals[idx]!;
     const thread = db.threads.find((t) => t.threadId === target.threadId);
     const ssh = previewSsh(thread);
+    const isBuiltinApproval = target.agentId === "ollie";
     if (
       ssh &&
       (decision === "allow_always" ||
-        decision === "allow_turn" ||
-        decision === "allow_session" ||
+        (!isBuiltinApproval && (decision === "allow_turn" || decision === "allow_session")) ||
         !sshConnections.has(ssh.identity))
     ) {
       throw new Error("Only a connected SSH session can grant a one-time approval");

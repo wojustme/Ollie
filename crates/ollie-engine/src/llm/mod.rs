@@ -29,6 +29,7 @@ pub(super) struct Target {
     pub(super) extended_read: bool,
     pub(super) allow_actions: bool,
     pub(super) planning: bool,
+    pub(super) remote_session: Option<std::sync::Arc<crate::remote::RemoteAgentSession>>,
 }
 
 pub(super) fn validate_input(

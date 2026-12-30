@@ -103,7 +103,7 @@ jobs:
           echo "Verified release version: $version (tag=${TAG:-none})"
 
   build-linux-helper:
-    name: Build remote helper (Linux x86_64)
+    name: Build remote ollie-agent (Linux x86_64)
     needs: [prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -117,15 +117,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-remote-linux-x64
-      - name: Build and verify the static helper
+      - name: Build and verify the static ollie-agent
         run: |
           set -euo pipefail
-          cargo build --locked --release -p ollie-remote --bin ollie-remote --target x86_64-unknown-linux-musl
-          file target/x86_64-unknown-linux-musl/release/ollie-remote | grep -E 'ELF 64-bit.*x86-64.*static'
+          cargo build --locked --release -p ollie-remote --bin ollie-agent --target x86_64-unknown-linux-musl
+          file target/x86_64-unknown-linux-musl/release/ollie-agent | grep -E 'ELF 64-bit.*x86-64.*static'
+          target/x86_64-unknown-linux-musl/release/ollie-agent --version --json | grep -F "\"version\":\"${{ needs.prepare.outputs.version }}\""
       - uses: actions/upload-artifact@v7
         with:
-          name: ollie-remote-linux-x64
-          path: target/x86_64-unknown-linux-musl/release/ollie-remote
+          name: ollie-agent-linux-x64
+          path: target/x86_64-unknown-linux-musl/release/ollie-agent
           if-no-files-found: error
           retention-days: 14
 
@@ -171,14 +172,14 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: ollie-remote-linux-x64
+          name: ollie-agent-linux-x64
           path: remote-artifact
 
       - name: Build & verify macOS DMGs (aarch64 + x64)
         shell: bash
         env:
           CI: true
-          OLLIE_BUNDLE_LINUX_HELPER: ${{ github.workspace }}/remote-artifact/ollie-remote
+          OLLIE_BUNDLE_LINUX_X64_AGENT: ${{ github.workspace }}/remote-artifact/ollie-agent
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -346,14 +347,14 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: ollie-remote-linux-x64
+          name: ollie-agent-linux-x64
           path: remote-artifact
 
       - name: Build Tauri v2 Windows NSIS EXE installer
         shell: bash
         env:
           CI: true
-          OLLIE_BUNDLE_LINUX_HELPER: ${{ github.workspace }}/remote-artifact/ollie-remote
+          OLLIE_BUNDLE_LINUX_X64_AGENT: ${{ github.workspace }}/remote-artifact/ollie-agent
         run: |
           set -euo pipefail
           rm -rf target/x86_64-pc-windows-msvc/release/bundle

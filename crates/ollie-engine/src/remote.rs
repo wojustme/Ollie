@@ -5,8 +5,8 @@ use crate::codex_proxy::CodexProxy;
 use ollie_agents::{AgentError, AgentTurnOutcome, CancellationToken};
 use ollie_core::{SshBinding, SshProbe, SshProxy, SshTarget};
 use ollie_remote::{
-    read_frame, write_frame, Control, Finished, Prepared, Repository, Request, Response, Run,
-    Status, Workspace,
+    read_frame, write_frame, AgentSessionInit, AgentToolCommand, AgentToolReply, Control, Finished,
+    Prepared, Repository, Request, Response, Run, Status, Workspace,
 };
 use ollie_workspace::{snapshot::snapshot_ref_for, DiffView};
 use std::time::Duration;
@@ -27,6 +27,7 @@ pub(super) struct Session {
     binding: SshBinding,
     revoked: CancellationToken,
     agents: Mutex<Vec<AgentDoctorItem>>,
+    ollie_agent_version: Mutex<Option<String>>,
     steering: Mutex<HashMap<String, mpsc::Sender<Steering>>>,
 }
 
@@ -245,6 +246,7 @@ impl OllieEngine {
             },
             revoked: CancellationToken::new(),
             agents: Mutex::default(),
+            ollie_agent_version: Mutex::default(),
             steering: Mutex::default(),
         });
         let info = match rpc(&ssh, Request::Probe).await? {
@@ -252,18 +254,24 @@ impl OllieEngine {
             Response::Error(e) => return Err(OllieError::Agent(e)),
             _ => return Err(protocol_error()),
         };
+        if info.ollie_agent_version != env!("CARGO_PKG_VERSION")
+            || info.protocol_version != ollie_remote::PROTOCOL_VERSION
+        {
+            return Err(OllieError::Config(format!(
+                "Remote ollie-agent version mismatch (remote: '{}', protocol v{}; desktop: '{}', protocol v{}). Reconnect to sync.",
+                info.ollie_agent_version,
+                info.protocol_version,
+                env!("CARGO_PKG_VERSION"),
+                ollie_remote::PROTOCOL_VERSION
+            )));
+        }
         if info.git_version.is_none() {
             return Err(OllieError::Git(
                 "Git is unavailable on the remote PATH".into(),
             ));
         }
         probe.agents = available_agents(&info.agent_ids);
-        if probe.agents.is_empty() {
-            return Err(OllieError::Agent(
-                "Install and sign into Codex, Claude Code, Antigravity (agy) or DeepSeek Harness (dsh) on the remote PATH first"
-                    .into(),
-            ));
-        }
+        probe.ollie_agent_version = Some(info.ollie_agent_version.clone());
         probe.home = Some(info.home);
         let session = self
             .ssh
@@ -272,6 +280,7 @@ impl OllieEngine {
             .or_insert(ssh)
             .clone();
         *session.agents.lock() = probe.agents.clone();
+        *session.ollie_agent_version.lock() = Some(info.ollie_agent_version);
         // A previous crash may have interrupted the desktop between dispatch
         // and the final receipt. Never retry a write while reconciling.
         for (thread_id, _) in self.store.pending_ssh_turns()? {
@@ -318,22 +327,49 @@ impl OllieEngine {
     }
 
     pub(super) fn default_ssh_agent(&self, ssh: &SshBinding) -> OllieResult<String> {
-        self.session(ssh)?
-            .agents
-            .lock()
+        let session = self.session(ssh)?;
+        let desktop_default = self
+            .store
+            .get_settings()
+            .ok()
+            .map(|s| s.default_agent_id);
+        let builtin_ready = self.is_llm_agent(ollie_core::OLLIE_AGENT_ID).unwrap_or(false)
+            && self.check_builtin_enabled().is_ok()
+            && session.ollie_agent_version.lock().is_some();
+        let agents = session.agents.lock();
+        if builtin_ready
+            && (desktop_default.as_deref() == Some(ollie_core::OLLIE_AGENT_ID)
+                || agents.is_empty())
+        {
+            return Ok(ollie_core::OLLIE_AGENT_ID.to_owned());
+        }
+        if let Some(preferred) = desktop_default.as_deref() {
+            if agents.iter().any(|agent| agent.agent_id == preferred) {
+                return Ok(preferred.to_owned());
+            }
+        }
+        agents
             .first()
             .map(|agent| agent.agent_id.clone())
+            .or_else(|| builtin_ready.then(|| ollie_core::OLLIE_AGENT_ID.to_owned()))
             .ok_or_else(|| OllieError::Agent("No available SSH agent".into()))
     }
 
     pub(super) fn check_ssh_agent(&self, ssh: &SshBinding, id: Option<&str>) -> OllieResult<()> {
         if let Some(id) = id {
-            if !self
-                .session(ssh)?
+            let trimmed = id.trim();
+            let session = self.session(ssh)?;
+            if trimmed == ollie_core::OLLIE_AGENT_ID && self.is_llm_agent(trimmed)? {
+                self.check_builtin_enabled()?;
+                if session.ollie_agent_version.lock().is_some() {
+                    return Ok(());
+                }
+            }
+            if !session
                 .agents
                 .lock()
                 .iter()
-                .any(|item| item.agent_id == id.trim())
+                .any(|item| item.agent_id == trimmed)
             {
                 return Err(OllieError::InvalidInput(format!(
                     "'{id}' is unavailable on {}. Install and sign in on the remote host, then reconnect.",
@@ -1032,4 +1068,362 @@ async fn send<W: tokio::io::AsyncWrite + Unpin, T: serde::Serialize>(
         .await
         .map_err(|_| OllieError::Agent("SSH write timed out".into()))??;
     Ok(())
+}
+
+/// Active per-turn SSH tool channel for the built-in `ollie-agent`.
+/// Desktop drives LLM requests using local credentials; remote `ollie-agent`
+/// holds the worktree lock, turn lock, and pinned file handles across approvals.
+pub(crate) struct RemoteAgentSession {
+    session: Arc<Session>,
+    channel: tokio::sync::Mutex<Option<Channel>>,
+    workspace: Workspace,
+    seq: i64,
+    worktree_path: String,
+}
+
+impl RemoteAgentSession {
+    pub(crate) fn worktree_path(&self) -> &str {
+        &self.worktree_path
+    }
+
+    pub(crate) async fn ping(&self) -> Result<(), String> {
+        let mut guard = self.channel.lock().await;
+        let Some(ch) = guard.as_mut() else {
+            return Err("SSH agent session closed.".into());
+        };
+        send(&mut ch.input, &AgentToolCommand::Ping)
+            .await
+            .map_err(|e| e.to_string())?;
+        match timeout(Duration::from_secs(20), read_frame::<_, AgentToolReply>(&mut ch.output))
+            .await
+        {
+            Ok(Ok(AgentToolReply::Pong)) => Ok(()),
+            _ => {
+                *guard = None;
+                Err("SSH agent heartbeat failed.".into())
+            }
+        }
+    }
+
+    pub(crate) async fn run_read(
+        &self,
+        call: &ollie_agent::tools::Call,
+        cancel: &CancellationToken,
+    ) -> Result<ollie_agent::tools::ToolOutput, String> {
+        let mut guard = self.channel.lock().await;
+        let Some(ch) = guard.as_mut() else {
+            return Err("SSH connection lost.".into());
+        };
+        let cmd = AgentToolCommand::RunRead {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        };
+        send(&mut ch.input, &cmd).await.map_err(|e| e.to_string())?;
+        let reply = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("Cancelled".into()),
+            _ = self.session.revoked.cancelled() => return Err("SSH disconnected.".into()),
+            res = timeout(Duration::from_secs(60), read_frame::<_, AgentToolReply>(&mut ch.output)) => {
+                res.map_err(|_| "Remote tool request timed out.".to_owned())?
+                    .map_err(|_| "SSH connection lost during remote read.".to_owned())?
+            }
+        };
+        match reply {
+            AgentToolReply::Output { call_id, output } if call_id == call.id => Ok(output),
+            AgentToolReply::ToolError { call_id, message } if call_id == call.id => Err(message),
+            AgentToolReply::Fatal(msg) => {
+                *guard = None;
+                Err(msg)
+            }
+            _ => {
+                *guard = None;
+                Err("Unexpected response from remote ollie-agent.".into())
+            }
+        }
+    }
+
+    pub(crate) async fn prepare_action(
+        &self,
+        call: &ollie_agent::tools::Call,
+        cancel: &CancellationToken,
+    ) -> Result<
+        (
+            ollie_core::ToolCallKind,
+            String,
+            Option<ollie_agent::tools::ApprovalDetail>,
+        ),
+        String,
+    > {
+        let mut guard = self.channel.lock().await;
+        let Some(ch) = guard.as_mut() else {
+            return Err("SSH connection lost.".into());
+        };
+        let cmd = AgentToolCommand::PrepareAction {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        };
+        send(&mut ch.input, &cmd).await.map_err(|e| e.to_string())?;
+        let reply = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("Cancelled".into()),
+            _ = self.session.revoked.cancelled() => return Err("SSH disconnected.".into()),
+            res = timeout(Duration::from_secs(60), read_frame::<_, AgentToolReply>(&mut ch.output)) => {
+                res.map_err(|_| "Remote tool preparation timed out.".to_owned())?
+                    .map_err(|_| "SSH connection lost during remote tool preparation.".to_owned())?
+            }
+        };
+        match reply {
+            AgentToolReply::Prepared {
+                call_id,
+                kind,
+                input_summary,
+                approval,
+            } if call_id == call.id => Ok((kind, input_summary, approval)),
+            AgentToolReply::ToolError { call_id, message } if call_id == call.id => Err(message),
+            AgentToolReply::Fatal(msg) => {
+                *guard = None;
+                Err(msg)
+            }
+            _ => {
+                *guard = None;
+                Err("Unexpected response from remote ollie-agent.".into())
+            }
+        }
+    }
+
+    pub(crate) async fn execute_action(
+        &self,
+        call_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ollie_agent::tools::ToolOutput, String> {
+        let mut guard = self.channel.lock().await;
+        let Some(mut ch) = guard.take() else {
+            return Err("SSH connection lost.".into());
+        };
+        send(
+            &mut ch.input,
+            &AgentToolCommand::ExecuteAction {
+                call_id: call_id.to_owned(),
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let mut pulse = tokio::time::interval(Duration::from_secs(15));
+        pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        pulse.tick().await;
+        let mut cancelling = false;
+        let mut stop_at = Instant::now();
+
+        loop {
+            let reply = {
+                let read = read_frame::<_, AgentToolReply>(&mut ch.output);
+                tokio::pin!(read);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = self.session.revoked.cancelled() => {
+                            return Err("SSH disconnected.".into());
+                        }
+                        _ = cancel.cancelled(), if !cancelling => {
+                            cancelling = true;
+                            stop_at = Instant::now() + Duration::from_secs(15);
+                            let _ = send(&mut ch.input, &AgentToolCommand::CancelTool).await;
+                        }
+                        _ = tokio::time::sleep_until(stop_at), if cancelling => {
+                            return Err("Cancelled".into());
+                        }
+                        _ = pulse.tick(), if !cancelling => {
+                            if send(&mut ch.input, &AgentToolCommand::Ping).await.is_err() {
+                                return Err("SSH connection lost.".into());
+                            }
+                        }
+                        frame = &mut read => match frame {
+                            Ok(r) => break r,
+                            Err(_) => {
+                                return Err("SSH connection lost during remote execution.".into());
+                            }
+                        }
+                    }
+                }
+            };
+            match reply {
+                AgentToolReply::Pong => continue,
+                AgentToolReply::Output {
+                    call_id: id,
+                    output,
+                } if id == call_id => {
+                    *guard = Some(ch);
+                    return Ok(output);
+                }
+                AgentToolReply::ToolError {
+                    call_id: id,
+                    message,
+                } if id == call_id => {
+                    *guard = Some(ch);
+                    return Err(message);
+                }
+                AgentToolReply::Fatal(msg) => {
+                    return Err(msg);
+                }
+                _ => {
+                    return Err("Unexpected response from remote ollie-agent.".into());
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn discard_action(&self, call_id: &str) {
+        let mut guard = self.channel.lock().await;
+        let Some(ch) = guard.as_mut() else {
+            return;
+        };
+        if send(
+            &mut ch.input,
+            &AgentToolCommand::DiscardAction {
+                call_id: call_id.to_owned(),
+            },
+        )
+        .await
+        .is_err()
+        {
+            *guard = None;
+            return;
+        }
+        if !matches!(
+            timeout(Duration::from_secs(10), read_frame::<_, AgentToolReply>(&mut ch.output)).await,
+            Ok(Ok(AgentToolReply::Discarded { .. }))
+        ) {
+            *guard = None;
+        }
+    }
+
+    pub(crate) async fn finish(
+        &self,
+        engine: &OllieEngine,
+        outcome: Option<AgentTurnOutcome>,
+        error: Option<String>,
+        cancelled: bool,
+    ) -> OllieResult<Finished> {
+        let mut guard = self.channel.lock().await;
+        let Some(mut ch) = guard.take() else {
+            engine.lost(&self.session);
+            return Err(OllieError::Agent(UNCONFIRMED.into()));
+        };
+        let cmd = AgentToolCommand::Finish {
+            outcome: outcome.map(Box::new),
+            error,
+            cancelled,
+        };
+        let res = async {
+            send(&mut ch.input, &cmd).await?;
+            loop {
+                match timeout(
+                    Duration::from_secs(60),
+                    read_frame::<_, AgentToolReply>(&mut ch.output),
+                )
+                .await
+                .map_err(|_| OllieError::Agent("Remote agent finalization timed out".into()))??
+                {
+                    AgentToolReply::Pong => continue,
+                    AgentToolReply::Finished(done) => return Ok(*done),
+                    AgentToolReply::Fatal(msg) => return Err(OllieError::Agent(msg)),
+                    _ => return Err(protocol_error()),
+                }
+            }
+        }
+        .await;
+        ch.finish().await;
+        match res {
+            Ok(done)
+                if validate_post(
+                    &done,
+                    &self.workspace.thread_id,
+                    self.seq,
+                    self.workspace
+                        .snapshot_edits
+                        .get(&self.seq)
+                        .map(String::as_str),
+                )
+                .is_ok() =>
+            {
+                Ok(done)
+            }
+            _ => {
+                engine.lost(&self.session);
+                Err(OllieError::Agent(UNCONFIRMED.into()))
+            }
+        }
+    }
+}
+
+impl OllieEngine {
+    pub(super) async fn open_remote_agent_session(
+        self: &Arc<Self>,
+        run: &RemoteTurn,
+        turn_id: &str,
+        allow_actions: bool,
+        cancel: &CancellationToken,
+    ) -> OllieResult<Arc<RemoteAgentSession>> {
+        if cancel.is_cancelled() {
+            return Err(OllieError::Cancelled("Turn cancelled.".into()));
+        }
+        let session = &run.session;
+        if !Arc::ptr_eq(session, &self.session(session)?) {
+            return Err(OllieError::Agent("SSH connection replaced".into()));
+        }
+        let opened = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(OllieError::Cancelled("Turn cancelled.".into())),
+            res = timeout(REQUEST_TIMEOUT, async {
+                let mut channel = Channel::open(session).await?;
+                let init = Request::BeginAgentSession(Box::new(AgentSessionInit {
+                    workspace: run.workspace.clone(),
+                    seq: run.seq,
+                    turn_id: turn_id.to_owned(),
+                    mcp_servers: run.mcp_servers.clone(),
+                    allow_actions,
+                }));
+                write_frame(&mut channel.input, &init).await?;
+                match read_frame(&mut channel.output).await? {
+                    Response::AgentSessionReady {
+                        worktree_path,
+                        agent_version,
+                    } => {
+                        if agent_version != env!("CARGO_PKG_VERSION") {
+                            return Err(OllieError::Config(format!(
+                                "Remote ollie-agent version mismatch (remote: {agent_version}; desktop: {}). Reconnect to sync.",
+                                env!("CARGO_PKG_VERSION")
+                            )));
+                        }
+                        Ok((channel, worktree_path))
+                    }
+                    Response::Error(e) => Err(OllieError::Agent(e)),
+                    _ => Err(protocol_error()),
+                }
+            }) => res.map_err(|_| OllieError::Agent("SSH agent handshake timed out".into()))?,
+        };
+        let (channel, worktree_path) = match opened {
+            Ok(pair) => pair,
+            Err(err) => {
+                if !matches!(err, OllieError::Config(_)) {
+                    self.lost(session);
+                }
+                return Err(err);
+            }
+        };
+        if session.revoked.is_cancelled() {
+            return Err(OllieError::Agent("SSH disconnected before dispatch".into()));
+        }
+        self.store.begin_ssh_dispatch(turn_id)?;
+        Ok(Arc::new(RemoteAgentSession {
+            session: Arc::clone(session),
+            channel: tokio::sync::Mutex::new(Some(channel)),
+            workspace: run.workspace.clone(),
+            seq: run.seq,
+            worktree_path,
+        }))
+    }
 }

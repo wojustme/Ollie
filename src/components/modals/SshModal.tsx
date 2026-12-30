@@ -9,7 +9,7 @@ import * as cmd from "../../ipc/commands";
 import {
   confirmSshProbe, parseSshProxy, parseSshTarget, remoteChild, remoteParent, sshBinding, sshLabel, sshProxyDraft,
 } from "../../ipc/ssh";
-import { storeActions, useStoreSelector } from "../../ipc/store";
+import { pushToast, storeActions, useStoreSelector } from "../../ipc/store";
 import type { ConnectSshInput, ProjectRecord, RemoteDirs, SshBinding, SshProbe } from "../../ipc/types";
 import { Select } from "../Select";
 import { useProjectAgents } from "../useProjectAgents";
@@ -81,6 +81,9 @@ export function useSshConnection(active: boolean, binding?: SshBinding) {
       }
       if (result.state === "ready") {
         storeActions.setSshConnected(result.identity, true, result.agents);
+        if (result.agentSync?.autoUpdated) {
+          pushToast(t("sshAgentAutoUpdated", { version: result.agentSync.desktopVersion }));
+        }
         if (binding) {
           close();
           return;
@@ -129,6 +132,8 @@ export function useSshConnection(active: boolean, binding?: SshBinding) {
   }
 
   const trust = probe?.state === "untrusted";
+  const isUpdate = probe?.state === "install_required" &&
+    (probe.agentSync?.reason === "version_mismatch" || probe.agentSync?.reason === "checksum_mismatch");
   const confirm = probe && confirmSshProbe(probe, binding);
   const back = () => {
     setError("");
@@ -156,7 +161,7 @@ export function useSshConnection(active: boolean, binding?: SshBinding) {
           <button className="btn btn-primary" onClick={submit}
             disabled={!probe && !binding && (manual ? !host.trim() : !alias)}>
             {probe && !trust && <Download size={14} />}
-            {t(probe ? trust ? "sshTrust" : "sshInstall" : binding ? "sshReconnect" : "sshConnect")}
+            {t(probe ? trust ? "sshTrust" : isUpdate ? "sshUpdate" : "sshInstall" : binding ? "sshReconnect" : "sshConnect")}
             {!probe && <ArrowRight size={14} />}
           </button>
         )}
@@ -169,7 +174,7 @@ export function useSshConnection(active: boolean, binding?: SshBinding) {
         <div className="ssh-progress" role="status">
           <Loader2 className="spin" size={22} />
           <strong><bdi>{sshLabel(busy.target)}</bdi></strong>
-          <span>{t(busy.install ? "sshInstalling" : "sshConnecting")}</span>
+          <span>{t(busy.install ? (isUpdate ? "sshUpdating" : "sshInstalling") : "sshConnecting")}</span>
         </div>
       ) : probe ? (
         <>
@@ -242,7 +247,7 @@ export function useSshConnection(active: boolean, binding?: SshBinding) {
 
   const title = probe ? trust
     ? <><Fingerprint size={17} />{t("sshVerify")}</>
-    : <><Package size={17} />{t("sshInstallTitle")}</>
+    : <><Package size={17} />{t(isUpdate ? "sshUpdateTitle" : "sshInstallTitle")}</>
     : binding ? <><Server size={17} />{t("sshReconnect")}</>
     : <><FolderGit2 size={16} />{t("createProject")}</>;
   return { dialog: <ModalShell onClose={close} title={title} footer={footer}>{fields}</ModalShell> };
@@ -290,7 +295,7 @@ function RemoteAgentField({ ssh, value, onChange, disabled }: {
   ssh: SshBinding; value: string; onChange: (id: string) => void; disabled: boolean;
 }) {
   const { t } = useI18n();
-  const { selectableAgents, unavailable } = useProjectAgents(ssh, value);
+  const { selectableAgents, unavailable } = useProjectAgents(ssh, value, { includeBuiltin: true });
   return (
     <div className="field-group">
       <span className="field-label">{t("defaultAgent")}</span>
@@ -314,9 +319,14 @@ function RemoteRepository({ ssh, onBack }: { ssh: SshBinding; onBack: () => void
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const connected = useStoreSelector((s) => s.connectedSsh.has(ssh.identity));
-  const { selectableAgents } = useProjectAgents(ssh);
+  const desktopDefaultAgent = useStoreSelector((s) => s.settings.defaultAgentId);
+  const { selectableAgents } = useProjectAgents(ssh, undefined, { includeBuiltin: true });
   const [selection, setSelection] = useState("");
-  const agentId = selectableAgents.find((a) => a.id === selection)?.id ?? selectableAgents[0]?.id ?? "";
+  const preferredDefault =
+    selectableAgents.find((a) => a.id === desktopDefaultAgent && a.installed)?.id ??
+    selectableAgents.find((a) => a.installed)?.id ??
+    selectableAgents[0]?.id ?? "";
+  const agentId = selectableAgents.find((a) => a.id === selection)?.id ?? preferredDefault;
   const mounted = useRef(false);
   const selected = listing?.entries.find((entry) => remoteChild(listing.path, entry.name) === path);
 
@@ -355,7 +365,7 @@ function RemoteRepository({ ssh, onBack }: { ssh: SshBinding; onBack: () => void
       ssh: { ...ssh, proxy, mcpServers: mcp.servers },
       defaultAgentId: agentId,
       defaultExecutionMode: "supervised",
-      maxExecutionMode: "supervised",
+      maxExecutionMode: null,
       worktreePolicy: "isolated_worktree",
     });
     if (created && mounted.current) {

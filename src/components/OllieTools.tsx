@@ -3,7 +3,7 @@ import { useI18n } from "../i18n";
 import { computerAutoAvailable, enabledMcpServices, toolDisabledReason, TOOL_GROUPS, TOOL_LABELS } from "../ipc/ollieTools";
 import { searchProviders } from "../ipc/llm";
 import { storeActions, useStoreSelector } from "../ipc/store";
-import type { AgentExecutionMode, AppSettings, OllieToolGrant, ThreadComputerScope } from "../ipc/types";
+import type { AgentExecutionMode, AppSettings, OllieToolGrant, SshBinding, ThreadComputerScope } from "../ipc/types";
 import { ComposerPopover } from "./ComposerPopover";
 
 const icons = { web: Globe2, browser: PanelsTopLeft, computer: Monitor, mcp: Plug, parallel: GitFork };
@@ -17,10 +17,11 @@ interface Options {
   toggle: (group: OllieToolGrant) => void;
 }
 
-export function OllieToolPicker({ selected, disabled, toggle, mode, settings, computerScope }: Options & {
+export function OllieToolPicker({ selected, disabled, toggle, mode, settings, computerScope, ssh }: Options & {
   settings: AppSettings;
   mode: AgentExecutionMode;
   computerScope?: ThreadComputerScope;
+  ssh?: SshBinding | null;
 }) {
   const { t, locale } = useI18n();
   const fallback = useStoreSelector(s => s.llmConfig.searchFallback?.provider);
@@ -44,9 +45,9 @@ export function OllieToolPicker({ selected, disabled, toggle, mode, settings, co
           {TOOL_GROUPS.map(group => {
             const Icon = icons[group];
             if (group === "computer") {
-              const unavailable = toolDisabledReason(group, settings, mode) ||
+              const unavailable = toolDisabledReason(group, settings, mode, ssh) ||
                 (computerScope?.mode === "paused" ? "ollieComputerAutoPaused" : null);
-              const autoActive = !unavailable && computerAutoAvailable(settings, mode, computerScope);
+              const autoActive = !unavailable && computerAutoAvailable(settings, mode, computerScope, ssh);
               const detail = unavailable ? t(unavailable) : t("ollieComputerAutoHint");
               return (
                 <div key={group}
@@ -64,10 +65,13 @@ export function OllieToolPicker({ selected, disabled, toggle, mode, settings, co
                 </div>
               );
             }
-            const unavailable = toolDisabledReason(group, settings, mode);
+            const unavailable = toolDisabledReason(group, settings, mode, ssh);
             const active = selected.includes(group);
+            const mcpNames = ssh
+              ? (ssh.mcpServers ?? []).map(s => s.id)
+              : enabledMcpServices(settings).map(s => s.name);
             const detail = unavailable ? t(unavailable) : group === "mcp"
-              ? t(hints.mcp, { servers: enabledMcpServices(settings).map(s => s.name).join(locale === "zh-CN" ? "、" : ", ") })
+              ? t(hints.mcp, { servers: mcpNames.join(locale === "zh-CN" ? "、" : ", ") })
               : group === "web" && fallback ? t("ollieWebFallbackHint", { provider: searchProviders[fallback].label })
               : t(hints[group]);
             return (

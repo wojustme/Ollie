@@ -809,3 +809,165 @@ async fn recovery_ssh_previews_guarded_history_and_restores_a_rescue() {
     ));
     assert_eq!(fs::read_to_string(file).unwrap(), "snapshot");
 }
+
+#[tokio::test]
+async fn ollie_agent_binary_reports_version_and_runs_remote_workspace_tool_session() {
+    use ollie_agent::VersionInfo;
+    use ollie_remote::{
+        AgentSessionInit, AgentToolCommand, AgentToolReply, RecoveryRequest, RecoveryTarget,
+        WorktreeAction as Action, WorktreeReply as Reply,
+    };
+    use ollie_workspace::SnapshotPhase;
+
+    // 1. Verify `--version --json` contract on the unified `ollie-agent` binary
+    let ver_out = Command::new(env!("CARGO_BIN_EXE_ollie-agent"))
+        .args(["--version", "--json"])
+        .output()
+        .await
+        .unwrap();
+    assert!(ver_out.status.success());
+    let ver: VersionInfo = serde_json::from_slice(&ver_out.stdout).unwrap();
+    assert_eq!(ver.name, "ollie-agent");
+    assert_eq!(ver.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(ver.protocol_version, ollie_remote::PROTOCOL_VERSION);
+
+    // 2. Run a full `BeginAgentSession` over `ollie-agent remote-stdio`
+    let (home, mut ws) = fixture().await;
+    let Response::Probe(probe) = rpc(&home, Request::Probe).await else {
+        panic!("expected probe");
+    };
+    assert_eq!(probe.ollie_agent_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(probe.protocol_version, ollie_remote::PROTOCOL_VERSION);
+
+    prepare(&home, &mut ws, 1).await;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ollie-agent"))
+        .arg("remote-stdio")
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var("PATH").unwrap())
+        .current_dir(home.path())
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let init = Request::BeginAgentSession(Box::new(AgentSessionInit {
+        workspace: ws.clone(),
+        seq: 1,
+        turn_id: "turn_agent_1".into(),
+        mcp_servers: vec![],
+        allow_actions: true,
+    }));
+    write_frame(&mut stdin, &init).await.unwrap();
+    let ready: Response = read_frame(&mut stdout).await.unwrap();
+    let Response::AgentSessionReady {
+        worktree_path,
+        agent_version,
+    } = ready
+    else {
+        panic!("expected AgentSessionReady, got {ready:?}");
+    };
+    assert_eq!(agent_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(Some(worktree_path.clone()), ws.worktree_path);
+
+    // Prepare + Execute `create_file`
+    write_frame(
+        &mut stdin,
+        &AgentToolCommand::PrepareAction {
+            call_id: "c1".into(),
+            name: "create_file".into(),
+            arguments: serde_json::json!({
+                "path": "remote_agent_note.txt",
+                "content": "hello from remote ollie-agent\n"
+            })
+            .to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let prep: AgentToolReply = read_frame(&mut stdout).await.unwrap();
+    assert!(matches!(
+        prep,
+        AgentToolReply::Prepared { ref call_id, approval: Some(_), .. } if call_id == "c1"
+    ));
+
+    write_frame(
+        &mut stdin,
+        &AgentToolCommand::ExecuteAction {
+            call_id: "c1".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let exec_out: AgentToolReply = read_frame(&mut stdout).await.unwrap();
+    assert!(matches!(
+        exec_out,
+        AgentToolReply::Output { ref call_id, ref output } if call_id == "c1" && output.ok
+    ));
+
+    // Read back via 1-RTT `RunRead`
+    write_frame(
+        &mut stdin,
+        &AgentToolCommand::RunRead {
+            call_id: "c2".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({ "path": "remote_agent_note.txt" }).to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let read_out: AgentToolReply = read_frame(&mut stdout).await.unwrap();
+    let AgentToolReply::Output { output, .. } = read_out else {
+        panic!("expected read output, got {read_out:?}");
+    };
+    assert!(output.content.contains("hello from remote ollie-agent"));
+
+    // Finish session & verify post snapshot + receipt
+    write_frame(
+        &mut stdin,
+        &AgentToolCommand::Finish {
+            outcome: None,
+            error: None,
+            cancelled: false,
+        },
+    )
+    .await
+    .unwrap();
+    let fin: AgentToolReply = read_frame(&mut stdout).await.unwrap();
+    let AgentToolReply::Finished(done) = fin else {
+        panic!("expected Finished, got {fin:?}");
+    };
+    assert!(done.post_snapshot_ref.is_some());
+    assert!(child.wait().await.unwrap().success());
+
+    // 3. Verify `BeforeTurn` recovery works remotely for Ollie Agent turns
+    let before_turn = Request::Worktree {
+        workspace: ws.clone(),
+        action: Action::ReviewRecovery(Box::new(RecoveryRequest {
+            target: RecoveryTarget::BeforeTurn { seq: 1 },
+            latest: Some((1, SnapshotPhase::Post)),
+            reviewed: None,
+        })),
+    };
+    let Response::Worktree(Reply::Recovery(plan)) = rpc(&home, before_turn).await else {
+        panic!("expected remote BeforeTurn recovery preview");
+    };
+    assert_eq!(plan.changes.len(), 1);
+    assert_eq!(plan.changes[0].path, "remote_agent_note.txt");
+    let apply = Request::Worktree {
+        workspace: ws,
+        action: Action::ReviewRecovery(Box::new(RecoveryRequest {
+            target: RecoveryTarget::BeforeTurn { seq: 1 },
+            latest: Some((1, SnapshotPhase::Post)),
+            reviewed: Some(plan.trees),
+        })),
+    };
+    assert!(matches!(
+        rpc(&home, apply).await,
+        Response::Worktree(Reply::Recovery(_))
+    ));
+    assert!(!Path::new(&worktree_path).join("remote_agent_note.txt").exists());
+}

@@ -1,7 +1,7 @@
 //! Filesystem and Git operations are confined to the SSH endpoint.
-use crate::Result;
+use super::Result;
 use ollie_core::{WorktreeDiffResponse, WorktreePolicy};
-use ollie_remote::{Directories, Directory, Prepared, Repository, View, Workspace};
+use crate::{Directories, Directory, Prepared, Repository, View, Workspace};
 use ollie_workspace::{
     compute_diff_view, current_head_sha, detect_default_branch, repo_top_level, run_git_readonly,
     validate_worktree, DiffView, SnapshotPhase, WorkspaceError, WorktreeEngine,
@@ -305,9 +305,9 @@ pub async fn diff(
 /// desktop drops its connection and immediately opens another channel.
 pub async fn operate(
     workspace: Workspace,
-    action: ollie_remote::WorktreeAction,
-) -> Result<ollie_remote::WorktreeReply> {
-    use ollie_remote::{WorktreeAction as Action, WorktreeReply as Reply};
+    action: crate::WorktreeAction,
+) -> Result<crate::WorktreeReply> {
+    use crate::{WorktreeAction as Action, WorktreeReply as Reply};
     use ollie_workspace::snapshot::{fork_snapshot_worktree_for, revert_to_snapshot_checked};
 
     let _lease = match &action {
@@ -329,7 +329,7 @@ pub async fn operate(
                 .snapshot_edits
                 .get(&seq)
                 .ok_or("Missing edit ID")?;
-            if crate::turns::marker(id)?.try_exists()? {
+            if super::turns::marker(id)?.try_exists()? {
                 return Err("Cannot discard a dispatched edit".into());
             }
             ollie_workspace::snapshot::discard_edit_pre(&worktree, thread, seq, id).await?;

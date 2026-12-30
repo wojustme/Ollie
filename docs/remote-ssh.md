@@ -5,10 +5,10 @@
 ## 首次使用
 
 1. 本机需要带 `KnownHostsCommand` 的 OpenSSH 8.5 或更新版本。可使用公钥或已配置的 Kerberos（GSSAPI）认证。带口令的密钥请先加载到本机 `ssh-agent`。使用 Kerberos 时，请先在本机登录并确保该目标的 SSH 配置已启用 GSSAPI。Ollie 禁用凭据委派，不把本机票据转交给远端。可以使用 `~/.ssh/config` 中的别名。只从可信来源配置本机 SSH。
-2. 目标机需要 **Linux x86_64**、可写且允许运行程序的用户主目录、常用 shell 和 GNU 工具（含 `sha256sum`）、Git 和至少一种可用的内置 CLI（`codex`、`claude`、`agy` 或 `dsh`）。请用目标账号在开发机上完成 CLI 登录。Codex 需要支持 `app-server`，并通过 `codex login status`。其他 CLI 在连接时检查安装情况，实际请求时由各自的 CLI 验证登录。仓库至少需要一次提交，账号需要能创建 Git 工作树和快照。
+2. 目标机需要 **Linux x86_64**、可写且允许运行程序的用户主目录、常用 shell 和 GNU 工具（含 `sha256sum`）以及 Git。**无需预装任何第三方智能体 CLI**：Ollie 会在连接时自动打包部署与桌面端版本一致的自带 `ollie-agent`（也可同时发现并使用远端已安装的 `codex`、`claude`、`agy` 或 `dsh`）。若使用 Codex，需支持 `app-server` 并通过 `codex login status`。仓库至少需要一次提交，账号需要能创建 Git 工作树和快照。
 3. 选择「新建项目 → 远端 SSH」，也可以从命令面板选择「连接 SSH 主机…」。选取别名或手动填写主机、用户名、端口。留空用户名和端口时沿用 OpenSSH 配置。列表只显示主配置文件中的明确别名，其他别名可手动输入。
 4. 如果出现「确认主机身份」，请从管理员或主机控制台独立核对完整指纹，再选择「信任并连接」。OpenSSH 将信任记录写入 `known_hosts`。如果已绑定的账号、地址、端口或密钥发生变化，连接会被阻止。
-5. 如提示「准备远端助手」，选择「安装并继续」后，桌面端会经 SSH 上传并校验助手，安装到 `~/.ollie/remote/<版本>/ollie-remote`。无需管理员权限。Ollie 不代装 Git 或智能体 CLI。
+5. 如提示「安装远端 `ollie-agent`」，选择「安装并继续」后，桌面端会经 SSH 上传并校验统一静态二进制，安装到 `~/.ollie/remote/<版本>/ollie-agent`（同目录硬链接 `ollie-remote` 并在 `~/.ollie/bin/ollie-agent` 维护仅向高版本推进的软链），并自动保留最近 3 个历史版本目录。无需管理员权限。已有信任项目重连时若检测到桌面端升级导致版本或 SHA-256 摘要不一致，会自动静默同步至当前版本并弹出提示。Ollie 不代装 Git 或第三方 CLI。
 6. 浏览远端目录或输入仓库根目录的绝对路径，选择「打开项目」。首次发送时为此会话创建独立的 Git 工作树。顶栏 SSH 按钮可查看实际目标、复制工作树路径、断开或重连。
 
 下面以 Codex 为例检查和 Ollie 一样的非交互环境。请将 `dev-box` 换为自己的别名，也可将 Codex 检查替换为其他智能体的版本检查。
@@ -32,8 +32,8 @@ ssh -T -o BatchMode=yes dev-box 'uname -sm && git --version && codex --version &
 
 ## 对话、审批和变更
 
-- 连接时通过远端助手发现内置智能体，可在项目设置中选择默认智能体，或在会话中切换。模型选项使用 Ollie 内置列表。请在远端配置所需的账号、依赖和网络。内置的 SSH 反向代理仅用于 Codex。
-- 只允许「规划」或「请求批准」。审批卡显示主机、工作树和请求详情。审批只影响当前请求，Codex 单独申请的额外沙箱权限最多持续到本轮结束。不同 CLI 的权限语义见[权限对照](permissions.md)。
+- 连接时除发现远端第三方 CLI 外，自带的 **`Ollie Agent` (`ollie-agent`)** 开箱即用：桌面端持有模型密钥并直连模型服务，远端 `ollie-agent` 在隔离工作树执行文件读写/搜索/Git/补丁修改/终端命令与项目勾选的远端 MCP（禁用本机浏览器与桌面操控）。`Ollie Agent` 在 SSH 下支持全部四档执行权限（受项目最高权限上限约束）以及最新一轮的 `BeforeTurn` 单轮撤销；第三方 CLI 在 SSH 下仍只允许「规划」或「请求批准」。
+- 远端终端也可以直接运行 `~/.ollie/bin/ollie-agent`（交互式轻量 REPL 或 `ollie-agent -p "..."` 非交互执行），通过环境变量或 `~/.ollie/agent.toml` 配置任意兼容 OpenAI / Anthropic / Gemini 的接口与自定义 Base URL。
 - Codex、Antigravity 和 DeepSeek 支持在运行中追加指令。收到 CLI 回执后才记录为已送达。Claude Code 和独立审查轮次不支持追加。
 - Arena 可让同一开发机上的两个不同智能体在独立工作树并行运行。Codex 和 Antigravity 可相互审查，需要两者均可用。审查使用新的临时目录、规划权限和有限的回答与补丁上下文，不复用写入会话或注入项目 MCP。
 - 打开「变更」查看本轮或累计改动。合并前会重新预览整个工作树相对于目标分支的结果，可按文件选择。存在冲突或预览已过期时需要先处理、刷新再提交。
@@ -60,15 +60,15 @@ ssh -T -o BatchMode=yes dev-box 'uname -sm && git --version && codex --version &
 
 ## 开发与验证
 
-发布工作流先生成 Linux x64 静态助手，再用构建时环境变量 `OLLIE_BUNDLE_LINUX_HELPER` 将其嵌入 macOS 和 Windows 桌面程序。上传时校验 SHA-256，每次启动均核对与本地助手的摘要。未嵌入且未提供本地文件的开发版只能使用远端预装的同版本助手，此时仅检查可执行性和协议版本。
+发布工作流先生成 Linux x64 静态 `ollie-agent`，再用构建时环境变量 `OLLIE_BUNDLE_LINUX_X64_AGENT`（兼容 `OLLIE_BUNDLE_LINUX_HELPER`）将其嵌入 macOS 和 Windows 桌面程序。上传时校验 SHA-256 并运行 `--version --json` 自检（检测 `noexec` 挂载与版本协议一致性），每次启动均核对摘要与版本。未嵌入且未提供本地文件的开发版只能使用远端预装的同版本 `ollie-agent`，此时检查可执行性、版本号与协议版本（v4）。
 
-在 macOS 开发机上，从仓库根目录构建后启动桌面应用。调试版会自动读取下列默认产物路径。使用其他路径时，在启动前将 `OLLIE_LINUX_HELPER` 设为 Linux x64 可执行文件的绝对路径。
+在 macOS 开发机上，从仓库根目录构建后启动桌面应用。调试版会自动读取下列默认产物路径。使用其他路径时，在启动前将 `OLLIE_LINUX_X64_AGENT`（或 `OLLIE_LINUX_HELPER`）设为 Linux x64 可执行文件的绝对路径。
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
 host=$(rustc -vV | awk '/^host: / {print $2}')
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld" \
-  cargo build --locked --release --target x86_64-unknown-linux-musl -p ollie-remote --bin ollie-remote
+  cargo build --locked --release --target x86_64-unknown-linux-musl -p ollie-remote --bin ollie-agent
 pnpm tauri:dev
 ```
 

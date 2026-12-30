@@ -6,8 +6,9 @@ import { getSelectableAgents } from "../utils/agents";
 const noAgents: AgentDoctorItem[] = [];
 const noCustom: CustomAgentConfig[] = [];
 
-// Remote CLI discovery is scoped to a verified SSH identity. Never fill
-// unavailable or offline remote options with the desktop's CLI settings.
+// Remote CLI discovery is scoped to a verified SSH identity. Built-in `ollie-agent`
+// is deployed and version-verified on every connected SSH host, while honoring the
+// desktop's Ollie Agent enabled override.
 export function useProjectAgents(
   ssh?: SshBinding | null,
   currentAgentId?: string,
@@ -16,15 +17,21 @@ export function useProjectAgents(
   const doctorItems = useStoreSelector((s) =>
     ssh ? s.sshAgents.get(ssh.identity) ?? noAgents : s.doctorItems
   );
-  const agentOverrides = useStoreSelector((s) => ssh ? undefined : s.settings.agentOverrides);
+  const sshConnected = useStoreSelector((s) => !ssh || s.connectedSsh.has(ssh.identity));
+  const rawOverrides = useStoreSelector((s) => s.settings.agentOverrides);
+  const agentOverrides = useMemo(
+    () => (ssh ? (rawOverrides?.ollie ? { ollie: rawOverrides.ollie } : undefined) : rawOverrides),
+    [ssh, rawOverrides]
+  );
   const customAgents = useStoreSelector((s) => ssh ? noCustom : s.customAgents);
   const allowBuiltin = options?.includeBuiltin ?? !!currentAgentId;
+  const includeBuiltin = allowBuiltin && (!ssh || sshConnected || currentAgentId === "ollie");
   const selectableAgents = useMemo(
     () => getSelectableAgents({
       doctorItems, settings: { agentOverrides }, customAgents, currentAgentId,
-      includeBuiltin: !ssh && allowBuiltin,
+      includeBuiltin,
     }),
-    [doctorItems, agentOverrides, customAgents, currentAgentId, ssh, allowBuiltin]
+    [doctorItems, agentOverrides, customAgents, currentAgentId, includeBuiltin]
   );
   const doctorReady = useStoreSelector((s) => !!ssh || s.doctorChecked);
   const available = selectableAgents.filter((agent) => agent.installed && !agent.unavailableReason);
