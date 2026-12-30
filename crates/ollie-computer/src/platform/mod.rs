@@ -314,7 +314,78 @@ pub(crate) mod enigo_common {
 
     #[cfg(target_os = "macos")]
     fn map_char_key(c: char) -> Key {
-        Key::Unicode(c)
+        if c == ' ' {
+            return Key::Space;
+        }
+        if let Some(keycode) = macos_ansi_keycode(c) {
+            Key::Other(u32::from(keycode))
+        } else {
+            Key::Unicode(c)
+        }
+    }
+
+    /// Direct macOS ANSI virtual keycodes for common ASCII shortcut keys.
+    ///
+    /// Mapping these directly to `Key::Other(keycode)` bypasses `enigo`'s
+    /// `Key::Unicode` layout scan, which queries Carbon/HIToolbox TIS APIs
+    /// (`TISCopyCurrentKeyboardInputSource` / `TISGetInputSourceProperty`) that
+    /// macOS asserts must run on the main dispatch queue.
+    #[cfg(target_os = "macos")]
+    pub fn macos_ansi_keycode(c: char) -> Option<u16> {
+        use core_graphics::event::KeyCode;
+
+        let code = match c.to_ascii_lowercase() {
+            'a' => KeyCode::ANSI_A,
+            'b' => KeyCode::ANSI_B,
+            'c' => KeyCode::ANSI_C,
+            'd' => KeyCode::ANSI_D,
+            'e' => KeyCode::ANSI_E,
+            'f' => KeyCode::ANSI_F,
+            'g' => KeyCode::ANSI_G,
+            'h' => KeyCode::ANSI_H,
+            'i' => KeyCode::ANSI_I,
+            'j' => KeyCode::ANSI_J,
+            'k' => KeyCode::ANSI_K,
+            'l' => KeyCode::ANSI_L,
+            'm' => KeyCode::ANSI_M,
+            'n' => KeyCode::ANSI_N,
+            'o' => KeyCode::ANSI_O,
+            'p' => KeyCode::ANSI_P,
+            'q' => KeyCode::ANSI_Q,
+            'r' => KeyCode::ANSI_R,
+            's' => KeyCode::ANSI_S,
+            't' => KeyCode::ANSI_T,
+            'u' => KeyCode::ANSI_U,
+            'v' => KeyCode::ANSI_V,
+            'w' => KeyCode::ANSI_W,
+            'x' => KeyCode::ANSI_X,
+            'y' => KeyCode::ANSI_Y,
+            'z' => KeyCode::ANSI_Z,
+            '0' => KeyCode::ANSI_0,
+            '1' => KeyCode::ANSI_1,
+            '2' => KeyCode::ANSI_2,
+            '3' => KeyCode::ANSI_3,
+            '4' => KeyCode::ANSI_4,
+            '5' => KeyCode::ANSI_5,
+            '6' => KeyCode::ANSI_6,
+            '7' => KeyCode::ANSI_7,
+            '8' => KeyCode::ANSI_8,
+            '9' => KeyCode::ANSI_9,
+            '-' => KeyCode::ANSI_MINUS,
+            '=' => KeyCode::ANSI_EQUAL,
+            '+' => KeyCode::ANSI_KEYPAD_PLUS,
+            '[' => KeyCode::ANSI_LEFT_BRACKET,
+            ']' => KeyCode::ANSI_RIGHT_BRACKET,
+            '\\' => KeyCode::ANSI_BACKSLASH,
+            ';' => KeyCode::ANSI_SEMICOLON,
+            '\'' => KeyCode::ANSI_QUOTE,
+            ',' => KeyCode::ANSI_COMMA,
+            '.' => KeyCode::ANSI_PERIOD,
+            '/' => KeyCode::ANSI_SLASH,
+            '`' => KeyCode::ANSI_GRAVE,
+            _ => return None,
+        };
+        Some(code)
     }
 
     pub fn scroll_with_enigo(

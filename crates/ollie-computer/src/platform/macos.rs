@@ -2,7 +2,10 @@
 //! AppKit (`NSRunningApplication` / `NSWorkspace`), `xcap`, and `enigo`.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use core_foundation::array::{
@@ -37,6 +40,115 @@ use crate::snapshot::{AccessibilityNode, SnapshotOptions};
 const CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
 const CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
 const CG_NULL_WINDOW_ID: u32 = 0;
+/// Bounded wait when dispatching Carbon/HIToolbox TIS lookups onto the macOS main queue.
+/// Prevents deadlocking headless CLI/test processes where no main run loop is pumping GCD.
+const MAIN_QUEUE_DISPATCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[repr(C)]
+struct DispatchQueueS {
+    _private: [u8; 0],
+}
+
+type DispatchQueueT = *mut DispatchQueueS;
+type DispatchFunctionT = extern "C" fn(*mut c_void);
+
+extern "C" {
+    static mut _dispatch_main_q: DispatchQueueS;
+    fn dispatch_async_f(queue: DispatchQueueT, context: *mut c_void, work: DispatchFunctionT);
+    fn pthread_main_np() -> c_int;
+}
+
+struct MainQueueTask<F, T> {
+    work: F,
+    cancelled: Arc<AtomicBool>,
+    tx: mpsc::SyncSender<std::thread::Result<T>>,
+}
+
+extern "C" fn run_main_queue_task<F, T>(ctx: *mut c_void)
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let task = unsafe { Box::from_raw(ctx.cast::<MainQueueTask<F, T>>()) };
+    if task.cancelled.load(Ordering::Acquire) {
+        return;
+    }
+    let result = catch_unwind(AssertUnwindSafe(task.work));
+    let _ = task.tx.send(result);
+}
+
+fn is_main_thread() -> bool {
+    unsafe { pthread_main_np() != 0 }
+}
+
+/// Run a closure on the macOS main dispatch queue and wait up to `timeout` for its result.
+///
+/// Carbon/HIToolbox Text Input Source (`TIS*`) APIs assert `dispatch_assert_queue(main_queue)`
+/// and terminate the process with `SIGTRAP` when invoked from background worker threads
+/// (such as `tokio-rt-worker`).
+fn run_on_main_queue_sync<T, F>(timeout: Duration, f: F) -> ComputerResult<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    if is_main_thread() {
+        return Ok(f());
+    }
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel(1);
+    let task = Box::new(MainQueueTask {
+        work: f,
+        cancelled: Arc::clone(&cancelled),
+        tx,
+    });
+    let ctx = Box::into_raw(task).cast::<c_void>();
+
+    unsafe {
+        let main_q: DispatchQueueT = std::ptr::addr_of_mut!(_dispatch_main_q);
+        dispatch_async_f(main_q, ctx, run_main_queue_task::<F, T>);
+    }
+
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(_)) => Err(ComputerError::InputFailed(
+            "macOS main-queue input task panicked unexpectedly.".to_string(),
+        )),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancelled.store(true, Ordering::Release);
+            Err(ComputerError::InputFailed(
+                "Timed out dispatching macOS keyboard layout lookup to the main queue (no active main run loop)."
+                    .to_string(),
+            ))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(ComputerError::InputFailed(
+            "macOS main-queue input task exited before returning a result.".to_string(),
+        )),
+    }
+}
+
+/// Resolve any layout-dependent `enigo::Key::Unicode` into a concrete `Key::Other(CGKeyCode)`
+/// on the macOS main dispatch queue so `enigo::Enigo::key` never invokes Carbon/HIToolbox
+/// `TIS*` APIs from a background `tokio-rt-worker` thread.
+fn resolve_key_for_macos(key: enigo::Key) -> ComputerResult<enigo::Key> {
+    let enigo::Key::Unicode(c) = key else {
+        return Ok(key);
+    };
+    if c == '\0' {
+        return Ok(key);
+    }
+
+    let keycode = run_on_main_queue_sync(MAIN_QUEUE_DISPATCH_TIMEOUT, move || {
+        core_graphics::event::CGKeyCode::try_from(enigo::Key::Unicode(c))
+    })?
+    .map_err(|()| {
+        ComputerError::InputFailed(format!(
+            "Failed to resolve macOS virtual keycode for character '{c}'."
+        ))
+    })?;
+
+    Ok(enigo::Key::Other(u32::from(keycode)))
+}
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -807,7 +919,7 @@ impl PlatformBackend for MacosBackend {
     }
 
     fn key_down(&self, key: KeySpec) -> ComputerResult<()> {
-        let mapped = map_key(key)?;
+        let mapped = resolve_key_for_macos(map_key(key)?)?;
         self.with_enigo(|enigo| {
             enigo
                 .key(mapped, Direction::Press)
@@ -823,7 +935,7 @@ impl PlatformBackend for MacosBackend {
     }
 
     fn key_up(&self, key: KeySpec) -> ComputerResult<()> {
-        let mapped = map_key(key)?;
+        let mapped = resolve_key_for_macos(map_key(key)?)?;
         if let KeySpec::Modifier(modifier) = key {
             self.pointer
                 .lock()
@@ -838,7 +950,7 @@ impl PlatformBackend for MacosBackend {
     }
 
     fn key_tap(&self, key: KeySpec) -> ComputerResult<()> {
-        let mapped = map_key(key)?;
+        let mapped = resolve_key_for_macos(map_key(key)?)?;
         self.with_enigo(|enigo| {
             enigo
                 .key(mapped, Direction::Click)
@@ -1849,5 +1961,130 @@ mod tests {
         assert!(cursor_within_tolerance((100, 200), (100, 200)));
         assert!(cursor_within_tolerance((102, 198), (100, 200)));
         assert!(!cursor_within_tolerance((103, 200), (100, 200)));
+    }
+
+    #[test]
+    fn ascii_char_keys_bypass_tis_on_background_thread() {
+        use core_graphics::event::{CGKeyCode, KeyCode};
+
+        let samples: &[(char, CGKeyCode)] = &[
+            ('a', KeyCode::ANSI_A),
+            ('A', KeyCode::ANSI_A),
+            ('l', KeyCode::ANSI_L),
+            ('t', KeyCode::ANSI_T),
+            ('w', KeyCode::ANSI_W),
+            ('z', KeyCode::ANSI_Z),
+            ('0', KeyCode::ANSI_0),
+            ('9', KeyCode::ANSI_9),
+            ('-', KeyCode::ANSI_MINUS),
+            ('=', KeyCode::ANSI_EQUAL),
+            ('+', KeyCode::ANSI_KEYPAD_PLUS),
+            ('[', KeyCode::ANSI_LEFT_BRACKET),
+            (']', KeyCode::ANSI_RIGHT_BRACKET),
+            ('\\', KeyCode::ANSI_BACKSLASH),
+            (';', KeyCode::ANSI_SEMICOLON),
+            ('\'', KeyCode::ANSI_QUOTE),
+            (',', KeyCode::ANSI_COMMA),
+            ('.', KeyCode::ANSI_PERIOD),
+            ('/', KeyCode::ANSI_SLASH),
+            ('`', KeyCode::ANSI_GRAVE),
+        ];
+
+        // Execute on a dedicated worker thread to prove we never call HIToolbox/TIS
+        // off the main thread for standard ASCII shortcut keys.
+        let handle = std::thread::spawn(move || {
+            assert!(!is_main_thread());
+
+            for &(ch, expected_code) in samples {
+                let mapped = map_key(KeySpec::Char(ch)).expect("map_key");
+                assert_eq!(
+                    mapped,
+                    enigo::Key::Other(u32::from(expected_code)),
+                    "char '{ch}' should map directly to ANSI keycode"
+                );
+                let resolved = resolve_key_for_macos(mapped).expect("resolve_key_for_macos");
+                assert_eq!(resolved, mapped);
+                assert_eq!(CGKeyCode::try_from(resolved), Ok(expected_code));
+            }
+
+            let space = map_key(KeySpec::Char(' ')).expect("space");
+            assert_eq!(space, enigo::Key::Space);
+            assert_eq!(resolve_key_for_macos(space).expect("resolve space"), space);
+
+            // Layout-dependent / non-ANSI chars still fall back to Key::Unicode so Layer 2
+            // resolves them on the macOS main queue.
+            assert_eq!(
+                map_key(KeySpec::Char('é')).expect("unicode fallback"),
+                enigo::Key::Unicode('é')
+            );
+            assert_eq!(
+                map_key(KeySpec::Char('?')).expect("shifted punctuation fallback"),
+                enigo::Key::Unicode('?')
+            );
+        });
+
+        handle.join().expect("background thread should not panic or trap");
+    }
+
+    #[test]
+    fn main_queue_task_trampoline_handles_success_cancel_and_panic() {
+        fn invoke<F, T>(task: MainQueueTask<F, T>)
+        where
+            F: FnOnce() -> T + Send + 'static,
+            T: Send + 'static,
+        {
+            let ctx = Box::into_raw(Box::new(task)).cast::<c_void>();
+            run_main_queue_task::<F, T>(ctx);
+        }
+
+        // Normal execution
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(1);
+        invoke(MainQueueTask {
+            work: || 42usize,
+            cancelled,
+            tx,
+        });
+        assert_eq!(rx.recv().unwrap().unwrap(), 42usize);
+
+        // Cancelled task must skip execution
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_clone = Arc::clone(&ran);
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::sync_channel(1);
+        invoke(MainQueueTask {
+            work: move || {
+                ran_clone.store(true, Ordering::SeqCst);
+                1usize
+            },
+            cancelled,
+            tx,
+        });
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(rx.try_recv().is_err());
+
+        // Panic inside task must be caught instead of unwinding across extern "C"
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(1);
+        invoke(MainQueueTask {
+            work: || -> usize { panic!("boom") },
+            cancelled,
+            tx,
+        });
+        assert!(rx.recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn main_queue_dispatch_times_out_cleanly_without_run_loop() {
+        let handle = std::thread::spawn(|| {
+            assert!(!is_main_thread());
+            let err = run_on_main_queue_sync(Duration::from_millis(40), || 123usize)
+                .expect_err("background thread without main run loop should time out cleanly");
+            assert!(
+                matches!(err, ComputerError::InputFailed(ref msg) if msg.contains("main queue")),
+                "unexpected error: {err:?}"
+            );
+        });
+        handle.join().expect("worker thread should finish cleanly");
     }
 }
