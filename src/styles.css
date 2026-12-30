@@ -3840,6 +3840,90 @@ pre,
   flex-wrap: wrap;
 }
 
+.approval-action-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.approval-btn-allow {
+  background: color-mix(in srgb, var(--status-ok) 12%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--status-ok) 36%, transparent);
+  color: color-mix(in srgb, var(--status-ok) 92%, var(--ink-primary));
+  font-weight: 600;
+  box-shadow: none;
+}
+
+.approval-btn-allow:hover:not(:disabled) {
+  background: var(--status-ok-solid);
+  border-color: transparent;
+  color: var(--ink-inverse);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 2px 8px color-mix(in srgb, var(--status-ok-solid) 30%, transparent);
+}
+
+.approval-btn-allow:active:not(:disabled) {
+  background: var(--status-ok-solid-hover);
+  box-shadow: none;
+}
+
+.approval-btn-turn {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--ink-primary);
+  box-shadow: none;
+}
+
+.approval-btn-turn svg {
+  color: var(--status-ok);
+  transition: color 140ms ease;
+}
+
+.approval-btn-turn:hover:not(:disabled) {
+  background: var(--status-ok-bg);
+  border-color: var(--status-ok-border);
+  color: var(--status-ok);
+  box-shadow: none;
+}
+
+.approval-btn-elevated {
+  background: color-mix(in srgb, var(--status-warn-bg) 72%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--status-warn) 26%, var(--border-default));
+  color: color-mix(in srgb, var(--status-warn) 82%, var(--ink-primary));
+  box-shadow: none;
+}
+
+.approval-btn-elevated svg {
+  color: var(--status-warn);
+  transition: color 140ms ease;
+}
+
+.approval-btn-elevated:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-warn) 16%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--status-warn) 44%, transparent);
+  color: var(--status-warn);
+  box-shadow: none;
+}
+
+[data-theme="dark"] .approval-btn-allow {
+  background: color-mix(in srgb, var(--status-ok) 16%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--status-ok) 38%, transparent);
+  color: var(--status-ok);
+}
+
+[data-theme="dark"] .approval-btn-elevated {
+  background: color-mix(in srgb, var(--status-warn-bg) 65%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--status-warn) 28%, var(--border-default));
+  color: color-mix(in srgb, var(--status-warn) 84%, var(--ink-primary));
+}
+
+[data-theme="dark"] .approval-btn-elevated:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-warn) 20%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--status-warn) 46%, transparent);
+  color: var(--status-warn);
+}
+
 .question-options {
   display: flex;
   flex-direction: column;

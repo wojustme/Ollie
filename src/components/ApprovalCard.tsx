@@ -243,11 +243,11 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
             <span>{showDetail ? t("hideDetails") : t("showDetails")}</span>
           </button>}
 
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <div className="approval-action-group">
             {canAllow && (
               <button
                 type="button"
-                className="btn btn-ok btn-sm"
+                className="btn btn-sm approval-btn-allow"
                 disabled={busy || !ready || (profile && !canShowProfile)}
                 title={profile ? t("turnPermissionHint") : (!ssh && allowLabel) || t("allowOnceHint")}
                 onClick={() => void decide("allow")}
@@ -259,7 +259,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
             {canAllowTurn && !ssh && ready && (
               <button
                 type="button"
-                className="btn btn-sm"
+                className="btn btn-sm approval-btn-turn"
                 disabled={busy}
                 title={t("allowAllTurnHint")}
                 onClick={() => void decide("allow_turn")}
@@ -271,7 +271,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
             {canAllowSession && ready && (
               <button
                 type="button"
-                className="btn btn-sm"
+                className="btn btn-sm approval-btn-elevated"
                 disabled={busy}
                 title={t("allowSessionHint")}
                 onClick={() => void decide("allow_session")}
@@ -283,7 +283,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
             {canRemember && !ssh && ready && (
               <button
                 type="button"
-                className="btn btn-sm"
+                className="btn btn-sm approval-btn-elevated"
                 disabled={busy}
                 onClick={() => void decide("allow_always")}
               >
@@ -293,7 +293,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
             )}
             <button
               type="button"
-              className="btn btn-danger btn-sm"
+              className="btn btn-danger btn-sm approval-btn-deny"
               disabled={busy || !ready}
               onClick={() => void decide("deny")}
             >
