@@ -438,13 +438,14 @@ async fn verification_binds_configuration_and_credential_and_rotation_is_fail_cl
 #[tokio::test]
 async fn direct_chat_replays_only_visible_prefix_and_does_not_require_a_cli() {
     let (_tmp, engine, bridge) = make_test_engine();
-    let (target, server) = mock(vec![
+    let (mut target, server) = mock(vec![
         response("OK"),
         response("一"),
         response("旧回答"),
         response("新回答"),
     ])
     .await;
+    target.model.tools = false;
     let config = connect(&engine, target).await;
     let t = direct(&engine);
     assert_eq!(t.active_model_id.as_ref(), Some(&config.primary));
@@ -580,7 +581,9 @@ async fn check_project_reads(policy: WorktreePolicy) {
     assert!(bodies[1].to_string().contains("Project guidelines"));
     assert!(bodies[2].to_string().contains("unique-tool-result"));
     assert!(!bodies[3].to_string().contains("unique-tool-result"));
-    assert!(bodies[3].get("tools").is_none());
+    let next_tools = bodies[3]["tools"].to_string();
+    assert!(!next_tools.contains("list_files") && !next_tools.contains("read_file"));
+    assert!(next_tools.contains("web_search") && next_tools.contains("web_fetch"));
     assert!(bodies
         .iter()
         .all(|body| !body.to_string().contains("private-working-copy")));
@@ -685,6 +688,7 @@ async fn oversized_prompt_edit_keeps_original_turn_and_later_history() {
     ])
     .await;
     target.model.context = 1024;
+    target.model.tools = false;
     connect(&engine, target).await;
     let t = direct(&engine);
     for question in ["first", "second", "third"] {
@@ -810,8 +814,10 @@ async fn restart_keeps_the_pinned_target_and_queued_sends_are_idempotent() {
     assert_eq!(receipt.turn_id, next.turn_id);
     assert!(engine.list_pending_messages(None).unwrap().is_empty());
     let bodies = server.await.unwrap();
-    assert_eq!(bodies[2]["messages"][2]["content"], "remember");
-    assert_eq!(bodies[2]["messages"][3]["content"], "queued");
+    let last_text = bodies[2]["messages"].to_string();
+    assert!(last_text.contains("remember"));
+    assert!(last_text.contains("queued"));
+    assert!(last_text.find("remember").unwrap() < last_text.find("queued").unwrap());
 }
 
 #[tokio::test]
@@ -1029,6 +1035,7 @@ async fn builtin_fills_large_context_past_ten_turns_and_reports_last_input() {
     let (_tmp, engine, bridge) = make_test_engine();
     let (mut target, server) = mock(vec![response("OK"); 13]).await;
     target.model.context = 1_048_576;
+    target.model.tools = false;
     connect(&engine, target).await;
     let t = direct(&engine);
     for n in 1..=12 {
@@ -1077,6 +1084,7 @@ async fn builtin_compacts_in_roles_and_marks_missing_meter_without_modifying_his
     ])
     .await;
     target.model.context = 1024;
+    target.model.tools = false;
     connect(&engine, target).await;
     let t = direct(&engine);
     for question in ["q1", "q2", "q3", "q4"] {
@@ -1172,11 +1180,15 @@ async fn builtin_v2_git_tool_context_is_per_request_not_cumulative() {
     let next = engine.send_message(message(&t, "next")).await.unwrap();
     finish(&bridge, &next).await;
     let bodies = server.await.unwrap();
-    assert_eq!(bodies[1]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(bodies[1]["tools"].as_array().unwrap().len(), 8);
     assert_eq!(bodies[1]["tools"][5]["function"]["name"], "update_plan");
+    assert_eq!(bodies[1]["tools"][6]["function"]["name"], "web_search");
+    assert_eq!(bodies[1]["tools"][7]["function"]["name"], "web_fetch");
     assert!(bodies[2].to_string().contains("changed.txt"));
     assert!(!bodies[2].to_string().contains(".env.local"));
-    assert!(bodies[3].get("tools").is_none());
+    let next_tools = bodies[3]["tools"].to_string();
+    assert!(!next_tools.contains("list_files") && !next_tools.contains("git_diff"));
+    assert!(next_tools.contains("web_search") && next_tools.contains("web_fetch"));
     assert!(!bodies[3].to_string().contains("changed.txt"));
 }
 
@@ -1185,6 +1197,7 @@ async fn builtin_bounds_a_large_single_exchange_and_skips_blank_replies_in_omitt
     let (_tmp, engine, bridge) = make_test_engine();
     let (mut target, server) = mock(vec![response("OK"); 5]).await;
     target.model.context = 1024;
+    target.model.tools = false;
     connect(&engine, target).await;
     let t = direct(&engine);
     for question in ["omit me", "blank", "large", "next"] {

@@ -4014,12 +4014,14 @@ test("Ollie external tool grants pin the mode and model, check availability, and
   ensureTsHooks();
   const { queueNeedsReview } = await import("./ipc/store.ts?external-grants");
   const { executionGrantMatches } = await import("./ipc/builtin.ts");
-  const { computerAutoAvailable, enabledMcpServices, toolsAvailable, toolStateIssue } = await import("./ipc/ollieTools.ts");
+  const { computerAutoAvailable, enabledMcpServices, toolsAvailable, toolStateIssue, webAutoAvailable } = await import("./ipc/ollieTools.ts");
   const saved = { agentId: "ollie", modelId: "version-one", executionMode: "supervised" };
   const external = { ...saved, toolGrants: ["web", "browser", "computer", "mcp"] };
   const settings = { browserUse: { enabled: true }, computerUse: { enabled: true },
     mcpServers: ["OLLIE_COMPUTER", "ollie_browser", "local", "LOCAL", "bad.id", "x".repeat(129)]
       .map(id => ({ id, name: id, enabled: true, command: "demo" })) };
+  assert.equal(webAutoAvailable(true), true);
+  assert.equal(webAutoAvailable(false), false);
   assert.equal(computerAutoAvailable(settings, "supervised"), true);
   assert.equal(computerAutoAvailable(settings, "supervised", { mode: "full_desktop" }), true);
   assert.equal(computerAutoAvailable(settings, "auto", { mode: "locked_app", appName: "Feishu" }), true);
@@ -4123,13 +4125,16 @@ test("Ollie direct tool preview distinguishes turn and session approvals and cle
     assert.equal(mode(), "auto");
     assert.equal(await actions.sendOrQueueMessage({ ...input, threadId, executionMode: mode() }), true);
     assert.equal(gate(), undefined);
-    // Automatic computer-use in preview: requires enabled + non-paused + non-plan, gated in supervised mode.
+    // Automatic web_search takes priority over computer_use for public web lookups even when computer_use is enabled.
     await actions.cancelTurn(threadId);
     await actions.updateThread({ threadId, executionMode: "supervised" });
     await previewBackend.updateSettings({ ...savedSettings, computerUse: { ...savedSettings.computerUse, enabled: true } });
     handleEngineEvent({ type: "settings_updated", settings: { ...savedSettings, computerUse: { ...savedSettings.computerUse, enabled: true } } });
     await previewBackend.setThreadComputerScope(threadId, { mode: "full_desktop" });
     handleEngineEvent({ type: "thread_computer_scope_changed", threadId, scope: { mode: "full_desktop" } });
+    assert.equal(await actions.sendOrQueueMessage({ threadId, prompt: "未来新加坡天气怎么样？" }), true);
+    assert.equal(gate().toolName, "web_search");
+    await actions.resolveApproval(gate().approvalId, "deny");
     assert.equal(await actions.sendOrQueueMessage({ threadId, prompt: "打开飞书" }), true);
     assert.equal(gate().toolName, "computer_windows");
     await actions.resolveApproval(gate().approvalId, "deny");

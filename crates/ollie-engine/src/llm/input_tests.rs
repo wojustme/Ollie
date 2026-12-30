@@ -185,7 +185,9 @@ async fn document_text_reaches_only_the_current_user_message_on_a_non_vision_mod
             .count(),
         1
     );
-    assert!(bodies[1].get("tools").is_none());
+    let tools_json = bodies[1]["tools"].to_string();
+    assert!(!tools_json.contains("list_files") && !tools_json.contains("computer_screenshot"));
+    assert!(tools_json.contains("web_search") && tools_json.contains("web_fetch"));
     assert!(!bodies[1].to_string().contains(&log.path));
     assert!(!bodies[2].to_string().contains("only-in-attachment-0315"));
     assert!(bodies[2].to_string().contains("First reply."));

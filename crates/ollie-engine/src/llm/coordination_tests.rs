@@ -58,7 +58,9 @@ async fn paused_answer_accepts_a_revised_plan_without_granting_project_tools() {
     let (service, t) = fixture(&engine).await;
     let turn = engine.send_message(message(&t, "hello")).await.unwrap();
     let (socket, first) = receive(&service).await;
-    assert!(first.get("tools").is_none());
+    let first_tools = first["tools"].to_string();
+    assert!(!first_tools.contains("list_files") && !first_tools.contains("read_file"));
+    assert!(first_tools.contains("web_search") && first_tools.contains("web_fetch"));
     let (thread, id) = (&t.thread_id, &turn.turn_id);
     assert!(engine.set_ollie_paused(thread, "other", true).is_err());
     assert!(engine
@@ -81,8 +83,10 @@ async fn paused_answer_accepts_a_revised_plan_without_granting_project_tools() {
         .is_err());
     engine.set_ollie_paused(thread, id, false).unwrap();
     let (socket, revised) = receive(&service).await;
-    assert_eq!(revised["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(revised["tools"].as_array().unwrap().len(), 3);
     assert_eq!(revised["tools"][0]["function"]["name"], "update_plan");
+    assert_eq!(revised["tools"][1]["function"]["name"], "web_search");
+    assert_eq!(revised["tools"][2]["function"]["name"], "web_fetch");
     let revised_text = revised.to_string();
     assert!(revised_text.contains("调整计划"));
     assert!(revised_text.contains("first answer"));
@@ -138,7 +142,9 @@ async fn cancelling_paused_checklist_finishes_and_does_not_pause_next_turn() {
     assert!(done.plan_items.is_empty());
     let next = engine.send_message(message(&t, "next")).await.unwrap();
     let (socket, body) = receive(&service).await;
-    assert!(body.get("tools").is_none());
+    let next_tools = body["tools"].to_string();
+    assert!(!next_tools.contains("list_files") && !next_tools.contains("read_file"));
+    assert!(next_tools.contains("web_search") && next_tools.contains("web_fetch"));
     reply(socket, response("fresh")).await;
     assert_eq!(finish(&bridge, &next).await.assistant_text, "fresh");
 }

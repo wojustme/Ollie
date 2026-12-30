@@ -105,7 +105,9 @@ async fn web_is_independent_of_project_access_and_prompts_in_supervised_and_plan
     assert_eq!(defs[0]["function"]["name"], "update_plan");
     assert!(!defs.to_string().contains("list_files"));
     assert!(requests[2].get("tools").is_none());
-    assert!(requests.last().unwrap().get("tools").is_none());
+    let next_tools = requests.last().unwrap()["tools"].to_string();
+    assert!(next_tools.contains("web_search") && next_tools.contains("web_fetch"));
+    assert!(!next_tools.contains("list_files") && !next_tools.contains("computer_windows"));
     assert!(!requests
         .last()
         .unwrap()
@@ -348,10 +350,14 @@ async fn full_access_applies_to_this_thread_until_lowered_without_adding_tools()
         ToolCallStatus::Denied
     );
     let requests = server.await.unwrap();
-    assert!(requests[3].get("tools").is_none());
+    let paused_tools = requests[3]["tools"].to_string();
+    assert!(!paused_tools.contains("computer_windows"));
+    assert!(paused_tools.contains("web_search") && paused_tools.contains("web_fetch"));
+    assert!(!paused_tools.contains("browser_tabs") && !paused_tools.contains("list_files"));
     let auto_tools = requests[4]["tools"].to_string();
     assert!(auto_tools.contains("computer_windows"));
-    assert!(!auto_tools.contains("web_search") && !auto_tools.contains("list_files"));
+    assert!(auto_tools.contains("web_search") && auto_tools.contains("web_fetch"));
+    assert!(!auto_tools.contains("browser_tabs") && !auto_tools.contains("list_files"));
 }
 
 #[tokio::test]
@@ -507,15 +513,114 @@ async fn computer_use_auto_exposes_when_enabled_and_respects_approval_scope_and_
     assert!(first_tools.contains("computer_windows"));
     assert!(first_tools.contains("computer_click"));
     assert!(!first_tools.contains("computer_batch"));
-    assert!(!first_tools.contains("web_search"));
+    assert!(first_tools.contains("web_search"));
+    assert!(first_tools.contains("web_fetch"));
+    assert!(
+        first_tools.find("web_search").unwrap() < first_tools.find("computer_windows").unwrap(),
+        "web_search must be declared ahead of computer_* tools"
+    );
     assert!(!first_tools.contains("browser_tabs"));
     assert!(!first_tools.contains("list_files"));
+    let first_system = requests[1]["messages"].to_string();
+    assert!(first_system.contains("Tool selection priority: web_search / web_fetch > browser_* > computer_*."));
     assert!(requests[4]["messages"].to_string().contains("windows"));
-    // requests[5]: paused, requests[6]: plan, requests[7]: disabled, requests[8]: probe, requests[9]: no-tools model
-    assert!(requests[5].get("tools").is_none());
-    assert!(requests[6].get("tools").is_none());
-    assert!(requests[7].get("tools").is_none());
+    // requests[5]: paused, requests[6]: plan, requests[7]: disabled — computer_* omitted, auto web remains
+    for idx in [5, 6, 7] {
+        let tools_json = requests[idx]["tools"].to_string();
+        assert!(!tools_json.contains("computer_windows"));
+        assert!(tools_json.contains("web_search") && tools_json.contains("web_fetch"));
+    }
+    // requests[8]: probe, requests[9]: no-tools model — no tools at all
     assert!(requests.last().unwrap().get("tools").is_none());
+}
+
+#[tokio::test]
+async fn web_search_auto_exposes_before_browser_and_computer_with_priority_prompt() {
+    let (_tmp, engine, bridge) = mock_desktop();
+    let (target, server) = mock(vec![
+        response("OK"),
+        calls(&[("weather", "web_search", json!({"query":"Singapore weather forecast"}))]),
+        response("declined"),
+        calls(&[("plan-weather", "web_search", json!({"query":"Singapore weather"}))]),
+        response("plan declined"),
+        response("all tools"),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+
+    // 1. Plain question without explicit tool_grants auto-exposes web_search ahead of computer_*
+    //    and prompts approval in Supervised mode.
+    let turn = engine
+        .send_message(message(&t, "未来新加坡天气怎么样？"))
+        .await
+        .unwrap();
+    let req = approval(&bridge, &turn, "web_search").await;
+    assert_eq!(req.detail["category"], "web");
+    engine
+        .resolve_approval(&req.approval_id, Decision::Deny, None)
+        .unwrap();
+    let done = finish(&bridge, &turn).await;
+    assert_eq!(done.tool_calls.len(), 1);
+    assert_eq!(done.tool_calls[0].status, ToolCallStatus::Denied);
+
+    // 2. Plan mode still auto-exposes web_search (read-only), omits computer_*,
+    //    and disallows AllowSession.
+    let plan = engine
+        .send_message(SendMessageInput {
+            execution_mode: Some(Mode::Plan),
+            ..message(&t, "查一下新加坡天气")
+        })
+        .await
+        .unwrap();
+    let req = approval(&bridge, &plan, "web_search").await;
+    engine
+        .set_ollie_paused(&t.thread_id, &plan.turn_id, true)
+        .unwrap();
+    assert!(engine
+        .resolve_approval(&req.approval_id, Decision::AllowSession, None)
+        .is_err());
+    engine
+        .resolve_approval(&req.approval_id, Decision::Deny, None)
+        .unwrap();
+    engine
+        .set_ollie_paused(&t.thread_id, &plan.turn_id, false)
+        .unwrap();
+    finish(&bridge, &plan).await;
+
+    // 3. When browser is also explicitly granted alongside auto web + auto computer,
+    //    tool declaration order and system prompt both enforce web_search > browser_* > computer_*.
+    let (_out, _tx) = chrome(&engine, 99);
+    let combined = engine
+        .send_message(grant(&t, Mode::Supervised, &[Grant::Browser]))
+        .await
+        .unwrap();
+    finish(&bridge, &combined).await;
+
+    let requests = server.await.unwrap();
+    let weather_req = &requests[1];
+    let weather_tools = weather_req["tools"].to_string();
+    assert!(weather_tools.contains("web_search") && weather_tools.contains("web_fetch"));
+    assert!(weather_tools.contains("computer_windows"));
+    assert!(
+        weather_tools.find("web_search").unwrap() < weather_tools.find("computer_windows").unwrap()
+    );
+    let weather_sys = weather_req["messages"].to_string();
+    assert!(weather_sys.contains("Tool selection priority: web_search / web_fetch > browser_* > computer_*."));
+    assert!(weather_sys.contains("never use computer_* merely to look up public web information"));
+
+    let plan_tools = requests[3]["tools"].to_string();
+    assert!(plan_tools.contains("web_search") && plan_tools.contains("web_fetch"));
+    assert!(!plan_tools.contains("computer_windows"));
+
+    let combined_tools = requests[5]["tools"].to_string();
+    let web_pos = combined_tools.find("web_search").unwrap();
+    let browser_pos = combined_tools.find("browser_tabs").unwrap();
+    let computer_pos = combined_tools.find("computer_windows").unwrap();
+    assert!(
+        web_pos < browser_pos && browser_pos < computer_pos,
+        "expected web_search ({web_pos}) < browser_tabs ({browser_pos}) < computer_windows ({computer_pos})"
+    );
 }
 
 #[tokio::test]

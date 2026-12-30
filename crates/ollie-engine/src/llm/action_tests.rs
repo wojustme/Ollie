@@ -429,7 +429,18 @@ async fn auto_recovers_from_tool_failure_and_does_not_carry_consent_forward() {
             .unwrap()
             .contains("output-only-824")
     );
-    assert!(requests.last().unwrap().get("tools").is_none());
+    let last_tools = requests.last().unwrap()["tools"].to_string();
+    for tool in [
+        "list_files",
+        "read_file",
+        "create_file",
+        "edit_file",
+        "delete_file",
+        "run_command",
+    ] {
+        assert!(!last_tools.contains(tool), "unexpected project tool {tool}");
+    }
+    assert!(last_tools.contains("web_search") && last_tools.contains("web_fetch"));
     let history = requests.last().unwrap().to_string();
     assert!(history.contains("Update the fixture"));
     assert!(!history.contains("output-only-824"));

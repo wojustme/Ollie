@@ -185,7 +185,7 @@ impl External {
         engine: &Arc<OllieEngine>,
         thread: &str,
         grants: &[Grant],
-        auto_computer: bool,
+        auto_tools: bool,
         mode: Mode,
         model: &LlmModel,
         remote_ssh: Option<&ollie_core::SshBinding>,
@@ -201,13 +201,15 @@ impl External {
                 "SSH 项目不支持本机浏览器与电脑控制工具。 / Browser and computer control are unavailable for SSH projects.".into(),
             ));
         }
-        let auto_computer = auto_computer && remote_ssh.is_none();
+        let auto_web = auto_tools && model.tools;
+        let auto_computer = auto_tools && remote_ssh.is_none();
         if !grants.is_empty()
             && (!model.tools || (mode == Mode::Plan && grants.iter().any(|g| *g != Grant::Web)))
         {
             return Err(unavailable());
         }
         let settings = engine.store.get_settings()?;
+        let web_enabled = grants.contains(&Grant::Web) || auto_web;
         let explicit_computer = grants.contains(&Grant::Computer);
         let computer = if explicit_computer {
             if !settings.computer_use.enabled {
@@ -228,7 +230,7 @@ impl External {
         } else {
             None
         };
-        if grants.is_empty() && computer.is_none() {
+        if grants.is_empty() && !web_enabled && computer.is_none() {
             return Ok(None);
         }
         let mut registry = ToolRegistry::new();
@@ -236,7 +238,7 @@ impl External {
         if grants.contains(&Grant::Parallel) {
             definitions.push(super::parallel::definition());
         }
-        let web = if grants.contains(&Grant::Web) {
+        let web = if web_enabled {
             definitions.extend(web::definitions());
             web::Web::new(engine.get_llm_config()?.search_fallback)
         } else {

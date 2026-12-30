@@ -16,6 +16,10 @@ export function enabledMcpServices(settings: AppSettings) {
   return [...servers.values()];
 }
 
+export function webAutoAvailable(hasTools = true) {
+  return hasTools;
+}
+
 export function computerAutoAvailable(
   settings: AppSettings,
   mode: AgentExecutionMode,

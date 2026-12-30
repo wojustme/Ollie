@@ -1,6 +1,6 @@
 import { Check, ChevronDown, Globe2, GitFork, Monitor, PanelsTopLeft, Plug, Settings2, Wrench, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { computerAutoAvailable, enabledMcpServices, toolDisabledReason, TOOL_GROUPS, TOOL_LABELS } from "../ipc/ollieTools";
+import { computerAutoAvailable, enabledMcpServices, toolDisabledReason, TOOL_GROUPS, TOOL_LABELS, webAutoAvailable } from "../ipc/ollieTools";
 import { searchProviders } from "../ipc/llm";
 import { storeActions, useStoreSelector } from "../ipc/store";
 import type { AgentExecutionMode, AppSettings, OllieToolGrant, SshBinding, ThreadComputerScope } from "../ipc/types";
@@ -44,6 +44,27 @@ export function OllieToolPicker({ selected, disabled, toggle, mode, settings, co
           <p>{t("ollieToolOnce")}</p>
           {TOOL_GROUPS.map(group => {
             const Icon = icons[group];
+            if (group === "web") {
+              const autoActive = webAutoAvailable();
+              const detail = fallback
+                ? t("ollieWebAutoFallbackHint", { provider: searchProviders[fallback].label })
+                : t("ollieWebAutoHint");
+              return (
+                <div key={group}
+                  className={`ollie-tools-option ollie-tools-status${autoActive ? " is-auto" : " is-unavailable"}`}
+                  aria-disabled={!autoActive}>
+                  <Icon size={16} />
+                  <span>
+                    <strong className="ollie-tools-title-row">
+                      {t(TOOL_LABELS[group])}
+                      {autoActive && <em className="ollie-tools-auto-badge">{t("ollieAuto")}</em>}
+                    </strong>
+                    <small title={detail}>{detail}</small>
+                  </span>
+                  <i aria-hidden="true">{autoActive && <Check size={12} strokeWidth={3} />}</i>
+                </div>
+              );
+            }
             if (group === "computer") {
               const unavailable = toolDisabledReason(group, settings, mode, ssh) ||
                 (computerScope?.mode === "paused" ? "ollieComputerAutoPaused" : null);
@@ -72,7 +93,6 @@ export function OllieToolPicker({ selected, disabled, toggle, mode, settings, co
               : enabledMcpServices(settings).map(s => s.name);
             const detail = unavailable ? t(unavailable) : group === "mcp"
               ? t(hints.mcp, { servers: mcpNames.join(locale === "zh-CN" ? "、" : ", ") })
-              : group === "web" && fallback ? t("ollieWebFallbackHint", { provider: searchProviders[fallback].label })
               : t(hints[group]);
             return (
               <button key={group} type="button" className="ollie-tools-option"

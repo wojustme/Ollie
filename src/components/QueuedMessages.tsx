@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from "react";
 import { Compass, GripVertical, ListOrdered, Loader2, Paperclip, Pencil, Play, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { computerAutoAvailable, TOOL_LABELS, toolStateIssue, toolsAvailable } from "../ipc/ollieTools";
+import { computerAutoAvailable, TOOL_LABELS, toolStateIssue, toolsAvailable, webAutoAvailable } from "../ipc/ollieTools";
 import { builtinInputIssue, builtinModelName, findBuiltinModel, isBuiltinAgent, PROJECT_EXECUTION_VERSION, PROJECT_READ_VERSION } from "../ipc/builtin";
 import { queueContextChanged, queueNeedsReview, storeActions, useStoreSelector, type MessageQueue, type QueueSettings } from "../ipc/store";
 import { formatEffortLabel, formatModeLabel, getAgentMeta } from "../utils/agents";
@@ -199,9 +199,14 @@ export const QueuedMessages = React.memo(function QueuedMessages({
           const builtin = isBuiltinAgent(settings.agentId, agents);
           const itemTarget = builtin ? findBuiltinModel(config, settings.modelId) : undefined;
           const explicitGrants = input.toolGrants ?? [];
+          const autoWeb = builtin && webAutoAvailable(!!itemTarget?.model.tools) && !explicitGrants.includes("web");
           const autoComputer = builtin && !!itemTarget?.model.tools && !explicitGrants.includes("computer") &&
             computerAutoAvailable(appSettings, settings.executionMode, threadComputerScope);
-          const effectiveGrants = autoComputer ? [...explicitGrants, "computer" as const] : explicitGrants;
+          const effectiveGrants = [
+            ...explicitGrants,
+            ...(autoWeb ? ["web" as const] : []),
+            ...(autoComputer ? ["computer" as const] : []),
+          ];
           const model = builtin ? builtinModelName(config, settings.modelId) : settings.modelId;
           const readLabel = input.projectReadVersion === PROJECT_READ_VERSION ? "ollieRead" : "ollieReadLegacy";
           const mode = !builtin ? formatModeLabel(settings.executionMode, t)
