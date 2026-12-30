@@ -1,7 +1,7 @@
 //! Search routing is scoped to one message. No global cooldown or shared
 //! queries, and no secondary request on a successful (including empty) search.
 use super::super::{external::ResultData, CANCELLED};
-use super::{api, fetch, parse, Failure, Pinned, TIMEOUT};
+use super::{api, fetch, parse, Failure, TIMEOUT};
 use ollie_agents::CancellationToken;
 use ollie_core::{SearchFallback, SearchProvider};
 use serde_json::Value;
@@ -59,10 +59,7 @@ impl Web {
     {
         let request = parse(name, args)?;
         let limit = request.limit;
-        let primary = bounded(async {
-            let pinned = Pinned::lookup(&request.url).await?;
-            fetch(request, pinned).await
-        });
+        let primary = bounded(fetch(request));
         let run = async {
             let Some(limit) = limit else {
                 return primary.await.map(result).map_err(|err| err.to_string());
@@ -89,7 +86,7 @@ impl Web {
 
     pub(super) async fn search<F>(
         &self,
-        primary: impl Future<Output = Result<(String, bool), Failure>>,
+        primary: impl Future<Output = Result<(String, bool, Option<String>), Failure>>,
         backup: impl FnOnce(SearchFallback) -> F,
     ) -> Result<ResultData, String>
     where
@@ -137,11 +134,11 @@ impl Web {
     }
 }
 
-fn result((text, ok): (String, bool)) -> ResultData {
+fn result((text, ok, receipt): (String, bool, Option<String>)) -> ResultData {
     ResultData {
         text,
         ok,
-        receipt: None,
+        receipt,
         image: None,
     }
 }

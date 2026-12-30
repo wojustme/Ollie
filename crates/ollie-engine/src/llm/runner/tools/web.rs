@@ -21,7 +21,9 @@ const SEARCH: &str = "https://html.duckduckgo.com/html/";
 const MAX_QUERY: usize = 512;
 const MAX_LINK: usize = 4096;
 const MAX_BYTES: usize = 1024 * 1024;
+const MAX_SAFE_REDIRECTS: usize = 3;
 const TIMEOUT: Duration = Duration::from_secs(20);
+const REDIRECT_RECEIPT: &str = "Redirected (not followed)";
 const INVALID: &str = "Invalid web tool arguments.";
 const BLOCKED: &str =
     "Only public HTTP or HTTPS URLs without credentials on standard ports are allowed.";
@@ -69,7 +71,7 @@ pub(super) fn definitions() -> Vec<Value> {
         }}),
         json!({"type":"function","function":{
             "name":"web_fetch",
-            "description":"Read visible text from a public HTTP(S) page without credentials, redirects, JavaScript or login state. Cite the source URL.",
+            "description":"Read visible text from a public HTTP(S) page without credentials, JavaScript or login state. Automatically follows up to 3 safe same-site canonical redirects; cross-site redirects return the target URL for a separate web_fetch call. Cite the final source URL.",
             "parameters":{"type":"object","properties":{
                 "url":{"type":"string","minLength":1,"maxLength":MAX_LINK}
             },"required":["url"],"additionalProperties":false}
@@ -293,7 +295,35 @@ fn client(pinned: Pinned) -> Result<reqwest::Client, Failure> {
         .map_err(|_| Failure::Network)
 }
 
-async fn fetch(request: Request, pinned: Pinned) -> Result<(String, bool), Failure> {
+/// Allow auto-following only safe same-site canonical redirects on `web_fetch`:
+/// - Same domain host, or apex <-> `www.` toggle on the exact same domain.
+/// - No `https` -> `http` scheme downgrade.
+/// - Never cross-domain and never self-looping.
+fn is_safe_canonical_redirect(from: &Url, to: &Url) -> bool {
+    if from == to {
+        return false;
+    }
+    if from.scheme() == "https" && to.scheme() != "https" {
+        return false;
+    }
+    let (Some(Host::Domain(from_host)), Some(Host::Domain(to_host))) = (from.host(), to.host())
+    else {
+        return false;
+    };
+    let a = from_host.to_ascii_lowercase();
+    let b = to_host.to_ascii_lowercase();
+    if a == b {
+        return true;
+    }
+    a.strip_prefix("www.") == Some(b.as_str()) || b.strip_prefix("www.") == Some(a.as_str())
+}
+
+enum Hop {
+    Done(String),
+    Redirect { status: u16, location: Url },
+}
+
+async fn fetch_hop(request: Request, pinned: Pinned) -> Result<Hop, Failure> {
     let response = client(pinned)?
         .get(request.url.clone())
         .header(header::ACCEPT_ENCODING, "identity")
@@ -313,10 +343,10 @@ async fn fetch(request: Request, pinned: Pinned) -> Result<(String, bool), Failu
             .and_then(|s| request.url.join(s).ok())
             .and_then(|url| public_url(url.as_str()).ok());
         return match location {
-            Some(url) => Ok((
-                format!("Redirect not followed. Fetching {url} requires a separate tool call."),
-                false,
-            )),
+            Some(url) => Ok(Hop::Redirect {
+                status,
+                location: url,
+            }),
             None => Err("Web redirect blocked.".into()),
         };
     }
@@ -338,7 +368,57 @@ async fn fetch(request: Request, pinned: Pinned) -> Result<(String, bool), Failu
         // Do not log the URL, query, result text or challenge parameters.
         tracing::debug!(status, bytes, error = ?output.as_ref().err(), "DuckDuckGo search");
     }
-    Ok((output?, true))
+    Ok(Hop::Done(output?))
+}
+
+fn redirect_outcome(status: u16, location: &Url) -> (String, bool, Option<String>) {
+    (
+        format!(
+            "Redirected (not followed, HTTP {status}): {location}. Call web_fetch with that exact URL if you want to read the destination."
+        ),
+        false,
+        Some(REDIRECT_RECEIPT.into()),
+    )
+}
+
+async fn fetch_with_lookup<F, Fut>(
+    mut request: Request,
+    mut lookup: F,
+) -> Result<(String, bool, Option<String>), Failure>
+where
+    F: FnMut(Url) -> Fut,
+    Fut: std::future::Future<Output = Result<Pinned, Failure>>,
+{
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(request.url.clone());
+
+    for hop in 0..=MAX_SAFE_REDIRECTS {
+        let pinned = lookup(request.url.clone()).await?;
+        let current_url = request.url.clone();
+        let limit = request.limit;
+        match fetch_hop(request, pinned).await? {
+            Hop::Done(output) => return Ok((output, true, None)),
+            Hop::Redirect { status, location } => {
+                if limit.is_none()
+                    && hop < MAX_SAFE_REDIRECTS
+                    && is_safe_canonical_redirect(&current_url, &location)
+                    && visited.insert(location.clone())
+                {
+                    request = Request {
+                        url: location,
+                        limit: None,
+                    };
+                    continue;
+                }
+                return Ok(redirect_outcome(status, &location));
+            }
+        }
+    }
+    Err("Web redirect blocked.".into())
+}
+
+async fn fetch(request: Request) -> Result<(String, bool, Option<String>), Failure> {
+    fetch_with_lookup(request, |url| async move { Pinned::lookup(&url).await }).await
 }
 
 #[derive(Clone, Copy)]

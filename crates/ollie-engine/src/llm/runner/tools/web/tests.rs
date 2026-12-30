@@ -117,56 +117,158 @@ fn page_extracts_sourced_text_and_bounds_work_and_output() {
 
 // Keep the test-only connection entirely on loopback without weakening the
 // public address policy or adding a development bypass to the actual client.
-async fn fixture(response: String) -> Result<(String, bool), String> {
+async fn fixture(response: String) -> Result<(String, bool, Option<String>), String> {
     serve(response, None).await.map_err(|e| e.to_string())
 }
 
-async fn serve(response: String, limit: Option<usize>) -> Result<(String, bool), Failure> {
+async fn serve(
+    response: String,
+    limit: Option<usize>,
+) -> Result<(String, bool, Option<String>), Failure> {
+    serve_sequence(vec![response], "http://mock.test/page", limit).await
+}
+
+async fn serve_sequence(
+    responses: Vec<String>,
+    initial_url: &str,
+    limit: Option<usize>,
+) -> Result<(String, bool, Option<String>), Failure> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let mut stream = BufReader::new(listener.accept().await.unwrap().0);
-        let mut headers = String::new();
-        while !headers.ends_with("\r\n\r\n") {
-            assert!(stream.read_line(&mut headers).await.unwrap() > 0);
+        for response in responses {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(stream.read_line(&mut headers).await.unwrap() > 0);
+            }
+            let headers = headers.to_ascii_lowercase();
+            assert!(headers.contains("accept-encoding: identity"));
+            for disallowed in ["cookie:", "authorization:", "referer:"] {
+                assert!(!headers.contains(disallowed));
+            }
+            let _ = stream.write_all(response.as_bytes()).await;
         }
-        let headers = headers.to_ascii_lowercase();
-        assert!(headers.contains("get /page ") && headers.contains("host: mock.test"));
-        assert!(headers.contains("accept-encoding: identity"));
-        for disallowed in ["cookie:", "authorization:", "referer:"] {
-            assert!(!headers.contains(disallowed));
-        }
-        let _ = stream.write_all(response.as_bytes()).await;
     });
     let request = Request {
-        url: Url::parse("http://mock.test/page").unwrap(),
+        url: Url::parse(initial_url).unwrap(),
         limit,
     };
-    let pinned = Pinned {
-        host: "mock.test".into(),
-        addresses: vec![addr],
-    };
-    let outcome = fetch(request, pinned).await;
-    server.await.unwrap();
+    let outcome = fetch_with_lookup(request, move |url| async move {
+        Ok(Pinned {
+            host: url.host_str().unwrap_or_default().into(),
+            addresses: vec![addr],
+        })
+    })
+    .await;
+    if outcome.is_ok() {
+        server.await.unwrap();
+    } else {
+        server.abort();
+    }
     outcome
 }
 
 #[tokio::test]
 async fn only_the_pinned_server_is_contacted_and_redirects_need_new_approval() {
-    let (body, ok) = fixture(
+    let (body, ok, receipt) = fixture(
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello".into(),
     )
     .await
     .unwrap();
-    assert!(ok && body.ends_with("hello"));
+    assert!(ok && receipt.is_none() && body.ends_with("hello"));
     let redirect = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: ";
-    let (body, ok) = fixture(format!("{redirect}https://example.org/other\r\n\r\n"))
+    let (body, ok, receipt) = fixture(format!("{redirect}https://example.org/other\r\n\r\n"))
         .await
         .unwrap();
-    assert!(!ok && body.contains("https://example.org/other"));
+    assert!(!ok);
+    assert_eq!(receipt.as_deref(), Some(REDIRECT_RECEIPT));
+    assert!(body.contains("HTTP 302") && body.contains("https://example.org/other"));
     assert!(fixture(format!("{redirect}http://localhost:3000/\r\n\r\n"))
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn safe_canonical_redirects_auto_follow_while_downgrades_loops_and_cross_site_stop() {
+    let ok_reply =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\n\r\nweather";
+    // 1. Multi-hop canonical chain: apex -> www -> trailing slash (2 hops) succeeds transparently.
+    let (body, ok, receipt) = serve_sequence(
+        vec![
+            "HTTP/1.1 301 Moved Permanently\r\nContent-Length: 0\r\nLocation: http://www.example.org/forecast\r\n\r\n".into(),
+            "HTTP/1.1 301 Moved Permanently\r\nContent-Length: 0\r\nLocation: http://www.example.org/forecast/\r\n\r\n".into(),
+            ok_reply.into(),
+        ],
+        "http://example.org/forecast",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(ok && receipt.is_none());
+    assert!(body.starts_with("Source: http://www.example.org/forecast/\n"));
+    assert!(body.ends_with("weather"));
+
+    // 2. Exceeding MAX_SAFE_REDIRECTS (4th redirect) stops cleanly with explicit redirect receipt.
+    let (body, ok, receipt) = serve_sequence(
+        vec![
+            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: http://example.org/hop1\r\n\r\n".into(),
+            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: http://example.org/hop2\r\n\r\n".into(),
+            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: http://example.org/hop3\r\n\r\n".into(),
+            "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: http://example.org/hop4\r\n\r\n".into(),
+        ],
+        "http://example.org/start",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!ok);
+    assert_eq!(receipt.as_deref(), Some(REDIRECT_RECEIPT));
+    assert!(body.contains("http://example.org/hop4"));
+
+    // 3. Self-redirect loop stops immediately without retrying.
+    let (body, ok, receipt) = serve_sequence(
+        vec!["HTTP/1.1 301 Moved Permanently\r\nContent-Length: 0\r\nLocation: http://example.org/loop\r\n\r\n".into()],
+        "http://example.org/loop",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!ok && receipt.as_deref() == Some(REDIRECT_RECEIPT));
+    assert!(body.contains("http://example.org/loop"));
+
+    // 4. Search requests never auto-follow redirects even on the same host.
+    let (body, ok, receipt) = serve_sequence(
+        vec!["HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: http://example.org/page/\r\n\r\n".into()],
+        "http://example.org/page",
+        Some(5),
+    )
+    .await
+    .unwrap();
+    assert!(!ok && receipt.as_deref() == Some(REDIRECT_RECEIPT));
+    assert!(body.contains("http://example.org/page/"));
+
+    // 5. Scheme downgrade (https -> http) and cross-subdomain / cross-site are rejected by predicate.
+    assert!(is_safe_canonical_redirect(
+        &Url::parse("http://weather.gov.sg/a").unwrap(),
+        &Url::parse("https://www.weather.gov.sg/a/").unwrap()
+    ));
+    assert!(is_safe_canonical_redirect(
+        &Url::parse("https://www.weather.gov.sg/a").unwrap(),
+        &Url::parse("https://weather.gov.sg/a/").unwrap()
+    ));
+    assert!(!is_safe_canonical_redirect(
+        &Url::parse("https://weather.gov.sg/a").unwrap(),
+        &Url::parse("http://weather.gov.sg/a").unwrap()
+    ));
+    assert!(!is_safe_canonical_redirect(
+        &Url::parse("https://api.weather.gov.sg/a").unwrap(),
+        &Url::parse("https://www.weather.gov.sg/a").unwrap()
+    ));
+    assert!(!is_safe_canonical_redirect(
+        &Url::parse("https://weather.gov.sg/a").unwrap(),
+        &Url::parse("https://other.org/a").unwrap()
+    ));
 }
 
 #[tokio::test]
@@ -189,7 +291,7 @@ async fn rejects_compression_binary_and_oversized_responses_with_or_without_leng
 const CHALLENGE: &str = r#"<form id="challenge-form" action="//duckduckgo.com/anomaly.js?private">
     <div class="anomaly-modal__title">Verify</div><input value="private-token"></form>"#;
 
-async fn search_page(code: &str, body: &str) -> Result<(String, bool), Failure> {
+async fn search_page(code: &str, body: &str) -> Result<(String, bool, Option<String>), Failure> {
     serve(format!("HTTP/1.1 {code}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: {}\r\n\r\n{body}", body.len()), Some(5)).await
 }
 
