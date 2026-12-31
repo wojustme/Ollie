@@ -16,7 +16,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 
 const HOST: &str = r#"
-$line = [Console]::ReadLine()
+$line = @($input)[0]
 if (!$line) { exit 125 }
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $code = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line))
@@ -33,7 +33,20 @@ pub(super) fn spawn(shell: &Shell, _pin: PinnedDirectory) -> Result<(Child, Owne
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .current_dir(shell.root.join(&shell.args.cwd))
         .stdin(Stdio::piped())
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", HOST])
+        // Use PowerShell's redirected input pipeline, not Console.ReadLine:
+        // the non-interactive host owns stdin and can otherwise contend with
+        // the script's console reader. Only the fixed host runs before submit.
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "Text",
+            "-OutputFormat",
+            "Text",
+            "-Command",
+            HOST,
+        ])
         .spawn()
         .map_err(|_| "Could not start Windows PowerShell.")?;
     let process = child
@@ -73,5 +86,8 @@ pub(super) async fn submit(child: &mut Child, script: &str) -> io::Result<()> {
     // Framing as one ASCII line preserves Unicode, quotes and newlines across
     // the system code page without reparsing user input as host arguments.
     let line = format!("{}\n", STANDARD.encode(script));
-    input.write_all(line.as_bytes()).await
+    input.write_all(line.as_bytes()).await?;
+    // Windows pipe writes are buffered by Tokio. Flush and close explicitly
+    // so PowerShell sees the complete payload and EOF before we wait for it.
+    input.shutdown().await
 }

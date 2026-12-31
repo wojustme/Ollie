@@ -63,7 +63,7 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IPC_LINE_BYTES: usize = MAX_REASSEMBLED_MESSAGE_BYTES + 256 * 1024;
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Bundled runtime assets from `extensions/ollie-chrome/` embedded directly in the binary.
@@ -448,7 +448,7 @@ pub fn windows_native_messaging_registry_targets(
         .collect()
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn register_windows_hkcu_manifests(manifest_path: &Path) -> OllieResult<usize> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -529,7 +529,17 @@ pub fn sync_native_messaging_manifests(
         let _ = home_dir;
         let manifest_path =
             write_windows_native_messaging_manifest(paths, executable_path, custom_extension_ids)?;
-        register_windows_hkcu_manifests(&manifest_path)
+        #[cfg(not(test))]
+        {
+            register_windows_hkcu_manifests(&manifest_path)
+        }
+        #[cfg(test)]
+        {
+            // Never overwrite the user's HKCU registration in unit tests.
+            // Each test engine uses its own manifest as the registry fixture.
+            let _ = manifest_path;
+            Ok(1)
+        }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -714,7 +724,7 @@ pub fn parse_windows_reg_query_default_sz(stdout: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn query_windows_native_messaging_manifest_entries() -> Vec<(&'static str, PathBuf)> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -742,6 +752,30 @@ fn query_windows_native_messaging_manifest_entries() -> Vec<(&'static str, PathB
     entries
 }
 
+pub(crate) fn inspect_native_messaging_registrations_for_engine(
+    paths: &OlliePaths,
+    home_dir: Option<&Path>,
+    expected_exe: Option<&Path>,
+) -> NativeMessagingInspection {
+    #[cfg(all(windows, test))]
+    {
+        let _ = home_dir;
+        // Mirror the test registration above without reading shared HKCU state.
+        let entries = [(
+            "Google Chrome",
+            paths
+                .browser_native_messaging_dir()
+                .join(format!("{NATIVE_MESSAGING_HOST_NAME}.json")),
+        )];
+        inspect_windows_native_messaging_manifest_paths(&entries, expected_exe)
+    }
+    #[cfg(not(all(windows, test)))]
+    {
+        let _ = paths;
+        inspect_native_messaging_registrations(home_dir, expected_exe)
+    }
+}
+
 /// Inspect Native Messaging Host registrations for the current OS without mutating files.
 pub fn inspect_native_messaging_registrations(
     home_dir: Option<&Path>,
@@ -757,7 +791,11 @@ pub fn inspect_native_messaging_registrations(
     #[cfg(windows)]
     {
         let _ = home_dir;
+        #[cfg(not(test))]
         let entries = query_windows_native_messaging_manifest_entries();
+        // Tests inspect per-engine fixtures above, never the actual registry.
+        #[cfg(test)]
+        let entries = Vec::new();
         inspect_windows_native_messaging_manifest_paths(&entries, expected_exe)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -3894,7 +3932,12 @@ mod tests {
         .expect("mock extension should connect");
 
         let live_report = engine.check_chrome_extension().await.unwrap();
-        assert_eq!(live_report.overall_status, ChromeExtensionCheckLevel::Ok);
+        assert_eq!(
+            live_report.overall_status,
+            ChromeExtensionCheckLevel::Ok,
+            "{:?}",
+            live_report.items
+        );
         assert!(live_report.ready);
         assert!(live_report.installed_in_browser);
         assert!(live_report.live_connected);
@@ -3955,6 +3998,37 @@ mod tests {
         ext_task.abort();
         relay_task.abort();
         engine.shutdown().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_host_registration_fixtures_are_isolated_per_engine() {
+        let (first_tmp, first, _) = make_ext_test_engine();
+        let (second_tmp, second, _) = make_ext_test_engine();
+        first.start_chrome_extension_bridge_with_home(Some(first_tmp.path().join("home")));
+        second.start_chrome_extension_bridge_with_home(Some(second_tmp.path().join("home")));
+
+        let first_report = first.check_chrome_extension().await.unwrap();
+        let second_report = second.check_chrome_extension().await.unwrap();
+        assert_eq!(first_report.items[1].code, "registered");
+        assert_eq!(second_report.items[1].code, "registered");
+        fs::remove_file(
+            second
+                .paths
+                .browser_native_messaging_dir()
+                .join(format!("{NATIVE_MESSAGING_HOST_NAME}.json")),
+        )
+        .unwrap();
+        assert_eq!(
+            second.check_chrome_extension().await.unwrap().items[1].code,
+            "not_registered"
+        );
+        assert_eq!(
+            first.check_chrome_extension().await.unwrap().items[1].code,
+            "registered"
+        );
+        first.shutdown().await;
+        second.shutdown().await;
     }
 
     #[cfg(unix)]

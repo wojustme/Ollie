@@ -259,7 +259,7 @@ jobs:
             local main_bin="target/${target}/release/ollie-desktop"
             local contents="target/${target}/release/bundle/macos/Ollie.app/Contents"
             test -x "$contents/MacOS/cua-driver"
-            lipo -verify_arch "$lipo_arch" "$contents/MacOS/cua-driver"
+            lipo "$contents/MacOS/cua-driver" -verify_arch "$lipo_arch"
             codesign --verify --strict "$contents/MacOS/cua-driver"
             test -s "$contents/Resources/licenses/cua-driver/LICENSE"
             test -s "$contents/Resources/licenses/cua-driver/THIRD_PARTY_NOTICES.md"

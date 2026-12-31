@@ -89,6 +89,37 @@ async fn command_uses_approved_directory_and_reports_both_streams_and_exit_code(
     );
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn powershell_waits_for_submission_and_preserves_multiline_unicode_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let command = r#"
+$message = '你好 "quoted"'
+[IO.File]::WriteAllText('submitted', $message)
+Write-Output $message
+exit 7
+"#;
+    let shell = prepare(tmp.path(), &call(json!({"command":command}))).unwrap();
+    let dir = pin_directory(tmp.path(), "").unwrap();
+    let (mut child, group) = windows::spawn(&shell, dir).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(!tmp.path().join("submitted").exists());
+
+    windows::submit(&mut child, shell.command()).await.unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("PowerShell must receive the payload and EOF without hanging")
+        .unwrap();
+    drop(group);
+    assert_eq!(output.status.code(), Some(7));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("你好 \"quoted\""));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("submitted")).unwrap(),
+        "你好 \"quoted\""
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn preserves_home_and_user_while_clearing_unrelated_parent_env() {

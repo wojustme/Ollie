@@ -3873,6 +3873,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "dirs 6.0.0",
  "dom_query",
+ "dunce",
  "getrandom 0.4.4",
  "hex",
  "httparse",

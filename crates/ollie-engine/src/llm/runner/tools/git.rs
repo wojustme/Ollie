@@ -244,6 +244,20 @@ fn valid_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+// Rust canonicalization produces verbatim Windows paths (\\?\C:\...), which
+// Git does not accept consistently in its environment variables. Keep native
+// paths for filesystem validation and simplify only the paths passed to Git.
+fn git_path(path: &Path) -> &Path {
+    #[cfg(windows)]
+    {
+        dunce::simplified(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
 // Windows junctions act like symlinks but may look like ordinary directories.
 fn metadata(path: &Path) -> Result<fs::Metadata> {
     let meta = path.symlink_metadata().map_err(|_| NO_REPO)?;
@@ -327,7 +341,7 @@ impl<'a> Repo<'a> {
         // examine file data operate with a private Git directory: --no-ext-diff
         // and --no-textconv alone would still allow configured clean filters.
         let mut cmd = repo.command();
-        cmd.env("GIT_DIR", &dir).args([
+        cmd.env("GIT_DIR", git_path(&dir)).args([
             "rev-parse",
             "--show-object-format",
             "--verify",
@@ -389,7 +403,7 @@ impl<'a> Repo<'a> {
             self.prepare_excludes()?;
         }
         let mut cmd = self.command();
-        cmd.env("GIT_INDEX_FILE", &self.index).args([
+        cmd.env("GIT_INDEX_FILE", git_path(&self.index)).args([
             "status",
             "--porcelain=v2",
             "-z",
@@ -416,15 +430,18 @@ impl<'a> Repo<'a> {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env(
                 "GIT_CONFIG_GLOBAL",
-                self.private.path().join("no-global-config"),
+                git_path(&self.private.path().join("no-global-config")),
             )
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ALLOW_PROTOCOL", "")
             .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_DIR", self.private.path())
-            .env("GIT_WORK_TREE", self.root)
-            .env("GIT_OBJECT_DIRECTORY", self.common.join("objects"))
+            .env("GIT_DIR", git_path(self.private.path()))
+            .env("GIT_WORK_TREE", git_path(self.root))
+            .env(
+                "GIT_OBJECT_DIRECTORY",
+                git_path(&self.common.join("objects")),
+            )
             .args([
                 "--no-pager",
                 "--no-optional-locks",
@@ -556,7 +573,7 @@ impl<'a> Repo<'a> {
         let b = snapshot(&after)?;
         let mut cmd = self.command();
         cmd.current_dir(view)
-            .env("GIT_WORK_TREE", view)
+            .env("GIT_WORK_TREE", git_path(view))
             .args([
                 "diff",
                 "--no-index",
@@ -856,9 +873,27 @@ mod tests {
         );
         fs::write(root.join("note"), "main private\n").unwrap();
         fs::write(linked.join("note"), "字".repeat(MAX_RESULT)).unwrap();
-        let diff = inspect(&linked, "git_diff", json!({}));
-        assert!(diff.contains("+字") && diff.ends_with(TRUNCATED));
-        assert!(diff.len() <= MAX_RESULT && !diff.contains("private"));
+        for path in [&linked, &linked.canonicalize().unwrap()] {
+            let diff = inspect(path, "git_diff", json!({}));
+            assert!(diff.contains("+字") && diff.ends_with(TRUNCATED));
+            assert!(diff.len() <= MAX_RESULT && !diff.contains("private"));
+        }
+    }
+
+    #[test]
+    fn canonicalized_worktree_paths_support_status_and_both_diff_sides() {
+        let dir = project();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("note");
+        fs::write(&file, "base\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "base"]);
+        fs::write(&file, "staged\n").unwrap();
+        git(&root, &["add", "-A"]);
+        fs::write(&file, "working\n").unwrap();
+        assert_eq!(inspect(&root, "git_status", json!({})), "MM note\n");
+        assert!(inspect(&root, "git_diff", json!({"staged":true})).contains("+staged"));
+        assert!(inspect(&root, "git_diff", json!({})).contains("+working"));
     }
 
     #[cfg(unix)]

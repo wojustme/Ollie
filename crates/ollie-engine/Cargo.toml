@@ -45,6 +45,7 @@ zip = { version = "9.10", default-features = false, features = ["deflate-flate2"
 rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
+dunce = "1"
 windows-sys = { version = "0.59", features = [
     "Win32_System_Power", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
     "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading",

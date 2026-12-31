@@ -6,8 +6,8 @@
 
 use crate::chrome_extension::{
     default_local_app_data_dir, has_valid_bridge_descriptor, inspect_bundled_extension_files,
-    inspect_chromium_installations, inspect_native_messaging_registrations, sync_bundled_extension,
-    sync_native_messaging_manifests, BUILTIN_EXTENSION_ID,
+    inspect_chromium_installations, inspect_native_messaging_registrations_for_engine,
+    sync_bundled_extension, sync_native_messaging_manifests, BUILTIN_EXTENSION_ID,
 };
 use crate::{OllieEngine, BUILTIN_BROWSER_MCP_ID};
 use ollie_agents::ResolvedMcpServer;
@@ -748,8 +748,11 @@ impl OllieEngine {
             inspect_bundled_extension_files(&extension_dir_path, &expected_version);
 
         // 2. native_host
-        let native_inspection =
-            inspect_native_messaging_registrations(home_dir, current_exe.as_deref());
+        let native_inspection = inspect_native_messaging_registrations_for_engine(
+            &self.paths,
+            home_dir,
+            current_exe.as_deref(),
+        );
         let item_native_host = ChromeExtensionCheckItem {
             id: "native_host".to_string(),
             status: native_inspection.status,
