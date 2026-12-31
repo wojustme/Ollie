@@ -662,7 +662,6 @@ export const Sidebar: React.FC = () => {
 
   const showStatusPills =
     runningCount > 0 || pendingThreadCount > 0 || statusFilter !== "all";
-  const showFilterControls = showStatusPills || threads.length > 0;
   const selectedCount = effectiveSelectedIds.size;
   const directGroupIds = directThreads.map((th) => th.threadId);
   const directGroupState = getGroupSelectionState(effectiveSelectedIds, directGroupIds);
@@ -714,78 +713,84 @@ export const Sidebar: React.FC = () => {
 
           {/* Quick Filter & Live Status Pills */}
           <div className="sidebar-filter-bar">
-            <div className="sidebar-filter-input-wrap">
-              <Search size={12.5} className="sidebar-filter-icon" />
-              <input
-                type="text"
-                className="input sidebar-filter-input"
-                value={filterQuery}
-                onChange={(ev) => setFilterQuery(ev.target.value)}
-                placeholder={t("sidebarFilterPlaceholder")}
-                aria-label={t("sidebarFilterPlaceholder")}
-              />
-              {filterQuery && (
+            <div className="sidebar-filter-row">
+              <div className="sidebar-filter-input-wrap">
+                <Search size={12.5} className="sidebar-filter-icon" />
+                <input
+                  type="text"
+                  className="input sidebar-filter-input"
+                  value={filterQuery}
+                  onChange={(ev) => setFilterQuery(ev.target.value)}
+                  placeholder={t("sidebarFilterPlaceholder")}
+                  aria-label={t("sidebarFilterPlaceholder")}
+                />
+                {filterQuery && (
+                  <button
+                    type="button"
+                    className="icon-btn icon-btn-sm sidebar-filter-clear"
+                    onClick={() => setFilterQuery("")}
+                    aria-label={t("cancel")}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+
+              {threads.length > 0 && (
                 <button
                   type="button"
-                  className="icon-btn icon-btn-sm sidebar-filter-clear"
-                  onClick={() => setFilterQuery("")}
-                  aria-label={t("cancel")}
+                  className={`btn btn-sm sidebar-select-toggle${selectionMode ? " active" : ""}`}
+                  aria-pressed={selectionMode}
+                  aria-label={
+                    selectionMode ? t("sidebarMultiSelectDone") : t("sidebarMultiSelect")
+                  }
+                  title={
+                    selectionMode
+                      ? t("sidebarMultiSelectDone")
+                      : t("sidebarMultiSelectHint")
+                  }
+                  onClick={() =>
+                    selectionMode ? exitSelectionMode() : enterSelectionMode()
+                  }
                 >
-                  <X size={11} />
+                  {selectionMode ? <X size={14} /> : <ListChecks size={14} />}
                 </button>
               )}
             </div>
 
-            {showFilterControls && (
+            {showStatusPills && (
               <div className="sidebar-status-pills" role="group">
-                {showStatusPills && (
-                  <>
-                    <button
-                      type="button"
-                      className={`sidebar-status-pill${statusFilter === "all" ? " active" : ""}`}
-                      onClick={() => setStatusFilter("all")}
-                    >
-                      {t("sidebarFilterAll")}
-                    </button>
-                    {(runningCount > 0 || statusFilter === "running") && (
-                      <button
-                        type="button"
-                        className={`sidebar-status-pill${statusFilter === "running" ? " active" : ""}`}
-                        onClick={() =>
-                          setStatusFilter((v) => (v === "running" ? "all" : "running"))
-                        }
-                      >
-                        <span className="status-dot running" />
-                        <span>{t("sidebarFilterRunning")}</span>
-                        <span className="mono">{runningCount}</span>
-                      </button>
-                    )}
-                    {(pendingThreadCount > 0 || statusFilter === "pending") && (
-                      <button
-                        type="button"
-                        className={`sidebar-status-pill${statusFilter === "pending" ? " active" : ""}`}
-                        onClick={() =>
-                          setStatusFilter((v) => (v === "pending" ? "all" : "pending"))
-                        }
-                      >
-                        <span className="status-dot awaiting" />
-                        <span>{t("sidebarFilterPending")}</span>
-                        <span className="mono">{pendingThreadCount}</span>
-                      </button>
-                    )}
-                  </>
-                )}
-
-                {threads.length > 0 && (
+                <button
+                  type="button"
+                  className={`sidebar-status-pill${statusFilter === "all" ? " active" : ""}`}
+                  onClick={() => setStatusFilter("all")}
+                >
+                  {t("sidebarFilterAll")}
+                </button>
+                {(runningCount > 0 || statusFilter === "running") && (
                   <button
                     type="button"
-                    className={`sidebar-status-pill sidebar-select-toggle${selectionMode ? " active" : ""}`}
-                    aria-pressed={selectionMode}
-                    title={selectionMode ? t("sidebarMultiSelectDone") : t("sidebarMultiSelectHint")}
-                    onClick={() => (selectionMode ? exitSelectionMode() : enterSelectionMode())}
+                    className={`sidebar-status-pill${statusFilter === "running" ? " active" : ""}`}
+                    onClick={() =>
+                      setStatusFilter((v) => (v === "running" ? "all" : "running"))
+                    }
                   >
-                    {selectionMode ? <X size={11} /> : <ListChecks size={11.5} />}
-                    <span>{selectionMode ? t("sidebarMultiSelectDone") : t("sidebarMultiSelect")}</span>
+                    <span className="status-dot running" />
+                    <span>{t("sidebarFilterRunning")}</span>
+                    <span className="mono">{runningCount}</span>
+                  </button>
+                )}
+                {(pendingThreadCount > 0 || statusFilter === "pending") && (
+                  <button
+                    type="button"
+                    className={`sidebar-status-pill${statusFilter === "pending" ? " active" : ""}`}
+                    onClick={() =>
+                      setStatusFilter((v) => (v === "pending" ? "all" : "pending"))
+                    }
+                  >
+                    <span className="status-dot awaiting" />
+                    <span>{t("sidebarFilterPending")}</span>
+                    <span className="mono">{pendingThreadCount}</span>
                   </button>
                 )}
               </div>

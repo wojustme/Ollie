@@ -1396,10 +1396,18 @@ pre,
   gap: 6px;
 }
 
+.sidebar-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .sidebar-filter-input-wrap {
   position: relative;
   display: flex;
   align-items: center;
+  flex: 1;
+  min-width: 0;
 }
 
 .sidebar-filter-icon {
@@ -1455,8 +1463,19 @@ pre,
 }
 
 .sidebar-select-toggle {
-  margin-left: auto;
-  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.sidebar-select-toggle.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.sidebar-select-toggle.active:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-soft) 80%, var(--bg-hover));
+  border-color: var(--accent-border);
+  color: var(--accent);
 }
 
 .sidebar-batch-bar {
