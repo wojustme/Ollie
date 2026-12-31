@@ -68,6 +68,7 @@ export const App: React.FC = () => {
   const locale = useStoreSelector((s) => s.settings.locale);
   const theme = useStoreSelector((s) => s.settings.theme);
   const platform = useStoreSelector((s) => s.platform);
+  const bootstrapError = useStoreSelector((s) => s.bootstrapError);
   usePerformance();
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
   const activeTab = useStoreSelector((s) => s.activeTab);
@@ -379,6 +380,14 @@ export const App: React.FC = () => {
         <Sidebar />
         <main className="app-main">
           <Header />
+          {bootstrapError && (
+            <div className="empty-state" role="alert">
+              <p>{locale === "zh-CN" ? "初始化失败" : "Initialization failed"}: {bootstrapError}</p>
+              <button className="btn" onClick={() => void storeActions.init()}>
+                {locale === "zh-CN" ? "重试" : "Retry"}
+              </button>
+            </div>
+          )}
           <div ref={paneBody} className={`app-pane-body${showSplitDiff ? " has-split-diff" : ""}`}>
             {activeTab === "chat" && (!drawerRequested || showSplitDiff) && (
               <div className="app-chat-column">

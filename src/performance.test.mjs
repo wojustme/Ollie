@@ -1305,6 +1305,90 @@ function loadStoreModule() {
   return storeModulePromise;
 }
 
+test("bootstrap replays events after its snapshot, including deletion and gate resolution", async () => {
+  ensureTsHooks();
+  const { getState, storeActions: actions } = await import("./ipc/store.ts?startup-sync");
+  const originalBoot = previewBackend.bootstrapState;
+  const originalSubscribe = previewBackend.subscribe;
+  const stops = [];
+  let emit, enter, release;
+  const entered = new Promise((resolve) => { enter = resolve; });
+  const barrier = new Promise((resolve) => { release = resolve; });
+  previewBackend.subscribe = (listener) => {
+    emit = listener;
+    const stop = originalSubscribe(listener);
+    stops.push(stop);
+    return stop;
+  };
+  previewBackend.bootstrapState = async () => {
+    const snapshot = await originalBoot();
+    enter(snapshot);
+    await barrier;
+    return snapshot;
+  };
+  try {
+    const init = actions.init();
+    assert.equal(actions.init(), init, "concurrent initialization shares one subscription");
+    const snapshot = await entered;
+    const thread = { ...snapshot.threads[0], threadId: "startup-new", title: "created during bootstrap" };
+    emit({ type: "thread_updated", thread });
+    emit({ type: "thread_deleted", threadId: snapshot.threads[0].threadId });
+    const approval = { approvalId: "startup-approval", threadId: thread.threadId, status: "pending" };
+    snapshot.pendingApprovals.push(approval);
+    emit({ type: "approval_resolved", approval: { ...approval, status: "approved" } });
+    assert.equal(getState().bootstrapped, false);
+    release();
+    await init;
+    assert.equal(getState().bootstrapped, true);
+    assert.ok(getState().threads.some((t) => t.threadId === thread.threadId));
+    assert.ok(!getState().threads.some((t) => t.threadId === snapshot.threads[0].threadId));
+    assert.ok(!getState().pendingApprovals.some((a) => a.approvalId === approval.approvalId));
+    assert.equal(stops.length, 1);
+  } finally {
+    release();
+    previewBackend.bootstrapState = originalBoot;
+    previewBackend.subscribe = originalSubscribe;
+    stops.forEach((stop) => stop());
+  }
+});
+
+test("failed bootstrap releases its subscription and retries without replaying stale events", async () => {
+  ensureTsHooks();
+  const { getState, storeActions: actions } = await import("./ipc/store.ts?startup-retry");
+  const originalBoot = previewBackend.bootstrapState;
+  const originalSubscribe = previewBackend.subscribe;
+  const stops = [];
+  let calls = 0, stopped = 0, staleListener;
+  previewBackend.subscribe = (listener) => {
+    staleListener ??= listener;
+    const stop = originalSubscribe(listener);
+    stops.push(stop);
+    return () => { stopped++; stop(); };
+  };
+  previewBackend.bootstrapState = async () => {
+    if (++calls === 1) throw new Error("simulated transient IPC failure");
+    return originalBoot();
+  };
+  try {
+    await actions.init();
+    assert.equal(getState().bootstrapped, false);
+    assert.match(getState().bootstrapError, /simulated/);
+    assert.equal(stopped, 1);
+    staleListener({ type: "thread_updated", thread: { threadId: "stale-startup" } });
+    await actions.init();
+    assert.equal(calls, 2);
+    assert.equal(getState().bootstrapped, true);
+    assert.equal(getState().bootstrapError, null);
+    assert.ok(!getState().threads.some((t) => t.threadId === "stale-startup"));
+    await actions.init();
+    assert.equal(calls, 2, "successful initialization is idempotent");
+  } finally {
+    previewBackend.bootstrapState = originalBoot;
+    previewBackend.subscribe = originalSubscribe;
+    stops.forEach((stop) => stop());
+  }
+});
+
 test("lazy draft helpers classify direct and project draft keys accurately", async () => {
   const { DRAFT_THREAD_PREFIX, draftKeyForProject, isDraftThreadId } =
     await loadStoreModule();

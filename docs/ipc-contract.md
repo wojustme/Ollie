@@ -9,6 +9,8 @@ All frontend-to-backend communication uses Tauri v2 `invoke(command, args)` and 
 - `update_settings(settings: AppSettings) -> AppSettings`
 - `set_keep_awake_mode(mode: KeepAwakeMode) -> { active: boolean, mode: KeepAwakeMode }`
 
+The frontend subscribes before loading bootstrap data and buffers events until the snapshot is installed, then replays them in delivery order. Concurrent initialization shares one attempt. Failed attempts release the subscription and can be retried. The startup buffer is limited to 4096 events / approximately 8 MiB; an overflow requires a fresh snapshot instead of silently dropping events.
+
 `AppSettings.performanceMode` accepts `eco`, `balanced` (default) and `performance`. The host reports `BootstrapState.onBattery` and subsequent `power_changed { onBattery }` events. On battery, Balanced uses Eco limits and keeps the saved preference unchanged.
 
 `AppSettings.browserUse` configures the built-in pure-Rust CDP Browser-Use MCP server (`ollie_browser`):

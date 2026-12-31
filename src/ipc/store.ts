@@ -151,6 +151,7 @@ export interface MessageQueue {
 
 export interface OllieState {
   bootstrapped: boolean;
+  bootstrapError: string | null;
   isPreviewMode: boolean;
   platform: string;
   arch: string;
@@ -265,6 +266,7 @@ function readDiffWidth() {
 
 let state: OllieState = {
   bootstrapped: false,
+  bootstrapError: null,
   isPreviewMode: !cmd.isTauriRuntime(),
   platform: "macos",
   arch: "aarch64",
@@ -1402,8 +1404,28 @@ function deriveSpeedsFromModels(models: AgentModelDescriptor[]): string[] {
 }
 
 async function bootstrap() {
+  // Listen before reading the snapshot, but do not apply events until it has
+  // been installed. In particular a WebView reload can observe a running
+  // turn completing while the configuration/keychain reads are still pending.
+  let buffering = true;
+  let disposed = false;
+  const events: EngineEvent[] = [];
+  let bufferedBytes = 0;
+  let overflow = false;
+  let unlisten: (() => void) | undefined;
+  setState((prev) => ({ ...prev, bootstrapError: null }));
   try {
-    await cmd.subscribeEngineEvents(handleEngineEvent);
+    unlisten = await cmd.subscribeEngineEvents((event) => {
+      if (disposed) return;
+      if (!buffering) return handleEngineEvent(event);
+      if (overflow) return;
+      bufferedBytes += JSON.stringify(event).length * 2;
+      if (events.length >= 4096 || bufferedBytes > 8 * 1024 * 1024) {
+        overflow = true;
+        return;
+      }
+      events.push(event);
+    });
     const [boot, pending, llmConfig] = await Promise.all([
       cmd.bootstrapState(), cmd.listPendingMessages(),
       getLlmConfig().catch((error) => {
@@ -1411,12 +1433,12 @@ async function bootstrap() {
         return state.llmConfig;
       }),
     ]);
+    if (overflow) throw new Error("Startup event buffer exceeded its limit. Please retry.");
     const firstThread = boot.threads.find((t) => !t.archived) ?? null;
     const arenaThreads = boot.threads.filter((th) => !th.archived);
 
     setState((prev) => ({
       ...prev,
-      bootstrapped: true,
       isPreviewMode: !cmd.isTauriRuntime(),
       platform: boot.platform,
       arch: boot.arch,
@@ -1441,6 +1463,14 @@ async function bootstrap() {
         prev.arenaRightThreadId ?? arenaThreads[1]?.threadId ?? null,
     }));
 
+    // Replay synchronously in delivery order. Snapshot entities are upserts;
+    // deletions and resolved gates must win over an older snapshot. Keep
+    // buffering during replay in case a subscriber synchronously emits.
+    for (let index = 0; index < events.length; index++) handleEngineEvent(events[index]!);
+    events.length = 0;
+    buffering = false;
+    setState((prev) => ({ ...prev, bootstrapped: true }));
+
     // A webview reload may keep the native session alive. This only queries
     // the engine's in-memory status and never initiates SSH during startup.
     const targets = new Map(boot.projects.flatMap(({ ssh }) => ssh ? [[ssh.identity, ssh] as const] : []));
@@ -1460,7 +1490,12 @@ async function bootstrap() {
     void storeActions.runDoctor();
     void storeActions.refreshComputerControlStatus();
   } catch (err) {
-    pushToast(`Bootstrap failed: ${errorMessage(err)}`, "error");
+    disposed = true;
+    unlisten?.();
+    events.length = 0;
+    setState((prev) => ({
+      ...prev, bootstrapped: false, bootstrapError: errorMessage(err),
+    }));
   }
 }
 
@@ -1824,7 +1859,15 @@ export const storeActions = {
   pauseMessageQueue,
   flushMessageQueue,
   init() {
-    return initTask ??= bootstrap();
+    if (!initTask) {
+      const task = bootstrap().finally(() => {
+        // A failed attempt is retryable. Successful initialization retains
+        // its single listener and concurrent callers share the same task.
+        if (!state.bootstrapped && initTask === task) initTask = null;
+      });
+      initTask = task;
+    }
+    return initTask;
   },
 
   setLlmConfig(llmConfig: LlmConfig) {
