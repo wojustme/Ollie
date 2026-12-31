@@ -1,30 +1,13 @@
-import { invoke } from "@tauri-apps/api/core";
+// Rust wire DTOs are generated; only UI projections/options live here.
+import { invoke } from './transport.ts';
+import type { BuiltinUsage,ModelUsage } from './generated.ts';
+export type { BuiltinUsage,ModelUsage } from './generated.ts';
+
 import { isTauriRuntime } from "./commands.ts";
-import type { PlanSnapshot, PlanWindow, TurnRecord } from "./types";
 
-export type { PlanSnapshot, PlanWindow };
+import type { PlanSnapshot,PlanWindow,TurnRecord } from "./types.ts";
 
-export interface ModelUsage {
-  provider: string;
-  model: string;
-  turns: number;
-  reportedTurns: number;
-  failedTurns: number;
-  measuredTurns: number;
-  requests: number;
-  retries: number;
-  durationMs: number;
-  input: number;
-  cached: number;
-  output: number;
-  pricedTurns: number;
-  costUsd: number | null;
-}
-
-export interface BuiltinUsage {
-  models: ModelUsage[];
-  plan: PlanSnapshot | null;
-}
+export type { PlanSnapshot,PlanWindow };
 
 export async function builtinUsage(days: number): Promise<BuiltinUsage> {
   if (!isTauriRuntime()) return { models: [], plan: null };
@@ -32,6 +15,7 @@ export async function builtinUsage(days: number): Promise<BuiltinUsage> {
 }
 
 export const rateFields = ["input", "cached", "output"] as const;
+
 export type Rates = Record<typeof rateFields[number], string>;
 
 export function estimateUsd(row: ModelUsage, rates: Rates): number | null {
@@ -60,8 +44,6 @@ export function hasInterruptedSteps(turn: TurnRecord) {
     !!(turn.assistantText || turn.toolCalls.length || turn.steeringNotes.length || turn.planItems.length);
 }
 
-// A failed exchange without assistant text is omitted from replay. Carry the
-// goal and step markers into an editable draft, never old grants or tool data.
 export function recoveryDraft(turn: TurnRecord, zh: boolean): string | null {
   if (!hasInterruptedSteps(turn)) return null;
   const goal = [turn.prompt, ...turn.steeringNotes].filter(Boolean).join("\n");

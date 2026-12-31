@@ -1,4 +1,6 @@
-import type { RecoveryPreview, RecoveryStamp, RecoveryTarget, Rescue } from "./recovery";
+import { IpcCommandError, ipcError } from "./errors.ts";
+import { toJsonValue } from "./wire.ts";
+import type { RecoveryPreview, RecoveryStamp, RecoveryTarget, Rescue } from "./recovery.ts";
 import manifest from "../../package.json" with { type: "json" };
 import { approvalChoices } from "./approvals.ts";
 import { computerAutoAvailable, enabledMcpServices, toolStateIssue, toolsAvailable, webAutoAvailable } from "./ollieTools.ts";
@@ -57,7 +59,7 @@ import type {
   UpdateProjectInput,
   UpdateThreadInput,
   WorktreeDiffResponse,
-} from "./types";
+} from "./types.ts";
 
 type EventListener = (event: EngineEvent) => void;
 
@@ -76,7 +78,7 @@ function activeOllieStream(threadId: string, turnId?: string) {
   const turn = db.turnsByThread[threadId]?.at(-1);
   if (!stream || !turn || turn.status !== "running" || stream.turnId !== turnId ||
       turn.turnId !== turnId || !isBuiltinAgent(turn.agentId, db.customAgents)) {
-    throw new Error("This Ollie turn is no longer running.");
+    throw new IpcCommandError("invalid_input", "This Ollie turn is no longer running.");
   }
   return stream;
 }
@@ -140,7 +142,7 @@ const sampleDiffPatchMain = `@@ -14,11 +14,19 @@ export function createEngine(op
 -  let activeTurn: string | null = null;
 +  const activeTurns = new Map<string, RunningTurn>();
 +  const deltaQueue = new DeltaCoalescer(16);
- 
+
    function dispatch(event: EngineEvent) {
 -    opts.onEvent(event);
 +    if (event.type === "turn_delta") {
@@ -150,7 +152,7 @@ const sampleDiffPatchMain = `@@ -14,11 +14,19 @@ export function createEngine(op
 +    deltaQueue.flushNow(event.type === "turn_finished" ? event.turn.turnId : undefined);
 +    opts.onEvent(event);
    }
- 
+
    return {
      registry,
 -    activeTurn,
@@ -209,7 +211,7 @@ function createInitialDb(): PreviewDb {
   const baseNow = Date.now();
   const isoAt = (offsetMs = 0) => new Date(baseNow + offsetMs).toISOString();
 
-  const proj1: ProjectRecord = {
+  const proj1: ProjectRecord = { ssh: null, defaultReasoningEffort: null, defaultInferenceSpeed: null,
     projectId: "proj_ollie",
     name: "ollie-desktop",
     repoRootPath: "/Users/dev/workspace/ollie-desktop",
@@ -225,7 +227,7 @@ function createInitialDb(): PreviewDb {
     updatedAt: isoAt(-180_000),
   };
 
-  const proj2: ProjectRecord = {
+  const proj2: ProjectRecord = { ssh: null, defaultReasoningEffort: null, defaultInferenceSpeed: null,
     projectId: "proj_atlas",
     name: "atlas-query-engine",
     repoRootPath: "/Users/dev/workspace/atlas-query-engine",
@@ -241,7 +243,7 @@ function createInitialDb(): PreviewDb {
     updatedAt: nowIso(-3600_000 * 3),
   };
 
-  const tDirect: ThreadRecord = {
+  const tDirect: ThreadRecord = { inferenceSpeed: null,
     threadId: "thr_direct_arch",
     projectId: null,
     title: "Compare CRDT vs OT for offline-first collaborative notes",
@@ -332,7 +334,7 @@ function createInitialDb(): PreviewDb {
     updatedAt: isoAt(-120_000),
   };
 
-  const t2: ThreadRecord = {
+  const t2: ThreadRecord = { inferenceSpeed: null,
     threadId: "thr_claude_review",
     projectId: proj1.projectId,
     title: "Audit Fail-Closed approval gate state transitions",
@@ -354,7 +356,7 @@ function createInitialDb(): PreviewDb {
     updatedAt: nowIso(-900_000),
   };
 
-  const t3: ThreadRecord = {
+  const t3: ThreadRecord = { inferenceSpeed: null,
     threadId: "thr_ag_sql",
     projectId: proj2.projectId,
     title: "Optimize SQLite FTS5 trigram tokenizer for CJK search",
@@ -376,7 +378,7 @@ function createInitialDb(): PreviewDb {
     updatedAt: nowIso(-3600_000 * 2),
   };
 
-  const t4: ThreadRecord = {
+  const t4: ThreadRecord = { inferenceSpeed: null,
     threadId: "thr_ag_bench",
     projectId: proj2.projectId,
     title: "Benchmark parallel worktree creation on macOS APFS",
@@ -399,7 +401,7 @@ function createInitialDb(): PreviewDb {
   };
 
   const turnsDirect: TurnRecord[] = [
-    {
+    { reviewOfSeq: null, handoffFromAgentId: null, inferenceSpeed: null,
       turnId: "turn_direct_1",
       threadId: tDirect.threadId,
       seq: 1,
@@ -443,7 +445,7 @@ function createInitialDb(): PreviewDb {
   ];
 
   const turnsDirectWeather: TurnRecord[] = [
-    {
+    { reviewOfSeq: null, handoffFromAgentId: null,
       turnId: "turn_direct_weather_1",
       threadId: tDirectWeather.threadId,
       seq: 1,
@@ -526,7 +528,7 @@ function createInitialDb(): PreviewDb {
       startedAt: isoAt(-270_000),
       completedAt: isoAt(-235_000),
     },
-    {
+    { reviewOfSeq: null, handoffFromAgentId: null,
       turnId: "turn_direct_weather_2",
       threadId: tDirectWeather.threadId,
       seq: 2,
@@ -565,7 +567,7 @@ function createInitialDb(): PreviewDb {
   ];
 
   const turnsDirectLive: TurnRecord[] = [
-    {
+    { reviewOfSeq: null, handoffFromAgentId: null,
       turnId: "turn_direct_live_1",
       threadId: tDirectLive.threadId,
       seq: 1,
@@ -616,7 +618,7 @@ function createInitialDb(): PreviewDb {
   ];
 
   const turnsT1: TurnRecord[] = [
-    {
+    { reviewOfSeq: null, handoffFromAgentId: null,
       turnId: "turn_1",
       threadId: t1.threadId,
       seq: 1,
@@ -695,7 +697,7 @@ function createInitialDb(): PreviewDb {
       startedAt: isoAt(-1_200_000),
       completedAt: isoAt(-1_075_000),
     },
-    {
+    { reviewOfSeq: null, handoffFromAgentId: null,
       turnId: "turn_2",
       threadId: t1.threadId,
       seq: 2,
@@ -746,7 +748,7 @@ function createInitialDb(): PreviewDb {
       startedAt: isoAt(-950_000),
       completedAt: isoAt(-932_000),
     },
-    {
+    { inferenceSpeed: null,
       turnId: "turn_3",
       threadId: t1.threadId,
       seq: 3,
@@ -783,7 +785,7 @@ function createInitialDb(): PreviewDb {
       startedAt: isoAt(-880_000),
       completedAt: isoAt(-855_000),
     },
-    {
+    { reviewOfSeq: null, handoffFromAgentId: null,
       turnId: "turn_4",
       threadId: t1.threadId,
       seq: 4,
@@ -818,7 +820,7 @@ function createInitialDb(): PreviewDb {
       startedAt: isoAt(-810_000),
       completedAt: isoAt(-795_000),
     },
-    {
+    { reviewOfSeq: null, handoffFromAgentId: null,
       turnId: "turn_5",
       threadId: t1.threadId,
       seq: 5,
@@ -864,7 +866,7 @@ function createInitialDb(): PreviewDb {
       startedAt: isoAt(-750_000),
       completedAt: isoAt(-738_000),
     },
-    {
+    { reviewOfSeq: null, handoffFromAgentId: null,
       turnId: "turn_6",
       threadId: t1.threadId,
       seq: 6,
@@ -921,7 +923,7 @@ function createInitialDb(): PreviewDb {
       startedAt: isoAt(-640_000),
       completedAt: isoAt(-203_000),
     },
-    {
+    { reviewOfSeq: null, inferenceSpeed: null,
       turnId: "turn_7",
       threadId: t1.threadId,
       seq: 7,
@@ -984,7 +986,7 @@ function createInitialDb(): PreviewDb {
   ];
 
   const turnsT2: TurnRecord[] = [
-    {
+    { reviewOfSeq: null, handoffFromAgentId: null, inferenceSpeed: null,
       turnId: "turn_201",
       threadId: t2.threadId,
       seq: 1,
@@ -1037,7 +1039,7 @@ function createInitialDb(): PreviewDb {
   ];
 
   const turnsT3: TurnRecord[] = [
-    {
+    { reviewOfSeq: null, handoffFromAgentId: null, inferenceSpeed: null,
       turnId: "turn_301",
       threadId: t3.threadId,
       seq: 1,
@@ -1073,7 +1075,7 @@ function createInitialDb(): PreviewDb {
   ];
 
   const turnsT4: TurnRecord[] = [
-    {
+    { reviewOfSeq: null, handoffFromAgentId: null, inferenceSpeed: null,
       turnId: "turn_401",
       threadId: t4.threadId,
       seq: 1,
@@ -1214,7 +1216,7 @@ function createInitialDb(): PreviewDb {
   ];
 
   const doctorItems: AgentDoctorItem[] = [
-    {
+    { modelsLive: false,
       agentId: "codex",
       displayName: "Codex",
       protocol: "codex-app-server",
@@ -1230,13 +1232,13 @@ function createInitialDb(): PreviewDb {
           isDefault: true,
           supportedSpeeds: ["standard", "fast"],
         },
-        {
+        { isDefault: false,
           id: "gpt-5.2-codex",
           displayName: "GPT-5.2 Codex",
           contextWindow: 200000,
           supportedSpeeds: ["standard", "fast"],
         },
-        {
+        { isDefault: false,
           id: "o3",
           displayName: "o3",
           contextWindow: 200000,
@@ -1247,7 +1249,7 @@ function createInitialDb(): PreviewDb {
       supportedSpeeds: ["standard", "fast"],
       error: null,
     },
-    {
+    { modelsLive: false, supportedSpeeds: [],
       agentId: "claude",
       displayName: "Claude",
       protocol: "claude-stream-json",
@@ -1257,13 +1259,13 @@ function createInitialDb(): PreviewDb {
       version: "2.1.14",
       models: [
         { id: "claude-sonnet-4-5", displayName: "Claude Sonnet 4.5", contextWindow: 200000, isDefault: true },
-        { id: "claude-opus-4-1", displayName: "Claude Opus 4.1", contextWindow: 200000 },
-        { id: "claude-haiku-4-5", displayName: "Claude Haiku 4.5", contextWindow: 200000 },
+        { isDefault: false,  id: "claude-opus-4-1", displayName: "Claude Opus 4.1", contextWindow: 200000 },
+        { isDefault: false,  id: "claude-haiku-4-5", displayName: "Claude Haiku 4.5", contextWindow: 200000 },
       ],
       supportedEfforts: ["low", "medium", "high"],
       error: null,
     },
-    {
+    { modelsLive: false, supportedSpeeds: [],
       agentId: "antigravity",
       displayName: "Antigravity",
       protocol: "acp",
@@ -1273,12 +1275,12 @@ function createInitialDb(): PreviewDb {
       version: "1.9.0",
       models: [
         { id: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro", contextWindow: 1000000, isDefault: true },
-        { id: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash", contextWindow: 1000000 },
+        { isDefault: false,  id: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash", contextWindow: 1000000 },
       ],
       supportedEfforts: ["low", "medium", "high"],
       error: null,
     },
-    {
+    { modelsLive: false, supportedSpeeds: [],
       agentId: "dsh",
       displayName: "DSH",
       protocol: "dsh-headless",
@@ -1292,7 +1294,7 @@ function createInitialDb(): PreviewDb {
       supportedEfforts: ["medium", "high"],
       error: "Binary `dsh` not found in PATH",
     },
-    {
+    { modelsLive: false, supportedSpeeds: [],
       agentId: "kimi-acp",
       displayName: "Kimi CLI (ACP)",
       protocol: "acp",
@@ -1307,7 +1309,7 @@ function createInitialDb(): PreviewDb {
   ];
 
   return {
-    settings: {
+    settings: { agentOverrides: {},
       locale: "zh-CN",
       theme: "light",
       sendShortcut: "enter",
@@ -1328,7 +1330,7 @@ function createInitialDb(): PreviewDb {
         extensionGroupTabs: true,
         customExtensionIds: [],
       },
-      computerUse: {
+      computerUse: { restorePreviousFocus: false,
         driver: "auto",
         enabled: false,
         maxScreenshotDimension: 1280,
@@ -1437,7 +1439,7 @@ const previewRemoteAgents = db.doctorItems.filter((a) => !a.custom).map((a) => (
 
 function requireSshOnline(thread: ThreadRecord | undefined) {
   const ssh = previewSsh(thread);
-  if (ssh && !sshConnections.has(ssh.identity)) throw new Error("SSH disconnected");
+  if (ssh && !sshConnections.has(ssh.identity)) throw new IpcCommandError("invalid_input", "SSH disconnected");
   return ssh;
 }
 
@@ -1450,7 +1452,7 @@ function queuePeerReview(threadId: string, turnSeq: number, author: string) {
     if (queuedReviews.get(threadId) !== turnSeq) return;
     queuedReviews.delete(threadId);
     void previewBackend.reviewTurn(threadId, turnSeq).catch((err) => {
-      emit({ type: "review_skipped", threadId, turnSeq, reason: String(err) });
+      emit({ type: "review_skipped", threadId, turnSeq, reason: String(err), code: ipcError(err).code });
     });
   }, 450);
 }
@@ -1512,7 +1514,7 @@ export const previewBackend = {
   async mutateMessageQueue(threadId: string, change: QueueMutation): Promise<void> {
     const items = pendingMessages.get(threadId) ?? [];
     if ("entry" in change && isBuiltinAgent(change.entry.input.agentId, db.customAgents) && !change.entry.input.modelId) {
-      throw new Error("Choose a specific model before queuing.");
+      throw new IpcCommandError("invalid_input", "Choose a specific model before queuing.");
     }
     switch (change.kind) {
       case "add":
@@ -1521,7 +1523,7 @@ export const previewBackend = {
         break;
       case "replace": {
         const index = items.findIndex((item) => item.requestId === change.entry.requestId);
-        if (index < 0) throw new Error("Missing pending message");
+        if (index < 0) throw new IpcCommandError("invalid_input", "Missing pending message");
         items[index] = clone(change.entry);
         break;
       }
@@ -1565,6 +1567,7 @@ export const previewBackend = {
       customAgents: db.customAgents,
       keepAwakeActive: db.keepAwakeActive,
       onBattery: false,
+      unsavedTurns: [],
       availableIdes: [
         { id: "cursor", name: "Cursor", installed: true },
         { id: "vscode", name: "VS Code", installed: true },
@@ -1646,9 +1649,9 @@ export const previewBackend = {
     const address = (target.user || "lin") + "@" + host + ":" + (target.port || 22);
     const identity = "preview:" + address;
     if (host === "staging" || (expectedIdentity && expectedIdentity !== identity)) {
-      throw new Error("SSH host key changed. Verify the remote host before reconnecting.");
+      throw new IpcCommandError("invalid_input", "SSH host key changed. Verify the remote host before reconnecting.");
     }
-    const binding = { target, identity, address, agents: [] };
+    const binding = { target, identity, address, agents: [], home: null, fingerprint: null };
     if (host !== "gpu-lab" && !sshTrusted.has(identity)) {
       if (fingerprint !== demoFingerprint || expectedIdentity !== identity) {
         return { ...binding, state: "untrusted", fingerprint: demoFingerprint, message: "ED25519" };
@@ -1717,21 +1720,21 @@ export const previewBackend = {
   },
 
   async listRemoteDirs(ssh: SshBinding, path: string): Promise<RemoteDirs> {
-    if (!sshConnections.has(ssh.identity)) throw new Error("SSH disconnected");
+    if (!sshConnections.has(ssh.identity)) throw new IpcCommandError("invalid_input", "SSH disconnected");
     const dir = path || "/home/lin";
     const children: Record<string, string[]> = {
       "/": ["home"], "/home": ["lin"], "/home/lin": ["code", "notes"],
       "/home/lin/code": ["atlas-api", "web-console"],
     };
     return {
-      path: dir,
+      path: dir, truncated: false,
       entries: (children[dir] ?? []).map((name) => ({ name, isGit: dir === "/home/lin/code" })),
     };
   },
 
   async disconnectSsh({ identity }: SshBinding) {
     if (db.threads.some((th) => previewSsh(th)?.identity === identity && (activeStreams.has(th.threadId) || queuedReviews.has(th.threadId)))) {
-      throw new Error("Stop running tasks first");
+      throw new IpcCommandError("invalid_input", "Stop running tasks first");
     }
     sshConnections.delete(identity);
     emit({ type: "ssh_status_changed", identity, connected: false, agents: [] });
@@ -1739,14 +1742,14 @@ export const previewBackend = {
 
   async createProject(input: CreateProjectInput): Promise<ProjectRecord> {
     if (input.ssh?.proxy?.port != null && !validPort(input.ssh.proxy.port)) {
-      throw new Error("Invalid local HTTP proxy port");
+      throw new IpcCommandError("invalid_input", "Invalid local HTTP proxy port");
     }
     if (input.ssh && (!sshConnections.has(input.ssh.identity) ||
         !["/home/lin/code/atlas-api", "/home/lin/code/web-console"].includes(input.repoRootPath))) {
-      throw new Error("Select a connected Git repository in /home/lin/code");
+      throw new IpcCommandError("invalid_input", "Select a connected Git repository in /home/lin/code");
     }
-    const project: ProjectRecord = {
-      ssh: input.ssh ? clone(input.ssh) : input.ssh,
+    const project: ProjectRecord = { defaultReasoningEffort: null, defaultInferenceSpeed: null,
+      ssh: input.ssh ? clone(input.ssh) : null,
       projectId: uid("proj"),
       name: input.name,
       repoRootPath: input.repoRootPath,
@@ -1768,15 +1771,15 @@ export const previewBackend = {
 
   async updateProject(input: UpdateProjectInput): Promise<ProjectRecord> {
     const found = db.projects.find((p) => p.projectId === input.projectId);
-    if (!found) throw new Error("Project not found");
+    if (!found) throw new IpcCommandError("not_found", "Project not found");
     if (input.sshMcpServers !== undefined) {
-      if (!found.ssh) throw new Error("Remote MCP requires an SSH project");
+      if (!found.ssh) throw new IpcCommandError("invalid_input", "Remote MCP requires an SSH project");
       found.ssh = { ...found.ssh, mcpServers: clone(input.sshMcpServers) };
     }
     if (input.sshProxy !== undefined) {
-      if (!found.ssh) throw new Error("Codex forwarding requires an SSH project");
+      if (!found.ssh) throw new IpcCommandError("invalid_input", "Codex forwarding requires an SSH project");
       if (input.sshProxy?.port != null && !validPort(input.sshProxy.port)) {
-        throw new Error("Invalid local HTTP proxy port");
+        throw new IpcCommandError("invalid_input", "Invalid local HTTP proxy port");
       }
       found.ssh = { ...found.ssh, proxy: clone(input.sshProxy) };
     }
@@ -1811,7 +1814,7 @@ export const previewBackend = {
     if (expectedThreadIds) {
       const actual = db.threads.filter((th) => th.projectId === projectId);
       if (actual.length !== expectedThreadIds.length || actual.some((th) => !expectedThreadIds.includes(th.threadId))) {
-        throw new Error("Project conversations changed. Review the deletion again.");
+        throw new IpcCommandError("invalid_input", "Project conversations changed. Review the deletion again.");
       }
     }
     db.projects = db.projects.filter((p) => p.projectId !== projectId);
@@ -1886,10 +1889,10 @@ export const previewBackend = {
     if (requestId) {
       const key = "__draft__:" + (normalizedProjectId ?? "direct");
       const pending = pendingMessages.get(key)?.[0];
-      if (!pending || pending.requestId !== requestId) throw new Error("Missing first submission");
+      if (!pending || pending.requestId !== requestId) throw new IpcCommandError("invalid_input", "Missing first submission");
       if (builtin) {
         if (!pending.input.modelId || (input.modelId && input.modelId !== pending.input.modelId)) {
-          throw new Error("The queued model does not match this chat.");
+          throw new IpcCommandError("invalid_input", "The queued model does not match this chat.");
         }
         thread.activeModelId = pending.input.modelId;
       }
@@ -1908,7 +1911,7 @@ export const previewBackend = {
 
   async updateThread(input: UpdateThreadInput): Promise<ThreadRecord> {
     const thread = db.threads.find((t) => t.threadId === input.threadId);
-    if (!thread) throw new Error("Thread not found");
+    if (!thread) throw new IpcCommandError("not_found", "Thread not found");
     const builtin = isBuiltinAgent(input.activeAgentId ?? thread.activeAgentId, db.customAgents);
     if (input.title !== undefined) thread.title = input.title;
     if (builtin) {
@@ -1957,7 +1960,7 @@ export const previewBackend = {
 
   async forkThread(threadId: string, throughSeq?: number | null, archive = false): Promise<ThreadRecord> {
     const src = db.threads.find((t) => t.threadId === threadId);
-    if (!src) throw new Error("Thread not found");
+    if (!src) throw new IpcCommandError("not_found", "Thread not found");
     const ssh = requireSshOnline(src);
     const newId = uid("thr");
     const srcTurns = db.turnsByThread[threadId] ?? [];
@@ -2018,7 +2021,7 @@ export const previewBackend = {
 
   async threadUsage(threadId: string): Promise<ThreadUsage> {
     const thread = db.threads.find((th) => th.threadId === threadId);
-    if (!thread) throw new Error("Thread not found");
+    if (!thread) throw new IpcCommandError("not_found", "Thread not found");
     let finishedTurns = 0;
     let pricedTurns = 0;
     let totalCostUsd = 0;
@@ -2043,7 +2046,7 @@ export const previewBackend = {
         modelId: writer.modelId, inputTokens: writer.usage.inputTokens, cacheReadTokens: writer.usage.cacheReadTokens,
         // Preview sends no network requests and simulates an unabridged exchange.
         ...(builtin && { builtin: {
-          estimated: true, historyTurns: finishedTurns - 1, compactedTurns: 0, omittedTurns: 0,
+          estimated: true, historyTurns: finishedTurns - 1, compactedTurns: 0, omittedTurns: 0, compactedSteps: 0, canContinue: false,
         } }),
       }
       : null;
@@ -2224,7 +2227,7 @@ export const previewBackend = {
   async reviewTurn(threadId: string, turnSeq: number): Promise<TurnRecord> {
     const source = db.turnsByThread[threadId]?.find((turn) => turn.seq === turnSeq);
     const reviewer = source && reviewerForTurn(source);
-    if (!source || !reviewer) throw new Error("Turn cannot be reviewed");
+    if (!source || !reviewer) throw new IpcCommandError("invalid_input", "Turn cannot be reviewed");
     return previewBackend.sendMessage({
       threadId,
       agentId: reviewer,
@@ -2235,22 +2238,22 @@ export const previewBackend = {
 
   async sendMessage(input: SendMessageInput, source?: TurnRecord, queued = false): Promise<TurnRecord> {
     const thread = db.threads.find((t) => t.threadId === input.threadId);
-    if (!thread) throw new Error("Thread not found");
+    if (!thread) throw new IpcCommandError("not_found", "Thread not found");
     if (activeStreams.has(thread.threadId) || queuedReviews.has(thread.threadId)) {
-      throw new Error("Thread is busy");
+      throw new IpcCommandError("invalid_input", "Thread is busy");
     }
     let existing = db.turnsByThread[thread.threadId] ?? [];
     let editTarget: TurnRecord | undefined;
     if (input.editFromSeq != null) {
       if (input.editFromSeq < 1) {
-        throw new Error("Invalid turn sequence to re-edit");
+        throw new IpcCommandError("invalid_input", "Invalid turn sequence to re-edit");
       }
       editTarget = existing.find((t) => t.seq === input.editFromSeq);
       if (!editTarget) {
-        throw new Error(`turn #${input.editFromSeq} not found`);
+        throw new IpcCommandError("invalid_input", `turn #${input.editFromSeq} not found`);
       }
       if (editTarget.reviewOfSeq != null) {
-        throw new Error("Cannot re-edit a peer review turn");
+        throw new IpcCommandError("invalid_input", "Cannot re-edit a peer review turn");
       }
     }
     const agentId = input.agentId ?? thread.activeAgentId;
@@ -2258,20 +2261,20 @@ export const previewBackend = {
     const project = db.projects.find(p => p.projectId === thread.projectId);
     const execute = builtin && input.projectReadVersion === PROJECT_EXECUTION_VERSION;
     let builtinModelTools = false;
-    if (!builtin && (input.toolGrants?.length || input.ollieSkill)) throw new Error("Expected an Ollie message.");
+    if (!builtin && (input.toolGrants?.length || input.ollieSkill)) throw new IpcCommandError("invalid_input", "Expected an Ollie message.");
     if (builtin) {
       if (input.ollieSkill) {
         const { listOllieContext } = await import("./ollieContext.ts");
         const items = await listOllieContext(thread.projectId, false);
         if (!items.some(item => item.id === input.ollieSkill?.id && item.skillName === input.ollieSkill?.name)) {
-          throw new Error("技能已删除或变更，请重新选择。 / Skill changed or was deleted. Select it again.");
+          throw new IpcCommandError("invalid_input", "技能已删除或变更，请重新选择。 / Skill changed or was deleted. Select it again.");
         }
       }
       const config = getLlmConfig();
       const selected = thread.activeAgentId === agentId ? thread.activeModelId : null;
       const modelId = input.modelId ?? selected ?? builtinDefault(config, project);
       const target = findBuiltinModel(config, modelId);
-      if (!target) throw new Error("Select an available model before sending.");
+      if (!target) throw new IpcCommandError("invalid_input", "Select an available model before sending.");
       builtinModelTools = target.model.tools;
       const reasoningEffort = input.reasoningEffort !== undefined ? input.reasoningEffort :
         selected === modelId ? thread.reasoningEffort : !input.modelId ? builtinDefaultEffort(config, project) : null;
@@ -2281,7 +2284,7 @@ export const previewBackend = {
           toolStateIssue(input.toolGrants, previewChrome, db.threadComputerScopes[thread.threadId]) ||
           builtinInputIssue(target, input.attachments, reasoningEffort) ||
           (input.allowProjectRead && (!project || !target.model.tools))) {
-        throw new Error("Unsupported Ollie operation.");
+        throw new IpcCommandError("invalid_input", "Unsupported Ollie operation.");
       }
       input = { ...input, modelId, reasoningEffort, inferenceSpeed: null };
     }
@@ -2289,9 +2292,9 @@ export const previewBackend = {
     if (remote) {
       if (!builtin && (!previewRemoteAgents.some((a) => a.agentId === agentId) ||
           !["plan", "supervised"].includes(input.executionMode ?? thread.executionMode))) {
-        throw new Error("Remote projects require a remote agent in Plan or Supervised mode");
+        throw new IpcCommandError("invalid_input", "Remote projects require a remote agent in Plan or Supervised mode");
       }
-      if (input.autoReview && !reviewerFor(agentId)) throw new Error("No peer reviewer");
+      if (input.autoReview && !reviewerFor(agentId)) throw new IpcCommandError("invalid_input", "No peer reviewer");
       thread.worktreePath = "/home/lin/.ollie/worktrees/" + thread.threadId;
       thread.worktreeBranch = "ollie/" + thread.threadId;
     }
@@ -2389,9 +2392,9 @@ export const previewBackend = {
         toolName: external?.toolName ?? (command ? "run_command" : simulatedGate ? "create_file" : "apply_patch"),
         agentId, riskLevel: command || (external && external.detail.category !== "web") ? "high" : "medium", status: "pending",
         targetSummary: external?.target ?? (command ? "npm test" : "tests/health.test.ts · GET /health → 200"),
-        detail: external ? external.detail : command ? { ollieAction: "shell", workspaceRoot, cwd: ".", command: "npm test", timeoutMs: 30000 }
+        detail: toJsonValue(external ? external.detail : command ? { ollieAction: "shell", workspaceRoot, cwd: ".", command: "npm test", timeoutMs: 30000 }
           : simulatedGate ? { ollieAction: "edit", workspaceRoot, path, diff: previewHealthPatch }
-          : { cwd: thread.worktreePath, path },
+          : { cwd: thread.worktreePath, path }),
         createdAt: nowIso(), decidedAt: null,
       };
       if (simulatedGate) {
@@ -2459,6 +2462,7 @@ export const previewBackend = {
           type: "turn_delta",
           threadId: thread.threadId,
           turnId: turn.turnId,
+          textDelta: null,
           reasoningDelta: rc,
         });
         await sleep(110);
@@ -2556,6 +2560,7 @@ export const previewBackend = {
           type: "turn_delta",
           threadId: thread.threadId,
           turnId: turn.turnId,
+          reasoningDelta: null,
           textDelta: slice,
         });
         await sleep(24);
@@ -2621,18 +2626,18 @@ export const previewBackend = {
   async steerTurn(threadId: string, note: string, turnId?: string): Promise<void> {
     const turns = db.turnsByThread[threadId] ?? [];
     const active = turns[turns.length - 1];
-    if (active?.reviewOfSeq != null) throw new Error("Review is read-only");
+    if (active?.reviewOfSeq != null) throw new IpcCommandError("invalid_input", "Review is read-only");
     if (requireSshOnline(db.threads.find((t) => t.threadId === threadId)) &&
-        (!active || !supportsSshSteering(active.agentId))) throw new Error("Agent cannot be steered");
-    if (!active || active.status !== "running" || !note.trim()) throw new Error("No active turn or empty note");
+        (!active || !supportsSshSteering(active.agentId))) throw new IpcCommandError("invalid_input", "Agent cannot be steered");
+    if (!active || active.status !== "running" || !note.trim()) throw new IpcCommandError("invalid_input", "No active turn or empty note");
     if (isBuiltinAgent(active.agentId, db.customAgents)) {
       activeOllieStream(threadId, turnId);
       const encoder = new TextEncoder();
       const bytes = encoder.encode(note.trim()).length;
       if (note.includes("\0") || bytes > STEER_BYTES || encoder.encode(active.steeringNotes.join("")).length + bytes > 16384) {
-        throw new Error("Shorten the instruction or send a new message.");
+        throw new IpcCommandError("invalid_input", "Shorten the instruction or send a new message.");
       }
-      if (db.pendingApprovals.some(item => item.turnId === turnId)) throw new Error("Resolve the pending approval first.");
+      if (db.pendingApprovals.some(item => item.turnId === turnId)) throw new IpcCommandError("invalid_input", "Resolve the pending approval first.");
       const steps = previewRevision(note.trim());
       if (steps.length) previewPlan(active, steps);
     }
@@ -2643,7 +2648,7 @@ export const previewBackend = {
     const turnSeq = queuedReviews.get(threadId);
     if (turnSeq != null) {
       queuedReviews.delete(threadId);
-      emit({ type: "review_skipped", threadId, turnSeq, reason: "Cancelled" });
+      emit({ type: "review_skipped", threadId, turnSeq, reason: "Cancelled", code: "cancelled" });
       return;
     }
     const stream = activeStreams.get(threadId);
@@ -2700,7 +2705,7 @@ export const previewBackend = {
     _reason?: string | null
   ): Promise<ApprovalRequest> {
     const idx = db.pendingApprovals.findIndex((a) => a.approvalId === approvalId);
-    if (idx === -1) throw new Error("Approval not found");
+    if (idx === -1) throw new IpcCommandError("invalid_input", "Approval not found");
     const target = db.pendingApprovals[idx]!;
     const thread = db.threads.find((t) => t.threadId === target.threadId);
     const ssh = previewSsh(thread);
@@ -2711,7 +2716,7 @@ export const previewBackend = {
         (!isBuiltinApproval && (decision === "allow_turn" || decision === "allow_session")) ||
         !sshConnections.has(ssh.identity))
     ) {
-      throw new Error("Only a connected SSH session can grant a one-time approval");
+      throw new IpcCommandError("invalid_input", "Only a connected SSH session can grant a one-time approval");
     }
     const project = db.projects.find((p) => p.projectId === thread?.projectId);
     const { action, canAllow, canAllowTurn, canAllowSession, canRemember } = approvalChoices(target, thread, project);
@@ -2723,7 +2728,7 @@ export const previewBackend = {
         active.executionMode === "plan" || active.reviewOfSeq != null || active.agentId !== target.agentId)) ||
       (decision === "allow" && !canAllow)
     ) {
-      throw new Error("The CLI did not offer that permission scope");
+      throw new IpcCommandError("invalid_input", "The CLI did not offer that permission scope");
     }
     if (decision === "allow_session" && thread) {
       thread.executionMode = "auto";
@@ -2816,7 +2821,7 @@ export const previewBackend = {
     answer: string
   ): Promise<QuestionRequest> {
     const idx = db.pendingQuestions.findIndex((q) => q.questionId === questionId);
-    if (idx === -1) throw new Error("Question not found");
+    if (idx === -1) throw new IpcCommandError("invalid_input", "Question not found");
     const target = db.pendingQuestions[idx]!;
     target.status = "answered";
     target.answer = answer;
@@ -2840,7 +2845,7 @@ export const previewBackend = {
     const ssh = previewSsh(thread);
     const turn = db.turnsByThread[threadId]?.find((item) => item.seq === turnSeq);
     if (ssh || isBuiltinAgent(turn?.agentId, db.customAgents)) {
-      if (ssh && !sshConnections.has(ssh.identity)) throw new Error("SSH disconnected");
+      if (ssh && !sshConnections.has(ssh.identity)) throw new IpcCommandError("invalid_input", "SSH disconnected");
       const changed = db.turnsByThread[threadId]?.some((turn) =>
         (turnSeq == null || turn.seq === turnSeq) && turn.footprint?.filesModified.length
       );
@@ -2907,23 +2912,23 @@ export const previewBackend = {
 
   async listRescues(threadId: string): Promise<Rescue[]> {
     const thread = db.threads.find((t) => t.threadId === threadId);
-    if (!thread?.projectId) throw new Error("Missing project");
+    if (!thread?.projectId) throw new IpcCommandError("invalid_input", "Missing project");
     requireSshOnline(thread);
     return clone(recoveryPoints.get(thread.projectId) ?? []);
   },
 
   async previewRecovery(threadId: string, target: RecoveryTarget): Promise<RecoveryPreview> {
     const thread = db.threads.find((t) => t.threadId === threadId);
-    if (!thread) throw new Error("Thread not found");
+    if (!thread) throw new IpcCommandError("not_found", "Thread not found");
     requireSshOnline(thread);
     const turns = db.turnsByThread[threadId] ?? [];
     const latestSeq = turns.at(-1)?.seq ?? 0;
     if (target.kind === "turn" && target.seq !== 0 && !turns.some((t) => t.seq === target.seq)) {
-      throw new Error("Invalid turn number");
+      throw new IpcCommandError("invalid_input", "Invalid turn number");
     }
     if (target.kind === "rescue" &&
         !recoveryPoints.get(thread.projectId ?? "")?.some((r) => r.commit === target.commit)) {
-      throw new Error("Unknown rescue snapshot");
+      throw new IpcCommandError("invalid_input", "Unknown rescue snapshot");
     }
     const queue = pendingMessages.get(threadId) ?? [];
     const revision = JSON.stringify([threadId, thread.historyEpoch, latestSeq, target, queue]);
@@ -2932,7 +2937,7 @@ export const previewBackend = {
       const latest = turns.at(-1);
       if (!git || previewSsh(thread) || !latest?.preSnapshotRef || !latest.postSnapshotRef ||
           latest.seq !== target.seq || !isBuiltinAgent(latest.agentId, db.customAgents)) {
-        throw new Error("Only the latest local Ollie turn with Git snapshots can be undone.");
+        throw new IpcCommandError("invalid_input", "Only the latest local Ollie turn with Git snapshots can be undone.");
       }
     }
     const files = git ? (await previewBackend.getThreadDiff(threadId, target.kind === "before_turn" ? target.seq : null)).files : [];
@@ -2949,7 +2954,7 @@ export const previewBackend = {
   async applyRecovery(stamp: RecoveryStamp): Promise<ThreadRecord> {
     const { threadId, target } = stamp;
     const plan = await previewBackend.previewRecovery(threadId, target);
-    if (plan.stamp.revision !== stamp.revision) throw new Error("Recovery preview expired");
+    if (plan.stamp.revision !== stamp.revision) throw new IpcCommandError("invalid_input", "Recovery preview expired");
     const thread = db.threads.find((t) => t.threadId === threadId)!;
     if (target.kind === "turn" && target.seq < plan.latestSeq) {
       await previewBackend.forkThread(threadId, null, true);
@@ -2981,12 +2986,12 @@ export const previewBackend = {
   ): Promise<LandWorktreeResult> {
     const thread = db.threads.find((t) => t.threadId === threadId);
     if (thread && thread.projectId === null) {
-      throw new Error("Standalone chat does not use a Git worktree");
+      throw new IpcCommandError("invalid_input", "Standalone chat does not use a Git worktree");
     }
     requireSshOnline(thread);
     const branch = targetBranch?.trim() || "main";
     emit({
-      type: "system_notice",
+      type: "system_notice", meta: null,
       level: "info",
       message: `Merged worktree into ${branch} (commit 7f3c91a).`,
     });
@@ -3059,12 +3064,12 @@ export const previewBackend = {
 
   async upsertCustomAgent(config: CustomAgentConfig): Promise<CustomAgentConfig> {
     const idx = db.customAgents.findIndex((c) => c.agentId === config.agentId);
-    if (idx === -1 && config.agentId.trim() === "ollie") throw new Error("Reserved agent ID.");
+    if (idx === -1 && config.agentId.trim() === "ollie") throw new IpcCommandError("invalid_input", "Reserved agent ID.");
     const saved = { ...clone(config), createdAt: config.createdAt || nowIso() };
     if (idx === -1) db.customAgents.push(saved);
     else db.customAgents[idx] = saved;
     const dIdx = db.doctorItems.findIndex((d) => d.agentId === config.agentId);
-    const docEntry: AgentDoctorItem = {
+    const docEntry: AgentDoctorItem = { modelsLive: false, supportedSpeeds: [],
       agentId: saved.agentId,
       displayName: saved.displayName,
       protocol: saved.protocol,
@@ -3101,7 +3106,7 @@ export const previewBackend = {
   },
 
   async connectCurrentChrome(): Promise<CurrentChromeStatus> {
-    if (db.settings.browserUse?.enabled === false) throw new Error("Browser-Use is disabled");
+    if (db.settings.browserUse?.enabled === false) throw new IpcCommandError("invalid_input", "Browser-Use is disabled");
     const pending: CurrentChromeStatus = makePreviewChromeStatus({ state: "connecting" });
     previewChrome = pending;
     emit({ type: "chrome_status_changed", status: clone(previewChrome) });
@@ -3120,9 +3125,9 @@ export const previewBackend = {
   },
 
   async reconnectChromeExtension(): Promise<CurrentChromeStatus> {
-    if (db.settings.browserUse?.enabled === false) throw new Error("Browser-Use is disabled");
+    if (db.settings.browserUse?.enabled === false) throw new IpcCommandError("invalid_input", "Browser-Use is disabled");
     if (db.settings.browserUse?.extensionEnabled === false) {
-      throw new Error("Chrome Extension bridge is disabled");
+      throw new IpcCommandError("invalid_input", "Chrome Extension bridge is disabled");
     }
     previewChrome = makePreviewChromeStatus({
       state: "connected",
@@ -3254,7 +3259,7 @@ export const previewBackend = {
   },
 
   async selectChromeTab(targetId: string | null): Promise<CurrentChromeStatus> {
-    if (previewChrome.state !== "connected") throw new Error("Chrome is not connected");
+    if (previewChrome.state !== "connected") throw new IpcCommandError("invalid_input", "Chrome is not connected");
     const normalized = targetId?.trim() ? targetId.trim() : null;
     if (normalized === null) {
       previewChrome.selectedTargetId = null;
@@ -3262,7 +3267,7 @@ export const previewBackend = {
       return clone(previewChrome);
     }
     if (!previewChrome.tabs.some((t) => t.targetId === normalized)) {
-      throw new Error("Tab unavailable");
+      throw new IpcCommandError("invalid_input", "Tab unavailable");
     }
     previewChrome.selectedTargetId = normalized;
     emit({ type: "chrome_status_changed", status: clone(previewChrome) });
@@ -3505,7 +3510,7 @@ export const previewBackend = {
     enabled?: boolean | null
   ): Promise<ByosAccount> {
     const acc = db.accounts.find((a) => a.accountId === accountId);
-    if (!acc) throw new Error("Account not found");
+    if (!acc) throw new IpcCommandError("not_found", "Account not found");
     if (label != null) acc.label = label;
     if (priority != null) acc.priority = priority;
     if (enabled != null) acc.enabled = enabled;
@@ -3515,7 +3520,7 @@ export const previewBackend = {
 
   async clearAccountCooldown(accountId: string): Promise<ByosAccount> {
     const acc = db.accounts.find((a) => a.accountId === accountId);
-    if (!acc) throw new Error("Account not found");
+    if (!acc) throw new IpcCommandError("not_found", "Account not found");
     acc.cooldownUntil = null;
     acc.lastError = null;
     emit({ type: "account_updated", account: clone(acc) });
@@ -3529,7 +3534,7 @@ export const previewBackend = {
 
   async launchAccountLoginTerminal(accountId: string): Promise<void> {
     emit({
-      type: "system_notice",
+      type: "system_notice", meta: null,
       level: "info",
       message: `Preview: would launch isolated login terminal for ${accountId}.`,
     });
@@ -3537,7 +3542,7 @@ export const previewBackend = {
 
   async openInIde(path: string, ideId?: string | null): Promise<void> {
     emit({
-      type: "system_notice",
+      type: "system_notice", meta: null,
       level: "info",
       message: `Preview: open ${path} in ${ideId ?? db.settings.preferredIde}.`,
     });
@@ -3545,13 +3550,13 @@ export const previewBackend = {
 
   async revealInFileManager(path: string): Promise<void> {
     emit({
-      type: "system_notice",
+      type: "system_notice", meta: null,
       level: "info",
       message: `Preview: reveal ${path} in Finder/Explorer.`,
     });
   },
 
-  async readAttachmentDataUrl(path: string): Promise<string | null> {
+  async readAttachmentDataUrl(path: string): Promise<string> {
     const label = (path.split("/").pop() ?? "image").replace(/[<>&"']/g, "");
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200" viewBox="0 0 320 200"><rect width="320" height="200" rx="12" fill="#e8e5dc"/><circle cx="105" cy="76" r="22" fill="#2557a7" opacity="0.24"/><path d="M52 152l58-56 44 40 36-32 78 48H52z" fill="#2557a7" opacity="0.45"/><text x="160" y="182" text-anchor="middle" font-family="sans-serif" font-size="13" fill="#4c5563">${label}</text></svg>`;
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;

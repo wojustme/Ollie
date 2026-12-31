@@ -1,3 +1,4 @@
+import type * as Wire from "../ipc/generated";
 import { isThreadRunning, type PendingTurn } from "../ipc/collaboration.ts";
 import { pendingByThread } from "./threadStatus.ts";
 import { sshLabel } from "../ipc/ssh.ts";
@@ -5,24 +6,10 @@ import type { OllieState } from "../ipc/store";
 import type { ThreadRecord } from "../ipc/types";
 import { kindLabel, type Scope, type TaskKind } from "../workbench/model.ts";
 
-interface ScheduledTask {
-  threadId: string;
-  taskId: string;
-  waiting: boolean;
-  autoReview: boolean;
-  stopping: boolean;
-}
+export type ScheduledTask = Wire.ScheduledTask;
 
 type ProcessScope = { projectId: string; threadId: string | null; cwd: string };
-export interface Overview {
-  chatsDir: string;
-  scheduled: ScheduledTask[];
-  terminals: (ProcessScope & { id: string; shell: string })[];
-  workbench: (ProcessScope & {
-    taskId: string; kind: TaskKind; stopping: boolean; ports: number[];
-    checkName?: string | null; landingTarget?: string | null;
-  })[];
-}
+export type Overview = Wire.TaskOverview;
 
 type Source = Pick<OllieState, "projects" | "threads" | "turnsByThread" | "preparingThreads" |
   "messageQueues" | "forkingThreads" | "connectedSsh" | "pendingApprovals" | "pendingQuestions" | "isPreviewMode">;

@@ -1,4 +1,4 @@
-import type { ConnectSshInput, SshBinding, SshProbe, SshProxy, SshTarget } from "./types";
+import type { ConnectSshInput, SshBinding, SshProbe, SshProxy, SshTarget } from "./types.ts";
 
 export function sshLabel(target: SshTarget): string {
   return (target.user ? target.user + "@" : "") + target.host +

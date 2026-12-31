@@ -115,11 +115,12 @@ test("a metadata-only IPC poll and scoped stop never read or stop another task",
       checkName: "Quick", landingTarget: "next", ports: [] },
   );
   data.terminals.push({ projectId: "p", threadId: "one", id: "pty", shell: "zsh", cwd: "/shared" });
+  data.workbench = data.workbench.map((task) => ({ stopping: false, checkName: null, landingTarget: null, ...task }));
   const calls = [];
   let accepted = false;
   globalThis.window = { __TAURI_INTERNALS__: { invoke: async (method, args) => {
     calls.push([method, args]);
-    return method === "list_global_tasks" ? data : accepted;
+    return method === "list_global_tasks" ? data : method === "stop_scheduled_task" ? accepted : null;
   } } };
   try {
     const [agent, server, check, terminal] = taskRows(s, await loadOverview(), true, key);

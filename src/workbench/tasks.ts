@@ -1,7 +1,7 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from '../ipc/transport.ts';
 import { useCallback, useEffect, useState } from "react";
 import { isTauriRuntime } from "../ipc/commands.ts";
-import type { LandingRequest } from "../ipc/types";
+import type { LandingRequest } from "../ipc/types.ts";
 import { active, mergeTaskLog, nextLogCursor, type Scope, type TaskKind, type TaskLog, type WorkbenchTask } from "./model.ts";
 
 // The browser-only preview cannot launch processes or open ports.
@@ -27,8 +27,8 @@ export function previewTasks() {
   return Array.from(demo, ([key, tasks]) => {
     const [projectId, threadId] = JSON.parse(key);
     return tasks.filter(active).map(({ taskId, kind, cwd, ports, status, checkName, landing }) => ({
-      projectId, threadId, taskId, kind, cwd, ports, checkName,
-      landingTarget: landing?.targetBranch, stopping: status === "stopping",
+      projectId, threadId, taskId, kind, cwd, ports, checkName: checkName ?? null,
+      landingTarget: landing?.targetBranch ?? null, stopping: status === "stopping",
     }));
   }).flat();
 }
@@ -75,7 +75,7 @@ export function revision(scope: Scope): Promise<string | null> {
 }
 
 export function openPort(scope: Scope, taskId: string, port: number) {
-  return invoke<void>("open_workbench_port", { ...scope, taskId, port });
+  return invoke("open_workbench_port", { ...scope, taskId, port });
 }
 
 const updated = new EventTarget();
@@ -88,10 +88,10 @@ export async function startTask(
 ) {
   try {
     if (isTauriRuntime()) {
-      if (name || landing) return await invoke<WorkbenchTask>("start_project_check", {
+      if (name || landing) return await invoke("start_project_check", {
         ...scope, check: { name, command, kind, landing },
       });
-      return await invoke<WorkbenchTask>("start_workbench_task", { ...scope, kind, command });
+      return await invoke("start_workbench_task", { ...scope, kind, command });
     }
     if (landing) throw new Error("Landing checks require the desktop app");
     const tasks = preview(scope);
@@ -121,7 +121,7 @@ export async function startTask(
 
 export async function stopTask(scope: Scope, taskId: string) {
   try {
-    if (isTauriRuntime()) return await invoke<void>("stop_workbench_task", { ...scope, taskId });
+    if (isTauriRuntime()) return await invoke("stop_workbench_task", { ...scope, taskId });
     const task = preview(scope).find((item) => item.taskId === taskId);
     if (task && active(task)) {
       task.status = "cancelled";

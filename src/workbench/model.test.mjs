@@ -186,7 +186,9 @@ test("landing checks send only stored scope IDs, an approved selection and comma
   const { startTask, listTasks } = await import("./tasks.ts");
   globalThis.window = { __TAURI_INTERNALS__: { invoke: async (method, request) => {
     calls.push({ method, request: JSON.parse(JSON.stringify(request)) });
-    return { taskId: "test" };
+    return { taskId: "test", kind: request.check?.kind ?? request.kind,
+      command: request.check?.command ?? request.command, cwd: "/fixture", status: "running",
+      exitCode: null, startedAt: 0, finishedAt: null, logCursor: 0, ports: [], revision: null, stale: false };
   } } };
   try {
     await startTask(scope, "test", "test unit", "/untrusted", "Unit", selection);

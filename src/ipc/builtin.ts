@@ -1,5 +1,5 @@
 import { availableEfforts, modelKey, modelProviderLabel, providerLabel, supportedProvider, type LlmConfig, type LlmModel, type LlmProvider } from "./llm.ts";
-import type { AgentModelDescriptor, AttachmentRef, CustomAgentConfig, ProjectRecord, SendMessageInput, TurnRecord } from "./types";
+import type { AgentModelDescriptor, AttachmentRef, CustomAgentConfig, ProjectRecord, SendMessageInput, TurnRecord } from "./types.ts";
 import { isOllieDocument } from "./attachmentBatch.ts";
 
 export const PROJECT_READ_VERSION = 2;

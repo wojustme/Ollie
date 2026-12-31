@@ -1,15 +1,12 @@
-import { invoke } from "@tauri-apps/api/core";
+// Rust wire DTOs are generated; only UI projections/options live here.
+import { invoke } from './transport.ts';
+import type { OllieContextItem } from './generated.ts';
+export type { OllieContextItem } from './generated.ts';
+
 import { isTauriRuntime } from "./commands.ts";
 
-export interface OllieContextItem {
-  id: string;
-  projectId: string | null;
-  skillName: string | null;
-  content: string;
-}
 type Input = Omit<OllieContextItem, "id"> & { id: string | null };
 
-// Like model settings, browser preview is session-only. Do not persist notes in localStorage.
 const preview: OllieContextItem[] = [];
 
 export async function listOllieContext(projectId: string | null, withContent: boolean): Promise<OllieContextItem[]> {
@@ -19,7 +16,7 @@ export async function listOllieContext(projectId: string | null, withContent: bo
 }
 
 export async function saveOllieContextItem(input: Input) {
-  if (isTauriRuntime()) return invoke<void>("save_ollie_context_item", input);
+  if (isTauriRuntime()) return invoke("save_ollie_context_item", input);
   const index = preview.findIndex(item => item.id === input.id);
   if (input.id && (index < 0 || preview[index]?.skillName || preview[index]?.projectId !== input.projectId))
     throw new Error("Reload your notes.");
@@ -31,13 +28,11 @@ export async function saveOllieContextItem(input: Input) {
 }
 
 export async function deleteOllieContextItem(id: string) {
-  if (isTauriRuntime()) return invoke<void>("delete_ollie_context_item", { id });
+  if (isTauriRuntime()) return invoke("delete_ollie_context_item", { id });
   const index = preview.findIndex(item => item.id === id);
   if (index >= 0) preview.splice(index, 1);
 }
 
-// Never invoke a YAML loader or evaluate frontmatter. Name is only an editable
-// default label. The user reviews exactly the UTF-8 text that will be stored.
 export async function readSkillFile(file: File) {
   const invalid = new Error("请选择不超过 64 KiB 的 UTF-8 SKILL.md 文件。 / Choose a UTF-8 SKILL.md up to 64 KiB.");
   if (file.name.toLowerCase() !== "skill.md" || file.size > 65536) throw invalid;

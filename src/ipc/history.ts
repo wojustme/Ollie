@@ -1,4 +1,4 @@
-import type { TurnRecord } from "./types";
+import type { TurnRecord } from "./types.ts";
 
 export const PAGE_SIZE = 40;
 export const MAX_CACHED_THREADS = 4;

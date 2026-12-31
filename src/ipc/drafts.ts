@@ -1,4 +1,4 @@
-import type { AttachmentRef } from "./types";
+import type { AttachmentRef } from "./types.ts";
 
 type Operation = "stage" | "send" | "steer";
 
@@ -8,7 +8,7 @@ export interface ReEditTarget {
   previousAttachments: AttachmentRef[];
 }
 
-interface Draft {
+export interface Draft {
   prompt: string;
   revision: number;
   attachments: AttachmentRef[];

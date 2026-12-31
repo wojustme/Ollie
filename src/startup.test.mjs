@@ -1,3 +1,4 @@
+import wireFixtures from "./ipc/fixtures.json" with { type: "json" };
 import assert from "node:assert/strict";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
@@ -85,7 +86,10 @@ test("native commands use IPC and preserve empty project and false archive filte
     __TAURI_INTERNALS__: {
       invoke: async (name, args) => {
         calls.push([name, args]);
-        return [];
+        if (name === "bootstrap_state") return structuredClone(wireFixtures.bootstrap);
+        if (name === "get_computer_control_status") return structuredClone(wireFixtures.control);
+        if (name === "get_ollie_paused") return false;
+        return name === "search_threads" ? [] : null;
       },
     },
   };

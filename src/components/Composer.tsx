@@ -957,7 +957,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           onBeforeKeyDown={handleBeforeKeyDown}
           onActiveFormatsChange={setActiveFormats}
           onEscape={handleEscape}
-          sendShortcut={sendShortcut}
+          sendShortcut={sendShortcut === "mod_enter" ? "mod_enter" : "enter"}
           placeholder={
             queueEdit ? t("queueEditPlaceholder")
               : queue?.paused ? t("queuePausedPlaceholder")

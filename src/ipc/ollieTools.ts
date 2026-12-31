@@ -1,4 +1,4 @@
-import type { AgentExecutionMode, AppSettings, CurrentChromeStatus, OllieToolGrant, SendMessageInput, SshBinding, ThreadComputerScope } from "./types";
+import type { AgentExecutionMode, AppSettings, CurrentChromeStatus, OllieToolGrant, SendMessageInput, SshBinding, ThreadComputerScope } from "./types.ts";
 
 export const TOOL_LABELS = {
   web: "ollieWeb", browser: "ollieBrowser", computer: "ollieComputer", mcp: "ollieMcp", parallel: "ollieParallel",

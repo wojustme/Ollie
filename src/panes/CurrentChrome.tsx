@@ -41,7 +41,7 @@ import { ToolDisclosure } from "./ToolRow";
 
 const EXTENSIONS_PAGE = "chrome://extensions";
 const DEBUG_PAGE = "chrome://inspect/#remote-debugging";
-const IDLE: CurrentChromeStatus = {
+const IDLE: CurrentChromeStatus = { extensionDir: "", builtinExtensionId: "", nativeHostInstalled: false,
   state: "disconnected",
   tabs: [],
   selectedTargetId: null,

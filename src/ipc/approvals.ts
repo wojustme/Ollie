@@ -1,5 +1,6 @@
-import type { ApprovalRequest, OllieToolGrant, ProjectRecord, ThreadRecord } from "./types";
+import type { ApprovalRequest, OllieToolGrant, ProjectRecord, ThreadRecord } from "./types.ts";
 import { externalGroup } from "./ollieTools.ts";
+import { asRecord } from "./wire.ts";
 
 export const TURN_PERMISSIONS = "item/permissions/requestApproval";
 
@@ -10,11 +11,11 @@ type OllieApproval =
   | { kind: "invalid" };
 
 function ollieApproval(approval: ApprovalRequest): OllieApproval | null {
-  const { ollieAction, workspaceRoot, command, cwd, timeoutMs, path, diff } = approval.detail ?? {};
+  const { ollieAction, workspaceRoot, command, cwd, timeoutMs, path, diff } = asRecord(approval.detail);
   if (approval.agentId !== "ollie") return null;
   const group = externalGroup(approval.toolName);
   if (group || ollieAction === "external") {
-    const { category, target, arguments: args } = approval.detail ?? {};
+    const { category, target, arguments: args } = asRecord(approval.detail);
     if (!group || ollieAction !== "external" || category !== group ||
         typeof target !== "string" || !target.trim() || !args || typeof args !== "object" || Array.isArray(args)) {
       return { kind: "invalid" };
@@ -42,8 +43,9 @@ function ollieApproval(approval: ApprovalRequest): OllieApproval | null {
 export function approvalChoices(approval: ApprovalRequest, thread?: ThreadRecord, project?: ProjectRecord) {
   const action = ollieApproval(approval);
   const profile = !action && approval.toolName === TURN_PERMISSIONS;
-  const options = Array.isArray(approval.detail?.options) ? approval.detail.options : null;
-  const once = options?.find((option) => ["allow_once", "allow"].includes(option?.kind));
+  const detail = asRecord(approval.detail);
+  const options = Array.isArray(detail.options) ? detail.options.map(asRecord) : null;
+  const once = options?.find((option) => typeof option.kind === "string" && ["allow_once", "allow"].includes(option.kind));
   const always = options?.find((option) => option?.kind === "allow_always");
   const canAllowOnce = action ? action.kind !== "invalid" : !options || !!once;
   const canAllowTurn = !profile && canAllowOnce;

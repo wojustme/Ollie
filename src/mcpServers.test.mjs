@@ -12,7 +12,7 @@ const draft = {
 
 test("MCP creation parses quoted arguments and multiline environment variables", () => {
   assert.deepEqual(parseMcpServerDraft(draft, []), {
-    id: "docs-2", name: "Project docs", command: "npx", enabled: true,
+    id: "docs-2", name: "Project docs", command: "npx", enabled: true, transport: "stdio",
     args: ["-y", "project docs", "site assets", "more files"],
     env: { MODE: "local", PATTERN: "a=b", OPTIONAL: "" },
   });
@@ -22,7 +22,7 @@ test("MCP creation parses quoted arguments and multiline environment variables",
 
 test("MCP edits preserve disabled state and untouched args/env, even for ID new", () => {
   const original = {
-    id: "new", name: "Old", command: "tool", enabled: false,
+    id: "new", name: "Old", command: "tool", enabled: false, transport: "stdio",
     args: [String.raw`C:\Project Files\docs`],
     env: { PATTERN: " spaces  " },
   };
@@ -63,6 +63,7 @@ test("MCP keychain-backed env secrets preserve on rename, replace on input, and 
     id: "github",
     name: "GitHub",
     command: "npx",
+    transport: "stdio",
     args: ["-y", "server-github"],
     env: {},
     envKeys: ["GITHUB_TOKEN", "LOG_LEVEL"],
@@ -78,6 +79,7 @@ test("MCP keychain-backed env secrets preserve on rename, replace on input, and 
     id: "github_work",
     name: "GitHub",
     command: "npx",
+    transport: "stdio",
     args: ["-y", "server-github"],
     env: {},
     envKeys: ["GITHUB_TOKEN", "LOG_LEVEL"],
@@ -90,6 +92,7 @@ test("MCP keychain-backed env secrets preserve on rename, replace on input, and 
     id: "github",
     name: "GitHub",
     command: "npx",
+    transport: "stdio",
     args: ["-y", "server-github"],
     env: { NEW_TOKEN: "abc" },
     envKeys: ["NEW_TOKEN"],
@@ -102,6 +105,7 @@ test("MCP keychain-backed env secrets preserve on rename, replace on input, and 
     id: "github",
     name: "GitHub",
     command: "npx",
+    transport: "stdio",
     args: ["-y", "server-github"],
     env: {},
     envKeys: [],

@@ -1,3 +1,4 @@
+import wireFixtures from "./ipc/fixtures.json" with { type: "json" };
 // Run with Node 22.6+ using pnpm test:frontend. No WebView or CLI is required.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -1333,9 +1334,9 @@ test("bootstrap replays events after its snapshot, including deletion and gate r
     const thread = { ...snapshot.threads[0], threadId: "startup-new", title: "created during bootstrap" };
     emit({ type: "thread_updated", thread });
     emit({ type: "thread_deleted", threadId: snapshot.threads[0].threadId });
-    const approval = { approvalId: "startup-approval", threadId: thread.threadId, status: "pending" };
+    const approval = { ...wireFixtures.approval, approvalId: "startup-approval", threadId: thread.threadId, status: "pending" };
     snapshot.pendingApprovals.push(approval);
-    emit({ type: "approval_resolved", approval: { ...approval, status: "approved" } });
+    emit({ type: "approval_resolved", approval: { ...approval, status: "allowed" } });
     assert.equal(getState().bootstrapped, false);
     release();
     await init;
@@ -2314,7 +2315,7 @@ test("MCP editors retain their server on failed rename and later toggles preserv
   await storeActions.init();
   const settings = getState().settings;
   const update = previewBackend.updateSettings;
-  const server = { id: "docs", name: "Docs", command: "docs", args: [], env: {}, enabled: true };
+  const server = { id: "docs", name: "Docs", command: "docs", args: [], env: {}, enabled: true, transport: "stdio" };
   const renamed = { ...server, id: "project_docs" };
   try {
     previewBackend.updateSettings = async (next) => next;
@@ -2785,7 +2786,8 @@ test("thread usage and cost remain stable across pages and cache eviction", asyn
     assert.equal(id, threadId);
     assert.equal(limit, 40);
     return page((before ?? 81) - 1).map((t) => ({
-      ...t, turnId: "turn" + t.seq, threadId, usage: { inputTokens: 100, outputTokens: 100, totalCostUsd: 0.25 },
+      ...wireFixtures.turn, ...t, turnId: "turn" + t.seq, threadId,
+      usage: { inputTokens: 100, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, totalCostUsd: 0.25 },
     }));
   });
   handleEngineEvent({ type: "thread_updated", thread });
@@ -4592,7 +4594,7 @@ test("Ollie preflight rejection preserves re-edits, the original history and the
     }
     const usage = await previewBackend.threadUsage(threadId);
     assert.equal(usage.context.modelId, config.primary);
-    assert.deepEqual(usage.context.builtin, { estimated: true, historyTurns: 1, compactedTurns: 0, omittedTurns: 0 });
+    assert.deepEqual(usage.context.builtin, { estimated: true, historyTurns: 1, compactedTurns: 0, omittedTurns: 0, compactedSteps: 0, canContinue: false });
     const original = structuredClone(turns());
     const before = epoch();
     const image = { attachmentId: "one", name: "one.png", mimeType: "image/png", sizeBytes: 42, path: "/tmp/one.png" };

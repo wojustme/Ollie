@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from '../ipc/transport';
 import {
   ChevronDown, ChevronRight, ChevronUp, Copy, FileCode2, FileSearch, FileText, Folder, FolderOpen,
   MessageSquarePlus, Pencil, RefreshCw, Save, Search, ShieldAlert, X,
@@ -73,7 +73,7 @@ async function searchContent(scope: Scope, query: string): Promise<TextSearch> {
 
 async function saveFile(scope: Scope, path: string, content: string): Promise<number> {
   if (isTauriRuntime()) {
-    return invoke<number>("write_workbench_file", { ...scope, path, content });
+    return invoke("write_workbench_file", { ...scope, path, content });
   }
   demo.set(path, content);
   return new TextEncoder().encode(content).length;

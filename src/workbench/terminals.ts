@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from '../ipc/transport.ts';
 import { isTauriRuntime } from "../ipc/commands.ts";
 import type { Scope, TerminalTab } from "./model.ts";
 

@@ -6,6 +6,7 @@ import { TOOL_LABELS } from "../ipc/ollieTools";
 import { builtinModelName } from "../ipc/builtin";
 import { getState, storeActions, useStoreSelector } from "../ipc/store";
 import type { ApprovalDecision, ApprovalRequest } from "../ipc/types";
+import { asRecord } from "../ipc/wire";
 import { toolDisplayName } from "../utils/toolSummary";
 import { AgentBadge } from "./AgentBadge";
 import { SshLocation, useThreadDestination } from "./SshStatus";
@@ -63,7 +64,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = React.memo(
       approvalChoices(approval, thread, project);
     const recipient = useStoreSelector((s) => action && builtinModelName(s.llmConfig,
       s.turnsByThread[approval.threadId]?.find((turn) => turn.turnId === approval.turnId)?.modelId));
-    const { read, write, network, cwd, environmentId, reason, scope } = approval.detail ?? {};
+    const { read, write, network, cwd, environmentId, reason, scope } = asRecord(approval.detail);
     const canShowProfile =
       scope === "turn" &&
       typeof cwd === "string" &&

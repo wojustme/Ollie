@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from '../ipc/transport';
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { ChevronDown, ChevronUp, Copy, MessageSquarePlus, Plus, Search, SquareTerminal, X } from "lucide-react";
@@ -12,7 +12,6 @@ import "@xterm/xterm/css/xterm.css";
 import "./terminal.css";
 
 type Props = Scope & { initialId?: string; onInsert: (text: string) => void; unavailable?: boolean; children?: React.ReactNode };
-type Output = { data: string; cursor: number; truncated: boolean; exitCode: number | null };
 
 // Only the session id and output offset are retained in the UI. Native PTYs
 // and the last 1 MiB of bytes per session survive panel and thread changes.
@@ -172,7 +171,7 @@ function Screen({ projectId, threadId, tab, onInsert, onExit }: Props & {
     async function read() {
       let cursor = 0;
       while (!disposed) {
-        const chunk = await invoke<Output>("read_terminal", { ...scope, cursor });
+        const chunk = await invoke("read_terminal", { ...scope, cursor });
         if (disposed) return;
         if (chunk.truncated) {
           tty.reset();
@@ -325,7 +324,7 @@ function ScopedTerminals({ projectId, threadId, initialId, onInsert, unavailable
     terminalChanges.addEventListener(key, removeTab);
     const load = async () => {
       const list = native
-        ? await invoke<Tab[]>("list_terminals", { projectId, threadId })
+        ? await invoke("list_terminals", { projectId, threadId })
         : previews.get(key) ?? [];
       if (!cancelled) {
         setTabs(list.filter((tab) => !closed.has(tab.id)));
@@ -355,7 +354,7 @@ function ScopedTerminals({ projectId, threadId, initialId, onInsert, unavailable
     setError("");
     try {
       const tab = native
-        ? await invoke<Tab>("open_terminal", { projectId, threadId, cols: 92, rows: 28 })
+        ? await invoke("open_terminal", { projectId, threadId, cols: 92, rows: 28 })
         : createPreview(key);
       setTabs((prev) => [...prev, tab]);
       choose(tab.id);

@@ -1,3 +1,4 @@
+import wireFixtures from "../../../ipc/fixtures.json" with { type: "json" };
 import assert from "node:assert/strict";
 import test from "node:test";
 import { blankModel, deepseekProtocols, modelsForProbe, newModels, protocolLabel, providersForDisplay, usesProvider, validModel } from "./model.ts";
@@ -360,7 +361,15 @@ test("native IPC sends keys only to discovery, test and save", async () => {
   const modelId = provider.models[0].id;
   const ticket = crypto.randomUUID();
   const calls = [];
-  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (name, args) => calls.push([name, args]) } };
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (name, args) => {
+    calls.push([name, args]);
+    if (name === "list_llm_models") return [];
+    if (name === "test_llm_connection") return "fixture-ticket";
+    if (["chatgpt_sign_in", "chatgpt_select", "chatgpt_sign_out", "chatgpt_refresh_models"].includes(name))
+      return { config: structuredClone(wireFixtures.llm), welcome: false, warning: null };
+    if (["open_chatgpt_usage", "chatgpt_cancel_sign_in"].includes(name)) return null;
+    return structuredClone(wireFixtures.llm);
+  } } };
   try {
     await getLlmConfig();
     await listLlmModels(provider, apiKey);

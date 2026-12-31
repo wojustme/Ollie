@@ -1,4 +1,4 @@
-import type { ProjectRecord, ThreadRecord, TurnRecord } from "./types";
+import type { ProjectRecord, ThreadRecord, TurnRecord } from "./types.ts";
 
 export type PendingTurn =
   | { kind: "message" }

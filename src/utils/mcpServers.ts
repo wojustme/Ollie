@@ -172,7 +172,7 @@ export function parseMcpServerDraft(
     }
   }
 
-  const next: McpServerConfig = {
+  const next: McpServerConfig = { transport: "stdio",
     id,
     name,
     command: isHttp ? "" : command,

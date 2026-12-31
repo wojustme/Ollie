@@ -1,4 +1,4 @@
-import type { DiffFileEntry } from "./types";
+import type { DiffFileEntry } from "./types.ts";
 
 // Never identify an edit by path or by a truncated patch. A newer Git helper
 // returns both blob IDs and modes. For older helpers, scope marks to the tree.

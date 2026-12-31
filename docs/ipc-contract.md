@@ -2,6 +2,44 @@
 
 All frontend-to-backend communication uses Tauri v2 `invoke(command, args)` and single event channel `listen<EngineEvent>("ollie://event")`. No HTTP/WS loopback server exists.
 
+## Generated source of truth
+
+Rust DTOs opt into `ts-rs` through the tooling-only `bindings` feature. The
+headless `ipc_bindings` example exports their serde-compatible types and reads
+the actual `#[tauri::command]` signatures; it never constructs an engine or
+opens credentials. `scripts/generate-ipc.mjs` then builds the runtime shape
+table from the generated TypeScript, failing on unsupported syntax.
+
+- Run `pnpm generate:ipc` after changing a DTO, command or serde attribute.
+- `pnpm check:ipc` and CI reject stale generated types, command metadata,
+  serde fixtures or runtime schemas. They never silently rewrite them.
+- `src/ipc/generated.ts` owns wire DTOs, `CommandArgs`, `CommandResults` and
+  `PreviewApi`. `types.ts` retains only UI options/projections, including
+  transient `olliePaused` and normalized composer inputs.
+- Native calls use the typed `transport.ts` adapter. Arguments, results and
+  incoming events are checked against generated shapes before consumption.
+  Matching preview endpoints share result validation and error normalization.
+  Native semantic checks (permissions, ownership, path and resource limits)
+  remain authoritative.
+- Unknown commands/arguments, malformed results/events, nonfinite numbers and
+  oversized/cyclic validation traversals fail closed. Diagnostics contain
+  schema paths, not argument values. Extra response fields remain compatible.
+  Missing patch fields remain distinct from explicit `null`.
+
+## Structured command errors
+
+Command failures use `{ code, message, retryable }` (`ollie_core::IpcError`).
+Codes are stable snake_case values; UI decisions such as cancellation use the
+code, never localized message fragments. `message` remains display text.
+`retryable` is advisory: the transport makes exactly one attempt and never
+automatically replays a model request, tool action or other mutation.
+
+Legacy framework/plugin strings normalize to `unknown`, non-retryable errors.
+Malformed error envelopes and response-contract violations normalize to
+`invalid_response`. CLI/SSH's existing internal error serialization is
+unchanged. `review_skipped.code` carries the native cancellation reason;
+unclassified legacy review skips pause the outbox rather than auto-dispatching.
+
 ## Tauri Commands
 
 ### Bootstrap & Settings
@@ -191,7 +229,7 @@ For a non-review turn, `SendMessageInput.editFromSeq` selects the 1-based sequen
 
 - `SendMessageInput.autoReview?: boolean` defaults to false. A true value schedules one peer call only when the writing turn completes successfully. Manual reviews accept completed Codex or Antigravity writing turns. Each reviewer gets a fresh Plan session and its own working directory. On standalone direct chats (where no Git snapshot pair exists), reviews evaluate the prompt and response without a diff patch.
 - A review turn has `reviewOfSeq` set to the source sequence. Other turns use null. `handoffFromAgentId` indicates the source agent. Writers keep their selected model and native session when a review finishes. Reviews accept cancellation but reject steering and nested review.
-- `review_queued { threadId, turnSeq, agentId }` precedes the writer's `turn_finished`. Keep the review pending until `turn_started` identifies that source or `review_skipped { threadId, turnSeq, reason }` arrives. The automatic queue and both runners share one cancellation token.
+- `review_queued { threadId, turnSeq, agentId }` precedes the writer's `turn_finished`. Keep the review pending until `turn_started` identifies that source or `review_skipped { threadId, turnSeq, reason, code }` arrives. The automatic queue and both runners share one cancellation token.
 - `fork_thread` returns a new thread (preserving `projectId: null` and creating an isolated `~/.ollie/chats/<childThreadId>` workspace for standalone chats). A nonempty `nativeSessionId` indicates that the CLI fork succeeded. A null ID selects replay on the next send. The local fork always stops at the inclusive `throughSeq` when supplied.
 - Attachments must be unmodified receipts from `stage_attachment` or `stage_attachment_bytes`. Send up to eight files (8 MiB each, 12 MiB total). Native payloads are built in Rust after capability negotiation. CLI agents may fall back to local paths with a warning. The built-in agent never sends a local path as a fallback.
 
@@ -362,4 +400,4 @@ While a local turn holds an interactive desktop-control lease, the host lazily d
 
 `computer_control_changed { status: ComputerControlStatus }` reports live desktop-control lease ownership, target app/window, latest persisted screenshot path (`latestScreenshotPath` for live PiP preview), queued turns, and active emergency shortcut to both the main window and the floating `computer-hud` window. `thread_computer_scope_changed { threadId, scope: ThreadComputerScope }` notifies UI components whenever a thread's desktop target scope changes. In addition to `"ollie://event"`, the host emits targeted `"ollie://click-ripple"` (`{ button, clicks, seq }`) events exclusively to the `computer-ripple` overlay window.
 
-The [TypeScript union](../src/ipc/types.ts) and [Rust enum](../crates/ollie-core/src/types.rs) describe the `type`-tagged messages. Match streaming updates on both `threadId` and `turnId`. Append `turn_delta` text and reasoning, merge `tool_call_updated` by tool ID, and replace the plan on `plan_updated`. Deliver `turn_metadata_updated { threadId, turnId, modelId, reasoningEffort, inferenceSpeed }` immediately once a runner resolves the turn's effective model, reasoning effort, or inference speed (including CLI defaults when thread settings are `null`); merge non-null fields onto the active turn. The `turn_finished` record supersedes buffered updates and includes any backfilled `modelId`, `reasoningEffort`, and `inferenceSpeed` persisted on completion. Deliver approval and question events immediately.
+The [TypeScript union](../src/ipc/generated.ts) and [Rust enum](../crates/ollie-core/src/types.rs) describe the `type`-tagged messages. Match streaming updates on both `threadId` and `turnId`. Append `turn_delta` text and reasoning, merge `tool_call_updated` by tool ID, and replace the plan on `plan_updated`. Deliver `turn_metadata_updated { threadId, turnId, modelId, reasoningEffort, inferenceSpeed }` immediately once a runner resolves the turn's effective model, reasoning effort, or inference speed (including CLI defaults when thread settings are `null`); merge non-null fields onto the active turn. The `turn_finished` record supersedes buffered updates and includes any backfilled `modelId`, `reasoningEffort`, and `inferenceSpeed` persisted on completion. Deliver approval and question events immediately.

@@ -39,49 +39,49 @@ export const BUILTIN_AGENT_META: Record<string, AgentMeta> = {
         supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
         defaultEffort: "low",
       },
-      {
+      { isDefault: false,
         id: "gpt-6-astra",
         displayName: "GPT-6-Astra",
         contextWindow: 256_000,
         supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
         defaultEffort: "medium",
       },
-      {
+      { isDefault: false,
         id: "gpt-6-sol",
         displayName: "GPT-6-Sol",
         contextWindow: 256_000,
         supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
         defaultEffort: "medium",
       },
-      {
+      { isDefault: false,
         id: "gpt-6-luna",
         displayName: "GPT-6-Luna",
         contextWindow: 256_000,
         supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
         defaultEffort: "medium",
       },
-      {
+      { isDefault: false,
         id: "gpt-5.6-sol",
         displayName: "GPT-5.6-Sol",
         contextWindow: 256_000,
         supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
         defaultEffort: "low",
       },
-      {
+      { isDefault: false,
         id: "gpt-5.6-terra",
         displayName: "GPT-5.6-Terra",
         contextWindow: 256_000,
         supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
         defaultEffort: "medium",
       },
-      {
+      { isDefault: false,
         id: "gpt-5.6-luna",
         displayName: "GPT-5.6-Luna",
         contextWindow: 256_000,
         supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
         defaultEffort: "medium",
       },
-      {
+      { isDefault: false,
         id: "gpt-5.5",
         displayName: "GPT-5.5",
         contextWindow: 256_000,
@@ -108,21 +108,21 @@ export const BUILTIN_AGENT_META: Record<string, AgentMeta> = {
         supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
         defaultEffort: "medium",
       },
-      {
+      { isDefault: false,
         id: "claude-opus-4-6",
         displayName: "Claude Opus 4.6",
         contextWindow: 200_000,
         supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
         defaultEffort: "high",
       },
-      {
+      { isDefault: false,
         id: "claude-haiku-4-5",
         displayName: "Claude Haiku 4.5",
         contextWindow: 200_000,
         supportedEfforts: ["low", "medium", "high"],
         defaultEffort: "low",
       },
-      {
+      { isDefault: false,
         id: "claude-sonnet-4-5",
         displayName: "Claude Sonnet 4.5",
         contextWindow: 200_000,
@@ -149,49 +149,49 @@ export const BUILTIN_AGENT_META: Record<string, AgentMeta> = {
         supportedEfforts: ["low", "medium", "high", "xhigh"],
         defaultEffort: "high",
       },
-      {
+      { isDefault: false,
         id: "gemini-4-carbon",
         displayName: "Gemini Carbon",
         contextWindow: 1_048_576,
         supportedEfforts: ["low", "medium", "high"],
         defaultEffort: "high",
       },
-      {
+      { isDefault: false,
         id: "gemini-helium",
         displayName: "Gemini Helium",
         contextWindow: 1_048_576,
         supportedEfforts: ["low", "medium", "high", "xhigh"],
         defaultEffort: "high",
       },
-      {
+      { isDefault: false,
         id: "gemini-4-hydrogen",
         displayName: "Gemini Hydrogen",
         contextWindow: 1_048_576,
         supportedEfforts: ["low", "medium", "high", "xhigh"],
         defaultEffort: "medium",
       },
-      {
+      { isDefault: false,
         id: "gemini-pro-orchestrator-neon",
         displayName: "Orchestrator (Neon)",
         contextWindow: 1_048_576,
         supportedEfforts: [],
         defaultEffort: null,
       },
-      {
+      { isDefault: false,
         id: "gemini-pro-orchestrator",
         displayName: "Orchestrator (Carbon)",
         contextWindow: 1_048_576,
         supportedEfforts: [],
         defaultEffort: null,
       },
-      {
+      { isDefault: false,
         id: "claude-opus-5-5",
         displayName: "Claude Opus 5.5",
         contextWindow: 200_000,
         supportedEfforts: ["low", "medium", "high"],
         defaultEffort: "high",
       },
-      {
+      { isDefault: false,
         id: "claude-sonnet-5-5",
         displayName: "Claude Sonnet 5.5",
         contextWindow: 200_000,
@@ -218,14 +218,14 @@ export const BUILTIN_AGENT_META: Record<string, AgentMeta> = {
         supportedEfforts: ["low", "medium", "high"],
         defaultEffort: "medium",
       },
-      {
+      { isDefault: false,
         id: "deepseek-reasoner",
         displayName: "DeepSeek Reasoner",
         contextWindow: 128_000,
         supportedEfforts: ["low", "medium", "high", "max"],
         defaultEffort: "high",
       },
-      {
+      { isDefault: false,
         id: "deepseek-chat",
         displayName: "DeepSeek Chat",
         contextWindow: 128_000,
@@ -281,7 +281,7 @@ export function getAgentOverride(
 
 export function isAgentEnabled(
   agentId: string,
-  settings: Pick<AppSettings, "agentOverrides">,
+  settings: Partial<Pick<AppSettings, "agentOverrides">>,
   customAgents?: CustomAgentConfig[]
 ): boolean {
   const custom = customAgents?.find((c) => c.agentId === agentId);
@@ -321,7 +321,7 @@ export interface SelectableAgentItem {
 
 export interface GetSelectableAgentsParams {
   doctorItems: AgentDoctorItem[];
-  settings: Pick<AppSettings, "agentOverrides">;
+  settings: Partial<Pick<AppSettings, "agentOverrides">>;
   customAgents: CustomAgentConfig[];
   currentAgentId?: string | null;
   /** Local chat only. SSH and Arena use CLI discovery exclusively. */
@@ -420,7 +420,7 @@ function getSelectableCliAgents({
 export function resolveDefaultSelectableAgent(
   preferredIds: Array<string | null | undefined>,
   doctorItems: AgentDoctorItem[],
-  settings: Pick<AppSettings, "agentOverrides">,
+  settings: Partial<Pick<AppSettings, "agentOverrides">>,
   customAgents: CustomAgentConfig[],
   includeBuiltin = false
 ): string | null {
@@ -547,7 +547,7 @@ export function getEffortsForModel(
       ? models.find((m) => m.id === modelId)
       : models.find((m) => m.isDefault) ?? models[0]) ?? null;
 
-  if (targetModel && targetModel.supportedEfforts !== undefined) {
+  if (targetModel && targetModel.supportedEfforts != null) {
     return {
       efforts: targetModel.supportedEfforts,
       defaultEffort: targetModel.defaultEffort ?? null,
@@ -559,7 +559,7 @@ export function getEffortsForModel(
     const builtinMatch = BUILTIN_AGENT_META[agentId]?.defaultModels.find(
       (m) => m.id === modelId
     );
-    if (builtinMatch && builtinMatch.supportedEfforts !== undefined) {
+    if (builtinMatch && builtinMatch.supportedEfforts != null) {
       return {
         efforts: builtinMatch.supportedEfforts,
         defaultEffort: builtinMatch.defaultEffort ?? null,
@@ -578,7 +578,7 @@ export function getSpeedsForAgent(
   doctorItems: AgentDoctorItem[]
 ): string[] {
   const docItem = doctorItems.find((d) => d.agentId === agentId);
-  if (docItem && docItem.supportedSpeeds !== undefined) {
+  if (docItem && docItem.supportedSpeeds != null) {
     return docItem.supportedSpeeds;
   }
   return BUILTIN_AGENT_META[agentId]?.defaultSpeeds ?? [];
@@ -605,7 +605,7 @@ export function getSpeedsForModel(
       ? models.find((m) => m.id === modelId)
       : models.find((m) => m.isDefault) ?? models[0]) ?? null;
 
-  if (targetModel && targetModel.supportedSpeeds !== undefined) {
+  if (targetModel && targetModel.supportedSpeeds != null) {
     return targetModel.supportedSpeeds;
   }
 
@@ -613,7 +613,7 @@ export function getSpeedsForModel(
     const builtinMatch = BUILTIN_AGENT_META[agentId]?.defaultModels.find(
       (m) => m.id === modelId
     );
-    if (builtinMatch && builtinMatch.supportedSpeeds !== undefined) {
+    if (builtinMatch && builtinMatch.supportedSpeeds != null) {
       return builtinMatch.supportedSpeeds;
     }
   }

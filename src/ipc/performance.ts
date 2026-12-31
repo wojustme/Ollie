@@ -1,4 +1,4 @@
-import type { AgentDoctorItem, AppSettings } from "./types";
+import type { AgentDoctorItem, AppSettings } from "./types.ts";
 
 type Mode = AppSettings["performanceMode"];
 

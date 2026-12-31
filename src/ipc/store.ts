@@ -1,3 +1,4 @@
+import { errorMessage, isCancelled } from "./errors.ts";
 import type { RecoveryPreview, RecoveryStamp, RecoveryTarget } from "./recovery";
 import manifest from "../../package.json" with { type: "json" };
 import { useCallback, useSyncExternalStore } from "react";
@@ -243,6 +244,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   minimizeToTray: true,
   browserUse: { ...DEFAULT_BROWSER_USE_SETTINGS },
   computerUse: { ...DEFAULT_COMPUTER_USE_SETTINGS },
+  agentOverrides: {},
   mcpServers: [],
 };
 
@@ -274,7 +276,7 @@ let state: OllieState = {
   arch: "aarch64",
   appVersion: manifest.version,
   settings: DEFAULT_SETTINGS,
-  llmConfig: { providers: [], primary: "", reasoningEffort: null },
+  llmConfig: { chatgpt: { accounts: [], activeId: null }, searchFallback: null, providers: [], primary: "", reasoningEffort: null },
   projects: [],
   connectedSsh: new Set(),
   sshAgents: new Map(),
@@ -725,12 +727,6 @@ export function dismissToast(id: string) {
   }));
 }
 
-function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  if (typeof err === "string") return err;
-  return "Unexpected error";
-}
-
 // ============================================================================
 // Engine Event Dispatcher
 // ============================================================================
@@ -990,7 +986,7 @@ export function handleEngineEvent(event: EngineEvent) {
           ...prev,
           preparingThreads: clearPreparing(prev.preparingThreads, event.threadId, job),
         }));
-        if (/cancelled/i.test(event.reason)) pauseMessageQueue(event.threadId);
+        if (!event.code || event.code === "cancelled") pauseMessageQueue(event.threadId);
         else scheduleNextMessage(event.threadId);
       }
       pushToast(createTranslator(state.settings.locale)("reviewSkipped", {
@@ -1850,7 +1846,7 @@ async function submitTurn(
       return true;
     }
     const reason = errorMessage(err);
-    if (!/cancelled/i.test(reason)) {
+    if (!isCancelled(err)) {
       const t = createTranslator(state.settings.locale);
       pushToast(t(job.kind === "review" ? "reviewFailed" : "sendFailed", {
         reason: isBuiltinContextFull(reason) ? t(requestId ? "ollieQueueContextFull" : "ollieContextFull") : reason,

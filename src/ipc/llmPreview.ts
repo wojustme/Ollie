@@ -1,3 +1,4 @@
+import { IpcCommandError } from "./errors.ts";
 // In-memory browser backend. No network, local storage, or reusable credentials.
 import type { ChatgptAccount, ChatgptResult, ChatgptStatus } from "./chatgpt.ts";
 import { findBuiltinModel } from "./builtin.ts";
@@ -13,7 +14,7 @@ const chatgpt: LlmProvider = {
   connected: false, version: "", models: [],
 };
 const accounts: ChatgptStatus = { accounts: [], activeId: null };
-let config: LlmConfig = { providers: [deepseek, chatgpt], primary: "", reasoningEffort: null, chatgpt: accounts };
+let config: LlmConfig = { searchFallback: null,  providers: [deepseek, chatgpt], primary: "", reasoningEffort: null, chatgpt: accounts };
 let verification: { ticket: string; fingerprint: string; expires: number } | undefined;
 
 export function getLlmConfig() {
@@ -21,7 +22,7 @@ export function getLlmConfig() {
 }
 
 function publish(providers: LlmProvider[], primary = config.primary, reasoningEffort = config.reasoningEffort) {
-  config = structuredClone({ providers, primary, reasoningEffort, chatgpt: accounts });
+  config = structuredClone({ providers, primary, reasoningEffort, chatgpt: accounts, searchFallback: config.searchFallback });
   const target = findBuiltinModel(config, primary);
   if (!target) config.primary = "";
   if (!target || !availableEfforts(target.provider, target.model).includes(reasoningEffort ?? "")) {
@@ -32,21 +33,21 @@ function publish(providers: LlmProvider[], primary = config.primary, reasoningEf
 }
 
 function validate(provider: LlmProvider, apiKey: string | null) {
-  if (provider.id === chatgpt.id) throw new Error("Use Continue with ChatGPT.");
+  if (provider.id === chatgpt.id) throw new IpcCommandError("invalid_input", "Use Continue with ChatGPT.");
   const existing = config.providers.find(p => p.id === provider.id);
   if (!existing || provider.id !== deepseek.id || provider.name !== deepseek.name ||
       !deepseekProtocols.includes(provider.protocol) || provider.url !== deepseekFormats[provider.protocol]?.url) {
-    throw new Error("Invalid provider.");
+    throw new IpcCommandError("invalid_input", "Invalid provider.");
   }
   if (provider.version !== existing.version || provider.connected !== existing.connected) {
-    throw new Error("Provider changed. Reload and try again.");
+    throw new IpcCommandError("invalid_input", "Provider changed. Reload and try again.");
   }
   if (provider.models.length > 128 || !provider.models.every(model => validModel(model, provider.protocol, provider.id)) ||
       new Set(provider.models.map(m => m.id)).size !== provider.models.length) {
-    throw new Error("Invalid or duplicate model.");
+    throw new IpcCommandError("invalid_input", "Invalid or duplicate model.");
   }
-  if ((!existing.connected || provider.url !== existing.url || provider.protocol !== existing.protocol) && !apiKey) throw new Error("Enter a new API key.");
-  if (apiKey !== null && (!apiKey || apiKey.length > 2000 || /[^!-~]/.test(apiKey))) throw new Error("Invalid API key.");
+  if ((!existing.connected || provider.url !== existing.url || provider.protocol !== existing.protocol) && !apiKey) throw new IpcCommandError("invalid_input", "Enter a new API key.");
+  if (apiKey !== null && (!apiKey || apiKey.length > 2000 || /[^!-~]/.test(apiKey))) throw new IpcCommandError("invalid_input", "Invalid API key.");
   return existing;
 }
 
@@ -57,14 +58,14 @@ async function fingerprint(provider: LlmProvider, apiKey: string | null) {
 
 export function listLlmModels(provider: LlmProvider, apiKey: string | null) {
   validate(provider, apiKey);
-  if (apiKey === "invalid") throw new Error("API key rejected (browser preview).");
+  if (apiKey === "invalid") throw new IpcCommandError("permission_denied", "API key rejected (browser preview).");
   return structuredClone(deepseekModels);
 }
 
 export async function testLlmConnection(provider: LlmProvider, apiKey: string | null, modelId: string) {
   validate(provider, apiKey);
-  if (!provider.models.some(m => m.id === modelId)) throw new Error("Select a model to test.");
-  if (apiKey === "invalid") throw new Error("API key rejected (browser preview).");
+  if (!provider.models.some(m => m.id === modelId)) throw new IpcCommandError("invalid_input", "Select a model to test.");
+  if (apiKey === "invalid") throw new IpcCommandError("permission_denied", "API key rejected (browser preview).");
   const ticket = crypto.randomUUID();
   verification = { ticket, fingerprint: await fingerprint(provider, apiKey), expires: Date.now() + 600000 };
   return ticket;
@@ -75,7 +76,7 @@ export async function saveLlmProvider(provider: LlmProvider, apiKey: string | nu
   if (apiKey) {
     const digest = await fingerprint(provider, apiKey);
     if (!verification || verification.ticket !== ticket || verification.expires <= Date.now() ||
-        verification.fingerprint !== digest) throw new Error("Test this connection before saving.");
+        verification.fingerprint !== digest) throw new IpcCommandError("invalid_input", "Test this connection before saving.");
   }
   const updated = { ...provider, connected: true, version: apiKey ? crypto.randomUUID() : provider.version };
   const providers = config.providers.map(p => p === existing ? updated : p);
@@ -84,16 +85,16 @@ export async function saveLlmProvider(provider: LlmProvider, apiKey: string | nu
 }
 
 export function disconnectLlmProvider(id: string) {
-  if (id === chatgpt.id) throw new Error("Sign out of ChatGPT instead.");
-  if (!config.providers.some(p => p.id === id)) throw new Error("Provider not found.");
+  if (id === chatgpt.id) throw new IpcCommandError("invalid_input", "Sign out of ChatGPT instead.");
+  if (!config.providers.some(p => p.id === id)) throw new IpcCommandError("not_found", "Provider not found.");
   return publish(config.providers.map(p => p.id === id ? { ...p, connected: false, version: "" } : p));
 }
 
 export function setLlmDefaults(primary: string, reasoningEffort: string | null = null) {
   const target = findBuiltinModel(config, primary);
-  if (primary && !target) throw new Error("Model unavailable.");
+  if (primary && !target) throw new IpcCommandError("invalid_input", "Model unavailable.");
   if (reasoningEffort !== null && (!target || !availableEfforts(target.provider, target.model).includes(reasoningEffort))) {
-    throw new Error("Unsupported reasoning effort.");
+    throw new IpcCommandError("invalid_input", "Unsupported reasoning effort.");
   }
   return publish(config.providers, primary, reasoningEffort);
 }
@@ -104,7 +105,7 @@ let welcomed = false;
 
 function account(id: string): ChatgptAccount {
   const found = accounts.accounts.find(entry => entry.id === id);
-  if (!found) throw new Error("Account not found.");
+  if (!found) throw new IpcCommandError("not_found", "Account not found.");
   return found;
 }
 
@@ -127,14 +128,14 @@ function publishPlan(changeVersion: boolean): ChatgptResult {
 }
 
 export async function chatgptSignIn(accountId: string | null) {
-  if (cancelLogin) throw new Error("Sign-in already pending.");
+  if (cancelLogin) throw new IpcCommandError("invalid_input", "Sign-in already pending.");
   const saved = accountId === null ? null : account(accountId);
   try {
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(resolve, 450);
       cancelLogin = () => {
         clearTimeout(timer);
-        reject(new Error("Sign-in cancelled."));
+        reject(new IpcCommandError("cancelled", "Sign-in cancelled."));
       };
     });
   } finally {
@@ -155,7 +156,7 @@ export function chatgptCancelSignIn() {
 }
 
 export function chatgptSelect(accountId: string) {
-  if (!account(accountId).signedIn) throw new Error("Sign in to the account first.");
+  if (!account(accountId).signedIn) throw new IpcCommandError("invalid_input", "Sign in to the account first.");
   const changed = accounts.activeId !== accountId;
   accounts.activeId = accountId;
   return publishPlan(changed);
@@ -169,6 +170,6 @@ export function chatgptSignOut(accountId: string) {
 }
 
 export function chatgptRefreshModels() {
-  if (!accounts.activeId || !account(accounts.activeId).sharing) throw new Error("Authorize ChatGPT plan usage first.");
+  if (!accounts.activeId || !account(accounts.activeId).sharing) throw new IpcCommandError("invalid_input", "Authorize ChatGPT plan usage first.");
   return publishPlan(false);
 }

@@ -1,8 +1,9 @@
-export type TaskKind = "test" | "lint" | "build" | "setup" | "server";
+import type * as Wire from "../ipc/generated";
+export type TaskKind = Wire.TaskKind;
 export type Commands = Partial<Record<TaskKind, string>>;
-export type TaskStatus = "running" | "stopping" | "passed" | "failed" | "cancelled";
+export type TaskStatus = Wire.Status;
 export type Scope = { projectId: string; threadId?: string };
-export type TerminalTab = { id: string; shell: string; cwd: string; exitCode: number | null; stale: boolean };
+export type TerminalTab = Wire.TerminalInfo;
 
 // A remembered selection and the fallback after closing a tab both need to
 // exclude terminals bound to a different checkout of the same conversation.
@@ -11,29 +12,9 @@ export function activeTerminal(tabs: TerminalTab[], selectedId?: string) {
   return current.find((tab) => tab.id === selectedId) ?? current.at(-1);
 }
 
-export interface WorkbenchTask {
-  taskId: string;
-  kind: TaskKind;
-  command: string;
-  cwd: string;
-  status: TaskStatus;
-  exitCode: number | null;
-  startedAt: number;
-  finishedAt: number | null;
-  logCursor: number;
-  ports: number[];
-  revision: string | null;
-  stale: boolean;
-  checkName?: string;
-  landing?: LandingSelection;
-}
+export type WorkbenchTask = Wire.WorkbenchTask;
 
-export interface TaskLog {
-  taskId: string;
-  start: number;
-  cursor: number;
-  log: string;
-}
+export type TaskLog = Wire.TaskLog;
 
 // A missing request is distinct from null, which explicitly requests the
 // retained scrollback. The final status and final bytes may arrive together.
@@ -168,9 +149,7 @@ export function checkLabel(task: WorkbenchTask, tree: string | null, zh: boolean
 
 export type NamedTest = { name: string; command: string };
 export type ProjectCheck = { kind: "test" | "lint" | "build"; name?: string; command: string };
-export type LandingSelection = {
-  targetBranch: string; revision: string; fileCount: number; selectedIndices: number[];
-};
+export type LandingSelection = Wire.LandingCheck;
 
 export function validCommand(command: unknown): command is string {
   return typeof command === "string" && !!command.trim() && !/[\r\n\0]/.test(command)

@@ -1,4 +1,4 @@
-import type { AttachmentRef } from "./types";
+import type { AttachmentRef } from "./types.ts";
 
 export const MAX_ATTACHMENTS = 8;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;

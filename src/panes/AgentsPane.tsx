@@ -997,7 +997,7 @@ function AgentDirectory() {
                                     )}
                                   </div>
                                   <div className="agents-model-efforts">
-                                    {modelEfforts === undefined
+                                    {modelEfforts == null
                                       ? selectedEfforts
                                           .map((ef) => formatEffortLabel(ef, t))
                                           .join(" · ")

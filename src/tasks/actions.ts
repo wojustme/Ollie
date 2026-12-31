@@ -1,6 +1,6 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from '../ipc/transport.ts';
 import { isTauriRuntime } from "../ipc/commands.ts";
-import type { OllieState, storeActions } from "../ipc/store";
+import type { OllieState, storeActions } from "../ipc/store.ts";
 import { previewTasks, stopTask } from "../workbench/tasks.ts";
 import { closeTerminal, previewTerminals } from "../workbench/terminals.ts";
 import { isCurrent, taskDestination, type Overview, type TaskRow } from "./model.ts";
@@ -35,7 +35,7 @@ export async function perform(row: TaskRow, state: OllieState, actions: Actions)
   } else if (row.type === "queue") {
     actions.pauseMessageQueue(row.threadKey);
   } else if (row.taskId) {
-    const stopped = await invoke<boolean>("stop_scheduled_task", { threadId: row.threadKey, taskId: row.taskId });
+    const stopped = await invoke("stop_scheduled_task", { threadId: row.threadKey, taskId: row.taskId });
     if (!stopped) return false;
     actions.pauseMessageQueue(row.threadKey);
   } else if (!isTauriRuntime()) {

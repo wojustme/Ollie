@@ -1,4 +1,4 @@
-import type { ThreadRecord, UpdateThreadInput } from "./types";
+import type { ThreadRecord, UpdateThreadInput } from "./types.ts";
 
 // Only the latest selection matters while a previous write is still in flight.
 // Do not spread model settings across an agent boundary.
