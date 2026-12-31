@@ -86,6 +86,8 @@ async fn supervised_exact_preview_and_single_use_approval_then_undo_preserves_hi
     fs::write(&file, "initial\n").unwrap();
     for args in [
         vec!["init", "-b", "main"],
+        // The fixture uses LF bytes, regardless of the host's Git defaults.
+        vec!["config", "core.autocrlf", "false"],
         vec!["add", "demo.txt"],
         vec![
             "-c",
