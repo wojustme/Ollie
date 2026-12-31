@@ -28,9 +28,11 @@ import { formatTokenMetric, formatTurnTimestamp, useI18n } from "../../i18n";
 import * as cmd from "../../ipc/commands";
 import { extractScreenshotPath, getScreenshotFileName } from "../../ipc/computer";
 import { pushToast, storeActions, useStoreSelector } from "../../ipc/store";
-import type { ThreadTrajectoryResponse, TurnRecord } from "../../ipc/types";
+import type { ThreadTrajectoryPage, TurnRecord } from "../../ipc/types";
+import { mergeTrajectoryPage, TRAJECTORY_PAGE_SIZE, turnsInTrajectoryPage } from "./paging";
 import type { MarkdownFileClick } from "../../components/MarkdownView";
 import { extractFileRefFromSummary } from "../../utils/filePaths";
+import { copyPromisedText } from "../../utils/clipboard";
 import {
   buildTrajectoryViewModel,
   exportTrajectoryJson,
@@ -589,11 +591,22 @@ export const TrajectoryView: React.FC<TrajectoryViewProps> = ({
     (s) => s.trajectoryVersionByThread[threadId] ?? 0
   );
 
-  const [persisted, setPersisted] = useState<ThreadTrajectoryResponse | null>(null);
+  const [persisted, setPersisted] = useState<ThreadTrajectoryPage | null>(null);
+  const [reload, setReload] = useState(0);
+  const [exporting, setExporting] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [onlyErrors, setOnlyErrors] = useState(false);
+  const [serverQuery, setServerQuery] = useState("");
+  useEffect(() => {
+    const timer = window.setTimeout(() => setServerQuery(searchQuery.trim()), 200);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+  const viewKey = JSON.stringify([threadId, serverQuery, onlyErrors]);
+  const [navigation, setNavigation] = useState<{ key: string; cursors: (number | null)[] }>({ key: viewKey, cursors: [null] });
+  const cursors = navigation.key === viewKey ? navigation.cursors : [null];
+  const beforeSeq = cursors.at(-1) ?? null;
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [activeRowId, setActiveRowId] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
@@ -604,7 +617,8 @@ export const TrajectoryView: React.FC<TrajectoryViewProps> = ({
   const exportWrapRef = useRef<HTMLDivElement>(null);
   const pendingJumpRowIdRef = useRef<string | null>(null);
 
-  // Fetch canonical SQLite trajectory on thread change or turn completion
+  // Only the visible page crosses IPC. Completed objects retain identity so
+  // streaming updates reuse their derived rows and search strings.
   useEffect(() => {
     let live = true;
     setLoadError(null);
@@ -613,11 +627,17 @@ export const TrajectoryView: React.FC<TrajectoryViewProps> = ({
       setExpandedIds(new Set());
       setActiveRowId(null);
     }
+    setLoading(true);
     void cmd
-      .getThreadTrajectory(threadId)
+      .getThreadTrajectoryPage(threadId, beforeSeq, TRAJECTORY_PAGE_SIZE, serverQuery, onlyErrors)
       .then((res) => {
         if (!live) return;
-        setPersisted(res);
+        if (beforeSeq !== null && persisted?.threadId === threadId && persisted.historyEpoch !== res.historyEpoch) {
+          setNavigation({ key: viewKey, cursors: [null] });
+          setPersisted(null);
+          return;
+        }
+        setPersisted((previous) => mergeTrajectoryPage(previous, res));
         setLoading(false);
       })
       .catch((err) => {
@@ -628,7 +648,12 @@ export const TrajectoryView: React.FC<TrajectoryViewProps> = ({
     return () => {
       live = false;
     };
-  }, [threadId, trajectoryVersion]);
+  }, [threadId, trajectoryVersion, beforeSeq, reload, serverQuery, onlyErrors]);
+
+  useEffect(() => {
+    setExpandedIds(new Set());
+    setActiveRowId(null);
+  }, [threadId, beforeSeq]);
 
   // Collapse expanded DOM details on sustained window blur to match Ollie's memory policy
   useEffect(() => {
@@ -681,10 +706,10 @@ export const TrajectoryView: React.FC<TrajectoryViewProps> = ({
     () =>
       buildTrajectoryViewModel(
         persisted?.threadId === threadId ? persisted : null,
-        turns,
+        turnsInTrajectoryPage(persisted?.threadId === threadId ? persisted : null, turns, beforeSeq === null, !!serverQuery || onlyErrors),
         liveTrajectoryByTurn
       ),
-    [persisted, threadId, turns, liveTrajectoryByTurn]
+    [persisted, threadId, turns, liveTrajectoryByTurn, beforeSeq, serverQuery, onlyErrors]
   );
 
   const liveNowMs = useLiveNow(vm.runningStartedAt !== null);
@@ -777,34 +802,43 @@ export const TrajectoryView: React.FC<TrajectoryViewProps> = ({
     });
   }, []);
 
-  const handleExport = (mode: "copy-md" | "download-md" | "download-json") => {
+  const handleExport = async (mode: "copy-md" | "download-md" | "download-json") => {
     setExportOpen(false);
-    const slug =
-      threadTitle
-        .toLowerCase()
-        .replace(/[^a-z0-9\u4e00-\u9fa5]+/gi, "-")
-        .replace(/^-|-$/g, "")
-        .slice(0, 40) || "trajectory";
-    if (mode === "copy-md") {
-      const md = exportTrajectoryMarkdown(vm, threadTitle, locale);
-      void navigator.clipboard?.writeText(md).then(() => {
-        pushToast(
-          zh ? "已复制脱敏 Markdown 轨迹" : "Sanitized Markdown trajectory copied",
-          "info"
+    setExporting(true);
+    try {
+      // Full history is deliberately loaded only for an explicit export, never
+      // for page navigation, filtering, streaming or a turn-completed event.
+      const result = cmd.getThreadTrajectory(threadId)
+        .then((full) => buildTrajectoryViewModel(full, turns, liveTrajectoryByTurn));
+      if (mode === "copy-md") {
+        await copyPromisedText(result.then((vm) => exportTrajectoryMarkdown(vm, threadTitle, locale)));
+        pushToast(zh ? "已复制完整脱敏轨迹" : "Full sanitized trajectory copied", "info");
+        return;
+      }
+      const exported = await result;
+      const slug =
+        threadTitle
+          .toLowerCase()
+          .replace(/[^a-z0-9\u4e00-\u9fa5]+/gi, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 40) || "trajectory";
+      if (mode === "download-md") {
+        downloadBlob(
+          `${slug}-trajectory.md`,
+          exportTrajectoryMarkdown(exported, threadTitle, locale),
+          "text/markdown;charset=utf-8"
         );
-      });
-    } else if (mode === "download-md") {
-      downloadBlob(
-        `${slug}-trajectory.md`,
-        exportTrajectoryMarkdown(vm, threadTitle, locale),
-        "text/markdown;charset=utf-8"
-      );
-    } else {
-      downloadBlob(
-        `${slug}-trajectory.json`,
-        exportTrajectoryJson(vm, threadTitle),
-        "application/json;charset=utf-8"
-      );
+      } else {
+        downloadBlob(
+          `${slug}-trajectory.json`,
+          exportTrajectoryJson(exported, threadTitle),
+          "application/json;charset=utf-8"
+        );
+      }
+    } catch (error) {
+      pushToast(String(error), "error");
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -835,18 +869,7 @@ export const TrajectoryView: React.FC<TrajectoryViewProps> = ({
           type="button"
           className="btn btn-sm"
           onClick={() => {
-            setLoading(true);
-            setLoadError(null);
-            void cmd
-              .getThreadTrajectory(threadId)
-              .then((res) => {
-                setPersisted(res);
-                setLoading(false);
-              })
-              .catch((err) => {
-                setLoadError(err instanceof Error ? err.message : String(err));
-                setLoading(false);
-              });
+            setReload((value) => value + 1);
           }}
         >
           {t("retryLoad")}
@@ -857,6 +880,24 @@ export const TrajectoryView: React.FC<TrajectoryViewProps> = ({
 
   return (
     <div className="traj-root">
+      <div className="traj-toolbar" aria-label={zh ? "轨迹分页" : "Trajectory pages"}>
+        <button className="btn btn-sm" disabled={loading || !persisted?.hasMore}
+          onClick={() => {
+            const first = persisted?.turns[0]?.seq;
+            if (first !== undefined) setNavigation({ key: viewKey, cursors: [...cursors, first] });
+          }}>{zh ? "更早" : "Older"}</button>
+        <span className="mono">
+          {persisted?.threadId === threadId
+            ? `#${persisted.turns[0]?.seq ?? 0}–#${persisted.turns.at(-1)?.seq ?? 0}` : "…"}
+          {" · "}{zh ? "全会话搜索 · 每页最多 40 轮 · 导出包含全部轨迹" : "Search all turns · Up to 40 turns per page · Export includes full history"}
+        </span>
+        <button className="btn btn-sm" disabled={loading || cursors.length <= 1}
+          onClick={() => setNavigation({ key: viewKey, cursors: cursors.slice(0, -1) })}>{zh ? "较新" : "Newer"}</button>
+        <button className="btn btn-sm" disabled={loading || beforeSeq === null}
+          onClick={() => setNavigation({ key: viewKey, cursors: [null] })}>{zh ? "最新" : "Latest"}</button>
+        {exporting && <span role="status">{zh ? "正在导出完整轨迹…" : "Exporting full trajectory…"}</span>}
+        {loadError && <button className="btn btn-sm" onClick={() => setReload((value) => value + 1)}>{t("retryLoad")}</button>}
+      </div>
       {/* Sticky Metrics, Filter, Search & Export Header */}
       <div className="traj-toolbar">
         <div className="traj-metrics">
@@ -900,6 +941,7 @@ export const TrajectoryView: React.FC<TrajectoryViewProps> = ({
             <Search size={13} className="traj-search-icon" />
             <input
               ref={searchInputRef}
+              maxLength={128}
               type="text"
               className="traj-search-input"
               value={searchQuery}
@@ -929,6 +971,7 @@ export const TrajectoryView: React.FC<TrajectoryViewProps> = ({
             <button
               type="button"
               className="btn btn-sm traj-export-btn"
+              disabled={exporting}
               aria-haspopup="menu"
               aria-expanded={exportOpen}
               onClick={() => setExportOpen((v) => !v)}

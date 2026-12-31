@@ -46,6 +46,7 @@ import type {
   ThreadComputerScope,
   ThreadRecord,
   ThreadTrajectoryResponse,
+  ThreadTrajectoryPage,
   ThreadUsage,
   TurnRecord,
   UpdateProjectInput,
@@ -218,6 +219,13 @@ export async function listTurnsPage(
 export async function getThreadTrajectory(threadId: string): Promise<ThreadTrajectoryResponse> {
   if (!isTauriRuntime()) return withPreview((api) => api.getThreadTrajectory(threadId));
   return invoke<ThreadTrajectoryResponse>("get_thread_trajectory", { threadId });
+}
+
+export async function getThreadTrajectoryPage(
+  threadId: string, beforeSeq: number | null = null, limit = 40, query = "", onlyErrors = false,
+): Promise<ThreadTrajectoryPage> {
+  if (!isTauriRuntime()) return withPreview((api) => api.getThreadTrajectoryPage(threadId, beforeSeq, limit, query, onlyErrors));
+  return invoke("get_thread_trajectory_page", { threadId, beforeSeq, limit, query, onlyErrors });
 }
 
 export async function threadUsage(threadId: string): Promise<ThreadUsage> {

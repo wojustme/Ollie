@@ -77,6 +77,17 @@ export interface TrajectoryViewModel {
   runningStartedAt: string | null;
 }
 
+const metricKeys = [
+  "activeDurationMs", "turnCount", "callCount", "subCallCount", "modelSteps",
+  "errorCount", "totalInputTokens", "totalOutputTokens", "totalCacheReadTokens",
+] as const;
+// Canonical pages are immutable. Weak keys let an evicted page release both
+// its source text and its derived search/display strings without a global LRU.
+const completedProjections = new WeakMap<TrajectoryTurn, {
+  rows: TrajectoryRow[]; summary: ThreadTrajectorySummary;
+}>();
+const pageSummaries = new WeakMap<ThreadTrajectoryResponse, ThreadTrajectorySummary>();
+
 function parseDurationMs(start: string, end?: string | null): number | null {
   if (!start || !end) return null;
   const s = Date.parse(start);
@@ -314,14 +325,26 @@ export function buildTrajectoryViewModel(
     }
   }
 
+  const idsBySeq = new Map([...turnsById.values()].map((turn) => [turn.seq, turn.turnId]));
   let runningStartedAt: string | null = null;
   for (const live of liveTurns) {
+    const previousId = idsBySeq.get(live.seq);
+    if (previousId && previousId !== live.turnId) {
+      // A history edit replaces a suffix, not just an ID. Never display the
+      // superseded turn alongside its replacement while the page refreshes.
+      for (const [id, turn] of turnsById) if (turn.seq >= live.seq) {
+        turnsById.delete(id);
+        idsBySeq.delete(turn.seq);
+      }
+    }
+    idsBySeq.set(live.seq, live.turnId);
     const isRunning = live.status === "running" || live.status === "pending";
     if (isRunning) {
       runningStartedAt = live.startedAt;
       turnsById.set(live.turnId, synthesizeLiveTurn(live, liveStepsByTurn[live.turnId]));
-    } else if (!turnsById.has(live.turnId)) {
-      turnsById.set(live.turnId, synthesizeLiveTurn(live, undefined));
+    } else if (!turnsById.has(live.turnId) ||
+        ["running", "pending"].includes(turnsById.get(live.turnId)!.status)) {
+      turnsById.set(live.turnId, synthesizeLiveTurn(live, liveStepsByTurn[live.turnId]));
     }
   }
 
@@ -341,6 +364,14 @@ export function buildTrajectoryViewModel(
   };
 
   for (const turn of turns) {
+    const cached = completedProjections.get(turn);
+    if (cached) {
+      for (const key of metricKeys) summary[key] += cached.summary[key];
+      for (const row of cached.rows) rows.push(row);
+      continue;
+    }
+    const before = { ...summary };
+    const rowStart = rows.length;
     const turnDur = parseDurationMs(turn.startedAt, turn.completedAt);
     if (turnDur !== null) summary.activeDurationMs += turnDur;
     if (turn.status === "failed") summary.errorCount += 1;
@@ -649,8 +680,25 @@ export function buildTrajectoryViewModel(
         searchHaystack: `error failed 异常 失败 ${errMsg}`.toLowerCase(),
       });
     }
+    if (!turnIsRunning) {
+      const contribution = { ...summary };
+      for (const key of metricKeys) contribution[key] -= before[key];
+      completedProjections.set(turn, { rows: rows.slice(rowStart), summary: contribution });
+    }
   }
 
+  // A page carries full-thread metrics. Adjust only the visible in-flight
+  // contribution instead of replacing the header totals with page totals.
+  if (persisted && "historyEpoch" in persisted) {
+    let baseline = pageSummaries.get(persisted);
+    if (!baseline) {
+      baseline = buildTrajectoryViewModel({
+        threadId: persisted.threadId, turns: persisted.turns, summary: persisted.summary,
+      }, [], {}).summary;
+      pageSummaries.set(persisted, baseline);
+    }
+    for (const key of metricKeys) summary[key] += persisted.summary[key] - baseline[key];
+  }
   return { summary, turns, rows, runningStartedAt };
 }
 

@@ -170,6 +170,16 @@ pub struct ThreadTrajectoryResponse {
     pub turns: Vec<TrajectoryTurn>,
 }
 
+/// Bounded detail page plus full-thread counters, read from one WAL snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadTrajectoryPage {
+    #[serde(flatten)]
+    pub trajectory: ThreadTrajectoryResponse,
+    pub has_more: bool,
+    pub history_epoch: i64,
+}
+
 /// Truncate UTF-8 text cleanly to at most `max_bytes`, appending an ellipsis marker.
 pub fn bound_trajectory_text(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {

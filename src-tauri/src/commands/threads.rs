@@ -133,6 +133,22 @@ pub async fn list_turns_page(
 }
 
 #[tauri::command]
+pub async fn get_thread_trajectory_page(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    before_seq: Option<i64>,
+    limit: Option<usize>,
+    query: Option<String>,
+    only_errors: Option<bool>,
+) -> Result<ollie_core::ThreadTrajectoryPage, String> {
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.get_thread_trajectory_page(
+        &thread_id, before_seq, limit.unwrap_or(40), query.as_deref().unwrap_or(""), only_errors.unwrap_or(false),
+    ))
+        .await.map_err(|e| e.to_string())?.map_err(err_to_string)
+}
+
+#[tauri::command]
 pub async fn get_thread_trajectory(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,

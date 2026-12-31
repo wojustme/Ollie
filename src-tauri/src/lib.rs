@@ -267,6 +267,7 @@ pub fn run() {
             commands::threads::retry_turn_save,
             commands::threads::list_turns_page,
             commands::threads::get_thread_trajectory,
+            commands::threads::get_thread_trajectory_page,
             commands::threads::thread_usage,
             commands::threads::list_snapshot_seqs,
             commands::threads::list_pending_messages,

@@ -2060,6 +2060,23 @@ export const previewBackend = {
     return clone(turns.slice(Math.max(0, end - limit), end));
   },
 
+  async getThreadTrajectoryPage(threadId: string, beforeSeq: number | null, limit = 40, query = "", onlyErrors = false): Promise<import("./types").ThreadTrajectoryPage> {
+    const all = await previewBackend.getThreadTrajectory(threadId);
+    const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const eligible = all.turns.filter((turn) => {
+      if (beforeSeq !== null && turn.seq >= beforeSeq) return false;
+      if (onlyErrors && turn.status !== "failed" && !turn.toolCalls.some((call) => call.status === "failed" || call.status === "denied")) return false;
+      const text = (JSON.stringify(turn) + " user 用户 assistant 助手 model 模型 tool 工具 context 上下文 system 系统").toLowerCase();
+      return terms.every((term) => text.includes(term));
+    });
+    return {
+      ...all,
+      turns: eligible.slice(-Math.max(1, Math.min(100, limit))),
+      hasMore: eligible.length > Math.max(1, Math.min(100, limit)),
+      historyEpoch: db.threads.find((thread) => thread.threadId === threadId)?.historyEpoch ?? 0,
+    };
+  },
+
   async getThreadTrajectory(threadId: string): Promise<import("./types").ThreadTrajectoryResponse> {
     const turns = db.turnsByThread[threadId] ?? [];
     const thread = db.threads.find((t) => t.threadId === threadId);

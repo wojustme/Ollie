@@ -145,6 +145,7 @@ An absent or null `ssh.proxy` disables forwarding. `{ "port": null }` uses the b
 - `list_turns(threadId: string) -> TurnRecord[]` (compatibility)
 - `list_turns_page(threadId: string, beforeSeq?: number | null, limit?: number) -> TurnRecord[]`
 - `get_thread_trajectory(threadId: string) -> ThreadTrajectoryResponse` (dedicated read-only WAL projection returning aggregated metrics and chronological `TrajectoryStep[]` per turn; regular `list_turns_page` skips `turns.trajectory_json` for zero Chat/Arena overhead, and legacy turns synthesize fallback steps automatically)
+- `get_thread_trajectory_page(threadId: string, beforeSeq?: number | null, limit?: number, query?: string, onlyErrors?: boolean) -> ThreadTrajectoryPage` (40 turns by default, clamped to 1–100; exclusive sequence cursor, `hasMore`, `historyEpoch`, and full-thread `summary` from one WAL snapshot)
 - `retry_turn_save(threadId: string, turnId: string) -> void` (retries only the retained storage transaction; never invokes an agent)
 - `thread_usage(threadId: string) -> ThreadUsage`
 - `list_pending_messages(threadId?: string) -> QueueEntry[]`
@@ -177,6 +178,8 @@ For a queued send, `requestId` selects the stored head. The engine rechecks its 
 `send_message` can wait in a cancellable queue. A cancelled queued request rejects without creating a turn. After `turn_started`, `cancel_turn` signals the runner and `turn_finished` supplies the final state. Codex and ACP steering only succeeds after a remote acknowledgement.
 
 Normal turns and reviews atomically commit their initial turn/thread state. Finalization atomically commits the result, trajectory, thread state, usage and optional session binding. `turn_finished` is emitted only after that commit succeeds. On failure, `turn_save_failed { failure: { turn, error } }` retains the visible result, pauses the outbox and blocks further execution/history mutations for that thread. Save-only retry is idempotent and does not resume the paused queue. A WebView reload restores the unsaved result from bootstrap; a process crash cannot recover an in-memory result that was never saved.
+
+The trajectory viewer reads one page, searches/filter candidates across the conversation before pagination, and filters individual rows within the returned page. Full-history retrieval is reserved for explicit export. `historyEpoch` changes invalidate page navigation after a history edit. The page header uses materialized full-thread metrics; completed row projections are reused while the active turn streams.
 
 For a running Ollie turn, pass the exact `turnId` to `steer_turn` and omit `requestId`. The desktop keeps queued messages separate. Steering accepts plain text with the current message's permissions. A trimmed instruction can contain up to 4,096 UTF-8 bytes, with up to 16 instructions pending and 16,384 bytes total per turn. Plan edits use the same command. Display the model's `plan_updated` list once it arrives. A successful acknowledgement confirms local acceptance and persistence, without guaranteeing model compliance.
 

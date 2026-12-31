@@ -324,6 +324,11 @@ export interface ThreadTrajectoryResponse {
   turns: TrajectoryTurn[];
 }
 
+export interface ThreadTrajectoryPage extends ThreadTrajectoryResponse {
+  hasMore: boolean;
+  historyEpoch: number;
+}
+
 export type PlanItemStatus = "pending" | "in_progress" | "completed";
 
 export interface PlanItem {

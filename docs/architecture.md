@@ -8,7 +8,7 @@ Ollie targets macOS 13.5+ (Intel and Apple Silicon) and Windows 11 x64. The Taur
 React UI → Tauri commands → HostBridge / ollie-engine
    ↑                               ├─ ollie-core       Domain, context and settings
    └──── ollie://event ────────────┤
-                                   ├─ ollie-storage    SQLite (v7) and attachments
+                                   ├─ ollie-storage    SQLite (v15) and attachments
                                    ├─ ollie-remote     SSH protocol and Linux helper
                                    ├─ ollie-workspace  Git, snapshots and diffs
                                    ├─ ollie-mcp        Stdio MCP framework & tool suites
@@ -25,7 +25,7 @@ Ollie's backend is organized into eight workspace crates plus the `src-tauri` de
 | Crate | Responsibility |
 | --- | --- |
 | `crates/ollie-core` | Canonical domain types & IPC DTOs (including MCP/Browser-Use settings and project-less chats), `OllieError`, unified 4-tier execution modes (`Plan < Supervised < AcceptEdits < Auto`) with project ceiling clamping, dual-mode context compiler (`NativeResume` vs `ReplayFolded`), BYOS account selection/cooldown helpers, and cross-platform `OlliePaths`. |
-| `crates/ollie-storage` | Thread-safe `OllieStore` wrapping `parking_lot::Mutex<rusqlite::Connection>` (`rusqlite` with `bundled` + `modern_sqlite`), idempotent schema migrations (v1–v11), WAL pragmas, FTS5 `search_index` with safe query sanitization and LIKE fallback, and SHA-256 content-addressed attachment blob staging. |
+| `crates/ollie-storage` | Thread-safe `OllieStore` wrapping `parking_lot::Mutex<rusqlite::Connection>` (`rusqlite` with `bundled` + `modern_sqlite`), idempotent schema migrations (v1–v15), WAL pragmas, FTS5 `search_index` with safe query sanitization and LIKE fallback, and SHA-256 content-addressed attachment blob staging. |
 | `crates/ollie-remote` | Versioned SSH frames and the on-demand Linux helper for the four built-in CLIs, approvals, attachments and isolated Git operations. |
 | `crates/ollie-workspace` | Async Git runner (`tokio::process::Command`), `WorktreeEngine` for per-thread isolation and GC, and hidden-ref snapshots, diffs, revert and land operations. |
 | `crates/ollie-mcp` | Transport-agnostic MCP tool & suite traits (`McpTool`, `McpToolSuite`, `ToolRegistry`), fail-closed Plan-mode enforcement, newline-delimited JSON-RPC 2.0 stdio server (`2024-11-05` / `2025-03-26`), the 17-tool `BrowserToolSuite`, and the `ollie-mcp` CLI entrypoint. |
@@ -104,7 +104,7 @@ The first text delta is immediate. On losing window focus the engine batches tex
 
 Full-text search stores each conversation title once and each turn's prompt, steering notes and answer together. SQLite triggers keep `search_documents` and its external-content FTS5 table `search_index` in sync within the source transaction. A stable integer key addresses each FTS row. Renaming a thread changes only its title document. Cascading deletes remove the affected documents when history is truncated. The FTS query and the escaped substring fallback both apply scope filters before limiting results.
 
-Schema migrations run idempotently through **v11**.
+Schema migrations run idempotently through **v15**.
 
 - **v5 (`nullable_thread_project_id`)** rebuilds `threads` with a nullable `project_id` and validates foreign keys so standalone Direct Chats can coexist with project threads.
 - **v6 (`session_binding_override_flags`)** adds `has_model_override`, `has_effort_override`, and `has_speed_override` columns to `session_bindings` to preserve explicit overrides when recording the effective model, effort and speed for a turn.
@@ -113,6 +113,8 @@ Schema migrations run idempotently through **v11**.
 - **v9 (`unfinished_turns`)** indexes running and pending turns for startup recovery. Archiving changes visibility only. Startup closes stale local turns and gates in a transaction, preserving unconfirmed SSH dispatches for reconciliation.
 - **v10 (`search_documents`)** rebuilds the search index once from the original conversations and installs the synchronization triggers. Quit older clients before migration. Their search commands expect the earlier FTS table layout.
 - **v11 (`pending_messages`)** stores ordered, per-thread messages and their delivery context. A failed first submission can also be stored against a project draft or the standalone draft. The retry moves it into the new conversation in the thread creation transaction. Delivery receipts survive history truncation and are deleted with the conversation.
+- **v14 (`turn_trajectory`)** stores chronological execution steps alongside each turn.
+- **v15 (`trajectory_metrics`)** materializes small per-turn counters with transactional triggers, including migration backfill, fork and cascading history deletion. Paginated trajectory reads aggregate these counters without loading historical text. Only explicit exports load the full trajectory.
 
 ### Turn durability and shutdown
 
@@ -293,7 +295,7 @@ Ollie/
 │   ├── ollie-engine/               # Scheduler, turn lifecycle, MCP resolution, sessions & host bridge
 │   ├── ollie-core/                 # Domain types, context engine, BYOS, paths
 │   ├── ollie-remote/               # SSH transport protocol + remote helper
-│   ├── ollie-storage/              # Bundled SQLite WAL (v11) + FTS5 + blob store
+│   ├── ollie-storage/              # Bundled SQLite WAL (v15) + FTS5 + blob store
 │   ├── ollie-workspace/            # Cross-platform Git worktrees & hidden-ref snapshots
 │   ├── ollie-mcp/                  # Pure-Rust stdio MCP framework & BrowserToolSuite
 │   ├── ollie-browser/              # Pure-Rust CDP Browser-Use engine

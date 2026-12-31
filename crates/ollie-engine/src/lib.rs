@@ -612,6 +612,12 @@ impl OllieEngine {
         self.store.get_thread_trajectory(thread_id)
     }
 
+    pub fn get_thread_trajectory_page(
+        &self, thread_id: &str, before_seq: Option<i64>, limit: usize, query: &str, only_errors: bool,
+    ) -> OllieResult<ollie_core::ThreadTrajectoryPage> {
+        self.store.get_thread_trajectory_page_filtered(thread_id, before_seq, limit, query, only_errors)
+    }
+
     pub(crate) fn push_live_trajectory_step(&self, turn_id: &str, step: ollie_core::TrajectoryStep) {
         let sender = self.live_trajectory_senders.lock().get(turn_id).cloned();
         if let Some(tx) = sender {

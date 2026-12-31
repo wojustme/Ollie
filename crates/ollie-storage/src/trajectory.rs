@@ -6,7 +6,7 @@
 use super::*;
 use ollie_core::{
     summarize_trajectory, synthesize_fallback_steps, LegacyTurnSource, PrevTurnSnapshot,
-    ThreadTrajectoryResponse, TrajectoryStep, TrajectoryTurn,
+    ThreadTrajectoryResponse, ThreadTrajectoryPage, ThreadTrajectorySummary, TrajectoryStep, TrajectoryTurn,
 };
 
 impl OllieStore {
@@ -16,11 +16,16 @@ impl OllieStore {
         turn_id: &str,
         steps: &[TrajectoryStep],
     ) -> OllieResult<()> {
+        Self::save_turn_trajectory_tx(&self.conn.lock(), turn_id, steps)
+    }
+
+    pub(super) fn save_turn_trajectory_tx(
+        conn: &Connection,
+        turn_id: &str,
+        steps: &[TrajectoryStep],
+    ) -> OllieResult<()> {
         let json = serde_json::to_string(steps)?;
-        let affected = self
-            .conn
-            .lock()
-            .execute(
+        let affected = conn.execute(
                 "UPDATE turns SET trajectory_json = ?2 WHERE turn_id = ?1",
                 params![turn_id, json],
             )
@@ -36,6 +41,54 @@ impl OllieStore {
     /// fallback steps from their stored columns and adjacent turn metadata.
     pub fn get_thread_trajectory(&self, thread_id: &str) -> OllieResult<ThreadTrajectoryResponse> {
         let conn = self.read_conn();
+        Self::read_trajectory(&conn, thread_id, None, i64::MAX, "[]", false)
+    }
+
+    pub fn get_thread_trajectory_page(
+        &self,
+        thread_id: &str,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> OllieResult<ThreadTrajectoryPage> {
+        self.get_thread_trajectory_page_filtered(thread_id, before_seq, limit, "", false)
+    }
+
+    pub fn get_thread_trajectory_page_filtered(
+        &self, thread_id: &str, before_seq: Option<i64>, limit: usize,
+        query: &str, only_errors: bool,
+    ) -> OllieResult<ThreadTrajectoryPage> {
+        if query.len() > 512 {
+            return Err(OllieError::InvalidInput("Trajectory query is too long".into()));
+        }
+        let terms: Vec<_> = query.split_whitespace().take(16).map(str::to_lowercase).collect();
+        let terms = serde_json::to_string(&terms)?;
+        let conn = self.read_conn();
+        let tx = conn.unchecked_transaction().map_err(storage_err)?;
+        let history_epoch = tx.query_row(
+            "SELECT history_epoch FROM threads WHERE thread_id=?1", [thread_id], |row| row.get(0),
+        ).optional().map_err(storage_err)?.ok_or_else(|| OllieError::NotFound(format!("thread {thread_id}")))?;
+        let limit = limit.clamp(1, 100);
+        let mut trajectory = Self::read_trajectory(&tx, thread_id, before_seq, (limit + 1) as i64, &terms, only_errors)?;
+        let has_more = trajectory.turns.len() > limit;
+        if has_more { trajectory.turns.remove(0); }
+        trajectory.summary = tx.query_row(
+            "SELECT COALESCE(SUM(duration_ms),0),COUNT(*),COALESCE(SUM(calls),0),COALESCE(SUM(sub_calls),0),
+                    COALESCE(SUM(model_steps),0),COALESCE(SUM(errors),0),COALESCE(SUM(input_tokens),0),
+                    COALESCE(SUM(output_tokens),0),COALESCE(SUM(cache_tokens),0)
+             FROM trajectory_metrics WHERE thread_id=?1", [thread_id], |row| {
+                Ok(ThreadTrajectorySummary {
+                    active_duration_ms: row.get(0)?, turn_count: row.get(1)?, call_count: row.get(2)?,
+                    sub_call_count: row.get(3)?, model_steps: row.get(4)?, error_count: row.get(5)?,
+                    total_input_tokens: row.get(6)?, total_output_tokens: row.get(7)?, total_cache_read_tokens: row.get(8)?,
+                })
+            },
+        ).map_err(storage_err)?;
+        Ok(ThreadTrajectoryPage { trajectory, has_more, history_epoch })
+    }
+
+    fn read_trajectory(conn: &Connection, thread_id: &str, before_seq: Option<i64>, limit: i64,
+        terms: &str, only_errors: bool)
+        -> OllieResult<ThreadTrajectoryResponse> {
         let project_system_prompt: Option<String> = conn
             .query_row(
                 "SELECT p.system_prompt
@@ -51,19 +104,26 @@ impl OllieStore {
 
         let mut stmt = conn
             .prepare_cached(
-                "SELECT turn_id, seq, agent_id, model_id, reasoning_effort, execution_mode,
+                "SELECT * FROM (SELECT turn_id, seq, agent_id, model_id, reasoning_effort, execution_mode,
                         prompt, attachments_json, steering_notes_json, assistant_text,
                         reasoning_text, tool_calls_json, status, error_message,
                         pre_snapshot_ref, post_snapshot_ref, usage_json, context_mode,
                         started_at, completed_at, review_of_seq, handoff_from_agent_id,
                         trajectory_json
                  FROM turns
-                 WHERE thread_id = ?1
-                 ORDER BY seq ASC",
+                 WHERE thread_id = ?1 AND seq < ?2
+                   AND (NOT ?5 OR EXISTS(SELECT 1 FROM trajectory_metrics m WHERE m.turn_id=turns.turn_id AND m.errors>0))
+                   AND NOT EXISTS(SELECT 1 FROM json_each(?4) term WHERE instr(lower(
+                       prompt || ' ' || assistant_text || ' ' || reasoning_text || ' ' ||
+                       attachments_json || ' ' || steering_notes_json || ' ' ||
+                       tool_calls_json || ' ' || trajectory_json || ' ' || COALESCE(error_message,'') ||
+                       ' ' || agent_id || ' ' || COALESCE(model_id,'') || ' ' || execution_mode ||
+                       ' user 用户 assistant 助手 model 模型 tool 工具 context 上下文 system 系统'), term.value)=0)
+                 ORDER BY seq DESC LIMIT ?3) ORDER BY seq ASC",
             )
             .map_err(storage_err)?;
 
-        let mut rows = stmt.query([thread_id]).map_err(storage_err)?;
+        let mut rows = stmt.query(params![thread_id, before_seq.unwrap_or(i64::MAX), limit, terms, only_errors]).map_err(storage_err)?;
         let mut turns = Vec::new();
         let mut prev_snapshot: Option<PrevTurnSnapshot> = None;
 
@@ -118,6 +178,20 @@ impl OllieStore {
                     "turns.trajectory_json",
                 )
             };
+
+            if turns.is_empty() {
+                // The predecessor can be outside this page; reviews never
+                // replace the writer whose handoff metadata is being shown.
+                prev_snapshot = conn.query_row(
+                    "SELECT agent_id,model_id,execution_mode FROM turns
+                     WHERE thread_id=?1 AND seq<?2 AND review_of_seq IS NULL ORDER BY seq DESC LIMIT 1",
+                    params![thread_id, seq], |row| {
+                        let mode: String = row.get(2)?;
+                        Ok(PrevTurnSnapshot { agent_id: row.get(0)?, model_id: row.get(1)?,
+                            execution_mode: AgentExecutionMode::parse_flexible(&mode) })
+                    },
+                ).optional().map_err(storage_err)?;
+            }
 
             let steps = if !persisted_steps.is_empty() {
                 persisted_steps
@@ -343,11 +417,84 @@ mod tests {
             }
         ));
         assert_eq!(resp.turns[1].steps, explicit_steps);
+        let page = store.get_thread_trajectory_page(&thread.thread_id, None, 1).unwrap();
+        assert_eq!(page.trajectory.summary, resp.summary);
+        assert!(page.has_more);
+        assert_eq!(page.trajectory.turns[0].turn_id, t2.turn_id);
 
         // Fork preserves trajectory_json cleanly
         let forked = store.fork_thread(&thread.thread_id, Some(2)).unwrap();
         let forked_resp = store.get_thread_trajectory(&forked.thread_id).unwrap();
         assert_eq!(forked_resp.turns.len(), 2);
         assert_eq!(forked_resp.turns[1].steps, explicit_steps);
+        assert_eq!(store.get_thread_trajectory_page(&forked.thread_id, None, 1).unwrap().trajectory.summary, forked_resp.summary);
+    }
+
+    #[test]
+    fn metrics_migration_tolerates_legacy_empty_or_corrupt_json_and_is_idempotent() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let thread = store.create_thread(CreateThreadInput::default()).unwrap();
+        store.create_turn(&make_turn(&thread.thread_id, 1, "fixture", "answer")).unwrap();
+        {
+            let mut db = store.conn.lock();
+            db.execute_batch(
+                "DROP TRIGGER trajectory_metrics_insert;
+                 DROP TRIGGER trajectory_metrics_update;
+                 DROP VIEW trajectory_metrics_source;
+                 DROP TABLE trajectory_metrics;
+                 DELETE FROM schema_migrations WHERE version=15;
+                 UPDATE turns SET trajectory_json='',tool_calls_json='corrupt',usage_json='corrupt';",
+            ).unwrap();
+            crate::schema::run_migrations(&mut db).unwrap();
+            crate::schema::run_migrations(&mut db).unwrap();
+        }
+        let page = store.get_thread_trajectory_page(&thread.thread_id, None, 40).unwrap();
+        assert_eq!(page.trajectory.turns.len(), 1);
+        assert_eq!(page.trajectory.summary.turn_count, 1);
+        assert_eq!(page.trajectory.summary.call_count, 0);
+        assert_eq!(page.trajectory.summary.model_steps, 1);
+    }
+
+    #[test]
+    fn trajectory_pages_bound_history_preserve_boundary_handoffs_and_update_global_metrics() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let thread = store.create_thread(CreateThreadInput::default()).unwrap();
+        for seq in 1..=125 {
+            let mut turn = make_turn(&thread.thread_id, seq, &format!("fixture-{seq:03}"), &"x".repeat(4096));
+            turn.agent_id = if seq < 86 { "codex" } else { "dsh" }.into();
+            turn.steering_notes = vec![format!("follow-up-{seq:03}")];
+            turn.started_at = "2026-12-31T00:00:00.123Z".into();
+            turn.completed_at = Some("2026-12-31T00:00:02.321Z".into());
+            store.create_turn(&turn).unwrap();
+        }
+        let latest = store.get_thread_trajectory_page(&thread.thread_id, None, 40).unwrap();
+        assert_eq!(latest.trajectory.turns.len(), 40);
+        assert_eq!(latest.trajectory.turns[0].seq, 86);
+        assert_eq!(latest.trajectory.summary.turn_count, 125);
+        assert_eq!(latest.trajectory.summary.active_duration_ms, 125 * 2198);
+        assert!(latest.has_more);
+        assert!(latest.trajectory.turns[0].steps.iter().any(|step|
+            matches!(step, TrajectoryStep::Context { event: ContextStepKind::ModelChanged, .. })));
+        assert!(serde_json::to_vec(&latest).unwrap().len() < 512 * 1024);
+        let older = store.get_thread_trajectory_page(&thread.thread_id, Some(86), 40).unwrap();
+        assert_eq!((older.trajectory.turns[0].seq, older.trajectory.turns.last().unwrap().seq), (46, 85));
+        let first = store.get_thread_trajectory_page(&thread.thread_id, Some(46), 1000).unwrap();
+        assert_eq!(first.trajectory.turns.len(), 45);
+        assert!(!first.has_more);
+        assert_eq!(store.get_thread_trajectory_page(&thread.thread_id, None, usize::MAX).unwrap().trajectory.turns.len(), 100);
+        assert_eq!(latest.trajectory.summary, store.get_thread_trajectory(&thread.thread_id).unwrap().summary);
+        let found = store.get_thread_trajectory_page_filtered(&thread.thread_id, None, 40, "fixture-007", false).unwrap();
+        assert_eq!(found.trajectory.turns.len(), 1);
+        assert_eq!(found.trajectory.turns[0].seq, 7);
+        assert!(!found.has_more);
+        assert_eq!(found.trajectory.summary.turn_count, 125);
+        let steered = store.get_thread_trajectory_page_filtered(&thread.thread_id, None, 40, "follow-up-008", false).unwrap();
+        assert_eq!(steered.trajectory.turns[0].seq, 8);
+        assert!(store.get_thread_trajectory_page_filtered(&thread.thread_id, None, 40, "", true).unwrap().trajectory.turns.is_empty());
+        store.delete_turns_after_seq(&thread.thread_id, 10).unwrap();
+        let edited = store.get_thread_trajectory_page(&thread.thread_id, None, 40).unwrap();
+        assert_eq!(edited.trajectory.summary.turn_count, 10);
+        assert!(edited.history_epoch > latest.history_epoch);
+        assert_eq!(edited.trajectory.summary, store.get_thread_trajectory(&thread.thread_id).unwrap().summary);
     }
 }

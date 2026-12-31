@@ -476,6 +476,60 @@ const SCHEMA_V14_SQL: &str = r#"
 ALTER TABLE turns ADD COLUMN trajectory_json TEXT NOT NULL DEFAULT '[]';
 "#;
 
+// Materialize small counters once per changed turn. Opening/refreshing a page
+// must not parse every historical request body or deserialize its tool output.
+const SCHEMA_V15_SQL: &str = r#"
+CREATE TABLE trajectory_metrics (
+    turn_id TEXT PRIMARY KEY NOT NULL REFERENCES turns(turn_id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    duration_ms INTEGER NOT NULL,
+    calls INTEGER NOT NULL,
+    sub_calls INTEGER NOT NULL,
+    model_steps INTEGER NOT NULL,
+    errors INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cache_tokens INTEGER NOT NULL
+);
+CREATE INDEX trajectory_metrics_thread ON trajectory_metrics(thread_id);
+CREATE VIEW trajectory_metrics_source AS
+SELECT turn_id, thread_id,
+    COALESCE(MAX(0, CAST(ROUND((julianday(completed_at)-julianday(started_at))*86400000) AS INTEGER)),0) AS duration_ms,
+    (SELECT count(*) FROM json_each(tool_calls_json) WHERE json_extract(CASE WHEN type='object' THEN value ELSE '{}' END,'$.parentCallId') IS NULL) AS calls,
+    (SELECT count(*) FROM json_each(tool_calls_json) WHERE json_extract(CASE WHEN type='object' THEN value ELSE '{}' END,'$.parentCallId') IS NOT NULL) AS sub_calls,
+    CASE WHEN EXISTS(SELECT 1 FROM json_each(trajectory_json) WHERE json_extract(CASE WHEN type='object' THEN value ELSE '{}' END,'$.kind')='model_call')
+        THEN (SELECT count(*) FROM json_each(trajectory_json) WHERE json_extract(CASE WHEN type='object' THEN value ELSE '{}' END,'$.kind')='model_call')
+        WHEN json_array_length(trajectory_json)>0
+        THEN (SELECT count(*) FROM json_each(trajectory_json) WHERE json_extract(CASE WHEN type='object' THEN value ELSE '{}' END,'$.kind')='assistant')
+        ELSE (length(trim(reasoning_text))>0)+(length(trim(assistant_text))>0) END AS model_steps,
+    (status='failed') +
+        (SELECT count(*) FROM json_each(tool_calls_json) WHERE json_extract(CASE WHEN type='object' THEN value ELSE '{}' END,'$.status') IN ('failed','denied')) +
+        (SELECT count(*) FROM json_each(trajectory_json) WHERE json_extract(CASE WHEN type='object' THEN value ELSE '{}' END,'$.kind')='model_call' AND json_extract(CASE WHEN type='object' THEN value ELSE '{}' END,'$.isError')=1) AS errors,
+    COALESCE(json_extract(CASE WHEN json_valid(usage_json) THEN usage_json ELSE '{}' END,'$.inputTokens'),0) AS input_tokens,
+    COALESCE(json_extract(CASE WHEN json_valid(usage_json) THEN usage_json ELSE '{}' END,'$.outputTokens'),0) AS output_tokens,
+    COALESCE(json_extract(CASE WHEN json_valid(usage_json) THEN usage_json ELSE '{}' END,'$.cacheReadTokens'),0) AS cache_tokens
+FROM (
+    SELECT turn_id,thread_id,started_at,completed_at,status,reasoning_text,assistant_text,usage_json,
+        CASE WHEN json_valid(tool_calls_json) THEN
+            CASE WHEN json_type(tool_calls_json)='array' THEN tool_calls_json ELSE '[]' END
+            ELSE '[]' END AS tool_calls_json,
+        CASE WHEN json_valid(trajectory_json) THEN
+            CASE WHEN json_type(trajectory_json)='array' THEN trajectory_json ELSE '[]' END
+            ELSE '[]' END AS trajectory_json
+    FROM turns
+);
+INSERT INTO trajectory_metrics SELECT * FROM trajectory_metrics_source;
+CREATE TRIGGER trajectory_metrics_insert AFTER INSERT ON turns BEGIN
+    INSERT INTO trajectory_metrics SELECT * FROM trajectory_metrics_source WHERE turn_id=NEW.turn_id;
+END;
+CREATE TRIGGER trajectory_metrics_update AFTER UPDATE OF
+    started_at,completed_at,status,tool_calls_json,trajectory_json,usage_json,reasoning_text,assistant_text ON turns
+BEGIN
+    INSERT OR REPLACE INTO trajectory_metrics
+        SELECT * FROM trajectory_metrics_source WHERE turn_id=NEW.turn_id;
+END;
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -504,6 +558,7 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         (12, "ollie_context", SCHEMA_V12_SQL, false),
         (13, "analytics_and_activity_indexes", SCHEMA_V13_SQL, false),
         (14, "turn_trajectory", SCHEMA_V14_SQL, false),
+        (15, "trajectory_metrics", SCHEMA_V15_SQL, false),
     ];
 
     for &(version, name, sql, disable_foreign_keys) in migrations {
