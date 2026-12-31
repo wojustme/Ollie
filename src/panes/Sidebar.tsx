@@ -28,6 +28,9 @@ import {
   Code2,
   Copy,
   X,
+  ListChecks,
+  Check,
+  Minus,
 } from "lucide-react";
 import { formatRelativeTime, useI18n } from "../i18n";
 import * as cmd from "../ipc/commands";
@@ -38,6 +41,14 @@ import { AgentIcon } from "../components/AgentBadge";
 import { CopyThreadId } from "../components/ConversationIds";
 import { pendingByThread, threadStatus } from "../tasks/threadStatus";
 import { useAgentReadiness } from "./useAgentReadiness";
+import {
+  getBatchArchiveAction,
+  getGroupSelectionState,
+  pruneSelection,
+  toggleGroupSelection,
+  toggleThreadSelection,
+  type GroupSelectionState,
+} from "./sidebarSelection";
 
 const sidebarWidth = (width: number) => Math.max(220, Math.min(420, Math.round(width)));
 const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
@@ -87,6 +98,7 @@ export const Sidebar: React.FC = () => {
   const collapsed = useStoreSelector((s) => s.sidebarCollapsed);
   const isPreviewMode = useStoreSelector((s) => s.isPreviewMode);
   const activeTab = useStoreSelector((s) => s.activeTab);
+  const activeModal = useStoreSelector((s) => s.activeModal);
   const settingsSection = useStoreSelector((s) => s.settingsSection);
   const agentReadiness = useAgentReadiness();
   const totalPendingGates = pendingApprovals.length + pendingQuestions.length;
@@ -104,6 +116,11 @@ export const Sidebar: React.FC = () => {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [renamingThreadId, setRenamingThreadId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [batchArchiving, setBatchArchiving] = useState(false);
+  const selectionAnchorRef = useRef<string | null>(null);
+  const pendingBatchDeleteRef = useRef(false);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
   const statuses = useMemo(() => {
@@ -208,6 +225,121 @@ export const Sidebar: React.FC = () => {
     };
   }, [threads, statuses, statusFilter, queryNorm, projectById]);
 
+  const existingThreadIds = useMemo(
+    () => new Set(threads.map((th) => th.threadId)),
+    [threads]
+  );
+
+  const effectiveSelectedIds = useMemo(
+    () => pruneSelection(selectedIds, existingThreadIds),
+    [selectedIds, existingThreadIds]
+  );
+
+  const visibleThreadIds = useMemo(() => {
+    const ids: string[] = [];
+    if (!directCollapsed || isFiltering) {
+      for (const th of directThreads) ids.push(th.threadId);
+    }
+    for (const proj of projects) {
+      const list = activeByProject[proj.projectId] ?? [];
+      const collapsedProj = !isFiltering && !!collapsedProjects[proj.projectId];
+      if (!collapsedProj) {
+        for (const th of list) ids.push(th.threadId);
+      }
+    }
+    if (archivedThreads.length > 0 && (showArchived || isFiltering)) {
+      for (const th of archivedThreads) ids.push(th.threadId);
+    }
+    return ids;
+  }, [
+    directCollapsed,
+    isFiltering,
+    directThreads,
+    projects,
+    activeByProject,
+    collapsedProjects,
+    archivedThreads,
+    showArchived,
+  ]);
+
+  const selectedThreads = useMemo(
+    () => threads.filter((th) => effectiveSelectedIds.has(th.threadId)),
+    [threads, effectiveSelectedIds]
+  );
+
+  const batchArchiveAction = useMemo(
+    () => getBatchArchiveAction(selectedThreads),
+    [selectedThreads]
+  );
+
+  const allVisibleState = useMemo(
+    () => getGroupSelectionState(effectiveSelectedIds, visibleThreadIds),
+    [effectiveSelectedIds, visibleThreadIds]
+  );
+
+  const exitSelectionMode = () => {
+    setSelectionMode(false);
+    setSelectedIds(new Set());
+    selectionAnchorRef.current = null;
+    pendingBatchDeleteRef.current = false;
+  };
+
+  const enterSelectionMode = (initialThreadId?: string) => {
+    setContextMenu(null);
+    setRenamingThreadId(null);
+    setSelectionMode(true);
+    if (initialThreadId) {
+      setSelectedIds(new Set([initialThreadId]));
+      selectionAnchorRef.current = initialThreadId;
+    } else {
+      setSelectedIds(new Set());
+      selectionAnchorRef.current = null;
+    }
+  };
+
+  // Exit selection mode when all threads are removed
+  useEffect(() => {
+    if (selectionMode && threads.length === 0) {
+      exitSelectionMode();
+    }
+  }, [selectionMode, threads.length]);
+
+  // Sync or exit selection mode after batch delete modal closes
+  useEffect(() => {
+    if (!pendingBatchDeleteRef.current || activeModal !== null) return;
+    pendingBatchDeleteRef.current = false;
+    if (effectiveSelectedIds.size === 0) {
+      setSelectionMode(false);
+      setSelectedIds(new Set());
+      selectionAnchorRef.current = null;
+    } else {
+      setSelectedIds(new Set(effectiveSelectedIds));
+    }
+  }, [activeModal, effectiveSelectedIds]);
+
+  // Escape exits selection mode when no modal or menu is open
+  useEffect(() => {
+    if (!selectionMode || activeModal !== null || contextMenu !== null) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      setSelectionMode(false);
+      setSelectedIds(new Set());
+      selectionAnchorRef.current = null;
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [selectionMode, activeModal, contextMenu]);
+
   if (collapsed) return null;
 
   const handlePointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
@@ -270,10 +402,105 @@ export const Sidebar: React.FC = () => {
   };
 
   const openThreadContextMenu = (ev: React.MouseEvent, thread: ThreadRecord) => {
+    if (selectionMode) return;
     ev.preventDefault();
     ev.stopPropagation();
     setContextMenu({ thread, x: ev.clientX, y: ev.clientY });
   };
+
+  const handleToggleThread = (threadId: string, shiftKey: boolean) => {
+    const { next, anchor } = toggleThreadSelection(
+      effectiveSelectedIds,
+      threadId,
+      visibleThreadIds,
+      selectionAnchorRef.current,
+      shiftKey
+    );
+    setSelectedIds(next);
+    selectionAnchorRef.current = anchor;
+  };
+
+  const handleToggleSelectAllVisible = () => {
+    setSelectedIds(toggleGroupSelection(effectiveSelectedIds, visibleThreadIds));
+    selectionAnchorRef.current = null;
+  };
+
+  const handleToggleGroup = (groupIds: string[]) => {
+    setSelectedIds(toggleGroupSelection(effectiveSelectedIds, groupIds));
+    selectionAnchorRef.current = null;
+  };
+
+  const handleBatchArchive = async () => {
+    const { targetArchived, affectedIds } = batchArchiveAction;
+    if (affectedIds.length === 0 || batchArchiving) return;
+    setBatchArchiving(true);
+    try {
+      const { succeeded, failed } = await storeActions.archiveThreads(
+        affectedIds,
+        targetArchived
+      );
+      if (succeeded.length > 0) {
+        if (failed.length > 0) {
+          pushToast(
+            t("batchArchivePartialFailed", {
+              done: succeeded.length,
+              failed: failed.length,
+            }),
+            "warn"
+          );
+        } else {
+          pushToast(
+            t(targetArchived ? "batchArchivedToast" : "batchRestoredToast", {
+              count: succeeded.length,
+            }),
+            "info",
+            {
+              label: t("undo"),
+              onClick: () => {
+                void storeActions.archiveThreads(succeeded, !targetArchived);
+              },
+            }
+          );
+        }
+      }
+      if (failed.length === 0) {
+        exitSelectionMode();
+      } else {
+        setSelectedIds(new Set(failed));
+        selectionAnchorRef.current = null;
+      }
+    } finally {
+      setBatchArchiving(false);
+    }
+  };
+
+  const handleBatchDelete = () => {
+    if (selectedThreads.length === 0 || batchArchiving) return;
+    const visibleSet = new Set(visibleThreadIds);
+    const ordered = [
+      ...visibleThreadIds.filter((id) => effectiveSelectedIds.has(id)),
+      ...selectedThreads
+        .map((th) => th.threadId)
+        .filter((id) => !visibleSet.has(id)),
+    ];
+    pendingBatchDeleteRef.current = true;
+    storeActions.openModal({ type: "delete-threads", threadIds: ordered });
+  };
+
+  const renderCheckbox = (state: GroupSelectionState) => (
+    <span
+      className={`sidebar-checkbox${
+        state === "all" ? " checked" : state === "partial" ? " partial" : ""
+      }`}
+      aria-hidden
+    >
+      {state === "all" ? (
+        <Check size={10} strokeWidth={2.8} />
+      ) : state === "partial" ? (
+        <Minus size={10} strokeWidth={2.8} />
+      ) : null}
+    </span>
+  );
 
   const isDirectDraftActive =
     !!draftThread &&
@@ -282,34 +509,50 @@ export const Sidebar: React.FC = () => {
 
   const renderThreadRow = (thread: ThreadRecord) => {
     const isActive =
+      !selectionMode &&
       thread.threadId === activeThreadId &&
       (activeTab === "chat" || activeTab === "diff");
+    const isSelected = selectionMode && effectiveSelectedIds.has(thread.threadId);
     const status = statuses.get(thread.threadId)!;
     const StatusIcon = status.kind === "waiting" ? ShieldCheck : status.kind === "error" ? CircleAlert
       : status.kind === "paused" ? PauseCircle : status.kind === "preparing" ? Clock3 : Activity;
     const diffCount =
       thread.projectId !== null ? (diffCountByThread[thread.threadId] ?? 0) : 0;
     const stats = diffStatsByThread[thread.threadId];
-    const isRenaming = renamingThreadId === thread.threadId;
+    const isRenaming = !selectionMode && renamingThreadId === thread.threadId;
 
     return (
       <div
         key={thread.threadId}
-        className={`thread-item${isActive ? " active" : ""}`}
-        onClick={() => {
+        className={`thread-item${isActive ? " active" : ""}${selectionMode ? " selectable" : ""}${isSelected ? " selected" : ""}`}
+        onClick={(ev) => {
+          if (selectionMode) {
+            handleToggleThread(thread.threadId, ev.shiftKey);
+            return;
+          }
           if (!isRenaming) storeActions.selectThread(thread.threadId, { tab: "chat" });
         }}
         onContextMenu={(ev) => openThreadContextMenu(ev, thread)}
-        role="button"
+        role={selectionMode ? "checkbox" : "button"}
+        aria-checked={selectionMode ? isSelected : undefined}
         tabIndex={0}
         onKeyDown={(e) => {
           if (isRenaming) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            storeActions.selectThread(thread.threadId, { tab: "chat" });
+            if (selectionMode) {
+              handleToggleThread(thread.threadId, e.shiftKey);
+            } else {
+              storeActions.selectThread(thread.threadId, { tab: "chat" });
+            }
           }
         }}
       >
+        {selectionMode && (
+          <div className="thread-item-checkbox-wrap">
+            {renderCheckbox(isSelected ? "all" : "none")}
+          </div>
+        )}
         <div style={{ paddingTop: 2 }}>
           <AgentIcon agentId={thread.activeAgentId} size="sm" />
         </div>
@@ -360,7 +603,7 @@ export const Sidebar: React.FC = () => {
           </div>
         </div>
 
-        {!isRenaming && (
+        {!isRenaming && !selectionMode && (
           <div
             className="thread-item-actions"
             onClick={(e) => e.stopPropagation()}
@@ -419,6 +662,12 @@ export const Sidebar: React.FC = () => {
 
   const showStatusPills =
     runningCount > 0 || pendingThreadCount > 0 || statusFilter !== "all";
+  const showFilterControls = showStatusPills || threads.length > 0;
+  const selectedCount = effectiveSelectedIds.size;
+  const directGroupIds = directThreads.map((th) => th.threadId);
+  const directGroupState = getGroupSelectionState(effectiveSelectedIds, directGroupIds);
+  const archivedGroupIds = archivedThreads.map((th) => th.threadId);
+  const archivedGroupState = getGroupSelectionState(effectiveSelectedIds, archivedGroupIds);
 
   return (
     <>
@@ -487,41 +736,120 @@ export const Sidebar: React.FC = () => {
               )}
             </div>
 
-            {showStatusPills && (
+            {showFilterControls && (
               <div className="sidebar-status-pills" role="group">
+                {showStatusPills && (
+                  <>
+                    <button
+                      type="button"
+                      className={`sidebar-status-pill${statusFilter === "all" ? " active" : ""}`}
+                      onClick={() => setStatusFilter("all")}
+                    >
+                      {t("sidebarFilterAll")}
+                    </button>
+                    {(runningCount > 0 || statusFilter === "running") && (
+                      <button
+                        type="button"
+                        className={`sidebar-status-pill${statusFilter === "running" ? " active" : ""}`}
+                        onClick={() =>
+                          setStatusFilter((v) => (v === "running" ? "all" : "running"))
+                        }
+                      >
+                        <span className="status-dot running" />
+                        <span>{t("sidebarFilterRunning")}</span>
+                        <span className="mono">{runningCount}</span>
+                      </button>
+                    )}
+                    {(pendingThreadCount > 0 || statusFilter === "pending") && (
+                      <button
+                        type="button"
+                        className={`sidebar-status-pill${statusFilter === "pending" ? " active" : ""}`}
+                        onClick={() =>
+                          setStatusFilter((v) => (v === "pending" ? "all" : "pending"))
+                        }
+                      >
+                        <span className="status-dot awaiting" />
+                        <span>{t("sidebarFilterPending")}</span>
+                        <span className="mono">{pendingThreadCount}</span>
+                      </button>
+                    )}
+                  </>
+                )}
+
+                {threads.length > 0 && (
+                  <button
+                    type="button"
+                    className={`sidebar-status-pill sidebar-select-toggle${selectionMode ? " active" : ""}`}
+                    aria-pressed={selectionMode}
+                    title={selectionMode ? t("sidebarMultiSelectDone") : t("sidebarMultiSelectHint")}
+                    onClick={() => (selectionMode ? exitSelectionMode() : enterSelectionMode())}
+                  >
+                    {selectionMode ? <X size={11} /> : <ListChecks size={11.5} />}
+                    <span>{selectionMode ? t("sidebarMultiSelectDone") : t("sidebarMultiSelect")}</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {selectionMode && (
+              <div
+                className="sidebar-batch-bar"
+                role="toolbar"
+                aria-label={t("sidebarMultiSelect")}
+              >
                 <button
                   type="button"
-                  className={`sidebar-status-pill${statusFilter === "all" ? " active" : ""}`}
-                  onClick={() => setStatusFilter("all")}
+                  className="sidebar-batch-select-all"
+                  disabled={visibleThreadIds.length === 0 || batchArchiving}
+                  title={
+                    allVisibleState === "all"
+                      ? t("sidebarDeselectAll")
+                      : t("sidebarSelectAll")
+                  }
+                  onClick={handleToggleSelectAllVisible}
                 >
-                  {t("sidebarFilterAll")}
+                  {renderCheckbox(allVisibleState)}
+                  <span>
+                    {selectedCount > 0
+                      ? t("sidebarSelectedCount", { count: selectedCount })
+                      : t("sidebarSelectAll")}
+                  </span>
                 </button>
-                {(runningCount > 0 || statusFilter === "running") && (
+
+                <div className="sidebar-batch-actions">
                   <button
                     type="button"
-                    className={`sidebar-status-pill${statusFilter === "running" ? " active" : ""}`}
-                    onClick={() =>
-                      setStatusFilter((v) => (v === "running" ? "all" : "running"))
+                    className="sidebar-batch-btn"
+                    disabled={selectedCount === 0 || batchArchiving}
+                    title={
+                      batchArchiveAction.targetArchived
+                        ? t("archiveThread")
+                        : t("unarchiveThread")
                     }
+                    onClick={() => void handleBatchArchive()}
                   >
-                    <span className="status-dot running" />
-                    <span>{t("sidebarFilterRunning")}</span>
-                    <span className="mono">{runningCount}</span>
+                    {batchArchiveAction.targetArchived ? (
+                      <Archive size={12} />
+                    ) : (
+                      <ArchiveRestore size={12} />
+                    )}
+                    <span>
+                      {batchArchiveAction.targetArchived
+                        ? t("archiveThread")
+                        : t("unarchiveThread")}
+                    </span>
                   </button>
-                )}
-                {(pendingThreadCount > 0 || statusFilter === "pending") && (
                   <button
                     type="button"
-                    className={`sidebar-status-pill${statusFilter === "pending" ? " active" : ""}`}
-                    onClick={() =>
-                      setStatusFilter((v) => (v === "pending" ? "all" : "pending"))
-                    }
+                    className="sidebar-batch-btn sidebar-batch-btn-danger"
+                    disabled={selectedCount === 0 || batchArchiving}
+                    title={t("deleteThread")}
+                    onClick={handleBatchDelete}
                   >
-                    <span className="status-dot awaiting" />
-                    <span>{t("sidebarFilterPending")}</span>
-                    <span className="mono">{pendingThreadCount}</span>
+                    <Trash2 size={12} />
+                    <span>{t("deleteThread")}</span>
                   </button>
-                )}
+                </div>
               </div>
             )}
           </div>
@@ -558,15 +886,37 @@ export const Sidebar: React.FC = () => {
                         </span>
                       )}
                     </button>
-                    <div className="project-header-actions">
-                      <button
-                        type="button"
-                        className="icon-btn icon-btn-sm"
-                        title={t("newDirectChat")}
-                        onClick={handleCreateDirectChat}
-                      >
-                        <Plus size={12} />
-                      </button>
+                    <div className={`project-header-actions${selectionMode ? " always-visible" : ""}`}>
+                      {selectionMode ? (
+                        directGroupIds.length > 0 && (
+                          <button
+                            type="button"
+                            className="icon-btn icon-btn-sm sidebar-group-check-btn"
+                            title={
+                              directGroupState === "all"
+                                ? t("sidebarDeselectGroup")
+                                : t("sidebarSelectGroup")
+                            }
+                            aria-label={
+                              directGroupState === "all"
+                                ? t("sidebarDeselectGroup")
+                                : t("sidebarSelectGroup")
+                            }
+                            onClick={() => handleToggleGroup(directGroupIds)}
+                          >
+                            {renderCheckbox(directGroupState)}
+                          </button>
+                        )
+                      ) : (
+                        <button
+                          type="button"
+                          className="icon-btn icon-btn-sm"
+                          title={t("newDirectChat")}
+                          onClick={handleCreateDirectChat}
+                        >
+                          <Plus size={12} />
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -643,25 +993,53 @@ export const Sidebar: React.FC = () => {
                             </span>
                           )}
                         </button>
-                        <div className="project-header-actions">
-                          <button
-                            type="button"
-                            className="icon-btn icon-btn-sm"
-                            title={t("newThread")}
-                            onClick={() => handleCreateProjectThread(proj.projectId)}
-                          >
-                            <Plus size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-btn icon-btn-sm"
-                            title={t("projectSettings")}
-                            onClick={() =>
-                              storeActions.openModal("project", proj.projectId)
-                            }
-                          >
-                            <Settings2 size={12} />
-                          </button>
+                        <div className={`project-header-actions${selectionMode ? " always-visible" : ""}`}>
+                          {selectionMode ? (
+                            list.length > 0 && (() => {
+                              const projIds = list.map((th) => th.threadId);
+                              const projState = getGroupSelectionState(effectiveSelectedIds, projIds);
+                              return (
+                                <button
+                                  type="button"
+                                  className="icon-btn icon-btn-sm sidebar-group-check-btn"
+                                  title={
+                                    projState === "all"
+                                      ? t("sidebarDeselectGroup")
+                                      : t("sidebarSelectGroup")
+                                  }
+                                  aria-label={
+                                    projState === "all"
+                                      ? t("sidebarDeselectGroup")
+                                      : t("sidebarSelectGroup")
+                                  }
+                                  onClick={() => handleToggleGroup(projIds)}
+                                >
+                                  {renderCheckbox(projState)}
+                                </button>
+                              );
+                            })()
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="icon-btn icon-btn-sm"
+                                title={t("newThread")}
+                                onClick={() => handleCreateProjectThread(proj.projectId)}
+                              >
+                                <Plus size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn icon-btn-sm"
+                                title={t("projectSettings")}
+                                onClick={() =>
+                                  storeActions.openModal("project", proj.projectId)
+                                }
+                              >
+                                <Settings2 size={12} />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -683,20 +1061,41 @@ export const Sidebar: React.FC = () => {
 
               {archivedThreads.length > 0 && (
                 <div>
-                  <button
-                    type="button"
-                    className="sidebar-archived-toggle"
-                    onClick={() => setShowArchived((v) => !v)}
-                  >
-                    <span>
-                      {t("archivedThreads")} ({archivedThreads.length})
-                    </span>
-                    {showArchived || isFiltering ? (
-                      <ChevronDown size={13} />
-                    ) : (
-                      <ChevronRight size={13} />
+                  <div className="sidebar-archived-header">
+                    <button
+                      type="button"
+                      className="sidebar-archived-toggle"
+                      onClick={() => setShowArchived((v) => !v)}
+                    >
+                      <span>
+                        {t("archivedThreads")} ({archivedThreads.length})
+                      </span>
+                      {showArchived || isFiltering ? (
+                        <ChevronDown size={13} />
+                      ) : (
+                        <ChevronRight size={13} />
+                      )}
+                    </button>
+                    {selectionMode && (showArchived || isFiltering) && (
+                      <button
+                        type="button"
+                        className="icon-btn icon-btn-sm sidebar-group-check-btn"
+                        title={
+                          archivedGroupState === "all"
+                            ? t("sidebarDeselectGroup")
+                            : t("sidebarSelectGroup")
+                        }
+                        aria-label={
+                          archivedGroupState === "all"
+                            ? t("sidebarDeselectGroup")
+                            : t("sidebarSelectGroup")
+                        }
+                        onClick={() => handleToggleGroup(archivedGroupIds)}
+                      >
+                        {renderCheckbox(archivedGroupState)}
+                      </button>
                     )}
-                  </button>
+                  </div>
                   {(showArchived || isFiltering) && (
                     <div className="thread-list">
                       {archivedThreads.map(renderThreadRow)}
@@ -904,6 +1303,19 @@ export const Sidebar: React.FC = () => {
             )}
 
             <div className="dropdown-divider" />
+
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item"
+              onClick={() => {
+                const target = contextMenu.thread;
+                enterSelectionMode(target.threadId);
+              }}
+            >
+              <ListChecks size={13} />
+              <span>{t("sidebarMultiSelect")}</span>
+            </button>
 
             <button
               type="button"

@@ -1454,6 +1454,137 @@ pre,
   color: var(--accent);
 }
 
+.sidebar-select-toggle {
+  margin-left: auto;
+  cursor: pointer;
+}
+
+.sidebar-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-border);
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--bg-elevated));
+}
+
+.sidebar-batch-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 100ms ease;
+}
+
+.sidebar-batch-select-all:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.sidebar-batch-select-all:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sidebar-batch-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.sidebar-batch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 23px;
+  padding: 0 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-size: 11.2px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease, opacity 100ms ease;
+}
+
+.sidebar-batch-btn:hover:not(:disabled) {
+  background: var(--bg-elevated-hover);
+  border-color: var(--border-strong);
+}
+
+.sidebar-batch-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.sidebar-batch-btn-danger {
+  color: var(--status-danger);
+  border-color: color-mix(in srgb, var(--status-danger-border) 75%, var(--border-default));
+}
+
+.sidebar-batch-btn-danger:hover:not(:disabled) {
+  background: var(--status-danger-bg);
+  border-color: var(--status-danger-border);
+  color: var(--status-danger);
+}
+
+.sidebar-checkbox {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  border-radius: 4px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--ink-inverse);
+  transition: background 100ms ease, border-color 100ms ease;
+}
+
+.sidebar-checkbox.checked,
+.sidebar-checkbox.partial {
+  background: var(--accent-solid);
+  border-color: var(--accent-solid);
+}
+
+.thread-item-checkbox-wrap {
+  display: inline-flex;
+  align-items: center;
+  padding-top: 4px;
+  flex-shrink: 0;
+}
+
+.sidebar-group-check-btn {
+  padding: 2px;
+}
+
+.delete-batch-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-warn-border);
+  background: var(--status-warn-bg);
+  color: var(--status-warn);
+  font-size: 12.2px;
+  line-height: 1.45;
+}
+
 .thread-inline-rename {
   height: 22px;
   padding: 0 6px;
@@ -1572,7 +1703,8 @@ pre,
 }
 
 .project-header:hover .project-header-actions,
-.project-header:focus-within .project-header-actions {
+.project-header:focus-within .project-header-actions,
+.project-header-actions.always-visible {
   opacity: 1;
 }
 
@@ -1645,6 +1777,19 @@ pre,
 .thread-item.active {
   background: var(--bg-active);
   border-color: var(--accent-border);
+}
+
+.thread-item.selectable {
+  user-select: none;
+}
+
+.thread-item.selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.thread-item.selected:hover {
+  background: color-mix(in srgb, var(--accent-soft) 85%, var(--bg-hover));
 }
 
 .thread-item.active .thread-item-title {
@@ -1729,13 +1874,20 @@ pre,
   display: inline-flex;
 }
 
+.sidebar-archived-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+
 .sidebar-archived-toggle {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   padding: 6px 8px;
-  margin-top: 6px;
   background: none;
   border: none;
   border-radius: var(--radius-xs);

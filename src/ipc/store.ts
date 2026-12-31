@@ -77,6 +77,7 @@ export type ActiveModal =
   | "ssh-disconnect"
   | { type: "ssh-delete-thread"; threadId: string }
   | { type: "delete-thread"; threadId: string }
+  | { type: "delete-threads"; threadIds: string[] }
   | { type: "recovery"; threadId: string; seq?: number; undoFiles?: boolean }
   | "search"
   | "tasks"
@@ -2310,6 +2311,48 @@ export const storeActions = {
       pushToast(`Delete thread failed: ${errorMessage(err)}`, "error");
       return false;
     }
+  },
+
+  async archiveThreads(threadIds: string[], archived: boolean): Promise<{
+    succeeded: string[];
+    failed: string[];
+  }> {
+    const succeeded: string[] = [];
+    const failed: string[] = [];
+    const chunkSize = 6;
+    for (let i = 0; i < threadIds.length; i += chunkSize) {
+      const batch = threadIds.slice(i, i + chunkSize);
+      const results = await Promise.all(
+        batch.map(async (threadId) => ({
+          threadId,
+          ok: await storeActions.updateThread({ threadId, archived }),
+        }))
+      );
+      for (const item of results) {
+        if (item.ok) succeeded.push(item.threadId);
+        else failed.push(item.threadId);
+      }
+    }
+    return { succeeded, failed };
+  },
+
+  async deleteThreads(threadIds: string[], keepWorkspaces = true): Promise<{
+    deletedIds: string[];
+    failed: { threadId: string; error: string }[];
+  }> {
+    const deletedIds: string[] = [];
+    const failed: { threadId: string; error: string }[] = [];
+    for (const threadId of threadIds) {
+      try {
+        const settings = threadUpdates.pending(threadId);
+        if (settings) await settings;
+        await cmd.deleteThread(threadId, keepWorkspaces);
+        deletedIds.push(threadId);
+      } catch (err) {
+        failed.push({ threadId, error: errorMessage(err) });
+      }
+    }
+    return { deletedIds, failed };
   },
 
   async forkThread(threadId: string, throughSeq?: number | null) {

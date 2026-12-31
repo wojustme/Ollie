@@ -44,6 +44,11 @@ const DeleteThreadModal = lazy(() =>
     default: m.DeleteThreadModal,
   }))
 );
+const DeleteThreadsModal = lazy(() =>
+  import("./components/modals/DeleteThreadModal").then((m) => ({
+    default: m.DeleteThreadsModal,
+  }))
+);
 const SearchModal = lazy(() =>
   import("./components/modals/SearchModal").then((m) => ({ default: m.SearchModal }))
 );
@@ -464,6 +469,8 @@ export const App: React.FC = () => {
           <DeleteSshThread threadId={activeModal.threadId} />}
         {activeModal && typeof activeModal === "object" && activeModal.type === "delete-thread" &&
           <DeleteThreadModal threadId={activeModal.threadId} />}
+        {activeModal && typeof activeModal === "object" && activeModal.type === "delete-threads" &&
+          <DeleteThreadsModal threadIds={activeModal.threadIds} />}
         {activeModal && typeof activeModal === "object" && activeModal.type === "recovery" &&
           <RecoveryModal key={`${activeModal.threadId}:${activeModal.seq}:${activeModal.undoFiles}`} {...activeModal} />}
         {activeModal === "search" && <SearchModal />}
