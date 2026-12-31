@@ -747,8 +747,10 @@ impl OllieEngine {
         } else {
             ThreadStatus::Idle
         });
-        self.store.finish_ssh_turn(&turn)?;
-        let thread = self.store.update_thread_runtime_state(thread_id, update)?;
+        let thread = self.persist_finalized_turn(ollie_storage::TurnCommit {
+            turn: turn.clone(), trajectory: Vec::new(), thread_update: update,
+            binding: None, remote_confirmed: true,
+        })?;
         self.emit(EngineEvent::TurnFinished { turn });
         self.emit(EngineEvent::ThreadUpdated { thread });
         Ok(())

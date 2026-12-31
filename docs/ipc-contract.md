@@ -9,7 +9,7 @@ All frontend-to-backend communication uses Tauri v2 `invoke(command, args)` and 
 - `update_settings(settings: AppSettings) -> AppSettings`
 - `set_keep_awake_mode(mode: KeepAwakeMode) -> { active: boolean, mode: KeepAwakeMode }`
 
-The frontend subscribes before loading bootstrap data and buffers events until the snapshot is installed, then replays them in delivery order. Concurrent initialization shares one attempt. Failed attempts release the subscription and can be retried. The startup buffer is limited to 4096 events / approximately 8 MiB; an overflow requires a fresh snapshot instead of silently dropping events.
+The frontend subscribes before loading bootstrap data and buffers events until the snapshot is installed, then replays them in delivery order. Concurrent initialization shares one attempt. Failed attempts release the subscription and can be retried. The startup buffer is limited to 4096 events / approximately 8 MiB; an overflow requires a fresh snapshot instead of silently dropping events. `BootstrapState.unsavedTurns` contains in-memory executed results whose storage commit failed.
 
 `AppSettings.performanceMode` accepts `eco`, `balanced` (default) and `performance`. The host reports `BootstrapState.onBattery` and subsequent `power_changed { onBattery }` events. On battery, Balanced uses Eco limits and keeps the saved preference unchanged.
 
@@ -145,6 +145,7 @@ An absent or null `ssh.proxy` disables forwarding. `{ "port": null }` uses the b
 - `list_turns(threadId: string) -> TurnRecord[]` (compatibility)
 - `list_turns_page(threadId: string, beforeSeq?: number | null, limit?: number) -> TurnRecord[]`
 - `get_thread_trajectory(threadId: string) -> ThreadTrajectoryResponse` (dedicated read-only WAL projection returning aggregated metrics and chronological `TrajectoryStep[]` per turn; regular `list_turns_page` skips `turns.trajectory_json` for zero Chat/Arena overhead, and legacy turns synthesize fallback steps automatically)
+- `retry_turn_save(threadId: string, turnId: string) -> void` (retries only the retained storage transaction; never invokes an agent)
 - `thread_usage(threadId: string) -> ThreadUsage`
 - `list_pending_messages(threadId?: string) -> QueueEntry[]`
 - `mutate_message_queue(threadId: string, change: QueueMutation) -> void`
@@ -174,6 +175,8 @@ Use `ThreadRecord.totalInputTokens` and `totalOutputTokens` for cumulative usage
 For a queued send, `requestId` selects the stored head. The engine rechecks its delivery context and records the turn, queue removal and receipt together. Repeating the same request returns the existing turn or fails if the turn was removed. A queued steer requires the expected active `turnId`. If delivery cannot be confirmed, the entry is marked uncertain and can only be removed after inspection.
 
 `send_message` can wait in a cancellable queue. A cancelled queued request rejects without creating a turn. After `turn_started`, `cancel_turn` signals the runner and `turn_finished` supplies the final state. Codex and ACP steering only succeeds after a remote acknowledgement.
+
+Normal turns and reviews atomically commit their initial turn/thread state. Finalization atomically commits the result, trajectory, thread state, usage and optional session binding. `turn_finished` is emitted only after that commit succeeds. On failure, `turn_save_failed { failure: { turn, error } }` retains the visible result, pauses the outbox and blocks further execution/history mutations for that thread. Save-only retry is idempotent and does not resume the paused queue. A WebView reload restores the unsaved result from bootstrap; a process crash cannot recover an in-memory result that was never saved.
 
 For a running Ollie turn, pass the exact `turnId` to `steer_turn` and omit `requestId`. The desktop keeps queued messages separate. Steering accepts plain text with the current message's permissions. A trimmed instruction can contain up to 4,096 UTF-8 bytes, with up to 16 instructions pending and 16,384 bytes total per turn. Plan edits use the same command. Display the model's `plan_updated` list once it arrives. A successful acknowledgement confirms local acceptance and persistence, without guaranteeing model compliance.
 

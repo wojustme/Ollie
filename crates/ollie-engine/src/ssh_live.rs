@@ -146,7 +146,7 @@ async fn live_ssh_codex_approval_and_diff() {
     .await;
     if wait.is_err() {
         let _ = e.cancel_turn(&id);
-        e.shutdown().await;
+        e.shutdown().await.unwrap();
         panic!("SSH turn timed out");
     }
     let result = e.store.get_turn(&turn.turn_id).unwrap();
@@ -201,5 +201,5 @@ async fn live_ssh_codex_approval_and_diff() {
         "Verified single-turn and reconnected live Diff, +{} -{}",
         summary.total_additions, summary.total_deletions
     );
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }

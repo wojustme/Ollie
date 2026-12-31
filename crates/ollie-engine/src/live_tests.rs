@@ -164,7 +164,7 @@ impl Live {
         .unwrap_or_else(|_| Err("turn timeout".to_owned()));
         if let Err(msg) = &result {
             let _ = e.cancel_turn(id);
-            e.shutdown().await;
+            e.shutdown().await.unwrap();
             panic!("{msg}");
         }
         result.unwrap()
@@ -244,7 +244,7 @@ async fn live_conversation_config() {
             assert_eq!(saved.inference_speed.as_deref(), speed);
         }
     }
-    h.engine.shutdown().await;
+    h.engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -284,7 +284,7 @@ async fn live_handoff() {
     let t = h.recall(id, "antigravity", "What was GAMMA?", &c).await;
     assert_eq!(t.handoff_from_agent_id.as_deref(), Some("codex"));
     assert_eq!(t.context_mode, NativeResume);
-    h.engine.shutdown().await;
+    h.engine.shutdown().await.unwrap();
 }
 
 #[cfg(target_os = "macos")]
@@ -332,7 +332,7 @@ async fn media(agent: &str, audio: bool) {
     let next = h.recall(&h.id, peer,
         "What was the exact filename of the previous turn's text attachment, including extension?",
         &filename).await;
-    h.engine.shutdown().await;
+    h.engine.shutdown().await.unwrap();
     assert_eq!(next.handoff_from_agent_id.as_deref(), Some(agent));
     assert!(next.attachments.is_empty());
 }
@@ -400,7 +400,7 @@ async fn review_and_fork(writer: &str, reviewer: &str) {
         child.txt here containing the word CHILD. No shell, tests, or other changes. \
         Then reply ONLY with the value of SEAL from our conversation.";
     let t = h.send(&child.thread_id, writer, query, false, vec![]).await;
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
     assert_eq!(t.context_mode, NativeResume);
     assert_eq!(t.handoff_from_agent_id.as_deref(), Some(reviewer));
     assert_eq!(t.assistant_text.trim().trim_matches('`'), seal);

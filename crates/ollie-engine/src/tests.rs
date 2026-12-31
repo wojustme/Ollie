@@ -1044,7 +1044,7 @@ for line in sys.stdin:
         .iter()
         .any(|m| m.id == "engine-live-model"));
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1250,7 +1250,7 @@ for line in sys.stdin:
             .through_seq,
         70
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1294,7 +1294,7 @@ async fn missing_git_repository_stops_before_spawning_an_agent() {
         .unwrap()
         .is_empty());
     assert!(engine.running_turns.lock().is_empty());
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[cfg(unix)]
@@ -1535,7 +1535,7 @@ for line in sys.stdin:
     engine.delete_thread(&forked.thread_id).await.unwrap();
     assert!(!forked_dir.exists());
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1860,7 +1860,7 @@ for line in sys.stdin:
     assert_eq!(persisted4.status, TurnStatus::Completed);
     assert_eq!(persisted4.context_mode, ollie_core::ContextExecutionMode::NativeResume);
 
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]

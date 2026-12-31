@@ -871,9 +871,16 @@ export interface BootstrapState {
   keepAwakeActive: boolean;
   onBattery: boolean;
   availableIdes: IdeDescriptor[];
+  unsavedTurns?: TurnSaveFailure[];
+}
+
+export interface TurnSaveFailure {
+  turn: TurnRecord;
+  error: string;
 }
 
 export type EngineEvent =
+  | { type: "turn_save_failed"; failure: TurnSaveFailure }
   | { type: "ssh_status_changed"; identity: string; connected: boolean; agents: AgentDoctorItem[] }
   | { type: "project_updated"; project: ProjectRecord }
   | { type: "project_deleted"; projectId: string }

@@ -70,6 +70,17 @@ pub async fn fork_thread(
 }
 
 #[tauri::command]
+pub async fn retry_turn_save(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    turn_id: String,
+) -> Result<(), String> {
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.retry_turn_save(&thread_id, &turn_id))
+        .await.map_err(|e| e.to_string())?.map_err(err_to_string)
+}
+
+#[tauri::command]
 pub async fn list_turns(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,

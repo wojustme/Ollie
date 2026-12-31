@@ -204,9 +204,9 @@ impl OllieEngine {
             completed_at: None,
         };
         lease.check()?;
-        let persisted = self.store.create_turn(&turn)?;
-        let thread = self.store.update_thread_runtime_state(
-            &thread_id,
+        let persisted = turn.clone();
+        let thread = self.store.start_turn(
+            &turn,
             ThreadRuntimeUpdate {
                 status: Some(ThreadStatus::Running),
                 ..Default::default()
@@ -219,7 +219,7 @@ impl OllieEngine {
         }
         self.announce_turn(&persisted, thread);
         let engine = Arc::clone(self);
-        tokio::spawn(async move {
+        self.spawn_turn_task(async move {
             engine
                 .execute_turn_task(
                     turn,

@@ -3176,7 +3176,7 @@ mod tests {
         assert!(saw_lost);
 
         // Clean shutdown removes extension-bridge.json.
-        engine.shutdown().await;
+        engine.shutdown().await.unwrap();
         assert!(!engine.paths.browser_extension_bridge_path().exists());
         ext3.abort();
         relay3.abort();
@@ -3322,7 +3322,7 @@ mod tests {
 
         ext_task.abort();
         relay_task.abort();
-        engine.shutdown().await;
+        engine.shutdown().await.unwrap();
     }
 
     #[test]
@@ -3391,7 +3391,7 @@ mod tests {
 
         engine.disconnect_current_chrome();
         assert!(matches!(pending.await, Err(OllieError::Cancelled(_))));
-        engine.shutdown().await;
+        engine.shutdown().await.unwrap();
     }
 
     #[test]
@@ -3997,7 +3997,7 @@ mod tests {
 
         ext_task.abort();
         relay_task.abort();
-        engine.shutdown().await;
+        engine.shutdown().await.unwrap();
     }
 
     #[cfg(windows)]
@@ -4027,8 +4027,8 @@ mod tests {
             first.check_chrome_extension().await.unwrap().items[1].code,
             "registered"
         );
-        first.shutdown().await;
-        second.shutdown().await;
+        first.shutdown().await.unwrap();
+        second.shutdown().await.unwrap();
     }
 
     #[cfg(unix)]
@@ -4186,6 +4186,6 @@ mod tests {
             mpsc::channel(2).0,
         ));
 
-        engine.shutdown().await;
+        engine.shutdown().await.unwrap();
     }
 }

@@ -42,6 +42,7 @@ struct State {
     active: HashSet<String>,
     workspaces: HashSet<WorkspaceKey>,
     closed: bool,
+    unsaved: HashSet<String>,
 }
 
 struct Reservation {
@@ -190,6 +191,21 @@ impl Lease {
     }
 }
 impl TurnScheduler {
+    pub(super) fn block_unsaved(&self, thread: &str) {
+        self.state.lock().unsaved.insert(thread.to_owned());
+    }
+    pub(super) fn clear_unsaved(&self, thread: &str) {
+        self.state.lock().unsaved.remove(thread);
+    }
+    pub(super) async fn wait_idle(&self) {
+        loop {
+            let changed = self.changed.notified();
+            if self.state.lock().reserved.is_empty() {
+                return;
+            }
+            changed.await;
+        }
+    }
     pub fn set_mode(&self, mode: PerformanceMode) {
         self.state.lock().mode = mode;
         self.changed.notify_waiters();
@@ -243,6 +259,11 @@ impl TurnScheduler {
     }
     fn register(self: &Arc<Self>, id: &str, queued: bool) -> OllieResult<Lease> {
         let mut s = self.state.lock();
+        if s.unsaved.contains(id) {
+            return Err(OllieError::Storage(
+                "请先重试保存上一轮结果。 / Retry saving the previous turn before continuing.".into()
+            ));
+        }
         if s.closed || s.reserved.contains_key(id) {
             return Err(OllieError::InvalidInput(
                 "thread is busy or shutting down".into(),

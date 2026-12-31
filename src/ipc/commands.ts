@@ -82,6 +82,11 @@ export async function subscribeEngineEvents(
 }
 
 // Bootstrap & Settings
+export async function retryTurnSave(threadId: string, turnId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke("retry_turn_save", { threadId, turnId });
+}
+
 export async function bootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) return withPreview((api) => api.bootstrapState());
   return invoke<BootstrapState>("bootstrap_state");

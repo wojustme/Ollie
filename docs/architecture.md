@@ -114,6 +114,12 @@ Schema migrations run idempotently through **v11**.
 - **v10 (`search_documents`)** rebuilds the search index once from the original conversations and installs the synchronization triggers. Quit older clients before migration. Their search commands expect the earlier FTS table layout.
 - **v11 (`pending_messages`)** stores ordered, per-thread messages and their delivery context. A failed first submission can also be stored against a project draft or the standalone draft. The retry moves it into the new conversation in the thread creation transaction. Delivery receipts survive history truncation and are deleted with the conversation.
 
+### Turn durability and shutdown
+
+`OllieStore::start_turn` and `finish_turn` provide atomic lifecycle boundaries. Final results, trajectories, native session bindings, thread state and usage are committed together. Repeating a successful finish does not increment usage twice. A failed commit retains the executed result in the engine, blocks new operations on its thread and offers a storage-only retry; it never resends the model request.
+
+Turn workers are tracked, including automatic reviews. Shutdown closes admissions, cancels work and waits for preparation leases and finalizers before retrying retained saves. The desktop intercepts `ExitRequested` and keeps the UI open if draining times out or persistence fails. The user can retry saving and then quit again. These safeguards do not make an unsaved in-memory result recoverable after forced process termination or power loss.
+
 ---
 
 ### Remote SSH execution

@@ -184,7 +184,7 @@ async fn peer_round_trip_incrementally_resumes_both_native_sessions() {
     e.store.bump_history_epoch(id).unwrap();
     let next = send(&e, id, "codex", "after-reset", false).await;
     assert_eq!(next.context_mode, ContextExecutionMode::ReplayFolded);
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -204,7 +204,7 @@ async fn review_session_does_not_acknowledge_handoff_for_the_next_writer() {
     );
     let own_turn = send(&e, id, "codex", "continue", false).await;
     assert!(own_turn.handoff_from_agent_id.is_none());
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -247,7 +247,7 @@ async fn attachment_only_turn_shares_metadata_with_review_replay_and_native_hand
         assert!(!text.contains(&file.path) && !text.contains(&file.attachment_id));
         assert!(!text.contains(secret));
     }
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -297,7 +297,7 @@ async fn isolated_review_uses_frozen_diff_and_preserves_writer() {
             && !a[1][1].as_str().unwrap().contains("write-two")
     );
     assert_eq!(e.list_turns(id).unwrap().len(), 4);
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -331,7 +331,7 @@ async fn fork_uses_selected_files_and_never_sends_history_to_native_tip_fork() {
         log_lines(temp.path(), "codex-prompts").last().unwrap()[0],
         "codex-child"
     );
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -377,7 +377,7 @@ async fn fork_after_auto_review_catches_up_once_without_advancing_parent() {
     assert_eq!(prompts[2][1], "child follow up");
     assert_eq!(prompts[3][0], "codex-main");
     assert!(prompts[3][1].as_str().unwrap().contains("agy-review"));
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -400,7 +400,7 @@ async fn fork_replays_a_later_peer_write_even_if_the_writer_cursor_is_still_boun
         .as_str()
         .unwrap()
         .contains("peer work"));
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -423,7 +423,7 @@ async fn reverse_review_and_acp_fork_keep_agent_identities_distinct() {
     let prompts = log_lines(temp.path(), "agy-prompts");
     assert_eq!(prompts[1][0], "agy-child");
     assert!(prompts[1][1].as_str().unwrap().contains("codex-review"));
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -455,7 +455,7 @@ async fn disabled_reviewer_is_skipped_and_writer_is_still_resumable() {
     assert_eq!(e.list_turns(id).unwrap().len(), 1);
     let next = send(&e, id, "codex", "continue", false).await;
     assert_eq!(next.context_mode, ContextExecutionMode::NativeResume);
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -504,7 +504,7 @@ async fn standalone_direct_chat_supports_peer_review_and_native_fork() {
     e.delete_thread(&child.thread_id).await.unwrap();
     assert!(!parent_dir.exists());
     assert!(!child_dir.exists());
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -554,7 +554,7 @@ async fn fork_preserves_session_override_flags_when_clearing_overrides_on_child(
     let child_next = send(&e, &child.thread_id, "codex", "still default", false).await;
     assert_eq!(child_next.context_mode, ContextExecutionMode::NativeResume);
 
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -644,7 +644,7 @@ done
         fs::read_to_string(root.join("result.txt")).unwrap(),
         "write-one\n"
     );
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -767,7 +767,7 @@ async fn re_edit_replaces_turn_in_place_and_discards_subsequent_context() {
         "re-editing Turn #1 must discard all prior conversation context: {last_payload}"
     );
 
-    e.shutdown().await;
+    e.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -843,7 +843,7 @@ async fn recovery_reviews_untracked_changes_archives_chat_and_restores_files_onl
         )
         .await
         .is_err());
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -902,7 +902,7 @@ async fn recovery_revalidates_pending_payload_and_keeps_the_queue() {
             .prompt,
         "updated"
     );
-    engine.shutdown().await;
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]

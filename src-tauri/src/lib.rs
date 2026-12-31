@@ -225,12 +225,13 @@ pub fn run() {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {
+                        // Do not destroy the only save/retry UI before
+                        // ExitRequested has finished the durability checks.
+                        api.prevent_close();
                         if let Some(engine) = window.try_state::<Arc<OllieEngine>>() {
                             engine.mark_quitting();
                         }
-                        if let Some(bridge) = window.try_state::<Arc<TauriHostBridge>>() {
-                            bridge.shutdown_computer_host();
-                        }
+                        window.app_handle().exit(0);
                     }
                 }
             }
@@ -263,6 +264,7 @@ pub fn run() {
             commands::threads::delete_thread,
             commands::threads::fork_thread,
             commands::threads::list_turns,
+            commands::threads::retry_turn_save,
             commands::threads::list_turns_page,
             commands::threads::get_thread_trajectory,
             commands::threads::thread_usage,
@@ -375,24 +377,54 @@ pub fn run() {
         .build(context)
         .expect("error while building Ollie desktop application");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
-            if let Some(tasks) = app_handle.try_state::<commands::tasks::TaskRunner>() {
-                tasks.shutdown();
-                tauri::async_runtime::block_on(tasks.drain_checkouts());
+    // Exit is allowed only after the engine has durably finalized every turn.
+    // Keep the UI responsive (and its save-only retry button usable) on failure.
+    let exit_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    app.run(move |app_handle, event| {
+        use std::sync::atomic::Ordering;
+        if let RunEvent::ExitRequested { api, code, .. } = &event {
+            if exit_state.load(Ordering::SeqCst) != 2 {
+                api.prevent_exit();
+                if exit_state.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                    let app = app_handle.clone();
+                    let state = exit_state.clone();
+                    let code = code.unwrap_or(0);
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(tasks) = app.try_state::<commands::tasks::TaskRunner>() {
+                            tasks.shutdown();
+                        }
+                        if let Some(terminals) = app.try_state::<commands::terminal::TerminalState>() {
+                            terminals.shutdown();
+                        }
+                        if let Some(engine) = app.try_state::<Arc<OllieEngine>>() {
+                            if let Err(error) = engine.shutdown().await {
+                                warn!(%error, "exit deferred until turn results can be saved");
+                                engine.emit(ollie_core::EngineEvent::SystemNotice {
+                                    level: "error".into(),
+                                    message: format!("退出已暂停，请重试保存后再退出。 / Quit deferred; retry saving before quitting. {error}"),
+                                    meta: None,
+                                });
+                                tray::show_main_window(&app);
+                                state.store(0, Ordering::SeqCst);
+                                return;
+                            }
+                        }
+                        if let Some(tasks) = app.try_state::<commands::tasks::TaskRunner>() {
+                            tasks.drain_checkouts().await;
+                        }
+                        state.store(2, Ordering::SeqCst);
+                        app.exit(code);
+                    });
+                }
             }
+        }
+        if let RunEvent::Exit = event {
             if let Some(terminals) = app_handle.try_state::<commands::terminal::TerminalState>() {
                 terminals.shutdown();
             }
             if let Some(bridge) = app_handle.try_state::<Arc<TauriHostBridge>>() {
                 bridge.shutdown_computer_host();
                 bridge.unregister_computer_shortcut();
-            }
-            if let Some(engine) = app_handle.try_state::<Arc<OllieEngine>>() {
-                let engine = Arc::clone(engine.inner());
-                tauri::async_runtime::block_on(async move {
-                    engine.shutdown().await;
-                });
             }
             if let Some(gs) = app_handle.try_state::<GlobalShortcut<tauri::Wry>>() {
                 let _ = gs.unregister_all();

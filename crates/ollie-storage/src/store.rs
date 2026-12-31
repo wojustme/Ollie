@@ -38,6 +38,9 @@ mod ollie_context;
 mod queue;
 #[path = "trajectory.rs"]
 mod trajectory;
+#[path = "lifecycle.rs"]
+mod lifecycle;
+pub use lifecycle::TurnCommit;
 pub use history::{SessionBinding, SnapshotRecord};
 
 const SETTINGS_KEY: &str = "app_settings";
@@ -679,7 +682,17 @@ impl OllieStore {
     ) -> OllieResult<ThreadRecord> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
-        let mut thread = get_thread_tx(&tx, thread_id)?;
+        let thread = Self::update_thread_runtime_state_tx(&tx, thread_id, update)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(thread)
+    }
+
+    fn update_thread_runtime_state_tx(
+        tx: &Transaction<'_>,
+        thread_id: &str,
+        update: ThreadRuntimeUpdate,
+    ) -> OllieResult<ThreadRecord> {
+        let mut thread = get_thread_tx(tx, thread_id)?;
 
         if let Some(status) = update.status {
             thread.status = status;
@@ -714,8 +727,7 @@ impl OllieStore {
         }
         thread.updated_at = now_rfc3339();
 
-        save_thread_tx(&tx, &thread)?;
-        tx.commit().map_err(storage_err)?;
+        save_thread_tx(tx, &thread)?;
         Ok(thread)
     }
 
@@ -984,7 +996,13 @@ impl OllieStore {
     fn persist_turn(&self, turn: &TurnRecord, confirmed: bool) -> OllieResult<TurnRecord> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
-        get_thread_tx(&tx, &turn.thread_id)?;
+        Self::persist_turn_tx(&tx, turn, confirmed)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(turn.clone())
+    }
+
+    fn persist_turn_tx(tx: &Transaction<'_>, turn: &TurnRecord, confirmed: bool) -> OllieResult<()> {
+        get_thread_tx(tx, &turn.thread_id)?;
 
         let affected = tx
             .execute(
@@ -1053,8 +1071,7 @@ impl OllieStore {
         )
         .map_err(storage_err)?;
 
-        tx.commit().map_err(storage_err)?;
-        Ok(turn.clone())
+        Ok(())
     }
 
     /// Delete all turns with `seq > after_seq`, prune stale checkpoints & search index rows,

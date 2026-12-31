@@ -11,6 +11,7 @@ mod computer;
 mod deletion;
 pub use deletion::{DeletionEntry, DeletionState};
 mod events;
+mod lifecycle;
 mod fork;
 mod llm;
 mod mcp;
@@ -136,6 +137,8 @@ pub struct OllieEngine {
     bridge: Arc<dyn HostBridge>,
     scheduler: Arc<scheduler::TurnScheduler>,
     running_turns: Mutex<HashMap<String, String>>,
+    turn_tasks: Mutex<tokio::task::JoinSet<()>>,
+    pending_turn_saves: Mutex<HashMap<String, lifecycle::PendingSave>>,
     live_trajectory_senders: Mutex<HashMap<String, mpsc::Sender<AgentRuntimeEvent>>>,
     pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
     pending_questions: Mutex<HashMap<String, PendingQuestionEntry>>,
@@ -177,6 +180,8 @@ impl OllieEngine {
             bridge,
             scheduler,
             running_turns: Mutex::new(HashMap::new()),
+            turn_tasks: Mutex::default(),
+            pending_turn_saves: Mutex::default(),
             live_trajectory_senders: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
@@ -224,6 +229,8 @@ impl OllieEngine {
             bridge,
             scheduler,
             running_turns: Mutex::new(HashMap::new()),
+            turn_tasks: Mutex::default(),
+            pending_turn_saves: Mutex::default(),
             live_trajectory_senders: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
@@ -331,6 +338,7 @@ impl OllieEngine {
             keep_awake_active: self.keep_awake.is_active(),
             on_battery: self.refresh_power(),
             available_ides: ide::detect_available_ides(),
+            unsaved_turns: self.pending_turn_saves.lock().values().map(|save| save.failure()).collect(),
         })
     }
 
@@ -585,7 +593,7 @@ impl OllieEngine {
     }
 
     pub fn list_turns(&self, thread_id: &str) -> OllieResult<Vec<TurnRecord>> {
-        self.store.list_turns(thread_id)
+        self.overlay_unsaved_turn(self.store.list_turns(thread_id)?)
     }
 
     pub fn list_turns_page(
@@ -594,7 +602,7 @@ impl OllieEngine {
         before_seq: Option<i64>,
         limit: usize,
     ) -> OllieResult<Vec<TurnRecord>> {
-        self.store.list_turns_page(thread_id, before_seq, limit)
+        self.overlay_unsaved_turn(self.store.list_turns_page(thread_id, before_seq, limit)?)
     }
 
     pub fn get_thread_trajectory(
@@ -1016,7 +1024,7 @@ impl OllieEngine {
     // Clean Shutdown
     // =========================================================================
 
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(&self) -> OllieResult<()> {
         info!("shutting down OllieEngine");
         self.mark_quitting();
         self.chatgpt_cancel_sign_in();
@@ -1031,8 +1039,27 @@ impl OllieEngine {
         }
 
         self.agents.shutdown().await;
+        // Preparation owns a scheduler lease before its worker is spawned.
+        // Wait for both preparations and tracked workers, not just CLIs.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            self.scheduler.wait_idle().await;
+            let mut tasks = std::mem::take(&mut *self.turn_tasks.lock());
+            while let Some(result) = tasks.join_next().await {
+                if let Err(error) = result {
+                    warn!(%error, "turn worker failed during shutdown");
+                }
+            }
+        }).await.map_err(|_| OllieError::Storage(
+            "仍在保存当前任务，请稍后重试退出。 / Tasks are still finishing. Please try quitting again.".into()
+        ))?;
+        let pending: Vec<_> = self.pending_turn_saves.lock().values()
+            .map(|save| (save.commit.turn.thread_id.clone(), save.commit.turn.turn_id.clone())).collect();
+        for (thread, turn) in pending {
+            self.retry_turn_save(&thread, &turn)?;
+        }
         let _ = ollie_browser::shutdown_if_headless(&self.paths.browser_dir()).await;
         self.keep_awake.disable();
+        Ok(())
     }
 }
 

@@ -177,7 +177,11 @@ impl OllieStore {
     }
 
     pub fn bind_session(&self, b: &SessionBinding) -> OllieResult<()> {
-        self.conn.lock().execute(
+        Self::bind_session_tx(&self.conn.lock(), b)
+    }
+
+    pub(super) fn bind_session_tx(conn: &Connection, b: &SessionBinding) -> OllieResult<()> {
+        conn.execute(
             "INSERT OR REPLACE INTO session_bindings
              (thread_id, turn_id, agent_id, session_id, account_id, workspace_root, epoch, instructions,
               has_model_override, has_effort_override, has_speed_override)

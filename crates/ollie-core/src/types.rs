@@ -1317,6 +1317,16 @@ pub struct BootstrapState {
     #[serde(default)]
     pub on_battery: bool,
     pub available_ides: Vec<IdeDescriptor>,
+    #[serde(default)]
+    pub unsaved_turns: Vec<TurnSaveFailure>,
+}
+
+/// An executed result retained in memory until its atomic storage commit succeeds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnSaveFailure {
+    pub turn: TurnRecord,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1343,6 +1353,7 @@ pub struct ContextCheckpoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineEvent {
+    TurnSaveFailed { failure: TurnSaveFailure },
     SshStatusChanged {
         identity: String,
         connected: bool,

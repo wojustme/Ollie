@@ -1408,6 +1408,48 @@ test("lazy draft helpers classify direct and project draft keys accurately", asy
   assert.equal(isDraftThreadId(undefined), false);
 });
 
+test("unsaved results retain output and pause queues; retry invokes storage only", async () => {
+  const { getState, storeActions: actions, handleEngineEvent } = await loadStoreModule();
+  await actions.init();
+  const thread = await actions.createThread({ agentId: "codex" }, false);
+  const id = thread.threadId;
+  const turn = {
+    turnId: "save-only-fixture", threadId: id, seq: 1, agentId: "codex",
+    modelId: null, reasoningEffort: null, inferenceSpeed: null, executionMode: "supervised",
+    prompt: "fixture", attachments: [], steeringNotes: [], toolCalls: [], planItems: [],
+    assistantText: "", reasoningText: "", status: "running", errorMessage: null,
+    preSnapshotRef: null, postSnapshotRef: null, usage: null, footprint: null,
+    contextMode: "replay_folded", startedAt: new Date().toISOString(), completedAt: null,
+  };
+  const savedWindow = globalThis.window;
+  try {
+    handleEngineEvent({ type: "thread_updated", thread: { ...thread, status: "running" } });
+    handleEngineEvent({ type: "turn_started", turn });
+    assert.ok(await actions.sendOrQueueMessage({ threadId: id, prompt: "follow-up", attachments: [] }));
+    const failure = { error: "simulated save fault", turn: { ...turn, status: "completed", assistantText: "keep this result" } };
+    handleEngineEvent({ type: "turn_save_failed", failure });
+    assert.equal(getState().turnsByThread[id][0].assistantText, "keep this result");
+    assert.equal(getState().messageQueues[id].paused, true);
+    actions.resumeMessageQueue(id);
+    assert.equal(getState().messageQueues[id].paused, true);
+    const calls = [];
+    globalThis.window = { __TAURI_INTERNALS__: { invoke: async (name, args) => { calls.push([name, args]); } } };
+    await actions.retryTurnSave(id);
+    assert.deepEqual(calls, [["retry_turn_save", { threadId: id, turnId: turn.turnId }]]);
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    handleEngineEvent({ type: "turn_finished", turn: failure.turn });
+    handleEngineEvent({ type: "thread_updated", thread: { ...thread, status: "idle" } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(getState().turnSaveFailures[id], undefined);
+    assert.equal(getState().messageQueues[id].paused, true, "saving must not auto-resume a paused outbox");
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    await actions.deleteThread(id);
+  }
+});
+
 test("repeated startDraftThread calls create 0 persisted threads until first message is sent", async () => {
   const {
     draftKeyForProject,

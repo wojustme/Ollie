@@ -63,6 +63,7 @@ import type {
   ToolCallRecord,
   TrajectoryStep,
   TurnRecord,
+  TurnSaveFailure,
   UpdateProjectInput,
   UpdateThreadInput,
 } from "./types";
@@ -166,6 +167,7 @@ export interface OllieState {
   loadedTurnThreads: Record<string, boolean>;
   preparingThreads: Record<string, PendingTurn>;
   messageQueues: Record<string, MessageQueue>;
+  turnSaveFailures: Record<string, TurnSaveFailure>;
   forkingThreads: Record<string, boolean>;
   pendingApprovals: ApprovalRequest[];
   pendingQuestions: QuestionRequest[];
@@ -281,6 +283,7 @@ let state: OllieState = {
   loadedTurnThreads: {},
   preparingThreads: {},
   messageQueues: {},
+  turnSaveFailures: {},
   forkingThreads: {},
   pendingApprovals: [],
   pendingQuestions: [],
@@ -384,7 +387,7 @@ function trimTurnCache(next: OllieState, limit = MAX_CACHED_THREADS): OllieState
   for (const id of new Set([...recentlyViewed, ...ids])) {
     if (count <= limit) break;
     const turns = turnsByThread[id];
-    if (!turns || keep.has(id) || next.messageQueues[id]?.paused === false) continue;
+    if (!turns || keep.has(id) || next.messageQueues[id]?.paused === false || next.turnSaveFailures[id]) continue;
     const latest = turns.at(-1);
     if (latest?.status === "running" || latest?.status === "pending") continue;
     delete turnsByThread[id];
@@ -733,6 +736,7 @@ function errorMessage(err: unknown): string {
 // ============================================================================
 
 function applyThreadUpdate(thread: ThreadRecord, fromReply = false) {
+  if (state.turnSaveFailures[thread.threadId]) thread = { ...thread, status: "error" };
   setState((prev) => {
     const index = prev.threads.findIndex((t) => t.threadId === thread.threadId);
     // A reply arriving after deletion must not resurrect the thread.
@@ -870,6 +874,7 @@ function forgetThreads(ids: Set<string>) {
     const diffCountByThread = { ...prev.diffCountByThread };
     const diffStatsByThread = { ...prev.diffStatsByThread };
     const threadComputerScopes = { ...prev.threadComputerScopes };
+    const turnSaveFailures = { ...prev.turnSaveFailures };
     for (const id of ids) {
       delete turnsByThread[id];
       delete preparingThreads[id];
@@ -878,6 +883,7 @@ function forgetThreads(ids: Set<string>) {
       delete diffCountByThread[id];
       delete diffStatsByThread[id];
       delete threadComputerScopes[id];
+      delete turnSaveFailures[id];
     }
     const nextActiveId =
       prev.activeThreadId && ids.has(prev.activeThreadId)
@@ -892,7 +898,7 @@ function forgetThreads(ids: Set<string>) {
         : prev.activeTab;
     return {
       ...prev, threads, turnsByThread, preparingThreads, messageQueues, loadedTurnThreads, diffCountByThread, diffStatsByThread,
-      threadComputerScopes,
+      threadComputerScopes, turnSaveFailures,
       activeThreadId: nextActiveId,
       activeTab: nextTab,
     };
@@ -916,6 +922,22 @@ function updateOlliePause(threadId: string, turnId: string, paused: boolean, hyd
 
 export function handleEngineEvent(event: EngineEvent) {
   switch (event.type) {
+    case "turn_save_failed": {
+      const { turn } = event.failure;
+      pendingDeltas.delete(turn.turnId);
+      pauseMessageQueue(turn.threadId);
+      setState((prev) => ({
+        ...prev,
+        turnSaveFailures: { ...prev.turnSaveFailures, [turn.threadId]: event.failure },
+        turnsByThread: {
+          ...prev.turnsByThread,
+          [turn.threadId]: upsertById(prev.turnsByThread[turn.threadId] ?? [], turn, (t) => t.turnId, false),
+        },
+        threads: prev.threads.map((thread) => thread.threadId === turn.threadId
+          ? { ...thread, status: "error" } : thread),
+      }));
+      break;
+    }
     case "ssh_status_changed":
       storeActions.setSshConnected(event.identity, event.connected, event.agents);
       break;
@@ -1120,8 +1142,13 @@ export function handleEngineEvent(event: EngineEvent) {
           false
         );
         const { [event.turn.turnId]: _droppedLive, ...restLive } = prev.liveTrajectoryByTurn;
+        const turnSaveFailures = { ...prev.turnSaveFailures };
+        if (turnSaveFailures[event.turn.threadId]?.turn.turnId === event.turn.turnId) {
+          delete turnSaveFailures[event.turn.threadId];
+        }
         return {
           ...prev,
+          turnSaveFailures,
           turnsByThread: {
             ...prev.turnsByThread,
             [event.turn.threadId]: updated,
@@ -1466,6 +1493,7 @@ async function bootstrap() {
     // Replay synchronously in delivery order. Snapshot entities are upserts;
     // deletions and resolved gates must win over an older snapshot. Keep
     // buffering during replay in case a subscriber synchronously emits.
+    for (const failure of boot.unsavedTurns ?? []) handleEngineEvent({ type: "turn_save_failed", failure });
     for (let index = 0; index < events.length; index++) handleEngineEvent(events[index]!);
     events.length = 0;
     buffering = false;
@@ -1752,13 +1780,13 @@ function updateQueuedMessage(threadId: string, item: QueuedMessage) {
 // The turn and the thread can become idle in separate events. Wait for both
 // and for any automatic review. A send acknowledgement alone is not enough.
 function scheduleNextMessage(threadId: string) {
-  if (!state.messageQueues[threadId] || state.preparingThreads[threadId]) return;
+  if (!state.messageQueues[threadId] || state.preparingThreads[threadId] || state.turnSaveFailures[threadId]) return;
   const thread = state.threads.find((th) => th.threadId === threadId);
   if (!thread || isThreadRunning(thread, state.turnsByThread[threadId]?.at(-1))) return;
   queueMicrotask(async () => {
     const queue = state.messageQueues[threadId];
     if (!queue || queue.paused || queueDrags.has(threadId) || queueWrites.has(threadId) ||
-        state.preparingThreads[threadId] || state.forkingThreads[threadId]) return;
+        state.preparingThreads[threadId] || state.forkingThreads[threadId] || state.turnSaveFailures[threadId]) return;
     const current = state.threads.find((th) => th.threadId === threadId);
     if (!current || isThreadRunning(current, state.turnsByThread[threadId]?.at(-1))) return;
     const [head, ...rest] = queue.items;
@@ -1858,6 +1886,15 @@ async function prepareRecovery(threadId: string) {
 export const storeActions = {
   pauseMessageQueue,
   flushMessageQueue,
+  async retryTurnSave(threadId: string) {
+    const failure = state.turnSaveFailures[threadId];
+    if (!failure) return;
+    try {
+      await cmd.retryTurnSave(threadId, failure.turn.turnId);
+    } catch (error) {
+      pushToast(errorMessage(error), "error");
+    }
+  },
   init() {
     if (!initTask) {
       const task = bootstrap().finally(() => {
@@ -2905,7 +2942,7 @@ export const storeActions = {
 
   resumeMessageQueue(threadId: string) {
     const queue = state.messageQueues[threadId];
-    if (!queue?.paused || state.preparingThreads[threadId] || state.forkingThreads[threadId]) return;
+    if (!queue?.paused || state.preparingThreads[threadId] || state.forkingThreads[threadId] || state.turnSaveFailures[threadId]) return;
     if (queue.items[0]?.unsaved) {
       void retainFirstSubmission(queue.items[0]);
       return;
@@ -2926,6 +2963,10 @@ export const storeActions = {
   },
 
   async sendMessage(input: SendMessageInput, queued?: QueueSettings, item?: QueuedMessage) {
+    if (state.turnSaveFailures[input.threadId]) {
+      pushToast(state.settings.locale === "zh-CN" ? "请先重试保存上一轮结果。" : "Retry saving the previous turn first.", "error");
+      return false;
+    }
     if (savingComputerScopes.has(input.threadId)) {
       pushToast(createTranslator(state.settings.locale)("computerScopeBusy"), "warn");
       return false;

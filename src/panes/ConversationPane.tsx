@@ -1329,7 +1329,7 @@ function useRetryAfter(iso: string | null) {
 }
 
 export const ConversationPane: React.FC = () => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
   const draftThread = useStoreSelector((s) => s.draftThread);
   const thread = useStoreSelector((s) =>
@@ -1348,6 +1348,7 @@ export const ConversationPane: React.FC = () => {
   );
   const hasProjects = useStoreSelector((s) => s.projects.length > 0);
   const turns = useThreadTurns(activeThreadId);
+  const saveFailure = useStoreSelector((s) => activeThreadId ? s.turnSaveFailures[activeThreadId] : undefined);
   const pendingApprovals = useStoreSelector((s) => s.pendingApprovals);
   const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
   const scrollToTurnSeq = useStoreSelector((s) => s.scrollToTurnSeq);
@@ -1786,6 +1787,18 @@ export const ConversationPane: React.FC = () => {
           </ErrorBoundary>
         ) : history}
       </div>
+
+      {saveFailure && (
+        <div className="pending-gate-banner" role="alert">
+          <span>{locale === "zh-CN"
+            ? "本轮已执行，但结果尚未保存。队列已暂停，请勿关闭应用。"
+            : "This turn ran but its result is not saved. The queue is paused; keep the app open."}
+            {" "}{saveFailure.error}</span>
+          <button className="btn" onClick={() => void storeActions.retryTurnSave(thread.threadId)}>
+            {locale === "zh-CN" ? "重试保存（不重新执行）" : "Retry save (no rerun)"}
+          </button>
+        </div>
+      )}
 
       {!runningTurn && (preparing || (isTurnRunning && !loaded)) && (
         <div className="conversation-column">

@@ -620,9 +620,7 @@ impl OllieEngine {
                 self.store
                     .create_queued_turn(entry, &persisted_turn, update)?
             } else {
-                self.store.create_turn(&persisted_turn)?;
-                self.store
-                    .update_thread_runtime_state(&thread.thread_id, update)?
+                self.store.start_turn(&persisted_turn, update)?
             }
         };
         if let Some(ref acc) = selected_account {
@@ -666,7 +664,7 @@ impl OllieEngine {
         };
 
         let turn_for_task = persisted_turn.clone();
-        tokio::spawn(async move {
+        self.spawn_turn_task(async move {
             let follow_up = engine
                 .execute_turn_task(
                     turn_for_task,
@@ -1130,39 +1128,17 @@ impl OllieEngine {
             }
         }
 
-        let persisted = if remote_confirmed {
-            self.store.finish_ssh_turn(&turn)
-        } else {
-            self.store.update_turn(&turn)
+        let binding = match &role {
+            TurnRole::Writer { binding, .. } if !binding.session_id.is_empty() => Some(binding.clone()),
+            _ => None,
         };
-        if let Err(ref err) = persisted {
-            warn!(turn_id = %turn.turn_id, error = %err, "failed to persist finalized turn");
-        } else if let Err(err) = self
-            .store
-            .save_turn_trajectory(&turn.turn_id, &trajectory_steps)
-        {
-            warn!(turn_id = %turn.turn_id, error = %err, "failed to persist turn trajectory");
-        }
-
-        if let TurnRole::Writer { binding, .. } = &role {
-            if !binding.session_id.is_empty() && persisted.is_ok() {
-                if let Err(err) = self.store.bind_session(binding) {
-                    warn!(error=%err,"failed to persist session binding");
-                }
-            }
-        }
-        let updated_thread = match self
-            .store
-            .update_thread_runtime_state(&thread_id, thread_update)
-        {
+        let updated_thread = match self.persist_finalized_turn(ollie_storage::TurnCommit {
+            turn: turn.clone(), trajectory: trajectory_steps, thread_update,
+            binding, remote_confirmed,
+        }) {
             Ok(thread) => Some(thread),
-            Err(err) => {
-                warn!(
-                    thread_id = %thread_id,
-                    turn_id = %turn.turn_id,
-                    error = %err,
-                    "failed to persist finalized thread runtime state"
-                );
+            Err(error) => {
+                warn!(turn_id = %turn.turn_id, %error, "turn result retained for a save-only retry");
                 None
             }
         };
@@ -1171,7 +1147,6 @@ impl OllieEngine {
         self.refresh_keep_awake_and_tray();
         let follow_up = if let Some(agent) = reviewer.filter(|_| {
             turn.status == TurnStatus::Completed
-                && persisted.is_ok()
                 && updated_thread.is_some()
                 && lease.check().is_ok()
         }) {
@@ -1187,8 +1162,8 @@ impl OllieEngine {
             None
         };
 
-        self.emit(EngineEvent::TurnFinished { turn });
         if let Some(thread) = updated_thread {
+            self.emit(EngineEvent::TurnFinished { turn });
             self.emit(EngineEvent::ThreadUpdated { thread });
         }
         follow_up
