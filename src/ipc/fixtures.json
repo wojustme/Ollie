@@ -1,0 +1,355 @@
+{
+  "approval": {
+    "agentId": "ollie",
+    "approvalId": "approval_fixture",
+    "createdAt": "2026-01-01T00:00:00.000Z",
+    "decidedAt": null,
+    "detail": {
+      "arguments": {},
+      "category": "web",
+      "ollieAction": "external",
+      "target": "fixture"
+    },
+    "riskLevel": "medium",
+    "shortCode": "FIXT",
+    "status": "pending",
+    "targetSummary": "local fixture",
+    "threadId": "thread_fixture",
+    "toolName": "web_fetch",
+    "turnId": "turn_fixture"
+  },
+  "bootstrap": {
+    "accounts": [],
+    "appVersion": "1.8.0",
+    "arch": "fixture",
+    "availableIdes": [],
+    "customAgents": [],
+    "keepAwakeActive": false,
+    "onBattery": false,
+    "pendingApprovals": [],
+    "pendingQuestions": [],
+    "platform": "fixture",
+    "projects": [],
+    "settings": {
+      "agentOverrides": {},
+      "browserUse": {
+        "binaryPath": null,
+        "cdpEndpoint": null,
+        "customExtensionIds": [],
+        "enabled": true,
+        "extensionEnabled": true,
+        "extensionGroupTabs": true,
+        "headless": false,
+        "viewportHeight": 800,
+        "viewportWidth": 1280
+      },
+      "computerUse": {
+        "allowTerminalApps": false,
+        "customBlockedApps": [],
+        "driver": "auto",
+        "emergencyStopShortcut": "fixture-shortcut",
+        "enabled": false,
+        "maxScreenshotDimension": 1280,
+        "restorePreviousFocus": false
+      },
+      "defaultAgentId": "codex",
+      "keepAwakeMode": "auto",
+      "locale": "zh-CN",
+      "mcpServers": [],
+      "minimizeToTray": true,
+      "performanceMode": "balanced",
+      "preferredIde": "cursor",
+      "sendShortcut": "enter",
+      "sidebarWidth": 280,
+      "theme": "light"
+    },
+    "threads": [
+      {
+        "activeAgentId": "codex",
+        "activeModelId": null,
+        "archived": false,
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "executionMode": "supervised",
+        "historyEpoch": 0,
+        "inferenceSpeed": null,
+        "nativeSessionAgentId": null,
+        "nativeSessionId": null,
+        "pinned": false,
+        "projectId": null,
+        "reasoningEffort": null,
+        "status": "idle",
+        "threadId": "thread_fixture",
+        "title": "Fixture",
+        "totalInputTokens": 0,
+        "totalOutputTokens": 0,
+        "updatedAt": "2026-01-01T00:00:01.000Z",
+        "worktreeBranch": null,
+        "worktreePath": null
+      }
+    ],
+    "unsavedTurns": []
+  },
+  "cancelled": {
+    "code": "cancelled",
+    "message": "cancelled: 已停止本地模拟任务",
+    "retryable": false
+  },
+  "control": {
+    "active": false,
+    "emergencyStopShortcut": "fixture-shortcut",
+    "queuedCount": 0,
+    "targetApp": null,
+    "targetWindowTitle": null,
+    "threadId": null
+  },
+  "events": [
+    {
+      "thread": {
+        "activeAgentId": "codex",
+        "activeModelId": null,
+        "archived": false,
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "executionMode": "supervised",
+        "historyEpoch": 0,
+        "inferenceSpeed": null,
+        "nativeSessionAgentId": null,
+        "nativeSessionId": null,
+        "pinned": false,
+        "projectId": null,
+        "reasoningEffort": null,
+        "status": "idle",
+        "threadId": "thread_fixture",
+        "title": "Fixture",
+        "totalInputTokens": 0,
+        "totalOutputTokens": 0,
+        "updatedAt": "2026-01-01T00:00:01.000Z",
+        "worktreeBranch": null,
+        "worktreePath": null
+      },
+      "type": "thread_updated"
+    },
+    {
+      "turn": {
+        "agentId": "codex",
+        "assistantText": "fixture result",
+        "attachments": [],
+        "completedAt": "2026-01-01T00:00:01.000Z",
+        "contextMode": "replay_folded",
+        "errorMessage": null,
+        "executionMode": "supervised",
+        "footprint": null,
+        "handoffFromAgentId": null,
+        "inferenceSpeed": null,
+        "modelId": null,
+        "planItems": [],
+        "postSnapshotRef": null,
+        "preSnapshotRef": null,
+        "prompt": "fixture only",
+        "reasoningEffort": null,
+        "reasoningText": "",
+        "reviewOfSeq": null,
+        "seq": 1,
+        "startedAt": "2026-01-01T00:00:00.000Z",
+        "status": "completed",
+        "steeringNotes": [],
+        "threadId": "thread_fixture",
+        "toolCalls": [],
+        "turnId": "turn_fixture",
+        "usage": null
+      },
+      "type": "turn_started"
+    },
+    {
+      "reasoningDelta": null,
+      "textDelta": "fixture",
+      "threadId": "thread_fixture",
+      "turnId": "turn_fixture",
+      "type": "turn_delta"
+    },
+    {
+      "turn": {
+        "agentId": "codex",
+        "assistantText": "fixture result",
+        "attachments": [],
+        "completedAt": "2026-01-01T00:00:01.000Z",
+        "contextMode": "replay_folded",
+        "errorMessage": null,
+        "executionMode": "supervised",
+        "footprint": null,
+        "handoffFromAgentId": null,
+        "inferenceSpeed": null,
+        "modelId": null,
+        "planItems": [],
+        "postSnapshotRef": null,
+        "preSnapshotRef": null,
+        "prompt": "fixture only",
+        "reasoningEffort": null,
+        "reasoningText": "",
+        "reviewOfSeq": null,
+        "seq": 1,
+        "startedAt": "2026-01-01T00:00:00.000Z",
+        "status": "completed",
+        "steeringNotes": [],
+        "threadId": "thread_fixture",
+        "toolCalls": [],
+        "turnId": "turn_fixture",
+        "usage": null
+      },
+      "type": "turn_finished"
+    },
+    {
+      "approval": {
+        "agentId": "ollie",
+        "approvalId": "approval_fixture",
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "decidedAt": null,
+        "detail": {
+          "arguments": {},
+          "category": "web",
+          "ollieAction": "external",
+          "target": "fixture"
+        },
+        "riskLevel": "medium",
+        "shortCode": "FIXT",
+        "status": "pending",
+        "targetSummary": "local fixture",
+        "threadId": "thread_fixture",
+        "toolName": "web_fetch",
+        "turnId": "turn_fixture"
+      },
+      "type": "approval_requested"
+    },
+    {
+      "code": "cancelled",
+      "reason": "cancelled: 已停止本地模拟任务",
+      "threadId": "thread_fixture",
+      "turnSeq": 1,
+      "type": "review_skipped"
+    }
+  ],
+  "llm": {
+    "chatgpt": {
+      "accounts": [],
+      "activeId": null
+    },
+    "primary": "",
+    "providers": [
+      {
+        "connected": false,
+        "id": "deepseek",
+        "models": [
+          {
+            "context": 1048576,
+            "efforts": [
+              "none",
+              "low",
+              "high",
+              "max"
+            ],
+            "enabled": true,
+            "id": "deepseek-flash",
+            "name": "DeepSeek Flash",
+            "tools": true,
+            "vision": true
+          },
+          {
+            "context": 1048576,
+            "efforts": [
+              "none",
+              "low",
+              "high",
+              "max"
+            ],
+            "enabled": true,
+            "id": "deepseek-v4-pro",
+            "name": "DeepSeek V4 Pro",
+            "tools": true,
+            "vision": false
+          }
+        ],
+        "name": "DeepSeek",
+        "protocol": "openai-completions",
+        "url": "https://api.deepseek.com",
+        "version": ""
+      },
+      {
+        "connected": false,
+        "id": "chatgpt",
+        "models": [],
+        "name": "ChatGPT",
+        "protocol": "openai-responses",
+        "url": "https://api.openai.com/v1",
+        "version": ""
+      }
+    ],
+    "reasoningEffort": null,
+    "searchFallback": null
+  },
+  "patchNull": {
+    "activeAgentId": null,
+    "activeModelId": null,
+    "archived": null,
+    "executionMode": null,
+    "pinned": null,
+    "threadId": "thread_fixture",
+    "title": null
+  },
+  "patchUnset": {
+    "activeAgentId": null,
+    "archived": null,
+    "executionMode": null,
+    "pinned": null,
+    "threadId": "thread_fixture",
+    "title": null
+  },
+  "thread": {
+    "activeAgentId": "codex",
+    "activeModelId": null,
+    "archived": false,
+    "createdAt": "2026-01-01T00:00:00.000Z",
+    "executionMode": "supervised",
+    "historyEpoch": 0,
+    "inferenceSpeed": null,
+    "nativeSessionAgentId": null,
+    "nativeSessionId": null,
+    "pinned": false,
+    "projectId": null,
+    "reasoningEffort": null,
+    "status": "idle",
+    "threadId": "thread_fixture",
+    "title": "Fixture",
+    "totalInputTokens": 0,
+    "totalOutputTokens": 0,
+    "updatedAt": "2026-01-01T00:00:01.000Z",
+    "worktreeBranch": null,
+    "worktreePath": null
+  },
+  "turn": {
+    "agentId": "codex",
+    "assistantText": "fixture result",
+    "attachments": [],
+    "completedAt": "2026-01-01T00:00:01.000Z",
+    "contextMode": "replay_folded",
+    "errorMessage": null,
+    "executionMode": "supervised",
+    "footprint": null,
+    "handoffFromAgentId": null,
+    "inferenceSpeed": null,
+    "modelId": null,
+    "planItems": [],
+    "postSnapshotRef": null,
+    "preSnapshotRef": null,
+    "prompt": "fixture only",
+    "reasoningEffort": null,
+    "reasoningText": "",
+    "reviewOfSeq": null,
+    "seq": 1,
+    "startedAt": "2026-01-01T00:00:00.000Z",
+    "status": "completed",
+    "steeringNotes": [],
+    "threadId": "thread_fixture",
+    "toolCalls": [],
+    "turnId": "turn_fixture",
+    "usage": null
+  }
+}

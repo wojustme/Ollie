@@ -198,6 +198,7 @@ pub enum Request {
     },
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecoveryTarget {
@@ -481,6 +482,7 @@ pub struct Probe {
     pub protocol_version: u32,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Directories {
@@ -489,6 +491,7 @@ pub struct Directories {
     pub truncated: bool,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Directory {

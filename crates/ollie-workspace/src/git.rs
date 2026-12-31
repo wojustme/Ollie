@@ -649,6 +649,7 @@ pub(crate) fn env_kv(key: &'static str, val: impl AsRef<OsStr>) -> (&'static str
 }
 
 /// Local branch and remote listing for a Git repository.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitBranchesInfo {
@@ -658,6 +659,7 @@ pub struct GitBranchesInfo {
 }
 
 /// Result of pushing a local branch to a Git remote.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitPushResult {
@@ -667,6 +669,7 @@ pub struct GitPushResult {
 }
 
 /// Result of creating a Pull Request via `gh`.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestResult {

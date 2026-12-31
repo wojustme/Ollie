@@ -3,6 +3,7 @@
 use super::*;
 use serde::Serialize;
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeletionState {
@@ -17,6 +18,7 @@ pub enum DeletionState {
     ChatEmpty,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeletionEntry {

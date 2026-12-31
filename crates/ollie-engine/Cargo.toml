@@ -59,6 +59,13 @@ cfb = "0.17"
 rusqlite.workspace = true
 rsa = "0.10"
 
+[dependencies.ts-rs]
+workspace = true
+optional = true
+
+[features]
+bindings = ["dep:ts-rs", "ollie-core/bindings", "ollie-workspace/bindings", "ollie-remote/bindings"]
+
 # The test harness only checks argument parsing. The live check requires cargo run.
 [[example]]
 name = "builtin_live"

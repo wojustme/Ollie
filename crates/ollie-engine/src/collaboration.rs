@@ -82,6 +82,7 @@ impl OllieEngine {
                 thread_id,
                 turn_seq: seq,
                 reason: err.to_string(),
+                code: Some(ollie_core::IpcError::from(&err).code),
             });
         }
     }

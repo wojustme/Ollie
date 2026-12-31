@@ -133,6 +133,11 @@ jobs:
       - name: Typecheck frontend
         run: pnpm run typecheck
 
+      - name: Check generated IPC contract
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx-deployment-target }}
+        run: pnpm run check:ipc
+
       - name: Typecheck Chrome extension
         run: pnpm run typecheck:extension
 

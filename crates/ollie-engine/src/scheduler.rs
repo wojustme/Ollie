@@ -52,6 +52,7 @@ struct Reservation {
     cancel: CancellationToken,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduledTask {

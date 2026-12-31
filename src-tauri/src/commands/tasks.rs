@@ -1,6 +1,7 @@
 //! Explicit local commands for the workbench. Only the desktop main window
 //! can start a task. Its working directory always comes from the engine.
-use super::err_to_string;
+use ollie_core::IpcError;
+use super::err_to_ipc;
 use crate::engine::OllieEngine;
 use ollie_core::LandingRequest;
 use ollie_workspace::LandingCheckout;
@@ -22,6 +23,7 @@ const MAX_PER_SCOPE: usize = 10;
 const MAX_RUNNING: usize = 8;
 const MAX_PORTS: usize = 16;
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskKind {
@@ -32,6 +34,7 @@ pub enum TaskKind {
     Setup,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Status {
@@ -48,6 +51,7 @@ impl Status {
     }
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkbenchTask {
@@ -56,6 +60,7 @@ pub struct WorkbenchTask {
     stale: bool,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskLog {
@@ -65,6 +70,8 @@ pub struct TaskLog {
     log: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[cfg_attr(feature = "bindings", ts(optional_fields = nullable))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectCheck {
@@ -75,7 +82,7 @@ pub struct ProjectCheck {
 }
 
 impl ProjectCheck {
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self) -> Result<(), IpcError> {
         if !matches!(self.kind, TaskKind::Test | TaskKind::Lint | TaskKind::Build)
             || self.command.trim().is_empty()
             || self.command.len() > 8192
@@ -87,12 +94,13 @@ impl ProjectCheck {
                     || name.chars().any(char::is_control)
             })
         {
-            return Err("Invalid project check".into());
+            return Err(IpcError::invalid_input("Invalid project check"));
         }
         Ok(())
     }
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LandingCheck {
@@ -102,6 +110,7 @@ struct LandingCheck {
     selected_indices: Vec<usize>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskInfo {
@@ -116,9 +125,9 @@ struct TaskInfo {
     log_cursor: u64,
     ports: Vec<u16>,
     revision: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     check_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     landing: Option<LandingCheck>,
 }
 
@@ -173,6 +182,7 @@ impl Managed {
     }
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ActiveTask {
@@ -267,7 +277,7 @@ impl TaskRunner {
             .collect()
     }
 
-    fn find(&self, project: &str, thread: Option<&str>, id: &str) -> Result<Shared, String> {
+    fn find(&self, project: &str, thread: Option<&str>, id: &str) -> Result<Shared, IpcError> {
         self.pool
             .lock()
             .tasks
@@ -284,11 +294,11 @@ impl TaskRunner {
         id: &str,
         root: &Path,
         cursor: Option<u64>,
-    ) -> Result<TaskLog, String> {
+    ) -> Result<TaskLog, IpcError> {
         let state = self.find(project, thread, id)?;
         let run = state.lock();
         if run.binding != root {
-            return Err("Workspace changed. Reload the task list.".into());
+            return Err(IpcError::invalid_input("Workspace changed. Reload the task list."));
         }
         Ok(run.read_log(cursor))
     }
@@ -300,7 +310,7 @@ impl TaskRunner {
         thread: Option<String>,
         kind: TaskKind,
         command: String,
-    ) -> Result<WorkbenchTask, String> {
+    ) -> Result<WorkbenchTask, IpcError> {
         self.launch(
             root,
             project,
@@ -323,7 +333,7 @@ impl TaskRunner {
         thread: Option<String>,
         check: ProjectCheck,
         mut checkout: Option<LandingCheckout>,
-    ) -> Result<WorkbenchTask, String> {
+    ) -> Result<WorkbenchTask, IpcError> {
         let ProjectCheck {
             kind,
             command,
@@ -341,10 +351,10 @@ impl TaskRunner {
                     selected_indices: std::mem::take(&mut dir.selected_indices),
                 }),
             ),
-            _ => return Err("Missing landing checkout or request".into()),
+            _ => return Err(IpcError::invalid_input("Missing landing checkout or request")),
         };
         if command.trim().is_empty() || command.len() > 8192 || command.contains('\0') {
-            return Err("Enter a valid command (up to 8192 bytes)".into());
+            return Err(IpcError::invalid_input("Enter a valid command (up to 8192 bytes)"));
         }
         let revision = match kind {
             TaskKind::Server | TaskKind::Setup => None,
@@ -354,11 +364,11 @@ impl TaskRunner {
             .as_ref()
             .is_some_and(|dir| revision.as_ref() != Some(&dir.tree))
         {
-            return Err("Unable to verify the temporary Git tree".into());
+            return Err(IpcError::invalid_input("Unable to verify the temporary Git tree"));
         }
         let mut pool = self.pool.lock();
         if pool.closed {
-            return Err("Workbench is closing".into());
+            return Err(IpcError::invalid_input("Workbench is closing"));
         }
         let mut running = 0;
         for entry in &pool.tasks {
@@ -370,15 +380,15 @@ impl TaskRunner {
                     && (matches!(kind, TaskKind::Setup | TaskKind::Lint | TaskKind::Build)
                         || current.task.command == command);
                 if duplicate {
-                    return Err("A task of this kind is already running in this workspace".into());
+                    return Err(IpcError::invalid_input("A task of this kind is already running in this workspace"));
                 }
             }
         }
         if running >= MAX_RUNNING {
-            return Err("Stop a running task before starting another".into());
+            return Err(IpcError::invalid_input("Stop a running task before starting another"));
         }
 
-        let child = shell(&root, &command).spawn().map_err(|e| e.to_string())?;
+        let child = shell(&root, &command).spawn().map_err(IpcError::internal)?;
         let task = TaskInfo {
             task_id: ollie_core::new_id("job"),
             kind,
@@ -480,10 +490,10 @@ impl Run {
         }
     }
 
-    fn stop(&mut self) -> Result<(), String> {
+    fn stop(&mut self) -> Result<(), IpcError> {
         if self.task.status == Status::Running {
             if let Some(pid) = self.pid {
-                terminate_group(pid).map_err(|e| e.to_string())?;
+                terminate_group(pid).map_err(IpcError::internal)?;
                 self.task.status = Status::Stopping;
                 self.task.ports.clear();
             }
@@ -523,7 +533,7 @@ impl Run {
             .extend(&text.as_bytes()[text.len().saturating_sub(LOG_BYTES)..]);
     }
 
-    fn origin(&self, port: u16) -> Result<String, String> {
+    fn origin(&self, port: u16) -> Result<String, IpcError> {
         if self.task.status == Status::Running
             && self.pid.is_some()
             && self.task.ports.contains(&port)
@@ -533,7 +543,7 @@ impl Run {
             }
             return Ok(format!("http://localhost:{port}/"));
         }
-        Err("No running server advertised this local port".into())
+        Err(IpcError::invalid_input("No running server advertised this local port"))
     }
 }
 
@@ -564,11 +574,11 @@ fn local_origin(word: &str) -> Option<(u16, String)> {
 // mention unrelated hosts. Query only this task's process group, once per
 // interval independent of webview polling. Never open a logged path or query.
 #[cfg(target_os = "macos")]
-async fn refresh_listeners(state: &Shared) -> Result<(), String> {
+async fn refresh_listeners(state: &Shared) -> Result<(), IpcError> {
     let pid = {
         let run = state.lock();
         if run.task.kind != TaskKind::Server || run.task.status != Status::Running {
-            return Err("Server is not running".into());
+            return Err(IpcError::invalid_input("Server is not running"));
         }
         run.pid.ok_or("Server has exited")?
     };
@@ -589,15 +599,15 @@ async fn refresh_listeners(state: &Shared) -> Result<(), String> {
     )
     .await
     .map_err(|_| "Local port detection timed out".to_owned())?
-    .map_err(|e| e.to_string())?;
+    .map_err(IpcError::internal)?;
     let mut run = state.lock();
     if run.pid != Some(pid) || run.task.status != Status::Running {
-        return Err("Server has exited".into());
+        return Err(IpcError::invalid_input("Server has exited"));
     }
     run.task.ports.clear();
     // lsof exits 1 when the listener set is empty.
     if !output.status.success() && output.status.code() != Some(1) {
-        return Err("Could not inspect local server ports".into());
+        return Err(IpcError::invalid_input("Could not inspect local server ports"));
     }
     let mut wildcard = "127.0.0.1";
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -879,11 +889,11 @@ async fn revision(root: &Path) -> Option<String> {
     .flatten()
 }
 
-pub(super) fn main_window(window: &WebviewWindow) -> Result<(), String> {
+pub(super) fn main_window(window: &WebviewWindow) -> Result<(), IpcError> {
     if window.label() == "main" {
         Ok(())
     } else {
-        Err("Only the main window can access workbench tasks".into())
+        Err(IpcError::permission_denied("Only the main window can access workbench tasks"))
     }
 }
 
@@ -896,13 +906,13 @@ pub async fn start_workbench_task(
     project_id: String,
     kind: TaskKind,
     command: String,
-) -> Result<WorkbenchTask, String> {
+) -> Result<WorkbenchTask, IpcError> {
     main_window(&window)?;
     let _guard = super::WORKBENCH_LIFECYCLE.read().await;
     let root = engine
         .workbench_root(thread_id.as_deref(), Some(&project_id))
         .await
-        .map_err(err_to_string)?;
+        .map_err(err_to_ipc)?;
     runner
         .start(root, project_id, thread_id, kind, command)
         .await
@@ -916,7 +926,7 @@ pub async fn start_project_check(
     project_id: String,
     thread_id: Option<String>,
     check: ProjectCheck,
-) -> Result<WorkbenchTask, String> {
+) -> Result<WorkbenchTask, IpcError> {
     main_window(&window)?;
     check.validate()?;
     let _guard = super::WORKBENCH_LIFECYCLE.read().await;
@@ -927,13 +937,13 @@ pub async fn start_project_check(
         let (root, checkout) = engine
             .prepare_landing_check(&project_id, thread, request)
             .await
-            .map_err(err_to_string)?;
+            .map_err(err_to_ipc)?;
         (root, Some(checkout))
     } else {
         let root = engine
             .workbench_root(thread_id.as_deref(), Some(&project_id))
             .await
-            .map_err(err_to_string)?;
+            .map_err(err_to_ipc)?;
         (root, None)
     };
     runner
@@ -948,7 +958,7 @@ pub async fn list_workbench_tasks(
     runner: State<'_, TaskRunner>,
     thread_id: Option<String>,
     project_id: String,
-) -> Result<Vec<WorkbenchTask>, String> {
+) -> Result<Vec<WorkbenchTask>, IpcError> {
     main_window(&window)?;
     let root = engine
         .workbench_binding(thread_id.as_deref(), &project_id)
@@ -965,11 +975,11 @@ pub async fn read_workbench_log(
     thread_id: Option<String>,
     task_id: String,
     cursor: Option<u64>,
-) -> Result<TaskLog, String> {
+) -> Result<TaskLog, IpcError> {
     main_window(&window)?;
     let root = engine
         .workbench_binding(thread_id.as_deref(), &project_id)
-        .map_err(err_to_string)?;
+        .map_err(err_to_ipc)?;
     runner.read_log(&project_id, thread_id.as_deref(), &task_id, &root, cursor)
 }
 
@@ -980,7 +990,7 @@ pub fn stop_workbench_task(
     project_id: String,
     thread_id: Option<String>,
     task_id: String,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     main_window(&window)?;
     runner
         .find(&project_id, thread_id.as_deref(), &task_id)?
@@ -994,13 +1004,13 @@ pub async fn workbench_revision(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: Option<String>,
     project_id: String,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, IpcError> {
     main_window(&window)?;
     let _guard = super::WORKBENCH_LIFECYCLE.read().await;
     let root = engine
         .workbench_root(thread_id.as_deref(), Some(&project_id))
         .await
-        .map_err(err_to_string)?;
+        .map_err(err_to_ipc)?;
     Ok(revision(&root).await)
 }
 
@@ -1013,14 +1023,14 @@ pub async fn open_workbench_port(
     thread_id: Option<String>,
     task_id: String,
     port: u16,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     main_window(&window)?;
     let state = runner.find(&project_id, thread_id.as_deref(), &task_id)?;
     let root = engine
         .workbench_binding(thread_id.as_deref(), &project_id)
-        .map_err(err_to_string)?;
+        .map_err(err_to_ipc)?;
     if state.lock().task.cwd != root {
-        return Err("Workspace changed. Start a new server.".into());
+        return Err(IpcError::invalid_input("Workspace changed. Start a new server."));
     }
     #[cfg(target_os = "macos")]
     refresh_listeners(&state).await?;
@@ -1040,12 +1050,12 @@ pub async fn open_workbench_port(
         .arg(url)
         .status()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(IpcError::internal)?
         .success()
     {
         Ok(())
     } else {
-        Err("Failed to open local preview".into())
+        Err(IpcError::invalid_input("Failed to open local preview"))
     }
 }
 

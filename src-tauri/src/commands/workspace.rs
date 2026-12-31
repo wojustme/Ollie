@@ -1,6 +1,7 @@
 //! Git worktree diff, hidden-ref snapshot revert, and landing IPC commands.
 
-use crate::commands::err_to_string;
+use ollie_core::IpcError;
+use crate::commands::err_to_ipc;
 use crate::engine::OllieEngine;
 use ollie_core::{
     LandWorktreeResult, LandingPreview, LandingRequest, ThreadRecord, WorktreeDiffResponse,
@@ -15,11 +16,11 @@ pub async fn get_thread_diff(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
     turn_seq: Option<i64>,
-) -> Result<WorktreeDiffResponse, String> {
+) -> Result<WorktreeDiffResponse, IpcError> {
     engine
         .get_thread_diff(&thread_id, turn_seq)
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -27,12 +28,12 @@ pub async fn get_thread_diff_count(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
     after_turn_seq: Option<i64>,
-) -> Result<usize, String> {
+) -> Result<usize, IpcError> {
     engine
         .get_thread_diff_view(&thread_id, None, DiffView::Count { after_turn_seq })
         .await
         .map(|diff| diff.files.len())
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -43,7 +44,7 @@ pub async fn get_thread_diff_summary(
     preview_path: Option<String>,
     include_stats: Option<bool>,
     head_ref: Option<String>,
-) -> Result<WorktreeDiffResponse, String> {
+) -> Result<WorktreeDiffResponse, IpcError> {
     let include_stats = include_stats.unwrap_or(true);
     let pinned_head = if turn_seq.is_none() {
         head_ref.as_deref()
@@ -69,7 +70,7 @@ pub async fn get_thread_diff_summary(
     engine
         .get_thread_diff_view(&thread_id, turn_seq, view)
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -81,7 +82,7 @@ pub async fn get_thread_file_diff(
     old_path: Option<String>,
     head_ref: Option<String>,
     omit_raw_diff: Option<bool>,
-) -> Result<WorktreeDiffResponse, String> {
+) -> Result<WorktreeDiffResponse, IpcError> {
     let view = DiffView::File {
         path: &path,
         old_path: old_path.as_deref(),
@@ -90,7 +91,7 @@ pub async fn get_thread_file_diff(
     let mut diff = engine
         .get_thread_diff_view(&thread_id, turn_seq, view)
         .await
-        .map_err(err_to_string)?;
+        .map_err(err_to_ipc)?;
     // The file viewer reads files[].patch. Avoid serializing a second copy
     // of up to 128 KiB, but preserve the response for legacy callers.
     if omit_raw_diff == Some(true) {
@@ -104,38 +105,38 @@ pub async fn preview_recovery(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
     target: RecoveryTarget,
-) -> Result<RecoveryPreview, String> {
+) -> Result<RecoveryPreview, IpcError> {
     engine
         .preview_recovery(&thread_id, target)
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
 pub async fn apply_recovery(
     engine: State<'_, Arc<OllieEngine>>,
     stamp: RecoveryStamp,
-) -> Result<ThreadRecord, String> {
-    engine.apply_recovery(stamp).await.map_err(err_to_string)
+) -> Result<ThreadRecord, IpcError> {
+    engine.apply_recovery(stamp).await.map_err(err_to_ipc)
 }
 
 #[tauri::command]
 pub async fn list_rescues(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
-) -> Result<Vec<Rescue>, String> {
-    engine.list_rescues(&thread_id).await.map_err(err_to_string)
+) -> Result<Vec<Rescue>, IpcError> {
+    engine.list_rescues(&thread_id).await.map_err(err_to_ipc)
 }
 
 #[tauri::command]
 pub async fn export_thread_patch(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
-) -> Result<Option<std::path::PathBuf>, String> {
+) -> Result<Option<std::path::PathBuf>, IpcError> {
     engine
         .export_thread_patch(&thread_id)
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -145,7 +146,7 @@ pub async fn list_workspace_files(
     project_id: Option<String>,
     query: Option<String>,
     limit: Option<usize>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, IpcError> {
     engine
         .list_workspace_files(
             thread_id.as_deref(),
@@ -154,7 +155,7 @@ pub async fn list_workspace_files(
             limit.unwrap_or(40),
         )
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -162,11 +163,11 @@ pub async fn preview_land_worktree(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
     target_branch: String,
-) -> Result<LandingPreview, String> {
+) -> Result<LandingPreview, IpcError> {
     engine
         .preview_land_worktree(&thread_id, &target_branch)
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -177,11 +178,11 @@ pub async fn landing_file_patch(
     head_ref: String,
     path: String,
     old_path: Option<String>,
-) -> Result<String, String> {
+) -> Result<String, IpcError> {
     engine
         .landing_file_patch(&thread_id, &base_ref, &head_ref, &path, old_path.as_deref())
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -189,22 +190,22 @@ pub async fn land_worktree(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
     request: LandingRequest,
-) -> Result<LandWorktreeResult, String> {
+) -> Result<LandWorktreeResult, IpcError> {
     engine
         .land_worktree(&thread_id, &request)
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
 pub async fn list_project_branches(
     engine: State<'_, Arc<OllieEngine>>,
     project_id: String,
-) -> Result<ollie_workspace::GitBranchesInfo, String> {
+) -> Result<ollie_workspace::GitBranchesInfo, IpcError> {
     engine
         .list_project_branches(&project_id)
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -213,11 +214,11 @@ pub async fn push_project_branch(
     project_id: String,
     branch: String,
     remote: Option<String>,
-) -> Result<ollie_workspace::GitPushResult, String> {
+) -> Result<ollie_workspace::GitPushResult, IpcError> {
     engine
         .push_project_branch(&project_id, &branch, remote.as_deref())
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -228,9 +229,9 @@ pub async fn create_pull_request(
     base_branch: String,
     title: String,
     body: String,
-) -> Result<ollie_workspace::PullRequestResult, String> {
+) -> Result<ollie_workspace::PullRequestResult, IpcError> {
     engine
         .create_pull_request(&project_id, &head_branch, &base_branch, &title, &body)
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }

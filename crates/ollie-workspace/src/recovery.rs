@@ -7,6 +7,7 @@ use std::path::Path;
 
 const RESCUE_PREFIX: &str = "refs/ollie/rescue/";
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryTrees {
@@ -16,12 +17,14 @@ pub struct RecoveryTrees {
     pub head: Option<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryChange {
     pub status: String,
     pub path: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileRecovery {
@@ -30,6 +33,7 @@ pub struct FileRecovery {
     pub since_latest: Vec<RecoveryChange>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Rescue {

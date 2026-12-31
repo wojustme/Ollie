@@ -12,6 +12,7 @@ where D: serde::Deserializer<'de>, T: Deserialize<'de> {
     Option::<T>::deserialize(d).map(Some)
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PerformanceMode {
@@ -26,6 +27,7 @@ pub const BUILTIN_AGENT_IDS: [&str; 4] = ["codex", "claude", "antigravity", "dsh
 
 /// Unified 4-tier execution mode ordered strictly from most restrictive to most permissive:
 /// `Plan < Supervised < AcceptEdits < Auto`.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentExecutionMode {
@@ -77,6 +79,7 @@ impl AgentExecutionMode {
 }
 
 /// CLI agent wire protocol family.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentProtocolKind {
@@ -88,6 +91,7 @@ pub enum AgentProtocolKind {
 }
 
 /// Workspace isolation policy per project.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreePolicy {
@@ -97,6 +101,8 @@ pub enum WorktreePolicy {
 }
 
 /// User-entered endpoint or an alias from the local OpenSSH configuration.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[cfg_attr(feature = "bindings", ts(optional_fields = nullable))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct SshTarget {
@@ -105,6 +111,7 @@ pub struct SshTarget {
     pub port: Option<u16>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct SshProxy {
@@ -113,6 +120,7 @@ pub struct SshProxy {
     pub port: Option<std::num::NonZeroU16>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct SshBinding {
@@ -126,6 +134,7 @@ pub struct SshBinding {
     pub address: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAgentSync {
@@ -138,6 +147,7 @@ pub struct RemoteAgentSync {
     pub auto_updated: bool,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshProbe {
@@ -158,6 +168,7 @@ pub struct SshProbe {
 }
 
 /// Project paths are meaningful only within their bound execution target.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRecord {
@@ -182,18 +193,23 @@ pub struct ProjectRecord {
     pub updated_at: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[cfg_attr(feature = "bindings", ts(optional_fields = nullable))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateProjectInput {
     #[serde(default)]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub ssh: Option<SshBinding>,
     pub name: String,
     pub repo_root_path: String,
     pub default_agent_id: Option<String>,
     pub default_model_id: Option<String>,
     #[serde(default)]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub default_reasoning_effort: Option<String>,
     #[serde(default)]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub default_inference_speed: Option<String>,
     pub default_execution_mode: Option<AgentExecutionMode>,
     pub max_execution_mode: Option<AgentExecutionMode>,
@@ -201,30 +217,40 @@ pub struct CreateProjectInput {
     pub system_prompt: Option<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[cfg_attr(feature = "bindings", ts(optional_fields = nullable))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProjectInput {
     pub project_id: String,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub ssh_proxy: Option<Option<SshProxy>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub ssh_mcp_servers: Option<Vec<SshMcpServer>>,
     pub name: Option<String>,
     pub default_agent_id: Option<String>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub default_model_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub default_reasoning_effort: Option<Option<String>>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub default_inference_speed: Option<Option<String>>,
     pub default_execution_mode: Option<AgentExecutionMode>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub max_execution_mode: Option<Option<AgentExecutionMode>>,
     pub worktree_policy: Option<WorktreePolicy>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub system_prompt: Option<Option<String>>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadStatus {
@@ -237,6 +263,7 @@ pub enum ThreadStatus {
     Archived,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadRecord {
@@ -263,20 +290,26 @@ pub struct ThreadRecord {
     pub updated_at: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[cfg_attr(feature = "bindings", ts(optional_fields = nullable))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateThreadInput {
     #[serde(default)]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub project_id: Option<String>,
     pub title: Option<String>,
     pub agent_id: Option<String>,
     pub model_id: Option<String>,
     pub reasoning_effort: Option<String>,
     #[serde(default)]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub inference_speed: Option<String>,
     pub execution_mode: Option<AgentExecutionMode>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[cfg_attr(feature = "bindings", ts(optional_fields = nullable))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateThreadInput {
@@ -284,16 +317,20 @@ pub struct UpdateThreadInput {
     pub title: Option<String>,
     pub active_agent_id: Option<String>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub active_model_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub reasoning_effort: Option<Option<String>>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub inference_speed: Option<Option<String>>,
     pub execution_mode: Option<AgentExecutionMode>,
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStatus {
@@ -305,6 +342,7 @@ pub enum TurnStatus {
     Failed,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextExecutionMode {
@@ -313,6 +351,7 @@ pub enum ContextExecutionMode {
     ReplayFolded,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallKind {
@@ -326,6 +365,7 @@ pub enum ToolCallKind {
     Other,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallStatus {
@@ -336,6 +376,7 @@ pub enum ToolCallStatus {
     Denied,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallRecord {
@@ -351,6 +392,7 @@ pub struct ToolCallRecord {
     pub completed_at: Option<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanItemStatus {
@@ -360,6 +402,7 @@ pub enum PlanItemStatus {
     Completed,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanItem {
@@ -368,6 +411,7 @@ pub struct PlanItem {
     pub status: PlanItemStatus,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentRef {
@@ -378,6 +422,7 @@ pub struct AttachmentRef {
     pub size_bytes: u64,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
@@ -390,6 +435,7 @@ pub struct TokenUsage {
 
 /// Counts refer to earlier visible exchanges in the last model request, not
 /// the accumulated cost of a whole tool loop.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuiltinContext {
@@ -406,6 +452,7 @@ pub struct BuiltinContext {
 }
 
 /// Approximate context occupancy from the last prompt in the writing session.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriterContextUsage {
@@ -417,6 +464,7 @@ pub struct WriterContextUsage {
 }
 
 /// The thread record already carries the cumulative input and output token counts.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadUsage {
@@ -426,6 +474,7 @@ pub struct ThreadUsage {
     pub context: Option<WriterContextUsage>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnArtifactFootprint {
@@ -439,6 +488,7 @@ pub struct TurnArtifactFootprint {
     pub summary: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnRecord {
@@ -473,6 +523,7 @@ pub struct TurnRecord {
     pub completed_at: Option<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuiltinToolGrant {
@@ -483,42 +534,55 @@ pub enum BuiltinToolGrant {
     Parallel,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[cfg_attr(feature = "bindings", ts(optional_fields = nullable))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendMessageInput {
     #[serde(default)]
+    #[cfg_attr(feature = "bindings", ts(as = "Option<_>", optional))]
     pub auto_review: bool,
     /// Applies only to this message. Keep legacy outbox payloads byte-identical.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "bindings", ts(as = "Option<_>", optional))]
     pub allow_project_read: bool,
     /// v1/absent: list and read. v2: also search and Git reads.
     /// v3: explicit per-message project actions, subject to the execution mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub project_read_version: Option<u8>,
     /// Independent of project access. Each external call still needs its own approval.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "bindings", ts(as = "Option<_>", optional))]
     pub tool_grants: Vec<BuiltinToolGrant>,
     /// A local, immutable SKILL.md snapshot selected for this message only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub ollie_skill: Option<OllieSkillRef>,
     pub thread_id: String,
     pub prompt: String,
     pub agent_id: Option<String>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub model_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub reasoning_effort: Option<Option<String>>,
     #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub inference_speed: Option<Option<String>>,
     pub execution_mode: Option<AgentExecutionMode>,
     #[serde(default)]
+    #[cfg_attr(feature = "bindings", ts(as = "Option<_>", optional))]
     pub attachments: Vec<AttachmentRef>,
     /// When set, discard this 1-based turn and all subsequent turns (and their
     /// conversation context) before running the new message in place at this `seq`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
     pub edit_from_seq: Option<i64>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OllieSkillRef {
@@ -528,6 +592,7 @@ pub struct OllieSkillRef {
 
 /// A skill is global and opt-in per turn. Notes are scoped to all Ollie
 /// chats or a single local project. Neither is part of the CLI settings.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OllieContextItem {
@@ -538,6 +603,7 @@ pub struct OllieContextItem {
 }
 
 /// Immutable delivery context captured when the user queues or reconfirms a message.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueEntry {
@@ -555,6 +621,7 @@ pub struct QueueEntry {
     pub uncertain: bool,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum QueueMutation {
@@ -564,6 +631,7 @@ pub enum QueueMutation {
     Order { request_ids: Vec<String> },
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskLevel {
@@ -573,6 +641,7 @@ pub enum RiskLevel {
     High,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalStatus {
@@ -583,6 +652,7 @@ pub enum ApprovalStatus {
     Expired,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {
@@ -600,6 +670,7 @@ pub struct ApprovalRequest {
     pub decided_at: Option<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
@@ -612,6 +683,7 @@ pub enum ApprovalDecision {
     Deny,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionOption {
@@ -620,6 +692,7 @@ pub struct QuestionOption {
     pub description: Option<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum QuestionStatus {
@@ -629,6 +702,7 @@ pub enum QuestionStatus {
     Cancelled,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionRequest {
@@ -647,6 +721,7 @@ pub struct QuestionRequest {
 }
 
 /// BYOS (Bring Your Own Subscription) isolated account pool entry.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ByosAccount {
@@ -662,6 +737,8 @@ pub struct ByosAccount {
     pub created_at: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[cfg_attr(feature = "bindings", ts(optional_fields = nullable))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateAccountInput {
@@ -672,6 +749,7 @@ pub struct CreateAccountInput {
 }
 
 /// Custom user-registered ACP or stdio CLI agent.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomAgentConfig {
@@ -685,6 +763,7 @@ pub struct CustomAgentConfig {
     pub created_at: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentModelDescriptor {
@@ -701,6 +780,7 @@ pub struct AgentModelDescriptor {
     pub supported_speeds: Option<Vec<String>>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentDoctorItem {
@@ -720,6 +800,7 @@ pub struct AgentDoctorItem {
     pub error: Option<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffFileStatus {
@@ -729,6 +810,7 @@ pub enum DiffFileStatus {
     Renamed,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffFileEntry {
@@ -743,6 +825,7 @@ pub struct DiffFileEntry {
     pub patch: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeDiffResponse {
@@ -755,6 +838,7 @@ pub struct WorktreeDiffResponse {
     pub total_deletions: u32,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LandingPreview {
@@ -765,6 +849,7 @@ pub struct LandingPreview {
     pub diff: WorktreeDiffResponse,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LandingRequest {
@@ -774,6 +859,7 @@ pub struct LandingRequest {
     pub commit_message: Option<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LandWorktreeResult {
@@ -783,6 +869,7 @@ pub struct LandWorktreeResult {
     pub files_changed: u32,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchHit {
@@ -795,6 +882,7 @@ pub struct SearchHit {
     pub updated_at: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KeepAwakeMode {
@@ -832,6 +920,7 @@ pub fn default_computer_emergency_shortcut() -> String {
     }
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComputerDriver {
@@ -841,6 +930,7 @@ pub enum ComputerDriver {
 }
 
 /// Built-in Computer-Use MCP settings stored inside [`AppSettings`].
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerUseSettings {
@@ -875,6 +965,7 @@ impl Default for ComputerUseSettings {
 }
 
 /// Metadata-only view of a desktop tool call saved in conversation history.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerActivity {
@@ -890,6 +981,7 @@ pub struct ComputerActivity {
 }
 
 /// Physical/logical display descriptor returned by Computer-Use diagnostics and tools.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopDisplayInfo {
@@ -904,6 +996,7 @@ pub struct DesktopDisplayInfo {
 }
 
 /// Visible desktop window descriptor returned by Computer-Use window enumeration.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopWindowInfo {
@@ -922,6 +1015,7 @@ pub struct DesktopWindowInfo {
 }
 
 /// Diagnostic status for OS desktop control permissions, displays, and screenshot storage.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerDoctorStatus {
@@ -942,6 +1036,7 @@ pub struct ComputerDoctorStatus {
 }
 
 /// Per-thread Computer-Use target. Window handles are valid only in this process.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ThreadComputerScope {
@@ -962,6 +1057,7 @@ pub enum ThreadComputerScope {
 }
 
 /// Live lease/control status for built-in Computer-Use (HUD pill and UI indicator).
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerControlStatus {
@@ -976,6 +1072,7 @@ pub struct ComputerControlStatus {
 }
 
 /// Built-in Browser-Use MCP settings stored inside [`AppSettings`].
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserUseSettings {
@@ -1016,6 +1113,7 @@ impl Default for BrowserUseSettings {
 }
 
 /// Transport protocol for a user-configured external MCP server.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum McpTransport {
@@ -1025,6 +1123,7 @@ pub enum McpTransport {
 }
 
 /// User-configured external MCP server definition stored inside [`AppSettings`].
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
@@ -1075,6 +1174,7 @@ impl Default for McpServerConfig {
 
 /// An exact, user-approved command for execution on a specific SSH project.
 /// No environment, local executable paths or implicit built-in servers.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SshMcpServer {
@@ -1118,6 +1218,7 @@ impl SshMcpServer {
 }
 
 /// Diagnostic status for local browser discovery and managed CDP runtime.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserDoctorStatus {
@@ -1133,6 +1234,7 @@ pub struct BrowserDoctorStatus {
 }
 
 /// Ephemeral picker data. Never include Chrome connection details in AppSettings.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChromeTab {
@@ -1141,6 +1243,7 @@ pub struct ChromeTab {
     pub url: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ChromeConnectionState {
@@ -1150,6 +1253,7 @@ pub enum ChromeConnectionState {
     Lost,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChromeConnectionSource {
@@ -1157,6 +1261,7 @@ pub enum ChromeConnectionSource {
     RemoteDebugging,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CurrentChromeStatus {
@@ -1175,6 +1280,7 @@ pub struct CurrentChromeStatus {
     pub builtin_extension_id: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChromeExtensionCheckLevel {
@@ -1183,6 +1289,7 @@ pub enum ChromeExtensionCheckLevel {
     Error,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChromeExtensionInstallRecord {
@@ -1197,6 +1304,7 @@ pub struct ChromeExtensionInstallRecord {
     pub disable_reasons: Vec<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChromeExtensionCheckItem {
@@ -1206,6 +1314,7 @@ pub struct ChromeExtensionCheckItem {
     pub detail: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChromeExtensionCheckReport {
@@ -1229,6 +1338,7 @@ pub struct ChromeExtensionCheckReport {
 ///
 /// CLI model and effort preferences apply to new direct chats only. Ollie Agent
 /// stores its versioned model and effort in the provider configuration instead.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentOverrideConfig {
@@ -1256,6 +1366,7 @@ impl Default for AgentOverrideConfig {
     }
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -1300,6 +1411,7 @@ impl Default for AppSettings {
 }
 
 /// Initial hydrated state returned by `bootstrap_state` in a single IPC round-trip.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapState {
@@ -1322,6 +1434,7 @@ pub struct BootstrapState {
 }
 
 /// An executed result retained in memory until its atomic storage commit succeeds.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnSaveFailure {
@@ -1329,6 +1442,7 @@ pub struct TurnSaveFailure {
     pub error: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdeDescriptor {
@@ -1338,6 +1452,7 @@ pub struct IdeDescriptor {
 }
 
 /// Summary checkpoint stored for Cold L1 history compaction.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextCheckpoint {
@@ -1350,6 +1465,7 @@ pub struct ContextCheckpoint {
 }
 
 /// Real-time events pushed from Rust engine to React frontend via Tauri event `"ollie://event"`.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineEvent {
@@ -1381,6 +1497,8 @@ pub enum EngineEvent {
         thread_id: String,
         turn_seq: i64,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<crate::IpcErrorCode>,
     },
     #[serde(rename_all = "camelCase")]
     TurnDelta {

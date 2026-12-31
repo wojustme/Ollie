@@ -10,6 +10,7 @@ const DEEPSEEK_EFFORTS: [&str; 4] = ["none", "low", "high", "max"];
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const EFFORTS: [&str; 3] = ["low", "medium", "high"];
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LlmProtocol {
@@ -39,6 +40,7 @@ impl LlmProtocol {
     }
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LlmModel {
@@ -59,6 +61,7 @@ impl LlmModel {
     }
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LlmProvider {
@@ -112,6 +115,7 @@ impl LlmProvider {
 }
 
 /// The opaque, local account selector is distinct from the OAuth client ID.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatgptAccount {
@@ -121,6 +125,7 @@ pub struct ChatgptAccount {
     pub sharing: bool,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatgptStatus {
@@ -128,6 +133,7 @@ pub struct ChatgptStatus {
     pub active_id: Option<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatgptResult {
@@ -136,6 +142,7 @@ pub struct ChatgptResult {
     pub warning: Option<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SearchProvider {
@@ -144,6 +151,7 @@ pub enum SearchProvider {
 }
 
 /// Public identity of the optional search credential, including its generation.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SearchFallback {
@@ -151,6 +159,7 @@ pub struct SearchFallback {
     pub version: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmConfig {

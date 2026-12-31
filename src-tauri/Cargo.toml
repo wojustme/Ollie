@@ -31,6 +31,8 @@ parking_lot.workspace = true
 percent-encoding = "2"
 portable-pty = "0.9"
 base64 = "0.23"
+ts-rs = { workspace = true, optional = true }
+syn = { version = "2", features = ["full", "visit"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
@@ -44,3 +46,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 
 [features]
 performance-bench = []
+bindings = ["dep:ts-rs", "dep:syn", "ollie-core/bindings", "ollie-engine/bindings", "ollie-workspace/bindings"]
+
+[[example]]
+name = "ipc_bindings"
+required-features = ["bindings"]

@@ -1,5 +1,6 @@
 //! Local PTYs live independently of the React view. Only the main webview can
 //! start one, and its initial cwd always comes from the stored workspace.
+use ollie_core::IpcError;
 use crate::engine::OllieEngine;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use parking_lot::Mutex;
@@ -18,9 +19,9 @@ const HISTORY: usize = 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 const MAX_TABS: usize = 24;
 
-fn check_window(window: &WebviewWindow) -> Result<(), String> {
+fn check_window(window: &WebviewWindow) -> Result<(), IpcError> {
     if window.label() != "main" {
-        return Err("The terminal is only available in the main window".into());
+        return Err(IpcError::permission_denied("The terminal is only available in the main window"));
     }
     Ok(())
 }
@@ -33,6 +34,7 @@ fn size(cols: u16, rows: u16) -> PtySize {
     }
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalInfo {
@@ -43,6 +45,7 @@ pub struct TerminalInfo {
     stale: bool,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalData {
@@ -120,10 +123,10 @@ impl Session {
         root: &Path,
         dimensions: PtySize,
         mut command: CommandBuilder,
-    ) -> Result<Arc<Self>, String> {
+    ) -> Result<Arc<Self>, IpcError> {
         // portable-pty falls back to HOME for nonexistent directories.
         if !root.is_absolute() || !root.is_dir() {
-            return Err("Terminal workspace no longer exists".into());
+            return Err(IpcError::invalid_input("Terminal workspace no longer exists"));
         }
         command.cwd(root);
         command.env("TERM", "xterm-256color");
@@ -143,13 +146,13 @@ impl Session {
         };
         let pair = native_pty_system()
             .openpty(dimensions)
-            .map_err(|e| e.to_string())?;
-        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+            .map_err(IpcError::internal)?;
+        let mut reader = pair.master.try_clone_reader().map_err(IpcError::internal)?;
+        let writer = pair.master.take_writer().map_err(IpcError::internal)?;
         let child = pair
             .slave
             .spawn_command(command)
-            .map_err(|e| e.to_string())?;
+            .map_err(IpcError::internal)?;
         drop(pair.slave);
         let stream = Arc::new(Stream::default());
         let session = Arc::new(Self {
@@ -182,7 +185,7 @@ impl Session {
                 stream.buffer.lock().eof = true;
                 stream.changed.notify_waiters();
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(IpcError::internal)?;
 
         // Reap detached shells too. Do not hold the child mutex in wait()
         // while a close command or application shutdown needs to signal it.
@@ -198,7 +201,7 @@ impl Session {
                     std::thread::sleep(Duration::from_millis(150));
                 }
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(IpcError::internal)?;
         Ok(session)
     }
 
@@ -221,15 +224,15 @@ impl Session {
         }
     }
 
-    fn write(&self, data: &[u8]) -> Result<(), String> {
+    fn write(&self, data: &[u8]) -> Result<(), IpcError> {
         if data.len() > CHUNK || self.finished() {
-            return Err("Terminal closed or input too large".into());
+            return Err(IpcError::invalid_input("Terminal closed or input too large"));
         }
         let mut writer = self.writer.lock();
         writer
             .write_all(data)
             .and_then(|_| writer.flush())
-            .map_err(|e| e.to_string())
+            .map_err(IpcError::internal)
     }
 
     fn stop(&self) {
@@ -282,6 +285,7 @@ pub struct TerminalState {
     binding_revision: Arc<AtomicUsize>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ActiveTerminal {
@@ -318,7 +322,7 @@ impl TerminalState {
         tab: &Session,
         data: &[u8],
         root: impl Fn() -> Option<PathBuf>,
-    ) -> Result<(), String> {
+    ) -> Result<(), IpcError> {
         loop {
             let revision = self.binding_revision.load(Ordering::Acquire);
             if tab.checked_binding.load(Ordering::Acquire) == revision {
@@ -362,7 +366,7 @@ impl TerminalState {
         }
     }
 
-    fn get(&self, project: &str, thread: Option<&str>, id: &str) -> Result<Arc<Session>, String> {
+    fn get(&self, project: &str, thread: Option<&str>, id: &str) -> Result<Arc<Session>, IpcError> {
         self.registry
             .lock()
             .tabs
@@ -392,16 +396,16 @@ impl TerminalState {
         root: &Path,
         dimensions: PtySize,
         command: CommandBuilder,
-    ) -> Result<TerminalInfo, String> {
+    ) -> Result<TerminalInfo, IpcError> {
         let mut registry = self.registry.lock();
         if registry.closed {
-            return Err("Application shutting down".into());
+            return Err(IpcError::invalid_input("Application shutting down"));
         }
         if registry.tabs.len() >= MAX_TABS {
             if let Some(i) = registry.tabs.iter().position(|t| t.finished()) {
                 registry.tabs.remove(i);
             } else {
-                return Err("最多同时打开 24 个终端。 / Close a terminal to open another.".into());
+                return Err(IpcError::invalid_input("最多同时打开 24 个终端。 / Close a terminal to open another."));
             }
         }
         let tab = Session::spawn(project, thread, root, dimensions, command)?;
@@ -410,7 +414,7 @@ impl TerminalState {
         Ok(info)
     }
 
-    fn close(&self, project: &str, thread: Option<&str>, id: &str) -> Result<(), String> {
+    fn close(&self, project: &str, thread: Option<&str>, id: &str) -> Result<(), IpcError> {
         // Keep it registered until the child has been stopped. In particular,
         // deletion must not see an idle workspace while a shell is shutting down.
         let session = self.get(project, thread, id)?;
@@ -430,7 +434,7 @@ pub async fn list_terminals(
     engine: State<'_, Arc<OllieEngine>>,
     project_id: String,
     thread_id: Option<String>,
-) -> Result<Vec<TerminalInfo>, String> {
+) -> Result<Vec<TerminalInfo>, IpcError> {
     check_window(&window)?;
     // Keep old tabs visible and closable even while the new checkout is unavailable.
     let root = engine
@@ -448,13 +452,13 @@ pub async fn open_terminal(
     thread_id: Option<String>,
     cols: u16,
     rows: u16,
-) -> Result<TerminalInfo, String> {
+) -> Result<TerminalInfo, IpcError> {
     check_window(&window)?;
     let _guard = super::WORKBENCH_LIFECYCLE.read().await;
     let dir = engine
         .workbench_root(thread_id.as_deref(), Some(&project_id))
         .await
-        .map_err(super::err_to_string)?;
+        .map_err(super::err_to_ipc)?;
     let registry = state.inner().clone();
     tokio::task::spawn_blocking(move || {
         registry.start(
@@ -466,7 +470,7 @@ pub async fn open_terminal(
         )
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(IpcError::internal)?
 }
 
 #[tauri::command]
@@ -477,7 +481,7 @@ pub async fn read_terminal(
     thread_id: Option<String>,
     id: String,
     cursor: u64,
-) -> Result<TerminalData, String> {
+) -> Result<TerminalData, IpcError> {
     check_window(&window)?;
     let tab = state.get(&project_id, thread_id.as_deref(), &id)?;
     let stream = &tab.stream;
@@ -502,10 +506,10 @@ pub async fn write_terminal(
     thread_id: Option<String>,
     id: String,
     data: String,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     check_window(&window)?;
     if data.len() > CHUNK.div_ceil(3) * 4 {
-        return Err("Terminal input too large".into());
+        return Err(IpcError::invalid_input("Terminal input too large"));
     }
     let tab = state.get(&project_id, thread_id.as_deref(), &id)?;
     // Xterm sends both UTF-8 text and raw bytes for legacy mouse reports.
@@ -522,7 +526,7 @@ pub async fn write_terminal(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(IpcError::internal)?
 }
 
 #[tauri::command]
@@ -534,14 +538,14 @@ pub fn resize_terminal(
     id: String,
     cols: u16,
     rows: u16,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     check_window(&window)?;
     let tab = state.get(&project_id, thread_id.as_deref(), &id)?;
     let result = tab
         .master
         .lock()
         .resize(size(cols, rows))
-        .map_err(|e| e.to_string());
+        .map_err(IpcError::internal);
     result
 }
 
@@ -552,12 +556,12 @@ pub async fn close_terminal(
     project_id: String,
     thread_id: Option<String>,
     id: String,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     check_window(&window)?;
     let registry = state.inner().clone();
     tokio::task::spawn_blocking(move || registry.close(&project_id, thread_id.as_deref(), &id))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(IpcError::internal)?
 }
 
 #[cfg(test)]

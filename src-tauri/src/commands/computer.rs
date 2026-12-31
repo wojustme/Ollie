@@ -1,6 +1,7 @@
 //! Computer-Use desktop automation IPC commands matching `src/ipc/commands.ts` 1:1.
 
-use crate::commands::err_to_string;
+use ollie_core::IpcError;
+use crate::commands::err_to_ipc;
 use crate::engine::OllieEngine;
 use ollie_core::{
     ComputerControlStatus, ComputerDoctorStatus, DesktopWindowInfo, ThreadComputerScope,
@@ -9,12 +10,14 @@ use serde::Serialize;
 use std::sync::Arc;
 use tauri::State;
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmergencyStopResult {
     pub stopped_thread_ids: Vec<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClearScreenshotsResult {
@@ -26,48 +29,48 @@ pub async fn list_computer_activity(
     engine: State<'_, Arc<OllieEngine>>,
     before: Option<(i64, i64)>,
     limit: usize,
-) -> Result<Vec<ollie_core::ComputerActivity>, String> {
+) -> Result<Vec<ollie_core::ComputerActivity>, IpcError> {
     let engine = Arc::clone(engine.inner());
     tokio::task::spawn_blocking(move || engine.computer_activity(before, limit))
         .await
-        .map_err(|err| err.to_string())?
-        .map_err(err_to_string)
+        .map_err(IpcError::internal)?
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
 pub async fn probe_computer_doctor(
     engine: State<'_, Arc<OllieEngine>>,
-) -> Result<ComputerDoctorStatus, String> {
-    engine.probe_computer_doctor().await.map_err(err_to_string)
+) -> Result<ComputerDoctorStatus, IpcError> {
+    engine.probe_computer_doctor().await.map_err(err_to_ipc)
 }
 
 #[tauri::command]
 pub async fn request_computer_permission(
     engine: State<'_, Arc<OllieEngine>>,
     kind: String,
-) -> Result<ComputerDoctorStatus, String> {
+) -> Result<ComputerDoctorStatus, IpcError> {
     engine
         .request_computer_permission(&kind)
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
 pub async fn list_desktop_windows(
     engine: State<'_, Arc<OllieEngine>>,
-) -> Result<Vec<DesktopWindowInfo>, String> {
-    engine.list_desktop_windows().await.map_err(err_to_string)
+) -> Result<Vec<DesktopWindowInfo>, IpcError> {
+    engine.list_desktop_windows().await.map_err(err_to_ipc)
 }
 
 #[tauri::command]
 pub async fn get_thread_computer_scope(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
-) -> Result<ThreadComputerScope, String> {
+) -> Result<ThreadComputerScope, IpcError> {
     let engine = Arc::clone(engine.inner());
     tokio::task::spawn_blocking(move || engine.get_thread_computer_scope(&thread_id))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(IpcError::internal)
 }
 
 #[tauri::command]
@@ -75,12 +78,12 @@ pub async fn set_thread_computer_scope(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,
     scope: ThreadComputerScope,
-) -> Result<ThreadComputerScope, String> {
+) -> Result<ThreadComputerScope, IpcError> {
     let engine = Arc::clone(engine.inner());
     tokio::task::spawn_blocking(move || engine.set_thread_computer_scope(&thread_id, scope))
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(err_to_string)
+        .map_err(IpcError::internal)?
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -100,11 +103,11 @@ pub fn emergency_stop_computer(engine: State<'_, Arc<OllieEngine>>) -> Emergency
 #[tauri::command]
 pub async fn clear_computer_screenshots(
     engine: State<'_, Arc<OllieEngine>>,
-) -> Result<ClearScreenshotsResult, String> {
+) -> Result<ClearScreenshotsResult, IpcError> {
     let deleted_count = engine
         .clear_computer_screenshots()
         .await
-        .map_err(err_to_string)?;
+        .map_err(err_to_ipc)?;
     Ok(ClearScreenshotsResult { deleted_count })
 }
 

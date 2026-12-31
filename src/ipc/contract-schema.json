@@ -1,0 +1,7840 @@
+{
+  "version": 1,
+  "types": {
+    "ActiveTask": {
+      "object": {
+        "projectId": {
+          "shape": "string"
+        },
+        "threadId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "taskId": {
+          "shape": "string"
+        },
+        "kind": {
+          "shape": {
+            "ref": "TaskKind"
+          }
+        },
+        "cwd": {
+          "shape": "string"
+        },
+        "stopping": {
+          "shape": "boolean"
+        },
+        "ports": {
+          "shape": {
+            "array": "number"
+          }
+        },
+        "checkName": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "landingTarget": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "ActiveTerminal": {
+      "object": {
+        "projectId": {
+          "shape": "string"
+        },
+        "threadId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "id": {
+          "shape": "string"
+        },
+        "cwd": {
+          "shape": "string"
+        },
+        "shell": {
+          "shape": "string"
+        }
+      }
+    },
+    "AgentDoctorItem": {
+      "object": {
+        "agentId": {
+          "shape": "string"
+        },
+        "displayName": {
+          "shape": "string"
+        },
+        "protocol": {
+          "shape": {
+            "ref": "AgentProtocolKind"
+          }
+        },
+        "custom": {
+          "shape": "boolean"
+        },
+        "installed": {
+          "shape": "boolean"
+        },
+        "binaryPath": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "version": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "models": {
+          "shape": {
+            "array": {
+              "ref": "AgentModelDescriptor"
+            }
+          }
+        },
+        "modelsLive": {
+          "shape": "boolean"
+        },
+        "supportedEfforts": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "supportedSpeeds": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "error": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "AgentExecutionMode": {
+      "union": [
+        {
+          "literal": "plan"
+        },
+        {
+          "literal": "supervised"
+        },
+        {
+          "literal": "accept_edits"
+        },
+        {
+          "literal": "auto"
+        }
+      ]
+    },
+    "AgentModelDescriptor": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "displayName": {
+          "shape": "string"
+        },
+        "contextWindow": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "isDefault": {
+          "shape": "boolean"
+        },
+        "supportedEfforts": {
+          "shape": {
+            "union": [
+              {
+                "array": "string"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "defaultEffort": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "supportedSpeeds": {
+          "shape": {
+            "union": [
+              {
+                "array": "string"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "AgentOverrideConfig": {
+      "object": {
+        "enabled": {
+          "shape": "boolean"
+        },
+        "binaryPath": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "defaultModelId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "defaultReasoningEffort": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "customModels": {
+          "shape": {
+            "array": {
+              "ref": "AgentModelDescriptor"
+            }
+          }
+        }
+      }
+    },
+    "AgentProtocolKind": {
+      "union": [
+        {
+          "literal": "codex-app-server"
+        },
+        {
+          "literal": "claude-stream-json"
+        },
+        {
+          "literal": "acp"
+        },
+        {
+          "literal": "dsh-headless"
+        },
+        {
+          "literal": "generic-stdio"
+        }
+      ]
+    },
+    "AppSettings": {
+      "object": {
+        "performanceMode": {
+          "shape": {
+            "ref": "PerformanceMode"
+          }
+        },
+        "locale": {
+          "shape": "string"
+        },
+        "theme": {
+          "shape": "string"
+        },
+        "sendShortcut": {
+          "shape": "string"
+        },
+        "keepAwakeMode": {
+          "shape": {
+            "ref": "KeepAwakeMode"
+          }
+        },
+        "preferredIde": {
+          "shape": "string"
+        },
+        "defaultAgentId": {
+          "shape": "string"
+        },
+        "sidebarWidth": {
+          "shape": "number"
+        },
+        "minimizeToTray": {
+          "shape": "boolean"
+        },
+        "agentOverrides": {
+          "shape": {
+            "object": {},
+            "additional": {
+              "ref": "AgentOverrideConfig"
+            }
+          }
+        },
+        "browserUse": {
+          "shape": {
+            "ref": "BrowserUseSettings"
+          }
+        },
+        "computerUse": {
+          "shape": {
+            "ref": "ComputerUseSettings"
+          }
+        },
+        "mcpServers": {
+          "shape": {
+            "array": {
+              "ref": "McpServerConfig"
+            }
+          }
+        }
+      }
+    },
+    "ApprovalDecision": {
+      "union": [
+        {
+          "literal": "allow"
+        },
+        {
+          "literal": "allow_turn"
+        },
+        {
+          "literal": "allow_session"
+        },
+        {
+          "literal": "allow_always"
+        },
+        {
+          "literal": "deny"
+        }
+      ]
+    },
+    "ApprovalRequest": {
+      "object": {
+        "approvalId": {
+          "shape": "string"
+        },
+        "shortCode": {
+          "shape": "string"
+        },
+        "threadId": {
+          "shape": "string"
+        },
+        "turnId": {
+          "shape": "string"
+        },
+        "agentId": {
+          "shape": "string"
+        },
+        "toolName": {
+          "shape": "string"
+        },
+        "riskLevel": {
+          "shape": {
+            "ref": "RiskLevel"
+          }
+        },
+        "targetSummary": {
+          "shape": "string"
+        },
+        "detail": {
+          "shape": {
+            "ref": "JsonValue"
+          }
+        },
+        "status": {
+          "shape": {
+            "ref": "ApprovalStatus"
+          }
+        },
+        "createdAt": {
+          "shape": "string"
+        },
+        "decidedAt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "ApprovalStatus": {
+      "union": [
+        {
+          "literal": "pending"
+        },
+        {
+          "literal": "allowed"
+        },
+        {
+          "literal": "denied"
+        },
+        {
+          "literal": "expired"
+        }
+      ]
+    },
+    "AssistantStepPhase": {
+      "union": [
+        {
+          "literal": "reasoning"
+        },
+        {
+          "literal": "text"
+        }
+      ]
+    },
+    "AttachmentRef": {
+      "object": {
+        "attachmentId": {
+          "shape": "string"
+        },
+        "name": {
+          "shape": "string"
+        },
+        "mimeType": {
+          "shape": "string"
+        },
+        "path": {
+          "shape": "string"
+        },
+        "sizeBytes": {
+          "shape": "number"
+        }
+      }
+    },
+    "BootstrapState": {
+      "object": {
+        "platform": {
+          "shape": "string"
+        },
+        "arch": {
+          "shape": "string"
+        },
+        "appVersion": {
+          "shape": "string"
+        },
+        "settings": {
+          "shape": {
+            "ref": "AppSettings"
+          }
+        },
+        "projects": {
+          "shape": {
+            "array": {
+              "ref": "ProjectRecord"
+            }
+          }
+        },
+        "threads": {
+          "shape": {
+            "array": {
+              "ref": "ThreadRecord"
+            }
+          }
+        },
+        "pendingApprovals": {
+          "shape": {
+            "array": {
+              "ref": "ApprovalRequest"
+            }
+          }
+        },
+        "pendingQuestions": {
+          "shape": {
+            "array": {
+              "ref": "QuestionRequest"
+            }
+          }
+        },
+        "accounts": {
+          "shape": {
+            "array": {
+              "ref": "ByosAccount"
+            }
+          }
+        },
+        "customAgents": {
+          "shape": {
+            "array": {
+              "ref": "CustomAgentConfig"
+            }
+          }
+        },
+        "keepAwakeActive": {
+          "shape": "boolean"
+        },
+        "onBattery": {
+          "shape": "boolean"
+        },
+        "availableIdes": {
+          "shape": {
+            "array": {
+              "ref": "IdeDescriptor"
+            }
+          }
+        },
+        "unsavedTurns": {
+          "shape": {
+            "array": {
+              "ref": "TurnSaveFailure"
+            }
+          }
+        }
+      }
+    },
+    "BrowserDoctorStatus": {
+      "object": {
+        "installed": {
+          "shape": "boolean"
+        },
+        "browserName": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "binaryPath": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "version": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "managedRunning": {
+          "shape": "boolean"
+        },
+        "managedHeadless": {
+          "shape": {
+            "union": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "activeEndpoint": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "profileDir": {
+          "shape": "string"
+        },
+        "error": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "BrowserUseSettings": {
+      "object": {
+        "enabled": {
+          "shape": "boolean"
+        },
+        "headless": {
+          "shape": "boolean"
+        },
+        "binaryPath": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "cdpEndpoint": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "viewportWidth": {
+          "shape": "number"
+        },
+        "viewportHeight": {
+          "shape": "number"
+        },
+        "extensionEnabled": {
+          "shape": "boolean"
+        },
+        "extensionGroupTabs": {
+          "shape": "boolean"
+        },
+        "customExtensionIds": {
+          "shape": {
+            "array": "string"
+          }
+        }
+      }
+    },
+    "BuiltinContext": {
+      "object": {
+        "estimated": {
+          "shape": "boolean"
+        },
+        "historyTurns": {
+          "shape": "number"
+        },
+        "compactedTurns": {
+          "shape": "number"
+        },
+        "omittedTurns": {
+          "shape": "number"
+        },
+        "compactedSteps": {
+          "shape": "number"
+        },
+        "canContinue": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "BuiltinMeter": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "requests": {
+          "shape": "number"
+        },
+        "retries": {
+          "shape": "number"
+        },
+        "meteredRequests": {
+          "shape": "number"
+        },
+        "pricedRequests": {
+          "shape": "number"
+        },
+        "rateLimited": {
+          "shape": "boolean"
+        },
+        "retryAfter": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "plan": {
+          "shape": {
+            "union": [
+              {
+                "ref": "PlanSnapshot"
+              },
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "BuiltinToolGrant": {
+      "union": [
+        {
+          "literal": "web"
+        },
+        {
+          "literal": "browser"
+        },
+        {
+          "literal": "computer"
+        },
+        {
+          "literal": "mcp"
+        },
+        {
+          "literal": "parallel"
+        }
+      ]
+    },
+    "BuiltinUsage": {
+      "object": {
+        "models": {
+          "shape": {
+            "array": {
+              "ref": "ModelUsage"
+            }
+          }
+        },
+        "plan": {
+          "shape": {
+            "union": [
+              {
+                "ref": "PlanSnapshot"
+              },
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "ByosAccount": {
+      "object": {
+        "accountId": {
+          "shape": "string"
+        },
+        "agentId": {
+          "shape": "string"
+        },
+        "label": {
+          "shape": "string"
+        },
+        "homeDir": {
+          "shape": "string"
+        },
+        "priority": {
+          "shape": "number"
+        },
+        "enabled": {
+          "shape": "boolean"
+        },
+        "cooldownUntil": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "lastError": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "lastUsedAt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "createdAt": {
+          "shape": "string"
+        }
+      }
+    },
+    "ChatgptAccount": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "label": {
+          "shape": "string"
+        },
+        "signedIn": {
+          "shape": "boolean"
+        },
+        "sharing": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "ChatgptResult": {
+      "object": {
+        "config": {
+          "shape": {
+            "ref": "LlmConfig"
+          }
+        },
+        "welcome": {
+          "shape": "boolean"
+        },
+        "warning": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "ChatgptStatus": {
+      "object": {
+        "accounts": {
+          "shape": {
+            "array": {
+              "ref": "ChatgptAccount"
+            }
+          }
+        },
+        "activeId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "ChromeConnectionSource": {
+      "union": [
+        {
+          "literal": "extension"
+        },
+        {
+          "literal": "remote_debugging"
+        }
+      ]
+    },
+    "ChromeConnectionState": {
+      "union": [
+        {
+          "literal": "disconnected"
+        },
+        {
+          "literal": "connecting"
+        },
+        {
+          "literal": "connected"
+        },
+        {
+          "literal": "lost"
+        }
+      ]
+    },
+    "ChromeExtensionCheckItem": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "status": {
+          "shape": {
+            "ref": "ChromeExtensionCheckLevel"
+          }
+        },
+        "code": {
+          "shape": "string"
+        },
+        "detail": {
+          "shape": "string"
+        }
+      }
+    },
+    "ChromeExtensionCheckLevel": {
+      "union": [
+        {
+          "literal": "ok"
+        },
+        {
+          "literal": "warn"
+        },
+        {
+          "literal": "error"
+        }
+      ]
+    },
+    "ChromeExtensionCheckReport": {
+      "object": {
+        "overallStatus": {
+          "shape": {
+            "ref": "ChromeExtensionCheckLevel"
+          }
+        },
+        "ready": {
+          "shape": "boolean"
+        },
+        "installedInBrowser": {
+          "shape": "boolean"
+        },
+        "liveConnected": {
+          "shape": "boolean"
+        },
+        "extensionVersion": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "expectedVersion": {
+          "shape": "string"
+        },
+        "builtinExtensionId": {
+          "shape": "string"
+        },
+        "extensionDir": {
+          "shape": "string"
+        },
+        "registeredBrowsers": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "installations": {
+          "shape": {
+            "array": {
+              "ref": "ChromeExtensionInstallRecord"
+            }
+          }
+        },
+        "pingMs": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "openTabCount": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "checkedAt": {
+          "shape": "string"
+        },
+        "items": {
+          "shape": {
+            "array": {
+              "ref": "ChromeExtensionCheckItem"
+            }
+          }
+        }
+      }
+    },
+    "ChromeExtensionInstallRecord": {
+      "object": {
+        "browserName": {
+          "shape": "string"
+        },
+        "profileName": {
+          "shape": "string"
+        },
+        "extensionId": {
+          "shape": "string"
+        },
+        "enabled": {
+          "shape": "boolean"
+        },
+        "unpacked": {
+          "shape": "boolean"
+        },
+        "allowedOriginMatched": {
+          "shape": "boolean"
+        },
+        "version": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "installPath": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "disableReasons": {
+          "shape": {
+            "array": "string"
+          }
+        }
+      }
+    },
+    "ChromeTab": {
+      "object": {
+        "targetId": {
+          "shape": "string"
+        },
+        "title": {
+          "shape": "string"
+        },
+        "url": {
+          "shape": "string"
+        }
+      }
+    },
+    "ClearScreenshotsResult": {
+      "object": {
+        "deletedCount": {
+          "shape": "number"
+        }
+      }
+    },
+    "ComputerActivity": {
+      "object": {
+        "cursor": {
+          "shape": {
+            "tuple": [
+              "number",
+              "number"
+            ]
+          }
+        },
+        "threadId": {
+          "shape": "string"
+        },
+        "title": {
+          "shape": "string"
+        },
+        "turnSeq": {
+          "shape": "number"
+        },
+        "agentId": {
+          "shape": "string"
+        },
+        "toolName": {
+          "shape": "string"
+        },
+        "turnStatus": {
+          "shape": {
+            "ref": "TurnStatus"
+          }
+        },
+        "status": {
+          "shape": {
+            "ref": "ToolCallStatus"
+          }
+        },
+        "startedAt": {
+          "shape": "string"
+        }
+      }
+    },
+    "ComputerControlStatus": {
+      "object": {
+        "active": {
+          "shape": "boolean"
+        },
+        "threadId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "targetApp": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "targetWindowTitle": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "queuedCount": {
+          "shape": "number"
+        },
+        "emergencyStopShortcut": {
+          "shape": "string"
+        },
+        "latestScreenshotPath": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "ComputerDoctorStatus": {
+      "object": {
+        "cuaAvailable": {
+          "shape": "boolean"
+        },
+        "supported": {
+          "shape": "boolean"
+        },
+        "platform": {
+          "shape": "string"
+        },
+        "screenRecordingGranted": {
+          "shape": "boolean"
+        },
+        "accessibilityGranted": {
+          "shape": "boolean"
+        },
+        "needsRestartAfterGrant": {
+          "shape": "boolean"
+        },
+        "displays": {
+          "shape": {
+            "array": {
+              "ref": "DesktopDisplayInfo"
+            }
+          }
+        },
+        "screenshotCount": {
+          "shape": "number"
+        },
+        "screenshotBytes": {
+          "shape": "number"
+        },
+        "screenshotsDir": {
+          "shape": "string"
+        },
+        "emergencyStopShortcut": {
+          "shape": "string"
+        },
+        "shortcutRegistered": {
+          "shape": "boolean"
+        },
+        "error": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "ComputerDriver": {
+      "union": [
+        {
+          "literal": "auto"
+        },
+        {
+          "literal": "native"
+        }
+      ]
+    },
+    "ComputerUseSettings": {
+      "object": {
+        "driver": {
+          "shape": {
+            "ref": "ComputerDriver"
+          }
+        },
+        "enabled": {
+          "shape": "boolean"
+        },
+        "maxScreenshotDimension": {
+          "shape": "number"
+        },
+        "allowTerminalApps": {
+          "shape": "boolean"
+        },
+        "customBlockedApps": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "emergencyStopShortcut": {
+          "shape": "string"
+        },
+        "restorePreviousFocus": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "ContentSearchHit": {
+      "object": {
+        "path": {
+          "shape": "string"
+        },
+        "line": {
+          "shape": "number"
+        },
+        "snippet": {
+          "shape": "string"
+        }
+      }
+    },
+    "ContextExecutionMode": {
+      "union": [
+        {
+          "literal": "native_resume"
+        },
+        {
+          "literal": "replay_folded"
+        }
+      ]
+    },
+    "ContextStepKind": {
+      "union": [
+        {
+          "literal": "policy_changed"
+        },
+        {
+          "literal": "model_changed"
+        },
+        {
+          "literal": "environment"
+        },
+        {
+          "literal": "skill"
+        },
+        {
+          "literal": "note"
+        },
+        {
+          "literal": "attachment"
+        },
+        {
+          "literal": "steering"
+        },
+        {
+          "literal": "compaction"
+        },
+        {
+          "literal": "approval"
+        },
+        {
+          "literal": "question"
+        }
+      ]
+    },
+    "CreateAccountInput": {
+      "object": {
+        "agentId": {
+          "shape": "string"
+        },
+        "label": {
+          "shape": "string"
+        },
+        "priority": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "apiKeySecret": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "CreateProjectInput": {
+      "object": {
+        "ssh": {
+          "shape": {
+            "union": [
+              {
+                "ref": "SshBinding"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "name": {
+          "shape": "string"
+        },
+        "repoRootPath": {
+          "shape": "string"
+        },
+        "defaultAgentId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "defaultModelId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "defaultReasoningEffort": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "defaultInferenceSpeed": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "defaultExecutionMode": {
+          "shape": {
+            "union": [
+              {
+                "ref": "AgentExecutionMode"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "maxExecutionMode": {
+          "shape": {
+            "union": [
+              {
+                "ref": "AgentExecutionMode"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "worktreePolicy": {
+          "shape": {
+            "union": [
+              {
+                "ref": "WorktreePolicy"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "systemPrompt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "CreateThreadInput": {
+      "object": {
+        "projectId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "title": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "agentId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "modelId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "reasoningEffort": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "inferenceSpeed": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "executionMode": {
+          "shape": {
+            "union": [
+              {
+                "ref": "AgentExecutionMode"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "CurrentChromeStatus": {
+      "object": {
+        "state": {
+          "shape": {
+            "ref": "ChromeConnectionState"
+          }
+        },
+        "tabs": {
+          "shape": {
+            "array": {
+              "ref": "ChromeTab"
+            }
+          }
+        },
+        "selectedTargetId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "source": {
+          "shape": {
+            "union": [
+              {
+                "ref": "ChromeConnectionSource"
+              },
+              "null"
+            ]
+          }
+        },
+        "extensionVersion": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "nativeHostInstalled": {
+          "shape": "boolean"
+        },
+        "extensionDir": {
+          "shape": "string"
+        },
+        "builtinExtensionId": {
+          "shape": "string"
+        }
+      }
+    },
+    "CustomAgentConfig": {
+      "object": {
+        "agentId": {
+          "shape": "string"
+        },
+        "displayName": {
+          "shape": "string"
+        },
+        "command": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "protocol": {
+          "shape": {
+            "ref": "AgentProtocolKind"
+          }
+        },
+        "envAllowlist": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "enabled": {
+          "shape": "boolean"
+        },
+        "createdAt": {
+          "shape": "string"
+        }
+      }
+    },
+    "DeletionEntry": {
+      "object": {
+        "threadId": {
+          "shape": "string"
+        },
+        "title": {
+          "shape": "string"
+        },
+        "path": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "branch": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "recoveryPath": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "state": {
+          "shape": {
+            "ref": "DeletionState"
+          }
+        }
+      }
+    },
+    "DeletionState": {
+      "union": [
+        {
+          "literal": "clean"
+        },
+        {
+          "literal": "dirty"
+        },
+        {
+          "literal": "unmerged"
+        },
+        {
+          "literal": "dirty_unmerged"
+        },
+        {
+          "literal": "unknown"
+        },
+        {
+          "literal": "remote"
+        },
+        {
+          "literal": "shared"
+        },
+        {
+          "literal": "chat_files"
+        },
+        {
+          "literal": "chat_empty"
+        }
+      ]
+    },
+    "DesktopDisplayInfo": {
+      "object": {
+        "displayId": {
+          "shape": "number"
+        },
+        "name": {
+          "shape": "string"
+        },
+        "x": {
+          "shape": "number"
+        },
+        "y": {
+          "shape": "number"
+        },
+        "width": {
+          "shape": "number"
+        },
+        "height": {
+          "shape": "number"
+        },
+        "scaleFactor": {
+          "shape": "number"
+        },
+        "isPrimary": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "DesktopWindowInfo": {
+      "object": {
+        "windowId": {
+          "shape": "number"
+        },
+        "appName": {
+          "shape": "string"
+        },
+        "processName": {
+          "shape": "string"
+        },
+        "pid": {
+          "shape": "number"
+        },
+        "title": {
+          "shape": "string"
+        },
+        "displayId": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "x": {
+          "shape": "number"
+        },
+        "y": {
+          "shape": "number"
+        },
+        "width": {
+          "shape": "number"
+        },
+        "height": {
+          "shape": "number"
+        },
+        "isFocused": {
+          "shape": "boolean"
+        },
+        "blockedReason": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "DiffFileEntry": {
+      "object": {
+        "reviewKey": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "path": {
+          "shape": "string"
+        },
+        "oldPath": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "status": {
+          "shape": {
+            "ref": "DiffFileStatus"
+          }
+        },
+        "additions": {
+          "shape": "number"
+        },
+        "deletions": {
+          "shape": "number"
+        },
+        "patch": {
+          "shape": "string"
+        }
+      }
+    },
+    "DiffFileStatus": {
+      "union": [
+        {
+          "literal": "added"
+        },
+        {
+          "literal": "modified"
+        },
+        {
+          "literal": "deleted"
+        },
+        {
+          "literal": "renamed"
+        }
+      ]
+    },
+    "Directories": {
+      "object": {
+        "path": {
+          "shape": "string"
+        },
+        "entries": {
+          "shape": {
+            "array": {
+              "ref": "Directory"
+            }
+          }
+        },
+        "truncated": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "Directory": {
+      "object": {
+        "name": {
+          "shape": "string"
+        },
+        "isGit": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "EmergencyStopResult": {
+      "object": {
+        "stoppedThreadIds": {
+          "shape": {
+            "array": "string"
+          }
+        }
+      }
+    },
+    "EngineEvent": {
+      "union": [
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "turn_save_failed"
+              }
+            },
+            "failure": {
+              "shape": {
+                "ref": "TurnSaveFailure"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "ssh_status_changed"
+              }
+            },
+            "identity": {
+              "shape": "string"
+            },
+            "connected": {
+              "shape": "boolean"
+            },
+            "agents": {
+              "shape": {
+                "array": {
+                  "ref": "AgentDoctorItem"
+                }
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "project_updated"
+              }
+            },
+            "project": {
+              "shape": {
+                "ref": "ProjectRecord"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "project_deleted"
+              }
+            },
+            "projectId": {
+              "shape": "string"
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "thread_updated"
+              }
+            },
+            "thread": {
+              "shape": {
+                "ref": "ThreadRecord"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "thread_deleted"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "turn_started"
+              }
+            },
+            "turn": {
+              "shape": {
+                "ref": "TurnRecord"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "review_queued"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            },
+            "turnSeq": {
+              "shape": "number"
+            },
+            "agentId": {
+              "shape": "string"
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "review_skipped"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            },
+            "turnSeq": {
+              "shape": "number"
+            },
+            "reason": {
+              "shape": "string"
+            },
+            "code": {
+              "shape": {
+                "union": [
+                  {
+                    "ref": "IpcErrorCode"
+                  },
+                  "null"
+                ]
+              },
+              "optional": true
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "turn_delta"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            },
+            "turnId": {
+              "shape": "string"
+            },
+            "textDelta": {
+              "shape": {
+                "union": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "reasoningDelta": {
+              "shape": {
+                "union": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "turn_metadata_updated"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            },
+            "turnId": {
+              "shape": "string"
+            },
+            "modelId": {
+              "shape": {
+                "union": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "reasoningEffort": {
+              "shape": {
+                "union": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "inferenceSpeed": {
+              "shape": {
+                "union": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "tool_call_updated"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            },
+            "turnId": {
+              "shape": "string"
+            },
+            "toolCall": {
+              "shape": {
+                "ref": "ToolCallRecord"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "trajectory_step_added"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            },
+            "turnId": {
+              "shape": "string"
+            },
+            "step": {
+              "shape": {
+                "ref": "TrajectoryStep"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "ollie_pause_changed"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            },
+            "turnId": {
+              "shape": "string"
+            },
+            "paused": {
+              "shape": "boolean"
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "plan_updated"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            },
+            "turnId": {
+              "shape": "string"
+            },
+            "planItems": {
+              "shape": {
+                "array": {
+                  "ref": "PlanItem"
+                }
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "turn_finished"
+              }
+            },
+            "turn": {
+              "shape": {
+                "ref": "TurnRecord"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "approval_requested"
+              }
+            },
+            "approval": {
+              "shape": {
+                "ref": "ApprovalRequest"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "approval_resolved"
+              }
+            },
+            "approval": {
+              "shape": {
+                "ref": "ApprovalRequest"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "question_requested"
+              }
+            },
+            "question": {
+              "shape": {
+                "ref": "QuestionRequest"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "question_resolved"
+              }
+            },
+            "question": {
+              "shape": {
+                "ref": "QuestionRequest"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "account_updated"
+              }
+            },
+            "account": {
+              "shape": {
+                "ref": "ByosAccount"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "account_deleted"
+              }
+            },
+            "accountId": {
+              "shape": "string"
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "models_discovered"
+              }
+            },
+            "agentId": {
+              "shape": "string"
+            },
+            "models": {
+              "shape": {
+                "array": {
+                  "ref": "AgentModelDescriptor"
+                }
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "keep_awake_changed"
+              }
+            },
+            "active": {
+              "shape": "boolean"
+            },
+            "mode": {
+              "shape": {
+                "ref": "KeepAwakeMode"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "settings_updated"
+              }
+            },
+            "settings": {
+              "shape": {
+                "ref": "AppSettings"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "chrome_status_changed"
+              }
+            },
+            "status": {
+              "shape": {
+                "ref": "CurrentChromeStatus"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "computer_control_changed"
+              }
+            },
+            "status": {
+              "shape": {
+                "ref": "ComputerControlStatus"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "thread_computer_scope_changed"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            },
+            "scope": {
+              "shape": {
+                "ref": "ThreadComputerScope"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "power_changed"
+              }
+            },
+            "onBattery": {
+              "shape": "boolean"
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "system_notice"
+              }
+            },
+            "level": {
+              "shape": "string"
+            },
+            "message": {
+              "shape": "string"
+            },
+            "meta": {
+              "shape": {
+                "union": [
+                  {
+                    "object": {},
+                    "additional": "string"
+                  },
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Entry": {
+      "object": {
+        "path": {
+          "shape": "string"
+        },
+        "directory": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "GitBranchesInfo": {
+      "object": {
+        "current": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "branches": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "remotes": {
+          "shape": {
+            "array": "string"
+          }
+        }
+      }
+    },
+    "GitPushResult": {
+      "object": {
+        "remote": {
+          "shape": "string"
+        },
+        "branch": {
+          "shape": "string"
+        },
+        "summary": {
+          "shape": "string"
+        }
+      }
+    },
+    "IdeDescriptor": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "name": {
+          "shape": "string"
+        },
+        "installed": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "IpcError": {
+      "object": {
+        "code": {
+          "shape": {
+            "ref": "IpcErrorCode"
+          }
+        },
+        "message": {
+          "shape": "string"
+        },
+        "retryable": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "IpcErrorCode": {
+      "union": [
+        {
+          "literal": "not_found"
+        },
+        {
+          "literal": "invalid_input"
+        },
+        {
+          "literal": "storage"
+        },
+        {
+          "literal": "git"
+        },
+        {
+          "literal": "agent"
+        },
+        {
+          "literal": "io"
+        },
+        {
+          "literal": "config"
+        },
+        {
+          "literal": "permission_denied"
+        },
+        {
+          "literal": "cancelled"
+        },
+        {
+          "literal": "internal"
+        },
+        {
+          "literal": "invalid_response"
+        },
+        {
+          "literal": "unknown"
+        }
+      ]
+    },
+    "JsonValue": {
+      "union": [
+        "number",
+        "string",
+        "boolean",
+        {
+          "array": {
+            "ref": "JsonValue"
+          }
+        },
+        {
+          "object": {},
+          "additional": {
+            "ref": "JsonValue"
+          }
+        },
+        "null"
+      ]
+    },
+    "KeepAwakeMode": {
+      "union": [
+        {
+          "literal": "auto"
+        },
+        {
+          "literal": "on"
+        },
+        {
+          "literal": "off"
+        }
+      ]
+    },
+    "KeepAwakeStatus": {
+      "object": {
+        "active": {
+          "shape": "boolean"
+        },
+        "mode": {
+          "shape": {
+            "ref": "KeepAwakeMode"
+          }
+        }
+      }
+    },
+    "LandWorktreeResult": {
+      "object": {
+        "threadId": {
+          "shape": "string"
+        },
+        "targetBranch": {
+          "shape": "string"
+        },
+        "mergedCommit": {
+          "shape": "string"
+        },
+        "filesChanged": {
+          "shape": "number"
+        }
+      }
+    },
+    "LandingCheck": {
+      "object": {
+        "targetBranch": {
+          "shape": "string"
+        },
+        "revision": {
+          "shape": "string"
+        },
+        "fileCount": {
+          "shape": "number"
+        },
+        "selectedIndices": {
+          "shape": {
+            "array": "number"
+          }
+        }
+      }
+    },
+    "LandingPreview": {
+      "object": {
+        "targetBranch": {
+          "shape": "string"
+        },
+        "revision": {
+          "shape": "string"
+        },
+        "hasUncommitted": {
+          "shape": "boolean"
+        },
+        "preserveSource": {
+          "shape": "boolean"
+        },
+        "diff": {
+          "shape": {
+            "ref": "WorktreeDiffResponse"
+          }
+        }
+      }
+    },
+    "LandingRequest": {
+      "object": {
+        "targetBranch": {
+          "shape": "string"
+        },
+        "revision": {
+          "shape": "string"
+        },
+        "selectedPaths": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "commitMessage": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "Listing": {
+      "object": {
+        "entries": {
+          "shape": {
+            "array": {
+              "ref": "Entry"
+            }
+          }
+        },
+        "truncated": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "LlmConfig": {
+      "object": {
+        "chatgpt": {
+          "shape": {
+            "ref": "ChatgptStatus"
+          }
+        },
+        "providers": {
+          "shape": {
+            "array": {
+              "ref": "LlmProvider"
+            }
+          }
+        },
+        "primary": {
+          "shape": "string"
+        },
+        "reasoningEffort": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "searchFallback": {
+          "shape": {
+            "union": [
+              {
+                "ref": "SearchFallback"
+              },
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "LlmModel": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "name": {
+          "shape": "string"
+        },
+        "context": {
+          "shape": "number"
+        },
+        "tools": {
+          "shape": "boolean"
+        },
+        "enabled": {
+          "shape": "boolean"
+        },
+        "vision": {
+          "shape": "boolean"
+        },
+        "efforts": {
+          "shape": {
+            "array": "string"
+          }
+        }
+      }
+    },
+    "LlmProtocol": {
+      "union": [
+        {
+          "literal": "openai-completions"
+        },
+        {
+          "literal": "openai-responses"
+        },
+        {
+          "literal": "anthropic-messages"
+        },
+        {
+          "literal": "google-generative-ai"
+        }
+      ]
+    },
+    "LlmProvider": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "name": {
+          "shape": "string"
+        },
+        "url": {
+          "shape": "string"
+        },
+        "protocol": {
+          "shape": {
+            "ref": "LlmProtocol"
+          }
+        },
+        "version": {
+          "shape": "string"
+        },
+        "connected": {
+          "shape": "boolean"
+        },
+        "models": {
+          "shape": {
+            "array": {
+              "ref": "LlmModel"
+            }
+          }
+        }
+      }
+    },
+    "McpServerConfig": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "name": {
+          "shape": "string"
+        },
+        "transport": {
+          "shape": {
+            "ref": "McpTransport"
+          }
+        },
+        "command": {
+          "shape": "string"
+        },
+        "url": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "args": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "env": {
+          "shape": {
+            "object": {},
+            "additional": "string"
+          }
+        },
+        "envKeys": {
+          "shape": {
+            "array": "string"
+          },
+          "optional": true
+        },
+        "envSecretId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "envReplace": {
+          "shape": "boolean",
+          "optional": true
+        },
+        "enabled": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "McpTransport": {
+      "union": [
+        {
+          "literal": "stdio"
+        },
+        {
+          "literal": "streamable-http"
+        }
+      ]
+    },
+    "ModelCallStep": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "step": {
+          "shape": "number"
+        },
+        "model": {
+          "shape": "string"
+        },
+        "protocol": {
+          "shape": "string"
+        },
+        "effort": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "toolNames": {
+          "shape": {
+            "array": "string"
+          },
+          "optional": true
+        },
+        "hasImage": {
+          "shape": "boolean"
+        },
+        "messageCount": {
+          "shape": "number"
+        },
+        "inputTokens": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "cacheReadTokens": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "outputTokens": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "estimatedTokens": {
+          "shape": "boolean"
+        },
+        "responseSummary": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "returnedTools": {
+          "shape": {
+            "array": "string"
+          },
+          "optional": true
+        },
+        "isError": {
+          "shape": "boolean"
+        },
+        "requestPreview": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "startedAt": {
+          "shape": "string"
+        },
+        "completedAt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "ModelUsage": {
+      "object": {
+        "provider": {
+          "shape": "string"
+        },
+        "model": {
+          "shape": "string"
+        },
+        "turns": {
+          "shape": "number"
+        },
+        "reportedTurns": {
+          "shape": "number"
+        },
+        "failedTurns": {
+          "shape": "number"
+        },
+        "measuredTurns": {
+          "shape": "number"
+        },
+        "requests": {
+          "shape": "number"
+        },
+        "retries": {
+          "shape": "number"
+        },
+        "durationMs": {
+          "shape": "number"
+        },
+        "input": {
+          "shape": "number"
+        },
+        "cached": {
+          "shape": "number"
+        },
+        "output": {
+          "shape": "number"
+        },
+        "pricedTurns": {
+          "shape": "number"
+        },
+        "costUsd": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "OllieContextItem": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "projectId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "skillName": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "content": {
+          "shape": "string"
+        }
+      }
+    },
+    "OllieSkillRef": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "name": {
+          "shape": "string"
+        }
+      }
+    },
+    "PerformanceMode": {
+      "union": [
+        {
+          "literal": "eco"
+        },
+        {
+          "literal": "balanced"
+        },
+        {
+          "literal": "performance"
+        }
+      ]
+    },
+    "PlanItem": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "title": {
+          "shape": "string"
+        },
+        "status": {
+          "shape": {
+            "ref": "PlanItemStatus"
+          }
+        }
+      }
+    },
+    "PlanItemStatus": {
+      "union": [
+        {
+          "literal": "pending"
+        },
+        {
+          "literal": "in_progress"
+        },
+        {
+          "literal": "completed"
+        }
+      ]
+    },
+    "PlanSnapshot": {
+      "object": {
+        "observedAt": {
+          "shape": "string"
+        },
+        "primary": {
+          "shape": {
+            "union": [
+              {
+                "ref": "PlanWindow"
+              },
+              "null"
+            ]
+          }
+        },
+        "secondary": {
+          "shape": {
+            "union": [
+              {
+                "ref": "PlanWindow"
+              },
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "PlanWindow": {
+      "object": {
+        "remainingPercent": {
+          "shape": "number"
+        },
+        "resetAt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "Preview": {
+      "object": {
+        "size": {
+          "shape": "number"
+        },
+        "text": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "truncated": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "ProjectCheck": {
+      "object": {
+        "kind": {
+          "shape": {
+            "ref": "TaskKind"
+          }
+        },
+        "name": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "command": {
+          "shape": "string"
+        },
+        "landing": {
+          "shape": {
+            "union": [
+              {
+                "ref": "LandingRequest"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "ProjectRecord": {
+      "object": {
+        "ssh": {
+          "shape": {
+            "union": [
+              {
+                "ref": "SshBinding"
+              },
+              "null"
+            ]
+          }
+        },
+        "projectId": {
+          "shape": "string"
+        },
+        "name": {
+          "shape": "string"
+        },
+        "repoRootPath": {
+          "shape": "string"
+        },
+        "isGitRepo": {
+          "shape": "boolean"
+        },
+        "defaultBranch": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "defaultAgentId": {
+          "shape": "string"
+        },
+        "defaultModelId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "defaultReasoningEffort": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "defaultInferenceSpeed": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "defaultExecutionMode": {
+          "shape": {
+            "ref": "AgentExecutionMode"
+          }
+        },
+        "maxExecutionMode": {
+          "shape": {
+            "union": [
+              {
+                "ref": "AgentExecutionMode"
+              },
+              "null"
+            ]
+          }
+        },
+        "worktreePolicy": {
+          "shape": {
+            "ref": "WorktreePolicy"
+          }
+        },
+        "systemPrompt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "createdAt": {
+          "shape": "string"
+        },
+        "updatedAt": {
+          "shape": "string"
+        }
+      }
+    },
+    "PullRequestResult": {
+      "object": {
+        "url": {
+          "shape": "string"
+        },
+        "headBranch": {
+          "shape": "string"
+        },
+        "baseBranch": {
+          "shape": "string"
+        }
+      }
+    },
+    "QuestionOption": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "label": {
+          "shape": "string"
+        },
+        "description": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "QuestionRequest": {
+      "object": {
+        "questionId": {
+          "shape": "string"
+        },
+        "threadId": {
+          "shape": "string"
+        },
+        "turnId": {
+          "shape": "string"
+        },
+        "agentId": {
+          "shape": "string"
+        },
+        "prompt": {
+          "shape": "string"
+        },
+        "options": {
+          "shape": {
+            "array": {
+              "ref": "QuestionOption"
+            }
+          }
+        },
+        "allowMultiple": {
+          "shape": "boolean"
+        },
+        "allowFreeText": {
+          "shape": "boolean"
+        },
+        "status": {
+          "shape": {
+            "ref": "QuestionStatus"
+          }
+        },
+        "answer": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "createdAt": {
+          "shape": "string"
+        },
+        "answeredAt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "QuestionStatus": {
+      "union": [
+        {
+          "literal": "pending"
+        },
+        {
+          "literal": "answered"
+        },
+        {
+          "literal": "cancelled"
+        }
+      ]
+    },
+    "QueueEntry": {
+      "object": {
+        "requestId": {
+          "shape": "string"
+        },
+        "input": {
+          "shape": {
+            "ref": "SendMessageInput"
+          }
+        },
+        "historyEpoch": {
+          "shape": "number"
+        },
+        "projectId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "worktreePath": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "worktreeBranch": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "repoRootPath": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "worktreePolicy": {
+          "shape": {
+            "union": [
+              {
+                "ref": "WorktreePolicy"
+              },
+              "null"
+            ]
+          }
+        },
+        "defaultBranch": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "sshIdentity": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "uncertain": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "QueueMutation": {
+      "union": [
+        {
+          "object": {
+            "kind": {
+              "shape": {
+                "literal": "add"
+              }
+            },
+            "entry": {
+              "shape": {
+                "ref": "QueueEntry"
+              }
+            },
+            "front": {
+              "shape": "boolean"
+            }
+          }
+        },
+        {
+          "object": {
+            "kind": {
+              "shape": {
+                "literal": "replace"
+              }
+            },
+            "entry": {
+              "shape": {
+                "ref": "QueueEntry"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "kind": {
+              "shape": {
+                "literal": "remove"
+              }
+            },
+            "requestId": {
+              "shape": "string"
+            }
+          }
+        },
+        {
+          "object": {
+            "kind": {
+              "shape": {
+                "literal": "order"
+              }
+            },
+            "requestIds": {
+              "shape": {
+                "array": "string"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RecoveryChange": {
+      "object": {
+        "status": {
+          "shape": "string"
+        },
+        "path": {
+          "shape": "string"
+        }
+      }
+    },
+    "RecoveryPreview": {
+      "object": {
+        "stamp": {
+          "shape": {
+            "ref": "RecoveryStamp"
+          }
+        },
+        "latestSeq": {
+          "shape": "number"
+        },
+        "removedTurns": {
+          "shape": "number"
+        },
+        "pendingRequestIds": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "changes": {
+          "shape": {
+            "array": {
+              "ref": "RecoveryChange"
+            }
+          }
+        },
+        "sinceLatest": {
+          "shape": {
+            "array": {
+              "ref": "RecoveryChange"
+            }
+          }
+        },
+        "blocked": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "RecoveryStamp": {
+      "object": {
+        "threadId": {
+          "shape": "string"
+        },
+        "target": {
+          "shape": {
+            "ref": "RecoveryTarget"
+          }
+        },
+        "trees": {
+          "shape": {
+            "union": [
+              {
+                "ref": "RecoveryTrees"
+              },
+              "null"
+            ]
+          }
+        },
+        "revision": {
+          "shape": "string"
+        }
+      }
+    },
+    "RecoveryTarget": {
+      "union": [
+        {
+          "object": {
+            "kind": {
+              "shape": {
+                "literal": "turn"
+              }
+            },
+            "seq": {
+              "shape": "number"
+            }
+          }
+        },
+        {
+          "object": {
+            "kind": {
+              "shape": {
+                "literal": "before_turn"
+              }
+            },
+            "seq": {
+              "shape": "number"
+            }
+          }
+        },
+        {
+          "object": {
+            "kind": {
+              "shape": {
+                "literal": "rescue"
+              }
+            },
+            "commit": {
+              "shape": "string"
+            }
+          }
+        }
+      ]
+    },
+    "RecoveryTrees": {
+      "object": {
+        "current": {
+          "shape": "string"
+        },
+        "target": {
+          "shape": "string"
+        },
+        "latest": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "head": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "RefreshAgentModelsResponse": {
+      "object": {
+        "agentId": {
+          "shape": "string"
+        },
+        "models": {
+          "shape": {
+            "array": {
+              "ref": "AgentModelDescriptor"
+            }
+          }
+        },
+        "supportedEfforts": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "supportedSpeeds": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "live": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "RemoteAgentSync": {
+      "object": {
+        "reason": {
+          "shape": "string"
+        },
+        "remoteVersion": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "desktopVersion": {
+          "shape": "string"
+        },
+        "autoUpdated": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "Rescue": {
+      "object": {
+        "commit": {
+          "shape": "string"
+        },
+        "createdAt": {
+          "shape": "number"
+        },
+        "destination": {
+          "shape": "string"
+        }
+      }
+    },
+    "RiskLevel": {
+      "union": [
+        {
+          "literal": "low"
+        },
+        {
+          "literal": "medium"
+        },
+        {
+          "literal": "high"
+        }
+      ]
+    },
+    "ScheduledTask": {
+      "object": {
+        "threadId": {
+          "shape": "string"
+        },
+        "taskId": {
+          "shape": "string"
+        },
+        "waiting": {
+          "shape": "boolean"
+        },
+        "autoReview": {
+          "shape": "boolean"
+        },
+        "stopping": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "SearchFallback": {
+      "object": {
+        "provider": {
+          "shape": {
+            "ref": "SearchProvider"
+          }
+        },
+        "version": {
+          "shape": "string"
+        }
+      }
+    },
+    "SearchHit": {
+      "object": {
+        "threadId": {
+          "shape": "string"
+        },
+        "threadTitle": {
+          "shape": "string"
+        },
+        "projectId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "turnId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "turnSeq": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "snippet": {
+          "shape": "string"
+        },
+        "updatedAt": {
+          "shape": "string"
+        }
+      }
+    },
+    "SearchProvider": {
+      "union": [
+        {
+          "literal": "brave"
+        },
+        {
+          "literal": "tavily"
+        }
+      ]
+    },
+    "SendMessageInput": {
+      "object": {
+        "autoReview": {
+          "shape": "boolean",
+          "optional": true
+        },
+        "allowProjectRead": {
+          "shape": "boolean",
+          "optional": true
+        },
+        "projectReadVersion": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "toolGrants": {
+          "shape": {
+            "array": {
+              "ref": "BuiltinToolGrant"
+            }
+          },
+          "optional": true
+        },
+        "ollieSkill": {
+          "shape": {
+            "union": [
+              {
+                "ref": "OllieSkillRef"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "threadId": {
+          "shape": "string"
+        },
+        "prompt": {
+          "shape": "string"
+        },
+        "agentId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "modelId": {
+          "shape": {
+            "union": [
+              "string",
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "reasoningEffort": {
+          "shape": {
+            "union": [
+              "string",
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "inferenceSpeed": {
+          "shape": {
+            "union": [
+              "string",
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "executionMode": {
+          "shape": {
+            "union": [
+              {
+                "ref": "AgentExecutionMode"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "attachments": {
+          "shape": {
+            "array": {
+              "ref": "AttachmentRef"
+            }
+          },
+          "optional": true
+        },
+        "editFromSeq": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "SshBinding": {
+      "object": {
+        "mcpServers": {
+          "shape": {
+            "array": {
+              "ref": "SshMcpServer"
+            }
+          },
+          "optional": true
+        },
+        "proxy": {
+          "shape": {
+            "union": [
+              {
+                "ref": "SshProxy"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "target": {
+          "shape": {
+            "ref": "SshTarget"
+          }
+        },
+        "identity": {
+          "shape": "string"
+        },
+        "address": {
+          "shape": "string"
+        }
+      }
+    },
+    "SshMcpServer": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "command": {
+          "shape": "string"
+        },
+        "args": {
+          "shape": {
+            "array": "string"
+          }
+        }
+      }
+    },
+    "SshProbe": {
+      "object": {
+        "agents": {
+          "shape": {
+            "array": {
+              "ref": "AgentDoctorItem"
+            }
+          }
+        },
+        "target": {
+          "shape": {
+            "ref": "SshTarget"
+          }
+        },
+        "identity": {
+          "shape": "string"
+        },
+        "address": {
+          "shape": "string"
+        },
+        "state": {
+          "shape": "string"
+        },
+        "message": {
+          "shape": "string"
+        },
+        "fingerprint": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "home": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "ollieAgentVersion": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "agentSync": {
+          "shape": {
+            "union": [
+              {
+                "ref": "RemoteAgentSync"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "SshProxy": {
+      "object": {
+        "port": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "SshTarget": {
+      "object": {
+        "host": {
+          "shape": "string"
+        },
+        "user": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "port": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "Status": {
+      "union": [
+        {
+          "literal": "running"
+        },
+        {
+          "literal": "stopping"
+        },
+        {
+          "literal": "passed"
+        },
+        {
+          "literal": "failed"
+        },
+        {
+          "literal": "cancelled"
+        }
+      ]
+    },
+    "SystemStepKind": {
+      "union": [
+        {
+          "literal": "initial_prompt"
+        },
+        {
+          "literal": "prompt_updated"
+        }
+      ]
+    },
+    "TaskKind": {
+      "union": [
+        {
+          "literal": "test"
+        },
+        {
+          "literal": "lint"
+        },
+        {
+          "literal": "build"
+        },
+        {
+          "literal": "server"
+        },
+        {
+          "literal": "setup"
+        }
+      ]
+    },
+    "TaskLog": {
+      "object": {
+        "taskId": {
+          "shape": "string"
+        },
+        "start": {
+          "shape": "number"
+        },
+        "cursor": {
+          "shape": "number"
+        },
+        "log": {
+          "shape": "string"
+        }
+      }
+    },
+    "TaskOverview": {
+      "object": {
+        "chatsDir": {
+          "shape": "string"
+        },
+        "scheduled": {
+          "shape": {
+            "array": {
+              "ref": "ScheduledTask"
+            }
+          }
+        },
+        "workbench": {
+          "shape": {
+            "array": {
+              "ref": "ActiveTask"
+            }
+          }
+        },
+        "terminals": {
+          "shape": {
+            "array": {
+              "ref": "ActiveTerminal"
+            }
+          }
+        }
+      }
+    },
+    "TerminalData": {
+      "object": {
+        "data": {
+          "shape": "string"
+        },
+        "cursor": {
+          "shape": "number"
+        },
+        "truncated": {
+          "shape": "boolean"
+        },
+        "exitCode": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "TerminalInfo": {
+      "object": {
+        "id": {
+          "shape": "string"
+        },
+        "cwd": {
+          "shape": "string"
+        },
+        "shell": {
+          "shape": "string"
+        },
+        "exitCode": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "stale": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "TextSearch": {
+      "object": {
+        "hits": {
+          "shape": {
+            "array": {
+              "ref": "ContentSearchHit"
+            }
+          }
+        },
+        "truncated": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "ThreadComputerScope": {
+      "union": [
+        {
+          "object": {
+            "mode": {
+              "shape": {
+                "literal": "full_desktop"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "mode": {
+              "shape": {
+                "literal": "locked_window"
+              }
+            },
+            "windowId": {
+              "shape": "number"
+            },
+            "pid": {
+              "shape": "number"
+            },
+            "appName": {
+              "shape": "string"
+            },
+            "title": {
+              "shape": "string"
+            }
+          }
+        },
+        {
+          "object": {
+            "mode": {
+              "shape": {
+                "literal": "locked_app"
+              }
+            },
+            "appName": {
+              "shape": "string"
+            }
+          }
+        },
+        {
+          "object": {
+            "mode": {
+              "shape": {
+                "literal": "paused"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ThreadRecord": {
+      "object": {
+        "threadId": {
+          "shape": "string"
+        },
+        "projectId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": {
+          "shape": "string"
+        },
+        "status": {
+          "shape": {
+            "ref": "ThreadStatus"
+          }
+        },
+        "activeAgentId": {
+          "shape": "string"
+        },
+        "activeModelId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "reasoningEffort": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "inferenceSpeed": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "executionMode": {
+          "shape": {
+            "ref": "AgentExecutionMode"
+          }
+        },
+        "nativeSessionId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "nativeSessionAgentId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "historyEpoch": {
+          "shape": "number"
+        },
+        "pinned": {
+          "shape": "boolean"
+        },
+        "archived": {
+          "shape": "boolean"
+        },
+        "worktreePath": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "worktreeBranch": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "totalInputTokens": {
+          "shape": "number"
+        },
+        "totalOutputTokens": {
+          "shape": "number"
+        },
+        "createdAt": {
+          "shape": "string"
+        },
+        "updatedAt": {
+          "shape": "string"
+        }
+      }
+    },
+    "ThreadStatus": {
+      "union": [
+        {
+          "literal": "idle"
+        },
+        {
+          "literal": "running"
+        },
+        {
+          "literal": "awaiting_approval"
+        },
+        {
+          "literal": "awaiting_question"
+        },
+        {
+          "literal": "error"
+        },
+        {
+          "literal": "archived"
+        }
+      ]
+    },
+    "ThreadTrajectoryPage": {
+      "object": {
+        "hasMore": {
+          "shape": "boolean"
+        },
+        "historyEpoch": {
+          "shape": "number"
+        },
+        "threadId": {
+          "shape": "string"
+        },
+        "summary": {
+          "shape": {
+            "ref": "ThreadTrajectorySummary"
+          }
+        },
+        "turns": {
+          "shape": {
+            "array": {
+              "ref": "TrajectoryTurn"
+            }
+          }
+        }
+      }
+    },
+    "ThreadTrajectoryResponse": {
+      "object": {
+        "threadId": {
+          "shape": "string"
+        },
+        "summary": {
+          "shape": {
+            "ref": "ThreadTrajectorySummary"
+          }
+        },
+        "turns": {
+          "shape": {
+            "array": {
+              "ref": "TrajectoryTurn"
+            }
+          }
+        }
+      }
+    },
+    "ThreadTrajectorySummary": {
+      "object": {
+        "activeDurationMs": {
+          "shape": "number"
+        },
+        "turnCount": {
+          "shape": "number"
+        },
+        "callCount": {
+          "shape": "number"
+        },
+        "subCallCount": {
+          "shape": "number"
+        },
+        "modelSteps": {
+          "shape": "number"
+        },
+        "errorCount": {
+          "shape": "number"
+        },
+        "totalInputTokens": {
+          "shape": "number"
+        },
+        "totalOutputTokens": {
+          "shape": "number"
+        },
+        "totalCacheReadTokens": {
+          "shape": "number"
+        }
+      }
+    },
+    "ThreadUsage": {
+      "object": {
+        "finishedTurns": {
+          "shape": "number"
+        },
+        "pricedTurns": {
+          "shape": "number"
+        },
+        "totalCostUsd": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "context": {
+          "shape": {
+            "union": [
+              {
+                "ref": "WriterContextUsage"
+              },
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "TokenUsage": {
+      "object": {
+        "inputTokens": {
+          "shape": "number"
+        },
+        "outputTokens": {
+          "shape": "number"
+        },
+        "cacheReadTokens": {
+          "shape": "number"
+        },
+        "cacheWriteTokens": {
+          "shape": "number"
+        },
+        "totalCostUsd": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "ToolCallKind": {
+      "union": [
+        {
+          "literal": "read"
+        },
+        {
+          "literal": "edit"
+        },
+        {
+          "literal": "shell"
+        },
+        {
+          "literal": "search"
+        },
+        {
+          "literal": "web"
+        },
+        {
+          "literal": "mcp"
+        },
+        {
+          "literal": "other"
+        }
+      ]
+    },
+    "ToolCallRecord": {
+      "object": {
+        "parentCallId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "callId": {
+          "shape": "string"
+        },
+        "name": {
+          "shape": "string"
+        },
+        "kind": {
+          "shape": {
+            "ref": "ToolCallKind"
+          }
+        },
+        "inputSummary": {
+          "shape": "string"
+        },
+        "outputPreview": {
+          "shape": "string"
+        },
+        "status": {
+          "shape": {
+            "ref": "ToolCallStatus"
+          }
+        },
+        "startedAt": {
+          "shape": "string"
+        },
+        "completedAt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "ToolCallStatus": {
+      "union": [
+        {
+          "literal": "running"
+        },
+        {
+          "literal": "completed"
+        },
+        {
+          "literal": "failed"
+        },
+        {
+          "literal": "denied"
+        }
+      ]
+    },
+    "TrajectoryStep": {
+      "union": [
+        {
+          "object": {
+            "kind": {
+              "shape": {
+                "literal": "system"
+              }
+            },
+            "id": {
+              "shape": "string"
+            },
+            "event": {
+              "shape": {
+                "ref": "SystemStepKind"
+              }
+            },
+            "summary": {
+              "shape": "string"
+            },
+            "detail": {
+              "shape": {
+                "union": [
+                  "string",
+                  "null"
+                ]
+              },
+              "optional": true
+            },
+            "timestamp": {
+              "shape": "string"
+            }
+          }
+        },
+        {
+          "object": {
+            "kind": {
+              "shape": {
+                "literal": "context"
+              }
+            },
+            "id": {
+              "shape": "string"
+            },
+            "event": {
+              "shape": {
+                "ref": "ContextStepKind"
+              }
+            },
+            "summary": {
+              "shape": "string"
+            },
+            "detail": {
+              "shape": {
+                "union": [
+                  "string",
+                  "null"
+                ]
+              },
+              "optional": true
+            },
+            "timestamp": {
+              "shape": "string"
+            }
+          }
+        },
+        {
+          "object": {
+            "kind": {
+              "shape": {
+                "literal": "user"
+              }
+            },
+            "id": {
+              "shape": "string"
+            },
+            "timestamp": {
+              "shape": "string"
+            }
+          }
+        },
+        {
+          "all": [
+            {
+              "object": {
+                "kind": {
+                  "shape": {
+                    "literal": "model_call"
+                  }
+                }
+              }
+            },
+            {
+              "ref": "ModelCallStep"
+            }
+          ]
+        },
+        {
+          "object": {
+            "kind": {
+              "shape": {
+                "literal": "assistant"
+              }
+            },
+            "id": {
+              "shape": "string"
+            },
+            "phase": {
+              "shape": {
+                "ref": "AssistantStepPhase"
+              }
+            },
+            "text": {
+              "shape": "string"
+            },
+            "startedAt": {
+              "shape": "string"
+            },
+            "completedAt": {
+              "shape": {
+                "union": [
+                  "string",
+                  "null"
+                ]
+              },
+              "optional": true
+            }
+          }
+        },
+        {
+          "object": {
+            "kind": {
+              "shape": {
+                "literal": "tool"
+              }
+            },
+            "callId": {
+              "shape": "string"
+            }
+          }
+        }
+      ]
+    },
+    "TrajectoryTurn": {
+      "object": {
+        "turnId": {
+          "shape": "string"
+        },
+        "seq": {
+          "shape": "number"
+        },
+        "agentId": {
+          "shape": "string"
+        },
+        "modelId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "reasoningEffort": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "executionMode": {
+          "shape": {
+            "ref": "AgentExecutionMode"
+          }
+        },
+        "status": {
+          "shape": {
+            "ref": "TurnStatus"
+          }
+        },
+        "errorMessage": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "prompt": {
+          "shape": "string"
+        },
+        "attachments": {
+          "shape": {
+            "array": {
+              "ref": "AttachmentRef"
+            }
+          }
+        },
+        "steeringNotes": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "toolCalls": {
+          "shape": {
+            "array": {
+              "ref": "ToolCallRecord"
+            }
+          }
+        },
+        "usage": {
+          "shape": {
+            "union": [
+              {
+                "ref": "TokenUsage"
+              },
+              "null"
+            ]
+          }
+        },
+        "contextMode": {
+          "shape": {
+            "ref": "ContextExecutionMode"
+          }
+        },
+        "reviewOfSeq": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "handoffFromAgentId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "hasSnapshot": {
+          "shape": "boolean"
+        },
+        "startedAt": {
+          "shape": "string"
+        },
+        "completedAt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "steps": {
+          "shape": {
+            "array": {
+              "ref": "TrajectoryStep"
+            }
+          }
+        }
+      }
+    },
+    "TurnArtifactFootprint": {
+      "object": {
+        "builtinMeter": {
+          "shape": {
+            "union": [
+              {
+                "ref": "BuiltinMeter"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "builtinContext": {
+          "shape": {
+            "union": [
+              {
+                "ref": "WriterContextUsage"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "filesRead": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "filesModified": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "commandsRun": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "summary": {
+          "shape": "string"
+        }
+      }
+    },
+    "TurnRecord": {
+      "object": {
+        "reviewOfSeq": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "handoffFromAgentId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "turnId": {
+          "shape": "string"
+        },
+        "threadId": {
+          "shape": "string"
+        },
+        "seq": {
+          "shape": "number"
+        },
+        "agentId": {
+          "shape": "string"
+        },
+        "modelId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "reasoningEffort": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "inferenceSpeed": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "executionMode": {
+          "shape": {
+            "ref": "AgentExecutionMode"
+          }
+        },
+        "prompt": {
+          "shape": "string"
+        },
+        "attachments": {
+          "shape": {
+            "array": {
+              "ref": "AttachmentRef"
+            }
+          }
+        },
+        "steeringNotes": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "assistantText": {
+          "shape": "string"
+        },
+        "reasoningText": {
+          "shape": "string"
+        },
+        "toolCalls": {
+          "shape": {
+            "array": {
+              "ref": "ToolCallRecord"
+            }
+          }
+        },
+        "planItems": {
+          "shape": {
+            "array": {
+              "ref": "PlanItem"
+            }
+          }
+        },
+        "status": {
+          "shape": {
+            "ref": "TurnStatus"
+          }
+        },
+        "errorMessage": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "preSnapshotRef": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "postSnapshotRef": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "footprint": {
+          "shape": {
+            "union": [
+              {
+                "ref": "TurnArtifactFootprint"
+              },
+              "null"
+            ]
+          }
+        },
+        "usage": {
+          "shape": {
+            "union": [
+              {
+                "ref": "TokenUsage"
+              },
+              "null"
+            ]
+          }
+        },
+        "contextMode": {
+          "shape": {
+            "ref": "ContextExecutionMode"
+          }
+        },
+        "startedAt": {
+          "shape": "string"
+        },
+        "completedAt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "TurnSaveFailure": {
+      "object": {
+        "turn": {
+          "shape": {
+            "ref": "TurnRecord"
+          }
+        },
+        "error": {
+          "shape": "string"
+        }
+      }
+    },
+    "TurnStatus": {
+      "union": [
+        {
+          "literal": "pending"
+        },
+        {
+          "literal": "running"
+        },
+        {
+          "literal": "completed"
+        },
+        {
+          "literal": "cancelled"
+        },
+        {
+          "literal": "failed"
+        }
+      ]
+    },
+    "UpdateProjectInput": {
+      "object": {
+        "projectId": {
+          "shape": "string"
+        },
+        "sshProxy": {
+          "shape": {
+            "union": [
+              {
+                "ref": "SshProxy"
+              },
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "sshMcpServers": {
+          "shape": {
+            "union": [
+              {
+                "array": {
+                  "ref": "SshMcpServer"
+                }
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "name": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "defaultAgentId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "defaultModelId": {
+          "shape": {
+            "union": [
+              "string",
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "defaultReasoningEffort": {
+          "shape": {
+            "union": [
+              "string",
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "defaultInferenceSpeed": {
+          "shape": {
+            "union": [
+              "string",
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "defaultExecutionMode": {
+          "shape": {
+            "union": [
+              {
+                "ref": "AgentExecutionMode"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "maxExecutionMode": {
+          "shape": {
+            "union": [
+              {
+                "ref": "AgentExecutionMode"
+              },
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "worktreePolicy": {
+          "shape": {
+            "union": [
+              {
+                "ref": "WorktreePolicy"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "systemPrompt": {
+          "shape": {
+            "union": [
+              "string",
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "UpdateThreadInput": {
+      "object": {
+        "threadId": {
+          "shape": "string"
+        },
+        "title": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "activeAgentId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "activeModelId": {
+          "shape": {
+            "union": [
+              "string",
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "reasoningEffort": {
+          "shape": {
+            "union": [
+              "string",
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "inferenceSpeed": {
+          "shape": {
+            "union": [
+              "string",
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "executionMode": {
+          "shape": {
+            "union": [
+              {
+                "ref": "AgentExecutionMode"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "pinned": {
+          "shape": {
+            "union": [
+              "boolean",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "archived": {
+          "shape": {
+            "union": [
+              "boolean",
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "WorkbenchTask": {
+      "object": {
+        "stale": {
+          "shape": "boolean"
+        },
+        "taskId": {
+          "shape": "string"
+        },
+        "kind": {
+          "shape": {
+            "ref": "TaskKind"
+          }
+        },
+        "command": {
+          "shape": "string"
+        },
+        "cwd": {
+          "shape": "string"
+        },
+        "status": {
+          "shape": {
+            "ref": "Status"
+          }
+        },
+        "exitCode": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "startedAt": {
+          "shape": "number"
+        },
+        "finishedAt": {
+          "shape": {
+            "union": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "logCursor": {
+          "shape": "number"
+        },
+        "ports": {
+          "shape": {
+            "array": "number"
+          }
+        },
+        "revision": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "checkName": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "landing": {
+          "shape": {
+            "union": [
+              {
+                "ref": "LandingCheck"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        }
+      }
+    },
+    "WorktreeDiffResponse": {
+      "object": {
+        "threadId": {
+          "shape": "string"
+        },
+        "baseRef": {
+          "shape": "string"
+        },
+        "headRef": {
+          "shape": "string"
+        },
+        "files": {
+          "shape": {
+            "array": {
+              "ref": "DiffFileEntry"
+            }
+          }
+        },
+        "rawDiff": {
+          "shape": "string"
+        },
+        "totalAdditions": {
+          "shape": "number"
+        },
+        "totalDeletions": {
+          "shape": "number"
+        }
+      }
+    },
+    "WorktreePolicy": {
+      "union": [
+        {
+          "literal": "isolated_worktree"
+        },
+        {
+          "literal": "shared_in_place"
+        }
+      ]
+    },
+    "WriterContextUsage": {
+      "object": {
+        "builtin": {
+          "shape": {
+            "union": [
+              {
+                "ref": "BuiltinContext"
+              },
+              "null"
+            ]
+          },
+          "optional": true
+        },
+        "modelId": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "inputTokens": {
+          "shape": "number"
+        },
+        "cacheReadTokens": {
+          "shape": "number"
+        }
+      }
+    },
+    "CommandArgs": {
+      "object": {
+        "answer_question": {
+          "shape": {
+            "object": {
+              "questionId": {
+                "shape": "string"
+              },
+              "answer": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "apply_recovery": {
+          "shape": {
+            "object": {
+              "stamp": {
+                "shape": {
+                  "ref": "RecoveryStamp"
+                }
+              }
+            }
+          }
+        },
+        "bootstrap_state": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "builtin_usage": {
+          "shape": {
+            "object": {
+              "days": {
+                "shape": "number"
+              }
+            }
+          }
+        },
+        "cancel_turn": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "chatgpt_cancel_sign_in": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "chatgpt_refresh_models": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "chatgpt_select": {
+          "shape": {
+            "object": {
+              "accountId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "chatgpt_sign_in": {
+          "shape": {
+            "object": {
+              "accountId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "chatgpt_sign_out": {
+          "shape": {
+            "object": {
+              "accountId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "check_chrome_extension": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "clear_account_cooldown": {
+          "shape": {
+            "object": {
+              "accountId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "clear_computer_screenshots": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "close_managed_browser": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "close_terminal": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "id": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "connect_current_chrome": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "connect_ssh": {
+          "shape": {
+            "object": {
+              "target": {
+                "shape": {
+                  "ref": "SshTarget"
+                }
+              },
+              "fingerprint": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "install": {
+                "shape": {
+                  "union": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "expectedIdentity": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "create_account": {
+          "shape": {
+            "object": {
+              "input": {
+                "shape": {
+                  "ref": "CreateAccountInput"
+                }
+              }
+            }
+          }
+        },
+        "create_project": {
+          "shape": {
+            "object": {
+              "input": {
+                "shape": {
+                  "ref": "CreateProjectInput"
+                }
+              }
+            }
+          }
+        },
+        "create_pull_request": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "headBranch": {
+                "shape": "string"
+              },
+              "baseBranch": {
+                "shape": "string"
+              },
+              "title": {
+                "shape": "string"
+              },
+              "body": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "create_thread": {
+          "shape": {
+            "object": {
+              "input": {
+                "shape": {
+                  "ref": "CreateThreadInput"
+                }
+              },
+              "computerScope": {
+                "shape": {
+                  "union": [
+                    {
+                      "ref": "ThreadComputerScope"
+                    },
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "requestId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "current_chrome_status": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "delete_account": {
+          "shape": {
+            "object": {
+              "accountId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "delete_custom_agent": {
+          "shape": {
+            "object": {
+              "agentId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "delete_ollie_context_item": {
+          "shape": {
+            "object": {
+              "id": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "delete_project": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "keepWorkspaces": {
+                "shape": "boolean"
+              },
+              "expectedThreadIds": {
+                "shape": {
+                  "array": "string"
+                }
+              }
+            }
+          }
+        },
+        "delete_thread": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "keepWorkspaces": {
+                "shape": "boolean"
+              }
+            }
+          }
+        },
+        "disconnect_current_chrome": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "disconnect_llm_provider": {
+          "shape": {
+            "object": {
+              "providerId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "disconnect_ssh": {
+          "shape": {
+            "object": {
+              "ssh": {
+                "shape": {
+                  "ref": "SshBinding"
+                }
+              }
+            }
+          }
+        },
+        "emergency_stop_computer": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "export_thread_patch": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "fork_thread": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "throughSeq": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "get_computer_control_status": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "get_llm_config": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "get_ollie_paused": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "turnId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "get_thread_computer_scope": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "get_thread_diff": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "turnSeq": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "get_thread_diff_count": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "afterTurnSeq": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "get_thread_diff_summary": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "turnSeq": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "previewPath": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "includeStats": {
+                "shape": {
+                  "union": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "headRef": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "get_thread_file_diff": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "turnSeq": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "path": {
+                "shape": "string"
+              },
+              "oldPath": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "headRef": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "omitRawDiff": {
+                "shape": {
+                  "union": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "get_thread_trajectory": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "get_thread_trajectory_page": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "beforeSeq": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "limit": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "query": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "onlyErrors": {
+                "shape": {
+                  "union": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "land_worktree": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "request": {
+                "shape": {
+                  "ref": "LandingRequest"
+                }
+              }
+            }
+          }
+        },
+        "landing_file_patch": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "baseRef": {
+                "shape": "string"
+              },
+              "headRef": {
+                "shape": "string"
+              },
+              "path": {
+                "shape": "string"
+              },
+              "oldPath": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "launch_account_login_terminal": {
+          "shape": {
+            "object": {
+              "accountId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "list_computer_activity": {
+          "shape": {
+            "object": {
+              "before": {
+                "shape": {
+                  "union": [
+                    {
+                      "tuple": [
+                        "number",
+                        "number"
+                      ]
+                    },
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "limit": {
+                "shape": "number"
+              }
+            }
+          }
+        },
+        "list_desktop_windows": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "list_global_tasks": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "list_llm_models": {
+          "shape": {
+            "object": {
+              "provider": {
+                "shape": {
+                  "ref": "LlmProvider"
+                }
+              },
+              "apiKey": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "list_ollie_context": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "withContent": {
+                "shape": "boolean"
+              }
+            }
+          }
+        },
+        "list_pending_messages": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "list_project_branches": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "list_remote_dirs": {
+          "shape": {
+            "object": {
+              "ssh": {
+                "shape": {
+                  "ref": "SshBinding"
+                }
+              },
+              "path": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "list_rescues": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "list_snapshot_seqs": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "list_ssh_hosts": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "list_terminals": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "list_turns": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "list_turns_page": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "beforeSeq": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "limit": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "list_workbench_files": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "projectId": {
+                "shape": "string"
+              },
+              "path": {
+                "shape": "string"
+              },
+              "query": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "list_workbench_tasks": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "projectId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "list_workspace_files": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "projectId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "query": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "limit": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "mutate_message_queue": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "change": {
+                "shape": {
+                  "ref": "QueueMutation"
+                }
+              }
+            }
+          }
+        },
+        "open_chatgpt_usage": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "open_external_url": {
+          "shape": {
+            "object": {
+              "url": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "open_in_ide": {
+          "shape": {
+            "object": {
+              "path": {
+                "shape": "string"
+              },
+              "ideId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "open_terminal": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "cols": {
+                "shape": "number"
+              },
+              "rows": {
+                "shape": "number"
+              }
+            }
+          }
+        },
+        "open_workbench_port": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "taskId": {
+                "shape": "string"
+              },
+              "port": {
+                "shape": "number"
+              }
+            }
+          }
+        },
+        "prepare_chrome_extension_dir": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "preview_deletion": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "preview_land_worktree": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "targetBranch": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "preview_recovery": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "target": {
+                "shape": {
+                  "ref": "RecoveryTarget"
+                }
+              }
+            }
+          }
+        },
+        "probe_browser_doctor": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "probe_computer_doctor": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "push_project_branch": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "branch": {
+                "shape": "string"
+              },
+              "remote": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "queue_receipt": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "requestId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "read_attachment_data_url": {
+          "shape": {
+            "object": {
+              "path": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "read_terminal": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "id": {
+                "shape": "string"
+              },
+              "cursor": {
+                "shape": "number"
+              }
+            }
+          }
+        },
+        "read_workbench_file": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "projectId": {
+                "shape": "string"
+              },
+              "path": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "read_workbench_log": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "taskId": {
+                "shape": "string"
+              },
+              "cursor": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "reconnect_chrome_extension": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "refresh_agent_models": {
+          "shape": {
+            "object": {
+              "agentId": {
+                "shape": "string"
+              },
+              "force": {
+                "shape": {
+                  "union": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "request_computer_permission": {
+          "shape": {
+            "object": {
+              "kind": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "resize_terminal": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "id": {
+                "shape": "string"
+              },
+              "cols": {
+                "shape": "number"
+              },
+              "rows": {
+                "shape": "number"
+              }
+            }
+          }
+        },
+        "resolve_approval": {
+          "shape": {
+            "object": {
+              "approvalId": {
+                "shape": "string"
+              },
+              "decision": {
+                "shape": {
+                  "ref": "ApprovalDecision"
+                }
+              },
+              "reason": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "retry_turn_save": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "turnId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "reveal_in_file_manager": {
+          "shape": {
+            "object": {
+              "path": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "review_turn": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "turnSeq": {
+                "shape": "number"
+              }
+            }
+          }
+        },
+        "run_agent_doctor": {
+          "shape": {
+            "object": {}
+          }
+        },
+        "save_llm_provider": {
+          "shape": {
+            "object": {
+              "provider": {
+                "shape": {
+                  "ref": "LlmProvider"
+                }
+              },
+              "apiKey": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "ticket": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "save_ollie_context_item": {
+          "shape": {
+            "object": {
+              "id": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "projectId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "skillName": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "content": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "search_threads": {
+          "shape": {
+            "object": {
+              "query": {
+                "shape": "string"
+              },
+              "limit": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "projectId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "agentId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "archived": {
+                "shape": {
+                  "union": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "search_workbench_content": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "projectId": {
+                "shape": "string"
+              },
+              "query": {
+                "shape": "string"
+              },
+              "caseSensitive": {
+                "shape": {
+                  "union": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "select_chrome_tab": {
+          "shape": {
+            "object": {
+              "targetId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "send_message": {
+          "shape": {
+            "object": {
+              "input": {
+                "shape": {
+                  "ref": "SendMessageInput"
+                }
+              },
+              "requestId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "set_keep_awake_mode": {
+          "shape": {
+            "object": {
+              "mode": {
+                "shape": {
+                  "ref": "KeepAwakeMode"
+                }
+              }
+            }
+          }
+        },
+        "set_llm_defaults": {
+          "shape": {
+            "object": {
+              "primary": {
+                "shape": "string"
+              },
+              "reasoningEffort": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "set_ollie_paused": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "turnId": {
+                "shape": "string"
+              },
+              "paused": {
+                "shape": "boolean"
+              }
+            }
+          }
+        },
+        "set_search_fallback": {
+          "shape": {
+            "object": {
+              "provider": {
+                "shape": {
+                  "union": [
+                    {
+                      "ref": "SearchProvider"
+                    },
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "apiKey": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "set_thread_computer_scope": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "scope": {
+                "shape": {
+                  "ref": "ThreadComputerScope"
+                }
+              }
+            }
+          }
+        },
+        "ssh_agents": {
+          "shape": {
+            "object": {
+              "ssh": {
+                "shape": {
+                  "ref": "SshBinding"
+                }
+              }
+            }
+          }
+        },
+        "ssh_status": {
+          "shape": {
+            "object": {
+              "ssh": {
+                "shape": {
+                  "ref": "SshBinding"
+                }
+              }
+            }
+          }
+        },
+        "stage_attachment": {
+          "shape": {
+            "object": {
+              "sourcePath": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "stage_attachment_bytes": {
+          "shape": {
+            "union": [
+              "binary",
+              "binary"
+            ]
+          }
+        },
+        "start_project_check": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "check": {
+                "shape": {
+                  "ref": "ProjectCheck"
+                }
+              }
+            }
+          }
+        },
+        "start_workbench_task": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "projectId": {
+                "shape": "string"
+              },
+              "kind": {
+                "shape": {
+                  "ref": "TaskKind"
+                }
+              },
+              "command": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "steer_turn": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "note": {
+                "shape": "string"
+              },
+              "requestId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "turnId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "stop_scheduled_task": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "taskId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "stop_workbench_task": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "taskId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "test_llm_connection": {
+          "shape": {
+            "object": {
+              "provider": {
+                "shape": {
+                  "ref": "LlmProvider"
+                }
+              },
+              "apiKey": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "modelId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "thread_usage": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "update_account": {
+          "shape": {
+            "object": {
+              "accountId": {
+                "shape": "string"
+              },
+              "label": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "priority": {
+                "shape": {
+                  "union": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "enabled": {
+                "shape": {
+                  "union": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
+        "update_project": {
+          "shape": {
+            "object": {
+              "input": {
+                "shape": {
+                  "ref": "UpdateProjectInput"
+                }
+              }
+            }
+          }
+        },
+        "update_settings": {
+          "shape": {
+            "object": {
+              "settings": {
+                "shape": {
+                  "ref": "AppSettings"
+                }
+              }
+            }
+          }
+        },
+        "update_thread": {
+          "shape": {
+            "object": {
+              "input": {
+                "shape": {
+                  "ref": "UpdateThreadInput"
+                }
+              }
+            }
+          }
+        },
+        "upsert_custom_agent": {
+          "shape": {
+            "object": {
+              "config": {
+                "shape": {
+                  "ref": "CustomAgentConfig"
+                }
+              }
+            }
+          }
+        },
+        "workbench_revision": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "projectId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "write_terminal": {
+          "shape": {
+            "object": {
+              "projectId": {
+                "shape": "string"
+              },
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "id": {
+                "shape": "string"
+              },
+              "data": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "write_workbench_file": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "projectId": {
+                "shape": "string"
+              },
+              "path": {
+                "shape": "string"
+              },
+              "content": {
+                "shape": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "CommandResults": {
+      "object": {
+        "answer_question": {
+          "shape": {
+            "ref": "QuestionRequest"
+          }
+        },
+        "apply_recovery": {
+          "shape": {
+            "ref": "ThreadRecord"
+          }
+        },
+        "bootstrap_state": {
+          "shape": {
+            "ref": "BootstrapState"
+          }
+        },
+        "builtin_usage": {
+          "shape": {
+            "ref": "BuiltinUsage"
+          }
+        },
+        "cancel_turn": {
+          "shape": "void"
+        },
+        "chatgpt_cancel_sign_in": {
+          "shape": "void"
+        },
+        "chatgpt_refresh_models": {
+          "shape": {
+            "ref": "ChatgptResult"
+          }
+        },
+        "chatgpt_select": {
+          "shape": {
+            "ref": "ChatgptResult"
+          }
+        },
+        "chatgpt_sign_in": {
+          "shape": {
+            "ref": "ChatgptResult"
+          }
+        },
+        "chatgpt_sign_out": {
+          "shape": {
+            "ref": "ChatgptResult"
+          }
+        },
+        "check_chrome_extension": {
+          "shape": {
+            "ref": "ChromeExtensionCheckReport"
+          }
+        },
+        "clear_account_cooldown": {
+          "shape": {
+            "ref": "ByosAccount"
+          }
+        },
+        "clear_computer_screenshots": {
+          "shape": {
+            "ref": "ClearScreenshotsResult"
+          }
+        },
+        "close_managed_browser": {
+          "shape": {
+            "ref": "BrowserDoctorStatus"
+          }
+        },
+        "close_terminal": {
+          "shape": "void"
+        },
+        "connect_current_chrome": {
+          "shape": {
+            "ref": "CurrentChromeStatus"
+          }
+        },
+        "connect_ssh": {
+          "shape": {
+            "ref": "SshProbe"
+          }
+        },
+        "create_account": {
+          "shape": {
+            "ref": "ByosAccount"
+          }
+        },
+        "create_project": {
+          "shape": {
+            "ref": "ProjectRecord"
+          }
+        },
+        "create_pull_request": {
+          "shape": {
+            "ref": "PullRequestResult"
+          }
+        },
+        "create_thread": {
+          "shape": {
+            "ref": "ThreadRecord"
+          }
+        },
+        "current_chrome_status": {
+          "shape": {
+            "ref": "CurrentChromeStatus"
+          }
+        },
+        "delete_account": {
+          "shape": "void"
+        },
+        "delete_custom_agent": {
+          "shape": "void"
+        },
+        "delete_ollie_context_item": {
+          "shape": "void"
+        },
+        "delete_project": {
+          "shape": "void"
+        },
+        "delete_thread": {
+          "shape": "void"
+        },
+        "disconnect_current_chrome": {
+          "shape": {
+            "ref": "CurrentChromeStatus"
+          }
+        },
+        "disconnect_llm_provider": {
+          "shape": {
+            "ref": "LlmConfig"
+          }
+        },
+        "disconnect_ssh": {
+          "shape": "void"
+        },
+        "emergency_stop_computer": {
+          "shape": {
+            "ref": "EmergencyStopResult"
+          }
+        },
+        "export_thread_patch": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "fork_thread": {
+          "shape": {
+            "ref": "ThreadRecord"
+          }
+        },
+        "get_computer_control_status": {
+          "shape": {
+            "ref": "ComputerControlStatus"
+          }
+        },
+        "get_llm_config": {
+          "shape": {
+            "ref": "LlmConfig"
+          }
+        },
+        "get_ollie_paused": {
+          "shape": "boolean"
+        },
+        "get_thread_computer_scope": {
+          "shape": {
+            "ref": "ThreadComputerScope"
+          }
+        },
+        "get_thread_diff": {
+          "shape": {
+            "ref": "WorktreeDiffResponse"
+          }
+        },
+        "get_thread_diff_count": {
+          "shape": "number"
+        },
+        "get_thread_diff_summary": {
+          "shape": {
+            "ref": "WorktreeDiffResponse"
+          }
+        },
+        "get_thread_file_diff": {
+          "shape": {
+            "ref": "WorktreeDiffResponse"
+          }
+        },
+        "get_thread_trajectory": {
+          "shape": {
+            "ref": "ThreadTrajectoryResponse"
+          }
+        },
+        "get_thread_trajectory_page": {
+          "shape": {
+            "ref": "ThreadTrajectoryPage"
+          }
+        },
+        "land_worktree": {
+          "shape": {
+            "ref": "LandWorktreeResult"
+          }
+        },
+        "landing_file_patch": {
+          "shape": "string"
+        },
+        "launch_account_login_terminal": {
+          "shape": "void"
+        },
+        "list_computer_activity": {
+          "shape": {
+            "array": {
+              "ref": "ComputerActivity"
+            }
+          }
+        },
+        "list_desktop_windows": {
+          "shape": {
+            "array": {
+              "ref": "DesktopWindowInfo"
+            }
+          }
+        },
+        "list_global_tasks": {
+          "shape": {
+            "ref": "TaskOverview"
+          }
+        },
+        "list_llm_models": {
+          "shape": {
+            "array": {
+              "ref": "LlmModel"
+            }
+          }
+        },
+        "list_ollie_context": {
+          "shape": {
+            "array": {
+              "ref": "OllieContextItem"
+            }
+          }
+        },
+        "list_pending_messages": {
+          "shape": {
+            "array": {
+              "ref": "QueueEntry"
+            }
+          }
+        },
+        "list_project_branches": {
+          "shape": {
+            "ref": "GitBranchesInfo"
+          }
+        },
+        "list_remote_dirs": {
+          "shape": {
+            "ref": "Directories"
+          }
+        },
+        "list_rescues": {
+          "shape": {
+            "array": {
+              "ref": "Rescue"
+            }
+          }
+        },
+        "list_snapshot_seqs": {
+          "shape": {
+            "array": "number"
+          }
+        },
+        "list_ssh_hosts": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "list_terminals": {
+          "shape": {
+            "array": {
+              "ref": "TerminalInfo"
+            }
+          }
+        },
+        "list_turns": {
+          "shape": {
+            "array": {
+              "ref": "TurnRecord"
+            }
+          }
+        },
+        "list_turns_page": {
+          "shape": {
+            "array": {
+              "ref": "TurnRecord"
+            }
+          }
+        },
+        "list_workbench_files": {
+          "shape": {
+            "ref": "Listing"
+          }
+        },
+        "list_workbench_tasks": {
+          "shape": {
+            "array": {
+              "ref": "WorkbenchTask"
+            }
+          }
+        },
+        "list_workspace_files": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "mutate_message_queue": {
+          "shape": "void"
+        },
+        "open_chatgpt_usage": {
+          "shape": "void"
+        },
+        "open_external_url": {
+          "shape": "void"
+        },
+        "open_in_ide": {
+          "shape": "void"
+        },
+        "open_terminal": {
+          "shape": {
+            "ref": "TerminalInfo"
+          }
+        },
+        "open_workbench_port": {
+          "shape": "void"
+        },
+        "prepare_chrome_extension_dir": {
+          "shape": "string"
+        },
+        "preview_deletion": {
+          "shape": {
+            "array": {
+              "ref": "DeletionEntry"
+            }
+          }
+        },
+        "preview_land_worktree": {
+          "shape": {
+            "ref": "LandingPreview"
+          }
+        },
+        "preview_recovery": {
+          "shape": {
+            "ref": "RecoveryPreview"
+          }
+        },
+        "probe_browser_doctor": {
+          "shape": {
+            "ref": "BrowserDoctorStatus"
+          }
+        },
+        "probe_computer_doctor": {
+          "shape": {
+            "ref": "ComputerDoctorStatus"
+          }
+        },
+        "push_project_branch": {
+          "shape": {
+            "ref": "GitPushResult"
+          }
+        },
+        "queue_receipt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "read_attachment_data_url": {
+          "shape": "string"
+        },
+        "read_terminal": {
+          "shape": {
+            "ref": "TerminalData"
+          }
+        },
+        "read_workbench_file": {
+          "shape": {
+            "ref": "Preview"
+          }
+        },
+        "read_workbench_log": {
+          "shape": {
+            "ref": "TaskLog"
+          }
+        },
+        "reconnect_chrome_extension": {
+          "shape": {
+            "ref": "CurrentChromeStatus"
+          }
+        },
+        "refresh_agent_models": {
+          "shape": {
+            "ref": "RefreshAgentModelsResponse"
+          }
+        },
+        "request_computer_permission": {
+          "shape": {
+            "ref": "ComputerDoctorStatus"
+          }
+        },
+        "resize_terminal": {
+          "shape": "void"
+        },
+        "resolve_approval": {
+          "shape": {
+            "ref": "ApprovalRequest"
+          }
+        },
+        "retry_turn_save": {
+          "shape": "void"
+        },
+        "reveal_in_file_manager": {
+          "shape": "void"
+        },
+        "review_turn": {
+          "shape": {
+            "ref": "TurnRecord"
+          }
+        },
+        "run_agent_doctor": {
+          "shape": {
+            "array": {
+              "ref": "AgentDoctorItem"
+            }
+          }
+        },
+        "save_llm_provider": {
+          "shape": {
+            "ref": "LlmConfig"
+          }
+        },
+        "save_ollie_context_item": {
+          "shape": "void"
+        },
+        "search_threads": {
+          "shape": {
+            "array": {
+              "ref": "SearchHit"
+            }
+          }
+        },
+        "search_workbench_content": {
+          "shape": {
+            "ref": "TextSearch"
+          }
+        },
+        "select_chrome_tab": {
+          "shape": {
+            "ref": "CurrentChromeStatus"
+          }
+        },
+        "send_message": {
+          "shape": {
+            "ref": "TurnRecord"
+          }
+        },
+        "set_keep_awake_mode": {
+          "shape": {
+            "ref": "KeepAwakeStatus"
+          }
+        },
+        "set_llm_defaults": {
+          "shape": {
+            "ref": "LlmConfig"
+          }
+        },
+        "set_ollie_paused": {
+          "shape": "void"
+        },
+        "set_search_fallback": {
+          "shape": {
+            "ref": "LlmConfig"
+          }
+        },
+        "set_thread_computer_scope": {
+          "shape": {
+            "ref": "ThreadComputerScope"
+          }
+        },
+        "ssh_agents": {
+          "shape": {
+            "array": {
+              "ref": "AgentDoctorItem"
+            }
+          }
+        },
+        "ssh_status": {
+          "shape": "boolean"
+        },
+        "stage_attachment": {
+          "shape": {
+            "ref": "AttachmentRef"
+          }
+        },
+        "stage_attachment_bytes": {
+          "shape": {
+            "ref": "AttachmentRef"
+          }
+        },
+        "start_project_check": {
+          "shape": {
+            "ref": "WorkbenchTask"
+          }
+        },
+        "start_workbench_task": {
+          "shape": {
+            "ref": "WorkbenchTask"
+          }
+        },
+        "steer_turn": {
+          "shape": "void"
+        },
+        "stop_scheduled_task": {
+          "shape": "boolean"
+        },
+        "stop_workbench_task": {
+          "shape": "void"
+        },
+        "test_llm_connection": {
+          "shape": "string"
+        },
+        "thread_usage": {
+          "shape": {
+            "ref": "ThreadUsage"
+          }
+        },
+        "update_account": {
+          "shape": {
+            "ref": "ByosAccount"
+          }
+        },
+        "update_project": {
+          "shape": {
+            "ref": "ProjectRecord"
+          }
+        },
+        "update_settings": {
+          "shape": {
+            "ref": "AppSettings"
+          }
+        },
+        "update_thread": {
+          "shape": {
+            "ref": "ThreadRecord"
+          }
+        },
+        "upsert_custom_agent": {
+          "shape": {
+            "ref": "CustomAgentConfig"
+          }
+        },
+        "workbench_revision": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "write_terminal": {
+          "shape": "void"
+        },
+        "write_workbench_file": {
+          "shape": "number"
+        }
+      }
+    }
+  }
+}

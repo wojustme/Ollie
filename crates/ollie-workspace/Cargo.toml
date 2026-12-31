@@ -12,6 +12,10 @@ tracing.workspace = true
 sha2.workspace = true
 hex.workspace = true
 tempfile.workspace = true
+ts-rs = { workspace = true, optional = true }
+
+[features]
+bindings = ["dep:ts-rs", "ollie-core/bindings"]
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

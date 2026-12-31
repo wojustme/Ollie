@@ -1,6 +1,7 @@
 //! Project lifecycle IPC commands.
 
-use crate::commands::err_to_string;
+use ollie_core::IpcError;
+use crate::commands::err_to_ipc;
 use crate::engine::OllieEngine;
 use ollie_core::{
     CreateProjectInput, ProjectRecord, SshBinding, SshProbe, SshTarget, UpdateProjectInput,
@@ -13,16 +14,16 @@ use tauri::State;
 pub async fn create_project(
     engine: State<'_, Arc<OllieEngine>>,
     input: CreateProjectInput,
-) -> Result<ProjectRecord, String> {
-    engine.create_project(input).await.map_err(err_to_string)
+) -> Result<ProjectRecord, IpcError> {
+    engine.create_project(input).await.map_err(err_to_ipc)
 }
 
 #[tauri::command]
 pub fn update_project(
     engine: State<'_, Arc<OllieEngine>>,
     input: UpdateProjectInput,
-) -> Result<ProjectRecord, String> {
-    engine.update_project(input).map_err(err_to_string)
+) -> Result<ProjectRecord, IpcError> {
+    engine.update_project(input).map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -30,11 +31,11 @@ pub async fn preview_deletion(
     engine: State<'_, Arc<OllieEngine>>,
     project_id: Option<String>,
     thread_id: Option<String>,
-) -> Result<Vec<DeletionEntry>, String> {
+) -> Result<Vec<DeletionEntry>, IpcError> {
     engine
         .preview_deletion(project_id.as_deref(), thread_id.as_deref())
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -45,21 +46,21 @@ pub async fn delete_project(
     project_id: String,
     keep_workspaces: bool,
     expected_thread_ids: Vec<String>,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     let _guard = super::WORKBENCH_LIFECYCLE.write().await;
     super::ensure_workbench_idle(&terminal, &tasks, Some(&project_id), None)?;
     engine
         .delete_project_checked(&project_id, keep_workspaces, Some(&expected_thread_ids))
         .await
-        .map_err(err_to_string)?;
+        .map_err(err_to_ipc)?;
     terminal.forget_scope(Some(&project_id), None);
     tasks.forget_scope(Some(&project_id), None);
     Ok(())
 }
 
 #[tauri::command]
-pub async fn list_ssh_hosts(engine: State<'_, Arc<OllieEngine>>) -> Result<Vec<String>, String> {
-    engine.list_ssh_hosts().await.map_err(err_to_string)
+pub async fn list_ssh_hosts(engine: State<'_, Arc<OllieEngine>>) -> Result<Vec<String>, IpcError> {
+    engine.list_ssh_hosts().await.map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -69,7 +70,7 @@ pub async fn connect_ssh(
     fingerprint: Option<String>,
     install: Option<bool>,
     expected_identity: Option<String>,
-) -> Result<SshProbe, String> {
+) -> Result<SshProbe, IpcError> {
     engine
         .connect_ssh(
             target,
@@ -78,7 +79,7 @@ pub async fn connect_ssh(
             expected_identity.as_deref(),
         )
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -86,11 +87,11 @@ pub async fn list_remote_dirs(
     engine: State<'_, Arc<OllieEngine>>,
     ssh: SshBinding,
     path: String,
-) -> Result<RemoteDirectories, String> {
+) -> Result<RemoteDirectories, IpcError> {
     engine
         .list_remote_dirs(&ssh, path)
         .await
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
@@ -107,6 +108,6 @@ pub fn ssh_agents(
 }
 
 #[tauri::command]
-pub fn disconnect_ssh(engine: State<'_, Arc<OllieEngine>>, ssh: SshBinding) -> Result<(), String> {
-    engine.disconnect_ssh(&ssh).map_err(err_to_string)
+pub fn disconnect_ssh(engine: State<'_, Arc<OllieEngine>>, ssh: SshBinding) -> Result<(), IpcError> {
+    engine.disconnect_ssh(&ssh).map_err(err_to_ipc)
 }

@@ -1,5 +1,6 @@
 //! Local workbench file browser, content search, and bounded text editor.
 //! The webview supplies identifiers and relative names only. Resolve the binding again for each request.
+use ollie_core::IpcError;
 use crate::engine::OllieEngine;
 use ollie_workspace::files::{
     list, preview, search_text_options, write_text_file, Listing, Preview, TextSearch,
@@ -33,14 +34,14 @@ async fn checkout(
     engine: &OllieEngine,
     thread_id: Option<&str>,
     project_id: &str,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, IpcError> {
     if window.label() != "main" {
-        return Err("Files are only available in the main window".into());
+        return Err(IpcError::permission_denied("Files are only available in the main window"));
     }
     engine
         .workbench_root(thread_id, Some(project_id))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(IpcError::internal)
 }
 
 #[tauri::command]
@@ -51,13 +52,13 @@ pub async fn list_workbench_files(
     project_id: String,
     path: String,
     query: Option<String>,
-) -> Result<Listing, String> {
+) -> Result<Listing, IpcError> {
     let _lease = super::WORKBENCH_LIFECYCLE.read().await;
     let root = checkout(&window, &engine, thread_id.as_deref(), &project_id).await?;
     tokio::task::spawn_blocking(move || list(&root, &path, query.as_deref().unwrap_or("")))
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        .map_err(IpcError::internal)?
+        .map_err(IpcError::internal)
 }
 
 #[tauri::command]
@@ -67,13 +68,13 @@ pub async fn read_workbench_file(
     thread_id: Option<String>,
     project_id: String,
     path: String,
-) -> Result<Preview, String> {
+) -> Result<Preview, IpcError> {
     let _lease = super::WORKBENCH_LIFECYCLE.read().await;
     let root = checkout(&window, &engine, thread_id.as_deref(), &project_id).await?;
     tokio::task::spawn_blocking(move || preview(&root, &path))
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        .map_err(IpcError::internal)?
+        .map_err(IpcError::internal)
 }
 
 #[tauri::command]
@@ -84,7 +85,7 @@ pub async fn search_workbench_content(
     project_id: String,
     query: String,
     case_sensitive: Option<bool>,
-) -> Result<TextSearch, String> {
+) -> Result<TextSearch, IpcError> {
     let _lease = super::WORKBENCH_LIFECYCLE.read().await;
     let root = checkout(&window, &engine, thread_id.as_deref(), &project_id).await?;
     let case_sensitive = case_sensitive.unwrap_or(false);
@@ -99,8 +100,8 @@ pub async fn search_workbench_content(
         )
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+    .map_err(IpcError::internal)?
+    .map_err(IpcError::internal)
 }
 
 #[tauri::command]
@@ -111,11 +112,11 @@ pub async fn write_workbench_file(
     project_id: String,
     path: String,
     content: String,
-) -> Result<u64, String> {
+) -> Result<u64, IpcError> {
     let _lease = super::WORKBENCH_LIFECYCLE.read().await;
     let root = checkout(&window, &engine, thread_id.as_deref(), &project_id).await?;
     tokio::task::spawn_blocking(move || write_text_file(&root, &path, &content))
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        .map_err(IpcError::internal)?
+        .map_err(IpcError::internal)
 }

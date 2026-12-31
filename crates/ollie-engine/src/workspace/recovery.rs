@@ -7,6 +7,7 @@ use ollie_workspace::recovery::{FileRecovery, RecoveryChange, RecoveryTrees};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryStamp {
@@ -16,6 +17,7 @@ pub struct RecoveryStamp {
     pub revision: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryPreview {

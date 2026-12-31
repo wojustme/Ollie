@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 /// Maximum UTF-8 bytes stored in a single system/context detail payload.
 pub const MAX_TRAJECTORY_DETAIL_BYTES: usize = 16 * 1024;
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SystemStepKind {
@@ -21,6 +22,7 @@ pub enum SystemStepKind {
     PromptUpdated,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextStepKind {
@@ -36,6 +38,7 @@ pub enum ContextStepKind {
     Question,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssistantStepPhase {
@@ -44,6 +47,7 @@ pub enum AssistantStepPhase {
 }
 
 /// Structured snapshot of one Built-in LLM API request/response cycle.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCallStep {
@@ -81,6 +85,7 @@ pub struct ModelCallStep {
 }
 
 /// Ordered execution event within a single turn.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TrajectoryStep {
@@ -119,6 +124,7 @@ pub enum TrajectoryStep {
 }
 
 /// Read-only projection of a single turn for Trajectory View.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrajectoryTurn {
@@ -147,6 +153,7 @@ pub struct TrajectoryTurn {
 }
 
 /// Aggregated thread-level trajectory metrics shown in the sticky top bar.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadTrajectorySummary {
@@ -162,6 +169,7 @@ pub struct ThreadTrajectorySummary {
 }
 
 /// Complete trajectory payload returned by `get_thread_trajectory`.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadTrajectoryResponse {
@@ -171,6 +179,7 @@ pub struct ThreadTrajectoryResponse {
 }
 
 /// Bounded detail page plus full-thread counters, read from one WAL snapshot.
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadTrajectoryPage {

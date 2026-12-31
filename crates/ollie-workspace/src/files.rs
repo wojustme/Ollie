@@ -21,18 +21,21 @@ const MAX_SEARCH: usize = 30_000;
 const MAX_MATCHES: usize = 200;
 const MAX_PATH_BYTES: usize = 4_096;
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Serialize)]
 pub struct Entry {
     pub path: String,
     pub directory: bool,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Default, Serialize)]
 pub struct Listing {
     pub entries: Vec<Entry>,
     pub truncated: bool,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Serialize)]
 pub struct Preview {
     pub size: u64,

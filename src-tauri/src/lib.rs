@@ -7,6 +7,8 @@
 pub mod commands;
 pub mod engine;
 pub mod platform;
+#[cfg(feature = "bindings")]
+pub mod bindings;
 
 use crate::engine::{HostBridge, OllieEngine, TauriHostBridge};
 use crate::platform::computer_hud::COMPUTER_HUD_LABEL;

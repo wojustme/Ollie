@@ -1,6 +1,7 @@
 //! Native OS action IPC commands (IDE launch and file manager reveal).
 
-use crate::commands::err_to_string;
+use ollie_core::IpcError;
+use crate::commands::err_to_ipc;
 use crate::engine::OllieEngine;
 use std::sync::Arc;
 use tauri::State;
@@ -10,28 +11,28 @@ pub fn open_in_ide(
     engine: State<'_, Arc<OllieEngine>>,
     path: String,
     ide_id: Option<String>,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     engine
         .open_in_ide(&path, ide_id.as_deref())
-        .map_err(err_to_string)
+        .map_err(err_to_ipc)
 }
 
 #[tauri::command]
 pub fn reveal_in_file_manager(
     engine: State<'_, Arc<OllieEngine>>,
     path: String,
-) -> Result<(), String> {
-    engine.reveal_in_file_manager(&path).map_err(err_to_string)
+) -> Result<(), IpcError> {
+    engine.reveal_in_file_manager(&path).map_err(err_to_ipc)
 }
 
 #[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), String> {
+pub fn open_external_url(url: String) -> Result<(), IpcError> {
     let trimmed = url.trim();
     if trimmed.len() > 2048
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
         || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
     {
-        return Err("Only valid http:// or https:// URLs can be opened".to_string());
+        return Err(IpcError::invalid_input("Only valid http:// or https:// URLs can be opened"));
     }
     #[cfg(target_os = "macos")]
     let mut cmd = {

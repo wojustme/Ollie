@@ -118,6 +118,8 @@ pub fn read_lines_filtered(
     }
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[cfg_attr(feature = "bindings", ts(rename = "ContentSearchHit"))]
 #[derive(Debug, Serialize)]
 pub struct SearchHit {
     pub path: String,
@@ -125,6 +127,7 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Default, Serialize)]
 pub struct TextSearch {
     pub hits: Vec<SearchHit>,

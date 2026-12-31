@@ -15,10 +15,11 @@ pub mod terminal;
 pub mod threads;
 pub mod workspace;
 
+use ollie_core::IpcError;
 use ollie_core::OllieError;
 
-pub(crate) fn err_to_string(err: OllieError) -> String {
-    err.to_string()
+pub(crate) fn err_to_ipc(err: OllieError) -> IpcError {
+    err.into()
 }
 
 // A process cannot start between checking whether a checkout is idle and
@@ -30,9 +31,9 @@ fn ensure_workbench_idle(
     tasks: &tasks::TaskRunner,
     project_id: Option<&str>,
     thread_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     if terminal.busy(project_id, thread_id) || tasks.busy(project_id, thread_id) {
-        return Err("请先关闭工作台中的终端并停止运行中的任务。 / Close active terminals and stop workbench tasks before deleting.".into());
+        return Err(IpcError::invalid_input("请先关闭工作台中的终端并停止运行中的任务。 / Close active terminals and stop workbench tasks before deleting."));
     }
     Ok(())
 }

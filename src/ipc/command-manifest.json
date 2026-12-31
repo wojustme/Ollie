@@ -1,0 +1,1464 @@
+{
+  "answer_question": {
+    "args": [
+      {
+        "name": "questionId",
+        "optional": false
+      },
+      {
+        "name": "answer",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "apply_recovery": {
+    "args": [
+      {
+        "name": "stamp",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "bootstrap_state": {
+    "args": [],
+    "raw": false
+  },
+  "builtin_usage": {
+    "args": [
+      {
+        "name": "days",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "cancel_turn": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "chatgpt_cancel_sign_in": {
+    "args": [],
+    "raw": false
+  },
+  "chatgpt_refresh_models": {
+    "args": [],
+    "raw": false
+  },
+  "chatgpt_select": {
+    "args": [
+      {
+        "name": "accountId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "chatgpt_sign_in": {
+    "args": [
+      {
+        "name": "accountId",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "chatgpt_sign_out": {
+    "args": [
+      {
+        "name": "accountId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "check_chrome_extension": {
+    "args": [],
+    "raw": false
+  },
+  "clear_account_cooldown": {
+    "args": [
+      {
+        "name": "accountId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "clear_computer_screenshots": {
+    "args": [],
+    "raw": false
+  },
+  "close_managed_browser": {
+    "args": [],
+    "raw": false
+  },
+  "close_terminal": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "id",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "connect_current_chrome": {
+    "args": [],
+    "raw": false
+  },
+  "connect_ssh": {
+    "args": [
+      {
+        "name": "target",
+        "optional": false
+      },
+      {
+        "name": "fingerprint",
+        "optional": true
+      },
+      {
+        "name": "install",
+        "optional": true
+      },
+      {
+        "name": "expectedIdentity",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "create_account": {
+    "args": [
+      {
+        "name": "input",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "create_project": {
+    "args": [
+      {
+        "name": "input",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "create_pull_request": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "headBranch",
+        "optional": false
+      },
+      {
+        "name": "baseBranch",
+        "optional": false
+      },
+      {
+        "name": "title",
+        "optional": false
+      },
+      {
+        "name": "body",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "create_thread": {
+    "args": [
+      {
+        "name": "input",
+        "optional": false
+      },
+      {
+        "name": "computerScope",
+        "optional": true
+      },
+      {
+        "name": "requestId",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "current_chrome_status": {
+    "args": [],
+    "raw": false
+  },
+  "delete_account": {
+    "args": [
+      {
+        "name": "accountId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "delete_custom_agent": {
+    "args": [
+      {
+        "name": "agentId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "delete_ollie_context_item": {
+    "args": [
+      {
+        "name": "id",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "delete_project": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "keepWorkspaces",
+        "optional": false
+      },
+      {
+        "name": "expectedThreadIds",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "delete_thread": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "keepWorkspaces",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "disconnect_current_chrome": {
+    "args": [],
+    "raw": false
+  },
+  "disconnect_llm_provider": {
+    "args": [
+      {
+        "name": "providerId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "disconnect_ssh": {
+    "args": [
+      {
+        "name": "ssh",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "emergency_stop_computer": {
+    "args": [],
+    "raw": false
+  },
+  "export_thread_patch": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "fork_thread": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "throughSeq",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "get_computer_control_status": {
+    "args": [],
+    "raw": false
+  },
+  "get_llm_config": {
+    "args": [],
+    "raw": false
+  },
+  "get_ollie_paused": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "turnId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "get_thread_computer_scope": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "get_thread_diff": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "turnSeq",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "get_thread_diff_count": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "afterTurnSeq",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "get_thread_diff_summary": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "turnSeq",
+        "optional": true
+      },
+      {
+        "name": "previewPath",
+        "optional": true
+      },
+      {
+        "name": "includeStats",
+        "optional": true
+      },
+      {
+        "name": "headRef",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "get_thread_file_diff": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "turnSeq",
+        "optional": true
+      },
+      {
+        "name": "path",
+        "optional": false
+      },
+      {
+        "name": "oldPath",
+        "optional": true
+      },
+      {
+        "name": "headRef",
+        "optional": true
+      },
+      {
+        "name": "omitRawDiff",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "get_thread_trajectory": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "get_thread_trajectory_page": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "beforeSeq",
+        "optional": true
+      },
+      {
+        "name": "limit",
+        "optional": true
+      },
+      {
+        "name": "query",
+        "optional": true
+      },
+      {
+        "name": "onlyErrors",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "land_worktree": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "request",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "landing_file_patch": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "baseRef",
+        "optional": false
+      },
+      {
+        "name": "headRef",
+        "optional": false
+      },
+      {
+        "name": "path",
+        "optional": false
+      },
+      {
+        "name": "oldPath",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "launch_account_login_terminal": {
+    "args": [
+      {
+        "name": "accountId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "list_computer_activity": {
+    "args": [
+      {
+        "name": "before",
+        "optional": true
+      },
+      {
+        "name": "limit",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "list_desktop_windows": {
+    "args": [],
+    "raw": false
+  },
+  "list_global_tasks": {
+    "args": [],
+    "raw": false
+  },
+  "list_llm_models": {
+    "args": [
+      {
+        "name": "provider",
+        "optional": false
+      },
+      {
+        "name": "apiKey",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "list_ollie_context": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": true
+      },
+      {
+        "name": "withContent",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "list_pending_messages": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "list_project_branches": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "list_remote_dirs": {
+    "args": [
+      {
+        "name": "ssh",
+        "optional": false
+      },
+      {
+        "name": "path",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "list_rescues": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "list_snapshot_seqs": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "list_ssh_hosts": {
+    "args": [],
+    "raw": false
+  },
+  "list_terminals": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "threadId",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "list_turns": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "list_turns_page": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "beforeSeq",
+        "optional": true
+      },
+      {
+        "name": "limit",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "list_workbench_files": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "path",
+        "optional": false
+      },
+      {
+        "name": "query",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "list_workbench_tasks": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "projectId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "list_workspace_files": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "projectId",
+        "optional": true
+      },
+      {
+        "name": "query",
+        "optional": true
+      },
+      {
+        "name": "limit",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "mutate_message_queue": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "change",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "open_chatgpt_usage": {
+    "args": [],
+    "raw": false
+  },
+  "open_external_url": {
+    "args": [
+      {
+        "name": "url",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "open_in_ide": {
+    "args": [
+      {
+        "name": "path",
+        "optional": false
+      },
+      {
+        "name": "ideId",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "open_terminal": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "cols",
+        "optional": false
+      },
+      {
+        "name": "rows",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "open_workbench_port": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "taskId",
+        "optional": false
+      },
+      {
+        "name": "port",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "prepare_chrome_extension_dir": {
+    "args": [],
+    "raw": false
+  },
+  "preview_deletion": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": true
+      },
+      {
+        "name": "threadId",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "preview_land_worktree": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "targetBranch",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "preview_recovery": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "target",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "probe_browser_doctor": {
+    "args": [],
+    "raw": false
+  },
+  "probe_computer_doctor": {
+    "args": [],
+    "raw": false
+  },
+  "push_project_branch": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "branch",
+        "optional": false
+      },
+      {
+        "name": "remote",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "queue_receipt": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "requestId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "read_attachment_data_url": {
+    "args": [
+      {
+        "name": "path",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "read_terminal": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "id",
+        "optional": false
+      },
+      {
+        "name": "cursor",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "read_workbench_file": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "path",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "read_workbench_log": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "taskId",
+        "optional": false
+      },
+      {
+        "name": "cursor",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "reconnect_chrome_extension": {
+    "args": [],
+    "raw": false
+  },
+  "refresh_agent_models": {
+    "args": [
+      {
+        "name": "agentId",
+        "optional": false
+      },
+      {
+        "name": "force",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "request_computer_permission": {
+    "args": [
+      {
+        "name": "kind",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "resize_terminal": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "id",
+        "optional": false
+      },
+      {
+        "name": "cols",
+        "optional": false
+      },
+      {
+        "name": "rows",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "resolve_approval": {
+    "args": [
+      {
+        "name": "approvalId",
+        "optional": false
+      },
+      {
+        "name": "decision",
+        "optional": false
+      },
+      {
+        "name": "reason",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "retry_turn_save": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "turnId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "reveal_in_file_manager": {
+    "args": [
+      {
+        "name": "path",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "review_turn": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "turnSeq",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "run_agent_doctor": {
+    "args": [],
+    "raw": false
+  },
+  "save_llm_provider": {
+    "args": [
+      {
+        "name": "provider",
+        "optional": false
+      },
+      {
+        "name": "apiKey",
+        "optional": true
+      },
+      {
+        "name": "ticket",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "save_ollie_context_item": {
+    "args": [
+      {
+        "name": "id",
+        "optional": true
+      },
+      {
+        "name": "projectId",
+        "optional": true
+      },
+      {
+        "name": "skillName",
+        "optional": true
+      },
+      {
+        "name": "content",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "search_threads": {
+    "args": [
+      {
+        "name": "query",
+        "optional": false
+      },
+      {
+        "name": "limit",
+        "optional": true
+      },
+      {
+        "name": "projectId",
+        "optional": true
+      },
+      {
+        "name": "agentId",
+        "optional": true
+      },
+      {
+        "name": "archived",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "search_workbench_content": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "query",
+        "optional": false
+      },
+      {
+        "name": "caseSensitive",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "select_chrome_tab": {
+    "args": [
+      {
+        "name": "targetId",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "send_message": {
+    "args": [
+      {
+        "name": "input",
+        "optional": false
+      },
+      {
+        "name": "requestId",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "set_keep_awake_mode": {
+    "args": [
+      {
+        "name": "mode",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "set_llm_defaults": {
+    "args": [
+      {
+        "name": "primary",
+        "optional": false
+      },
+      {
+        "name": "reasoningEffort",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "set_ollie_paused": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "turnId",
+        "optional": false
+      },
+      {
+        "name": "paused",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "set_search_fallback": {
+    "args": [
+      {
+        "name": "provider",
+        "optional": true
+      },
+      {
+        "name": "apiKey",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "set_thread_computer_scope": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "scope",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "ssh_agents": {
+    "args": [
+      {
+        "name": "ssh",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "ssh_status": {
+    "args": [
+      {
+        "name": "ssh",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "stage_attachment": {
+    "args": [
+      {
+        "name": "sourcePath",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "stage_attachment_bytes": {
+    "args": [],
+    "raw": true
+  },
+  "start_project_check": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "check",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "start_workbench_task": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "kind",
+        "optional": false
+      },
+      {
+        "name": "command",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "steer_turn": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "note",
+        "optional": false
+      },
+      {
+        "name": "requestId",
+        "optional": true
+      },
+      {
+        "name": "turnId",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "stop_scheduled_task": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "taskId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "stop_workbench_task": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "taskId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "test_llm_connection": {
+    "args": [
+      {
+        "name": "provider",
+        "optional": false
+      },
+      {
+        "name": "apiKey",
+        "optional": true
+      },
+      {
+        "name": "modelId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "thread_usage": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "update_account": {
+    "args": [
+      {
+        "name": "accountId",
+        "optional": false
+      },
+      {
+        "name": "label",
+        "optional": true
+      },
+      {
+        "name": "priority",
+        "optional": true
+      },
+      {
+        "name": "enabled",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "update_project": {
+    "args": [
+      {
+        "name": "input",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "update_settings": {
+    "args": [
+      {
+        "name": "settings",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "update_thread": {
+    "args": [
+      {
+        "name": "input",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "upsert_custom_agent": {
+    "args": [
+      {
+        "name": "config",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "workbench_revision": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "projectId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "write_terminal": {
+    "args": [
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "id",
+        "optional": false
+      },
+      {
+        "name": "data",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "write_workbench_file": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": true
+      },
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "path",
+        "optional": false
+      },
+      {
+        "name": "content",
+        "optional": false
+      }
+    ],
+    "raw": false
+  }
+}

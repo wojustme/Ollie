@@ -1,6 +1,7 @@
 //! Non-sensitive, provider-reported counters for built-in agent turns.
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanWindow {
@@ -8,6 +9,7 @@ pub struct PlanWindow {
     pub reset_at: Option<String>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanSnapshot {
@@ -16,6 +18,7 @@ pub struct PlanSnapshot {
     pub secondary: Option<PlanWindow>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct BuiltinMeter {
@@ -30,6 +33,7 @@ pub struct BuiltinMeter {
     pub plan: Option<PlanSnapshot>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelUsage {
@@ -49,6 +53,7 @@ pub struct ModelUsage {
     pub cost_usd: Option<f64>,
 }
 
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuiltinUsage {
