@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ErrorBoundary } from "../components/ErrorBoundary";
@@ -88,8 +88,11 @@ import { resolveTurnHeaderStatus, turnWaitLabel, turnWaitState } from "../utils/
 import { Composer } from "../components/Composer";
 import { OllieTurnControls } from "../components/OllieTurnControls";
 import { QuickStartCards } from "../components/QuickStartCards";
+import { ComputerPipPreview } from "../components/ComputerPipPreview";
 import { useProjectAgents } from "../components/useProjectAgents";
 import { useSshOnline } from "../components/SshStatus";
+
+const TrajectoryView = lazy(() => import("./trajectory/TrajectoryView"));
 
 function toolKindIcon(kind: ToolCallKind) {
   switch (kind) {
@@ -419,6 +422,9 @@ const ToolCallItem: React.FC<{
     () => extractScreenshotPath(call.name, call.outputPreview),
     [call.name, call.outputPreview]
   );
+  const isPermissionDenied =
+    call.name.startsWith("computer_") &&
+    call.outputPreview.includes("code=permission_denied");
   const screenshot = useToolScreenshotSrc(
     open || lightboxOpen ? screenshotPath : null
   );
@@ -451,6 +457,18 @@ const ToolCallItem: React.FC<{
           {timestamp && <time className="turn-inset-count mono" dateTime={call.startedAt}>{timestamp}</time>}
           {showStatusBadge && <span className={`badge ${statusClass}`}>{statusText}</span>}
         </button>
+        {isPermissionDenied && (
+          <button
+            type="button"
+            className="tool-card-screenshot-chip"
+            onClick={(ev) => {
+              ev.stopPropagation();
+              storeActions.openSettings("mcp");
+            }}
+          >
+            <span>{t("computerGrantPermissionsAction")}</span>
+          </button>
+        )}
         {screenshotPath && (
           <button
             type="button"
@@ -1346,6 +1364,7 @@ export const ConversationPane: React.FC = () => {
     s.activeThreadId ? s.loadedTurnThreads[s.activeThreadId] : undefined
   );
   const discoveredModels = useStoreSelector((s) => s.discoveredModels);
+  const conversationView = useStoreSelector((s) => s.conversationView);
 
   const isDirectChat = !!thread && thread.projectId === null;
   const { customAgents, doctorItems, agentOverrides } = useProjectAgents(project?.ssh);
@@ -1689,6 +1708,7 @@ export const ConversationPane: React.FC = () => {
 
   return (
     <div className="conversation-shell">
+      <ComputerPipPreview threadId={thread.threadId} />
       <div className="conversation-body-wrap">
         {!loaded && turns.length === 0 ? (
           <div className="empty-state">
@@ -1749,6 +1769,21 @@ export const ConversationPane: React.FC = () => {
               <QuickStartCards thread={thread} project={project} busy={busy} />
             </div>
           </div>
+        ) : conversationView === "trajectory" ? (
+          <ErrorBoundary scope="trajectory" resetKey={thread.threadId}>
+            <Suspense fallback={<div className="empty-state"><p>{t("loadingHistory")}</p></div>}>
+              <TrajectoryView
+                threadId={thread.threadId}
+                threadTitle={thread.title}
+                turns={turns}
+                allowDiff={allowDiff}
+                onViewDiff={handleViewDiff}
+                onOpenFile={handleOpenFile}
+                onAtBottomChange={setAtBottom}
+                footer={historyFooter}
+              />
+            </Suspense>
+          </ErrorBoundary>
         ) : history}
       </div>
 

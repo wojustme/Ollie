@@ -1060,7 +1060,7 @@ async fn refocusing_flushes_sleeping_deltas_before_the_background_deadline() {
         })
         .unwrap();
     }
-    let forward = engine.forward_events("thread", "turn", rx);
+    let forward = engine.forward_events("thread", "turn", Vec::new(), rx);
     tokio::pin!(forward);
     tokio::select! {
         biased;
@@ -1097,7 +1097,7 @@ async fn batching_preserves_all_text_and_flushes_on_close() {
         .await
         .unwrap();
     };
-    tokio::join!(send, engine.forward_events("t", "u", rx));
+    tokio::join!(send, engine.forward_events("t", "u", Vec::new(), rx));
     let events = bridge.events.lock();
     let mut text = String::new();
     let mut thought = String::new();
@@ -1551,7 +1551,7 @@ async fn forward_events_emits_turn_metadata_updated_immediately() {
     .await
     .unwrap();
     drop(tx);
-    engine.forward_events("thr_meta", "turn_meta", rx).await;
+    engine.forward_events("thr_meta", "turn_meta", Vec::new(), rx).await;
 
     let events = bridge.events.lock();
     assert_eq!(events.len(), 1);
@@ -1569,6 +1569,94 @@ async fn forward_events_emits_turn_metadata_updated_immediately() {
             && e == "high"
             && s == "fast"
     ));
+}
+
+#[tokio::test]
+async fn forward_events_preserves_interleaved_trajectory_order_and_flushes_at_tool_boundaries() {
+    let (_tmp, engine, bridge) = make_test_engine();
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let init = vec![ollie_core::TrajectoryStep::User {
+        id: "u1".into(),
+        timestamp: "2026-12-31T00:00:00Z".into(),
+    }];
+    let tool = ToolCallRecord {
+        parent_call_id: None,
+        call_id: "c1".into(),
+        name: "read_file".into(),
+        kind: ollie_core::ToolCallKind::Read,
+        input_summary: "README.md".into(),
+        output_preview: String::new(),
+        status: ollie_core::ToolCallStatus::Running,
+        started_at: "2026-12-31T00:00:01Z".into(),
+        completed_at: None,
+    };
+    tx.send(AgentRuntimeEvent::ReasoningDelta {
+        delta: "Inspect README.".into(),
+    })
+    .await
+    .unwrap();
+    tx.send(AgentRuntimeEvent::ToolCallStarted {
+        tool_call: tool.clone(),
+    })
+    .await
+    .unwrap();
+    tx.send(AgentRuntimeEvent::ToolCallCompleted {
+        tool_call: ToolCallRecord {
+            status: ollie_core::ToolCallStatus::Completed,
+            output_preview: "ok".into(),
+            completed_at: Some("2026-12-31T00:00:02Z".into()),
+            ..tool
+        },
+        files_read: vec!["README.md".into()],
+        files_modified: vec![],
+        command_run: None,
+    })
+    .await
+    .unwrap();
+    tx.send(AgentRuntimeEvent::TextDelta {
+        delta: "Checked README.".into(),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+
+    let steps = engine
+        .forward_events("thr_traj", "turn_traj", init, rx)
+        .await;
+    assert_eq!(steps.len(), 4);
+    assert!(matches!(steps[0], ollie_core::TrajectoryStep::User { .. }));
+    assert!(matches!(
+        &steps[1],
+        ollie_core::TrajectoryStep::Assistant {
+            phase: ollie_core::AssistantStepPhase::Reasoning,
+            text,
+            ..
+        } if text == "Inspect README."
+    ));
+    assert!(matches!(
+        &steps[2],
+        ollie_core::TrajectoryStep::Tool { call_id } if call_id == "c1"
+    ));
+    assert!(matches!(
+        &steps[3],
+        ollie_core::TrajectoryStep::Assistant {
+            phase: ollie_core::AssistantStepPhase::Text,
+            text,
+            ..
+        } if text == "Checked README."
+    ));
+
+    // Confirm wire event ordering: TrajectoryStepAdded(User) -> TurnDelta(reasoning) -> ToolCallUpdated(start)
+    let events = bridge.events.lock();
+    let idx_delta = events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::TurnDelta { reasoning_delta: Some(_), .. }))
+        .expect("reasoning delta flushed");
+    let idx_tool = events
+        .iter()
+        .position(|e| matches!(e, EngineEvent::ToolCallUpdated { .. }))
+        .expect("tool call emitted");
+    assert!(idx_delta < idx_tool);
 }
 
 #[tokio::test]

@@ -10,8 +10,8 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::capture::{
-    clear_screenshots, process_and_save_capture, prune_screenshots, screenshot_stats,
-    HudHideGuard, HudVisibilityHook, ScreenshotOutput, ScreenshotStats,
+    clear_screenshots, process_and_save_capture_with_diff, prune_screenshots, screenshot_stats,
+    FrameThumb, HudHideGuard, HudVisibilityHook, ScreenshotOutput, ScreenshotStats,
 };
 use crate::config::{
     CancelFlag, CaptureRegion, ComputerConfig, ComputerScope, DoctorReport, KeyModifier,
@@ -153,6 +153,8 @@ pub struct TypeTextOptions {
     pub y: Option<f64>,
     #[serde(default, alias = "ref", alias = "element_ref")]
     pub element_ref: Option<String>,
+    #[serde(default, alias = "window_id")]
+    pub window_id: Option<u32>,
     #[serde(default)]
     pub clear: bool,
     #[serde(default)]
@@ -242,6 +244,8 @@ pub enum BatchStep {
         y: Option<f64>,
         #[serde(default, alias = "ref", alias = "element_ref")]
         element_ref: Option<String>,
+        #[serde(default, alias = "window_id")]
+        window_id: Option<u32>,
         #[serde(default)]
         clear: bool,
         #[serde(default)]
@@ -361,8 +365,12 @@ pub struct ActionPointResult {
     pub target_app: Option<String>,
     pub target_window_title: Option<String>,
     pub target_window_id: Option<u32>,
+    #[serde(default, skip_serializing)]
+    pub target_pid: Option<u32>,
     #[serde(default)]
     pub used_ax_action: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_warning: Option<String>,
 }
 
 /// Result returned by `type_text`.
@@ -375,8 +383,12 @@ pub struct TypeResult {
     pub target_app: Option<String>,
     pub target_window_title: Option<String>,
     pub target_window_id: Option<u32>,
+    #[serde(default, skip_serializing)]
+    pub target_pid: Option<u32>,
     #[serde(default)]
     pub used_ax_action: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_element_role: Option<String>,
 }
 
 /// Result returned by `press_key`.
@@ -388,6 +400,8 @@ pub struct KeyResult {
     pub target_app: Option<String>,
     pub target_window_title: Option<String>,
     pub target_window_id: Option<u32>,
+    #[serde(default, skip_serializing)]
+    pub target_pid: Option<u32>,
 }
 
 /// Result returned by `wait`.
@@ -404,6 +418,7 @@ struct SessionState {
     last_target_window: Option<WindowInfo>,
     takeover: MouseTakeoverDetector,
     last_snapshot_elements: HashMap<String, (WindowInfo, AccessibilityNode)>,
+    last_frame: Option<(Option<u32>, FrameThumb, u32)>,
 }
 
 impl SessionState {
@@ -413,6 +428,7 @@ impl SessionState {
             last_target_window: None,
             takeover: MouseTakeoverDetector::new(threshold_px),
             last_snapshot_elements: HashMap::new(),
+            last_frame: None,
         }
     }
 }
@@ -607,8 +623,10 @@ impl ComputerManager {
         let filter_lower = app_filter
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+        let filter_alias = filter_lower.as_deref().map(canonical_app_filter_alias);
 
-        let mut out = Vec::with_capacity(raw_windows.len());
+        let mut app_matches = Vec::with_capacity(raw_windows.len());
+        let mut title_only_matches = Vec::new();
         for mut win in raw_windows {
             if win.is_minimized {
                 continue;
@@ -623,16 +641,26 @@ impl ComputerManager {
                 continue;
             }
             if let Some(needle) = &filter_lower {
-                let app_m = win.app_name.to_ascii_lowercase().contains(needle);
-                let proc_m = win.process_name.to_ascii_lowercase().contains(needle);
-                let title_m = win.title.to_ascii_lowercase().contains(needle);
-                if !app_m && !proc_m && !title_m {
-                    continue;
+                let app_m = win.app_name.to_ascii_lowercase().contains(needle)
+                    || win.process_name.to_ascii_lowercase().contains(needle)
+                    || filter_alias.as_deref().is_some_and(|alias| {
+                        canonical_app_filter_alias(&win.app_name) == alias
+                            || canonical_app_filter_alias(&win.process_name) == alias
+                    });
+                if app_m {
+                    app_matches.push(win);
+                } else if win.title.to_ascii_lowercase().contains(needle) {
+                    title_only_matches.push(win);
                 }
+            } else {
+                app_matches.push(win);
             }
-            out.push(win);
         }
-        Ok(out)
+        if !app_matches.is_empty() || filter_lower.is_none() {
+            Ok(app_matches)
+        } else {
+            Ok(title_only_matches)
+        }
     }
 
     /// `computer_screenshot`: capture target window or display, hide HUD pill during sampling,
@@ -724,14 +752,31 @@ impl ComputerManager {
             None
         };
 
-        let output = process_and_save_capture(
+        let (prev_thumb, prev_streak) = {
+            let sessions = self.sessions.lock();
+            sessions
+                .get(session_id)
+                .and_then(|s| s.last_frame.as_ref())
+                .filter(|(wid, _, _)| *wid == effective_window_id)
+                .map(|(_, thumb, streak)| (Some(thumb.clone()), *streak))
+                .unwrap_or((None, 0))
+        };
+
+        let (output, thumb) = process_and_save_capture_with_diff(
             raw,
             cfg.clamped_max_dimension(),
             cursor_logical,
             &cfg.screenshots_dir,
             cfg.max_screenshots,
             cfg.screenshot_ttl_secs,
+            prev_thumb.as_ref(),
+            prev_streak,
         )?;
+        let next_streak = output
+            .diff
+            .as_ref()
+            .map(|d| d.unchanged_streak)
+            .unwrap_or(1);
 
         let threshold = cfg.effective_takeover_threshold();
         let mut sessions = self.sessions.lock();
@@ -739,6 +784,7 @@ impl ComputerManager {
             .entry(session_id.to_string())
             .or_insert_with(|| SessionState::new(threshold));
         st.viewport = Some(output.viewport.clone());
+        st.last_frame = Some((effective_window_id, thumb, next_streak));
 
         Ok(output)
     }
@@ -769,7 +815,40 @@ impl ComputerManager {
         let start = Instant::now();
         let raw_nodes = self.backend.capture_accessibility_tree(&target, &opts)?;
         let elapsed_ms = start.elapsed().as_millis() as u64;
-        let output = build_snapshot_output(target.clone(), raw_nodes, &opts, elapsed_ms);
+        let mut output = build_snapshot_output(target.clone(), raw_nodes, &opts, elapsed_ms);
+
+        // Adaptive deepening for deeply nested Electron/Chromium trees: when traversal ran at
+        // default depth (>= 16) and came back shallow/without editable controls while timeout
+        // budget remains, re-traverse once at MAX_SNAPSHOT_MAX_DEPTH (24).
+        let has_editable = output.elements.iter().any(|e| {
+            matches!(
+                e.role.as_str(),
+                "textfield" | "textarea" | "combobox" | "secure_textfield"
+            )
+        });
+        let budget_ms = opts.clamped_timeout_ms();
+        let should_deepen = opts.max_depth >= crate::snapshot::DEFAULT_SNAPSHOT_MAX_DEPTH
+            && opts.max_depth < crate::snapshot::MAX_SNAPSHOT_MAX_DEPTH
+            && !output.truncated
+            && (output.elements.len() <= 15 || !has_editable)
+            && elapsed_ms.saturating_add(150) < budget_ms;
+        if should_deepen {
+            let deep_opts = SnapshotOptions {
+                max_depth: crate::snapshot::MAX_SNAPSHOT_MAX_DEPTH,
+                timeout_ms: budget_ms
+                    .saturating_sub(elapsed_ms)
+                    .max(crate::snapshot::MIN_SNAPSHOT_TIMEOUT_MS),
+                ..opts.clone()
+            };
+            if let Ok(deep_nodes) = self.backend.capture_accessibility_tree(&target, &deep_opts) {
+                let total_ms = start.elapsed().as_millis() as u64;
+                let deep_output =
+                    build_snapshot_output(target.clone(), deep_nodes, &deep_opts, total_ms);
+                if deep_output.elements.len() > output.elements.len() {
+                    output = deep_output;
+                }
+            }
+        }
 
         let mut ref_map = HashMap::with_capacity(output.elements.len());
         for elem in &output.elements {
@@ -983,7 +1062,9 @@ impl ComputerManager {
                     target_app: Some(live_win.app_name),
                     target_window_title: Some(live_win.title),
                     target_window_id: Some(live_win.window_id),
+                    target_pid: Some(live_win.pid),
                     used_ax_action: true,
+                    focus_warning: None,
                 });
             }
 
@@ -992,7 +1073,13 @@ impl ComputerManager {
             if !live_win.is_focused {
                 self.backend.focus_window(&live_win)?;
             }
-            let target_win = self.validate_and_prepare_point_target(&guard, scope, cx, cy)?;
+            let target_win = self.validate_and_prepare_point_target(
+                &guard,
+                scope,
+                cx,
+                cy,
+                Some(live_win.window_id),
+            )?;
 
             self.notify_click_feedback(cx, cy, opts.button, opts.clicks);
             let mut input_guard = PressedInputGuard::new(self.backend.as_ref());
@@ -1013,7 +1100,9 @@ impl ComputerManager {
                 target_app: Some(resolved_win.app_name),
                 target_window_title: Some(resolved_win.title),
                 target_window_id: Some(resolved_win.window_id),
+                target_pid: Some(resolved_win.pid),
                 used_ax_action: false,
+                focus_warning: None,
             });
         }
 
@@ -1028,45 +1117,52 @@ impl ComputerManager {
 
         self.check_mouse_takeover(session_id)?;
         let (lx, ly) = self.map_image_point(session_id, ix, iy)?;
+        let prev_target = self.last_target_window(session_id);
 
-        // If caller passed an explicit window_id, validate and ensure it is focused before hit-testing.
-        if let Some(wid) = opts.window_id {
+        // Bind coordinates to either the explicit `window_id` OR the window-scoped viewport they
+        // were measured from. Never blindly click/type into a third-party app (e.g. an IDE) that
+        // happened to cover a window-scoped screenshot!
+        let bound_window_id = opts
+            .window_id
+            .or_else(|| self.last_viewport(session_id).and_then(|vp| vp.window_id));
+        let bound_window = if let Some(wid) = bound_window_id {
             let windows = self.backend.list_windows()?;
-            let explicit = windows
-                .iter()
-                .find(|w| w.window_id == wid)
+            let expected = windows
+                .into_iter()
+                .find(|w| w.window_id == wid && !w.is_minimized)
                 .ok_or_else(|| ComputerError::WindowNotFound(format!("window #{wid}")))?;
-            guard.check_window(explicit)?;
-            guard.check_scope(Some(explicit), scope)?;
-            self.check_uipi(explicit)?;
-            if !explicit.is_focused {
-                self.backend.focus_window(explicit)?;
+            guard.check_window(&expected)?;
+            guard.check_scope(Some(&expected), scope)?;
+            self.check_uipi(&expected)?;
+
+            let needs_focus = !expected.is_focused
+                || self
+                    .backend
+                    .window_at_point(lx, ly)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|hit| hit.pid != expected.pid);
+            if needs_focus {
+                self.backend.focus_window(&expected)?;
             }
-        } else if let Some(vp_wid) = self.last_viewport(session_id).and_then(|vp| vp.window_id) {
-            // When coordinates come from a window-scoped screenshot and Ollie's own window
-            // currently covers `(lx, ly)` (e.g. user clicked Ollie to approve or watch progress),
-            // restore focus to that viewport's target window before hit-testing.
-            if let Ok(Some(hit)) = self.backend.window_at_point(lx, ly) {
-                if guard.is_ollie_window(&hit) {
-                    if let Some(target) = self
-                        .backend
-                        .list_windows()
-                        .ok()
-                        .and_then(|ws| {
-                            ws.into_iter()
-                                .find(|w| w.window_id == vp_wid && !w.is_minimized)
-                        })
-                    {
-                        guard.check_window(&target)?;
-                        guard.check_scope(Some(&target), scope)?;
-                        self.check_uipi(&target)?;
-                        self.backend.focus_window(&target)?;
-                    }
-                }
+            Some(expected)
+        } else {
+            None
+        };
+
+        let target_win =
+            self.validate_and_prepare_point_target(&guard, scope, lx, ly, bound_window_id)?;
+
+        if let (Some(ref expected), Some(ref actual)) = (&bound_window, &target_win) {
+            if actual.pid != expected.pid {
+                return Err(ComputerError::TargetOccluded {
+                    expected_app: expected.app_name.clone(),
+                    expected_window_id: expected.window_id,
+                    occluding_app: actual.app_name.clone(),
+                    occluding_window_id: actual.window_id,
+                });
             }
         }
-
-        let target_win = self.validate_and_prepare_point_target(&guard, scope, lx, ly)?;
 
         self.notify_click_feedback(lx, ly, opts.button, opts.clicks);
         let mut input_guard = PressedInputGuard::new(self.backend.as_ref());
@@ -1078,6 +1174,23 @@ impl ComputerManager {
         input_guard.release_all();
 
         self.record_synthetic_mouse(session_id, lx, ly);
+        let focus_warning = if opts.window_id.is_none() {
+            match (prev_target.as_ref(), target_win.as_ref()) {
+                (Some(prev), Some(hit))
+                    if hit.pid != prev.pid
+                        && canonical_app_filter_alias(&hit.app_name)
+                            != canonical_app_filter_alias(&prev.app_name) =>
+                {
+                    Some(format!(
+                        "Clicked '{}' (window #{}) instead of previous target '{}' (window #{}). Pass window_id={} or call computer_focus_window first if you intended to target '{}'.",
+                        hit.app_name, hit.window_id, prev.app_name, prev.window_id, prev.window_id, prev.app_name
+                    ))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         if let Some(ref win) = target_win {
             self.set_last_target_window(session_id, Some(win.clone()));
         }
@@ -1088,7 +1201,9 @@ impl ComputerManager {
             target_app: target_win.as_ref().map(|w| w.app_name.clone()),
             target_window_title: target_win.as_ref().map(|w| w.title.clone()),
             target_window_id: target_win.as_ref().map(|w| w.window_id),
+            target_pid: target_win.as_ref().map(|w| w.pid),
             used_ax_action: false,
+            focus_warning,
         })
     }
 
@@ -1109,7 +1224,8 @@ impl ComputerManager {
         let guard = SafetyGuard::from_config(&cfg);
         let (to_x, to_y) = self.map_image_point(session_id, opts.x, opts.y)?;
 
-        let target_win = self.validate_and_prepare_point_target(&guard, scope, to_x, to_y)?;
+        let target_win =
+            self.validate_and_prepare_point_target(&guard, scope, to_x, to_y, None)?;
 
         match opts.action {
             MoveDragAction::Move => {
@@ -1129,7 +1245,7 @@ impl ComputerManager {
                 };
 
                 let start_win =
-                    self.validate_and_prepare_point_target(&guard, scope, from_x, from_y)?;
+                    self.validate_and_prepare_point_target(&guard, scope, from_x, from_y, None)?;
                 self.backend.mouse_move(from_x, from_y)?;
                 self.record_synthetic_mouse(session_id, from_x, from_y);
 
@@ -1180,7 +1296,9 @@ impl ComputerManager {
             target_app: target_win.as_ref().map(|w| w.app_name.clone()),
             target_window_title: target_win.as_ref().map(|w| w.title.clone()),
             target_window_id: target_win.as_ref().map(|w| w.window_id),
+            target_pid: target_win.as_ref().map(|w| w.pid),
             used_ax_action: false,
+            focus_warning: None,
         })
     }
 
@@ -1213,7 +1331,13 @@ impl ComputerManager {
                 self.backend.focus_window(&live_win)?;
             }
             let win = self
-                .validate_and_prepare_point_target(&guard, scope, cx, cy)?
+                .validate_and_prepare_point_target(
+                    &guard,
+                    scope,
+                    cx,
+                    cy,
+                    Some(live_win.window_id),
+                )?
                 .or(Some(live_win));
             self.backend.mouse_move(cx, cy)?;
             self.record_synthetic_mouse(session_id, cx, cy);
@@ -1222,7 +1346,44 @@ impl ComputerManager {
             match (opts.x, opts.y) {
                 (Some(ix), Some(iy)) => {
                     let (lx, ly) = self.map_image_point(session_id, ix, iy)?;
-                    let win = self.validate_and_prepare_point_target(&guard, scope, lx, ly)?;
+                    let bound_wid = self.last_viewport(session_id).and_then(|vp| vp.window_id);
+                    let bound_win = if let Some(wid) = bound_wid {
+                        let expected = self
+                            .backend
+                            .list_windows()?
+                            .into_iter()
+                            .find(|w| w.window_id == wid && !w.is_minimized)
+                            .ok_or_else(|| {
+                                ComputerError::WindowNotFound(format!("window #{wid}"))
+                            })?;
+                        guard.check_window(&expected)?;
+                        guard.check_scope(Some(&expected), scope)?;
+                        self.check_uipi(&expected)?;
+                        if self
+                            .backend
+                            .window_at_point(lx, ly)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|hit| hit.pid != expected.pid)
+                        {
+                            self.backend.focus_window(&expected)?;
+                        }
+                        Some(expected)
+                    } else {
+                        None
+                    };
+                    let win =
+                        self.validate_and_prepare_point_target(&guard, scope, lx, ly, bound_wid)?;
+                    if let (Some(ref expected), Some(ref actual)) = (&bound_win, &win) {
+                        if actual.pid != expected.pid {
+                            return Err(ComputerError::TargetOccluded {
+                                expected_app: expected.app_name.clone(),
+                                expected_window_id: expected.window_id,
+                                occluding_app: actual.app_name.clone(),
+                                occluding_window_id: actual.window_id,
+                            });
+                        }
+                    }
                     self.backend.mouse_move(lx, ly)?;
                     self.record_synthetic_mouse(session_id, lx, ly);
                     (lx, ly, win)
@@ -1252,7 +1413,9 @@ impl ComputerManager {
             target_app: target_win.as_ref().map(|w| w.app_name.clone()),
             target_window_title: target_win.as_ref().map(|w| w.title.clone()),
             target_window_id: target_win.as_ref().map(|w| w.window_id),
+            target_pid: target_win.as_ref().map(|w| w.pid),
             used_ax_action: false,
+            focus_warning: None,
         })
     }
 
@@ -1290,7 +1453,9 @@ impl ComputerManager {
                     target_app: Some(live_win.app_name),
                     target_window_title: Some(live_win.title),
                     target_window_id: Some(live_win.window_id),
+                    target_pid: Some(live_win.pid),
                     used_ax_action: true,
+                    focused_element_role: Some(node.role),
                 });
             }
 
@@ -1300,7 +1465,13 @@ impl ComputerManager {
             if !live_win.is_focused {
                 self.backend.focus_window(&live_win)?;
             }
-            let hit_win = self.validate_and_prepare_point_target(&guard, scope, cx, cy)?;
+            let hit_win = self.validate_and_prepare_point_target(
+                &guard,
+                scope,
+                cx,
+                cy,
+                Some(live_win.window_id),
+            )?;
             self.notify_click_feedback(cx, cy, MouseButton::Left, 1);
             self.backend.mouse_click(cx, cy, MouseButton::Left, 1)?;
             self.record_synthetic_mouse(session_id, cx, cy);
@@ -1321,7 +1492,7 @@ impl ComputerManager {
                             x: Some(ix),
                             y: Some(iy),
                             element_ref: None,
-                            window_id: None,
+                            window_id: opts.window_id,
                             button: MouseButton::Left,
                             clicks: 1,
                             modifiers: Vec::new(),
@@ -1343,6 +1514,10 @@ impl ComputerManager {
                 }
             }
         };
+
+        let focused_element_role = target_win
+            .as_ref()
+            .and_then(|w| self.backend.focused_element_role(w));
 
         if opts.clear {
             let chord = select_all_chord();
@@ -1370,7 +1545,9 @@ impl ComputerManager {
             target_app: target_win.as_ref().map(|w| w.app_name.clone()),
             target_window_title: target_win.as_ref().map(|w| w.title.clone()),
             target_window_id: target_win.as_ref().map(|w| w.window_id),
+            target_pid: target_win.as_ref().map(|w| w.pid),
             used_ax_action: false,
+            focused_element_role,
         })
     }
 
@@ -1413,6 +1590,7 @@ impl ComputerManager {
             target_app: target_win.as_ref().map(|w| w.app_name.clone()),
             target_window_title: target_win.as_ref().map(|w| w.title.clone()),
             target_window_id: target_win.as_ref().map(|w| w.window_id),
+            target_pid: target_win.as_ref().map(|w| w.pid),
         })
     }
 
@@ -1635,6 +1813,7 @@ impl ComputerManager {
                             x,
                             y,
                             element_ref,
+                            window_id,
                             clear,
                             submit,
                         } => mgr
@@ -1646,6 +1825,7 @@ impl ComputerManager {
                                     x,
                                     y,
                                     element_ref,
+                                    window_id,
                                     clear,
                                     submit,
                                 },
@@ -2089,6 +2269,46 @@ impl ComputerManager {
         st.takeover.record_synthetic(x, y);
     }
 
+    /// Normalize a hit-test window back to a canonical enumerable window from `list_windows()`
+    /// when `window_at_point()` hits an invisible/untitled same-PID overlay or corporate watermark
+    /// window (e.g., Feishu/Electron floating watermark layers filtered out by `list_windows()`).
+    /// Safety, scope, and UIPI checks MUST already have run on `hit` before calling this.
+    fn resolve_canonical_hit_window(
+        &self,
+        hit: WindowInfo,
+        preferred_window_id: Option<u32>,
+        lx: i32,
+        ly: i32,
+    ) -> WindowInfo {
+        let Ok(listed) = self.backend.list_windows() else {
+            return hit;
+        };
+        if listed.iter().any(|w| w.window_id == hit.window_id) {
+            return hit;
+        }
+        if let Some(pref_id) = preferred_window_id {
+            if let Some(pref) = listed
+                .iter()
+                .find(|w| w.window_id == pref_id && w.pid == hit.pid)
+            {
+                return pref.clone();
+            }
+        }
+        listed
+            .iter()
+            .filter(|w| w.pid == hit.pid && !w.is_minimized)
+            .max_by_key(|w| {
+                (
+                    w.contains_point(lx, ly),
+                    !w.title.trim().is_empty(),
+                    w.is_focused,
+                    u64::from(w.width).saturating_mul(u64::from(w.height)),
+                )
+            })
+            .cloned()
+            .unwrap_or(hit)
+    }
+
     /// Validate the topmost window at `(lx, ly)` against `SafetyGuard`, `scope`, and UIPI.
     /// If Ollie took foreground focus during an approval card while `(lx, ly)` lies over a valid
     /// target window, automatically restores focus to that window and re-validates hit-testing.
@@ -2098,33 +2318,42 @@ impl ComputerManager {
         scope: &ComputerScope,
         lx: i32,
         ly: i32,
+        preferred_window_id: Option<u32>,
     ) -> ComputerResult<Option<WindowInfo>> {
         let hit = self.backend.window_at_point(lx, ly)?;
-        if let Some(ref win) = hit {
-            guard.check_window(win)?;
-            guard.check_scope(Some(win), scope)?;
-            self.check_uipi(win)?;
+        if let Some(win) = hit {
+            guard.check_window(&win)?;
+            guard.check_scope(Some(&win), scope)?;
+            self.check_uipi(&win)?;
+            let canonical = self.resolve_canonical_hit_window(win, preferred_window_id, lx, ly);
 
             // If Ollie took foreground during an approval card, restore target window focus first
             if let Ok(Some(fg)) = self.backend.frontmost_window() {
-                if guard.is_ollie_window(&fg) && fg.window_id != win.window_id {
-                    self.backend.focus_window(win)?;
+                if guard.is_ollie_window(&fg) && fg.window_id != canonical.window_id {
+                    self.backend.focus_window(&canonical)?;
                     // Re-verify hit target after focus change in case a blocked dialog popped up
                     let after = self.backend.window_at_point(lx, ly)?;
-                    if let Some(ref after_win) = after {
-                        guard.check_window(after_win)?;
-                        guard.check_scope(Some(after_win), scope)?;
-                        self.check_uipi(after_win)?;
+                    if let Some(after_win) = after {
+                        guard.check_window(&after_win)?;
+                        guard.check_scope(Some(&after_win), scope)?;
+                        self.check_uipi(&after_win)?;
+                        return Ok(Some(self.resolve_canonical_hit_window(
+                            after_win,
+                            preferred_window_id.or(Some(canonical.window_id)),
+                            lx,
+                            ly,
+                        )));
                     } else {
                         guard.check_scope(None, scope)?;
                     }
-                    return Ok(after);
+                    return Ok(None);
                 }
             }
+            return Ok(Some(canonical));
         } else {
             guard.check_scope(None, scope)?;
         }
-        Ok(hit)
+        Ok(None)
     }
 
     /// Ensure the active frontmost window is safe, in scope, and non-elevated before keyboard input.
@@ -2168,6 +2397,14 @@ impl ComputerManager {
         }
 
         Ok(frontmost)
+    }
+}
+
+fn canonical_app_filter_alias(name: &str) -> String {
+    let norm = normalize_app_identifier(name);
+    match norm.as_str() {
+        "飞书" | "feishu" | "lark" | "com.electron.lark" => "com.electron.lark".into(),
+        _ => norm,
     }
 }
 
@@ -2497,6 +2734,7 @@ mod tests {
                     x: None,
                     y: None,
                     element_ref: None,
+                    window_id: None,
                     clear: true,
                     submit: true,
                 },
@@ -2542,6 +2780,7 @@ mod tests {
                     x: Some(600.0),
                     y: Some(600.0),
                     element_ref: None,
+                    window_id: None,
                     clear: false,
                     submit: false,
                 },
@@ -2579,6 +2818,7 @@ mod tests {
                     x: None,
                     y: None,
                     element_ref: None,
+                    window_id: None,
                     clear: false,
                     submit: false,
                 },
@@ -2981,6 +3221,7 @@ mod tests {
                     x: Some(300.0),
                     y: Some(300.0),
                     element_ref: None,
+                    window_id: None,
                     clear: false,
                     submit: false,
                 },
@@ -3017,6 +3258,7 @@ mod tests {
                     x: Some(300.0),
                     y: Some(300.0),
                     element_ref: None,
+                    window_id: None,
                     clear: false,
                     submit: false,
                 },
@@ -3203,6 +3445,7 @@ mod tests {
                     x: None,
                     y: None,
                     element_ref: Some("u2".into()),
+                    window_id: None,
                     clear: false,
                     submit: false,
                 },
@@ -3257,6 +3500,7 @@ mod tests {
                     x: None,
                     y: None,
                     element_ref: Some("u3".into()),
+                    window_id: None,
                     clear: false,
                     submit: false,
                 },
@@ -3332,6 +3576,7 @@ mod tests {
                         x: None,
                         y: None,
                         element_ref: Some("u2".into()),
+                        window_id: None,
                         clear: false,
                         submit: false,
                     },
@@ -3382,6 +3627,7 @@ mod tests {
                             x: None,
                             y: None,
                             element_ref: None,
+                            window_id: None,
                             clear: false,
                             submit: false,
                         },
@@ -3505,5 +3751,281 @@ mod tests {
         assert!(backend
             .actions()
             .contains(&MockAction::FocusWindow(198)));
+    }
+
+    #[test]
+    fn click_normalizes_unlisted_same_pid_overlay_window_back_to_canonical_window() {
+        let (_tmp, backend, mgr) = setup_manager(vec![win(
+            11581,
+            32410,
+            "飞书",
+            "com.electron.lark",
+            "飞书",
+            0,
+            0,
+            1440,
+            900,
+            true,
+        )]);
+        // Simulate Feishu's untitled watermark/overlay window #11583 returned by hit-test
+        // but filtered out of `list_windows()`.
+        backend.state.lock().hit_test_overlays.push(win(
+            11583,
+            32410,
+            "飞书",
+            "com.electron.lark",
+            "",
+            0,
+            0,
+            1440,
+            900,
+            false,
+        ));
+
+        mgr.screenshot(
+            "s1",
+            &ComputerScope::FullDesktop,
+            ScreenshotOptions {
+                window_id: Some(11581),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let clicked = mgr
+            .click(
+                "s1",
+                &ComputerScope::FullDesktop,
+                ClickOptions {
+                    x: Some(400.0),
+                    y: Some(200.0),
+                    element_ref: None,
+                    window_id: Some(11581),
+                    button: MouseButton::Left,
+                    clicks: 1,
+                    modifiers: vec![],
+                },
+            )
+            .unwrap();
+
+        assert_eq!(clicked.target_window_id, Some(11581));
+        assert_eq!(clicked.target_window_title.as_deref(), Some("飞书"));
+        assert_eq!(mgr.last_target_window_id("s1"), Some(11581));
+        assert!(clicked.focus_warning.is_none());
+    }
+
+    #[test]
+    fn click_without_window_id_warns_when_hitting_different_app_than_previous_target() {
+        let (_tmp, _backend, mgr) = setup_manager(vec![
+            win(11815, 41535, "Antigravity", "Antigravity", "Editor", 0, 0, 1440, 900, true),
+            win(11581, 32410, "飞书", "com.electron.lark", "飞书", 0, 0, 1440, 900, false),
+        ]);
+        // Previously targeted Feishu #11581
+        mgr.set_last_target_window(
+            "s1",
+            Some(win(
+                11581,
+                32410,
+                "飞书",
+                "com.electron.lark",
+                "飞书",
+                0,
+                0,
+                1440,
+                900,
+                false,
+            )),
+        );
+        // Display screenshot (window_id = None), then click without window_id hits Antigravity
+        mgr.screenshot("s1", &ComputerScope::FullDesktop, ScreenshotOptions::default())
+            .unwrap();
+        let clicked = mgr
+            .click(
+                "s1",
+                &ComputerScope::FullDesktop,
+                ClickOptions {
+                    x: Some(300.0),
+                    y: Some(200.0),
+                    element_ref: None,
+                    window_id: None,
+                    button: MouseButton::Left,
+                    clicks: 1,
+                    modifiers: vec![],
+                },
+            )
+            .unwrap();
+
+        assert_eq!(clicked.target_window_id, Some(11815));
+        let warning = clicked.focus_warning.expect("expected cross-app focus_warning");
+        assert!(warning.contains("Antigravity"), "warning: {warning}");
+        assert!(warning.contains("飞书"), "warning: {warning}");
+        assert!(warning.contains("11581"), "warning: {warning}");
+    }
+
+    #[test]
+    fn snapshot_adaptively_deepens_from_default_16_to_24_for_shallow_electron_trees() {
+        let (_tmp, backend, mgr) = setup_manager(vec![win(
+            11581,
+            32410,
+            "飞书",
+            "com.electron.lark",
+            "飞书",
+            0,
+            0,
+            1440,
+            900,
+            true,
+        )]);
+        let mut nodes = Vec::new();
+        for i in 0..8 {
+            nodes.push(AccessibilityNode {
+                role: "button".to_string(),
+                title: format!("Chrome {i}"),
+                value: None,
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                x: 10,
+                y: 10 + i * 30,
+                width: 80,
+                height: 24,
+                depth: 8,
+                ax_path: vec![0, i as usize],
+            });
+        }
+        // Deep chat nodes nested beyond default depth 16 (typical Electron AXWebArea)
+        nodes.push(AccessibilityNode {
+            role: "button".to_string(),
+            title: "徐仁和".to_string(),
+            value: None,
+            enabled: true,
+            focused: false,
+            is_secure: false,
+            x: 200,
+            y: 120,
+            width: 240,
+            height: 48,
+            depth: 21,
+            ax_path: vec![1, 0],
+        });
+        nodes.push(AccessibilityNode {
+            role: "textfield".to_string(),
+            title: "发送消息".to_string(),
+            value: None,
+            enabled: true,
+            focused: false,
+            is_secure: false,
+            x: 400,
+            y: 800,
+            width: 600,
+            height: 60,
+            depth: 22,
+            ax_path: vec![1, 1],
+        });
+        backend.set_ax_tree(11581, nodes);
+
+        // Default depth (16) auto-deepens to 24 and picks up the deep chat controls
+        let auto_snap = mgr
+            .snapshot("s1", &ComputerScope::FullDesktop, SnapshotOptions::default())
+            .unwrap();
+        assert_eq!(auto_snap.elements.len(), 10);
+        assert!(auto_snap.tree.contains("徐仁和"));
+        assert!(auto_snap.tree.contains("发送消息"));
+
+        // Explicit shallow max_depth (< DEFAULT_SNAPSHOT_MAX_DEPTH) stays capped at requested depth
+        let capped = mgr
+            .snapshot(
+                "s1",
+                &ComputerScope::FullDesktop,
+                SnapshotOptions {
+                    max_depth: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(capped.elements.len(), 8);
+        assert!(!capped.tree.contains("徐仁和"));
+    }
+
+    #[test]
+    fn window_scoped_type_text_focuses_occluded_target_and_fails_closed_if_still_occluded() {
+        // TRAE CN (#7094) sits on top of Feishu (#11581) with identical bounds.
+        let (_tmp, backend, mgr) = setup_manager(vec![
+            win(7094, 41000, "TRAE CN", "TRAE CN", "飞书卡片翻页交互改造", 0, 0, 1440, 900, true),
+            win(11581, 32410, "飞书", "com.electron.lark", "飞书", 0, 0, 1440, 900, false),
+        ]);
+        backend
+            .state
+            .lock()
+            .focused_element_roles
+            .insert(11581, "textarea".to_string());
+
+        // Window-scoped screenshot of Feishu #11581
+        mgr.screenshot(
+            "s1",
+            &ComputerScope::FullDesktop,
+            ScreenshotOptions {
+                window_id: Some(11581),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1) Normal case: type_text(x, y) focuses Feishu #11581 first so input lands on Feishu, NEVER TRAE CN!
+        let typed = mgr
+            .type_text(
+                "s1",
+                &ComputerScope::FullDesktop,
+                TypeTextOptions {
+                    text: "hello".into(),
+                    x: Some(623.0),
+                    y: Some(666.0),
+                    element_ref: None,
+                    window_id: None,
+                    clear: false,
+                    submit: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(typed.target_window_id, Some(11581));
+        assert_eq!(typed.target_app.as_deref(), Some("飞书"));
+        assert_eq!(typed.focused_element_role.as_deref(), Some("textarea"));
+
+        // 2) Persistent occlusion: TRAE CN stays on top even after focus_window -> FAIL CLOSED!
+        backend.bring_to_front(7094);
+        backend.state.lock().refuse_focus_window_ids.push(11581);
+        backend.clear_actions();
+
+        let err = mgr
+            .type_text(
+                "s1",
+                &ComputerScope::FullDesktop,
+                TypeTextOptions {
+                    text: "never-into-trae".into(),
+                    x: Some(623.0),
+                    y: Some(666.0),
+                    element_ref: None,
+                    window_id: None,
+                    clear: false,
+                    submit: true,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ComputerError::TargetOccluded {
+                    expected_window_id: 11581,
+                    occluding_window_id: 7094,
+                    ..
+                }
+            ),
+            "expected TargetOccluded, got: {err:?}"
+        );
+        // Zero mouse clicks or keystrokes may reach TRAE CN!
+        assert!(!backend
+            .actions()
+            .iter()
+            .any(|a| matches!(a, MockAction::MouseClick { .. } | MockAction::TypeText(_))));
     }
 }

@@ -39,6 +39,7 @@ interface SelectProps<T extends string = string> {
   className?: string;
   style?: React.CSSProperties;
   menuMinWidth?: number;
+  menuAlign?: "left" | "right";
   maxWidth?: number | string;
 }
 
@@ -67,6 +68,7 @@ export function Select<T extends string = string>({
   className = "",
   style,
   menuMinWidth,
+  menuAlign = "left",
   maxWidth,
 }: SelectProps<T>) {
   const [open, setOpen] = useState(false);
@@ -109,10 +111,11 @@ export function Select<T extends string = string>({
     const gap = 6;
     const margin = 10;
 
-    const estimatedItemHeight = options.some((o) => o.description) ? 44 : 32;
+    const hasDescriptions = options.some((o) => o.description);
+    const estimatedItemHeight = hasDescriptions ? 64 : 32;
     const footerExtra = footer ? 40 : 0;
     const estimatedHeight = Math.min(
-      300,
+      320,
       Math.max(52, options.length * estimatedItemHeight + 12) + footerExtra
     );
 
@@ -121,12 +124,13 @@ export function Select<T extends string = string>({
     const openTop = spaceBelow < Math.min(estimatedHeight, 180) && spaceAbove > spaceBelow;
 
     const availHeight = openTop ? spaceAbove : spaceBelow;
-    const maxHeight = Math.max(120, Math.min(312, availHeight));
+    const maxHeight = Math.max(120, Math.min(340, availHeight));
 
-    const minW = menuMinWidth ?? (size === "compact" ? 176 : rect.width);
+    const defaultMinW = hasDescriptions ? 260 : size === "compact" ? 176 : rect.width;
+    const minW = menuMinWidth ?? defaultMinW;
     const width = Math.min(vw - margin * 2, Math.max(rect.width, minW));
 
-    let left = rect.left;
+    let left = menuAlign === "right" ? rect.right - width : rect.left;
     if (left + width > vw - margin) {
       left = Math.max(margin, rect.right - width);
     }
@@ -143,7 +147,7 @@ export function Select<T extends string = string>({
       placement: openTop ? "top" : "bottom",
       maxHeight,
     });
-  }, [footer, menuMinWidth, options, size]);
+  }, [footer, menuAlign, menuMinWidth, options, size]);
 
   useLayoutEffect(() => {
     if (!open) {
@@ -315,7 +319,7 @@ export function Select<T extends string = string>({
                       aria-selected={isSelected}
                       data-option-idx={idx}
                       disabled={opt.disabled}
-                      className={`ui-select-option${isSelected ? " selected" : ""}${isHighlighted ? " highlighted" : ""}`}
+                      className={`ui-select-option${opt.description ? " has-desc" : ""}${isSelected ? " selected" : ""}${isHighlighted ? " highlighted" : ""}`}
                       onMouseMove={() => !isHighlighted && !opt.disabled && setHighlightValue(opt.value)}
                       onClick={() => {
                         if (opt.disabled) return;

@@ -64,6 +64,7 @@ export function createDefaultComputerUseSettings(
     allowTerminalApps: false,
     customBlockedApps: [],
     emergencyStopShortcut: defaultEmergencyStopShortcut(platform),
+    restorePreviousFocus: false,
   };
 }
 
@@ -88,6 +89,7 @@ export function normalizeComputerUseSettings(
       ? raw.customBlockedApps.map((s) => s.trim()).filter(Boolean)
       : [],
     emergencyStopShortcut: shortcut || defaults.emergencyStopShortcut,
+    restorePreviousFocus: raw?.restorePreviousFocus ?? defaults.restorePreviousFocus,
   };
 }
 

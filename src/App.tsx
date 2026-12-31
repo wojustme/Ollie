@@ -292,6 +292,11 @@ export const App: React.FC = () => {
         if (target?.closest(".composer-rich-editor")) return;
         ev.preventDefault();
         storeActions.toggleSidebar();
+      } else if (lower === "t" && ev.shiftKey && !ev.altKey) {
+        const s = getState();
+        if (s.activeModal !== null || !s.activeThreadId) return;
+        ev.preventDefault();
+        storeActions.toggleConversationView();
       } else if (lower === "d" && !ev.shiftKey && !ev.altKey) {
         const s = getState();
         if (s.activeModal !== null) return;

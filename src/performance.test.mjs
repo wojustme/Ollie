@@ -3062,6 +3062,7 @@ test("Computer-Use pure helpers parse blocked apps, shortcuts, byte sizes, and s
     allowTerminalApps: false,
     customBlockedApps: [],
     emergencyStopShortcut: "CommandOrControl+Shift+Escape",
+    restorePreviousFocus: false,
   });
   const winDefaults = normalizeComputerUseSettings({ maxScreenshotDimension: -10 }, "windows");
   assert.equal(winDefaults.maxScreenshotDimension, 1280);

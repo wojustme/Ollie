@@ -1632,10 +1632,16 @@ async fn handle_codex_line(
             }
             ParsedProtocolEvent::ToolStarted {
                 call_id,
+                parent_call_id,
                 tool_name,
                 summary,
             } => {
-                let rec = acc.record_tool_started(call_id, tool_name, summary);
+                let rec = acc.record_tool_started_with_parent(
+                    call_id,
+                    parent_call_id,
+                    tool_name,
+                    summary,
+                );
                 emit_event(
                     event_tx,
                     AgentRuntimeEvent::ToolCallStarted { tool_call: rec },

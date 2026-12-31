@@ -13,7 +13,7 @@ pub const MIN_SNAPSHOT_MAX_ELEMENTS: usize = 1;
 pub const MAX_SNAPSHOT_MAX_ELEMENTS: usize = 500;
 
 /// Default maximum tree traversal depth from the target window root.
-pub const DEFAULT_SNAPSHOT_MAX_DEPTH: usize = 12;
+pub const DEFAULT_SNAPSHOT_MAX_DEPTH: usize = 16;
 /// Minimum allowed `max_depth`.
 pub const MIN_SNAPSHOT_MAX_DEPTH: usize = 1;
 /// Maximum allowed `max_depth`.

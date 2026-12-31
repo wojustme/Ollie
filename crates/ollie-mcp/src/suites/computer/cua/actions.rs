@@ -35,6 +35,24 @@ fn output(value: &Value, image: Option<WindowImage>) -> ToolCallOutput {
     }
 }
 
+fn batch_step_label(action: &BatchStep) -> &'static str {
+    match action {
+        BatchStep::FocusWindow { .. } => "focus_window",
+        BatchStep::Click { .. } => "click",
+        BatchStep::MoveDrag { mode, .. } => {
+            if *mode == MoveDragAction::Move {
+                "move"
+            } else {
+                "drag"
+            }
+        }
+        BatchStep::Scroll { .. } => "scroll",
+        BatchStep::TypeText { .. } => "type",
+        BatchStep::PressKey { .. } => "key",
+        BatchStep::Wait { .. } => "wait",
+    }
+}
+
 fn steps(name: &str, args: &Value) -> std::result::Result<Vec<BatchStep>, ToolCallOutput> {
     if name == "computer_batch" {
         let list = args["actions"]
@@ -119,13 +137,22 @@ impl Call<'_> {
             .unwrap_or(DEFAULT_BATCH_DELAY_MS)
             .min(MAX_BATCH_DELAY_MS);
         let mut aborted = false;
+        let total_actions = actions.len();
         for (i, action) in actions.into_iter().enumerate() {
             if i > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
+            let step_action = batch_step_label(&action);
             match self.step(state, action).await {
-                Ok(r) => {
-                    aborted = r["submitted"] == false || r["verified"] == false;
+                Ok(mut r) => {
+                    r["action"] = json!(step_action);
+                    let unverifiable_non_submit = r["effect"] == "unverifiable"
+                        && r["submitted"] != false
+                        && r["checkOutcome"] != true;
+                    let is_last = i + 1 >= total_actions;
+                    aborted = r["submitted"] == false
+                        || (r["checkOutcome"] == true && !is_last)
+                        || (r["verified"] == false && !unverifiable_non_submit);
                     completed.push(r);
                     if aborted {
                         break;
@@ -166,7 +193,13 @@ impl Call<'_> {
         }
         if inspect {
             value["safeToRetry"] = json!(false);
-            value["hint"]=json!("Check the returned state for the expected result. Do not repeat, submit, or claim delivery without confirmation.");
+            value["hint"] = if value["wasFocusedAtDispatch"] == false {
+                json!("Target window was unfocused during background keyboard input. Check the returned state for the expected result and focus the window before retrying if the input did not register. Do not repeat, submit, or claim delivery without confirmation.")
+            } else {
+                json!("Check the returned state for the expected result. Do not repeat, submit, or claim delivery without confirmation.")
+            };
+        } else if value["wasFocusedAtDispatch"] == false && value["hint"].is_null() {
+            value["hint"] = json!("Target window was unfocused during background keyboard input. Focus the window with computer_focus_window if the input did not register.");
         }
         let mut image = None;
         if post.capture_after != CaptureAfter::None {
@@ -181,6 +214,9 @@ impl Call<'_> {
                 .await
             {
                 Ok((obs, picture)) => {
+                    if let Some(win) = state.window.as_ref() {
+                        value["isFocused"] = json!(win.is_focused);
+                    }
                     if before_id == state.window.as_ref().map(|w| (w.pid, w.window_id)) {
                         if let Some((a, b)) = before_tree.zip(state.tree_fingerprint) {
                             value["treeChanged"] = json!(a != b);
@@ -191,8 +227,17 @@ impl Call<'_> {
                             value["imageChanged"] = json!(a != b);
                         }
                     }
+                    if obs["unchangedStreak"].is_u64() {
+                        value["unchangedStreak"] = obs["unchangedStreak"].clone();
+                    }
                     if obs["tree"].is_string() {
                         value["snapshot"] = obs.clone();
+                    }
+                    if obs["appshot"] == true {
+                        value["appshot"] = json!(true);
+                    }
+                    if obs["axQuality"].is_string() {
+                        value["axQuality"] = obs["axQuality"].clone();
                     }
                     if picture.is_some() {
                         value["screenshot"] = obs["screenshot"].clone();
@@ -248,6 +293,23 @@ impl Call<'_> {
                     .await
                     .map_err(|e| e.to_string())?;
                 return Ok(json!(res));
+            }
+            BatchStep::TypeText {
+                text,
+                x: Some(x),
+                y: Some(y),
+                element_ref: None,
+                window_id,
+                clear: false,
+                submit,
+            } => {
+                let old = state.window.clone().ok_or(STALE)?;
+                if window_id.is_some_and(|id| id != old.window_id) {
+                    return Err("Type target window_id does not match the observed target window.".into());
+                }
+                return self
+                    .click_then_type(state, &old, x, y, text, submit)
+                    .await;
             }
             _ => {}
         }
@@ -332,9 +394,13 @@ impl Call<'_> {
                 x,
                 y,
                 element_ref,
+                window_id,
                 clear,
                 submit: enter,
             } => {
+                if window_id.is_some_and(|id| id != old.window_id) {
+                    return Err("Type target window_id does not match the observed target window.".into());
+                }
                 submit = enter;
                 if clear {
                     if element_ref.is_none() {
@@ -411,6 +477,7 @@ impl Call<'_> {
         state.capture = None;
         for i in 0..repeat {
             let live = self.check(Some(old.window_id), Some(&old)).await?;
+            receipt["isFocused"] = json!(live.is_focused);
             if (live.x, live.y, live.width, live.height) != (old.x, old.y, old.width, old.height) {
                 return Err(STALE.into());
             }
@@ -440,6 +507,9 @@ impl Call<'_> {
             }
             if receipt["verified"] == false {
                 receipt["dispatchCount"] = json!(i + 1);
+                if matches!(name, "type_text" | "press_key") && !live.is_focused {
+                    receipt["wasFocusedAtDispatch"] = json!(false);
+                }
                 break;
             }
         }
@@ -460,6 +530,116 @@ impl Call<'_> {
                 .call(
                     "press_key",
                     json!({"target":target,"key":"return","delivery_mode":"background"}),
+                )
+                .await
+                .map_err(|e| format!("Text already entered. {e}"))?;
+            receipt["submitted"] = json!(true);
+            receipt["verified"] = json!(sent["effect"] == "confirmed");
+            receipt["effect"] = sent["effect"].clone();
+        }
+        Ok(receipt)
+    }
+
+    /// Split coordinate-based `computer_type(x, y, text)` into a pixel click followed by
+    /// coordinate-free `type_text`. Electron/WebArea windows frequently fail `operation_failed`
+    /// when `cua-driver` combines hit-test click + background text injection in a single RPC.
+    async fn click_then_type(
+        &self,
+        state: &mut State,
+        old: &WindowInfo,
+        x: f64,
+        y: f64,
+        text: String,
+        submit: bool,
+    ) -> Result<Value> {
+        let frame = state.capture.take().ok_or(STALE)?;
+        let (width, height) = (frame.width, frame.height);
+        if !(x >= 0. && x < width as f64 && y >= 0. && y < height as f64) {
+            return Err("Point outside the observed window.".into());
+        }
+        let target = json!({"kind":"window","pid":old.pid,"window_id":old.window_id});
+        let mut click_args = json!({
+            "count": 1,
+            "button": "left",
+            "delivery_mode": "background",
+            "x": x,
+            "y": y,
+            "target": target.clone(),
+        });
+        if let Some(capture) = &frame.id {
+            click_args["capture_id"] = json!(capture);
+        }
+        state.capture = None;
+        let live_click = self.check(Some(old.window_id), Some(old)).await?;
+        if (live_click.x, live_click.y, live_click.width, live_click.height)
+            != (old.x, old.y, old.width, old.height)
+        {
+            return Err(STALE.into());
+        }
+        if let Err(error) = state.client.call("click", click_args).await {
+            let reason = state.client.code.clone().unwrap_or_default();
+            if state.client.refused && reason == "target_occluded" {
+                self.recover(state, old, frame, x, y, &reason).await?;
+            } else {
+                return Err(format!("{error} Prior dispatches: 0"));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let live = self.check(Some(old.window_id), Some(old)).await?;
+        if (live.x, live.y, live.width, live.height) != (old.x, old.y, old.width, old.height) {
+            return Err(STALE.into());
+        }
+        let type_args = json!({
+            "text": text,
+            "literal": true,
+            "delivery_mode": "background",
+            "target": target.clone(),
+        });
+        let result = state
+            .client
+            .call("type_text", type_args)
+            .await
+            .map_err(|error| format!("{error} Prior dispatches: 1"))?;
+        let mut receipt = json!({
+            "targetApp": old.app_name,
+            "targetWindowId": old.window_id,
+            "targetWindowTitle": old.title,
+            "delivery": "background",
+            "safeToRetry": false,
+            "clickedBeforeType": true,
+            "isFocused": live.is_focused,
+            "executed": true,
+            "effect": result["effect"].clone(),
+        });
+        if let Some(committed) = result.get("committed") {
+            receipt["committed"] = committed.clone();
+        }
+        receipt["verified"] = json!(
+            result["effect"] == "confirmed"
+                && (result["committed"].is_null() || result["committed"] == "committed")
+        );
+        if let Some(route) = result["route"].as_str() {
+            receipt["route"] = json!(route);
+        }
+        if receipt["verified"] == false {
+            receipt["dispatchCount"] = json!(1);
+            if !live.is_focused {
+                receipt["wasFocusedAtDispatch"] = json!(false);
+            }
+        }
+        if submit {
+            if receipt["verified"] != true {
+                receipt["submitted"] = json!(false);
+                receipt["hint"] =
+                    json!("Text dispatched, Enter withheld. Verify the field before submitting.");
+                return Ok(receipt);
+            }
+            self.check(Some(old.window_id), Some(old)).await?;
+            let sent = state
+                .client
+                .call(
+                    "press_key",
+                    json!({"target": target, "key": "return", "delivery_mode": "background"}),
                 )
                 .await
                 .map_err(|e| format!("Text already entered. {e}"))?;

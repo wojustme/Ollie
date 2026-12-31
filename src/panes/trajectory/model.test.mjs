@@ -1,0 +1,274 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  buildTrajectoryViewModel,
+  exportTrajectoryJson,
+  exportTrajectoryMarkdown,
+  filterTrajectoryRows,
+  parseModelRequestMessages,
+  sanitizeTrajectoryText,
+  splitToolCallDisplay,
+} from "./model.ts";
+
+test("parseModelRequestMessages extracts instructions, tool turns, and image placeholders cleanly", () => {
+  const sample = JSON.stringify({
+    model: "gpt-6.3-astra",
+    instructions: "You are Ollie.",
+    input: [
+      { role: "user", content: "打开飞书" },
+      { type: "function_call", name: "computer_open_app", arguments: '{"app":"Feishu"}' },
+      { type: "function_call_output", output: "completed window=10686" },
+      { role: "user", content: [{ type: "input_image", image_url: "[image/png omitted · ~120 KiB]" }] },
+    ],
+  });
+  const msgs = parseModelRequestMessages(sample);
+  assert.equal(msgs.length, 5);
+  assert.equal(msgs[0].role, "instructions");
+  assert.equal(msgs[2].role, "tool_call");
+  assert.ok(msgs[2].content.includes("computer_open_app"));
+  assert.equal(msgs[4].isImage, true);
+});
+
+test("splitToolCallDisplay deduplicates redundant leading tool names cleanly", () => {
+  assert.deepEqual(splitToolCallDisplay("computer_click", "computer_click"), {
+    toolName: "computer_click",
+    toolArgs: "",
+    primaryText: "computer_click",
+  });
+  assert.deepEqual(
+    splitToolCallDisplay("computer_open_app", "computer_open_app Lark"),
+    {
+      toolName: "computer_open_app",
+      toolArgs: "Lark",
+      primaryText: "computer_open_app Lark",
+    }
+  );
+  assert.deepEqual(
+    splitToolCallDisplay("skill", '{"name": "computer-use"}'),
+    {
+      toolName: "skill",
+      toolArgs: '{"name": "computer-use"}',
+      primaryText: 'skill {"name": "computer-use"}',
+    }
+  );
+});
+
+test("buildTrajectoryViewModel merges persisted turns and live running steps with parent/sub-tool counts", () => {
+  const persisted = {
+    threadId: "thr_1",
+    summary: {
+      activeDurationMs: 4000,
+      turnCount: 1,
+      callCount: 1,
+      subCallCount: 1,
+      modelSteps: 2,
+      errorCount: 1,
+      totalInputTokens: 120,
+      totalOutputTokens: 45,
+      totalCacheReadTokens: 30,
+    },
+    turns: [
+      {
+        turnId: "turn_1",
+        seq: 1,
+        agentId: "dsh",
+        modelId: "deepseek-flash",
+        reasoningEffort: "high",
+        executionMode: "auto",
+        status: "completed",
+        errorMessage: null,
+        prompt: "打开飞书",
+        attachments: [],
+        steeringNotes: [],
+        toolCalls: [
+          {
+            callId: "p1",
+            name: "cua_run_code",
+            kind: "mcp",
+            inputSummary: "Check Lark",
+            outputPreview: "ok",
+            status: "completed",
+            startedAt: "2026-12-31T00:00:01Z",
+            completedAt: "2026-12-31T00:00:03Z",
+          },
+          {
+            parentCallId: "p1",
+            callId: "c1",
+            name: "cua",
+            kind: "mcp",
+            inputSummary: '{"method":"getApp"}',
+            outputPreview: "Error: timed out",
+            status: "failed",
+            startedAt: "2026-12-31T00:00:01Z",
+            completedAt: "2026-12-31T00:00:02Z",
+          },
+        ],
+        usage: {
+          inputTokens: 120,
+          outputTokens: 45,
+          cacheReadTokens: 30,
+          cacheWriteTokens: 0,
+          totalCostUsd: null,
+        },
+        contextMode: "native_resume",
+        hasSnapshot: true,
+        startedAt: "2026-12-31T00:00:00Z",
+        completedAt: "2026-12-31T00:00:04Z",
+        steps: [
+          {
+            kind: "system",
+            id: "s1",
+            event: "initial_prompt",
+            summary: "初始系统提示词",
+            detail: "System instructions for /Users/alice/secret",
+            timestamp: "2026-12-31T00:00:00Z",
+          },
+          { kind: "user", id: "u1", timestamp: "2026-12-31T00:00:00Z" },
+          {
+            kind: "assistant",
+            id: "a1",
+            phase: "reasoning",
+            text: "Let me inspect Lark.",
+            startedAt: "2026-12-31T00:00:00Z",
+            completedAt: "2026-12-31T00:00:01Z",
+          },
+          { kind: "tool", callId: "p1" },
+          { kind: "tool", callId: "c1" },
+          {
+            kind: "assistant",
+            id: "a2",
+            phase: "text",
+            text: "飞书已激活。",
+            startedAt: "2026-12-31T00:00:03Z",
+            completedAt: "2026-12-31T00:00:04Z",
+          },
+        ],
+      },
+    ],
+  };
+
+  const liveTurns = [
+    {
+      turnId: "turn_2",
+      threadId: "thr_1",
+      seq: 2,
+      agentId: "ollie",
+      modelId: "deepseek",
+      reasoningEffort: null,
+      executionMode: "supervised",
+      prompt: "再截个图",
+      attachments: [],
+      steeringNotes: [],
+      assistantText: "",
+      reasoningText: "Taking screenshot",
+      toolCalls: [],
+      planItems: [],
+      status: "running",
+      errorMessage: null,
+      preSnapshotRef: null,
+      postSnapshotRef: null,
+      footprint: null,
+      usage: null,
+      contextMode: "native_resume",
+      startedAt: "2026-12-31T00:01:00Z",
+      completedAt: null,
+    },
+  ];
+
+  const vm = buildTrajectoryViewModel(persisted, liveTurns, {
+    turn_2: [
+      { kind: "user", id: "u2", timestamp: "2026-12-31T00:01:00Z" },
+      {
+        kind: "assistant",
+        id: "r2",
+        phase: "reasoning",
+        text: "Taking screenshot",
+        startedAt: "2026-12-31T00:01:00Z",
+        completedAt: null,
+      },
+    ],
+  });
+
+  assert.equal(vm.summary.turnCount, 2);
+  assert.equal(vm.summary.callCount, 1);
+  assert.equal(vm.summary.subCallCount, 1);
+  assert.equal(vm.summary.errorCount, 1);
+  assert.equal(vm.runningStartedAt, "2026-12-31T00:01:00Z");
+
+  const toolRow = vm.rows.find((r) => r.toolCall?.callId === "p1");
+  const subRow = vm.rows.find((r) => r.toolCall?.callId === "c1");
+  assert.equal(toolRow?.badge, "tool");
+  assert.equal(subRow?.badge, "sub_tool");
+  assert.equal(subRow?.isError, true);
+
+  // Filter errors only
+  const errOnly = filterTrajectoryRows(vm.rows, "", true);
+  assert.equal(errOnly.isFiltered, true);
+  assert.equal(errOnly.filteredRows.length, 1);
+  assert.equal(errOnly.filteredRows[0].toolCall?.callId, "c1");
+  assert.equal(errOnly.filteredRows[0].isFirstInTurn, true);
+
+  // Sanitized export redacts home directories and secrets
+  const redacted = sanitizeTrajectoryText(
+    "Path /Users/bytedance/secret and C:\\Users\\Bob\\file Bearer eyJhbGciOiJIUzI1NiJ9.payload sk-1234567890abcdef1234"
+  );
+  assert.ok(!redacted.includes("bytedance"));
+  assert.ok(!redacted.includes("Bob"));
+  assert.ok(!redacted.includes("sk-1234567890"));
+  assert.ok(redacted.includes("[REDACTED]"));
+
+  const jsonOut = exportTrajectoryJson(vm, "Test /Users/alice/app");
+  assert.ok(!jsonOut.includes("/Users/alice"));
+  const mdOut = exportTrajectoryMarkdown(vm, "打开飞书", "zh-CN");
+  assert.ok(mdOut.includes("## 第 1 轮"));
+  assert.ok(mdOut.includes("**[子工具]**"));
+
+  // CUA screenshot receipt keeps collapsed preview clean while flagging hasScreenshot
+  const shotVm = buildTrajectoryViewModel(
+    {
+      threadId: "thr_shot",
+      turns: [
+        {
+          turnId: "turn_s1",
+          seq: 1,
+          agentId: "ollie",
+          modelId: "gpt-6.3-astra",
+          reasoningEffort: null,
+          executionMode: "auto",
+          status: "completed",
+          errorMessage: null,
+          prompt: "截屏",
+          attachments: [],
+          steeringNotes: [],
+          toolCalls: [
+            {
+              callId: "sc1",
+              name: "computer_screenshot",
+              kind: "other",
+              inputSummary: "computer_screenshot",
+              outputPreview:
+                'completed window=11581 driver=cua focused=false unchangedStreak=2 screenshot="/Users/test/.ollie/computer/screenshots/shot-1700000000000-abcd1234.png"',
+              status: "completed",
+              startedAt: "2026-12-31T00:00:01Z",
+              completedAt: "2026-12-31T00:00:02Z",
+            },
+          ],
+          usage: null,
+          contextMode: "native_resume",
+          hasSnapshot: false,
+          startedAt: "2026-12-31T00:00:00Z",
+          completedAt: "2026-12-31T00:00:03Z",
+          steps: [{ kind: "tool", callId: "sc1" }],
+        },
+      ],
+    },
+    [],
+    {}
+  );
+  const shotRow = shotVm.rows.find((r) => r.toolCall?.callId === "sc1");
+  assert.equal(shotRow?.hasScreenshot, true);
+  assert.ok(shotRow?.secondaryText.includes("focused=false"));
+  assert.ok(shotRow?.secondaryText.includes("unchangedStreak=2"));
+  assert.ok(!shotRow?.secondaryText.includes("shot-1700000000000"));
+  assert.ok(shotRow?.toolCall?.outputPreview.includes("shot-1700000000000-abcd1234.png"));
+});

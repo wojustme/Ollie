@@ -651,6 +651,7 @@ impl Session<'_> {
                 |op| (op.kind(), op.summary()),
             );
             let tool = ToolCallRecord {
+                parent_call_id: None,
                 call_id: call.id.clone(),
                 name: if parsed.is_ok() {
                     call.name.clone()
@@ -691,6 +692,7 @@ impl Session<'_> {
             Ok(tuple) => tuple,
             Err(error) => {
                 let tool = ToolCallRecord {
+                    parent_call_id: None,
                     call_id: call.id.clone(),
                     name: if needs_actions(&call.name)
                         || matches!(call.name.as_str(), "mcp_list_tools" | "mcp_call_tool")
@@ -718,6 +720,7 @@ impl Session<'_> {
         };
 
         let tool = ToolCallRecord {
+            parent_call_id: None,
             call_id: call.id.clone(),
             name: call.name.clone(),
             kind,
@@ -896,6 +899,7 @@ impl Session<'_> {
             PreparedTool::describe,
         );
         let mut tool = ToolCallRecord {
+            parent_call_id: None,
             call_id: call.id.clone(),
             name: if operation.is_ok() || needs_actions(&call.name) {
                 call.name.clone()
@@ -961,6 +965,10 @@ impl Session<'_> {
             } else {
                 vec![]
             };
+        let parent_call_id = tool.call_id.clone();
+        let parent_started_at = tool.started_at.clone();
+        let parent_completed_at = tool.completed_at.clone();
+        let is_computer_batch = tool.name == "computer_batch";
         self.emit(AgentRuntimeEvent::ToolCallCompleted {
             tool_call: tool,
             files_read,
@@ -968,12 +976,95 @@ impl Session<'_> {
             command_run: outcome.footprint.commands_run.get(before_commands).cloned(),
         })
         .await;
+        if is_computer_batch {
+            for child in extract_computer_batch_subcalls(
+                &parent_call_id,
+                &parent_started_at,
+                parent_completed_at.as_deref(),
+                &content,
+            ) {
+                outcome.tool_calls.push(child.clone());
+                self.emit(AgentRuntimeEvent::ToolCallStarted {
+                    tool_call: child.clone(),
+                })
+                .await;
+                self.emit(AgentRuntimeEvent::ToolCallCompleted {
+                    tool_call: child,
+                    files_read: vec![],
+                    files_modified: vec![],
+                    command_run: None,
+                })
+                .await;
+            }
+        }
         let mut result = json!({"role":"tool","tool_call_id":call.id,"content":content});
         if let Some(url) = image {
             result["_screen"] = Value::String(url);
         }
         result
     }
+}
+
+fn extract_computer_batch_subcalls(
+    parent_call_id: &str,
+    started_at: &str,
+    completed_at: Option<&str>,
+    content: &str,
+) -> Vec<ToolCallRecord> {
+    let Ok(data) = serde_json::from_str::<Value>(content) else {
+        return Vec::new();
+    };
+    let Some(steps) = data.get("steps").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(steps.len());
+    for (idx, step) in steps.iter().enumerate() {
+        let raw_action = step["action"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+            .unwrap_or("step");
+        let name = if raw_action.starts_with("computer_") {
+            raw_action.to_string()
+        } else {
+            format!("computer_{raw_action}")
+        };
+        let failed = step["submitted"] == false
+            || step["error"].is_string()
+            || matches!(step["effect"].as_str(), Some("refused" | "suspected_noop"));
+        let mut parts = vec![if failed { "failed" } else { "completed" }.to_string()];
+        for key in ["effect", "route", "delivery"] {
+            if let Some(v) = step[key]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+            {
+                parts.push(format!("{key}={v}"));
+            }
+        }
+        if let Some(focused) = step["isFocused"].as_bool() {
+            parts.push(format!("focused={focused}"));
+        }
+        for key in ["executed", "verified", "submitted", "raised"] {
+            if let Some(b) = step[key].as_bool() {
+                parts.push(format!("{key}={b}"));
+            }
+        }
+        out.push(ToolCallRecord {
+            parent_call_id: Some(parent_call_id.to_string()),
+            call_id: format!("{parent_call_id}:step:{}", idx + 1),
+            name,
+            kind: ToolCallKind::Other,
+            input_summary: format!("step {}/{}", idx + 1, steps.len()),
+            output_preview: parts.join(" "),
+            status: if failed {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            },
+            started_at: started_at.to_string(),
+            completed_at: completed_at.map(ToString::to_string),
+        });
+    }
+    out
 }
 
 pub(super) fn was_declined(tool: &ToolCallRecord) -> bool {
@@ -984,6 +1075,27 @@ pub(super) fn was_declined(tool: &ToolCallRecord) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn computer_batch_subcalls_extract_sanitized_child_records() {
+        let content = json!({
+            "completedSteps": 2,
+            "aborted": false,
+            "steps": [
+                {"action": "click", "effect": "unverifiable", "route": "synthetic_events", "executed": true, "verified": false, "isFocused": true, "targetWindowTitle": "secret-title"},
+                {"action": "type", "effect": "unverifiable", "route": "synthetic_events", "executed": true, "verified": false, "isFocused": true, "text": "secret-body"}
+            ]
+        })
+        .to_string();
+        let children = extract_computer_batch_subcalls("batch_1", "2026-12-31T00:00:00Z", Some("2026-12-31T00:00:01Z"), &content);
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].parent_call_id.as_deref(), Some("batch_1"));
+        assert_eq!(children[0].name, "computer_click");
+        assert_eq!(children[1].name, "computer_type");
+        assert!(children[0].output_preview.contains("focused=true"));
+        assert!(!children[0].output_preview.contains("secret-title"));
+        assert!(!children[1].output_preview.contains("secret-body"));
+    }
 
     fn invoke(root: &Path, name: &str, arguments: Value) -> Result<(String, String), &'static str> {
         Operation::parse(&Call {

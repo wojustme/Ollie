@@ -440,6 +440,8 @@ export const ComputerUseSection: React.FC<ComputerUseSectionProps> = ({
         </span>
         <Select<"auto" | "native">
           size="compact"
+          menuAlign="right"
+          menuMinWidth={340}
           ariaLabel={t("computerDriverLabel")}
           disabled={!!active}
           value={computerUse.driver}
@@ -447,13 +449,34 @@ export const ComputerUseSection: React.FC<ComputerUseSectionProps> = ({
             {
               value: "auto",
               label: t(!doctor ? "computerDriverPending" : doctor.cuaAvailable ? "computerDriverAuto" : "computerDriverFallback"),
-              description: t("computerDriverHint"),
+              description: t("computerDriverAutoDesc"),
             },
-            { value: "native", label: t("computerDriverNative") },
+            {
+              value: "native",
+              label: t("computerDriverNative"),
+              description: t("computerDriverNativeDesc"),
+            },
           ]}
           onChange={(driver) => void updateComputerUse({ driver }, "computerSettingsSavedToast")}
         />
       </div>
+
+      {computerUse.driver === "native" && (
+        <div className="computer-terminal-block">
+          <Switch
+            checked={Boolean(computerUse.restorePreviousFocus)}
+            disabled={!!active}
+            onChange={(checked) =>
+              void updateComputerUse(
+                { restorePreviousFocus: checked },
+                "computerSettingsSavedToast"
+              )
+            }
+            label={t("computerRestoreFocusLabel")}
+            description={t("computerRestoreFocusDesc")}
+          />
+        </div>
+      )}
 
       <div className="computer-setting-row computer-resolution">
         <span title={t("computerResolutionHint")}>

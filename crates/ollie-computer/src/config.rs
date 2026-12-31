@@ -74,6 +74,10 @@ pub struct ComputerConfig {
     /// Process/app/bundle names identifying Ollie itself (hard-locked, never unlockable).
     #[serde(default = "default_self_app_names")]
     pub self_app_names: Vec<String>,
+    /// When true in Native mode, briefly focus target window for input and immediately restore
+    /// the previously focused app after the interaction finishes.
+    #[serde(default)]
+    pub restore_previous_focus: bool,
 }
 
 fn default_max_screenshot_dimension() -> u32 {
@@ -106,6 +110,7 @@ impl ComputerConfig {
             screenshot_ttl_secs: DEFAULT_SCREENSHOT_TTL_SECS,
             takeover_threshold_px: DEFAULT_TAKEOVER_THRESHOLD_PX,
             self_app_names: default_self_app_names(),
+            restore_previous_focus: false,
         }
     }
 

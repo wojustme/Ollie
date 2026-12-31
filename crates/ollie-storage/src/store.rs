@@ -36,6 +36,8 @@ mod llm;
 mod ollie_context;
 #[path = "queue.rs"]
 mod queue;
+#[path = "trajectory.rs"]
+mod trajectory;
 pub use history::{SessionBinding, SnapshotRecord};
 
 const SETTINGS_KEY: &str = "app_settings";
@@ -842,11 +844,11 @@ impl OllieStore {
                 turn_id,thread_id,seq,agent_id,model_id,reasoning_effort,inference_speed,execution_mode,
                 prompt,attachments_json,steering_notes_json,assistant_text,reasoning_text,tool_calls_json,
                 plan_items_json,status,error_message,footprint_json,usage_json,context_mode,started_at,
-                completed_at,review_of_seq,handoff_from_agent_id)
+                completed_at,review_of_seq,handoff_from_agent_id,trajectory_json)
              SELECT 'turn_'||lower(hex(randomblob(16))),?1,seq,agent_id,model_id,reasoning_effort,
                 inference_speed,execution_mode,prompt,attachments_json,steering_notes_json,assistant_text,
                 reasoning_text,tool_calls_json,plan_items_json,status,error_message,footprint_json,usage_json,
-                context_mode,started_at,completed_at,review_of_seq,handoff_from_agent_id
+                context_mode,started_at,completed_at,review_of_seq,handoff_from_agent_id,trajectory_json
              FROM turns WHERE thread_id=?2 AND seq<=?3",
             params![forked.thread_id,thread_id,max_copied_seq],
         ).map_err(storage_err)?;
@@ -3137,6 +3139,7 @@ mod tests {
             "external.computer_click",
         ] {
             turn.tool_calls.push(ToolCallRecord {
+                parent_call_id: None,
                 call_id: new_id("tool"),
                 name: name.into(),
                 kind: ToolCallKind::Mcp,

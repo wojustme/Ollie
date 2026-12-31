@@ -1738,13 +1738,19 @@ async fn handle_acp_line(
             }
             ParsedProtocolEvent::ToolStarted {
                 call_id,
+                parent_call_id,
                 tool_name,
                 summary,
             } => {
                 if let Some(calls) = dsh_calls.as_deref_mut() {
                     calls.started(line, &call_id, acc);
                 }
-                let rec = acc.record_tool_started(call_id, tool_name, summary);
+                let rec = acc.record_tool_started_with_parent(
+                    call_id,
+                    parent_call_id,
+                    tool_name,
+                    summary,
+                );
                 emit_event(
                     event_tx,
                     AgentRuntimeEvent::ToolCallStarted { tool_call: rec },

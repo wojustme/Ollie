@@ -13,7 +13,7 @@ use image::{DynamicImage, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::config::DEFAULT_JPEG_QUALITY;
+use crate::config::{CaptureRegion, DEFAULT_JPEG_QUALITY};
 use crate::coords::{compute_scaled_dimensions, ViewportMapping};
 use crate::error::{ComputerError, ComputerResult};
 use crate::platform::RawCapture;
@@ -49,6 +49,116 @@ impl Drop for HudHideGuard<'_> {
     }
 }
 
+/// Content-region pixel diff summary computed between consecutive screenshots.
+/// Ignores the top macOS titlebar strip so focus-tint changes do not cause false positives.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotDiff {
+    pub image_changed: bool,
+    pub changed_ratio: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_region: Option<CaptureRegion>,
+    pub unchanged_streak: u32,
+}
+
+const THUMB_W: u32 = 128;
+const THUMB_H: u32 = 80;
+
+/// Compact grayscale thumbnail kept in memory per session for lightweight content-region diffing.
+#[derive(Debug, Clone)]
+pub struct FrameThumb {
+    width: u32,
+    height: u32,
+    luma: Vec<u8>,
+}
+
+/// Build a compact luma thumbnail from `img` and compare it against `prev` while ignoring
+/// the top ~4% titlebar strip (preventing focus-shadow false positives).
+pub fn compute_thumbnail_and_diff(
+    prev: Option<&FrameThumb>,
+    img: &RgbaImage,
+    full_w: u32,
+    full_h: u32,
+    prev_streak: u32,
+) -> (FrameThumb, Option<ScreenshotDiff>) {
+    let thumb_w = full_w.clamp(1, THUMB_W);
+    let thumb_h = full_h.clamp(1, THUMB_H);
+    let small = DynamicImage::ImageRgba8(img.clone())
+        .resize_exact(thumb_w, thumb_h, FilterType::Triangle)
+        .to_luma8();
+    let curr = FrameThumb {
+        width: thumb_w,
+        height: thumb_h,
+        luma: small.into_raw(),
+    };
+    let Some(prev) = prev.filter(|p| p.width == curr.width && p.height == curr.height) else {
+        return (curr, None);
+    };
+
+    // Ignore top ~4% (min 3 rows when height >= 40) to filter out macOS titlebar focus tint.
+    let skip_top = if thumb_h >= 40 { (thumb_h / 25).max(3) } else { 0 };
+    let total_rows = thumb_h.saturating_sub(skip_top).max(1);
+    let total_pixels = (total_rows * thumb_w) as usize;
+    let mut changed = 0usize;
+    let mut min_x = thumb_w;
+    let mut min_y = thumb_h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+
+    for y in skip_top..thumb_h {
+        let row_off = (y * thumb_w) as usize;
+        for x in 0..thumb_w {
+            let idx = row_off + x as usize;
+            let delta = curr.luma[idx].abs_diff(prev.luma[idx]);
+            if delta >= 14 {
+                changed += 1;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+
+    let changed_ratio = if total_pixels > 0 {
+        (changed as f32) / (total_pixels as f32)
+    } else {
+        0.0
+    };
+    let image_changed = changed_ratio >= 0.001;
+    let unchanged_streak = if image_changed {
+        1
+    } else {
+        prev_streak.saturating_add(1).max(2)
+    };
+    let changed_region = if image_changed && max_x >= min_x && max_y >= min_y {
+        let sx = f64::from(full_w) / f64::from(thumb_w);
+        let sy = f64::from(full_h) / f64::from(thumb_h);
+        let rx = (f64::from(min_x) * sx).floor() as i32;
+        let ry = (f64::from(min_y) * sy).floor() as i32;
+        let rw = ((f64::from(max_x - min_x + 1) * sx).ceil() as u32).max(1);
+        let rh = ((f64::from(max_y - min_y + 1) * sy).ceil() as u32).max(1);
+        Some(CaptureRegion {
+            x: rx,
+            y: ry,
+            width: rw.min(full_w.saturating_sub(rx as u32).max(1)),
+            height: rh.min(full_h.saturating_sub(ry as u32).max(1)),
+        })
+    } else {
+        None
+    };
+
+    (
+        curr,
+        Some(ScreenshotDiff {
+            image_changed,
+            changed_ratio: (changed_ratio * 10_000.0).round() / 10_000.0,
+            changed_region,
+            unchanged_streak,
+        }),
+    )
+}
+
 /// Processed screenshot artifact returned to callers and MCP clients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +171,8 @@ pub struct ScreenshotOutput {
     pub bytes: usize,
     pub viewport: ViewportMapping,
     pub target_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<ScreenshotDiff>,
 }
 
 /// Summary statistics for the on-disk screenshot cache directory.
@@ -158,8 +270,35 @@ pub fn process_and_save_capture(
     max_screenshots: usize,
     screenshot_ttl_secs: u64,
 ) -> ComputerResult<ScreenshotOutput> {
+    let (out, _thumb) = process_and_save_capture_with_diff(
+        raw,
+        max_dimension,
+        cursor_logical,
+        screenshots_dir,
+        max_screenshots,
+        screenshot_ttl_secs,
+        None,
+        0,
+    )?;
+    Ok(out)
+}
+
+/// Process a [`RawCapture`], persist JPEG, and compute content-region pixel diff against `prev_thumb`.
+#[allow(clippy::too_many_arguments)]
+pub fn process_and_save_capture_with_diff(
+    raw: RawCapture,
+    max_dimension: u32,
+    cursor_logical: Option<(i32, i32)>,
+    screenshots_dir: &Path,
+    max_screenshots: usize,
+    screenshot_ttl_secs: u64,
+    prev_thumb: Option<&FrameThumb>,
+    prev_streak: u32,
+) -> ComputerResult<(ScreenshotOutput, FrameThumb)> {
     let mut scaled = downscale_image(raw.image, max_dimension);
     let (img_w, img_h) = scaled.dimensions();
+
+    let (thumb, diff) = compute_thumbnail_and_diff(prev_thumb, &scaled, img_w, img_h, prev_streak);
 
     let viewport = ViewportMapping::new(
         img_w,
@@ -187,16 +326,20 @@ pub fn process_and_save_capture(
     )?;
     let base64 = BASE64_STANDARD.encode(&jpeg_bytes);
 
-    Ok(ScreenshotOutput {
-        path,
-        width: img_w,
-        height: img_h,
-        mime_type: "image/jpeg".to_string(),
-        base64,
-        bytes: jpeg_bytes.len(),
-        viewport,
-        target_label: raw.target_label,
-    })
+    Ok((
+        ScreenshotOutput {
+            path,
+            width: img_w,
+            height: img_h,
+            mime_type: "image/jpeg".to_string(),
+            base64,
+            bytes: jpeg_bytes.len(),
+            viewport,
+            target_label: raw.target_label,
+            diff,
+        },
+        thumb,
+    ))
 }
 
 /// Persist `jpeg_bytes` to `dir` with a unique timestamped filename and prune expired/excess files.
@@ -206,19 +349,55 @@ pub fn save_screenshot_and_prune(
     max_screenshots: usize,
     ttl_secs: u64,
 ) -> ComputerResult<PathBuf> {
+    save_screenshot_bytes_and_prune(dir, jpeg_bytes, "jpg", max_screenshots, ttl_secs)
+}
+
+/// Persist raw raster image bytes to `dir` using a validated screenshot extension (`png` or `jpg`)
+/// and prune expired/excess files.
+pub fn save_screenshot_bytes_and_prune(
+    dir: &Path,
+    bytes: &[u8],
+    ext: &str,
+    max_screenshots: usize,
+    ttl_secs: u64,
+) -> ComputerResult<PathBuf> {
     fs::create_dir_all(dir)?;
 
+    let safe_ext = match ext.to_ascii_lowercase().as_str() {
+        "png" => "png",
+        "jpeg" | "jpg" => "jpg",
+        _ => "png",
+    };
     let ts_ms = chrono::Utc::now().timestamp_millis();
     let id = Uuid::new_v4().simple().to_string();
     let short_id = &id[..8];
-    let file_path = dir.join(format!("shot-{ts_ms}-{short_id}.jpg"));
-    fs::write(&file_path, jpeg_bytes)?;
+    let file_path = dir.join(format!("shot-{ts_ms}-{short_id}.{safe_ext}"));
+    fs::write(&file_path, bytes)?;
 
     if let Err(err) = prune_screenshots(dir, max_screenshots, ttl_secs) {
         tracing::warn!(error = %err, dir = %dir.display(), "Failed to prune computer screenshots");
     }
 
     Ok(file_path)
+}
+
+/// Decode a base64-encoded PNG/JPEG screenshot and persist it under `dir` with automatic pruning.
+pub fn save_screenshot_base64_and_prune(
+    dir: &Path,
+    base64_data: &str,
+    mime_type: &str,
+    max_screenshots: usize,
+    ttl_secs: u64,
+) -> ComputerResult<PathBuf> {
+    let bytes = BASE64_STANDARD
+        .decode(base64_data)
+        .map_err(|e| ComputerError::CaptureFailed(format!("invalid base64 screenshot: {e}")))?;
+    let ext = if mime_type.eq_ignore_ascii_case("image/jpeg") {
+        "jpg"
+    } else {
+        "png"
+    };
+    save_screenshot_bytes_and_prune(dir, &bytes, ext, max_screenshots, ttl_secs)
 }
 
 fn is_screenshot_file(path: &Path) -> bool {
@@ -453,5 +632,40 @@ mod tests {
         assert_eq!(cleared, 1);
         assert_eq!(screenshot_stats(dir).count, 0);
         assert!(dir.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn content_pixel_diff_ignores_titlebar_tint_and_tracks_changed_region_and_streak() {
+        let base = RgbaImage::from_pixel(640, 400, Rgba([240, 240, 240, 255]));
+        let (t1, d1) = compute_thumbnail_and_diff(None, &base, 640, 400, 0);
+        assert!(d1.is_none());
+
+        // Changing ONLY the top 8px titlebar strip is ignored as focus-tint noise.
+        let mut titlebar_only = base.clone();
+        for y in 0..8 {
+            for x in 0..640 {
+                titlebar_only.put_pixel(x, y, Rgba([180, 180, 180, 255]));
+            }
+        }
+        let (t2, d2) = compute_thumbnail_and_diff(Some(&t1), &titlebar_only, 640, 400, 1);
+        let d2 = d2.expect("diff computed");
+        assert!(!d2.image_changed, "titlebar-only tint should not count as content change");
+        assert_eq!(d2.unchanged_streak, 2);
+        assert!(d2.changed_region.is_none());
+
+        // Drawing a message bubble in the lower-right content area triggers imageChanged + region.
+        let mut with_msg = titlebar_only.clone();
+        for y in 300..360 {
+            for x in 400..580 {
+                with_msg.put_pixel(x, y, Rgba([30, 110, 240, 255]));
+            }
+        }
+        let (_t3, d3) = compute_thumbnail_and_diff(Some(&t2), &with_msg, 640, 400, d2.unchanged_streak);
+        let d3 = d3.expect("diff computed");
+        assert!(d3.image_changed);
+        assert_eq!(d3.unchanged_streak, 1);
+        assert!(d3.changed_ratio > 0.01);
+        let region = d3.changed_region.expect("changed region");
+        assert!(region.x >= 380 && region.y >= 280);
     }
 }

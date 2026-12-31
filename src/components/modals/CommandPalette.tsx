@@ -117,6 +117,18 @@ export const CommandPalette: React.FC = () => {
             run: () => storeActions.openWorkbench(tool),
           }))
         : []),
+      ...(activeThreadId
+        ? [
+            {
+              id: "toggle-trajectory",
+              label: t("trajectoryToggle"),
+              keywords: "trajectory trace swimlane steps 轨迹 泳道 调用链",
+              group: grpView,
+              shortcut: isMacPlatform ? "⌘⇧T" : "Ctrl+Shift+T",
+              run: () => storeActions.toggleConversationView(),
+            },
+          ]
+        : []),
       ...(!hideDiffTab
         ? [
             {

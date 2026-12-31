@@ -282,12 +282,12 @@ async fn aborted_or_incomplete_native_streams_keep_visible_deltas_but_never_star
                 vec![sse(&format!("{}{suffix}", partial(protocol)))],
             )
             .await;
-            let (tx, mut rx) = mpsc::channel(4);
+            let (tx, mut rx) = mpsc::channel(8);
             let stop = CancellationToken::new();
             let control = stop.clone();
             let task = tokio::spawn(async move { run(&t, &input(Path::new(".")), tx, stop).await });
             assert!(
-                matches!(rx.recv().await,Some(AgentRuntimeEvent::TextDelta{delta}) if delta=="回复")
+                matches!(next_non_trajectory(&mut rx).await,Some(AgentRuntimeEvent::TextDelta{delta}) if delta=="回复")
             );
             if cancel {
                 control.cancel();
@@ -663,10 +663,10 @@ async fn chatgpt_sign_out_cuts_the_shared_session_without_cancelling_the_turn_le
     t.chatgpt_session = Some(session.clone());
     let lease = CancellationToken::new();
     let observed = lease.clone();
-    let (tx, mut rx) = mpsc::channel(2);
+    let (tx, mut rx) = mpsc::channel(8);
     let job = tokio::spawn(async move { run(&t, &input(Path::new(".")), tx, lease).await });
     assert!(matches!(
-        rx.recv().await,
+        next_non_trajectory(&mut rx).await,
         Some(AgentRuntimeEvent::TextDelta { .. })
     ));
     session.cancel();
@@ -734,4 +734,77 @@ fn chatgpt_screen_is_an_image_only_on_the_next_tool_followup() {
         .body
         .to_string()
         .contains(IMAGE));
+}
+
+#[test]
+fn visual_context_retains_last_two_screenshots_and_survives_snapshot() {
+    let mut t = target(String::new());
+    t.protocol = OpenaiResponses;
+    t.chatgpt = true;
+    t.allow_read = false;
+    let img1 = IMAGE;
+    let img2 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC";
+    let mut conversation = Conversation::new(&input(Path::new(".")), false);
+    let record = |conversation: &mut Conversation, id: &str, name: &str, result: Value| {
+        conversation.record(
+            &t,
+            vec![json!({
+                "type":"function_call","name":name,"namespace":"ollie_project",
+                "call_id":id,"arguments":"{}"
+            })],
+            vec![result],
+            &[],
+            &[],
+        );
+    };
+
+    // 1. First screenshot -> single unlabeled image observation.
+    record(
+        &mut conversation,
+        "c1",
+        "computer_type",
+        json!({"role":"tool","tool_call_id":"c1","content":"typed","_screen":img1}),
+    );
+    let f1 = conversation.frame(&t, false).unwrap().body;
+    let obs1 = f1["input"].as_array().unwrap().last().unwrap();
+    assert_eq!(obs1["content"].as_array().unwrap().len(), 1);
+    assert_eq!(obs1["content"][0]["image_url"], img1);
+
+    // 2. Second screenshot -> carries both Previous (img1) and Latest (img2) frames.
+    record(
+        &mut conversation,
+        "c2",
+        "computer_key",
+        json!({"role":"tool","tool_call_id":"c2","content":"pressed","_screen":img2}),
+    );
+    let f2 = conversation.frame(&t, false).unwrap().body;
+    let obs2 = f2["input"].as_array().unwrap().last().unwrap();
+    let parts = obs2["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 4);
+    assert!(parts[0]["text"].as_str().unwrap().contains("Previous"));
+    assert_eq!(parts[1]["image_url"], img1);
+    assert!(parts[2]["text"].as_str().unwrap().contains("Latest"));
+    assert_eq!(parts[3]["image_url"], img2);
+
+    // 3. Following computer_snapshot (text-only) preserves the latest screenshot (img2) for one step.
+    record(
+        &mut conversation,
+        "c3",
+        "computer_snapshot",
+        json!({"role":"tool","tool_call_id":"c3","content":"tree"}),
+    );
+    let f3 = conversation.frame(&t, false).unwrap().body;
+    let obs3 = f3["input"].as_array().unwrap().last().unwrap();
+    assert_eq!(obs3["content"].as_array().unwrap().len(), 1);
+    assert_eq!(obs3["content"][0]["image_url"], img2);
+
+    // 4. Another non-image step expires the carried screenshot.
+    record(
+        &mut conversation,
+        "c4",
+        "computer_snapshot",
+        json!({"role":"tool","tool_call_id":"c4","content":"tree2"}),
+    );
+    let f4 = conversation.frame(&t, false).unwrap().body;
+    assert!(!f4.to_string().contains(img2));
 }

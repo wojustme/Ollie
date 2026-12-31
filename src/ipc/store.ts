@@ -61,6 +61,7 @@ import type {
   ThreadComputerScope,
   ThreadRecord,
   ToolCallRecord,
+  TrajectoryStep,
   TurnRecord,
   UpdateProjectInput,
   UpdateThreadInput,
@@ -70,6 +71,7 @@ export type SettingsSection = "general" | "agents" | "llm" | "mcp" | "shortcuts"
 export type WorkbenchTool = "files" | "terminal" | "checks" | "services";
 export type WorkbenchTarget = { id: string; kind: "terminal" | TaskKind };
 export type ActiveTab = "workbench" | "chat" | "diff" | "approvals" | "arena" | "agents" | "settings";
+export type ConversationViewMode = "chat" | "trajectory";
 export type ActiveModal =
   | null
   | "project"
@@ -188,6 +190,9 @@ export interface OllieState {
   draftThread: DraftThread | null;
   composerFocusSeq: number;
   activeTab: ActiveTab;
+  conversationView: ConversationViewMode;
+  liveTrajectoryByTurn: Record<string, TrajectoryStep[]>;
+  trajectoryVersionByThread: Record<string, number>;
   workbenchTool: WorkbenchTool;
   workbenchTarget?: Scope & WorkbenchTarget;
   workbenchLaunch: number;
@@ -299,6 +304,9 @@ let state: OllieState = {
   draftThread: null,
   composerFocusSeq: 0,
   activeTab: "chat",
+  conversationView: "chat",
+  liveTrajectoryByTurn: {},
+  trajectoryVersionByThread: {},
   workbenchTool: "files",
   workbenchLaunch: 0,
   settingsSection: "general",
@@ -473,15 +481,84 @@ export function useThreadTurns(threadId: string | null): TurnRecord[] {
 // Coalesce text, reasoning and tool previews in a single frame.
 // ============================================================================
 
+type PendingTrajectoryOp =
+  | { kind: "reasoning"; delta: string }
+  | { kind: "text"; delta: string }
+  | { kind: "tool"; callId: string }
+  | { kind: "step"; step: TrajectoryStep };
+
 interface PendingDelta {
   threadId: string;
   text: string;
   reasoning: string;
   tools: Map<string, ToolCallRecord>;
+  ops: PendingTrajectoryOp[];
 }
 
 const pendingDeltas = new Map<string, PendingDelta>();
 let deltaRafId: number | null = null;
+
+function applyLiveTrajectoryOps(
+  turnId: string,
+  prevSteps: TrajectoryStep[],
+  ops: PendingTrajectoryOp[]
+): TrajectoryStep[] {
+  if (ops.length === 0) return prevSteps;
+  const steps = prevSteps.slice();
+  const seenTools = new Set<string>();
+  for (const s of steps) {
+    if (s.kind === "tool") seenTools.add(s.callId);
+  }
+  const closeLastAssistant = (ts: string) => {
+    const last = steps[steps.length - 1];
+    if (last && last.kind === "assistant" && !last.completedAt) {
+      steps[steps.length - 1] = { ...last, completedAt: ts };
+    }
+  };
+  for (const op of ops) {
+    const nowIso = new Date().toISOString();
+    if (op.kind === "reasoning" || op.kind === "text") {
+      if (!op.delta) continue;
+      const last = steps[steps.length - 1];
+      if (last && last.kind === "assistant" && last.phase === op.kind && !last.completedAt) {
+        steps[steps.length - 1] = { ...last, text: last.text + op.delta };
+      } else {
+        closeLastAssistant(nowIso);
+        steps.push({
+          kind: "assistant",
+          id: `${turnId}:live:${op.kind}:${steps.length + 1}`,
+          phase: op.kind,
+          text: op.delta,
+          startedAt: nowIso,
+          completedAt: null,
+        });
+      }
+    } else if (op.kind === "tool") {
+      closeLastAssistant(nowIso);
+      if (!seenTools.has(op.callId)) {
+        seenTools.add(op.callId);
+        steps.push({ kind: "tool", callId: op.callId });
+      }
+    } else if (op.kind === "step") {
+      closeLastAssistant(nowIso);
+      const step = op.step;
+      if (step.kind === "tool") {
+        if (!seenTools.has(step.callId)) {
+          seenTools.add(step.callId);
+          steps.push(step);
+        }
+      } else {
+        const existingIdx = steps.findIndex((s) => s.kind !== "tool" && s.id === step.id);
+        if (existingIdx >= 0) {
+          steps[existingIdx] = step;
+        } else {
+          steps.push(step);
+        }
+      }
+    }
+  }
+  return steps;
+}
 
 function flushPendingDeltas() {
   deltaRafId = null;
@@ -491,6 +568,7 @@ function flushPendingDeltas() {
   pendingDeltas.clear();
 
   let nextTurnsByThread: Record<string, TurnRecord[]> | null = null;
+  let nextLiveTrajectory: Record<string, TrajectoryStep[]> | null = null;
   const touchedThreads = new Set<string>();
 
   for (const [turnId, delta] of batch.entries()) {
@@ -529,11 +607,22 @@ function flushPendingDeltas() {
       nextTurnsByThread = { ...state.turnsByThread };
     }
     nextTurnsByThread[delta.threadId] = nextArr;
+    if (delta.ops.length > 0) {
+      if (!nextLiveTrajectory) {
+        nextLiveTrajectory = { ...state.liveTrajectoryByTurn };
+      }
+      const prevSteps = nextLiveTrajectory[turnId] ?? [];
+      nextLiveTrajectory[turnId] = applyLiveTrajectoryOps(turnId, prevSteps, delta.ops);
+    }
     touchedThreads.add(delta.threadId);
   }
 
   if (!nextTurnsByThread) return;
-  state = trimTurnCache({ ...state, turnsByThread: nextTurnsByThread });
+  state = trimTurnCache({
+    ...state,
+    turnsByThread: nextTurnsByThread,
+    liveTrajectoryByTurn: nextLiveTrajectory ?? state.liveTrajectoryByTurn,
+  });
   notifyTurnDeltas(touchedThreads);
 }
 
@@ -542,17 +631,30 @@ function enqueueTurnDelta(
   turnId: string,
   textDelta?: string | null,
   reasoningDelta?: string | null,
-  tool?: ToolCallRecord
+  tool?: ToolCallRecord,
+  step?: TrajectoryStep
 ) {
-  if (!textDelta && !reasoningDelta && !tool) return;
+  if (!textDelta && !reasoningDelta && !tool && !step) return;
   let entry = pendingDeltas.get(turnId);
   if (!entry) {
-    entry = { threadId, text: "", reasoning: "", tools: new Map() };
+    entry = { threadId, text: "", reasoning: "", tools: new Map(), ops: [] };
     pendingDeltas.set(turnId, entry);
   }
-  if (textDelta) entry.text += textDelta;
-  if (reasoningDelta) entry.reasoning += reasoningDelta;
-  if (tool) entry.tools.set(tool.callId, tool);
+  if (reasoningDelta) {
+    entry.reasoning += reasoningDelta;
+    entry.ops.push({ kind: "reasoning", delta: reasoningDelta });
+  }
+  if (textDelta) {
+    entry.text += textDelta;
+    entry.ops.push({ kind: "text", delta: textDelta });
+  }
+  if (tool) {
+    entry.tools.set(tool.callId, tool);
+    entry.ops.push({ kind: "tool", callId: tool.callId });
+  }
+  if (step) {
+    entry.ops.push({ kind: "step", step });
+  }
   // WebKit may suspend animation frames while hidden. Bound pending UI work
   // even if the CLI keeps streaming until the user restores the window.
   if (typeof window === "undefined" || typeof document === "undefined") {
@@ -918,6 +1020,16 @@ export function handleEngineEvent(event: EngineEvent) {
               ? updated.slice(-3 * PAGE_SIZE)
               : updated,
           },
+          liveTrajectoryByTurn: {
+            ...prev.liveTrajectoryByTurn,
+            [event.turn.turnId]: [],
+          },
+          trajectoryVersionByThread: truncated
+            ? {
+                ...prev.trajectoryVersionByThread,
+                [threadId]: (prev.trajectoryVersionByThread[threadId] ?? 0) + 1,
+              }
+            : prev.trajectoryVersionByThread,
         };
       });
       break;
@@ -956,6 +1068,10 @@ export function handleEngineEvent(event: EngineEvent) {
 
     case "tool_call_updated":
       enqueueTurnDelta(event.threadId, event.turnId, null, null, event.toolCall);
+      break;
+
+    case "trajectory_step_added":
+      enqueueTurnDelta(event.threadId, event.turnId, null, null, undefined, event.step);
       break;
 
     case "ollie_pause_changed":
@@ -1001,11 +1117,17 @@ export function handleEngineEvent(event: EngineEvent) {
           (t) => t.turnId,
           false
         );
+        const { [event.turn.turnId]: _droppedLive, ...restLive } = prev.liveTrajectoryByTurn;
         return {
           ...prev,
           turnsByThread: {
             ...prev.turnsByThread,
             [event.turn.threadId]: updated,
+          },
+          liveTrajectoryByTurn: restLive,
+          trajectoryVersionByThread: {
+            ...prev.trajectoryVersionByThread,
+            [event.turn.threadId]: (prev.trajectoryVersionByThread[event.turn.threadId] ?? 0) + 1,
           },
         };
       });
@@ -1851,6 +1973,9 @@ export const storeActions = {
       activeThreadId: null,
       draftThread: draft,
       activeTab: "chat",
+  conversationView: "chat",
+  liveTrajectoryByTurn: {},
+  trajectoryVersionByThread: {},
       diffDrawerOpen: false,
       diffSelectedFile: null,
       scrollToTurnSeq: null,
@@ -2016,6 +2141,23 @@ export const storeActions = {
         diffTurnSeq: diffTurnSeq !== undefined ? diffTurnSeq : prev.diffTurnSeq,
       };
     });
+  },
+
+  setConversationView(view: ConversationViewMode, turnSeq?: number | null) {
+    setState((prev) => ({
+      ...prev,
+      activeTab: "chat",
+      conversationView: view,
+      scrollToTurnSeq: turnSeq !== undefined ? turnSeq : prev.scrollToTurnSeq,
+    }));
+  },
+
+  toggleConversationView() {
+    setState((prev) => ({
+      ...prev,
+      activeTab: "chat",
+      conversationView: prev.conversationView === "trajectory" ? "chat" : "trajectory",
+    }));
   },
 
   openSettings(section: SettingsSection = "general", agentSettingsTab?: "context") {

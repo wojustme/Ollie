@@ -58,6 +58,7 @@ pub fn computer_config_from_settings(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    cfg.restore_previous_focus = settings.restore_previous_focus;
     cfg
 }
 
@@ -209,7 +210,13 @@ struct LeaseHolder {
     turn_id: String,
     target_app: Option<String>,
     target_window_title: Option<String>,
+    latest_screenshot_path: Option<String>,
     in_flight_calls: usize,
+    /// Foreground PID captured before the first non-silent Native interaction in this turn.
+    origin_pid: Option<u32>,
+    /// Target PIDs focused/controlled during this turn, used to avoid yanking focus back if the
+    /// user manually switched to an unrelated third application mid-turn.
+    controlled_pids: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +274,7 @@ impl CoordinatorInner {
                 target_window_title: holder.target_window_title.clone(),
                 queued_count: state.queue.len(),
                 emergency_stop_shortcut: shortcut,
+                latest_screenshot_path: holder.latest_screenshot_path.clone(),
             },
             None => ComputerControlStatus {
                 active: false,
@@ -275,6 +283,7 @@ impl CoordinatorInner {
                 target_window_title: None,
                 queued_count: state.queue.len(),
                 emergency_stop_shortcut: shortcut,
+                latest_screenshot_path: None,
             },
         }
     }
@@ -356,6 +365,57 @@ impl CoordinatorInner {
         Ok(state)
     }
 
+    fn maybe_restore_focus_for_holder(&self, holder: Option<LeaseHolder>) {
+        let Some(holder) = holder else {
+            return;
+        };
+        if !self.manager.config().restore_previous_focus {
+            return;
+        }
+        let Some(origin_pid) = holder.origin_pid else {
+            return;
+        };
+        let controlled_pids = holder.controlled_pids;
+        let manager = Arc::clone(&self.manager);
+        let _ = std::thread::Builder::new()
+            .name("ollie-restore-focus".to_string())
+            .spawn(move || {
+                let current_pid = manager.backend().frontmost_pid();
+                if current_pid == Some(origin_pid) {
+                    return;
+                }
+                let still_on_controlled_app = controlled_pids.is_empty()
+                    || current_pid.is_some_and(|p| controlled_pids.contains(&p));
+                if still_on_controlled_app {
+                    let _ = manager.backend().activate_pid(origin_pid);
+                }
+            });
+    }
+
+    fn record_holder_focus_preempted(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        prev_pid: u32,
+        target_pid: Option<u32>,
+    ) {
+        let mut state = self.lease_state.lock();
+        if let Some(holder) = state
+            .holder
+            .as_mut()
+            .filter(|h| h.thread_id == thread_id && h.turn_id == turn_id)
+        {
+            if holder.origin_pid.is_none() {
+                holder.origin_pid = Some(prev_pid);
+            }
+            if let Some(tpid) = target_pid {
+                if Some(tpid) != holder.origin_pid && !holder.controlled_pids.contains(&tpid) {
+                    holder.controlled_pids.push(tpid);
+                }
+            }
+        }
+    }
+
     fn release_paused_thread(&self, thread_id: &str) {
         self.cua.reset(thread_id);
         let (released_holder, has_waiter) = {
@@ -368,20 +428,21 @@ impl CoordinatorInner {
                 .as_ref()
                 .is_some_and(|h| h.thread_id == thread_id && h.in_flight_calls == 0)
             {
-                state.holder = None;
-                true
+                state.holder.take()
             } else {
-                false
+                None
             };
             let queued = state.queue.iter().any(|w| w.thread_id == thread_id);
             (released, queued)
         };
-        if released_holder {
+        let was_released = released_holder.is_some();
+        if was_released {
             if let Err(err) = self.manager.emergency_release_all() {
                 warn!(error = %err, "failed to release desktop inputs when pausing thread");
             }
+            self.maybe_restore_focus_for_holder(released_holder);
         }
-        if released_holder || has_waiter {
+        if was_released || has_waiter {
             self.lease_notify.notify_waiters();
             self.publish_control_status(false);
         }
@@ -438,10 +499,9 @@ impl CoordinatorInner {
                 .as_ref()
                 .is_some_and(|h| h.thread_id == thread_id && h.turn_id == turn_id)
             {
-                state.holder = None;
-                true
+                state.holder.take()
             } else {
-                false
+                None
             };
             let before_len = state.queue.len();
             state
@@ -451,12 +511,16 @@ impl CoordinatorInner {
             (released, removed)
         };
 
-        if released_holder && was_cancelled {
+        let was_released = released_holder.is_some();
+        if was_released && was_cancelled {
             if let Err(err) = self.manager.emergency_release_all() {
                 warn!(error = %err, "failed to release desktop inputs after turn cancellation");
             }
         }
-        if released_holder || removed_waiter {
+        if was_released {
+            self.maybe_restore_focus_for_holder(released_holder);
+        }
+        if was_released || removed_waiter {
             self.lease_notify.notify_waiters();
             self.publish_control_status(false);
         }
@@ -483,18 +547,19 @@ impl CoordinatorInner {
                 .as_ref()
                 .is_some_and(|h| h.thread_id == thread_id)
             {
-                state.holder = None;
-                true
+                state.holder.take()
             } else {
-                false
+                None
             }
         };
-        if released_holder {
+        let was_released = released_holder.is_some();
+        if was_released {
             if let Err(err) = self.manager.emergency_release_all() {
                 warn!(error = %err, "failed to release desktop inputs on thread cancel");
             }
+            self.maybe_restore_focus_for_holder(released_holder);
         }
-        if cancelled_any || released_holder {
+        if cancelled_any || was_released {
             self.lease_notify.notify_waiters();
             self.publish_control_status(false);
         }
@@ -534,8 +599,34 @@ impl CoordinatorInner {
         }
     }
 
+    fn update_holder_screenshot(&self, thread_id: &str, turn_id: Option<&str>, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let changed = {
+            let mut state = self.lease_state.lock();
+            if let Some(holder) = state.holder.as_mut().filter(|h| {
+                h.thread_id == thread_id && turn_id.is_none_or(|tid| h.turn_id == tid)
+            }) {
+                let next = Some(trimmed.to_string());
+                if holder.latest_screenshot_path != next {
+                    holder.latest_screenshot_path = next;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.publish_control_status(false);
+        }
+    }
+
     fn finish_in_flight_call(&self, thread_id: &str, turn_id: &str) {
-        let (notify, released_due_to_pause) = {
+        let (notify, released_holder) = {
             let mut state = self.lease_state.lock();
             if let Some(holder) = state
                 .holder
@@ -549,15 +640,15 @@ impl CoordinatorInner {
                         Some(ThreadComputerScope::Paused)
                     )
                 {
-                    state.holder = None;
-                    (true, true)
+                    (true, state.holder.take())
                 } else {
-                    (true, false)
+                    (true, None)
                 }
             } else {
-                (false, false)
+                (false, None)
             }
         };
+        let released_due_to_pause = released_holder.is_some();
         if released_due_to_pause {
             if let Err(err) = self.manager.emergency_release_all() {
                 warn!(
@@ -565,6 +656,7 @@ impl CoordinatorInner {
                     "failed to release desktop inputs after deferred pause release"
                 );
             }
+            self.maybe_restore_focus_for_holder(released_holder);
         }
         if notify {
             self.lease_notify.notify_waiters();
@@ -587,16 +679,19 @@ impl CoordinatorInner {
             }
         };
 
-        {
+        let released_holder = {
             let mut state = self.lease_state.lock();
-            if let Some(holder) = state.holder.take() {
-                push_unique(holder.thread_id);
+            let holder = state.holder.take();
+            if let Some(ref h) = holder {
+                push_unique(h.thread_id.clone());
             }
             while let Some(waiter) = state.queue.pop_front() {
                 waiter.cancel_flag.cancel();
                 push_unique(waiter.thread_id);
             }
-        }
+            holder
+        };
+        self.maybe_restore_focus_for_holder(released_holder);
 
         {
             let turns = self.active_turns.lock();
@@ -646,6 +741,16 @@ impl ComputerLeaseGuard for ActiveCallLeaseGuard {
     fn update_target(&self, app_name: Option<&str>, window_title: Option<&str>) {
         self.inner
             .update_holder_target(&self.thread_id, &self.turn_id, app_name, window_title);
+    }
+
+    fn update_screenshot(&self, path: &str) {
+        self.inner
+            .update_holder_screenshot(&self.thread_id, Some(&self.turn_id), path);
+    }
+
+    fn record_focus_preempted(&self, prev_pid: u32, target_pid: Option<u32>) {
+        self.inner
+            .record_holder_focus_preempted(&self.thread_id, &self.turn_id, prev_pid, target_pid);
     }
 }
 
@@ -787,7 +892,10 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                     turn_id: turn.turn_id.clone(),
                     target_app: None,
                     target_window_title: None,
+                    latest_screenshot_path: None,
                     in_flight_calls: 1,
+                    origin_pid: None,
+                    controlled_pids: Vec::new(),
                 });
                 Some(true)
             } else {
@@ -864,7 +972,10 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                                 turn_id: turn.turn_id.clone(),
                                 target_app: None,
                                 target_window_title: None,
+                                latest_screenshot_path: None,
                                 in_flight_calls: 1,
+                                origin_pid: None,
+                                controlled_pids: Vec::new(),
                             });
                             Some(true)
                         } else {
@@ -890,7 +1001,10 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                                 turn_id: turn.turn_id.clone(),
                                 target_app: None,
                                 target_window_title: None,
+                                latest_screenshot_path: None,
                                 in_flight_calls: 1,
+                                origin_pid: None,
+                                controlled_pids: Vec::new(),
                             });
                             Some(true)
                         } else {
@@ -936,6 +1050,10 @@ impl ComputerLeaseProvider for CoordinatorLeaseProvider {
                 _ = &mut notified => {}
             }
         }
+    }
+
+    fn report_screenshot(&self, session_id: &str, path: &str) {
+        self.inner.update_holder_screenshot(session_id, None, path);
     }
 }
 
@@ -2275,5 +2393,135 @@ mod tests {
         assert_eq!(ripples[0].2, "right");
         assert_eq!(ripples[0].3, 2);
         assert_eq!(ripples[1], (440, 320, "left".to_string(), 1));
+    }
+
+    #[tokio::test]
+    async fn turn_end_restore_previous_focus_skips_silent_ax_and_restores_on_turn_drop() {
+        let (tmp, paths, backend, _bridge, coord) = make_mock_coordinator();
+        // Enable restore_previous_focus in Native mode
+        let settings = ComputerUseSettings {
+            enabled: true,
+            driver: ollie_core::ComputerDriver::Native,
+            restore_previous_focus: true,
+            ..Default::default()
+        };
+        coord.sync_settings(&paths, &settings);
+
+        // Two apps: user's original app (Editor, pid 200, focused) and target app (Feishu, pid 300)
+        {
+            let mut st = backend.state.lock();
+            st.windows = vec![
+                WindowInfo {
+                    window_id: 20,
+                    app_name: "Editor".to_string(),
+                    process_name: "Editor".to_string(),
+                    pid: 200,
+                    title: "Code".to_string(),
+                    display_id: Some(1),
+                    x: 0,
+                    y: 0,
+                    width: 1440,
+                    height: 900,
+                    is_focused: true,
+                    is_minimized: false,
+                    blocked_reason: None,
+                },
+                WindowInfo {
+                    window_id: 30,
+                    app_name: "飞书".to_string(),
+                    process_name: "com.electron.lark".to_string(),
+                    pid: 300,
+                    title: "飞书".to_string(),
+                    display_id: Some(1),
+                    x: 0,
+                    y: 0,
+                    width: 1440,
+                    height: 900,
+                    is_focused: false,
+                    is_minimized: false,
+                    blocked_reason: None,
+                },
+            ];
+            st.ax_click_succeeds = true;
+        }
+        backend.set_ax_tree(
+            30,
+            vec![ollie_computer::AccessibilityNode {
+                role: "button".to_string(),
+                title: "搜索".to_string(),
+                value: None,
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                x: 100,
+                y: 100,
+                width: 80,
+                height: 30,
+                depth: 1,
+                ax_path: vec![0, 0],
+            }],
+        );
+
+        let cwd = tmp.path().join("ws_restore");
+        std::fs::create_dir_all(&cwd).unwrap();
+        coord.set_thread_scope("thr_ax", ThreadComputerScope::FullDesktop);
+        coord.set_thread_scope("thr_fg", ThreadComputerScope::FullDesktop);
+        let mut reg = ToolRegistry::new();
+        reg.register_suite(Box::new(coord.make_suite_for_cwd(Some(cwd.clone()))));
+
+        // 1. Silent AX click alone never preempts focus and does NOT call activate_pid on drop
+        {
+            let _guard = coord.register_active_turn(
+                "thr_ax",
+                "turn_ax",
+                &cwd,
+                CancellationToken::new(),
+            );
+            let snap = reg
+                .call_tool("computer_snapshot", json!({ "window_id": 30 }), AgentExecutionMode::Auto)
+                .await
+                .unwrap();
+            assert!(!snap.is_error);
+            let click = reg
+                .call_tool("computer_click", json!({ "ref": "u1" }), AgentExecutionMode::Auto)
+                .await
+                .unwrap();
+            assert!(!click.is_error);
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            backend.state.lock().activated_pids.is_empty(),
+            "silent AX must not trigger activate_pid"
+        );
+
+        // 2. Foreground focus_window keeps Feishu focused during the turn and restores pid 200 on drop
+        {
+            let _guard = coord.register_active_turn(
+                "thr_fg",
+                "turn_fg",
+                &cwd,
+                CancellationToken::new(),
+            );
+            let focus = reg
+                .call_tool(
+                    "computer_focus_window",
+                    json!({ "window_id": 30 }),
+                    AgentExecutionMode::Auto,
+                )
+                .await
+                .unwrap();
+            assert!(!focus.is_error);
+            // Mid-turn: focus must stay on Feishu (NOT bounced back to Editor!)
+            assert_eq!(backend.frontmost_pid(), Some(300));
+            assert!(backend.state.lock().activated_pids.is_empty());
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !backend.state.lock().activated_pids.contains(&200) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected turn-end focus restoration back to origin pid 200");
+        assert_eq!(backend.frontmost_pid(), Some(200));
     }
 }

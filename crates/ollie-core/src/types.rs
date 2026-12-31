@@ -339,6 +339,8 @@ pub enum ToolCallStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_call_id: Option<String>,
     pub call_id: String,
     pub name: String,
     pub kind: ToolCallKind,
@@ -854,6 +856,8 @@ pub struct ComputerUseSettings {
     pub custom_blocked_apps: Vec<String>,
     #[serde(default = "default_computer_emergency_shortcut")]
     pub emergency_stop_shortcut: String,
+    #[serde(default)]
+    pub restore_previous_focus: bool,
 }
 
 impl Default for ComputerUseSettings {
@@ -865,6 +869,7 @@ impl Default for ComputerUseSettings {
             allow_terminal_apps: false,
             custom_blocked_apps: Vec::new(),
             emergency_stop_shortcut: default_computer_emergency_shortcut(),
+            restore_previous_focus: false,
         }
     }
 }
@@ -966,6 +971,8 @@ pub struct ComputerControlStatus {
     pub target_window_title: Option<String>,
     pub queued_count: usize,
     pub emergency_stop_shortcut: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_screenshot_path: Option<String>,
 }
 
 /// Built-in Browser-Use MCP settings stored inside [`AppSettings`].
@@ -1386,6 +1393,12 @@ pub enum EngineEvent {
         tool_call: ToolCallRecord,
     },
     #[serde(rename_all = "camelCase")]
+    TrajectoryStepAdded {
+        thread_id: String,
+        turn_id: String,
+        step: crate::TrajectoryStep,
+    },
+    #[serde(rename_all = "camelCase")]
     OlliePauseChanged {
         thread_id: String,
         turn_id: String,
@@ -1785,6 +1798,7 @@ fn computer_use_settings_defaults_and_camel_case_roundtrip() {
         allow_terminal_apps: true,
         custom_blocked_apps: vec!["1Password".into(), "com.apple.keychainaccess".into()],
         emergency_stop_shortcut: "CommandOrControl+Alt+Escape".into(),
+        restore_previous_focus: true,
     };
     let json = serde_json::to_value(&custom).unwrap();
     assert_eq!(
@@ -1796,6 +1810,7 @@ fn computer_use_settings_defaults_and_camel_case_roundtrip() {
             "allowTerminalApps": true,
             "customBlockedApps": ["1Password", "com.apple.keychainaccess"],
             "emergencyStopShortcut": "CommandOrControl+Alt+Escape",
+            "restorePreviousFocus": true,
         })
     );
     let roundtrip: ComputerUseSettings = serde_json::from_value(json).unwrap();
@@ -2020,6 +2035,7 @@ fn thread_computer_scope_control_status_and_events_ipc_contract() {
         target_window_title: Some("Design System".into()),
         queued_count: 2,
         emergency_stop_shortcut: "CommandOrControl+Shift+Escape".into(),
+        latest_screenshot_path: None,
     };
     let status_json = serde_json::to_value(&active_status).unwrap();
     assert_eq!(

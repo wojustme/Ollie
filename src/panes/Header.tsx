@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Activity,
   GitBranch,
   PanelsTopLeft,
   MessageSquare,
@@ -127,6 +128,7 @@ export const Header: React.FC = () => {
     return pid ? s.projects.find((p) => p.projectId === pid) ?? null : null;
   });
   const activeTab = useStoreSelector((s) => s.activeTab);
+  const conversationView = useStoreSelector((s) => s.conversationView);
   const settingsSection = useStoreSelector((s) => s.settingsSection);
   const sidebarCollapsed = useStoreSelector((s) => s.sidebarCollapsed);
   const diffDrawerOpen = useStoreSelector((s) => s.diffDrawerOpen);
@@ -357,6 +359,35 @@ export const Header: React.FC = () => {
       </div>
 
       <div className="header-right">
+        {isThreadView && thread && (
+          <div
+            className="header-view-switch"
+            role="tablist"
+            aria-label={t("trajectoryToggle")}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "chat" && conversationView === "chat"}
+              className={`header-view-switch-btn${activeTab === "chat" && conversationView === "chat" ? " is-active" : ""}`}
+              onClick={() => storeActions.setConversationView("chat")}
+            >
+              <MessageSquare size={12.5} />
+              <span>{t("tabChat")}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "chat" && conversationView === "trajectory"}
+              className={`header-view-switch-btn${activeTab === "chat" && conversationView === "trajectory" ? " is-active" : ""}`}
+              title={`${t("trajectoryToggle")} (${isMac ? "⌘⇧T" : "Ctrl+Shift+T"})`}
+              onClick={() => storeActions.setConversationView("trajectory")}
+            >
+              <Activity size={12.5} />
+              <span>{t("tabTrajectory")}</span>
+            </button>
+          </div>
+        )}
         {isThreadView && project && !project.ssh && (
           <button type="button"
             className={`btn btn-sm header-diff-btn${activeTab === "workbench" ? " is-active" : ""}`}

@@ -142,6 +142,7 @@ An absent or null `ssh.proxy` disables forwarding. `{ "port": null }` uses the b
 - `fork_thread(threadId: string, throughSeq?: number | null) -> ThreadRecord`
 - `list_turns(threadId: string) -> TurnRecord[]` (compatibility)
 - `list_turns_page(threadId: string, beforeSeq?: number | null, limit?: number) -> TurnRecord[]`
+- `get_thread_trajectory(threadId: string) -> ThreadTrajectoryResponse` (dedicated read-only WAL projection returning aggregated metrics and chronological `TrajectoryStep[]` per turn; regular `list_turns_page` skips `turns.trajectory_json` for zero Chat/Arena overhead, and legacy turns synthesize fallback steps automatically)
 - `thread_usage(threadId: string) -> ThreadUsage`
 - `list_pending_messages(threadId?: string) -> QueueEntry[]`
 - `mutate_message_queue(threadId: string, change: QueueMutation) -> void`
@@ -351,6 +352,6 @@ While a local turn holds an interactive desktop-control lease, the host lazily d
 
 `ssh_status_changed { identity, connected, agents }` updates every project sharing that verified login and host. A disconnected session requires explicit reconnection.
 
-`computer_control_changed { status: ComputerControlStatus }` reports live desktop-control lease ownership, target app/window, queued turns, and active emergency shortcut to both the main window and the floating `computer-hud` window. `thread_computer_scope_changed { threadId, scope: ThreadComputerScope }` notifies UI components whenever a thread's desktop target scope changes. In addition to `"ollie://event"`, the host emits targeted `"ollie://click-ripple"` (`{ button, clicks, seq }`) events exclusively to the `computer-ripple` overlay window.
+`computer_control_changed { status: ComputerControlStatus }` reports live desktop-control lease ownership, target app/window, latest persisted screenshot path (`latestScreenshotPath` for live PiP preview), queued turns, and active emergency shortcut to both the main window and the floating `computer-hud` window. `thread_computer_scope_changed { threadId, scope: ThreadComputerScope }` notifies UI components whenever a thread's desktop target scope changes. In addition to `"ollie://event"`, the host emits targeted `"ollie://click-ripple"` (`{ button, clicks, seq }`) events exclusively to the `computer-ripple` overlay window.
 
 The [TypeScript union](../src/ipc/types.ts) and [Rust enum](../crates/ollie-core/src/types.rs) describe the `type`-tagged messages. Match streaming updates on both `threadId` and `turnId`. Append `turn_delta` text and reasoning, merge `tool_call_updated` by tool ID, and replace the plan on `plan_updated`. Deliver `turn_metadata_updated { threadId, turnId, modelId, reasoningEffort, inferenceSpeed }` immediately once a runner resolves the turn's effective model, reasoning effort, or inference speed (including CLI defaults when thread settings are `null`); merge non-null fields onto the active turn. The `turn_finished` record supersedes buffered updates and includes any backfilled `modelId`, `reasoningEffort`, and `inferenceSpeed` persisted on completion. Deliver approval and question events immediately.

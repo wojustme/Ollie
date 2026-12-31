@@ -59,6 +59,14 @@ pub trait ComputerLeaseGuard: Send + Sync {
     /// Report the focused/targeted application and window title so host UI (e.g. HUD pill)
     /// can reflect which desktop app is currently being controlled.
     fn update_target(&self, _app_name: Option<&str>, _window_title: Option<&str>) {}
+
+    /// Report the latest persisted screenshot path captured during this interaction so
+    /// host UI can render a live Picture-in-Picture preview without stealing window focus.
+    fn update_screenshot(&self, _path: &str) {}
+
+    /// Record that a non-silent foreground interaction preempted `prev_pid` in favor of
+    /// `target_pid`, enabling turn-end focus restoration when `restore_previous_focus` is enabled.
+    fn record_focus_preempted(&self, _prev_pid: u32, _target_pid: Option<u32>) {}
 }
 
 /// Strategy trait decoupling [`ComputerToolSuite`] from `ollie-engine` orchestration.
@@ -79,6 +87,10 @@ pub trait ComputerLeaseProvider: Send + Sync {
         &self,
         tool_name: &str,
     ) -> Result<(ComputerToolContext, Box<dyn ComputerLeaseGuard>), String>;
+
+    /// Report a freshly persisted screenshot path for the given session (used by read-only
+    /// `computer_screenshot` calls as well as interactive post-captures to drive live PiP preview).
+    fn report_screenshot(&self, _session_id: &str, _path: &str) {}
 }
 
 struct NoopLeaseGuard;
@@ -499,18 +511,168 @@ fn serialize_json_output<T: serde::Serialize>(value: &T) -> ToolCallOutput {
     }
 }
 
-fn format_screenshot_summary(shot: &ScreenshotOutput) -> String {
-    format!(
-        "Captured {}x{} screenshot (target: {}, logical: {}x{} at ({}, {})) saved to \"{}\"",
-        shot.width,
-        shot.height,
-        shot.target_label,
-        shot.viewport.logical_width,
-        shot.viewport.logical_height,
-        shot.viewport.logical_x,
-        shot.viewport.logical_y,
-        shot.path.display(),
-    )
+fn native_error_output(err: ComputerError) -> ToolCallOutput {
+    match &err {
+        ComputerError::PermissionDenied { permission, detail } => ToolCallOutput::error(
+            json!({
+                "driver": "native",
+                "code": "permission_denied",
+                "retryable": false,
+                "safeToRetry": false,
+                "missingPermissions": [format!("{permission:?}").to_ascii_lowercase()],
+                "error": detail,
+                "hint": "Stop immediately and ask the user to grant the missing permissions in Ollie Settings > Computer Control. Do not run shell/AppleScript workarounds or retry."
+            })
+            .to_string(),
+        ),
+        ComputerError::WindowNotFound(detail) => ToolCallOutput::error(
+            json!({
+                "driver": "native",
+                "code": "window_not_found",
+                "retryable": true,
+                "safeToRetry": true,
+                "error": format!("Window not found: {detail}"),
+                "hint": "Call computer_windows to inspect currently available windows or computer_open_app to launch/restore the application."
+            })
+            .to_string(),
+        ),
+        ComputerError::TargetOccluded {
+            expected_app,
+            expected_window_id,
+            occluding_app,
+            occluding_window_id,
+        } => ToolCallOutput::error(
+            json!({
+                "driver": "native",
+                "code": "target_occluded",
+                "retryable": true,
+                "safeToRetry": true,
+                "expectedWindowId": expected_window_id,
+                "expectedApp": expected_app,
+                "occludingWindowId": occluding_window_id,
+                "occludingApp": occluding_app,
+                "error": err.to_string(),
+                "hint": "The target window was covered by another app and input was blocked to prevent misdirected typing/clicking. Call computer_focus_window on the target window or use a fresh computer_snapshot ref."
+            })
+            .to_string(),
+        ),
+        ComputerError::ScopeViolation { detail } => ToolCallOutput::error(
+            json!({
+                "driver": "native",
+                "code": "scope_violation",
+                "retryable": false,
+                "safeToRetry": false,
+                "error": detail
+            })
+            .to_string(),
+        ),
+        ComputerError::BlockedTarget { reason, detail, .. } => ToolCallOutput::error(
+            json!({
+                "driver": "native",
+                "code": "blocked_target",
+                "retryable": false,
+                "safeToRetry": false,
+                "reason": reason,
+                "error": detail
+            })
+            .to_string(),
+        ),
+        ComputerError::UserTakeover { distance, .. } => ToolCallOutput::error(
+            json!({
+                "driver": "native",
+                "code": "user_takeover",
+                "retryable": false,
+                "safeToRetry": false,
+                "distancePx": distance,
+                "error": err.to_string()
+            })
+            .to_string(),
+        ),
+        ComputerError::Cancelled(detail) => ToolCallOutput::error(
+            json!({
+                "driver": "native",
+                "code": "cancelled",
+                "retryable": false,
+                "safeToRetry": false,
+                "error": detail
+            })
+            .to_string(),
+        ),
+        _ => ToolCallOutput::error(
+            json!({
+                "driver": "native",
+                "code": "computer_error",
+                "error": err.to_string()
+            })
+            .to_string(),
+        ),
+    }
+}
+
+pub(in crate::suites::computer) fn maybe_record_focus_preempted(
+    lease_guard: &dyn ComputerLeaseGuard,
+    prev_pid: Option<u32>,
+    target_pid: Option<u32>,
+    used_ax_action: bool,
+    manager: &ComputerManager,
+) {
+    if used_ax_action {
+        return;
+    }
+    let Some(prev) = prev_pid else {
+        return;
+    };
+    let effective_target = target_pid.or_else(|| manager.backend().frontmost_pid());
+    if effective_target != Some(prev) {
+        lease_guard.record_focus_preempted(prev, effective_target);
+    }
+}
+
+fn is_sparse_snapshot(snap: &SnapshotOutput) -> bool {
+    let has_editable = snap.elements.iter().any(|e| {
+        matches!(
+            e.role.as_str(),
+            "textfield" | "textarea" | "combobox" | "secure_textfield"
+        )
+    });
+    snap.elements.len() <= 3 && !has_editable
+}
+
+fn format_screenshot_json(shot: &ScreenshotOutput) -> Value {
+    let path_str = shot.path.to_string_lossy().into_owned();
+    let mut shot_val = json!({
+        "width": shot.width,
+        "height": shot.height,
+        "targetLabel": shot.target_label,
+        "path": path_str,
+        "viewport": shot.viewport,
+    });
+    let mut payload = json!({
+        "driver": "native",
+        "screenshot": shot_val,
+    });
+    if let Some(wid) = shot.viewport.window_id {
+        payload["windowId"] = json!(wid);
+    }
+    if let Some(did) = shot.viewport.display_id {
+        payload["displayId"] = json!(did);
+    }
+    if let Some(diff) = &shot.diff {
+        payload["imageChanged"] = json!(diff.image_changed);
+        payload["changedRatio"] = json!(diff.changed_ratio);
+        if let Some(region) = diff.changed_region {
+            payload["changedRegion"] = json!(region);
+        }
+        if diff.unchanged_streak >= 2 {
+            payload["unchangedStreak"] = json!(diff.unchanged_streak);
+            payload["hint"] = json!(
+                "Window content is unchanged across consecutive screenshots. Stop polling screenshots; check focus or report the current state."
+            );
+        }
+        shot_val["diff"] = json!(diff);
+        payload["screenshot"] = shot_val;
+    }
+    payload
 }
 
 async fn sleep_cancellable(duration: Duration, cancel: Option<&CancelFlag>) -> Result<(), String> {
@@ -551,19 +713,35 @@ fn capture_post_screenshot(
             window_id: Some(wid),
             ..Default::default()
         };
+        let fallback_display_id = manager
+            .last_target_window(session_id)
+            .and_then(|w| w.display_id)
+            .or_else(|| manager.last_viewport(session_id).and_then(|v| v.display_id));
         match manager.screenshot(session_id, scope, win_opts) {
             Ok(shot) => return Ok(shot),
             Err(ComputerError::WindowNotFound(_) | ComputerError::CaptureFailed(_))
                 if matches!(scope, ComputerScope::FullDesktop) =>
             {
-                return manager.screenshot(session_id, scope, ScreenshotOptions::default());
+                let fallback_opts = ScreenshotOptions {
+                    display_id: fallback_display_id,
+                    ..Default::default()
+                };
+                return manager
+                    .screenshot(session_id, scope, fallback_opts)
+                    .or_else(|_| manager.screenshot(session_id, scope, ScreenshotOptions::default()));
             }
             Err(
                 ComputerError::WindowNotFound(_)
                 | ComputerError::CaptureFailed(_)
                 | ComputerError::ScopeViolation { .. },
             ) if matches!(scope, ComputerScope::LockedApp { .. }) => {
-                return manager.screenshot(session_id, scope, ScreenshotOptions::default());
+                let fallback_opts = ScreenshotOptions {
+                    display_id: fallback_display_id,
+                    ..Default::default()
+                };
+                return manager
+                    .screenshot(session_id, scope, fallback_opts)
+                    .or_else(|_| manager.screenshot(session_id, scope, ScreenshotOptions::default()));
             }
             Err(err) => return Err(err),
         }
@@ -613,13 +791,66 @@ async fn finalize_interactive_result<T: serde::Serialize>(
     target_window_id: Option<u32>,
     post: PostCaptureOptions,
 ) -> ToolCallOutput {
-    finalize_interactive_result_with_error(manager, ctx, payload, target_window_id, post, false)
-        .await
+    finalize_interactive_result_full(
+        manager,
+        ctx,
+        None,
+        payload,
+        target_window_id,
+        post,
+        false,
+    )
+    .await
 }
 
-async fn finalize_interactive_result_with_error<T: serde::Serialize>(
+pub(in crate::suites::computer) async fn finalize_interactive_result_with_provider<
+    T: serde::Serialize,
+>(
     manager: &Arc<ComputerManager>,
     ctx: &ComputerToolContext,
+    provider: Option<&dyn ComputerLeaseProvider>,
+    payload: &T,
+    target_window_id: Option<u32>,
+    post: PostCaptureOptions,
+) -> ToolCallOutput {
+    finalize_interactive_result_full(
+        manager,
+        ctx,
+        provider,
+        payload,
+        target_window_id,
+        post,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_interactive_result_full<T: serde::Serialize>(
+    manager: &Arc<ComputerManager>,
+    ctx: &ComputerToolContext,
+    provider: Option<&dyn ComputerLeaseProvider>,
+    payload: &T,
+    target_window_id: Option<u32>,
+    post: PostCaptureOptions,
+    force_is_error: bool,
+) -> ToolCallOutput {
+    finalize_interactive_result_inner(
+        manager,
+        ctx,
+        provider,
+        payload,
+        target_window_id,
+        post,
+        force_is_error,
+    )
+    .await
+}
+
+async fn finalize_interactive_result_inner<T: serde::Serialize>(
+    manager: &Arc<ComputerManager>,
+    ctx: &ComputerToolContext,
+    provider: Option<&dyn ComputerLeaseProvider>,
     payload: &T,
     target_window_id: Option<u32>,
     post: PostCaptureOptions,
@@ -714,13 +945,19 @@ async fn finalize_interactive_result_with_error<T: serde::Serialize>(
     };
 
     if let Some(snap) = snap_opt {
+        let sparse = is_sparse_snapshot(&snap);
         if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "axQuality".to_string(),
+                json!(if sparse { "sparse" } else { "rich" }),
+            );
             obj.insert(
                 "snapshot".to_string(),
                 json!({
                     "tree": snap.tree,
                     "window": snap.window,
                     "elementCount": snap.elements.len(),
+                    "axQuality": if sparse { "sparse" } else { "rich" },
                     "truncated": snap.truncated,
                     "elapsedMs": snap.elapsed_ms,
                 }),
@@ -733,17 +970,30 @@ async fn finalize_interactive_result_with_error<T: serde::Serialize>(
     }
 
     if let Some(shot) = shot_opt {
+        let path_str = shot.path.to_string_lossy().into_owned();
+        if let Some(p) = provider {
+            p.report_screenshot(&ctx.session_id, &path_str);
+        }
         if let Some(obj) = value.as_object_mut() {
-            obj.insert(
-                "screenshot".to_string(),
-                json!({
-                    "width": shot.width,
-                    "height": shot.height,
-                    "targetLabel": shot.target_label,
-                    "path": shot.path.to_string_lossy(),
-                    "viewport": shot.viewport,
-                }),
-            );
+            let mut shot_val = json!({
+                "width": shot.width,
+                "height": shot.height,
+                "targetLabel": shot.target_label,
+                "path": path_str,
+                "viewport": shot.viewport,
+            });
+            if let Some(diff) = &shot.diff {
+                obj.insert("imageChanged".to_string(), json!(diff.image_changed));
+                obj.insert("changedRatio".to_string(), json!(diff.changed_ratio));
+                if let Some(region) = diff.changed_region {
+                    obj.insert("changedRegion".to_string(), json!(region));
+                }
+                if diff.unchanged_streak >= 2 {
+                    obj.insert("unchangedStreak".to_string(), json!(diff.unchanged_streak));
+                }
+                shot_val["diff"] = json!(diff);
+            }
+            obj.insert("screenshot".to_string(), shot_val);
         }
         let rendered = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
         let mut out = ToolCallOutput::with_image(rendered, shot.base64, shot.mime_type);
@@ -752,6 +1002,38 @@ async fn finalize_interactive_result_with_error<T: serde::Serialize>(
     }
 
     format_json_with_error(&value, force_is_error)
+}
+
+pub(in crate::suites::computer) fn enrich_window_json(
+    win: &ollie_computer::WindowInfo,
+    displays: &[ollie_computer::DisplayInfo],
+) -> Value {
+    let mut val = json!(win);
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("isOnScreen".to_string(), json!(!win.is_minimized));
+        if let Some(display) = displays.iter().find(|d| Some(d.display_id) == win.display_id) {
+            obj.insert("isPrimaryDisplay".to_string(), json!(display.is_primary));
+            if !display.name.trim().is_empty() {
+                obj.insert("displayName".to_string(), json!(display.name));
+            }
+            obj.insert(
+                "displayBounds".to_string(),
+                json!({
+                    "x": display.x,
+                    "y": display.y,
+                    "width": display.width,
+                    "height": display.height,
+                }),
+            );
+            if !display.is_primary && (win.x < 0 || win.y < 0) {
+                obj.insert(
+                    "coordinateNote".to_string(),
+                    json!("Visible on a secondary display; negative x/y are valid multi-monitor coordinates, not off-screen."),
+                );
+            }
+        }
+    }
+    val
 }
 
 fn post_capture_schema_props() -> Value {
@@ -871,16 +1153,47 @@ impl McpTool for ComputerWindowsTool {
         let include_blocked = get_bool(&args, &["include_blocked", "includeBlocked"], false);
         let mgr = Arc::clone(&self.manager);
         let scope = ctx.scope.clone();
+        let app_filter_for_meta = app_filter.clone();
         match tokio::task::spawn_blocking(move || {
-            mgr.list_windows(&scope, app_filter.as_deref(), include_blocked)
+            let windows = mgr.list_windows(&scope, app_filter.as_deref(), include_blocked)?;
+            let displays = mgr.backend().list_displays().unwrap_or_default();
+            Ok::<_, ollie_computer::ComputerError>((windows, displays))
         })
         .await
         {
-            Ok(Ok(windows)) => ToolCallOutput::json(&json!({
-                "count": windows.len(),
-                "scope": ctx.scope,
-                "windows": windows,
-            })),
+            Ok(Ok((windows, displays))) => {
+                let title_match_only = app_filter_for_meta.as_deref().is_some_and(|filter| {
+                    let needle = filter.trim().to_ascii_lowercase();
+                    !windows.is_empty()
+                        && !windows.iter().any(|w| {
+                            w.app_name.to_ascii_lowercase().contains(&needle)
+                                || w.process_name.to_ascii_lowercase().contains(&needle)
+                                || (matches!(
+                                    needle.as_str(),
+                                    "飞书" | "feishu" | "lark" | "com.electron.lark"
+                                ) && (w.app_name.contains("飞书")
+                                    || w.app_name.to_ascii_lowercase().contains("lark")
+                                    || w.process_name.to_ascii_lowercase().contains("lark")))
+                        })
+                });
+                let enriched: Vec<Value> = windows
+                    .iter()
+                    .map(|w| enrich_window_json(w, &displays))
+                    .collect();
+                let mut payload = json!({
+                    "count": enriched.len(),
+                    "scope": ctx.scope,
+                    "windows": enriched,
+                });
+                if title_match_only {
+                    let filter = app_filter_for_meta.as_deref().unwrap_or("");
+                    payload["titleMatchOnly"] = json!(true);
+                    payload["hint"] = json!(format!(
+                        "No visible window matched application '{filter}' by app/process name (it may be hidden, minimized, or on another Space); showing title-only matches. Call computer_open_app({{\"app\":\"{filter}\"}}) to restore or launch it."
+                    ));
+                }
+                ToolCallOutput::json(&payload)
+            }
             Ok(Err(err)) => ToolCallOutput::error(err.to_string()),
             Err(err) => ToolCallOutput::error(format!("computer_windows task failed: {err}")),
         }
@@ -966,14 +1279,19 @@ impl McpTool for ComputerScreenshotTool {
             region,
             show_cursor,
         };
+        let session_id = ctx.session_id.clone();
         match tokio::task::spawn_blocking(move || mgr.screenshot(&ctx.session_id, &ctx.scope, opts))
             .await
         {
             Ok(Ok(shot)) => {
-                let summary = format_screenshot_summary(&shot);
-                ToolCallOutput::with_image(summary, shot.base64, shot.mime_type)
+                self.provider
+                    .report_screenshot(&session_id, &shot.path.to_string_lossy());
+                let payload = format_screenshot_json(&shot);
+                let rendered = serde_json::to_string_pretty(&payload)
+                    .unwrap_or_else(|_| payload.to_string());
+                ToolCallOutput::with_image(rendered, shot.base64, shot.mime_type)
             }
-            Ok(Err(err)) => ToolCallOutput::error(err.to_string()),
+            Ok(Err(err)) => native_error_output(err),
             Err(err) => ToolCallOutput::error(format!("computer_screenshot task failed: {err}")),
         }
     }
@@ -1051,7 +1369,7 @@ impl McpTool for ComputerSnapshotTool {
                         "minimum": MIN_SNAPSHOT_MAX_DEPTH,
                         "maximum": MAX_SNAPSHOT_MAX_DEPTH,
                         "default": DEFAULT_SNAPSHOT_MAX_DEPTH,
-                        "description": "Maximum tree traversal depth from the window root (1..=24, default 12)."
+                        "description": "Maximum tree traversal depth from the window root (1..=24, default 16 with automatic deepening to 24 for shallow trees)."
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -1109,18 +1427,62 @@ impl McpTool for ComputerSnapshotTool {
         }
 
         let mgr = Arc::clone(&self.manager);
-        match tokio::task::spawn_blocking(move || mgr.snapshot(&ctx.session_id, &ctx.scope, opts))
-            .await
+        let session_id = ctx.session_id.clone();
+        let scope = ctx.scope.clone();
+        match tokio::task::spawn_blocking(move || {
+            let snap = mgr.snapshot(&session_id, &scope, opts)?;
+            let displays = mgr.backend().list_displays().unwrap_or_default();
+            let sparse = is_sparse_snapshot(&snap);
+            let appshot = if sparse {
+                mgr.screenshot(
+                    &session_id,
+                    &scope,
+                    ScreenshotOptions {
+                        window_id: Some(snap.window.window_id),
+                        ..Default::default()
+                    },
+                )
+                .ok()
+            } else {
+                None
+            };
+            Ok::<_, ComputerError>((snap, displays, sparse, appshot))
+        })
+        .await
         {
-            Ok(Ok(snap)) => ToolCallOutput::json(&json!({
-                "tree": snap.tree,
-                "window": snap.window,
-                "elementCount": snap.elements.len(),
-                "truncated": snap.truncated,
-                "elapsedMs": snap.elapsed_ms,
-                "hint": "Use element refs such as \"u1\" or \"[u1]\" from the tree above as the 'ref' parameter in computer_click, computer_type, computer_scroll, or computer_batch."
-            })),
-            Ok(Err(err)) => ToolCallOutput::error(err.to_string()),
+            Ok(Ok((snap, displays, sparse, appshot))) => {
+                let win_json = enrich_window_json(&snap.window, &displays);
+                let mut payload = json!({
+                    "driver": "native",
+                    "tree": snap.tree,
+                    "window": win_json,
+                    "elementCount": snap.elements.len(),
+                    "axQuality": if sparse { "sparse" } else { "rich" },
+                    "truncated": snap.truncated,
+                    "elapsedMs": snap.elapsed_ms,
+                    "hint": "Use element refs such as \"u1\" or \"[u1]\" from the tree above as the 'ref' parameter in computer_click, computer_type, computer_scroll, or computer_batch."
+                });
+                if let Some(shot) = appshot {
+                    let path_str = shot.path.to_string_lossy().into_owned();
+                    self.provider.report_screenshot(&ctx.session_id, &path_str);
+                    payload["appshot"] = json!(true);
+                    payload["screenshot"] = json!({
+                        "width": shot.width,
+                        "height": shot.height,
+                        "targetLabel": shot.target_label,
+                        "path": path_str,
+                        "viewport": shot.viewport,
+                    });
+                    payload["hint"] = json!(
+                        "Sparse accessibility tree detected; bundled a window screenshot (Appshot) so you can target controls by screenshot coordinates."
+                    );
+                    let rendered = serde_json::to_string_pretty(&payload)
+                        .unwrap_or_else(|_| payload.to_string());
+                    return ToolCallOutput::with_image(rendered, shot.base64, shot.mime_type);
+                }
+                ToolCallOutput::json(&payload)
+            }
+            Ok(Err(err)) => native_error_output(err),
             Err(err) => ToolCallOutput::error(format!("computer_snapshot task failed: {err}")),
         }
     }
@@ -1187,6 +1549,7 @@ impl McpTool for ComputerFocusWindowTool {
             Err(err) => return ToolCallOutput::error(err),
         };
 
+        let prev_pid = self.manager.backend().frontmost_pid();
         let mgr = Arc::clone(&self.manager);
         let session_id = ctx.session_id.clone();
         let scope = ctx.scope.clone();
@@ -1196,15 +1559,42 @@ impl McpTool for ComputerFocusWindowTool {
         .await
         {
             Ok(Ok(win)) => win,
-            Ok(Err(err)) => return ToolCallOutput::error(err.to_string()),
+            Ok(Err(err)) => return native_error_output(err),
             Err(err) => {
                 return ToolCallOutput::error(format!("computer_focus_window task failed: {err}"));
             }
         };
 
+        maybe_record_focus_preempted(
+            &*lease_guard,
+            prev_pid,
+            Some(focused.pid),
+            false,
+            &self.manager,
+        );
         lease_guard.update_target(Some(&focused.app_name), Some(&focused.title));
-        finalize_interactive_result(&self.manager, &ctx, &focused, Some(focused.window_id), post)
-            .await
+        let mut payload = serde_json::to_value(&focused).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("driver".to_string(), json!("native"));
+            obj.insert("verified".to_string(), json!(focused.is_focused));
+            if !focused.is_focused {
+                obj.insert(
+                    "focusWarning".to_string(),
+                    json!(
+                        "macOS did not confirm foreground focus for this window within the timeout; another window may still hold focus. Retry computer_focus_window or verify with computer_windows."
+                    ),
+                );
+            }
+        }
+        finalize_interactive_result_with_provider(
+            &self.manager,
+            &ctx,
+            Some(&*self.provider),
+            &payload,
+            Some(focused.window_id),
+            post,
+        )
+        .await
     }
 }
 
@@ -1307,6 +1697,7 @@ impl McpTool for ComputerClickTool {
             Err(err) => return ToolCallOutput::error(err),
         };
 
+        let prev_pid = self.manager.backend().frontmost_pid();
         let mgr = Arc::clone(&self.manager);
         let session_id = ctx.session_id.clone();
         let scope = ctx.scope.clone();
@@ -1323,17 +1714,25 @@ impl McpTool for ComputerClickTool {
             .await
         {
             Ok(Ok(r)) => r,
-            Ok(Err(err)) => return ToolCallOutput::error(err.to_string()),
+            Ok(Err(err)) => return native_error_output(err),
             Err(err) => return ToolCallOutput::error(format!("computer_click task failed: {err}")),
         };
 
+        maybe_record_focus_preempted(
+            &*lease_guard,
+            prev_pid,
+            result.target_pid,
+            result.used_ax_action,
+            &self.manager,
+        );
         lease_guard.update_target(
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
         );
-        finalize_interactive_result(
+        finalize_interactive_result_with_provider(
             &self.manager,
             &ctx,
+            Some(&*self.provider),
             &result,
             result.target_window_id,
             post,
@@ -1441,6 +1840,7 @@ impl McpTool for ComputerMoveDragTool {
             Err(err) => return ToolCallOutput::error(err),
         };
 
+        let prev_pid = self.manager.backend().frontmost_pid();
         let mgr = Arc::clone(&self.manager);
         let session_id = ctx.session_id.clone();
         let scope = ctx.scope.clone();
@@ -1461,19 +1861,27 @@ impl McpTool for ComputerMoveDragTool {
         .await
         {
             Ok(Ok(r)) => r,
-            Ok(Err(err)) => return ToolCallOutput::error(err.to_string()),
+            Ok(Err(err)) => return native_error_output(err),
             Err(err) => {
                 return ToolCallOutput::error(format!("computer_move_drag task failed: {err}"));
             }
         };
 
+        maybe_record_focus_preempted(
+            &*lease_guard,
+            prev_pid,
+            result.target_pid,
+            false,
+            &self.manager,
+        );
         lease_guard.update_target(
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
         );
-        finalize_interactive_result(
+        finalize_interactive_result_with_provider(
             &self.manager,
             &ctx,
+            Some(&*self.provider),
             &result,
             result.target_window_id,
             post,
@@ -1562,6 +1970,7 @@ impl McpTool for ComputerScrollTool {
             Err(err) => return ToolCallOutput::error(err),
         };
 
+        let prev_pid = self.manager.backend().frontmost_pid();
         let mgr = Arc::clone(&self.manager);
         let session_id = ctx.session_id.clone();
         let scope = ctx.scope.clone();
@@ -1576,17 +1985,25 @@ impl McpTool for ComputerScrollTool {
             .await
         {
             Ok(Ok(r)) => r,
-            Ok(Err(err)) => return ToolCallOutput::error(err.to_string()),
+            Ok(Err(err)) => return native_error_output(err),
             Err(err) => return ToolCallOutput::error(format!("computer_scroll task failed: {err}")),
         };
 
+        maybe_record_focus_preempted(
+            &*lease_guard,
+            prev_pid,
+            result.target_pid,
+            false,
+            &self.manager,
+        );
         lease_guard.update_target(
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
         );
-        finalize_interactive_result(
+        finalize_interactive_result_with_provider(
             &self.manager,
             &ctx,
+            Some(&*self.provider),
             &result,
             result.target_window_id,
             post,
@@ -1619,6 +2036,10 @@ impl McpTool for ComputerTypeTool {
         props.insert(
             "y".to_string(),
             json!({ "type": "number", "description": "Optional screenshot Y coordinate to click before typing." }),
+        );
+        props.insert(
+            "window_id".to_string(),
+            json!({ "type": "integer", "minimum": 0, "description": "Optional target window ID to validate and focus before clicking (x, y) and typing." }),
         );
         props.insert(
             "clear".to_string(),
@@ -1654,11 +2075,16 @@ impl McpTool for ComputerTypeTool {
             Ok(v) => v,
             Err(out) => return out,
         };
+        let window_id = match get_u32(&args, &["window_id", "windowId"], "window_id") {
+            Ok(v) => v,
+            Err(out) => return out,
+        };
         if element_ref.is_none() && (x.is_some() != y.is_some()) {
             return ToolCallOutput::error(
                 "Parameters 'x' and 'y' must either both be provided or both omitted for computer_type.",
             );
         }
+        let targeted_control = element_ref.is_some() || (x.is_some() && y.is_some());
         let clear = get_bool(&args, &["clear"], false);
         let submit = get_bool(&args, &["submit"], false);
         let post = match parse_post_capture(&args) {
@@ -1679,29 +2105,72 @@ impl McpTool for ComputerTypeTool {
             x,
             y,
             element_ref,
+            window_id,
             clear,
             submit,
         };
+        let prev_pid = self.manager.backend().frontmost_pid();
         let result = match tokio::task::spawn_blocking(move || mgr.type_text(&session_id, &scope, opts))
             .await
         {
             Ok(Ok(r)) => r,
-            Ok(Err(err)) => return ToolCallOutput::error(err.to_string()),
+            Ok(Err(err)) => return native_error_output(err),
             Err(err) => return ToolCallOutput::error(format!("computer_type task failed: {err}")),
         };
 
+        maybe_record_focus_preempted(
+            &*lease_guard,
+            prev_pid,
+            result.target_pid,
+            result.used_ax_action,
+            &self.manager,
+        );
         lease_guard.update_target(
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
         );
-        finalize_interactive_result(
+        let focused_role = result.focused_element_role.clone();
+        let mut out = finalize_interactive_result_with_provider(
             &self.manager,
             &ctx,
+            Some(&*self.provider),
             &result,
             result.target_window_id,
             post,
         )
-        .await
+        .await;
+        if !targeted_control && !out.is_error {
+            if let Some(ContentBlock::Text { text: body }) = out.content.first_mut() {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(body) {
+                    let image_unchanged = parsed["imageChanged"].as_bool() == Some(false);
+                    let role_editable = focused_role.as_deref().is_some_and(|r| {
+                        matches!(
+                            r,
+                            "textfield" | "textarea" | "secure_textfield" | "combobox" | "editable"
+                        )
+                    });
+                    if image_unchanged || (focused_role.is_some() && !role_editable) {
+                        let role_desc = focused_role.as_deref().unwrap_or("unknown");
+                        let msg = if image_unchanged {
+                            format!(
+                                "Typed without ref or coordinates and window pixels did not change (imageChanged=false, focusedElementRole={role_desc}). No editable input appears focused; locate and click the input field's ref or coordinates before typing again."
+                            )
+                        } else {
+                            format!(
+                                "Typed without ref or coordinates while focusedElementRole={role_desc} (not a standard editable text field). Verify the text landed in the intended input."
+                            )
+                        };
+                        if let Some(obj) = parsed.as_object_mut() {
+                            obj.insert("inputWarning".to_string(), json!(msg));
+                        }
+                        if let Ok(rendered) = serde_json::to_string_pretty(&parsed) {
+                            *body = rendered;
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1756,23 +2225,32 @@ impl McpTool for ComputerKeyTool {
         let mgr = Arc::clone(&self.manager);
         let session_id = ctx.session_id.clone();
         let scope = ctx.scope.clone();
+        let prev_pid = self.manager.backend().frontmost_pid();
         let result = match tokio::task::spawn_blocking(move || {
             mgr.press_key(&session_id, &scope, &key, repeat)
         })
         .await
         {
             Ok(Ok(r)) => r,
-            Ok(Err(err)) => return ToolCallOutput::error(err.to_string()),
+            Ok(Err(err)) => return native_error_output(err),
             Err(err) => return ToolCallOutput::error(format!("computer_key task failed: {err}")),
         };
 
+        maybe_record_focus_preempted(
+            &*lease_guard,
+            prev_pid,
+            result.target_pid,
+            false,
+            &self.manager,
+        );
         lease_guard.update_target(
             result.target_app.as_deref(),
             result.target_window_title.as_deref(),
         );
-        finalize_interactive_result(
+        finalize_interactive_result_with_provider(
             &self.manager,
             &ctx,
+            Some(&*self.provider),
             &result,
             result.target_window_id,
             post,
@@ -1836,7 +2314,7 @@ impl McpTool for ComputerWaitTool {
         };
         let result = match self.manager.wait(&ctx.scope, opts, ctx.cancel.as_ref()).await {
             Ok(r) => r,
-            Err(err) => return ToolCallOutput::error(err.to_string()),
+            Err(err) => return native_error_output(err),
         };
 
         if let Some(ref win) = result.matched_window {
@@ -2036,6 +2514,7 @@ impl McpTool for ComputerBatchTool {
             Err(err) => return ToolCallOutput::error(err),
         };
 
+        let prev_pid = self.manager.backend().frontmost_pid();
         let opts = BatchOptions { steps, delay_ms };
         let result = match self
             .manager
@@ -2043,9 +2522,10 @@ impl McpTool for ComputerBatchTool {
             .await
         {
             Ok(r) => r,
-            Err(err) => return ToolCallOutput::error(err.to_string()),
+            Err(err) => return native_error_output(err),
         };
 
+        maybe_record_focus_preempted(&*lease_guard, prev_pid, None, false, &self.manager);
         if result.target_app.is_some() || result.target_window_title.is_some() {
             lease_guard.update_target(
                 result.target_app.as_deref(),
@@ -2053,9 +2533,10 @@ impl McpTool for ComputerBatchTool {
             );
         }
 
-        finalize_interactive_result_with_error(
+        finalize_interactive_result_full(
             &self.manager,
             &ctx,
+            Some(&*self.provider),
             &result,
             result.target_window_id,
             post,
@@ -2693,5 +3174,129 @@ mod tests {
             .await
             .unwrap();
         assert!(!status.is_error);
+    }
+
+    #[tokio::test]
+    async fn native_screenshot_and_window_not_found_return_structured_json() {
+        let (_tmp, manager) = make_mock_manager();
+        let mut registry = ToolRegistry::new();
+        registry.register_suite(Box::new(ComputerToolSuite::new(manager)));
+
+        let shot = registry
+            .call_tool(
+                "computer_screenshot",
+                json!({ "window_id": 42 }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!shot.is_error);
+        let shot_json = parse_text_json(&shot);
+        assert_eq!(shot_json["driver"], "native");
+        assert_eq!(shot_json["windowId"], 42);
+        assert!(shot_json["screenshot"]["path"]
+            .as_str()
+            .is_some_and(|p| p.contains("shot-")));
+
+        let missing = registry
+            .call_tool(
+                "computer_snapshot",
+                json!({ "window_id": 99999 }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(missing.is_error);
+        let missing_json = parse_text_json(&missing);
+        assert_eq!(missing_json["driver"], "native");
+        assert_eq!(missing_json["code"], "window_not_found");
+        assert!(missing_json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("99999")));
+    }
+
+    #[tokio::test]
+    async fn blind_type_text_warns_when_window_unchanged_and_target_occluded_returns_structured_json() {
+        let (_tmp, backend, manager) = make_mock_manager_with_backend();
+        {
+            let mut st = backend.state.lock();
+            st.focused_element_roles.insert(42, "group".to_string());
+            st.windows.push(WindowInfo {
+                window_id: 99,
+                app_name: "TRAE CN".to_string(),
+                process_name: "TRAE CN".to_string(),
+                pid: 9999,
+                title: "IDE".to_string(),
+                display_id: Some(1),
+                x: 0,
+                y: 0,
+                width: 1440,
+                height: 900,
+                is_focused: false,
+                is_minimized: false,
+                blocked_reason: None,
+            });
+        }
+        let mut registry = ToolRegistry::new();
+        registry.register_suite(Box::new(ComputerToolSuite::new(manager)));
+
+        // Seed baseline screenshot for window 42 so post-type screenshot diff sees imageChanged=false
+        let shot = registry
+            .call_tool(
+                "computer_screenshot",
+                json!({ "window_id": 42 }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!shot.is_error);
+
+        // Blind computer_type (no ref, no x/y) with non-editable focused role and identical pixels
+        let typed = registry
+            .call_tool(
+                "computer_type",
+                json!({
+                    "text": "hello",
+                    "submit": true,
+                    "capture_after": "screenshot",
+                    "settle_ms": 0
+                }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(!typed.is_error);
+        let typed_json = parse_text_json(&typed);
+        assert_eq!(typed_json["focusedElementRole"], "group");
+        assert_eq!(typed_json["imageChanged"], false);
+        assert!(
+            typed_json["inputWarning"]
+                .as_str()
+                .is_some_and(|w| w.contains("imageChanged=false") && w.contains("group")),
+            "expected inputWarning on blind type: {typed_json}"
+        );
+
+        // Now occlude window 42 with TRAE CN (#99) and refuse focus on 42 -> target_occluded JSON!
+        backend.bring_to_front(99);
+        backend.state.lock().refuse_focus_window_ids.push(42);
+        let occluded = registry
+            .call_tool(
+                "computer_type",
+                json!({
+                    "x": 200,
+                    "y": 200,
+                    "text": "blocked",
+                    "submit": true
+                }),
+                AgentExecutionMode::Auto,
+            )
+            .await
+            .unwrap();
+        assert!(occluded.is_error);
+        let occ_json = parse_text_json(&occluded);
+        assert_eq!(occ_json["driver"], "native");
+        assert_eq!(occ_json["code"], "target_occluded");
+        assert_eq!(occ_json["expectedWindowId"], 42);
+        assert_eq!(occ_json["occludingApp"], "TRAE CN");
     }
 }

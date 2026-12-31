@@ -17,8 +17,10 @@ pub mod platform;
 pub mod snapshot;
 
 pub use capture::{
-    clear_screenshots, downscale_image, draw_cursor_crosshair, encode_jpeg, prune_screenshots,
-    screenshot_stats, HudHideGuard, HudVisibilityHook, ScreenshotOutput, ScreenshotStats,
+    clear_screenshots, compute_thumbnail_and_diff, downscale_image, draw_cursor_crosshair,
+    encode_jpeg, prune_screenshots, save_screenshot_and_prune, save_screenshot_base64_and_prune,
+    save_screenshot_bytes_and_prune, screenshot_stats, FrameThumb, HudHideGuard, HudVisibilityHook,
+    ScreenshotDiff, ScreenshotOutput, ScreenshotStats,
 };
 pub use config::{
     CancelFlag, CaptureRegion, ComputerConfig, ComputerScope, DisplayInfo, DoctorReport,

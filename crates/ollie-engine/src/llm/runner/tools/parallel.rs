@@ -103,8 +103,31 @@ pub(super) async fn run(
         }
     );
     let mut results = Vec::new();
-    for (child, result) in [a, b].into_iter().chain(c) {
+    let total = tasks.len();
+    for (idx, (child, result)) in [a, b].into_iter().chain(c).enumerate() {
         wire::merge_child(outcome, &child);
+        // Emit receipt-only trajectory note without echoing private task prompts into TurnRecord.
+        let status_summary = if result.get("answer").is_some() {
+            format!("Parallel subtask {}/{total} completed", idx + 1)
+        } else {
+            let err_msg = result
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Failed");
+            format!("Parallel subtask {}/{total} failed: {err_msg}", idx + 1)
+        };
+        let _ = session
+            .events
+            .send(ollie_agents::AgentRuntimeEvent::TrajectoryStep {
+                step: ollie_core::TrajectoryStep::Context {
+                    id: format!("{}:sub:{}", tool.call_id, idx + 1),
+                    event: ollie_core::ContextStepKind::Environment,
+                    summary: status_summary,
+                    detail: None,
+                    timestamp: ollie_core::now_rfc3339(),
+                },
+            })
+            .await;
         results.push(result);
     }
     let done = results.iter().filter(|r| r.get("answer").is_some()).count();

@@ -7,6 +7,7 @@ pub mod context;
 pub mod error;
 pub mod llm;
 pub mod paths;
+pub mod trajectory;
 pub mod types;
 pub mod usage;
 
@@ -15,6 +16,7 @@ pub use context::*;
 pub use error::*;
 pub use llm::*;
 pub use paths::*;
+pub use trajectory::*;
 pub use types::*;
 pub use usage::*;
 

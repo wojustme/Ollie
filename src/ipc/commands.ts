@@ -45,6 +45,7 @@ import type {
   SshProbe,
   ThreadComputerScope,
   ThreadRecord,
+  ThreadTrajectoryResponse,
   ThreadUsage,
   TurnRecord,
   UpdateProjectInput,
@@ -207,6 +208,11 @@ export async function listTurnsPage(
 ): Promise<TurnRecord[]> {
   if (!isTauriRuntime()) return withPreview((api) => api.listTurnsPage(threadId, beforeSeq, limit));
   return invoke<TurnRecord[]>("list_turns_page", { threadId, beforeSeq, limit });
+}
+
+export async function getThreadTrajectory(threadId: string): Promise<ThreadTrajectoryResponse> {
+  if (!isTauriRuntime()) return withPreview((api) => api.getThreadTrajectory(threadId));
+  return invoke<ThreadTrajectoryResponse>("get_thread_trajectory", { threadId });
 }
 
 export async function threadUsage(threadId: string): Promise<ThreadUsage> {

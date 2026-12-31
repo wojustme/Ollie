@@ -19,6 +19,20 @@ impl Prepared {
     pub(crate) fn control(&self) -> std::sync::Arc<super::Control> {
         self.conversation.control.clone()
     }
+
+    pub(crate) fn system_prompt_text(&self) -> String {
+        self.conversation
+            .system
+            .iter()
+            .filter_map(|msg| msg.get("content").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    pub(crate) fn has_documents(&self) -> bool {
+        !self.target.documents.is_empty()
+    }
 }
 
 pub(super) struct Frame {
@@ -183,6 +197,53 @@ struct Step {
     receipt: String,
 }
 
+struct ScreenFrame {
+    url: String,
+    age: u8,
+}
+
+fn is_visual_text_observation(name: &str) -> bool {
+    matches!(
+        name,
+        "computer_snapshot"
+            | "computer_windows"
+            | "computer_status"
+            | "computer_cursor"
+            | "browser_snapshot"
+            | "browser_tabs"
+            | "browser_elements"
+    )
+}
+
+fn step_has_visual_text_observation(tools: &[ToolCallRecord], replay: &[Value]) -> bool {
+    tools.iter().any(|t| is_visual_text_observation(&t.name))
+        || replay.iter().any(|item| {
+            item["name"]
+                .as_str()
+                .is_some_and(is_visual_text_observation)
+                || item["tool_calls"].as_array().is_some_and(|calls| {
+                    calls.iter().any(|c| {
+                        c["function"]["name"]
+                            .as_str()
+                            .is_some_and(is_visual_text_observation)
+                    })
+                })
+                || item["content"].as_array().is_some_and(|blocks| {
+                    blocks.iter().any(|b| {
+                        b["type"] == "tool_use"
+                            && b["name"].as_str().is_some_and(is_visual_text_observation)
+                    })
+                })
+                || item["parts"].as_array().is_some_and(|parts| {
+                    parts.iter().any(|p| {
+                        p["functionCall"]["name"]
+                            .as_str()
+                            .is_some_and(is_visual_text_observation)
+                    })
+                })
+        })
+}
+
 pub(super) struct Conversation {
     pub(super) control: std::sync::Arc<super::Control>,
     system: Vec<Value>,
@@ -192,7 +253,8 @@ pub(super) struct Conversation {
     current: Value,
     effort: Option<String>,
     followup: Vec<Value>,
-    screen: Option<String>,
+    screens: Vec<ScreenFrame>,
+    attach_screens: bool,
     steps: Vec<Step>,
     plan: String,
 }
@@ -215,7 +277,8 @@ impl Conversation {
             current: json!({"role":"user", "content":prompt}),
             effort: effort.map(str::to_owned),
             followup: Vec::new(),
-            screen: None,
+            screens: Vec::new(),
+            attach_screens: false,
             steps: vec![],
             plan: String::new(),
         }
@@ -246,6 +309,9 @@ impl Conversation {
 
     pub(super) fn steer(&mut self, notes: &[String]) {
         // The current user block survives native tool replay and compaction.
+        // Drop pending screenshots so steering does not replay stale visual frames.
+        self.screens.clear();
+        self.attach_screens = false;
         for note in notes {
             self.append_current(&format!(
                 "\n\n[Latest user instruction, supersedes any conflicting earlier steps]\n{note}"
@@ -328,15 +394,41 @@ impl Conversation {
         plan: &[PlanItem],
     ) {
         let start = self.followup.len();
-        // Keep at most the latest screen and only for the next model request.
+        // Keep at most the latest 2 screenshots (previous + current) so the
+        // model can visually compare before/after an action, and preserve the
+        // latest frame across a single read-only text observation (e.g. snapshot).
         // Remove the private marker before encoding native tool results.
-        self.screen = None;
+        let mut new_screen: Option<String> = None;
         for result in &mut results {
             if let Some(Value::String(url)) =
                 result.as_object_mut().and_then(|obj| obj.remove("_screen"))
             {
-                self.screen = Some(url);
+                new_screen = Some(url);
             }
+        }
+        if let Some(url) = new_screen {
+            for frame in &mut self.screens {
+                frame.age = frame.age.saturating_add(1);
+            }
+            self.screens.retain(|frame| frame.age <= 1);
+            if self.screens.len() > 1 {
+                let keep_from = self.screens.len() - 1;
+                self.screens.drain(..keep_from);
+            }
+            self.screens.push(ScreenFrame { url, age: 0 });
+            self.attach_screens = true;
+        } else if step_has_visual_text_observation(tools, &replay)
+            && self.screens.last().is_some_and(|frame| frame.age == 0)
+        {
+            if let Some(mut latest) = self.screens.pop() {
+                latest.age = 1;
+                self.screens.clear();
+                self.screens.push(latest);
+                self.attach_screens = true;
+            }
+        } else {
+            self.screens.clear();
+            self.attach_screens = false;
         }
         let mut receipt = String::new();
         for tool in tools {
@@ -374,7 +466,9 @@ impl Conversation {
     pub(super) fn frame(&mut self, target: &Target, tools: bool) -> Result<Frame, &'static str> {
         let frame = self.build(target, tools, None)?;
         // Steering can request a second frame without recording more tools.
-        self.screen = None;
+        // Keep `self.screens` for next-step before/after diffing, but do not
+        // re-attach them until another tool step is recorded.
+        self.attach_screens = false;
         // Once compacted, keep only the receipts, including for the eventual
         // checkpoint. Don't accumulate large native replay blocks off-screen.
         let folded = frame.usage.compacted_steps as usize;
@@ -410,20 +504,37 @@ impl Conversation {
         let quote =
             thinking && target.protocol == ollie_core::LlmProtocol::OpenaiCompletions && tools;
         let limit = (context / 4).min(if thinking { 16_384 } else { 4096 });
-        let screen = self.screen.as_deref().filter(|_| closing.is_none());
-        let mut used = 32 + 2048 * (target.images.len() as u64 + u64::from(screen.is_some()));
-        if tools {
-            used += cost(&payload::definitions(target));
-        }
-        let mut messages = self.system.clone();
+        let mut screens: Vec<&str> = if closing.is_none() && self.attach_screens {
+            self.screens.iter().map(|s| s.url.as_str()).collect()
+        } else {
+            Vec::new()
+        };
+        let mut base_messages = self.system.clone();
         if let Some(reason) = closing {
             let message = match reason {
                 Closing::Budget => "This turn has reached its tool budget. No more tools. Summarize completed work, evidence, failures and the exact next step to resume. Do not present unfinished work as finished.",
                 Closing::Declined => "Permission was denied for an action. All subsequent actions have stopped. Summarize what was completed and what was denied. Do not retry.",
             };
-            messages.push(json!({"role":"system","content":message}));
+            base_messages.push(json!({"role":"system","content":message}));
         }
-        used += messages.iter().map(cost).sum::<u64>() + cost(&self.current);
+        let tools_cost = if tools {
+            cost(&payload::definitions(target))
+        } else {
+            0
+        };
+        let static_text_cost =
+            base_messages.iter().map(cost).sum::<u64>() + cost(&self.current);
+        let compute_used = |screen_count: usize| -> u64 {
+            32 + 2048 * (target.images.len() as u64 + screen_count as u64)
+                + tools_cost
+                + static_text_cost
+        };
+        let mut used = compute_used(screens.len());
+        if screens.len() > 1 && used + u64::from(limit) > u64::from(context) {
+            screens.drain(..screens.len() - 1);
+            used = compute_used(screens.len());
+        }
+        let mut messages = base_messages;
         let mut available = u64::from(context)
             .checked_sub(used + u64::from(limit))
             .filter(|_| limit > 0)
@@ -503,7 +614,7 @@ impl Conversation {
             followup: &self.followup[start..],
         }
         .body(target)?;
-        if let Some(url) = screen {
+        if !screens.is_empty() {
             let field = match target.protocol {
                 ollie_core::LlmProtocol::OpenaiResponses => "input",
                 ollie_core::LlmProtocol::GoogleGenerativeAi => "contents",
@@ -512,7 +623,7 @@ impl Conversation {
             body[field]
                 .as_array_mut()
                 .ok_or(CONTEXT_FULL)?
-                .push(payload::observation(target, url)?);
+                .push(payload::observations(target, &screens)?);
         }
         Ok(Frame {
             body,
@@ -561,6 +672,7 @@ fn a_skipped_search_does_not_replace_the_next_fetch_in_compacted_history() {
     let target = super::tests::target(String::new());
     let mut conversation = Conversation::start("weather", None, false, false);
     let fetch = ToolCallRecord {
+        parent_call_id: None,
         call_id: "fetch".into(),
         name: "web_fetch".into(),
         kind: ollie_core::ToolCallKind::Web,

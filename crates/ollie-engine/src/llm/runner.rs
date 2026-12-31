@@ -84,6 +84,176 @@ pub(super) async fn probe(target: &Target) -> Result<(), String> {
     }
 }
 
+fn protocol_label(protocol: ollie_core::LlmProtocol) -> &'static str {
+    match protocol {
+        ollie_core::LlmProtocol::OpenaiCompletions => "openai-completions",
+        ollie_core::LlmProtocol::OpenaiResponses => "openai-responses",
+        ollie_core::LlmProtocol::AnthropicMessages => "anthropic-messages",
+        ollie_core::LlmProtocol::GoogleGenerativeAi => "google-generative-ai",
+    }
+}
+
+fn extract_tool_names(tools_val: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(arr) = tools_val.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for item in arr {
+        if let Some(ns_tools) = item.get("tools").and_then(serde_json::Value::as_array) {
+            for inner in ns_tools {
+                if let Some(n) = inner.get("name").and_then(serde_json::Value::as_str) {
+                    names.push(n.to_string());
+                }
+            }
+        } else if let Some(decls) = item
+            .get("functionDeclarations")
+            .and_then(serde_json::Value::as_array)
+        {
+            for inner in decls {
+                if let Some(n) = inner.get("name").and_then(serde_json::Value::as_str) {
+                    names.push(n.to_string());
+                }
+            }
+        } else if let Some(n) = item
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| item.get("name").and_then(serde_json::Value::as_str))
+        {
+            names.push(n.to_string());
+        }
+    }
+    names
+}
+
+fn sanitize_request_value(val: &serde_json::Value, has_image: &mut bool) -> serde_json::Value {
+    match val {
+        serde_json::Value::String(s) => {
+            if let Some(rest) = s.strip_prefix("data:image/") {
+                *has_image = true;
+                let mime = rest.split(';').next().unwrap_or("image");
+                let kb = (s.len() * 3 / 4).div_ceil(1024).max(1);
+                return serde_json::Value::String(format!("[image/{mime} omitted · ~{kb} KiB]"));
+            }
+            if s.len() > 3072 {
+                return serde_json::Value::String(ollie_core::bound_trajectory_text(s, 3072));
+            }
+            serde_json::Value::String(s.clone())
+        }
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.iter()
+                .map(|item| sanitize_request_value(item, has_image))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(serde_json::Value::as_str) == Some("base64")
+                && map.contains_key("data")
+            {
+                *has_image = true;
+                let mime = map
+                    .get("media_type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("image");
+                let len = map
+                    .get("data")
+                    .and_then(serde_json::Value::as_str)
+                    .map_or(0, str::len);
+                let kb = (len * 3 / 4).div_ceil(1024).max(1);
+                return serde_json::json!(format!("[{mime} omitted · ~{kb} KiB]"));
+            }
+            if let Some(inline) = map.get("inlineData").and_then(serde_json::Value::as_object) {
+                *has_image = true;
+                let mime = inline
+                    .get("mimeType")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("image");
+                let len = inline
+                    .get("data")
+                    .and_then(serde_json::Value::as_str)
+                    .map_or(0, str::len);
+                let kb = (len * 3 / 4).div_ceil(1024).max(1);
+                return serde_json::json!({"inlineData": format!("[{mime} omitted · ~{kb} KiB]")});
+            }
+            if matches!(
+                map.get("type").and_then(serde_json::Value::as_str),
+                Some("thinking" | "redacted_thinking" | "reasoning")
+            ) {
+                let kind = map
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("reasoning");
+                return serde_json::json!({"type": kind, "content": "[reasoning omitted]"});
+            }
+            if map.get("thought") == Some(&serde_json::Value::Bool(true)) {
+                return serde_json::json!({"thought": true, "text": "[reasoning omitted]"});
+            }
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if k == "tools" {
+                    let names = extract_tool_names(Some(v));
+                    out.insert(k.clone(), serde_json::json!(names));
+                } else if matches!(
+                    k.as_str(),
+                    "signature" | "encrypted_content" | "thoughtSignature"
+                ) {
+                    out.insert(k.clone(), serde_json::json!("[signature omitted]"));
+                } else if matches!(k.as_str(), "reasoning_content" | "reasoning_details") {
+                    out.insert(k.clone(), serde_json::json!("[reasoning omitted]"));
+                } else {
+                    out.insert(k.clone(), sanitize_request_value(v, has_image));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+struct ModelRequestMeta {
+    step_id: String,
+    step: u32,
+    model: String,
+    protocol: String,
+    effort: Option<String>,
+    tool_names: Vec<String>,
+    has_image: bool,
+    message_count: usize,
+    request_preview: String,
+    started_at: String,
+}
+
+fn capture_model_request(
+    turn_id: &str,
+    step: usize,
+    target: &Target,
+    body: &serde_json::Value,
+    effort: Option<&str>,
+) -> ModelRequestMeta {
+    let tool_names = extract_tool_names(body.get("tools"));
+    let mut has_image = false;
+    let sanitized = sanitize_request_value(body, &mut has_image);
+    let message_count = body
+        .get("input")
+        .or_else(|| body.get("messages"))
+        .or_else(|| body.get("contents"))
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    let raw_json = serde_json::to_string(&sanitized).unwrap_or_default();
+    let request_preview = ollie_core::bound_trajectory_text(&raw_json, 24 * 1024);
+    ModelRequestMeta {
+        step_id: format!("{turn_id}:mdl:{step}"),
+        step: step as u32,
+        model: target.model.id.clone(),
+        protocol: protocol_label(target.protocol).to_string(),
+        effort: effort.map(str::to_string),
+        tool_names,
+        has_image,
+        message_count,
+        request_preview,
+        started_at: now_rfc3339(),
+    }
+}
+
 fn legacy_tool(name: &str) -> bool {
     matches!(name, "list_files" | "read_file")
 }
@@ -98,6 +268,8 @@ async fn drive(
     let client = wire::client()?;
     let mut allow_tools = target.has_tools();
     let mut closing = None;
+    let mut last_compacted_steps = 0u32;
+    let mut reported_history_compaction = false;
     for step in 1..=MAX_STEPS {
         if step == MAX_STEPS || outcome.tool_calls.len() >= TURN_TOOL_BUDGET {
             closing.get_or_insert(context::Closing::Budget);
@@ -111,6 +283,23 @@ async fn drive(
                 conversation.enable_checklist();
                 allow_tools = true;
             }
+            for note in &notes {
+                let _ = session
+                    .events
+                    .send(ollie_agents::AgentRuntimeEvent::TrajectoryStep {
+                        step: ollie_core::TrajectoryStep::Context {
+                            id: ollie_core::new_id("tstep"),
+                            event: ollie_core::ContextStepKind::Steering,
+                            summary: format!("[steering] {}", note.trim()),
+                            detail: Some(ollie_core::bound_trajectory_text(
+                                note,
+                                ollie_core::MAX_TRAJECTORY_DETAIL_BYTES,
+                            )),
+                            timestamp: now_rfc3339(),
+                        },
+                    })
+                    .await;
+            }
             conversation.steer(&notes);
             first = None;
         }
@@ -121,17 +310,158 @@ async fn drive(
         } else {
             conversation.frame(target, allow_tools)?
         };
+        if frame.usage.compacted_steps > last_compacted_steps
+            || (!reported_history_compaction
+                && (frame.usage.compacted_turns > 0 || frame.usage.omitted_turns > 0))
+        {
+            last_compacted_steps = frame.usage.compacted_steps;
+            reported_history_compaction = true;
+            let _ = session
+                .events
+                .send(ollie_agents::AgentRuntimeEvent::TrajectoryStep {
+                    step: ollie_core::TrajectoryStep::Context {
+                        id: ollie_core::new_id("tstep"),
+                        event: ollie_core::ContextStepKind::Compaction,
+                        summary: format!(
+                            "Context budget adjusted: {} history turns ({} compacted, {} omitted, {} tool groups condensed).",
+                            frame.usage.history_turns,
+                            frame.usage.compacted_turns,
+                            frame.usage.omitted_turns,
+                            frame.usage.compacted_steps
+                        ),
+                        detail: None,
+                        timestamp: now_rfc3339(),
+                    },
+                })
+                .await;
+        }
         let previous = outcome.usage.clone().unwrap_or_default();
         let answer_start = outcome.answer_text.len();
-        let wire::Reply { calls, replay } = tokio::select! {
+        let req_meta = capture_model_request(
+            &session.request.turn_id,
+            step,
+            target,
+            &frame.body,
+            session.request.reasoning_effort.as_deref(),
+        );
+        let _ = session
+            .events
+            .try_send(ollie_agents::AgentRuntimeEvent::TrajectoryStep {
+                step: ollie_core::TrajectoryStep::ModelCall(Box::new(ollie_core::ModelCallStep {
+                    id: req_meta.step_id.clone(),
+                    step: req_meta.step,
+                    model: req_meta.model.clone(),
+                    protocol: req_meta.protocol.clone(),
+                    effort: req_meta.effort.clone(),
+                    tool_names: req_meta.tool_names.clone(),
+                    has_image: req_meta.has_image,
+                    message_count: req_meta.message_count,
+                    input_tokens: Some(frame.input_tokens),
+                    cache_read_tokens: None,
+                    output_tokens: None,
+                    estimated_tokens: true,
+                    response_summary: Some("waiting…".to_string()),
+                    returned_tools: Vec::new(),
+                    is_error: false,
+                    request_preview: Some(req_meta.request_preview.clone()),
+                    started_at: req_meta.started_at.clone(),
+                    completed_at: None,
+                })),
+            });
+
+        let req_result = tokio::select! {
             biased;
-            _ = session.cancel.cancelled() => return Err("Cancelled".into()),
-            result = wire::request(&client, target, &frame.body, outcome, Some(session)) => result?,
+            _ = session.cancel.cancelled() => Err("Cancelled".into()),
+            result = wire::request(&client, target, &frame.body, outcome, Some(session)) => result,
         };
-        // The turn's usage is cumulative, but context occupancy belongs to
-        // the final individual request, including only its own tool inputs.
+        let completed_at = now_rfc3339();
         let total = outcome.usage.as_ref();
         let measured = total.map_or(0, |u| u.input_tokens.saturating_sub(previous.input_tokens));
+        let cached_delta = total.map_or(0, |u| {
+            u.cache_read_tokens
+                .saturating_sub(previous.cache_read_tokens)
+        });
+        let output_delta = total.map_or(0, |u| u.output_tokens.saturating_sub(previous.output_tokens));
+        let (wire::Reply { calls, replay }, resp_summary, returned_tools) = match req_result {
+            Ok(reply) => {
+                let returned_tools: Vec<String> =
+                    reply.calls.iter().map(|c| c.name.clone()).collect();
+                let resp_summary = if !returned_tools.is_empty() {
+                    format!("tool_call: {}", returned_tools.join(", "))
+                } else {
+                    let snippet = outcome.answer_text[answer_start..].trim();
+                    if snippet.is_empty() {
+                        "completed".to_string()
+                    } else {
+                        ollie_core::bound_trajectory_text(snippet, 180)
+                    }
+                };
+                (reply, resp_summary, returned_tools)
+            }
+            Err(err) => {
+                let _ = session
+                    .events
+                    .try_send(ollie_agents::AgentRuntimeEvent::TrajectoryStep {
+                        step: ollie_core::TrajectoryStep::ModelCall(Box::new(
+                            ollie_core::ModelCallStep {
+                                id: req_meta.step_id,
+                                step: req_meta.step,
+                                model: req_meta.model,
+                                protocol: req_meta.protocol,
+                                effort: req_meta.effort,
+                                tool_names: req_meta.tool_names,
+                                has_image: req_meta.has_image,
+                                message_count: req_meta.message_count,
+                                input_tokens: Some(if measured == 0 {
+                                    frame.input_tokens
+                                } else {
+                                    measured
+                                }),
+                                cache_read_tokens: (cached_delta > 0).then_some(cached_delta),
+                                output_tokens: (output_delta > 0).then_some(output_delta),
+                                estimated_tokens: measured == 0,
+                                response_summary: Some(format!("Error: {}", err.message)),
+                                returned_tools: Vec::new(),
+                                is_error: true,
+                                request_preview: Some(req_meta.request_preview),
+                                started_at: req_meta.started_at,
+                                completed_at: Some(completed_at),
+                            },
+                        )),
+                    });
+                return Err(err);
+            }
+        };
+        let _ = session
+            .events
+            .try_send(ollie_agents::AgentRuntimeEvent::TrajectoryStep {
+                step: ollie_core::TrajectoryStep::ModelCall(Box::new(ollie_core::ModelCallStep {
+                    id: req_meta.step_id,
+                    step: req_meta.step,
+                    model: req_meta.model,
+                    protocol: req_meta.protocol,
+                    effort: req_meta.effort,
+                    tool_names: req_meta.tool_names,
+                    has_image: req_meta.has_image,
+                    message_count: req_meta.message_count,
+                    input_tokens: Some(if measured == 0 {
+                        frame.input_tokens
+                    } else {
+                        measured
+                    }),
+                    cache_read_tokens: (cached_delta > 0).then_some(cached_delta),
+                    output_tokens: (output_delta > 0).then_some(output_delta),
+                    estimated_tokens: measured == 0,
+                    response_summary: Some(resp_summary),
+                    returned_tools,
+                    is_error: false,
+                    request_preview: Some(req_meta.request_preview),
+                    started_at: req_meta.started_at,
+                    completed_at: Some(completed_at),
+                })),
+            });
+        // The turn's usage is cumulative, but context occupancy belongs to
+        // the final individual request, including only its own tool inputs.
         let mut stats = frame.usage;
         stats.estimated = measured == 0;
         outcome.footprint.builtin_context = Some(WriterContextUsage {
@@ -141,10 +471,7 @@ async fn drive(
             } else {
                 measured
             },
-            cache_read_tokens: total.map_or(0, |u| {
-                u.cache_read_tokens
-                    .saturating_sub(previous.cache_read_tokens)
-            }),
+            cache_read_tokens: cached_delta,
             builtin: Some(stats),
         });
         if calls.is_empty() {

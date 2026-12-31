@@ -44,8 +44,15 @@ for line in sys.stdin:
             data={'pid':500,'window_id':42,'snapshot_id':'s01'}
             if a['include_accessibility_tree']:
                 assert a['tree_format']=='elements'
-                data['elements']=[{'element_token':'s01:0','role':'Button','label':'Save'},
-                    {'element_token':'s01:1','role':'Edit','is_password':True,'value':'private'}]
+                if os.path.exists('webarea'):
+                    data['elements']=[
+                        {'element_token':'s01:0','role':'AXWindow','label':'Feishu'},
+                        {'element_token':'s01:1','role':'AXWebArea','label':'messenger-chat'},
+                        {'element_token':'s01:2','role':'AXButton','label':'ProfileButton'},
+                    ]
+                else:
+                    data['elements']=[{'element_token':'s01:0','role':'Button','label':'Save'},
+                        {'element_token':'s01:1','role':'Edit','is_password':True,'value':'private'}]
             else: assert 'tree_format' not in a
             if a['include_screenshot'] and not os.path.exists('no-image'):
                 data.update(screenshot_width=600,screenshot_height=500,capture_id='cap1')
@@ -57,6 +64,7 @@ for line in sys.stdin:
             if os.path.exists('hang'): time.sleep(30)
             if os.path.exists('exit'): sys.exit(0)
             data={'effect':'confirmed','route':'accessibility'}
+            if os.path.exists('unverifiable'): data={'effect':'unverifiable','route':'synthetic_events'}
             if os.path.exists('refuse'): data={'effect':'refused','code':'background_unavailable'}
             if os.path.exists('nested'): data={'status':'refused','refusal':{'code':'invalid_target'}}
             if os.path.exists('malformed'): data={}
@@ -483,4 +491,206 @@ async fn uncertain_repeat_and_submission_return_a_readback_without_replaying() {
     assert_eq!(receipt["safeToRetry"], false);
     assert!(receipt["snapshot"]["tree"].is_string());
     assert_eq!(f.calls().iter().filter(|c| c[1] == "press_key").count(), 1);
+}
+
+#[tokio::test]
+async fn cua_screenshots_persist_to_disk_and_track_unchanged_streak_and_focus() {
+    let f = Fixture::new();
+    let first = parse_text_json(&f.call("screenshot", json!({})).await);
+    let first_path = first["screenshot"]["path"]
+        .as_str()
+        .expect("saved screenshot path");
+    assert!(first_path.ends_with(".png"), "unexpected path: {first_path}");
+    assert!(std::path::Path::new(first_path).is_file());
+    assert!(first["unchangedStreak"].is_null());
+
+    // Second identical screenshot triggers unchangedStreak=2 and a stop-polling hint.
+    let second = parse_text_json(&f.call("screenshot", json!({})).await);
+    assert_eq!(second["unchangedStreak"], 2);
+    assert!(second["hint"]
+        .as_str()
+        .is_some_and(|h| h.contains("Stop polling screenshots")));
+
+    // Changing pixels resets the streak.
+    f.flag("changed");
+    let third = parse_text_json(&f.call("screenshot", json!({})).await);
+    assert!(third["unchangedStreak"].is_null());
+
+    // Unfocused background keyboard action reports isFocused=false and wasFocusedAtDispatch=false.
+    f.mock.state.lock().windows[0].is_focused = false;
+    f.flag("partial");
+    let typed = parse_text_json(
+        &f.call(
+            "type",
+            json!({"text":"hello","capture_after":"screenshot","settle_ms":0}),
+        )
+        .await,
+    );
+    assert_eq!(typed["isFocused"], false);
+    assert_eq!(typed["wasFocusedAtDispatch"], false);
+    assert!(typed["screenshot"]["path"]
+        .as_str()
+        .is_some_and(|p| std::path::Path::new(p).is_file()));
+    assert!(typed["hint"]
+        .as_str()
+        .is_some_and(|h| h.contains("unfocused")));
+}
+
+#[tokio::test]
+async fn cua_permission_gate_secondary_display_metadata_appshot_and_electron_batch() {
+    // 1. Permission gate fails fast with non-retryable permission_denied without spawning driver.
+    let f_perm = Fixture::new();
+    {
+        let mut st = f_perm.mock.state.lock();
+        st.permissions.accessibility_granted = false;
+        st.permissions.screen_recording_granted = false;
+    }
+    let denied = f_perm.call("screenshot", json!({})).await;
+    assert!(denied.is_error);
+    let denied_json = parse_text_json(&denied);
+    assert_eq!(denied_json["code"], "permission_denied");
+    assert_eq!(denied_json["retryable"], false);
+    assert!(f_perm.calls().is_empty());
+
+    // 2. Secondary display negative coordinates carry explicit visibility metadata,
+    //    and opaque AXWebArea snapshots automatically upgrade to an Appshot with image.
+    let f = Fixture::new();
+    {
+        let mut st = f.mock.state.lock();
+        st.displays.push(ollie_computer::DisplayInfo {
+            display_id: 2,
+            name: "Secondary".into(),
+            x: -1920,
+            y: -1050,
+            width: 1920,
+            height: 1050,
+            scale_factor: 1.0,
+            is_primary: false,
+        });
+        st.windows[0].display_id = Some(2);
+        st.windows[0].x = -1920;
+        st.windows[0].y = -1050;
+    }
+    f.flag("webarea");
+    let snap = f.call("snapshot", json!({})).await;
+    assert!(!snap.is_error, "{snap:?}");
+    let snap_json = parse_text_json(&snap);
+    assert_eq!(snap_json["axQuality"], "opaque_webarea");
+    assert_eq!(snap_json["appshot"], true);
+    assert_eq!(snap_json["window"]["isOnScreen"], true);
+    assert_eq!(snap_json["window"]["isPrimaryDisplay"], false);
+    assert!(snap_json["window"]["coordinateNote"]
+        .as_str()
+        .is_some_and(|n| n.contains("secondary display")));
+    assert!(matches!(&snap.content[1], ContentBlock::Image { data, .. } if data == "aW1n"));
+
+    // 3. Electron background unverifiable steps do not early-abort computer_batch.
+    f.flag("unverifiable");
+    let batch = f
+        .call(
+            "batch",
+            json!({
+                "delay_ms": 0,
+                "capture_after": "screenshot",
+                "settle_ms": 0,
+                "actions": [
+                    {"action": "click", "x": 100, "y": 100},
+                    {"action": "type", "text": "hello"}
+                ]
+            }),
+        )
+        .await;
+    assert!(!batch.is_error, "{batch:?}");
+    let batch_json = parse_text_json(&batch);
+    assert_eq!(batch_json["aborted"], false);
+    assert_eq!(batch_json["completedSteps"], 2);
+    assert_eq!(batch_json["steps"][0]["action"], "click");
+    assert_eq!(batch_json["steps"][1]["action"], "type");
+}
+
+#[tokio::test]
+async fn cua_splits_coordinate_type_into_click_then_type_and_classifies_hidden_windows() {
+    // 1. computer_type with (x, y) splits into click(x, y) followed by coordinate-free type_text.
+    let f = Fixture::new();
+    let _ = f.call("screenshot", json!({})).await;
+    let typed = f
+        .call(
+            "type",
+            json!({"x": 120, "y": 240, "text": "hello", "capture_after": "none"}),
+        )
+        .await;
+    assert!(!typed.is_error, "{typed:?}");
+    let typed_json = parse_text_json(&typed);
+    assert_eq!(typed_json["clickedBeforeType"], true);
+    let calls = f.calls();
+    assert_eq!(calls[1][1], "click");
+    assert_eq!(calls[1][2]["x"], 120.0);
+    assert_eq!(calls[1][2]["y"], 240.0);
+    assert_eq!(calls[2][1], "type_text");
+    assert_eq!(calls[2][2]["text"], "hello");
+    assert!(calls[2][2].get("x").is_none());
+    assert!(calls[2][2].get("y").is_none());
+
+    // 2. If the observed window disappears from on-screen list while its app PID is still running,
+    //    CUA returns window_off_space_or_hidden with a direct computer_open_app restore hint.
+    f.mock.state.lock().windows.clear();
+    let hidden = f
+        .call("type", json!({"text": "hello", "capture_after": "none"}))
+        .await;
+    assert!(hidden.is_error);
+    let hidden_json = parse_text_json(&hidden);
+    assert_eq!(hidden_json["code"], "window_off_space_or_hidden");
+    assert_eq!(hidden_json["appName"], "Notes");
+    assert!(hidden_json["hint"]
+        .as_str()
+        .is_some_and(|h| h.contains("computer_open_app")));
+
+    // 3. computer_windows prioritizes app/process matches and flags title-only fallback matches.
+    let f2 = Fixture::scoped(ComputerScope::FullDesktop);
+    {
+        let mut st = f2.mock.state.lock();
+        st.windows.clear();
+        st.windows.push(ollie_computer::WindowInfo {
+            window_id: 901,
+            app_name: "DeepSeek Harness".into(),
+            process_name: "DeepSeek Harness".into(),
+            pid: 9001,
+            title: "打开飞书 — DeepSeek Harness".into(),
+            display_id: Some(1),
+            x: 0,
+            y: 0,
+            width: 1200,
+            height: 800,
+            is_focused: false,
+            is_minimized: false,
+            blocked_reason: None,
+        });
+    }
+    let title_only = parse_text_json(&f2.call("windows", json!({"app": "飞书"})).await);
+    assert_eq!(title_only["count"], 1);
+    assert_eq!(title_only["titleMatchOnly"], true);
+    assert!(title_only["hint"]
+        .as_str()
+        .is_some_and(|h| h.contains("computer_open_app")));
+
+    // Once Feishu itself is visible, app/process match takes priority and excludes title-only noise.
+    f2.mock.state.lock().windows.push(ollie_computer::WindowInfo {
+        window_id: 902,
+        app_name: "飞书".into(),
+        process_name: "com.electron.lark".into(),
+        pid: 9002,
+        title: "飞书".into(),
+        display_id: Some(1),
+        x: 0,
+        y: 0,
+        width: 1200,
+        height: 800,
+        is_focused: false,
+        is_minimized: false,
+        blocked_reason: None,
+    });
+    let app_matched = parse_text_json(&f2.call("windows", json!({"app": "飞书"})).await);
+    assert_eq!(app_matched["count"], 1);
+    assert_eq!(app_matched["windows"][0]["windowId"], 902);
+    assert!(app_matched["titleMatchOnly"].is_null());
 }

@@ -206,6 +206,17 @@ async fn probe_has_no_context_or_tools_and_never_follows_redirects() {
     server.await.unwrap();
 }
 
+async fn next_non_trajectory(
+    rx: &mut mpsc::Receiver<AgentRuntimeEvent>,
+) -> Option<AgentRuntimeEvent> {
+    while let Some(ev) = rx.recv().await {
+        if !matches!(ev, AgentRuntimeEvent::TrajectoryStep { .. }) {
+            return Some(ev);
+        }
+    }
+    None
+}
+
 #[tokio::test]
 async fn text_delta_is_immediate_and_duplicate_end_or_usage_is_ignored() {
     let data = format!(
@@ -213,14 +224,14 @@ async fn text_delta_is_immediate_and_duplicate_end_or_usage_is_ignored() {
         text("启动命令 ✓")
     );
     let (t, server) = mock(vec![sse(&data)]).await;
-    let (tx, mut rx) = mpsc::channel(2);
+    let (tx, mut rx) = mpsc::channel(8);
     let out = run(&t, &input(Path::new(".")), tx, CancellationToken::new()).await;
     assert_eq!(out.status, TurnOutcomeStatus::Completed);
     assert_eq!(out.answer_text, "启动命令 ✓");
     assert!(
-        matches!(rx.recv().await,Some(AgentRuntimeEvent::TextDelta{delta}) if delta==out.answer_text)
+        matches!(next_non_trajectory(&mut rx).await,Some(AgentRuntimeEvent::TextDelta{delta}) if delta==out.answer_text)
     );
-    assert!(rx.recv().await.is_none());
+    assert!(next_non_trajectory(&mut rx).await.is_none());
     let usage = out.usage.unwrap();
     assert_eq!(
         (
@@ -242,11 +253,11 @@ async fn streaming_failure_and_stop_keep_partial_text() {
         }
         let (t, server) = mock(vec![sse(&chunk)]).await;
         let cancel = CancellationToken::new();
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = mpsc::channel(8);
         let control = cancel.clone();
         let job = tokio::spawn(async move { run(&t, &input(Path::new(".")), tx, cancel).await });
         assert!(matches!(
-            rx.recv().await,
+            next_non_trajectory(&mut rx).await,
             Some(AgentRuntimeEvent::TextDelta { .. })
         ));
         if stop {
@@ -612,14 +623,16 @@ fn context_preserves_prompt_and_instructions_and_compacts_old_exchanges() {
 async fn cancellation_stops_a_tool_turn_even_with_a_stalled_event_consumer() {
     let root = tempfile::tempdir().unwrap();
     let (t, server) = mock(vec![sse(&tool("one"))]).await;
-    let (tx, rx) = mpsc::channel(1);
+    let (tx, mut rx) = mpsc::channel(1);
     let cancel = CancellationToken::new();
     let tx_cancel = cancel.clone();
     let request = input(root.path());
     let job = tokio::spawn(async move { run(&t, &request, tx, cancel).await });
     timeout(Duration::from_secs(3), async {
-        while rx.is_empty() {
-            tokio::task::yield_now().await;
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, AgentRuntimeEvent::ToolCallStarted { .. }) {
+                break;
+            }
         }
     })
     .await

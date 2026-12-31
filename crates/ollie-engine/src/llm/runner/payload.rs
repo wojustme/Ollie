@@ -93,14 +93,32 @@ fn image(target: &Target, url: &str) -> Result<Value, &'static str> {
     })
 }
 
-// A screenshot is transient visual context, never a tool's text field or a
-// public event. Follow the native tool results with the current observation.
-pub(super) fn observation(target: &Target, url: &str) -> Result<Value, &'static str> {
-    let part = image(target, url)?;
+fn text_part(target: &Target, text: &str) -> Value {
+    match target.protocol {
+        OpenaiResponses => json!({"type":"input_text","text":text}),
+        GoogleGenerativeAi => json!({"text":text}),
+        _ => json!({"type":"text","text":text}),
+    }
+}
+
+// Screenshots are transient visual context, never a tool's text field or a
+// public event. Follow the native tool results with up to two recent frames
+// (previous + latest) so the model can visually compare before/after actions.
+pub(super) fn observations(target: &Target, urls: &[&str]) -> Result<Value, &'static str> {
+    let parts = match urls {
+        [single] => vec![image(target, single)?],
+        [.., prev, curr] => vec![
+            text_part(target, "Previous screenshot (before the latest action):"),
+            image(target, prev)?,
+            text_part(target, "Latest screenshot (after the latest action):"),
+            image(target, curr)?,
+        ],
+        [] => return Err("Missing screenshot."),
+    };
     Ok(if target.protocol == GoogleGenerativeAi {
-        json!({"role":"user","parts":[part]})
+        json!({"role":"user","parts":parts})
     } else {
-        json!({"role":"user","content":[part]})
+        json!({"role":"user","content":parts})
     })
 }
 

@@ -91,6 +91,23 @@ pub trait PlatformBackend: Send + Sync {
     /// Bring `window` to foreground and focus it.
     fn focus_window(&self, window: &WindowInfo) -> ComputerResult<()>;
 
+    /// Return the currently frontmost application PID, if known.
+    fn frontmost_pid(&self) -> Option<u32> {
+        self.frontmost_window().ok().flatten().map(|w| w.pid)
+    }
+
+    /// Best-effort restore focus to a previously frontmost application PID (brief-foreground mode).
+    fn activate_pid(&self, _pid: u32) -> ComputerResult<()> {
+        Ok(())
+    }
+
+    /// Launch or unhide an installed application by validated exact name or bundle ID.
+    fn launch_app(&self, _app_or_bundle: &str) -> ComputerResult<()> {
+        Err(ComputerError::UnsupportedPlatform(
+            "Launching closed applications natively is not supported on this platform.".into(),
+        ))
+    }
+
     /// Capture an entire display (or primary display when `display_id` is `None`),
     /// optionally cropped to a sub-region relative to the display origin.
     fn capture_display(
@@ -173,6 +190,12 @@ pub trait PlatformBackend: Send + Sync {
     ) -> ComputerResult<bool> {
         let _ = (window, node, text);
         Ok(false)
+    }
+
+    /// Best-effort read-only query of the currently focused UI element's normalized role
+    /// (e.g. `"textfield"`, `"textarea"`, `"editable"`, `"button"`, `"webarea"`) inside `window`.
+    fn focused_element_role(&self, _window: &WindowInfo) -> Option<String> {
+        None
     }
 }
 
@@ -475,6 +498,15 @@ pub struct MockPlatformState {
     pub fail_next_key_tap: bool,
     /// Mock accessibility tree nodes keyed by `window_id`.
     pub ax_trees: HashMap<u32, Vec<AccessibilityNode>>,
+    /// Optional unlisted overlay windows returned by `window_at_point` before `windows`.
+    pub hit_test_overlays: Vec<WindowInfo>,
+    /// Window IDs for which `focus_window` returns `Ok(())` without bringing them to front
+    /// (simulates macOS refusing focus / always-on-top occlusion in tests).
+    pub refuse_focus_window_ids: Vec<u32>,
+    /// Optional focused UI element role per `window_id` for testing blind-typing checks.
+    pub focused_element_roles: HashMap<u32, String>,
+    /// PIDs activated via `activate_pid`.
+    pub activated_pids: Vec<u32>,
     /// Whether `ax_perform_click` succeeds silently (`true`) or falls back to physical click (`false`).
     pub ax_click_succeeds: bool,
     /// Whether `ax_set_value` succeeds silently (`true`) or falls back to physical click+type (`false`).
@@ -511,6 +543,10 @@ impl Default for MockPlatformState {
             fail_next_mouse_click: false,
             fail_next_key_tap: false,
             ax_trees: HashMap::new(),
+            hit_test_overlays: Vec::new(),
+            refuse_focus_window_ids: Vec::new(),
+            focused_element_roles: HashMap::new(),
+            activated_pids: Vec::new(),
             ax_click_succeeds: false,
             ax_set_value_succeeds: false,
             actions: Vec::new(),
@@ -608,11 +644,35 @@ impl PlatformBackend for MockPlatformBackend {
 
     fn window_at_point(&self, x: i32, y: i32) -> ComputerResult<Option<WindowInfo>> {
         let st = self.state.lock();
+        if let Some(overlay) = st
+            .hit_test_overlays
+            .iter()
+            .find(|w| !w.is_minimized && w.contains_point(x, y))
+        {
+            return Ok(Some(overlay.clone()));
+        }
         Ok(st
             .windows
             .iter()
             .find(|w| !w.is_minimized && w.contains_point(x, y))
             .cloned())
+    }
+
+    fn frontmost_pid(&self) -> Option<u32> {
+        let st = self.state.lock();
+        st.windows
+            .iter()
+            .find(|w| w.is_focused && !w.is_minimized)
+            .map(|w| w.pid)
+    }
+
+    fn activate_pid(&self, pid: u32) -> ComputerResult<()> {
+        let mut st = self.state.lock();
+        st.activated_pids.push(pid);
+        for w in &mut st.windows {
+            w.is_focused = w.pid == pid;
+        }
+        Ok(())
     }
 
     fn is_window_elevated(&self, window: &WindowInfo) -> ComputerResult<bool> {
@@ -641,12 +701,15 @@ impl PlatformBackend for MockPlatformBackend {
                 window.window_id
             )));
         };
+        st.actions.push(MockAction::FocusWindow(window.window_id));
+        if st.refuse_focus_window_ids.contains(&window.window_id) {
+            return Ok(());
+        }
         let win = st.windows.remove(idx);
         st.windows.insert(0, win);
         for w in &mut st.windows {
             w.is_focused = w.window_id == window.window_id;
         }
-        st.actions.push(MockAction::FocusWindow(window.window_id));
         Ok(())
     }
 
@@ -897,5 +960,13 @@ impl PlatformBackend for MockPlatformBackend {
             text: text.to_string(),
         });
         Ok(true)
+    }
+
+    fn focused_element_role(&self, window: &WindowInfo) -> Option<String> {
+        self.state
+            .lock()
+            .focused_element_roles
+            .get(&window.window_id)
+            .cloned()
     }
 }

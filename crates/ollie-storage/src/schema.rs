@@ -472,6 +472,10 @@ CREATE INDEX IF NOT EXISTS idx_turns_computer_activity
     ON turns(thread_id) WHERE instr(tool_calls_json, 'computer_') > 0;
 "#;
 
+const SCHEMA_V14_SQL: &str = r#"
+ALTER TABLE turns ADD COLUMN trajectory_json TEXT NOT NULL DEFAULT '[]';
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -499,6 +503,7 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         (11, "pending_messages", SCHEMA_V11_SQL, false),
         (12, "ollie_context", SCHEMA_V12_SQL, false),
         (13, "analytics_and_activity_indexes", SCHEMA_V13_SQL, false),
+        (14, "turn_trajectory", SCHEMA_V14_SQL, false),
     ];
 
     for &(version, name, sql, disable_foreign_keys) in migrations {

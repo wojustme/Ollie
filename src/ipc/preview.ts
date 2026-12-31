@@ -2060,6 +2060,144 @@ export const previewBackend = {
     return clone(turns.slice(Math.max(0, end - limit), end));
   },
 
+  async getThreadTrajectory(threadId: string): Promise<import("./types").ThreadTrajectoryResponse> {
+    const turns = db.turnsByThread[threadId] ?? [];
+    const thread = db.threads.find((t) => t.threadId === threadId);
+    const project = thread?.projectId
+      ? db.projects.find((p) => p.projectId === thread.projectId)
+      : undefined;
+    let activeDurationMs = 0;
+    let callCount = 0;
+    let subCallCount = 0;
+    let modelSteps = 0;
+    let errorCount = 0;
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let totalCacheReadTokens = 0;
+
+    const trajTurns: import("./types").TrajectoryTurn[] = turns.map((turn, idx) => {
+      const prev = idx > 0 ? turns[idx - 1] : null;
+      const steps: import("./types").TrajectoryStep[] = [];
+      if (turn.seq === 1 && project?.systemPrompt?.trim()) {
+        steps.push({
+          kind: "system",
+          id: `${turn.turnId}:sys:init`,
+          event: "initial_prompt",
+          summary: "初始系统提示词",
+          detail: project.systemPrompt,
+          timestamp: turn.startedAt,
+        });
+      }
+      if (prev && prev.executionMode !== turn.executionMode) {
+        steps.push({
+          kind: "context",
+          id: `${turn.turnId}:ctx:policy`,
+          event: "policy_changed",
+          summary: `The user changed the execution mode from "${prev.executionMode}" to "${turn.executionMode}".`,
+          timestamp: turn.startedAt,
+        });
+      }
+      if (prev && (prev.agentId !== turn.agentId || (prev.modelId ?? "") !== (turn.modelId ?? ""))) {
+        steps.push({
+          kind: "context",
+          id: `${turn.turnId}:ctx:model`,
+          event: "model_changed",
+          summary: `[model changed: previous turns used ${prev.agentId}/${prev.modelId ?? "default"}; this turn continues with ${turn.agentId}/${turn.modelId ?? "default"}]`,
+          timestamp: turn.startedAt,
+        });
+      }
+      if (turn.prompt || turn.attachments.length > 0) {
+        steps.push({ kind: "user", id: `${turn.turnId}:usr`, timestamp: turn.startedAt });
+      }
+      for (let i = 0; i < turn.steeringNotes.length; i++) {
+        steps.push({
+          kind: "context",
+          id: `${turn.turnId}:ctx:steer:${i}`,
+          event: "steering",
+          summary: `[steering] ${turn.steeringNotes[i]}`,
+          detail: turn.steeringNotes[i],
+          timestamp: turn.startedAt,
+        });
+      }
+      if (turn.reasoningText.trim()) {
+        steps.push({
+          kind: "assistant",
+          id: `${turn.turnId}:ast:r`,
+          phase: "reasoning",
+          text: turn.reasoningText,
+          startedAt: turn.startedAt,
+          completedAt: turn.completedAt,
+        });
+        modelSteps += 1;
+      }
+      for (const call of turn.toolCalls) {
+        steps.push({ kind: "tool", callId: call.callId });
+        if (call.parentCallId) subCallCount += 1;
+        else callCount += 1;
+        if (call.status === "failed" || call.status === "denied") errorCount += 1;
+      }
+      if (turn.assistantText.trim()) {
+        steps.push({
+          kind: "assistant",
+          id: `${turn.turnId}:ast:t`,
+          phase: "text",
+          text: turn.assistantText,
+          startedAt: turn.startedAt,
+          completedAt: turn.completedAt,
+        });
+        modelSteps += 1;
+      }
+      if (turn.status === "failed") errorCount += 1;
+      if (turn.completedAt) {
+        const diff = Date.parse(turn.completedAt) - Date.parse(turn.startedAt);
+        if (Number.isFinite(diff) && diff > 0) activeDurationMs += diff;
+      }
+      if (turn.usage) {
+        totalInputTokens += turn.usage.inputTokens;
+        totalOutputTokens += turn.usage.outputTokens;
+        totalCacheReadTokens += turn.usage.cacheReadTokens;
+      }
+      return {
+        turnId: turn.turnId,
+        seq: turn.seq,
+        agentId: turn.agentId,
+        modelId: turn.modelId,
+        reasoningEffort: turn.reasoningEffort,
+        executionMode: turn.executionMode,
+        status: turn.status,
+        errorMessage: turn.errorMessage,
+        prompt: turn.prompt,
+        attachments: clone(turn.attachments),
+        steeringNotes: clone(turn.steeringNotes),
+        toolCalls: clone(turn.toolCalls),
+        usage: clone(turn.usage),
+        contextMode: turn.contextMode,
+        reviewOfSeq: turn.reviewOfSeq,
+        handoffFromAgentId: turn.handoffFromAgentId,
+        hasSnapshot: !!(turn.preSnapshotRef && turn.postSnapshotRef),
+        startedAt: turn.startedAt,
+        completedAt: turn.completedAt,
+        steps,
+      };
+    });
+
+    return {
+      threadId,
+      summary: {
+        activeDurationMs,
+        turnCount: trajTurns.length,
+        callCount,
+        subCallCount,
+        modelSteps,
+        errorCount,
+        totalInputTokens,
+        totalOutputTokens,
+        totalCacheReadTokens,
+      },
+      turns: trajTurns,
+    };
+  },
+
   async listSnapshotSeqs(threadId: string): Promise<number[]> {
     return (db.turnsByThread[threadId] ?? [])
       .filter((turn) => turn.preSnapshotRef && turn.postSnapshotRef)

@@ -106,6 +106,8 @@ const enUS = {
   settings: "Settings",
   // Header & Tabs
   tabChat: "Chat",
+  tabTrajectory: "Trajectory",
+  trajectoryToggle: "Toggle Trajectory View",
   tabWorkbench: "Workbench",
   tabDiff: "Diff",
   tabApprovals: "Approvals & questions",
@@ -1080,9 +1082,19 @@ const enUS = {
   computerDriverLabel: "Desktop driver",
   computerDriverPending: "Auto",
   computerDriverAuto: "Auto · Cua Driver",
+  computerDriverAutoDesc:
+    "Prefers Cua background actions without moving your physical cursor; falls back to foreground recovery when blocked.",
   computerDriverFallback: "Auto · Native",
-  computerDriverNative: "Native",
-  computerDriverHint: "Auto prefers Cua background actions. Apps may activate themselves at launch. Explicit focus or blocked click recovery can bring a window forward. Recovery may move the pointer. Native uses foreground input.",
+  computerDriverNative: "Native · Ollie Engine",
+  computerDriverNativeDesc:
+    "Ollie built-in native engine: Electron AX unlock, app launch, content pixel-diff, sparse Appshot, and optional focus restore.",
+  computerDriverHint:
+    "Auto prefers Cua background actions. Native uses Ollie's enhanced built-in engine (Electron AXManualAccessibility, content pixel diff, app launch, and optional auto-restore focus).",
+  computerRestoreFocusLabel: "Restore previous window after input",
+  computerRestoreFocusDesc:
+    "In Native mode, silent accessibility actions stay in the background; when foreground clicks or typing are needed, focus automatically returns to your previous app once the turn completes.",
+  computerScopeDriverHeader: "Driver",
+  computerDriverSwitchedToast: "Switched desktop driver to {driver}",
   computerUseTitle: "Computer Control",
   computerUseSummary: "Control the mouse and keyboard and capture screenshots",
   computerSystemPermissions: "System permissions",
@@ -1196,6 +1208,7 @@ const enUS = {
   computerScopeHiddenBlocked: "{count} protected/blocked window(s) hidden",
   computerScopeStopNow: "Stop desktop control",
   computerScopeOpenSettings: "Computer-Use settings",
+  computerGrantPermissionsAction: "Grant Permissions",
   toolViewScreenshot: "View Screenshot",
   toolScreenshotUnavailable:
     "Preview unavailable (file may have been cleaned up or moved).",
@@ -1311,6 +1324,8 @@ const zhCN: Dictionary = {
   settings: "偏好设置",
   // Header & Tabs
   tabChat: "对话",
+  tabTrajectory: "轨迹",
+  trajectoryToggle: "切换对话 / 轨迹视图",
   tabWorkbench: "工作台",
   tabDiff: "变更",
   tabApprovals: "审批与提问",
@@ -2276,9 +2291,19 @@ const zhCN: Dictionary = {
   computerDriverLabel: "桌面驱动",
   computerDriverPending: "自动",
   computerDriverAuto: "自动 · Cua Driver",
+  computerDriverAutoDesc:
+    "优先用 Cua 后台驱动操作，尽量不移动物理鼠标；遇到遮挡或需聚焦时再置前恢复。",
   computerDriverFallback: "自动 · 原生",
-  computerDriverNative: "原生",
-  computerDriverHint: "自动模式优先用 Cua Driver 在后台操作。部分应用启动时会自行置前。显式聚焦或恢复受阻的点击时可能将窗口置前，恢复点击还可能移动鼠标。原生模式使用前台键鼠。",
+  computerDriverNative: "原生 · Ollie 自研引擎",
+  computerDriverNativeDesc:
+    "自动解锁 Electron 无障碍树、支持应用唤起、内容区像素 Diff、稀疏 Appshot 与操作后自动切回原窗口。",
+  computerDriverHint:
+    "自动模式优先用 Cua Driver 后台操作；原生模式使用 Ollie 自研原生增强引擎（Electron AX 解锁、像素区 Diff、应用唤起与可选操作后自动切回原窗口）。",
+  computerRestoreFocusLabel: "操作后自动切回原窗口",
+  computerRestoreFocusDesc:
+    "原生模式下，静默无障碍操作不会打断当前前台；需要置前目标窗口的物理点击/输入，会在本轮任务结束后自动切回你原本使用的应用。",
+  computerScopeDriverHeader: "驱动引擎",
+  computerDriverSwitchedToast: "已切换桌面驱动为 {driver}",
   computerUseTitle: "桌面操控",
   computerUseSummary: "控制鼠标和键盘，截取屏幕画面",
   computerSystemPermissions: "系统权限",
@@ -2391,6 +2416,7 @@ const zhCN: Dictionary = {
   computerScopeHiddenBlocked: "已自动隐藏 {count} 个受保护/拦截窗口",
   computerScopeStopNow: "停止桌面控制",
   computerScopeOpenSettings: "桌面操控设置",
+  computerGrantPermissionsAction: "前往授权",
   toolViewScreenshot: "查看截图",
   toolScreenshotUnavailable: "无法加载缩略图（截图可能已被清理或移动）。",
   computerHudControlling: "Ollie 正在控制: {target}",

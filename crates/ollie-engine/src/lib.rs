@@ -136,6 +136,7 @@ pub struct OllieEngine {
     bridge: Arc<dyn HostBridge>,
     scheduler: Arc<scheduler::TurnScheduler>,
     running_turns: Mutex<HashMap<String, String>>,
+    live_trajectory_senders: Mutex<HashMap<String, mpsc::Sender<AgentRuntimeEvent>>>,
     pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
     pending_questions: Mutex<HashMap<String, PendingQuestionEntry>>,
     quitting: AtomicBool,
@@ -176,6 +177,7 @@ impl OllieEngine {
             bridge,
             scheduler,
             running_turns: Mutex::new(HashMap::new()),
+            live_trajectory_senders: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
             quitting: AtomicBool::new(false),
@@ -222,6 +224,7 @@ impl OllieEngine {
             bridge,
             scheduler,
             running_turns: Mutex::new(HashMap::new()),
+            live_trajectory_senders: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
             quitting: AtomicBool::new(false),
@@ -594,6 +597,20 @@ impl OllieEngine {
         self.store.list_turns_page(thread_id, before_seq, limit)
     }
 
+    pub fn get_thread_trajectory(
+        &self,
+        thread_id: &str,
+    ) -> OllieResult<ollie_core::ThreadTrajectoryResponse> {
+        self.store.get_thread_trajectory(thread_id)
+    }
+
+    pub(crate) fn push_live_trajectory_step(&self, turn_id: &str, step: ollie_core::TrajectoryStep) {
+        let sender = self.live_trajectory_senders.lock().get(turn_id).cloned();
+        if let Some(tx) = sender {
+            let _ = tx.try_send(AgentRuntimeEvent::TrajectoryStep { step });
+        }
+    }
+
     pub fn stage_attachment(&self, source_path: &str) -> OllieResult<AttachmentRef> {
         if source_path.trim().is_empty() {
             return Err(OllieError::InvalidInput(
@@ -706,6 +723,26 @@ impl OllieEngine {
         self.emit(EngineEvent::ApprovalResolved {
             approval: approval.clone(),
         });
+        let decision_label = match decision {
+            ApprovalDecision::Allow => "allowed",
+            ApprovalDecision::AllowTurn => "allowed for turn",
+            ApprovalDecision::AllowSession => "allowed for session (Auto)",
+            ApprovalDecision::AllowAlways => "allowed always",
+            ApprovalDecision::Deny => "denied",
+        };
+        self.push_live_trajectory_step(
+            &approval.turn_id,
+            ollie_core::TrajectoryStep::Context {
+                id: ollie_core::new_id("tstep"),
+                event: ollie_core::ContextStepKind::Approval,
+                summary: format!(
+                    "[approval {}] {}: {}",
+                    decision_label, approval.tool_name, approval.target_summary
+                ),
+                detail: reason.map(str::to_string),
+                timestamp: now_rfc3339(),
+            },
+        );
         for sibling in auto_resolved {
             self.emit(EngineEvent::ApprovalResolved { approval: sibling });
         }

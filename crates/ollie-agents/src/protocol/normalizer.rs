@@ -28,6 +28,7 @@ pub enum ParsedProtocolEvent {
     },
     ToolStarted {
         call_id: String,
+        parent_call_id: Option<String>,
         tool_name: String,
         summary: String,
     },
@@ -238,8 +239,11 @@ fn parse_jsonrpc_frame(
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
             let tool_name = extract_codex_tool_name(params, item);
             let summary = extract_codex_tool_summary(params, item);
+            let parent_call_id = extract_parent_call_id(params)
+                .or_else(|| item.and_then(extract_parent_call_id));
             vec![ParsedProtocolEvent::ToolStarted {
                 call_id,
+                parent_call_id,
                 tool_name,
                 summary,
             }]
@@ -385,8 +389,11 @@ fn parse_acp_session_update(params: &serde_json::Map<String, Value>) -> Vec<Pars
                         let call_id = str_field(update, "toolCallId")
                             .unwrap_or_else(|| Uuid::new_v4().to_string());
                         let summary = extract_acp_tool_summary(update);
+                        let parent_call_id = extract_parent_call_id(update)
+                            .or_else(|| extract_parent_call_id(params));
                         vec![ParsedProtocolEvent::ToolStarted {
                             call_id,
+                            parent_call_id,
                             tool_name,
                             summary,
                         }]
@@ -608,7 +615,18 @@ fn parse_typed_frame(
         // Claude `--include-partial-messages` SSE wrapper
         "stream_event" => {
             if let Some(inner) = obj.get("event").and_then(Value::as_object) {
-                return parse_json_object(inner);
+                let outer_parent = extract_parent_call_id(obj);
+                let mut evs = parse_json_object(inner);
+                if let Some(parent) = outer_parent {
+                    for ev in &mut evs {
+                        if let ParsedProtocolEvent::ToolStarted { parent_call_id, .. } = ev {
+                            if parent_call_id.is_none() {
+                                *parent_call_id = Some(parent.clone());
+                            }
+                        }
+                    }
+                }
+                return evs;
             }
             Vec::new()
         }
@@ -630,6 +648,8 @@ fn parse_typed_frame(
                     return vec![ParsedProtocolEvent::ToolStarted {
                         call_id: str_field(block, "id")
                             .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                        parent_call_id: extract_parent_call_id(block)
+                            .or_else(|| extract_parent_call_id(obj)),
                         tool_name,
                         summary,
                     }];
@@ -702,6 +722,8 @@ fn parse_typed_frame(
                             events.push(ParsedProtocolEvent::ToolStarted {
                                 call_id: str_field(b, "id")
                                     .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                                parent_call_id: extract_parent_call_id(b)
+                                    .or_else(|| extract_parent_call_id(obj)),
                                 tool_name: tool_name.clone(),
                                 summary,
                             });
@@ -791,6 +813,7 @@ fn parse_typed_frame(
                     .or_else(|| str_field(obj, "callId"))
                     .or_else(|| str_field(obj, "call_id"))
                     .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                parent_call_id: extract_parent_call_id(obj),
                 tool_name,
                 summary: truncate_text(&summary, 160),
             }]
@@ -979,6 +1002,29 @@ fn str_field(map: &serde_json::Map<String, Value>, key: &str) -> Option<String> 
         .and_then(Value::as_str)
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn extract_parent_call_id(map: &serde_json::Map<String, Value>) -> Option<String> {
+    str_field(map, "parent_tool_use_id")
+        .or_else(|| str_field(map, "parentToolCallId"))
+        .or_else(|| str_field(map, "parent_tool_call_id"))
+        .or_else(|| str_field(map, "parentCallId"))
+        .or_else(|| str_field(map, "parent_call_id"))
+        .or_else(|| {
+            map.get("_meta").and_then(Value::as_object).and_then(|meta| {
+                str_field(meta, "parentToolCallId")
+                    .or_else(|| str_field(meta, "parent_tool_call_id"))
+                    .or_else(|| str_field(meta, "parentCallId"))
+                    .or_else(|| {
+                        meta.get("dsh")
+                            .and_then(Value::as_object)
+                            .and_then(|dsh| {
+                                str_field(dsh, "parentToolCallId")
+                                    .or_else(|| str_field(dsh, "parent_tool_call_id"))
+                            })
+                    })
+            })
+        })
 }
 
 fn value_to_id_string(val: &Value) -> String {
@@ -1453,6 +1499,59 @@ mod tests {
                 status: ToolCallStatus::Denied,
                 ..
             }]
+        ));
+    }
+
+    #[test]
+    fn normalizer_extracts_parent_call_ids_from_claude_and_acp_subtools() {
+        let claude_sub = json!({
+            "type": "assistant",
+            "parent_tool_use_id": "task_parent_1",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "sub_read_1",
+                        "name": "Read",
+                        "input": { "file_path": "src/App.tsx" }
+                    }
+                ]
+            }
+        });
+        let claude_events = parse_json_object(claude_sub.as_object().unwrap());
+        assert!(matches!(
+            claude_events.as_slice(),
+            [ParsedProtocolEvent::ToolStarted {
+                call_id,
+                parent_call_id: Some(parent),
+                ..
+            }] if call_id == "sub_read_1" && parent == "task_parent_1"
+        ));
+
+        let acp_sub = json!({
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "cua_child_1",
+                    "kind": "cua",
+                    "title": "cua getCapabilities",
+                    "_meta": {
+                        "dsh": {
+                            "parentToolCallId": "cua_parent_1"
+                        }
+                    }
+                }
+            }
+        });
+        let acp_events = parse_json_object(acp_sub.as_object().unwrap());
+        assert!(matches!(
+            acp_events.as_slice(),
+            [ParsedProtocolEvent::ToolStarted {
+                call_id,
+                parent_call_id: Some(parent),
+                ..
+            }] if call_id == "cua_child_1" && parent == "cua_parent_1"
         ));
     }
 }

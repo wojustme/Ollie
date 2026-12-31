@@ -122,6 +122,18 @@ pub async fn list_turns_page(
 }
 
 #[tauri::command]
+pub async fn get_thread_trajectory(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+) -> Result<ollie_core::ThreadTrajectoryResponse, String> {
+    let engine = Arc::clone(engine.inner());
+    tokio::task::spawn_blocking(move || engine.get_thread_trajectory(&thread_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(err_to_string)
+}
+
+#[tauri::command]
 pub async fn list_pending_messages(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: Option<String>,

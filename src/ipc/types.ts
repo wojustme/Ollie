@@ -202,6 +202,7 @@ export interface ComputerActivity {
 }
 
 export interface ToolCallRecord {
+  parentCallId?: string | null;
   callId: string;
   name: string;
   kind: ToolCallKind;
@@ -210,6 +211,117 @@ export interface ToolCallRecord {
   status: ToolCallStatus;
   startedAt: string;
   completedAt: string | null;
+}
+
+export type SystemStepKind = "initial_prompt" | "prompt_updated";
+export type ContextStepKind =
+  | "policy_changed"
+  | "model_changed"
+  | "environment"
+  | "skill"
+  | "note"
+  | "attachment"
+  | "steering"
+  | "compaction"
+  | "approval"
+  | "question";
+export type AssistantStepPhase = "reasoning" | "text";
+
+export type TrajectoryStep =
+  | {
+      kind: "system";
+      id: string;
+      event: SystemStepKind;
+      summary: string;
+      detail?: string | null;
+      timestamp: string;
+    }
+  | {
+      kind: "context";
+      id: string;
+      event: ContextStepKind;
+      summary: string;
+      detail?: string | null;
+      timestamp: string;
+    }
+  | {
+      kind: "user";
+      id: string;
+      timestamp: string;
+    }
+  | {
+      kind: "model_call";
+      id: string;
+      step: number;
+      model: string;
+      protocol: string;
+      effort?: string | null;
+      toolNames?: string[];
+      hasImage?: boolean;
+      messageCount?: number;
+      inputTokens?: number | null;
+      cacheReadTokens?: number | null;
+      outputTokens?: number | null;
+      estimatedTokens?: boolean;
+      responseSummary?: string | null;
+      returnedTools?: string[];
+      isError?: boolean;
+      requestPreview?: string | null;
+      startedAt: string;
+      completedAt?: string | null;
+    }
+  | {
+      kind: "assistant";
+      id: string;
+      phase: AssistantStepPhase;
+      text: string;
+      startedAt: string;
+      completedAt?: string | null;
+    }
+  | {
+      kind: "tool";
+      callId: string;
+    };
+
+export interface TrajectoryTurn {
+  turnId: string;
+  seq: number;
+  agentId: string;
+  modelId: string | null;
+  reasoningEffort: string | null;
+  executionMode: AgentExecutionMode;
+  status: TurnStatus;
+  errorMessage: string | null;
+  prompt: string;
+  attachments: AttachmentRef[];
+  steeringNotes: string[];
+  toolCalls: ToolCallRecord[];
+  usage: TokenUsage | null;
+  contextMode: ContextExecutionMode;
+  reviewOfSeq?: number | null;
+  handoffFromAgentId?: string | null;
+  hasSnapshot: boolean;
+  startedAt: string;
+  completedAt: string | null;
+  steps: TrajectoryStep[];
+}
+
+export interface ThreadTrajectorySummary {
+  activeDurationMs: number;
+  turnCount: number;
+  callCount: number;
+  subCallCount: number;
+  modelSteps: number;
+  errorCount: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCacheReadTokens: number;
+}
+
+export interface ThreadTrajectoryResponse {
+  threadId: string;
+  summary: ThreadTrajectorySummary;
+  turns: TrajectoryTurn[];
 }
 
 export type PlanItemStatus = "pending" | "in_progress" | "completed";
@@ -652,6 +764,7 @@ export interface ComputerUseSettings {
   allowTerminalApps: boolean;
   customBlockedApps: string[];
   emergencyStopShortcut: string;
+  restorePreviousFocus?: boolean;
 }
 
 export interface DesktopDisplayInfo {
@@ -709,6 +822,7 @@ export interface ComputerControlStatus {
   targetWindowTitle: string | null;
   queuedCount: number;
   emergencyStopShortcut: string;
+  latestScreenshotPath?: string | null;
 }
 
 export type ComputerPermissionKind = "screen_recording" | "accessibility";
@@ -789,6 +903,12 @@ export type EngineEvent =
       threadId: string;
       turnId: string;
       toolCall: ToolCallRecord;
+    }
+  | {
+      type: "trajectory_step_added";
+      threadId: string;
+      turnId: string;
+      step: TrajectoryStep;
     }
   | {
       type: "plan_updated";

@@ -1007,6 +1007,7 @@ mod tests {
             }
             if seq == 4 {
                 t.tool_calls.push(ToolCallRecord {
+                    parent_call_id: None,
                     call_id: "c1".to_string(),
                     name: "edit_file".to_string(),
                     kind: ToolCallKind::Edit,
@@ -1068,6 +1069,7 @@ mod tests {
     fn extract_footprint_collects_files_commands_and_summary() {
         let calls = vec![
             ToolCallRecord {
+                parent_call_id: None,
                 call_id: "1".to_string(),
                 name: "read_file".to_string(),
                 kind: ToolCallKind::Read,
@@ -1078,6 +1080,7 @@ mod tests {
                 completed_at: None,
             },
             ToolCallRecord {
+                parent_call_id: None,
                 call_id: "2".to_string(),
                 name: "edit_file".to_string(),
                 kind: ToolCallKind::Edit,
@@ -1088,6 +1091,7 @@ mod tests {
                 completed_at: None,
             },
             ToolCallRecord {
+                parent_call_id: None,
                 call_id: "3".to_string(),
                 name: "bash".to_string(),
                 kind: ToolCallKind::Shell,

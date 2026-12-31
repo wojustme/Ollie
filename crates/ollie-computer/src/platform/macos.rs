@@ -174,6 +174,7 @@ extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
 
     fn AXUIElementGetTypeID() -> CFTypeID;
+    fn AXUIElementGetPid(element: CFTypeRef, pid: *mut i32) -> i32;
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
     fn AXUIElementCreateSystemWide() -> CFTypeRef;
     fn AXUIElementCopyElementAtPosition(
@@ -633,6 +634,49 @@ impl PlatformBackend for MacosBackend {
         }))
     }
 
+    fn frontmost_pid(&self) -> Option<u32> {
+        frontmost_app_pid()
+    }
+
+    fn activate_pid(&self, pid: u32) -> ComputerResult<()> {
+        if let Some(app) =
+            NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32)
+        {
+            #[allow(deprecated)]
+            let _ =
+                app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        }
+        Ok(())
+    }
+
+    fn launch_app(&self, app_or_bundle: &str) -> ComputerResult<()> {
+        let trimmed = app_or_bundle.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed.starts_with(['-', '.'])
+            || trimmed.contains(['/', '\\', ':', '\0', '\r', '\n'])
+        {
+            return Err(ComputerError::InvalidArgument(
+                "Invalid application name or bundle ID.".into(),
+            ));
+        }
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if trimmed.contains('.') {
+            cmd.arg("-b").arg(trimmed);
+        } else {
+            cmd.arg("-a").arg(trimmed);
+        }
+        let status = cmd.status().map_err(|e| {
+            ComputerError::InputFailed(format!("Failed to invoke /usr/bin/open: {e}"))
+        })?;
+        if !status.success() {
+            return Err(ComputerError::WindowNotFound(format!(
+                "Could not launch or restore application '{trimmed}'."
+            )));
+        }
+        Ok(())
+    }
+
     fn focus_window(&self, window: &WindowInfo) -> ComputerResult<()> {
         let pid = window.pid as i32;
         let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid).ok_or_else(
@@ -647,22 +691,26 @@ impl PlatformBackend for MacosBackend {
         #[allow(deprecated)]
         let activated =
             app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        let ax_trusted = unsafe { AXIsProcessTrusted() };
         if !activated {
             tracing::debug!(
                 pid = window.pid,
                 app = %window.app_name,
-                "NSRunningApplication::activateWithOptions returned false; attempting AX raise"
+                "NSRunningApplication::activateWithOptions returned false; attempting AX frontmost + raise"
             );
+            if ax_trusted {
+                try_ax_set_frontmost(pid);
+            }
         }
 
         // Best-effort AX window raise for multi-window apps when Accessibility is granted
-        if unsafe { AXIsProcessTrusted() } {
+        if ax_trusted {
             try_ax_raise_window(pid, &window.title);
         }
 
-        // Wait synchronously (up to ~250ms) for macOS WindowServer to actually switch
+        // Wait synchronously (up to ~400ms) for macOS WindowServer to actually switch
         // the frontmost application so subsequent clicks/keystrokes never land on Ollie.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
         let mut retried = false;
         while frontmost_app_pid() != Some(window.pid) {
             let now = std::time::Instant::now();
@@ -675,11 +723,17 @@ impl PlatformBackend for MacosBackend {
                 );
                 break;
             }
-            if !retried && deadline.saturating_duration_since(now) <= std::time::Duration::from_millis(120) {
+            if !retried
+                && deadline.saturating_duration_since(now) <= std::time::Duration::from_millis(260)
+            {
                 retried = true;
                 #[allow(deprecated)]
                 let _ = app
                     .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+                if ax_trusted {
+                    try_ax_set_frontmost(pid);
+                    try_ax_raise_window(pid, &window.title);
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -1028,18 +1082,62 @@ impl PlatformBackend for MacosBackend {
         let max_depth = opts.clamped_max_depth();
         let deadline = Instant::now() + Duration::from_millis(opts.clamped_timeout_ms());
 
-        let mut out = Vec::with_capacity(max_elements.min(256));
+        let mut collector = AxTreeCollector::new(max_elements);
         let mut path = Vec::with_capacity(max_depth);
         walk_macos_ax_children(
             win_el.as_ptr(),
             1,
             max_depth,
-            max_elements,
             deadline,
             &mut path,
-            &mut out,
+            &mut collector,
         );
-        Ok(out)
+        Ok(collector.into_nodes())
+    }
+
+    fn focused_element_role(&self, window: &WindowInfo) -> Option<String> {
+        if !unsafe { AXIsProcessTrusted() } {
+            return None;
+        }
+        let app_el = unsafe {
+            OwnedCFType::from_create(AXUIElementCreateApplication(window.pid as i32))
+        }?;
+        let focused = ax_copy_attr(app_el.as_ptr(), "AXFocusedUIElement").or_else(|| {
+            let sys = unsafe { OwnedCFType::from_create(AXUIElementCreateSystemWide()) }?;
+            let el = ax_copy_attr(sys.as_ptr(), "AXFocusedUIElement")?;
+            let mut pid: i32 = 0;
+            let status = unsafe { AXUIElementGetPid(el.as_ptr(), &mut pid) };
+            if status == K_AX_ERROR_SUCCESS && pid == window.pid as i32 {
+                Some(el)
+            } else {
+                None
+            }
+        })?;
+
+        let role = ax_get_string(focused.as_ptr(), "AXRole").unwrap_or_default();
+        let subrole = ax_get_string(focused.as_ptr(), "AXSubrole");
+        if is_macos_secure_role(&role, subrole.as_deref()) {
+            return Some("secure_textfield".to_string());
+        }
+        if ax_get_bool(focused.as_ptr(), "AXEditable") == Some(true) {
+            return Some(
+                map_macos_role(&role, subrole.as_deref())
+                    .unwrap_or("editable")
+                    .to_string(),
+            );
+        }
+        if let Some(mapped) = map_macos_role(&role, subrole.as_deref()) {
+            return Some(mapped.to_string());
+        }
+        if role == "AXWebArea" {
+            return Some("webarea".to_string());
+        }
+        let trimmed = role.trim().trim_start_matches("AX").to_ascii_lowercase();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
     }
 
     fn ax_perform_click(
@@ -1338,8 +1436,36 @@ fn ax_point_belongs_to_window(target: &WindowInfo, x: i32, y: i32) -> Option<boo
         && unsafe { core_foundation::base::CFEqual(actual.as_ptr(), expected.as_ptr()) != 0 })
 }
 
+fn ensure_electron_ax_enabled(pid: u32, app_el: CFTypeRef) {
+    static ENABLED_PIDS: std::sync::LazyLock<Mutex<HashSet<u32>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+    let newly_enabled = {
+        let mut guard = ENABLED_PIDS.lock();
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(pid)
+    };
+    if newly_enabled {
+        // Electron/Chromium apps suppress internal DOM accessibility trees by default
+        // until AXManualAccessibility or AXEnhancedUserInterface is enabled on the app.
+        for attr in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
+            let cf_attr = CFString::new(attr);
+            let _ = unsafe {
+                AXUIElementSetAttributeValue(
+                    app_el,
+                    cf_attr.as_concrete_TypeRef(),
+                    CFBoolean::true_value().as_concrete_TypeRef() as CFTypeRef,
+                )
+            };
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+}
+
 fn find_ax_window_for(window: &WindowInfo) -> Option<OwnedCFType> {
     let app_el = unsafe { OwnedCFType::from_create(AXUIElementCreateApplication(window.pid as i32)) }?;
+    ensure_electron_ax_enabled(window.pid, app_el.as_ptr());
 
     if let Some(wins_val) = ax_copy_attr(app_el.as_ptr(), "AXWindows") {
         unsafe {
@@ -1444,24 +1570,172 @@ fn should_read_macos_value(normalized_role: &str) -> bool {
     )
 }
 
+const MAX_AX_VISITED_NODES: usize = 4_500;
+
+fn is_editable_ax_role(role: &str) -> bool {
+    matches!(
+        role,
+        "textfield" | "textarea" | "secure_textfield" | "combobox"
+    )
+}
+
+fn is_passive_ax_role(role: &str) -> bool {
+    matches!(role, "text" | "row" | "cell" | "tabgroup")
+}
+
+fn is_numeric_badge_noise(title: &str) -> bool {
+    let trimmed = title.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 8
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'/' | b'+' | b'.' | b','))
+}
+
+/// Three-tier accessibility node collector that prevents left-column static text
+/// (e.g. unread badges and long chat lists in 3-column Electron apps) from starving
+/// right-column editable inputs (`textfield` / `textarea`) and action buttons.
+struct AxTreeCollector {
+    max_elements: usize,
+    text_budget: usize,
+    visited: usize,
+    next_seq: usize,
+    total_seen: usize,
+    editable: Vec<(usize, AccessibilityNode)>,
+    interactive: Vec<(usize, AccessibilityNode)>,
+    passive: Vec<(usize, AccessibilityNode)>,
+}
+
+impl AxTreeCollector {
+    fn new(max_elements: usize) -> Self {
+        let text_budget = if max_elements <= 16 {
+            max_elements
+        } else {
+            ((max_elements * 2) / 5).max(16).min(max_elements)
+        };
+        Self {
+            max_elements,
+            text_budget,
+            visited: 0,
+            next_seq: 0,
+            total_seen: 0,
+            editable: Vec::new(),
+            interactive: Vec::with_capacity(max_elements.min(256)),
+            passive: Vec::with_capacity(text_budget.min(128)),
+        }
+    }
+
+    fn should_stop(&self) -> bool {
+        self.visited >= MAX_AX_VISITED_NODES
+    }
+
+    fn push(&mut self, node: AccessibilityNode) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+
+        if is_editable_ax_role(&node.role) {
+            self.total_seen += 1;
+            if self.editable.len() <= self.max_elements {
+                self.editable.push((seq, node));
+            }
+        } else if is_passive_ax_role(&node.role) {
+            if node.role == "text"
+                && self.passive.len() >= 12
+                && is_numeric_badge_noise(&node.title)
+            {
+                return;
+            }
+            self.total_seen += 1;
+            if self.passive.len() < self.text_budget {
+                self.passive.push((seq, node));
+            }
+        } else {
+            self.total_seen += 1;
+            // Keep a modest tail buffer so bottom-right action buttons (e.g. Send) survive
+            // even when a window has more than `max_elements` buttons.
+            let cap = self.max_elements.saturating_mul(2).max(self.max_elements + 1);
+            if self.interactive.len() < cap {
+                self.interactive.push((seq, node));
+            }
+        }
+    }
+
+    fn into_nodes(self) -> Vec<AccessibilityNode> {
+        let max = self.max_elements;
+        let mut selected: Vec<(usize, AccessibilityNode)> = Vec::with_capacity(max + 1);
+        let mut overflow_sample: Option<AccessibilityNode> = None;
+
+        // Tier 0: always include editable inputs first.
+        for (seq, node) in self.editable {
+            if selected.len() < max {
+                selected.push((seq, node));
+            } else if overflow_sample.is_none() {
+                overflow_sample = Some(node);
+            }
+        }
+
+        // Tier 1: fill interactive controls; if they exceed remaining slots, keep head + tail
+        // so both top/left navigation and bottom-right action controls are represented.
+        let rem_for_interactive = max.saturating_sub(selected.len());
+        if self.interactive.len() <= rem_for_interactive {
+            selected.extend(self.interactive);
+        } else if rem_for_interactive > 0 {
+            let head_keep = (rem_for_interactive * 3) / 4;
+            let tail_keep = rem_for_interactive - head_keep;
+            let split_tail = self.interactive.len().saturating_sub(tail_keep);
+            for (idx, item) in self.interactive.into_iter().enumerate() {
+                if idx < head_keep || idx >= split_tail {
+                    selected.push(item);
+                } else if overflow_sample.is_none() {
+                    overflow_sample = Some(item.1);
+                }
+            }
+        } else if overflow_sample.is_none() {
+            overflow_sample = self.interactive.into_iter().next().map(|(_, n)| n);
+        }
+
+        // Tier 2: fill remaining budget with passive labels/text up to text_budget.
+        let rem_for_passive = max.saturating_sub(selected.len()).min(self.text_budget);
+        for (idx, item) in self.passive.into_iter().enumerate() {
+            if idx < rem_for_passive {
+                selected.push(item);
+            } else if overflow_sample.is_none() {
+                overflow_sample = Some(item.1);
+            }
+        }
+
+        // Restore exact DFS document order so tree indentation and spatial flow stay natural.
+        selected.sort_by_key(|(seq, _)| *seq);
+        let mut out: Vec<AccessibilityNode> = selected.into_iter().map(|(_, n)| n).collect();
+
+        // Preserve `build_snapshot_output`'s `raw_nodes.len() > max_elements` truncation signal.
+        if self.total_seen > max && out.len() == max {
+            if let Some(extra) = overflow_sample.or_else(|| out.last().cloned()) {
+                out.push(extra);
+            }
+        }
+        out
+    }
+}
+
 fn walk_macos_ax_children(
     parent: CFTypeRef,
     depth: usize,
     max_depth: usize,
-    max_elements: usize,
     deadline: Instant,
     path: &mut Vec<usize>,
-    out: &mut Vec<AccessibilityNode>,
+    collector: &mut AxTreeCollector,
 ) {
-    if depth > max_depth || out.len() > max_elements || Instant::now() >= deadline {
+    if depth > max_depth || collector.should_stop() || Instant::now() >= deadline {
         return;
     }
 
     let children = ax_get_children(parent);
     for (idx, child) in children.into_iter().enumerate() {
-        if out.len() > max_elements || Instant::now() >= deadline {
+        if collector.should_stop() || Instant::now() >= deadline {
             break;
         }
+        collector.visited += 1;
         path.push(idx);
 
         let role = ax_get_string(child.as_ptr(), "AXRole").unwrap_or_default();
@@ -1524,20 +1798,19 @@ fn walk_macos_ax_children(
                     ax_path: path.clone(),
                 };
                 node.sanitize_security();
-                out.push(node);
+                collector.push(node);
             }
         }
 
         // Recurse into children (including AXWebArea, AXGroup, AXScrollArea, AXRow, AXCell, AXTabGroup, etc.)
-        if depth < max_depth && out.len() <= max_elements && Instant::now() < deadline {
+        if depth < max_depth && !collector.should_stop() && Instant::now() < deadline {
             walk_macos_ax_children(
                 child.as_ptr(),
                 depth + 1,
                 max_depth,
-                max_elements,
                 deadline,
                 path,
-                out,
+                collector,
             );
         }
 
@@ -1602,6 +1875,22 @@ fn lookup_process_identifier(pid: u32, fallback_owner: &str) -> String {
         }
     }
     fallback_owner.to_string()
+}
+
+fn try_ax_set_frontmost(pid: i32) {
+    unsafe {
+        let app_el = AXUIElementCreateApplication(pid);
+        if app_el.is_null() {
+            return;
+        }
+        let frontmost_attr = CFString::new("AXFrontmost");
+        let _ = AXUIElementSetAttributeValue(
+            app_el,
+            frontmost_attr.as_concrete_TypeRef(),
+            CFBoolean::true_value().as_concrete_TypeRef() as CFTypeRef,
+        );
+        CFRelease(app_el);
+    }
 }
 
 fn try_ax_raise_window(pid: i32, expected_title: &str) {
@@ -2157,5 +2446,148 @@ mod tests {
             );
         });
         handle.join().expect("worker thread should finish cleanly");
+    }
+
+    #[test]
+    fn ax_tree_collector_protects_right_column_inputs_and_buttons_from_left_column_static_text() {
+        let mut collector = AxTreeCollector::new(200);
+        // Simulate 240 left-column static texts + unread numeric badges
+        for i in 0..240 {
+            let title = if i % 4 == 0 {
+                format!("{}", 10 + i)
+            } else {
+                format!("群聊名称 {i}")
+            };
+            collector.push(AccessibilityNode {
+                role: "text".to_string(),
+                title,
+                value: None,
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                x: 100,
+                y: 100 + i * 20,
+                width: 120,
+                height: 16,
+                depth: 8,
+                ax_path: vec![0, i as usize],
+            });
+        }
+        // Simulate 35 left/mid navigation buttons
+        for i in 0..35 {
+            collector.push(AccessibilityNode {
+                role: "button".to_string(),
+                title: format!("NavBtn {i}"),
+                value: None,
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                x: 50,
+                y: 50 + i * 24,
+                width: 60,
+                height: 24,
+                depth: 8,
+                ax_path: vec![1, i as usize],
+            });
+        }
+        // Right-column composer textarea & Send button appearing AFTER 275 earlier nodes
+        collector.push(AccessibilityNode {
+            role: "textarea".to_string(),
+            title: "沟通时请保持公开可接受".to_string(),
+            value: None,
+            enabled: true,
+            focused: false,
+            is_secure: false,
+            x: 800,
+            y: 900,
+            width: 900,
+            height: 80,
+            depth: 20,
+            ax_path: vec![2, 0],
+        });
+        collector.push(AccessibilityNode {
+            role: "button".to_string(),
+            title: "发送".to_string(),
+            value: None,
+            enabled: true,
+            focused: false,
+            is_secure: false,
+            x: 1700,
+            y: 940,
+            width: 60,
+            height: 30,
+            depth: 20,
+            ax_path: vec![2, 1],
+        });
+
+        let nodes = collector.into_nodes();
+        // 80 static text cap + 35 nav buttons + 1 textarea + 1 Send button = 117 (cleanly bounded!)
+        assert_eq!(nodes.len(), 117, "expected 117 kept nodes, got {}", nodes.len());
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.role == "textarea" && n.title == "沟通时请保持公开可接受"),
+            "right-column composer textarea must survive 240 left-column static texts"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.role == "button" && n.title == "发送"),
+            "right-column Send button must survive 240 left-column static texts"
+        );
+        let text_count = nodes.iter().filter(|n| n.role == "text").count();
+        assert_eq!(text_count, 80, "static text must be capped at 40% (80)");
+
+        // Even when interactive buttons alone exceed max_elements, editable + tail Send button survive
+        let mut dense = AxTreeCollector::new(200);
+        for i in 0..250 {
+            dense.push(AccessibilityNode {
+                role: "button".to_string(),
+                title: format!("Btn {i}"),
+                value: None,
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                x: 50,
+                y: 50 + i * 10,
+                width: 60,
+                height: 20,
+                depth: 8,
+                ax_path: vec![0, i as usize],
+            });
+        }
+        dense.push(AccessibilityNode {
+            role: "textarea".to_string(),
+            title: "沟通时请保持公开可接受".to_string(),
+            value: None,
+            enabled: true,
+            focused: false,
+            is_secure: false,
+            x: 800,
+            y: 900,
+            width: 900,
+            height: 80,
+            depth: 20,
+            ax_path: vec![2, 0],
+        });
+        dense.push(AccessibilityNode {
+            role: "button".to_string(),
+            title: "发送".to_string(),
+            value: None,
+            enabled: true,
+            focused: false,
+            is_secure: false,
+            x: 1700,
+            y: 940,
+            width: 60,
+            height: 30,
+            depth: 20,
+            ax_path: vec![2, 1],
+        });
+        let dense_nodes = dense.into_nodes();
+        assert!(dense_nodes.len() > 200, "expected truncation signal when > 200 buttons");
+        let dense_visible = &dense_nodes[..200];
+        assert!(dense_visible.iter().any(|n| n.role == "textarea"));
+        assert!(dense_visible.iter().any(|n| n.title == "发送"));
     }
 }

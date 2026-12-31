@@ -15,7 +15,7 @@ impl McpTool for OpenApp {
         props.insert("app".into(), json!({"type":"string","minLength":1,"maxLength":128,"description":"Exact application name. No path, URL or arguments."}));
         ToolSpec {
             name: "computer_open_app".into(),
-            description: "Activate an existing window by exact application name. Starting a closed app requires Cua Driver.".into(),
+            description: "Launch, restore, or activate an installed application by exact application name (e.g. 飞书).".into(),
             input_schema: json!({"type":"object","properties":merge_post_capture_props(props),"required":["app"],"additionalProperties":false}),
             annotations: ToolAnnotations::interactive(),
         }
@@ -31,10 +31,37 @@ impl McpTool for OpenApp {
                 .provider
                 .acquire_interactive("computer_open_app")
                 .await?;
+            let prev_pid = self.manager.backend().frontmost_pid();
+            let raw_name = args["app"].as_str().unwrap_or("").trim().to_string();
             let app = requested(&args, &self.manager, &ctx.scope)?;
-            let target = find(&self.manager, &ctx.scope, &app, None)
-                .await?
-                .ok_or("No visible window. Use Auto with Cua Driver to start an installed app.")?;
+            let mut target = find(&self.manager, &ctx.scope, &app, None).await?;
+            let mut launched = false;
+            if target.is_none() {
+                if matches!(ctx.scope, ComputerScope::LockedWindow { .. }) {
+                    return Err("No visible window in locked scope.".into());
+                }
+                let launch_arg = if app.contains('.') {
+                    app.clone()
+                } else {
+                    raw_name
+                };
+                let m = self.manager.clone();
+                tokio::task::spawn_blocking(move || m.backend().launch_app(&launch_arg))
+                    .await
+                    .map_err(|_| STALE.to_string())?
+                    .map_err(|e| e.to_string())?;
+                launched = true;
+                for _ in 0..16 {
+                    target = find(&self.manager, &ctx.scope, &app, None).await?;
+                    if target.is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(125)).await;
+                }
+            }
+            let target = target.ok_or(
+                "Launch requested, but no visible window appeared yet. Wait briefly or check computer_windows.",
+            )?;
             let m = self.manager.clone();
             let (id, scope) = (ctx.session_id.clone(), ctx.scope.clone());
             let win = tokio::task::spawn_blocking(move || {
@@ -46,10 +73,33 @@ impl McpTool for OpenApp {
             if win.pid != target.pid || !win.is_focused {
                 return Err("focus_not_confirmed".to_string());
             }
+            maybe_record_focus_preempted(&*lease, prev_pid, Some(win.pid), false, &self.manager);
             lease.update_target(Some(&win.app_name), Some(&win.title));
+            let displays = {
+                let m = self.manager.clone();
+                tokio::task::spawn_blocking(move || m.backend().list_displays().unwrap_or_default())
+                    .await
+                    .unwrap_or_default()
+            };
+            let payload = json!({
+                "driver": "native",
+                "window": enrich_window_json(&win, &displays),
+                "selected": true,
+                "raised": true,
+                "verified": true,
+                "launchRequested": launched,
+                "windowReady": true,
+            });
             Ok::<_, String>(
-                finalize_interactive_result(&self.manager, &ctx, &win, Some(win.window_id), post)
-                    .await,
+                finalize_interactive_result_with_provider(
+                    &self.manager,
+                    &ctx,
+                    Some(&*self.provider),
+                    &payload,
+                    Some(win.window_id),
+                    post,
+                )
+                .await,
             )
         };
         run.await.unwrap_or_else(ToolCallOutput::error)
@@ -198,8 +248,9 @@ impl Call<'_> {
         state.capture = None;
         state.window = Some(win.clone());
         m.set_last_target_window(&self.ctx.session_id, Some(win.clone()));
+        let win_json = self.window_json(&win).await;
         Ok(json!({
-            "window":win, "selected":true, "raised":false, "verified":true,
+            "window":win_json, "selected":true, "raised":false, "verified":true,
             "launchRequested":launched, "windowReady":true
         }))
     }

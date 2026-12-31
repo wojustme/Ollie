@@ -43,6 +43,16 @@ pub enum ComputerError {
     #[error("Window not found: {0}")]
     WindowNotFound(String),
 
+    #[error(
+        "Target window '{expected_app}' (#{expected_window_id}) is occluded at the requested point by '{occluding_app}' (#{occluding_window_id}). Call computer_focus_window first or verify the target window is visible."
+    )]
+    TargetOccluded {
+        expected_app: String,
+        expected_window_id: u32,
+        occluding_app: String,
+        occluding_window_id: u32,
+    },
+
     #[error("Coordinate ({x:.1}, {y:.1}) is outside viewport bounds ({width}x{height})")]
     OutOfBounds {
         x: f64,

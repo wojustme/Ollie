@@ -43,7 +43,8 @@ impl Call<'_> {
                     .manager
                     .set_last_target_window(&self.ctx.session_id, Some(win.clone()));
                 state.window = Some(win.clone());
-                return Ok(json!({"window":win,"selected":true,"raised":true,"verified":true}));
+                let win_json = self.window_json(&win).await;
+                return Ok(json!({"window":win_json,"selected":true,"raised":true,"verified":true}));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

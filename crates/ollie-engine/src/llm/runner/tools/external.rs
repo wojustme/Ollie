@@ -628,19 +628,62 @@ fn computer_receipt(
     {
         fields.push(format!("window={id}"));
     }
-    for key in ["driver", "code", "effect", "delivery", "route", "recoveredFrom", "captureCode", "committed"] {
+    for key in ["driver", "code", "effect", "delivery", "route", "recoveredFrom", "captureCode", "committed", "axQuality"] {
         if let Some(value) = data[key].as_str().filter(|s| {
             !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
         }) {
             fields.push(format!("{key}={value}"));
         }
     }
-    for key in ["executed", "verified", "submitted", "raised", "windowReady", "treeChanged", "imageChanged", "sessionReset", "safeToRetry"] {
+    if let Some(focused) = data["isFocused"]
+        .as_bool()
+        .or_else(|| data["window"]["isFocused"].as_bool())
+    {
+        fields.push(format!("focused={focused}"));
+    }
+    for key in ["executed", "verified", "submitted", "raised", "windowReady", "treeChanged", "imageChanged", "appshot", "sessionReset", "safeToRetry"] {
         if let Some(value) = data[key].as_bool() {
             fields.push(format!("{key}={value}"));
         }
     }
+    if let Some(streak) = data["unchangedStreak"].as_u64().filter(|n| *n >= 2) {
+        fields.push(format!("unchangedStreak={streak}"));
+    }
+    if let Some(path) = data["screenshot"]["path"]
+        .as_str()
+        .or_else(|| data["path"].as_str())
+        .and_then(safe_screenshot_receipt_path)
+    {
+        fields.push(format!("screenshot=\"{path}\""));
+    }
     fields.join(" ")
+}
+
+fn safe_screenshot_receipt_path(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\'' | '`'))
+    {
+        return None;
+    }
+    let path = std::path::Path::new(trimmed);
+    let file_name = path.file_name()?.to_str()?;
+    let parent_name = path.parent()?.file_name()?.to_str()?;
+    if !parent_name.eq_ignore_ascii_case("screenshots") {
+        return None;
+    }
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    if !matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg") {
+        return None;
+    }
+    let rest = stem.strip_prefix("shot-")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    Some(trimmed)
 }
 
 fn suite_result(result: ToolCallOutput, vision: bool) -> ResultData {
@@ -708,6 +751,43 @@ mod tests {
             assert_eq!(text.contains("private"), !repeated);
             assert!(text.contains("windowId"));
         }
+
+        let mut shot = ToolCallOutput::text(
+            json!({
+                "driver": "cua",
+                "targetWindowId": 42,
+                "isFocused": false,
+                "imageChanged": false,
+                "unchangedStreak": 3,
+                "screenshot": {
+                    "width": 1280,
+                    "height": 700,
+                    "path": "/Users/test/.ollie/computer/screenshots/shot-1700000000000-abcd1234.png"
+                }
+            })
+            .to_string(),
+        );
+        let receipt = computer_receipt("computer_screenshot", &mut shot, &previous);
+        assert!(receipt.contains("focused=false"), "receipt: {receipt}");
+        assert!(receipt.contains("unchangedStreak=3"), "receipt: {receipt}");
+        assert!(
+            receipt.contains(
+                "screenshot=\"/Users/test/.ollie/computer/screenshots/shot-1700000000000-abcd1234.png\""
+            ),
+            "receipt: {receipt}"
+        );
+
+        // Untrusted paths outside screenshots/shot-*.{png,jpg} are never leaked into receipts.
+        let mut unsafe_shot = ToolCallOutput::text(
+            json!({
+                "driver": "cua",
+                "targetWindowId": 42,
+                "screenshot": { "path": "/Users/test/.ssh/id_rsa" }
+            })
+            .to_string(),
+        );
+        let receipt = computer_receipt("computer_screenshot", &mut unsafe_shot, &previous);
+        assert!(!receipt.contains("screenshot="), "receipt: {receipt}");
     }
 
     #[test]

@@ -123,6 +123,8 @@ pub enum AgentRuntimeEvent {
     #[serde(rename_all = "camelCase")]
     PlanUpdated { plan_items: Vec<PlanItem> },
     #[serde(rename_all = "camelCase")]
+    TrajectoryStep { step: ollie_core::TrajectoryStep },
+    #[serde(rename_all = "camelCase")]
     UsageUpdated { usage: TokenUsage },
     #[serde(rename_all = "camelCase")]
     ModelsDiscovered {
@@ -646,15 +648,32 @@ impl TurnAccumulator {
         tool_name: String,
         summary: String,
     ) -> ToolCallRecord {
+        self.record_tool_started_with_parent(call_id, None, tool_name, summary)
+    }
+
+    pub fn record_tool_started_with_parent(
+        &mut self,
+        call_id: String,
+        parent_call_id: Option<String>,
+        tool_name: String,
+        summary: String,
+    ) -> ToolCallRecord {
         let now = Utc::now().to_rfc3339();
         let kind = classify_tool_kind(&tool_name);
+        let resolved_parent = parent_call_id
+            .filter(|p| !p.trim().is_empty() && p != &call_id)
+            .or_else(|| self.infer_active_parent(&tool_name, &call_id));
         if let Some(existing) = self.tools.get_mut(&call_id) {
             if !summary.is_empty() && existing.input_summary.is_empty() {
                 existing.input_summary = summary;
             }
+            if existing.parent_call_id.is_none() && resolved_parent.is_some() {
+                existing.parent_call_id = resolved_parent;
+            }
             return existing.clone();
         }
         let rec = ToolCallRecord {
+            parent_call_id: resolved_parent,
             call_id: call_id.clone(),
             name: tool_name,
             kind,
@@ -667,6 +686,32 @@ impl TurnAccumulator {
         self.tool_order.push(call_id.clone());
         self.tools.insert(call_id, rec.clone());
         rec
+    }
+
+    fn infer_active_parent(&self, tool_name: &str, call_id: &str) -> Option<String> {
+        let lower = tool_name.to_ascii_lowercase();
+        let is_cua_child = lower == "cua" || lower.starts_with("cua.");
+        let is_subagent_child = tool_name == "subAgentActivity";
+        if !is_cua_child && !is_subagent_child {
+            return None;
+        }
+        self.tool_order.iter().rev().find_map(|id| {
+            if id == call_id {
+                return None;
+            }
+            let cand = self.tools.get(id)?;
+            if cand.status != ToolCallStatus::Running || cand.parent_call_id.is_some() {
+                return None;
+            }
+            let cand_lower = cand.name.to_ascii_lowercase();
+            if is_cua_child && cand_lower.contains("cua_run_code") {
+                return Some(id.clone());
+            }
+            if is_subagent_child && cand.name == "collabAgentToolCall" {
+                return Some(id.clone());
+            }
+            None
+        })
     }
 
     pub fn append_tool_output_delta(&mut self, call_id: &str, delta: &str) {
@@ -736,6 +781,7 @@ impl TurnAccumulator {
         };
         let kind = classify_tool_kind(&resolved_name);
         let rec = ToolCallRecord {
+            parent_call_id: self.infer_active_parent(&resolved_name, &call_id),
             call_id: call_id.clone(),
             name: resolved_name,
             kind,

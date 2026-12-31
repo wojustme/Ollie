@@ -15,8 +15,11 @@ import {
 } from "lucide-react";
 import { useI18n } from "../i18n";
 import * as cmd from "../ipc/commands";
-import { DEFAULT_THREAD_COMPUTER_SCOPE } from "../ipc/computer";
-import { isDraftThreadId, storeActions, useStoreSelector } from "../ipc/store";
+import {
+  DEFAULT_THREAD_COMPUTER_SCOPE,
+  normalizeComputerUseSettings,
+} from "../ipc/computer";
+import { isDraftThreadId, pushToast, storeActions, useStoreSelector } from "../ipc/store";
 import type { DesktopWindowInfo, ThreadComputerScope } from "../ipc/types";
 
 interface ComputerScopePillProps {
@@ -33,6 +36,12 @@ export const ComputerScopePill: React.FC<ComputerScopePillProps> = React.memo(
       isDraftThreadId(threadId) && Boolean(s.preparingThreads[threadId])
     );
     const controlStatus = useStoreSelector((s) => s.computerControlStatus);
+    const settings = useStoreSelector((s) => s.settings);
+    const computerUse = useMemo(
+      () => normalizeComputerUseSettings(settings?.computerUse),
+      [settings?.computerUse]
+    );
+    const activeDriver = computerUse.driver;
 
     const [open, setOpen] = useState(false);
     const [windows, setWindows] = useState<DesktopWindowInfo[]>([]);
@@ -112,6 +121,29 @@ export const ComputerScopePill: React.FC<ComputerScopePillProps> = React.memo(
         document.removeEventListener("keydown", onKeyDown);
       };
     }, [open, dismiss]);
+
+    const handleSelectDriver = async (driver: "auto" | "native") => {
+      if (saving || controlStatus?.active || activeDriver === driver) return;
+      setSaving(true);
+      try {
+        await storeActions.updateSettings({
+          computerUse: { ...computerUse, driver },
+        });
+        pushToast(
+          t("computerDriverSwitchedToast", {
+            driver:
+              driver === "native"
+                ? t("computerDriverNative")
+                : t("computerDriverAuto"),
+          }),
+          "info"
+        );
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), "error");
+      } finally {
+        setSaving(false);
+      }
+    };
 
     const handleSelectScope = async (next: ThreadComputerScope) => {
       if (saving || materializing) return;
@@ -267,6 +299,33 @@ export const ComputerScopePill: React.FC<ComputerScopePillProps> = React.memo(
                   className={loadingWindows ? "spin" : ""}
                 />
               </button>
+            </div>
+
+            {/* Driver Switcher */}
+            <div className="computer-scope-driver-bar">
+              <span className="computer-scope-driver-label">
+                {t("computerScopeDriverHeader")}
+              </span>
+              <div className="computer-scope-driver-seg" role="group" aria-label={t("computerDriverLabel")}>
+                <button
+                  type="button"
+                  className={`computer-scope-driver-btn${activeDriver === "auto" ? " is-active" : ""}`}
+                  disabled={saving || Boolean(controlStatus?.active)}
+                  title={t("computerDriverHint")}
+                  onClick={() => void handleSelectDriver("auto")}
+                >
+                  Cua
+                </button>
+                <button
+                  type="button"
+                  className={`computer-scope-driver-btn${activeDriver === "native" ? " is-active" : ""}`}
+                  disabled={saving || Boolean(controlStatus?.active)}
+                  title={t("computerDriverNativeDesc")}
+                  onClick={() => void handleSelectDriver("native")}
+                >
+                  Native
+                </button>
+              </div>
             </div>
 
             {/* Core Scope Modes */}
