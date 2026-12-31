@@ -261,6 +261,10 @@ PDF 仅提取未加密文档的文字层，最多 128 页，扫描件需先做�
 
 「内置工具 → 桌面操控」默认关闭，启用后能发送真实键鼠输入。macOS 截图需要屏幕录制权限，读取界面和输入需要辅助功能权限。Windows 上通常无法操作权限更高的窗口。
 
+- 「桌面驱动」默认选「自动」。macOS 14 及以上和 Windows x64 优先使用内置 [Cua Driver](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.89.0)，一次读取一个已授权窗口，在后台操作。缺少随包驱动或系统不支持时使用原生后端。需要整屏、区域截图或前台键鼠操作时可手动选「原生」。
+- 自动模式下，智能体可以通过 `computer_open_app` 按名称打开已安装的应用，或直接使用已有窗口。Cua 默认在后台打开或选中窗口，应用自身仍可能置前。`computer_focus_window` 会主动置前并核验焦点。原生模式只支持激活已有窗口。
+- Cua 明确拒绝一次无修饰键的鼠标左键单击并报告目标被遮挡时，Ollie 可以将目标窗口置前。只有再次确认窗口身份、截图和点击位置后，才会通过原生后端移动鼠标并单击一次。飞书同尺寸的无标题覆盖层还需要系统无障碍检查确认命中主窗口。无法确认时停止操作。
+- 输入或提交结果不确定时，先核对界面再继续。Ollie 不会自动重发文字或回车。内置智能体的工具记录保留错误码、窗口编号和验证结果等诊断信息，不记录输入内容或窗口标题。
 - 先核对全局急停键已注册。默认组合键为 macOS `⌘+Shift+Esc`、Windows `Alt+Shift+Esc`。出现意外操作时，按急停键或点击悬浮窗的停止按钮，释放按键并取消正在控制和排队等待控制的轮次。
 - 在对话中检查「电脑控制」范围。新会话默认全桌面，可限定应用、锁定窗口或暂停。应用范围包括该应用的所有窗口。锁定窗口失效或重启 Ollie 后需重新选择窗口。
 - 默认拦截已识别的终端、密码管理器等敏感应用。截图仍可能含其他窗口的信息，请先移开敏感内容。可在设置中清理电脑截图。
@@ -531,6 +535,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ### 构建与发布
 
 - `pnpm run build` 将前端构建到 `dist/`。`pnpm tauri:build` 会自动执行前端构建，当前平台的桌面安装包默认在 `target/release/bundle/` 下。
+- `pnpm tauri:dev`、`pnpm tauri:build` 和 `pnpm tauri bundle` 通过[构建脚本](scripts/cua-driver.mjs)按目标平台准备 Cua Driver 0.89.0。首次构建需要联网下载，后续复用 `target/cua-driver/` 中的压缩包，每次解压前校验 SHA-256。macOS arm64、x64 和 Windows x64 构建会打入驱动与许可证。直接运行 `pnpm exec tauri` 会跳过这一步。
 - `pnpm run build:extension` 在 `dist/` 生成 ZIP 和 CRX3。未设置 `CHROME_EXTENSION_PEM` 时，[打包脚本](scripts/build-chrome-extension.mjs)使用临时签名密钥，CRX 的 ID 可能与预期不符。本地调试可直接加载桌面端提供的已解压目录。
 - 正式桌面包会嵌入 Linux x64 静态助手。自行构建时，在编译前将 `OLLIE_BUNDLE_LINUX_HELPER` 指向助手的绝对路径。也可以在运行时用 `OLLIE_LINUX_HELPER` 指定本地文件。交叉编译命令见 [SSH 开发与验证](docs/remote-ssh.md#开发与验证)。
 

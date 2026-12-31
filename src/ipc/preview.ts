@@ -1329,6 +1329,7 @@ function createInitialDb(): PreviewDb {
         customExtensionIds: [],
       },
       computerUse: {
+        driver: "auto",
         enabled: false,
         maxScreenshotDimension: 1280,
         allowTerminalApps: false,
@@ -1366,6 +1367,7 @@ function createInitialDb(): PreviewDb {
       error: null,
     },
     computerDoctor: {
+      cuaAvailable: true,
       supported: true,
       platform: "macos",
       screenRecordingGranted: true,

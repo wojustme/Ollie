@@ -1,3 +1,4 @@
+import { addCuaConfig } from "./cua-driver.mjs";
 import tauri from "@tauri-apps/cli";
 import { localIdentity, needsLocalSigning } from "./macos-signing.mjs";
 
@@ -7,6 +8,7 @@ try {
   if (needsLocalSigning(args, process.platform, process.env)) {
     process.env.APPLE_SIGNING_IDENTITY = localIdentity(process.env.OLLIE_SIGNING_IDENTITY);
   }
+  addCuaConfig(args);
   await tauri.run(args, "pnpm tauri");
 } catch (error) {
   console.error(error.message);

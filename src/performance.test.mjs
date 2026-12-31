@@ -3050,7 +3050,9 @@ test("Computer-Use pure helpers parse blocked apps, shortcuts, byte sizes, and s
   assert.equal(formatByteSize(1_572_864), "1.5 MB");
 
   const macDefaults = normalizeComputerUseSettings(undefined, "macos");
+  assert.equal(normalizeComputerUseSettings({ driver: "native" }).driver, "native");
   assert.deepEqual(macDefaults, {
+    driver: "auto",
     enabled: false,
     maxScreenshotDimension: 1280,
     allowTerminalApps: false,
@@ -3094,8 +3096,8 @@ test("Computer-Use pure helpers parse blocked apps, shortcuts, byte sizes, and s
   // Computer-Use v1.5 i18n badge & subtitle checks
   const tEn = createTranslator("en-US");
   const tZh = createTranslator("zh-CN");
-  assert.equal(tEn("computerUseBuiltinBadge"), "ollie_computer · 13 tools");
-  assert.equal(tZh("computerUseBuiltinBadge"), "ollie_computer · 13 个工具");
+  assert.equal(tEn("computerUseBuiltinBadge"), "ollie_computer · 14 tools");
+  assert.equal(tZh("computerUseBuiltinBadge"), "ollie_computer · 14 个工具");
   assert.match(tEn("computerUseSubtitle"), /AXTree \/ UIAutomation/);
   assert.match(tEn("computerUseSubtitle"), /batching/i);
   assert.match(tEn("computerUseSubtitle"), /screenshots/i);

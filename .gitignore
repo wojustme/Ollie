@@ -17,3 +17,6 @@ Thumbs.db
 
 # Tauri generated schemas
 /src-tauri/gen
+
+# Pinned Cua Driver staging (scripts/cua-driver.mjs)
+/src-tauri/binaries/

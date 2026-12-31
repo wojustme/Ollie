@@ -29,7 +29,7 @@ use ollie_core::{
 };
 use ollie_mcp::{
     ComputerBridge, ComputerLeaseGuard, ComputerLeaseProvider, ComputerToolContext,
-    ComputerToolSuite,
+    ComputerToolSuite, CuaDriver,
 };
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -101,10 +101,12 @@ fn to_desktop_window_info(win: WindowInfo) -> DesktopWindowInfo {
 
 fn to_doctor_status(
     report: DoctorReport,
+    cua_available: bool,
     emergency_stop_shortcut: String,
     shortcut_registered: bool,
 ) -> ComputerDoctorStatus {
     ComputerDoctorStatus {
+        cua_available,
         supported: report.supported,
         platform: report.platform,
         screen_recording_granted: report.screen_recording_granted,
@@ -242,6 +244,7 @@ impl LeaseState {
 /// Shared coordinator state kept separate from [`ComputerBridge`] listeners so bridge accept tasks
 /// never create an `Arc` reference cycle back to [`ComputerCoordinator`].
 struct CoordinatorInner {
+    cua: Arc<CuaDriver>,
     manager: Arc<ComputerManager>,
     bridge: Arc<dyn HostBridge>,
     emergency_stop_shortcut: RwLock<String>,
@@ -354,6 +357,7 @@ impl CoordinatorInner {
     }
 
     fn release_paused_thread(&self, thread_id: &str) {
+        self.cua.reset(thread_id);
         let (released_holder, has_waiter) = {
             let mut state = self.lease_state.lock();
             // Only clear the active holder immediately when no interactive tool call is
@@ -420,6 +424,9 @@ impl CoordinatorInner {
             }
         };
 
+        if removed_turn.is_some() {
+            self.cua.reset(thread_id);
+        }
         let was_cancelled = removed_turn
             .as_ref()
             .is_some_and(|t| t.cancel_flag.is_cancelled() || t.turn_cancel.is_cancelled());
@@ -456,6 +463,7 @@ impl CoordinatorInner {
     }
 
     fn cancel_thread(&self, thread_id: &str) {
+        self.cua.reset(thread_id);
         let mut cancelled_any = false;
         if let Some(turn) = self.active_turns.lock().get(thread_id).cloned() {
             turn.cancel_flag.cancel();
@@ -567,6 +575,7 @@ impl CoordinatorInner {
     }
 
     fn emergency_stop(&self) -> Vec<String> {
+        self.cua.stop();
         if let Err(err) = self.manager.emergency_release_all() {
             warn!(error = %err, "emergency_release_all reported an error");
         }
@@ -974,6 +983,10 @@ impl ComputerCoordinator {
         })));
 
         let inner = Arc::new(CoordinatorInner {
+            #[cfg(not(test))]
+            cua: Arc::new(CuaDriver::bundled(settings.driver)),
+            #[cfg(test)]
+            cua: Arc::new(CuaDriver::default()),
             manager,
             bridge,
             emergency_stop_shortcut: RwLock::new(settings.emergency_stop_shortcut.clone()),
@@ -1009,6 +1022,7 @@ impl ComputerCoordinator {
             builtin: Some((thread_id.to_owned(), scope)),
         });
         ComputerToolSuite::with_provider(Arc::clone(&self.inner.manager), provider)
+            .with_driver(self.inner.cua.clone())
     }
 
     /// Build a [`ComputerToolSuite`] bound directly to this coordinator for the given `cwd`
@@ -1021,6 +1035,7 @@ impl ComputerCoordinator {
             builtin: None,
         });
         ComputerToolSuite::with_provider(Arc::clone(&self.inner.manager), provider)
+            .with_driver(self.inner.cua.clone())
     }
 
     /// Ensure a persistent [`ComputerBridge`] exists for `mode` and inject `ollie_computer`
@@ -1048,6 +1063,7 @@ impl ComputerCoordinator {
                         builtin: None,
                     });
                     ComputerToolSuite::with_provider(Arc::clone(&inner.manager), provider)
+                        .with_driver(inner.cua.clone())
                 }) {
                     Ok(b) => entry.insert(b),
                     Err(error) => {
@@ -1213,6 +1229,7 @@ impl ComputerCoordinator {
     }
 
     pub(crate) fn remove_thread_scope(&self, thread_id: &str) {
+        self.inner.cua.reset(thread_id);
         self.inner.scopes.write().remove(thread_id);
         self.inner.manager.reset_session(thread_id);
     }
@@ -1260,6 +1277,13 @@ impl OllieEngine {
         previous: Option<&AppSettings>,
         saved: &AppSettings,
     ) {
+        if previous.is_none_or(|p| p.computer_use != saved.computer_use) {
+            if previous.is_some_and(|p| p.computer_use.driver != saved.computer_use.driver) {
+                self.emergency_stop_computer();
+                self.computer.inner.manager.reset_sessions();
+            }
+            self.computer.inner.cua.configure(saved.computer_use.driver);
+        }
         self.computer
             .sync_settings(&self.paths, &saved.computer_use);
         let shortcut_changed = previous.is_none_or(|p| {
@@ -1294,7 +1318,7 @@ impl OllieEngine {
         let report = tokio::task::spawn_blocking(move || manager.probe_doctor())
             .await
             .map_err(|err| OllieError::Config(format!("computer doctor task failed: {err}")))?;
-        Ok(to_doctor_status(report, shortcut, shortcut_registered))
+        Ok(to_doctor_status(report, self.computer.inner.cua.available(), shortcut, shortcut_registered))
     }
 
     /// Request OS Screen Recording or Accessibility permission (must only be triggered by
@@ -1314,7 +1338,7 @@ impl OllieEngine {
                 OllieError::Config(format!("computer permission request task failed: {err}"))
             })?
             .map_err(|err| OllieError::Config(err.to_string()))?;
-        Ok(to_doctor_status(report, shortcut, shortcut_registered))
+        Ok(to_doctor_status(report, self.computer.inner.cua.available(), shortcut, shortcut_registered))
     }
 
     /// List visible desktop windows annotated with `blocked_reason` for the Composer target picker.
@@ -1354,6 +1378,10 @@ impl OllieEngine {
             // IPC requests. A failed write must never grant a wider scope.
             let mut scopes = self.computer.inner.scopes.write();
             self.store.save_thread_computer_scope(tid, &scope)?;
+            if scopes.get(tid) != Some(&scope) {
+                self.computer.inner.cua.reset(tid);
+                self.computer.inner.manager.reset_session(tid);
+            }
             scopes.insert(tid.to_owned(), scope.clone());
         }
         if matches!(scope, ThreadComputerScope::Paused) {

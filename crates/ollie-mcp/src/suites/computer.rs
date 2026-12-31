@@ -1,15 +1,15 @@
 //! Built-in Computer-Use MCP tool suite backed by `ollie-computer`.
 //!
-//! Exposes 13 orthogonal desktop automation tools split across:
+//! Exposes 14 orthogonal desktop automation tools split across:
 //! - 5 read-only observation tools (`readOnlyHint: true`, allowed in Plan mode, no exclusive lease):
 //!   `computer_status`, `computer_windows`, `computer_screenshot`, `computer_cursor`,
 //!   `computer_snapshot`
-//! - 8 interactive tools (`readOnlyHint: false`, denied in Plan mode by `ToolRegistry`,
+//! - 9 interactive tools (`readOnlyHint: false`, denied in Plan mode by `ToolRegistry`,
 //!   acquire turn-level exclusive lease via [`ComputerLeaseProvider`]):
-//!   `computer_focus_window`, `computer_click`, `computer_move_drag`, `computer_scroll`,
+//!   `computer_open_app`, `computer_focus_window`, `computer_click`, `computer_move_drag`, `computer_scroll`,
 //!   `computer_type`, `computer_key`, `computer_wait`, `computer_batch`
 //!
-//! All 8 interactive tools support optional `capture_after?: "none" | "screenshot" | "snapshot" | "both"`
+//! All 9 interactive tools support optional `capture_after?: "none" | "screenshot" | "snapshot" | "both"`
 //! (default `"none"`), `capture_scope?: "window" | "display"` (default `"window"`),
 //! and `settle_ms?: u64` (default `180`, clamped `0..=5000`).
 
@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Exact number of built-in tools registered by [`ComputerToolSuite`].
-pub const COMPUTER_TOOL_COUNT: usize = 13;
+pub const COMPUTER_TOOL_COUNT: usize = 14;
 
 /// Reserved MCP server ID for Ollie's built-in Computer-Use suite.
 pub const COMPUTER_MCP_SERVER_ID: &str = "ollie_computer";
@@ -145,8 +145,12 @@ impl ComputerLeaseProvider for DefaultComputerLeaseProvider {
     }
 }
 
+mod cua;
+pub use cua::CuaDriver;
+
 /// Built-in MCP suite exposing Ollie's pure-Rust [`ComputerManager`].
 pub struct ComputerToolSuite {
+    driver: Option<Arc<CuaDriver>>,
     manager: Arc<ComputerManager>,
     provider: Arc<dyn ComputerLeaseProvider>,
 }
@@ -162,7 +166,12 @@ impl ComputerToolSuite {
         manager: Arc<ComputerManager>,
         provider: Arc<dyn ComputerLeaseProvider>,
     ) -> Self {
-        Self { manager, provider }
+        Self { manager, provider, driver: None }
+    }
+
+    pub fn with_driver(mut self, driver: Arc<CuaDriver>) -> Self {
+        self.driver = Some(driver);
+        self
     }
 }
 
@@ -174,9 +183,10 @@ impl McpToolSuite for ComputerToolSuite {
     fn tools(self: Box<Self>) -> Vec<Arc<dyn McpTool>> {
         let m = self.manager;
         let p = self.provider;
-        vec![
+        let tools: Vec<Arc<dyn McpTool>> = vec![
             // 5 read-only observation tools (`readOnlyHint: true`, no exclusive lease)
             Arc::new(ComputerStatusTool {
+                driver: self.driver.clone(),
                 manager: Arc::clone(&m),
                 provider: Arc::clone(&p),
             }),
@@ -196,7 +206,11 @@ impl McpToolSuite for ComputerToolSuite {
                 manager: Arc::clone(&m),
                 provider: Arc::clone(&p),
             }),
-            // 8 interactive tools (`readOnlyHint: false`, exclusive turn-level lease)
+            // 9 interactive tools (`readOnlyHint: false`, exclusive turn-level lease)
+            Arc::new(cua::OpenApp {
+                manager: Arc::clone(&m),
+                provider: Arc::clone(&p),
+            }),
             Arc::new(ComputerFocusWindowTool {
                 manager: Arc::clone(&m),
                 provider: Arc::clone(&p),
@@ -226,10 +240,14 @@ impl McpToolSuite for ComputerToolSuite {
                 provider: Arc::clone(&p),
             }),
             Arc::new(ComputerBatchTool {
-                manager: m,
-                provider: p,
+                manager: Arc::clone(&m),
+                provider: Arc::clone(&p),
             }),
-        ]
+        ];
+        match self.driver {
+            Some(driver) => cua::wrap(tools, m, p, driver),
+            None => tools,
+        }
     }
 }
 
@@ -774,6 +792,7 @@ fn merge_post_capture_props(mut props: serde_json::Map<String, Value>) -> Value 
 // =============================================================================
 
 struct ComputerStatusTool {
+    driver: Option<Arc<CuaDriver>>,
     manager: Arc<ComputerManager>,
     provider: Arc<dyn ComputerLeaseProvider>,
 }
@@ -802,7 +821,12 @@ impl McpTool for ComputerStatusTool {
         let mgr = Arc::clone(&self.manager);
         let scope = ctx.scope;
         match tokio::task::spawn_blocking(move || mgr.status(&scope)).await {
-            Ok(report) => serialize_json_output(&report),
+            Ok(report) => {
+                let mut value = json!(report);
+                let cua = self.driver.as_ref().is_some_and(|driver| driver.active());
+                value["driver"] = json!(if cua { "cua" } else { "native" });
+                serialize_json_output(&value)
+            }
             Err(err) => ToolCallOutput::error(format!("computer_status task failed: {err}")),
         }
     }
@@ -2119,7 +2143,7 @@ mod tests {
         ]
     }
 
-    fn make_mock_manager_with_backend() -> (TempDir, Arc<MockPlatformBackend>, Arc<ComputerManager>) {
+    pub(super) fn make_mock_manager_with_backend() -> (TempDir, Arc<MockPlatformBackend>, Arc<ComputerManager>) {
         let tmp = TempDir::new().unwrap();
         let mut cfg = ComputerConfig::new(tmp.path().join("screenshots"));
         cfg.self_pid = 99999;
@@ -2140,7 +2164,7 @@ mod tests {
         (tmp, manager)
     }
 
-    fn parse_text_json(out: &ToolCallOutput) -> Value {
+    pub(super) fn parse_text_json(out: &ToolCallOutput) -> Value {
         match &out.content[0] {
             ContentBlock::Text { text } => serde_json::from_str(text).unwrap(),
             other => panic!("expected text block, got {other:?}"),
@@ -2184,7 +2208,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn suite_registers_exact_13_tools_and_enforces_plan_mode_and_read_only_no_lease() {
+    async fn suite_registers_exact_14_tools_and_enforces_plan_mode_and_read_only_no_lease() {
         let (_tmp, manager) = make_mock_manager();
         let provider = Arc::new(CountingLeaseProvider {
             resolve_calls: AtomicUsize::new(0),
@@ -2199,7 +2223,7 @@ mod tests {
 
         let specs = registry.list_specs();
         assert_eq!(specs.len(), COMPUTER_TOOL_COUNT);
-        assert_eq!(specs.len(), 13);
+        assert_eq!(specs.len(), 14);
 
         let expected_read_only: HashSet<&str> = [
             "computer_status",
@@ -2212,6 +2236,7 @@ mod tests {
         .collect();
 
         let expected_interactive: HashSet<&str> = [
+            "computer_open_app",
             "computer_focus_window",
             "computer_click",
             "computer_move_drag",
@@ -2263,7 +2288,7 @@ mod tests {
         assert_eq!(provider.resolve_calls.load(Ordering::SeqCst), 5);
         assert_eq!(provider.interactive_calls.load(Ordering::SeqCst), 0);
 
-        // Plan mode denies all 8 interactive tools (including computer_batch) before touching provider or manager
+        // Plan mode denies all 9 interactive tools (including computer_batch) before touching provider or manager
         for rw in &expected_interactive {
             let out = registry
                 .call_tool(rw, json!({}), AgentExecutionMode::Plan)

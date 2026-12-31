@@ -29,3 +29,5 @@ pub use suites::{
     ComputerToolSuite, DefaultComputerLeaseProvider, BROWSER_TOOL_COUNT, COMPUTER_MCP_SERVER_ID,
     COMPUTER_TOOL_COUNT,
 };
+
+pub use suites::computer::CuaDriver;

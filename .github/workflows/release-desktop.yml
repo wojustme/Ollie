@@ -251,12 +251,18 @@ jobs:
             echo "=== Building macOS DMG for ${target} (${arch}) ==="
             rm -rf "target/${target}/release/bundle"
 
-            pnpm exec tauri build \
+            pnpm run tauri:build \
               --ci \
               --bundles app,dmg \
               --target "$target"
 
             local main_bin="target/${target}/release/ollie-desktop"
+            local contents="target/${target}/release/bundle/macos/Ollie.app/Contents"
+            test -x "$contents/MacOS/cua-driver"
+            lipo -verify_arch "$lipo_arch" "$contents/MacOS/cua-driver"
+            codesign --verify --strict "$contents/MacOS/cua-driver"
+            test -s "$contents/Resources/licenses/cua-driver/LICENSE"
+            test -s "$contents/Resources/licenses/cua-driver/THIRD_PARTY_NOTICES.md"
             if [[ ! -x "$main_bin" ]]; then
               echo "::error::Expected compiled executable at $main_bin"
               exit 1
@@ -358,7 +364,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf target/x86_64-pc-windows-msvc/release/bundle
-          pnpm exec tauri build \
+          pnpm run tauri:build \
             --ci \
             --bundles nsis \
             --target x86_64-pc-windows-msvc
@@ -370,6 +376,8 @@ jobs:
           shopt -s nullglob
 
           nsis_files=(target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe)
+          test -s target/x86_64-pc-windows-msvc/release/cua-driver.exe
+          test -s target/x86_64-pc-windows-msvc/release/cua-driver-uia.exe
           if [[ ${#nsis_files[@]} -ne 1 ]]; then
             echo "::error::Expected exactly one NSIS EXE installer, found ${#nsis_files[@]}"
             exit 1

@@ -145,6 +145,7 @@ impl OllieStore {
                         | "computer_screenshot"
                         | "computer_cursor"
                         | "computer_snapshot"
+                        | "computer_open_app"
                         | "computer_focus_window"
                         | "computer_click"
                         | "computer_move_drag"

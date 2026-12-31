@@ -18,6 +18,7 @@ const MAX_SCREEN: usize = 4 * 1024 * 1024;
 pub(crate) struct External {
     engine: Arc<OllieEngine>,
     registry: ToolRegistry,
+    last_windows: parking_lot::Mutex<Option<u64>>,
     definitions: Vec<Value>,
     pub(super) web: web::Web,
     browser: Option<Browser>,
@@ -294,8 +295,10 @@ impl External {
             let description = if spec.name == "browser_tab_select" {
                 schema = json!({"type":"object","properties":{"target_id":{"type":"string","minLength":1}},"required":["target_id"],"additionalProperties":false});
                 "Select a web page using the complete target_id from browser_tabs. Never guess an index or prefix."
+            } else if spec.name == "computer_windows" {
+                "List visible windows once, preferably filtered by app. If the app is known, call computer_open_app directly. After a failed action read the target window, not the whole desktop."
             } else if spec.name == "computer_snapshot" {
-                "Inspect the active window's accessibility tree. Pass fresh element refs to computer_click, computer_type or computer_scroll, one action at a time."
+                "Inspect the target window's accessibility tree. Pass complete, fresh element refs to computer_click, computer_type or computer_scroll, one action at a time."
             } else {
                 &spec.description
             };
@@ -338,6 +341,7 @@ impl External {
             remote_ssh: remote_ssh.cloned(),
             mode,
             vision: model.vision,
+            last_windows: Default::default(),
         }))
     }
 
@@ -559,6 +563,13 @@ impl External {
                     result = tokio::time::timeout(Duration::from_secs(60),future) =>
                         result.map_err(|_|"Tool timeout. Verify current state before retrying.")?.map_err(|_| INVALID)?,
                 };
+                if action.category == Grant::Computer {
+                    let mut result = result;
+                    let receipt = computer_receipt(&action.name, &mut result, &self.last_windows);
+                    let mut data = suite_result(result, self.vision);
+                    data.receipt = Some(receipt);
+                    return Ok(data);
+                }
                 return Ok(suite_result(result, self.vision));
             }
         };
@@ -569,6 +580,67 @@ impl External {
             image: None,
         })
     }
+}
+
+// Only stable action metadata goes into the persisted tool card. In
+// particular, never copy the target title, typed text, tree, or raw error.
+fn computer_receipt(
+    name: &str,
+    result: &mut ToolCallOutput,
+    previous: &parking_lot::Mutex<Option<u64>>,
+) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut fields = vec![if result.is_error { "failed" } else { "completed" }.to_owned()];
+    let Some(ContentBlock::Text { text }) = result.content.first_mut() else {
+        return fields.remove(0);
+    };
+    let Ok(mut data) = serde_json::from_str::<Value>(text) else {
+        return fields.remove(0);
+    };
+
+    if name == "computer_windows" {
+        if let Some(windows) = data["windows"].as_array_mut() {
+            // Always use fresh, authorized OS data. Compress identical lists
+            // only after re-enumerating, never cache the authorization decision.
+            let mut hash = DefaultHasher::new();
+            text.hash(&mut hash);
+            let digest = hash.finish();
+            let repeat = previous.lock().replace(digest) == Some(digest);
+            fields.push(format!("windows={}", windows.len()));
+            for window in windows {
+                if let Some(obj) = window.as_object_mut() {
+                    obj.retain(|k, _| matches!(k.as_str(),
+                        "windowId" | "appName" | "pid" | "isFocused" | "blockedReason")
+                        || (!repeat && k == "title"));
+                }
+            }
+            if repeat {
+                data["hint"] = json!("Window list unchanged. Use computer_open_app by name, or inspect a listed window by ID.");
+            }
+            *text = data.to_string();
+        }
+    } else {
+        *previous.lock() = None;
+    }
+
+    if let Some(id) = [&data["targetWindowId"], &data["window"]["windowId"], &data["windowId"]]
+        .into_iter().find_map(Value::as_u64)
+    {
+        fields.push(format!("window={id}"));
+    }
+    for key in ["driver", "code", "effect", "delivery", "route", "recoveredFrom", "captureCode", "committed"] {
+        if let Some(value) = data[key].as_str().filter(|s| {
+            !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        }) {
+            fields.push(format!("{key}={value}"));
+        }
+    }
+    for key in ["executed", "verified", "submitted", "raised", "windowReady", "treeChanged", "imageChanged", "sessionReset", "safeToRetry"] {
+        if let Some(value) = data[key].as_bool() {
+            fields.push(format!("{key}={value}"));
+        }
+    }
+    fields.join(" ")
 }
 
 fn suite_result(result: ToolCallOutput, vision: bool) -> ResultData {
@@ -616,6 +688,27 @@ fn suite_result(result: ToolCallOutput, vision: bool) -> ResultData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn computer_receipt_redacts_private_content_and_compacts_only_unchanged_lists() {
+        let previous = Default::default();
+        let mut result = ToolCallOutput::error(json!({
+            "driver":"cua","code":"target_occluded","error":"private",
+            "targetWindowTitle":"private","targetWindowId":12,"text":"private",
+            "sessionReset":false,"verified":false,"route":"bad: private"
+        }).to_string());
+        let receipt = computer_receipt("computer_type", &mut result, &previous);
+        assert_eq!(receipt, "failed window=12 driver=cua code=target_occluded verified=false sessionReset=false");
+        let list = ToolCallOutput::json(&json!({"windows":[{"windowId":12,"title":"private","appName":"Note"}]}));
+        for repeated in [false,true] {
+            let mut copy = list.clone();
+            let receipt = computer_receipt("computer_windows", &mut copy, &previous);
+            assert_eq!(receipt, "completed windows=1");
+            let text = suite_result(copy, false).text;
+            assert_eq!(text.contains("private"), !repeated);
+            assert!(text.contains("windowId"));
+        }
+    }
 
     #[test]
     fn browser_destinations_require_explicit_page_or_history_action() {

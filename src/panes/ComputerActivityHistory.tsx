@@ -19,6 +19,7 @@ const labels = {
 const actionNames: Record<string, string> = {
   computer_status: "查看状态", computer_windows: "列出窗口",
   computer_screenshot: "截屏", computer_cursor: "查看光标",
+  computer_open_app: "打开应用",
   computer_snapshot: "读取界面", computer_focus_window: "聚焦窗口",
   computer_click: "点击", computer_move_drag: "移动或拖动",
   computer_scroll: "滚动", computer_type: "输入文字",

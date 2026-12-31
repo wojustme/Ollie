@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit",
     "typecheck:extension": "tsc -p extensions/ollie-chrome/tsconfig.json",
     "tauri": "node scripts/tauri.mjs",
-    "tauri:dev": "tauri dev",
+    "tauri:dev": "node scripts/tauri.mjs dev",
     "tauri:build": "node scripts/tauri.mjs build",
     "tauri:install:mac": "bash scripts/install-local-macos.sh",
     "test:frontend": "node scripts/test-frontend.mjs",

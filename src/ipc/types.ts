@@ -646,6 +646,7 @@ export interface BrowserDoctorStatus {
 }
 
 export interface ComputerUseSettings {
+  driver: "auto" | "native";
   enabled: boolean;
   maxScreenshotDimension: number;
   allowTerminalApps: boolean;
@@ -680,6 +681,7 @@ export interface DesktopWindowInfo {
 }
 
 export interface ComputerDoctorStatus {
+  cuaAvailable: boolean;
   supported: boolean;
   platform: string;
   screenRecordingGranted: boolean;

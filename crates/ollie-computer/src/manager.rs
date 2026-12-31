@@ -481,6 +481,11 @@ impl ComputerManager {
         self.sessions.lock().remove(session_id);
     }
 
+    /// A driver switch invalidates all previously observed viewports and element refs.
+    pub fn reset_sessions(&self) {
+        self.sessions.lock().clear();
+    }
+
     /// Reset only the physical mouse takeover baseline for `session_id`
     /// (call when starting a new turn or right after a user approves an interactive card).
     pub fn reset_takeover(&self, session_id: &str) {
@@ -811,6 +816,25 @@ impl ComputerManager {
         window_id: Option<u32>,
         app: Option<&str>,
     ) -> ComputerResult<WindowInfo> {
+        let target = self.resolve_focus_target(scope, window_id, app)?;
+        self.backend.focus_window(&target)?;
+        let refreshed = self
+            .backend
+            .list_windows()
+            .ok()
+            .and_then(|ws| ws.into_iter().find(|w| w.window_id == target.window_id))
+            .unwrap_or(target);
+        self.set_last_target_window(session_id, Some(refreshed.clone()));
+        Ok(refreshed)
+    }
+
+    /// Resolve and check a window without changing keyboard focus.
+    pub fn resolve_focus_target(
+        &self,
+        scope: &ComputerScope,
+        window_id: Option<u32>,
+        app: Option<&str>,
+    ) -> ComputerResult<WindowInfo> {
         if window_id.is_none() && app.map(str::trim).unwrap_or("").is_empty() {
             return Err(ComputerError::InvalidArgument(
                 "focus_window requires either 'window_id' or 'app'".to_string(),
@@ -857,15 +881,53 @@ impl ComputerManager {
         guard.check_scope(Some(&target), scope)?;
         self.check_uipi(&target)?;
 
-        self.backend.focus_window(&target)?;
-        let refreshed = self
-            .backend
-            .list_windows()
-            .ok()
-            .and_then(|ws| ws.into_iter().find(|w| w.window_id == target.window_id))
-            .unwrap_or(target);
-        self.set_last_target_window(session_id, Some(refreshed.clone()));
-        Ok(refreshed)
+        Ok(target)
+    }
+
+    /// The sidecar only receives exact, live, host-authorized windows.
+    pub fn driver_window(
+        &self,
+        session_id: &str,
+        scope: &ComputerScope,
+        requested: Option<u32>,
+    ) -> ComputerResult<WindowInfo> {
+        let guard = SafetyGuard::from_config(&self.config());
+        let target = self.resolve_snapshot_target_window(session_id, &guard, scope, requested)?;
+        guard.check_window(&target)?;
+        guard.check_scope(Some(&target), scope)?;
+        self.check_uipi(&target)?;
+        Ok(target)
+    }
+
+    /// One foreground click after a proven non-dispatch. The caller must
+    /// already have re-read the same image. Revalidate immediately at delivery.
+    pub fn recover_driver_click(
+        &self,
+        id: &str,
+        scope: &ComputerScope,
+        expected: &WindowInfo,
+        point: (i32, i32),
+        stopped: impl Fn() -> bool,
+    ) -> ComputerResult<()> {
+        self.ensure_accessibility()?;
+        let (x, y) = point;
+        let live = self.driver_window(id, scope, Some(expected.window_id))?;
+        if &live != expected || !live.is_focused || !live.contains_point(x, y)
+            || !self.backend.recovery_point_matches(&live, x, y)?
+            || self.backend.frontmost_window()?.as_ref() != Some(&live)
+        {
+            return Err(ComputerError::ScopeViolation {
+                detail: "Cannot confirm the exact foreground window at the requested point.".into(),
+            });
+        }
+        self.check_mouse_takeover(id)?;
+        if stopped() {
+            return Err(ComputerError::Cancelled("Desktop control stopped".into()));
+        }
+        self.backend.mouse_click(x, y, MouseButton::Left, 1)?;
+        self.record_synthetic_mouse(id, x, y);
+        self.notify_click_feedback(x, y, MouseButton::Left, 1);
+        Ok(())
     }
 
     /// `computer_click`: click either a snapshot `element_ref` (attempting silent AX/UIA `AXPress`

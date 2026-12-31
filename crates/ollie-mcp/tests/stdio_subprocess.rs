@@ -606,7 +606,7 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
         .await
         .is_ok());
 
-    // 2. Plan bridge lists all 13 tools, allows read-only tools (including computer_snapshot),
+    // 2. Plan bridge lists all 14 tools, allows read-only tools (including computer_snapshot),
     // denies interactive tools (including computer_batch), and records cwd
     let mut plan_proc = McpSubprocess::spawn_with_env_and_cwd(
         &["--computer-bridge", plan_bridge.address()],
@@ -627,7 +627,7 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
     let list = plan_proc.request("tools/list", None).await;
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), COMPUTER_TOOL_COUNT);
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
 
     let win_res = plan_proc.call_tool("computer_windows", json!({})).await;
     assert_eq!(win_res["isError"], false);
@@ -729,7 +729,7 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
 }
 
 #[tokio::test]
-async fn subprocess_standalone_computer_suite_registers_13_tools_and_enforces_plan_mode() {
+async fn subprocess_standalone_computer_suite_registers_14_tools_and_enforces_plan_mode() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().to_string_lossy().into_owned();
     let mut proc = McpSubprocess::spawn(&[
@@ -744,7 +744,7 @@ async fn subprocess_standalone_computer_suite_registers_13_tools_and_enforces_pl
     let list = proc.request("tools/list", None).await;
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), ollie_mcp::COMPUTER_TOOL_COUNT);
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
 
     let denied = proc
         .call_tool("computer_key", json!({ "key": "Enter" }))

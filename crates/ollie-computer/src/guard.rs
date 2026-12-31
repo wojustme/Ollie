@@ -230,12 +230,17 @@ impl SafetyGuard {
     ///
     /// Hard-locked rules (`OllieSelf`, `SystemSecurity`) always take priority and cannot be disabled.
     pub fn classify_window(&self, window: &WindowInfo) -> Option<BlockReason> {
-        let app_norm = normalize_app_identifier(&window.app_name);
-        let proc_norm = normalize_app_identifier(&window.process_name);
-        let title_lower = window.title.trim().to_ascii_lowercase();
+        self.classify_app(window.pid, &window.app_name, &window.process_name, &window.title)
+    }
+
+    /// Check an installed application before launch, including when it has no visible window.
+    pub fn classify_app(&self, pid: u32, app: &str, process: &str, title: &str) -> Option<BlockReason> {
+        let app_norm = normalize_app_identifier(app);
+        let proc_norm = normalize_app_identifier(process);
+        let title_lower = title.trim().to_ascii_lowercase();
 
         // 1. Hard-locked: Ollie itself (PID or bundle/app/process name)
-        if self.is_ollie_self(window.pid, &app_norm, &proc_norm) {
+        if self.is_ollie_self(pid, &app_norm, &proc_norm) {
             return Some(BlockReason::OllieSelf);
         }
 
@@ -255,7 +260,7 @@ impl SafetyGuard {
         }
 
         // 5. User-configured custom blocked apps (case-insensitive substring or exact match)
-        if let Some(matched) = self.match_custom_blocked(&window.app_name, &window.process_name) {
+        if let Some(matched) = self.match_custom_blocked(app, process) {
             return Some(BlockReason::CustomBlocked(matched));
         }
 

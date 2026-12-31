@@ -434,6 +434,28 @@ export const ComputerUseSection: React.FC<ComputerUseSectionProps> = ({
       </ToolDisclosure>
 
       <div className="computer-setting-row computer-resolution">
+        <span title={t("computerDriverHint")}>
+          <Monitor size={16} aria-hidden="true" />
+          {t("computerDriverLabel")}
+        </span>
+        <Select<"auto" | "native">
+          size="compact"
+          ariaLabel={t("computerDriverLabel")}
+          disabled={!!active}
+          value={computerUse.driver}
+          options={[
+            {
+              value: "auto",
+              label: t(!doctor ? "computerDriverPending" : doctor.cuaAvailable ? "computerDriverAuto" : "computerDriverFallback"),
+              description: t("computerDriverHint"),
+            },
+            { value: "native", label: t("computerDriverNative") },
+          ]}
+          onChange={(driver) => void updateComputerUse({ driver }, "computerSettingsSavedToast")}
+        />
+      </div>
+
+      <div className="computer-setting-row computer-resolution">
         <span title={t("computerResolutionHint")}>
           <Scan size={16} aria-hidden="true" />
           {t("computerResolutionLabel")}

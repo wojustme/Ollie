@@ -830,10 +830,20 @@ pub fn default_computer_emergency_shortcut() -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerDriver {
+    #[default]
+    Auto,
+    Native,
+}
+
 /// Built-in Computer-Use MCP settings stored inside [`AppSettings`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerUseSettings {
+    #[serde(default)]
+    pub driver: ComputerDriver,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_max_screenshot_dimension")]
@@ -849,6 +859,7 @@ pub struct ComputerUseSettings {
 impl Default for ComputerUseSettings {
     fn default() -> Self {
         Self {
+            driver: ComputerDriver::Auto,
             enabled: false,
             max_screenshot_dimension: default_max_screenshot_dimension(),
             allow_terminal_apps: false,
@@ -909,6 +920,8 @@ pub struct DesktopWindowInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerDoctorStatus {
+    #[serde(default)]
+    pub cua_available: bool,
     pub supported: bool,
     pub platform: String,
     pub screen_recording_granted: bool,
@@ -1766,6 +1779,7 @@ fn computer_use_settings_defaults_and_camel_case_roundtrip() {
     );
 
     let custom = ComputerUseSettings {
+        driver: ComputerDriver::Native,
         enabled: true,
         max_screenshot_dimension: 1568,
         allow_terminal_apps: true,
@@ -1777,6 +1791,7 @@ fn computer_use_settings_defaults_and_camel_case_roundtrip() {
         json,
         serde_json::json!({
             "enabled": true,
+            "driver": "native",
             "maxScreenshotDimension": 1568,
             "allowTerminalApps": true,
             "customBlockedApps": ["1Password", "com.apple.keychainaccess"],
@@ -1892,6 +1907,7 @@ fn computer_display_window_and_doctor_ipc_contract() {
     assert_eq!(blocked_roundtrip, blocked_window);
 
     let doctor = ComputerDoctorStatus {
+        cua_available: true,
         supported: true,
         platform: "macos".into(),
         screen_recording_granted: true,

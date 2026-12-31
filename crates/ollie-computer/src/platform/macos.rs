@@ -175,6 +175,10 @@ extern "C" {
 
     fn AXUIElementGetTypeID() -> CFTypeID;
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementCreateSystemWide() -> CFTypeRef;
+    fn AXUIElementCopyElementAtPosition(
+        system: CFTypeRef, x: f32, y: f32, element: *mut CFTypeRef,
+    ) -> i32;
     fn AXUIElementCopyAttributeValue(
         element: CFTypeRef,
         attribute: CFStringRef,
@@ -620,6 +624,13 @@ impl PlatformBackend for MacosBackend {
     fn window_at_point(&self, x: i32, y: i32) -> ComputerResult<Option<WindowInfo>> {
         let windows = self.build_window_infos(true);
         Ok(windows.into_iter().find(|w| w.contains_point(x, y)))
+    }
+
+    fn recovery_point_matches(&self, target: &WindowInfo, x: i32, y: i32) -> ComputerResult<bool> {
+        let windows = self.build_window_infos(true);
+        Ok(matches_recovery_stack(&windows, target, x, y, || {
+            ax_point_belongs_to_window(target, x, y).unwrap_or(false)
+        }))
     }
 
     fn focus_window(&self, window: &WindowInfo) -> ComputerResult<()> {
@@ -1291,6 +1302,42 @@ fn ax_get_child_at(el: CFTypeRef, idx: usize) -> Option<OwnedCFType> {
     }
 }
 
+// WindowServer may put a full-window watermark above Feishu. Geometry alone
+// cannot distinguish a transparent layer from an input-blocking modal.
+fn matches_recovery_stack(
+    windows: &[WindowInfo], target: &WindowInfo, x: i32, y: i32,
+    ax_matches: impl FnOnce() -> bool,
+) -> bool {
+    let mut covered = false;
+    for w in windows.iter().filter(|w| w.contains_point(x, y)) {
+        if w.pid != target.pid { return false; }
+        if w.window_id == target.window_id { return !covered || ax_matches(); }
+        if !matches!(target.process_name.to_ascii_lowercase().as_str(),
+            "com.electron.lark" | "com.bytedance.lark" | "feishu" | "lark")
+            || target.title.is_empty() || !w.title.trim().is_empty()
+            || (w.x,w.y,w.width,w.height) != (target.x,target.y,target.width,target.height)
+        {
+            return false;
+        }
+        covered = true;
+    }
+    false
+}
+
+fn ax_point_belongs_to_window(target: &WindowInfo, x: i32, y: i32) -> Option<bool> {
+    let system = unsafe { OwnedCFType::from_create(AXUIElementCreateSystemWide()) }?;
+    let mut raw = std::ptr::null();
+    let status = unsafe {
+        AXUIElementCopyElementAtPosition(system.as_ptr(), x as f32, y as f32, &mut raw)
+    };
+    if status != K_AX_ERROR_SUCCESS { return None; }
+    let element = unsafe { OwnedCFType::from_create(raw) }?;
+    let actual = ax_copy_attr(element.as_ptr(), "AXWindow")?;
+    let expected = find_ax_window_for(target)?;
+    Some(ax_get_string(actual.as_ptr(), "AXTitle")? == target.title
+        && unsafe { core_foundation::base::CFEqual(actual.as_ptr(), expected.as_ptr()) != 0 })
+}
+
 fn find_ax_window_for(window: &WindowInfo) -> Option<OwnedCFType> {
     let app_el = unsafe { OwnedCFType::from_create(AXUIElementCreateApplication(window.pid as i32)) }?;
 
@@ -1885,6 +1932,30 @@ mod tests {
         );
         let ids: Vec<u32> = hit_windows.iter().map(|w| w.window_id).collect();
         assert_eq!(ids, vec![1069, 1077, 893]);
+    }
+
+    #[test]
+    fn recovery_needs_independent_ax_proof_for_feishu_watermarks() {
+        let raw = vec![
+            raw_win(10688, 6688, "飞书", "", (0, 33, 1728, 1084), 0),
+            raw_win(11205, 6688, "飞书", "", (0, 33, 1728, 1084), 0),
+            raw_win(10686, 6688, "飞书", "飞书", (0, 33, 1728, 1084), 0),
+        ];
+        let mut stack = build_window_infos_from_raw(
+            raw, &primary_display(), Some(6688), 99999, true, |_, _| "com.electron.lark".into(),
+        );
+        let win = stack[2].clone();
+        let test = |stack: &[WindowInfo], ax| matches_recovery_stack(stack, &win, 100, 100, || ax);
+        assert!(test(&stack, true));
+        assert!(!test(&stack, false));
+        stack[1].pid = 777;
+        assert!(!test(&stack, true));
+        stack[1].pid = 6688;
+        stack[1].title = "Confirm".into();
+        assert!(!test(&stack, true));
+        stack[1].title.clear();
+        stack[1].width = 420;
+        assert!(!test(&stack, true));
     }
 
     #[test]

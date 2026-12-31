@@ -73,6 +73,14 @@ pub trait PlatformBackend: Send + Sync {
     /// Hit-test the topmost visible window covering OS logical coordinate `(x, y)`.
     fn window_at_point(&self, x: i32, y: i32) -> ComputerResult<Option<WindowInfo>>;
 
+    /// Foreground recovery is stricter than a normal desktop hit test. Never
+    /// redirect a refused action to a different window, even with full scope.
+    fn recovery_point_matches(&self, target: &WindowInfo, x: i32, y: i32) -> ComputerResult<bool> {
+        Ok(self.window_at_point(x, y)?.is_some_and(|w| {
+            w.pid == target.pid && w.window_id == target.window_id
+        }))
+    }
+
     /// Check whether `window`'s owning process is elevated (Windows UIPI).
     /// Returns `Ok(false)` on platforms without UIPI.
     fn is_window_elevated(&self, window: &WindowInfo) -> ComputerResult<bool> {

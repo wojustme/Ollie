@@ -58,6 +58,7 @@ export function createDefaultComputerUseSettings(
   platform?: string | null
 ): ComputerUseSettings {
   return {
+    driver: "auto",
     enabled: false,
     maxScreenshotDimension: 1280,
     allowTerminalApps: false,
@@ -79,6 +80,7 @@ export function normalizeComputerUseSettings(
   const shortcut = raw?.emergencyStopShortcut?.trim();
 
   return {
+    driver: raw?.driver === "native" ? "native" : "auto",
     enabled: raw?.enabled ?? defaults.enabled,
     maxScreenshotDimension: validDim,
     allowTerminalApps: raw?.allowTerminalApps ?? defaults.allowTerminalApps,
