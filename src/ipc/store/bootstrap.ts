@@ -23,10 +23,12 @@ export function createBootstrap(ctx: Pick<StoreContext, "actions" | "api" | "get
     const events: EngineEvent[] = [];
     let bufferedBytes = 0;
     let overflow = false;
-    let unlisten: (() => void) | undefined;
+    function checkBuffer() {
+      if (overflow) throw new Error("Startup event buffer exceeded its limit. Please retry.");
+    }
     ctx.setState((prev) => ({ ...prev, bootstrapError: null }));
     try {
-      unlisten = await ctx.api.subscribeEngineEvents((event) => {
+      const unlisten = await ctx.api.subscribeEngineEvents((event) => {
         if (disposed || ctx.isDisposed() || epoch !== generation) return;
         if (!buffering) return ctx.handleEngineEvent(event);
         if (overflow) return;
@@ -47,7 +49,7 @@ export function createBootstrap(ctx: Pick<StoreContext, "actions" | "api" | "get
         }),
       ]);
       if (ctx.isDisposed() || epoch !== generation) return;
-      if (overflow) throw new Error("Startup event buffer exceeded its limit. Please retry.");
+      checkBuffer();
       const firstThread = boot.threads.find((t) => !t.archived) ?? null;
       const arenaThreads = boot.threads.filter((th) => !th.archived);
 
@@ -81,7 +83,13 @@ export function createBootstrap(ctx: Pick<StoreContext, "actions" | "api" | "get
       // deletions and resolved gates must win over an older snapshot. Keep
       // buffering during replay in case a subscriber synchronously emits.
       for (const failure of boot.unsavedTurns ?? []) ctx.handleEngineEvent({ type: "turn_save_failed", failure });
-      for (let index = 0;index < events.length;index++) ctx.handleEngineEvent(events[index]!);
+      for (let index = 0; index < events.length && !overflow; index++) {
+        if (ctx.isDisposed() || epoch !== generation) return;
+        ctx.handleEngineEvent(events[index]!);
+      }
+      // Installing the snapshot and replaying it can synchronously emit more events.
+      checkBuffer();
+      if (ctx.isDisposed() || epoch !== generation) return;
       events.length = 0;
       buffering = false;
       ctx.setState((prev) => ({ ...prev, bootstrapped: true }));
@@ -106,7 +114,8 @@ export function createBootstrap(ctx: Pick<StoreContext, "actions" | "api" | "get
       void ctx.actions.refreshComputerControlStatus();
     } catch (err) {
       disposed = true;
-      unlisten?.();
+      if (ctx.isDisposed() || epoch !== generation) return;
+      disconnect?.();
       disconnect = undefined;
       events.length = 0;
       ctx.setState((prev) => ({
@@ -119,15 +128,18 @@ export function createBootstrap(ctx: Pick<StoreContext, "actions" | "api" | "get
     dispose() { generation++; disconnect?.(); disconnect = undefined; pendingSshRestore.clear(); },
     actions: {
       init() {
-        if (!initTask) {
-          const task = bootstrap().finally(() => {
-            // A failed attempt is retryable. Successful initialization retains
-            // its single listener and concurrent callers share the same task.
-            if (!ctx.state.bootstrapped && initTask === task) initTask = null;
-          });
-          initTask = task;
-        }
-        return initTask;
+        if (initTask) return initTask;
+        // Publish the shared promise before bootstrap synchronously notifies subscribers.
+        let start!: () => void;
+        const attempt = new Promise<void>((resolve, reject) => {
+          start = () => bootstrap().then(resolve, reject);
+        });
+        const task = attempt.finally(() => {
+          if (!ctx.state.bootstrapped && initTask === task) initTask = null;
+        });
+        initTask = task;
+        start();
+        return task;
       },
 
       setSshConnected(identity: string, connected: boolean, agents: AgentDoctorItem[] = []) {
