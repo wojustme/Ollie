@@ -382,7 +382,15 @@ async fn drive(
                 .saturating_sub(previous.cache_read_tokens)
         });
         let output_delta = total.map_or(0, |u| u.output_tokens.saturating_sub(previous.output_tokens));
-        let (wire::Reply { calls, replay }, resp_summary, returned_tools) = match req_result {
+        let (
+            wire::Reply {
+                calls,
+                replay,
+                early_started,
+            },
+            resp_summary,
+            returned_tools,
+        ) = match req_result {
             Ok(reply) => {
                 let returned_tools: Vec<String> =
                     reply.calls.iter().map(|c| c.name.clone()).collect();
@@ -516,7 +524,11 @@ async fn drive(
                 results.push(json!({"role":"tool","tool_call_id":call.id,"content":"Skipped. The user changed the task; follow the updated instruction."}));
                 continue;
             }
-            results.push(session.execute(&call, outcome).await);
+            results.push(
+                session
+                    .execute(&call, outcome, early_started.contains(&call.id))
+                    .await,
+            );
             // A child can receive a service-wide rate limit. Do not make a
             // synthesis request or start more actions during that backoff.
             if let Some(meter) = &outcome.footprint.builtin_meter {

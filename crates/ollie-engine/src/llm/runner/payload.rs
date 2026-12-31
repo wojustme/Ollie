@@ -36,6 +36,12 @@ pub(super) fn definitions(target: &Target) -> Value {
             .unwrap()
             .extend(external.definitions().cloned());
     }
+    if target.prototype_store.is_some() {
+        tools
+            .as_array_mut()
+            .unwrap()
+            .extend(tools::prototype::definitions(target.prototype_publish));
+    }
     if target.protocol == OpenaiCompletions {
         return tools;
     }
@@ -66,7 +72,7 @@ pub(super) fn definitions(target: &Target) -> Value {
     if target.chatgpt {
         json!([{
             "type":"namespace", "name":PROJECT_NAMESPACE,
-            "description": if target.external.is_some() { "Ollie tools authorized for this message only, subject to the conversation's approval settings." } else if target.allow_actions { "Tools for this local project, subject to this turn's approvals." } else if target.allow_read { "Read-only file access for this project during this turn." } else { "Maintain the task checklist only. No file or external access." },
+            "description": if target.external.is_some() { "Ollie tools authorized for this message only, subject to the conversation's approval settings." } else if target.allow_actions { "Tools for this local project, subject to this turn's approvals." } else if target.allow_read { "Read-only file access for this project during this turn." } else { "Conversation-only checklist and mock prototypes, when offered. No file, terminal or external access." },
             "tools":tools,
         }])
     } else if target.protocol == GoogleGenerativeAi {

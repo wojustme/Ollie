@@ -592,6 +592,66 @@ impl OllieEngine {
         self.store.thread_usage(thread_id)
     }
 
+    pub fn list_prototypes(&self, thread_id: &str) -> OllieResult<Vec<ollie_core::PrototypeSummary>> {
+        self.store.get_thread(thread_id)?;
+        self.store.list_prototypes(thread_id, None)
+    }
+
+    pub fn restore_prototype(
+        &self, thread_id: &str, prototype_id: &str, version: u32, base_version: u32,
+    ) -> OllieResult<ollie_core::PrototypeSummary> {
+        let _lease = self.scheduler.exclusive(thread_id)?;
+        self.store
+            .restore_prototype(thread_id, prototype_id, version, base_version)
+    }
+
+    pub fn get_prototype(&self, thread_id: &str, prototype_id: &str, version: u32)
+        -> OllieResult<ollie_core::PrototypeRevision>
+    {
+        self.store.get_prototype(thread_id, prototype_id, version)
+    }
+
+    pub fn rename_prototype(
+        &self,
+        thread_id: &str,
+        prototype_id: &str,
+        title: &str,
+    ) -> OllieResult<ollie_core::PrototypeSummary> {
+        let _lease = self.scheduler.exclusive(thread_id)?;
+        self.store.rename_prototype(thread_id, prototype_id, title)
+    }
+
+    pub fn delete_prototype(
+        &self,
+        thread_id: &str,
+        prototype_id: &str,
+    ) -> OllieResult<usize> {
+        let _lease = self.scheduler.exclusive(thread_id)?;
+        self.store.delete_prototype(thread_id, prototype_id)
+    }
+
+    pub fn promote_prototype_to_project(
+        &self,
+        thread_id: &str,
+        prototype_id: &str,
+        version: u32,
+        project_id: &str,
+        thread_title: Option<&str>,
+    ) -> OllieResult<ollie_core::PromotePrototypeResult> {
+        let _lease = self.scheduler.exclusive(thread_id)?;
+        let result = self.store.promote_prototype_to_project(
+            thread_id,
+            prototype_id,
+            version,
+            project_id,
+            thread_title,
+        )?;
+        self.emit(EngineEvent::ThreadUpdated {
+            thread: result.thread.clone(),
+        });
+        Ok(result)
+    }
+
     pub fn list_turns(&self, thread_id: &str) -> OllieResult<Vec<TurnRecord>> {
         self.overlay_unsaved_turn(self.store.list_turns(thread_id)?)
     }

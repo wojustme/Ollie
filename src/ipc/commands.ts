@@ -98,6 +98,49 @@ export async function subscribeEngineEvents(
 }
 
 // Bootstrap & Settings
+export async function listPrototypes(threadId: string): Promise<Wire.PrototypeSummary[]> {
+  if (!isTauriRuntime()) return withPreview(api => api.listPrototypes(threadId));
+  return invoke("list_prototypes", { threadId });
+}
+
+export async function getPrototype(threadId: string, prototypeId: string, version: number): Promise<Wire.PrototypeRevision> {
+  if (!isTauriRuntime()) return withPreview(api => api.getPrototype(threadId, prototypeId, version));
+  return invoke("get_prototype", { threadId, prototypeId, version });
+}
+
+export async function restorePrototype(item: Wire.PrototypeSummary, baseVersion: number) {
+  const { threadId, prototypeId, version } = item;
+  if (!isTauriRuntime()) return withPreview(api => api.restorePrototype(threadId, prototypeId, version, baseVersion));
+  return invoke("restore_prototype", { threadId, prototypeId, version, baseVersion });
+}
+
+export async function exportPrototype(item: Wire.PrototypeRevision, png?: string) {
+  const { threadId, prototypeId, version } = item.summary;
+  if (!isTauriRuntime()) return (await import("../prototypes/download.ts")).downloadPrototype(item, png);
+  return invoke("export_prototype", { threadId, prototypeId, version, png: png ?? null });
+}
+
+export async function renamePrototype(threadId: string, prototypeId: string, title: string): Promise<Wire.PrototypeSummary> {
+  if (!isTauriRuntime()) return withPreview(api => api.renamePrototype(threadId, prototypeId, title));
+  return invoke("rename_prototype", { threadId, prototypeId, title });
+}
+
+export async function deletePrototype(threadId: string, prototypeId: string): Promise<number> {
+  if (!isTauriRuntime()) return withPreview(api => api.deletePrototype(threadId, prototypeId));
+  return invoke("delete_prototype", { threadId, prototypeId });
+}
+
+export async function promotePrototypeToProject(
+  threadId: string,
+  prototypeId: string,
+  version: number,
+  projectId: string,
+  threadTitle?: string | null,
+): Promise<Wire.PromotePrototypeResult> {
+  if (!isTauriRuntime()) return withPreview(api => api.promotePrototypeToProject(threadId, prototypeId, version, projectId, threadTitle));
+  return invoke("promote_prototype_to_project", { threadId, prototypeId, version, projectId, threadTitle: threadTitle ?? null });
+}
+
 export async function retryTurnSave(threadId: string, turnId: string): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke("retry_turn_save", { threadId, turnId });

@@ -16,6 +16,20 @@ const TOO_LARGE: &str = "The model response exceeded the safety limit.";
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * MAX_EVENT_BYTES;
 
+// Keep the existing small limit for commands and other tool arguments.
+fn argument_limit(name: &str) -> usize {
+    if matches!(name, "publish_prototype" | "patch_prototype") {
+        // JSON escaping may expand the decoded 256 KiB HTML document or large patch payload.
+        MAX_EVENT_BYTES
+    } else {
+        16 * 1024
+    }
+}
+
+fn is_early_stream_tool(name: &str) -> bool {
+    matches!(name, "publish_prototype" | "patch_prototype")
+}
+
 fn build_client() -> Result<Client, &'static str> {
     Client::builder()
         .no_proxy()
@@ -160,6 +174,8 @@ pub(super) struct Reply {
     pub calls: Vec<Call>,
     // Native tool and signature blocks never leave this turn.
     pub replay: Vec<Value>,
+    // Tool call IDs for which ToolCallStarted was already emitted during streaming.
+    pub early_started: std::collections::HashSet<String>,
 }
 
 impl Reply {
@@ -178,12 +194,20 @@ impl Reply {
             {
                 return Err(INVALID);
             }
-            if call.id.len() > 256 || call.name.len() > 128 || call.arguments.len() > 16 * 1024 {
+            if call.id.len() > 256
+                || call.name.len() > 128
+                || call.arguments.len() > argument_limit(&call.name)
+            {
                 return Err(TOO_LARGE);
             }
         }
         Ok(())
     }
+}
+
+struct EarlyToolStart {
+    id: String,
+    name: String,
 }
 
 #[derive(Default)]
@@ -193,6 +217,7 @@ struct Update {
     failure: Option<Failure>,
     done: bool,
     plan: Option<ollie_core::PlanSnapshot>,
+    tool_starts: Vec<EarlyToolStart>,
 }
 
 fn field(value: &Value, key: &str) -> ResultOf<String> {
@@ -381,6 +406,11 @@ async fn request_once(
         .then(|| subscription::Diagnostics::new(&response, &target.api_key));
     let mut decoder = Decoder::default();
     let mut meter_snapshot = TokenUsage::default();
+    let mut early_started = std::collections::HashSet::new();
+    let allow_early_prototype = events.is_some()
+        && body.get("tools").is_some()
+        && target.prototype_store.is_some()
+        && target.prototype_publish;
     let mut received = 0;
     let start = outcome.answer_text.len();
     while let Some(chunk) = response.chunk().await.map_err(|e| {
@@ -409,6 +439,33 @@ async fn request_once(
             if let Some(failure) = update.failure {
                 return Err(failure);
             }
+            if allow_early_prototype {
+                for started in update.tool_starts {
+                    if !outcome
+                        .tool_calls
+                        .iter()
+                        .any(|existing| existing.call_id == started.id)
+                        && early_started.insert(started.id.clone())
+                    {
+                        if let Some(tx) = events {
+                            let tool_call = ollie_core::ToolCallRecord {
+                                parent_call_id: None,
+                                call_id: started.id,
+                                name: started.name,
+                                kind: ollie_core::ToolCallKind::Other,
+                                input_summary: "Generating interactive prototype…".into(),
+                                output_preview: String::new(),
+                                status: ollie_core::ToolCallStatus::Running,
+                                started_at: ollie_core::now_rfc3339(),
+                                completed_at: None,
+                            };
+                            let _ = tx
+                                .send(AgentRuntimeEvent::ToolCallStarted { tool_call })
+                                .await;
+                        }
+                    }
+                }
+            }
             if !update.text.is_empty() {
                 outcome.answer_text.push_str(&update.text);
                 if let Some(tx) = events {
@@ -418,9 +475,11 @@ async fn request_once(
                 }
             }
             if update.done {
-                return stream
+                let mut reply = stream
                     .finish(&outcome.answer_text[start..], target.chatgpt)
-                    .map_err(Failure::from);
+                    .map_err(Failure::from)?;
+                reply.early_started = early_started;
+                return Ok(reply);
             }
         }
     }

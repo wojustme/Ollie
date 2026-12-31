@@ -3159,6 +3159,58 @@
         }
       }
     },
+    "PromotePrototypeResult": {
+      "object": {
+        "thread": {
+          "shape": {
+            "ref": "ThreadRecord"
+          }
+        },
+        "prototype": {
+          "shape": {
+            "ref": "PrototypeSummary"
+          }
+        }
+      }
+    },
+    "PrototypeRevision": {
+      "object": {
+        "summary": {
+          "shape": {
+            "ref": "PrototypeSummary"
+          }
+        },
+        "html": {
+          "shape": "string"
+        }
+      }
+    },
+    "PrototypeSummary": {
+      "object": {
+        "prototypeId": {
+          "shape": "string"
+        },
+        "threadId": {
+          "shape": "string"
+        },
+        "turnId": {
+          "shape": "string"
+        },
+        "version": {
+          "shape": "number"
+        },
+        "title": {
+          "shape": "string"
+        },
+        "createdAt": {
+          "shape": "string"
+        },
+        "restoredFrom": {
+          "shape": "number",
+          "optional": true
+        }
+      }
+    },
     "PullRequestResult": {
       "object": {
         "url": {
@@ -5664,6 +5716,18 @@
             }
           }
         },
+        "delete_prototype": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "prototypeId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
         "delete_thread": {
           "shape": {
             "object": {
@@ -5704,6 +5768,30 @@
         "emergency_stop_computer": {
           "shape": {
             "object": {}
+          }
+        },
+        "export_prototype": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "prototypeId": {
+                "shape": "string"
+              },
+              "version": {
+                "shape": "number"
+              },
+              "png": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
           }
         },
         "export_thread_patch": {
@@ -5751,6 +5839,21 @@
               },
               "turnId": {
                 "shape": "string"
+              }
+            }
+          }
+        },
+        "get_prototype": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "prototypeId": {
+                "shape": "string"
+              },
+              "version": {
+                "shape": "number"
               }
             }
           }
@@ -6087,6 +6190,15 @@
           "shape": {
             "object": {
               "projectId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
+        "list_prototypes": {
+          "shape": {
+            "object": {
+              "threadId": {
                 "shape": "string"
               }
             }
@@ -6432,6 +6544,33 @@
             "object": {}
           }
         },
+        "promote_prototype_to_project": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "prototypeId": {
+                "shape": "string"
+              },
+              "version": {
+                "shape": "number"
+              },
+              "projectId": {
+                "shape": "string"
+              },
+              "threadTitle": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
         "push_project_branch": {
           "shape": {
             "object": {
@@ -6572,6 +6711,21 @@
             }
           }
         },
+        "rename_prototype": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "prototypeId": {
+                "shape": "string"
+              },
+              "title": {
+                "shape": "string"
+              }
+            }
+          }
+        },
         "request_computer_permission": {
           "shape": {
             "object": {
@@ -6627,6 +6781,24 @@
                   ]
                 },
                 "optional": true
+              }
+            }
+          }
+        },
+        "restore_prototype": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "prototypeId": {
+                "shape": "string"
+              },
+              "version": {
+                "shape": "number"
+              },
+              "baseVersion": {
+                "shape": "number"
               }
             }
           }
@@ -7377,6 +7549,9 @@
         "delete_project": {
           "shape": "void"
         },
+        "delete_prototype": {
+          "shape": "number"
+        },
         "delete_thread": {
           "shape": "void"
         },
@@ -7397,6 +7572,9 @@
           "shape": {
             "ref": "EmergencyStopResult"
           }
+        },
+        "export_prototype": {
+          "shape": "boolean"
         },
         "export_thread_patch": {
           "shape": {
@@ -7423,6 +7601,11 @@
         },
         "get_ollie_paused": {
           "shape": "boolean"
+        },
+        "get_prototype": {
+          "shape": {
+            "ref": "PrototypeRevision"
+          }
         },
         "get_thread_computer_scope": {
           "shape": {
@@ -7511,6 +7694,13 @@
         "list_project_branches": {
           "shape": {
             "ref": "GitBranchesInfo"
+          }
+        },
+        "list_prototypes": {
+          "shape": {
+            "array": {
+              "ref": "PrototypeSummary"
+            }
           }
         },
         "list_remote_dirs": {
@@ -7623,6 +7813,11 @@
             "ref": "ComputerDoctorStatus"
           }
         },
+        "promote_prototype_to_project": {
+          "shape": {
+            "ref": "PromotePrototypeResult"
+          }
+        },
         "push_project_branch": {
           "shape": {
             "ref": "GitPushResult"
@@ -7664,6 +7859,11 @@
             "ref": "RefreshAgentModelsResponse"
           }
         },
+        "rename_prototype": {
+          "shape": {
+            "ref": "PrototypeSummary"
+          }
+        },
         "request_computer_permission": {
           "shape": {
             "ref": "ComputerDoctorStatus"
@@ -7675,6 +7875,11 @@
         "resolve_approval": {
           "shape": {
             "ref": "ApprovalRequest"
+          }
+        },
+        "restore_prototype": {
+          "shape": {
+            "ref": "PrototypeSummary"
           }
         },
         "retry_turn_save": {

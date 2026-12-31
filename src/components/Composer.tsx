@@ -35,6 +35,14 @@ import { ComposerPopover } from "./ComposerPopover";
 import { ComposerPlusMenu } from "./ComposerPlusMenu";
 import { OllieToolSelection } from "./OllieTools";
 import { type SelectedSkill } from "./OllieSkillPicker";
+import {
+  isImplementationPrompt,
+  prototypePrompt,
+  requestsPrototype,
+  targetedPrompt,
+  type PrototypeTarget,
+} from "../prototypes/model";
+import type { PrototypeSummary } from "../ipc/generated";
 import { ChatgptUsageButton } from "./ChatgptUsageButton";
 import { ComputerScopePill } from "./ComputerScopePill";
 import { ContextUsageRing } from "./ContextUsageRing";
@@ -144,6 +152,13 @@ interface ComposerProps {
   thread: ThreadRecord;
   project: ProjectRecord | undefined;
   isTurnRunning: boolean;
+  prototypeTarget?: PrototypeTarget | null;
+  prototypeTargets?: readonly PrototypeTarget[];
+  removePrototypeTarget?: (selectorOrIndex: string | number) => void;
+  clearPrototypeTarget?: () => void;
+  activePrototypePanel?: PrototypeSummary | null;
+  prototypeCount?: number;
+  prototypeLatestVersion?: number;
 }
 
 const modeIcons = { plan: BookOpen, supervised: Shield, accept_edits: ShieldCheck, auto: ShieldAlert };
@@ -155,7 +170,18 @@ const ollieModeHints = {
   auto: "ollieAutoScope",
 } as const;
 
-export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, isTurnRunning }) => {
+export const Composer: React.FC<ComposerProps> = React.memo(({
+  thread,
+  project,
+  isTurnRunning,
+  prototypeTarget,
+  prototypeTargets,
+  removePrototypeTarget,
+  clearPrototypeTarget,
+  activePrototypePanel,
+  prototypeCount,
+  prototypeLatestVersion,
+}) => {
   const { t, locale } = useI18n();
   const ssh = project?.ssh;
   const online = useSshOnline(ssh);
@@ -263,8 +289,13 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
       ? selectedTools.filter(g => g !== group) : [...selectedTools, group] });
   };
   const toolOptions = { selected: selectedTools, toggle: toggleTool, disabled: !canUseTools || !!pending || forking };
+  const rawTargets = prototypeTargets ?? (prototypeTarget ? [prototypeTarget] : []);
+  const activeTargets = !queueEdit && !reEdit
+    ? rawTargets.filter(item => item.item.threadId === thread.threadId)
+    : [];
+  const region = activeTargets[0] ?? null;
   const { allowProjectRead, projectReadVersion } = composerProjectGrant(
-    mode, !!project && canUseTools, queueEdit?.input,
+    region ? "plan" : mode, !!project && canUseTools, queueEdit?.input,
   );
   const executing = projectReadVersion === PROJECT_EXECUTION_VERSION;
   const legacyRead = allowProjectRead && !executing && projectReadVersion !== PROJECT_READ_VERSION;
@@ -439,7 +470,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     !staging &&
     (!autoReview || reviewAvailable);
   const hasContent = !!prompt.trim() || attachments.length > 0;
-  const canSubmit = hasContent && !toolIssue && !checkingScope && (queueEdit
+  const canSubmit = (!region || (toolsSupported && !!prompt.trim())) && hasContent && !toolIssue && !checkingScope && (queueEdit
     ? !pending && !pickingFolder && !inputIssue
     : readyToSend && !forking && !(queueing && (reEdit || isDraft)));
 
@@ -467,6 +498,13 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
         { cmd: "/auto-edit", desc: t("slashAutoEditDesc"), run: () => handleModeChange("accept_edits") },
         { cmd: "/full-access", desc: t("slashFullAccessDesc"), run: () => handleModeChange("auto") }
       );
+    }
+    if (builtin && toolsSupported) {
+      items.push({
+        cmd: "/prototype",
+        desc: t("slashPrototypeDesc"),
+        run: () => draft.setPrompt(prototypePrompt(locale === "zh-CN")),
+      });
     }
     if (!isDraft && thread.projectId !== null) {
       items.push({
@@ -529,6 +567,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     t,
     thread.projectId,
     thread.threadId,
+    toolsSupported,
+    locale,
   ]);
 
   const handleStartNewChat = useCallback(
@@ -541,7 +581,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     if (option.kind === "file") {
       const reference = `\`${option.path}\``;
       draft.setPrompt(spliceMention(prompt, activeMention, reference));
-      // A file reference is plain text. Only the per-message controls grant access.
+      // A path mention never changes the session mode.
       setMention({ draft, reference });
       requestAnimationFrame(() => editorRef.current?.focus("end"));
       return;
@@ -682,10 +722,34 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
     setPickedSkill(null);
     setExternal(null);
     let accepted = false;
+    let outgoingPrompt = text ? current.prompt : "";
+    if (region) {
+      outgoingPrompt = targetedPrompt(
+        locale === "zh-CN",
+        activeTargets.length === 1 ? activeTargets[0]! : activeTargets,
+        current.prompt,
+      );
+    } else if (
+      text &&
+      builtin &&
+      canUseTools &&
+      activePrototypePanel &&
+      activePrototypePanel.threadId === thread.threadId &&
+      ((prototypeCount ?? 1) > 1 ||
+        (prototypeLatestVersion != null && activePrototypePanel.version < prototypeLatestVersion)) &&
+      requestsPrototype(text) &&
+      !isImplementationPrompt(text) &&
+      !text.includes(activePrototypePanel.prototypeId)
+    ) {
+      const ctx = locale === "zh-CN"
+        ? `[当前画布：${activePrototypePanel.title}（${activePrototypePanel.prototypeId} V${activePrototypePanel.version}）]\n`
+        : `[Active canvas: "${activePrototypePanel.title}" (${activePrototypePanel.prototypeId} V${activePrototypePanel.version})]\n`;
+      outgoingPrompt = ctx + current.prompt;
+    }
     try {
       accepted = await storeActions.sendOrQueueMessage({
         threadId: thread.threadId,
-        prompt: text ? current.prompt : "",
+        prompt: outgoingPrompt,
         agentId,
         modelId: modelId || null,
         ...resolveModelTiers(choices, effort, speed),
@@ -696,6 +760,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
         ...(current.reEdit ? { editFromSeq: current.reEdit.turnSeq } : {}),
       });
       if (accepted) {
+        if (region) clearPrototypeTarget?.();
         setAutoReview(false);
         setMention(null);
       }
@@ -935,6 +1000,55 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           onRemove={!forking && !pending ? draft.remove : undefined}
         />
 
+        {region && (
+          <div
+            className="proto-reference"
+            title={activeTargets.length === 1 ? region.selector : activeTargets.map(x => x.selector).join(", ")}
+          >
+            <SquareCode size={14} />
+            <strong>
+              V{region.item.version} · {
+                region.device === "phone"
+                  ? (locale === "zh-CN" ? "手机" : "Phone")
+                  : region.device === "tablet"
+                    ? (locale === "zh-CN" ? "平板" : "Tablet")
+                    : (locale === "zh-CN" ? "桌面" : "Desktop")
+              }
+            </strong>
+            {activeTargets.length === 1 ? (
+              <code>{region.label ? `${region.selector.split(" > ").at(-1)} · ${region.label}` : region.selector.split(" > ").at(-1)}</code>
+            ) : (
+              <div className="proto-reference-list">
+                {activeTargets.map((item, idx) => (
+                  <span key={`${item.selector}:${idx}`} className="proto-reference-chip" title={item.selector}>
+                    <code>{item.label || item.selector.split(" > ").at(-1)}</code>
+                    {removePrototypeTarget && (
+                      <button
+                        type="button"
+                        disabled={!!pending}
+                        aria-label={locale === "zh-CN" ? "移除此元素" : "Remove element"}
+                        onClick={() => removePrototypeTarget(idx)}
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
+            {!toolsSupported && <span>{locale === "zh-CN" ? "请选择支持工具的内置模型" : "Select a tool-capable built-in model"}</span>}
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={!!pending}
+              onClick={clearPrototypeTarget}
+              aria-label={locale === "zh-CN" ? "移除区域引用" : "Remove selection"}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
         {autoReview && !busy && !queueEdit && (
           <div role="status" className="collaboration-note">
             <ScanSearch size={14} />
@@ -989,7 +1103,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
           onEscape={handleEscape}
           sendShortcut={sendShortcut === "mod_enter" ? "mod_enter" : "enter"}
           placeholder={
-            queueEdit ? t("queueEditPlaceholder")
+            region ? (locale === "zh-CN" ? "想怎样修改选中的区域？" : "What should change in this region?")
+              : queueEdit ? t("queueEditPlaceholder")
               : queue?.paused ? t("queuePausedPlaceholder")
               : reviewing || preparing?.kind === "review" ? t("reviewDraft")
               : queueing ? t("queuePlaceholder")

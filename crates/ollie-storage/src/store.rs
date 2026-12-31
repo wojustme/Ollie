@@ -40,6 +40,8 @@ mod queue;
 mod trajectory;
 #[path = "lifecycle.rs"]
 mod lifecycle;
+#[path = "prototypes.rs"]
+mod prototypes;
 pub use lifecycle::TurnCommit;
 pub use history::{SessionBinding, SnapshotRecord};
 
@@ -400,6 +402,7 @@ impl OllieStore {
         if affected == 0 {
             return Err(OllieError::NotFound(format!("project {project_id}")));
         }
+        prototypes::prune_unreferenced_prototype_blobs_tx(&tx)?;
         tx.commit().map_err(storage_err)?;
         Ok(())
     }
@@ -758,6 +761,7 @@ impl OllieStore {
         if affected == 0 {
             return Err(OllieError::NotFound(format!("thread {thread_id}")));
         }
+        prototypes::prune_unreferenced_prototype_blobs_tx(&tx)?;
         tx.commit().map_err(storage_err)?;
         Ok(())
     }
@@ -863,6 +867,18 @@ impl OllieStore {
                 context_mode,started_at,completed_at,review_of_seq,handoff_from_agent_id,trajectory_json
              FROM turns WHERE thread_id=?2 AND seq<=?3",
             params![forked.thread_id,thread_id,max_copied_seq],
+        ).map_err(storage_err)?;
+        // Revisions keep their logical identity and share deduplicated blobs
+        // while belonging to the new thread and its new turn IDs.
+        tx.execute(
+            "INSERT INTO prototype_revisions
+                (thread_id,prototype_id,version,turn_id,title,html,blob_sha256,created_at,restored_from)
+             SELECT ?1,p.prototype_id,p.version,dest.turn_id,p.title,p.html,p.blob_sha256,p.created_at,p.restored_from
+             FROM prototype_revisions p
+             JOIN turns src ON src.turn_id=p.turn_id
+             JOIN turns dest ON dest.thread_id=?1 AND dest.seq=src.seq
+             WHERE p.thread_id=?2 AND src.seq<=?3",
+            params![forked.thread_id, thread_id, max_copied_seq],
         ).map_err(storage_err)?;
         // Copy checkpoints within the forked turn range.
         if max_copied_seq > 0 {
@@ -1176,6 +1192,7 @@ impl OllieStore {
         .map_err(storage_err)?;
 
         if deleted > 0 {
+            prototypes::prune_unreferenced_prototype_blobs_tx(tx)?;
             let (_, total_in, total_out) = history_totals_tx(tx, thread_id, after_seq)?;
             tx.execute(
                 "UPDATE threads SET

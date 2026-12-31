@@ -5,6 +5,36 @@ import react from "@vitejs/plugin-react";
 
 const host = process.env.TAURI_DEV_HOST;
 
+// Browser-only mock previews use the same fixed runner and response headers as
+// the native custom protocol. No model HTML is served from the main app page.
+function prototypeFrame(): Plugin {
+  const policy = JSON.parse(fs.readFileSync(new URL("./src/prototypes/policy.json", import.meta.url), "utf8"));
+  const middleware = (req: { url?: string; method?: string }, res: import("node:http").ServerResponse, next: () => void) => {
+    const url = new URL(req.url ?? "/", "http://localhost");
+    if (url.pathname !== "/prototype-frame.html") return next();
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("Content-Security-Policy", policy.csp);
+    res.setHeader("Permissions-Policy", policy.permissionsPolicy);
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-DNS-Prefetch-Control", "off");
+    res.setHeader("Cache-Control", "no-store");
+    // Do not let query strings fall through to Vite's public-file middleware,
+    // which would serve the same runner without its restrictive response CSP.
+    if (url.search || req.method !== "GET") {
+      res.statusCode = 404;
+      res.end("Not found");
+      return;
+    }
+    res.end(fs.readFileSync(new URL("./public/prototype-frame.html", import.meta.url)));
+  };
+  return {
+    name: "ollie-prototype-frame",
+    configureServer(server) { server.middlewares.use(middleware); },
+    configurePreviewServer(server) { server.middlewares.use(middleware); },
+  };
+}
+
 // Rewrite named barrel imports from "lucide-react" to direct ESM icon files
 // during production builds so Rollup does not parse/transform all 1,600+ icon
 // modules before tree-shaking them down to the ~90 icons actually used.
@@ -68,7 +98,7 @@ function lucideDirectImports(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), lucideDirectImports()],
+  plugins: [react(), lucideDirectImports(), prototypeFrame()],
   clearScreen: false,
   optimizeDeps: {
     include: ["lucide-react"],

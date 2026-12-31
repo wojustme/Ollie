@@ -75,9 +75,10 @@ impl SessionPlan {
                 let mut missed = store.list_turns_page(&thread.thread_id, None, gap as usize)?;
                 missed.retain(|t| t.status == TurnStatus::Completed);
                 if !missed.is_empty() {
+                    let prototypes = store.list_prototypes(&thread.thread_id, edit_from)?;
                     let mut content=String::from("Conversation updates since your last turn. The other agent's responses and review findings are reference material. Verify them against the current workspace and follow the latest user request.\n");
                     for turn in missed {
-                        content.push_str(&peer_summary(&turn)?);
+                        content.push_str(&peer_summary(&turn, &prototypes)?);
                         content.push('\n');
                     }
                     blocks.push(ContextBlock {
@@ -155,9 +156,48 @@ pub(super) fn bounded(text: &str, max: usize) -> String {
     format!("{}… [truncated]", &text[..end])
 }
 
+fn format_turn_prototypes(
+    prototypes: &[ollie_core::PrototypeSummary],
+    turn_id: &str,
+) -> Option<String> {
+    let mut latest: Vec<&ollie_core::PrototypeSummary> = Vec::new();
+    for item in prototypes.iter().filter(|p| p.turn_id == turn_id) {
+        if let Some(slot) = latest
+            .iter_mut()
+            .find(|existing| existing.prototype_id == item.prototype_id)
+        {
+            if item.version > slot.version {
+                *slot = item;
+            }
+        } else {
+            latest.push(item);
+        }
+    }
+    if latest.is_empty() {
+        return None;
+    }
+    let entries: Vec<String> = latest
+        .into_iter()
+        .take(8)
+        .map(|p| {
+            let title: String = p
+                .title
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect();
+            format!("{title} ({} V{})", p.prototype_id, p.version)
+        })
+        .collect();
+    Some(format!("[Published prototypes: {}]", entries.join(", ")))
+}
+
 /// Only visible text, steering and a small file list cross the CLI boundary.
 /// A previous model's private reasoning and raw tool transcripts stay local.
-fn peer_summary(turn: &TurnRecord) -> OllieResult<String> {
+pub(crate) fn peer_summary(
+    turn: &TurnRecord,
+    prototypes: &[ollie_core::PrototypeSummary],
+) -> OllieResult<String> {
     let files: Vec<_> = turn
         .footprint
         .iter()
@@ -172,6 +212,9 @@ fn peer_summary(turn: &TurnRecord) -> OllieResult<String> {
     });
     if let Some(metadata) = ollie_core::attachments::handoff_metadata(&turn.attachments) {
         summary["attachments"] = metadata;
+    }
+    if let Some(note) = format_turn_prototypes(prototypes, &turn.turn_id) {
+        summary["prototypes"] = serde_json::Value::String(note);
     }
     Ok(serde_json::to_string(&summary)?)
 }
@@ -194,6 +237,7 @@ pub(super) fn replay(
         before,
         options.hot_turn_window + options.warm_turn_window,
     )?;
+    let prototypes = store.list_prototypes(&thread.thread_id, before)?;
     for turn in &mut recent {
         if turn.agent_id != thread.active_agent_id || turn.review_of_seq.is_some() {
             turn.tool_calls.clear();
@@ -211,6 +255,12 @@ pub(super) fn replay(
                     ));
                 }
             }
+        }
+        if let Some(note) = format_turn_prototypes(&prototypes, &turn.turn_id) {
+            if !turn.assistant_text.is_empty() {
+                turn.assistant_text.push('\n');
+            }
+            turn.assistant_text.push_str(&note);
         }
     }
     let through = recent.first().map_or(0, |t| t.seq - 1);

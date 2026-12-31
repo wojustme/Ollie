@@ -70,7 +70,19 @@ impl Messages {
                 let block = event["content_block"].take();
                 match block["type"].as_str() {
                     Some("text") => update.text = block["text"].as_str().unwrap_or_default().into(),
-                    Some("thinking" | "redacted_thinking" | "tool_use") => {}
+                    Some("tool_use") => {
+                        if let (Some(id), Some(name)) =
+                            (block["id"].as_str(), block["name"].as_str())
+                        {
+                            if !id.is_empty() && is_early_stream_tool(name) {
+                                update.tool_starts.push(EarlyToolStart {
+                                    id: id.into(),
+                                    name: name.into(),
+                                });
+                            }
+                        }
+                    }
+                    Some("thinking" | "redacted_thinking") => {}
                     _ => return Err(INVALID),
                 }
                 self.active = Some(block);
@@ -81,7 +93,7 @@ impl Messages {
                 let (key, part) = match (block["type"].as_str(), delta["type"].as_str()) {
                     (Some("tool_use"), Some("input_json_delta")) => {
                         self.args.push_str(&field(delta, "partial_json")?);
-                        if self.args.len() > 16 * 1024 {
+                        if self.args.len() > argument_limit(block["name"].as_str().unwrap_or_default()) {
                             return Err(TOO_LARGE);
                         }
                         return Ok(update);
@@ -141,10 +153,12 @@ impl Messages {
             Some("end_turn" | "stop_sequence") if self.calls.is_empty() => Ok(Reply {
                 calls: vec![],
                 replay: vec![],
+                early_started: Default::default(),
             }),
             Some("tool_use") if !self.calls.is_empty() => Ok(Reply {
                 calls: self.calls,
                 replay: vec![json!({"role":"assistant","content":self.blocks})],
+                early_started: Default::default(),
             }),
             _ => Err(INVALID),
         }

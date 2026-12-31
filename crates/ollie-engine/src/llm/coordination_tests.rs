@@ -83,10 +83,14 @@ async fn paused_answer_accepts_a_revised_plan_without_granting_project_tools() {
         .is_err());
     engine.set_ollie_paused(thread, id, false).unwrap();
     let (socket, revised) = receive(&service).await;
-    assert_eq!(revised["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(revised["tools"].as_array().unwrap().len(), 7);
     assert_eq!(revised["tools"][0]["function"]["name"], "update_plan");
     assert_eq!(revised["tools"][1]["function"]["name"], "web_search");
     assert_eq!(revised["tools"][2]["function"]["name"], "web_fetch");
+    assert_eq!(revised["tools"][3]["function"]["name"], "list_prototypes");
+    assert_eq!(revised["tools"][4]["function"]["name"], "read_prototype");
+    assert_eq!(revised["tools"][5]["function"]["name"], "publish_prototype");
+    assert_eq!(revised["tools"][6]["function"]["name"], "patch_prototype");
     let revised_text = revised.to_string();
     assert!(revised_text.contains("调整计划"));
     assert!(revised_text.contains("first answer"));

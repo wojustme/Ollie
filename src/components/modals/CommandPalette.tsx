@@ -3,6 +3,7 @@ import { Command } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { storeActions, useStoreSelector } from "../../ipc/store";
 import { sshLabel } from "../../ipc/ssh";
+import { requestPrototypeCanvasToggle, usePrototypeCanvasStatus } from "../../prototypes/canvasBridge";
 
 interface PaletteAction {
   id: string;
@@ -23,6 +24,9 @@ export const CommandPalette: React.FC = () => {
   const projects = useStoreSelector((s) => s.projects);
   const activeThreadId = useStoreSelector((s) => s.activeThreadId);
   const draftThread = useStoreSelector((s) => s.draftThread);
+  const activeTab = useStoreSelector((s) => s.activeTab);
+  const diffDrawerOpen = useStoreSelector((s) => s.diffDrawerOpen);
+  const protoStatus = usePrototypeCanvasStatus(activeThreadId);
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
 
@@ -129,6 +133,25 @@ export const CommandPalette: React.FC = () => {
             },
           ]
         : []),
+      ...(activeThreadId && protoStatus.count > 0
+        ? [
+            {
+              id: "toggle-prototype-canvas",
+              label: t("prototypeCanvasToggle"),
+              keywords: "prototype canvas preview mockup 原型 画布 预览",
+              group: grpView,
+              shortcut: isMacPlatform ? "⌘⇧P" : "Ctrl+Shift+P",
+              run: () => {
+                const nextOpen = !(activeTab === "chat" && protoStatus.open);
+                if (nextOpen) {
+                  if (activeTab !== "chat") storeActions.setActiveTab("chat");
+                  if (diffDrawerOpen) storeActions.toggleDiffDrawer(false);
+                }
+                requestPrototypeCanvasToggle(activeThreadId, nextOpen);
+              },
+            },
+          ]
+        : []),
       ...(!hideDiffTab
         ? [
             {
@@ -227,7 +250,7 @@ export const CommandPalette: React.FC = () => {
     }
 
     return base;
-  }, [threads, projects, activeThreadId, draftThread, t, locale]);
+  }, [threads, projects, activeThreadId, draftThread, activeTab, diffDrawerOpen, protoStatus.count, protoStatus.open, t, locale]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

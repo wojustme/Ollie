@@ -5,6 +5,7 @@ mod external;
 mod git;
 mod mcp;
 mod parallel;
+pub(super) mod prototype;
 mod web;
 pub(crate) use external::External;
 mod shell;
@@ -383,6 +384,7 @@ impl Operation {
 }
 
 enum PreparedTool {
+    Prototype(prototype::Operation),
     External(external::Action),
     Read(Operation),
     Edit(Box<edit::Edit>),
@@ -393,6 +395,9 @@ enum PreparedTool {
 impl PreparedTool {
     fn prepare(root: &Path, call: &Call) -> Result<Self, String> {
         match call.name.as_str() {
+            "list_prototypes" | "read_prototype" | "publish_prototype" | "patch_prototype" => {
+                prototype::Operation::parse(call).map(Self::Prototype)
+            }
             "create_file" | "edit_file" | "delete_file" => {
                 edit::prepare(root, call).map(Box::new).map(Self::Edit)
             }
@@ -404,6 +409,7 @@ impl PreparedTool {
 
     fn describe(&self) -> (ToolCallKind, String) {
         match self {
+            Self::Prototype(op) => (ToolCallKind::Other, op.summary()),
             Self::External(action) => {
                 let kind = if action.category == ollie_core::BuiltinToolGrant::Web {
                     ToolCallKind::Web
@@ -494,6 +500,11 @@ pub(super) struct Session<'a> {
 
 impl Session<'_> {
     pub(super) fn permits(&self, name: &str) -> bool {
+        if prototype::is_tool(name) {
+            return self.target.model.tools
+                && self.target.prototype_store.is_some()
+                && (!prototype::is_write_tool(name) || self.target.prototype_publish);
+        }
         if name == "update_plan" {
             return self.target.can_plan();
         }
@@ -552,6 +563,19 @@ impl Session<'_> {
         }
         let cancel = self.cancel.clone();
         let content = match operation {
+            PreparedTool::Prototype(op) => {
+                let store = self.target.prototype_store.clone().ok_or(UNAVAILABLE)?;
+                let thread_id = self.request.thread_id.clone();
+                let turn_id = self.request.turn_id.clone();
+                return tokio::task::spawn_blocking(move || {
+                    if cancel.is_cancelled() {
+                        return Err(CANCELLED.into());
+                    }
+                    op.run(&store, &thread_id, &turn_id)
+                })
+                .await
+                .map_err(|_| UNAVAILABLE.to_string())?;
+            }
             PreparedTool::External(action) => {
                 if action.category == ollie_core::BuiltinToolGrant::Parallel {
                     return parallel::run(self, &action.arguments, outcome, tool).await;
@@ -838,7 +862,12 @@ impl Session<'_> {
         json!({"role":"tool","tool_call_id":call.id,"content":content})
     }
 
-    pub(super) async fn execute(&self, call: &Call, outcome: &mut AgentTurnOutcome) -> Value {
+    pub(super) async fn execute(
+        &self,
+        call: &Call,
+        outcome: &mut AgentTurnOutcome,
+        already_started: bool,
+    ) -> Value {
         if let Some(remote) = &self.target.remote_session {
             let is_remote_mcp = matches!(call.name.as_str(), "mcp_list_tools" | "mcp_call_tool")
                 && self
@@ -914,10 +943,12 @@ impl Session<'_> {
             completed_at: None,
         };
         outcome.tool_calls.push(tool.clone());
-        self.emit(AgentRuntimeEvent::ToolCallStarted {
-            tool_call: tool.clone(),
-        })
-        .await;
+        if !already_started {
+            self.emit(AgentRuntimeEvent::ToolCallStarted {
+                tool_call: tool.clone(),
+            })
+            .await;
+        }
         let before_commands = outcome.footprint.commands_run.len();
         let result = match operation {
             Err(error) => Err(error),

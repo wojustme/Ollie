@@ -473,6 +473,8 @@ impl OllieEngine {
                 planning: false,
                 documents: String::new(),
                 external: None,
+                prototype_store: None,
+                prototype_publish: false,
                 remote_session: None,
             })
         })

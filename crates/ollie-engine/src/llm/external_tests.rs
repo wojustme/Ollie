@@ -101,8 +101,12 @@ async fn web_is_independent_of_project_access_and_prompts_in_supervised_and_plan
     finish(&bridge, &next).await;
     let requests = server.await.unwrap();
     let defs = &requests[1]["tools"];
-    assert_eq!(defs.as_array().unwrap().len(), 3);
+    assert_eq!(defs.as_array().unwrap().len(), 7);
     assert_eq!(defs[0]["function"]["name"], "update_plan");
+    assert_eq!(defs[3]["function"]["name"], "list_prototypes");
+    assert_eq!(defs[4]["function"]["name"], "read_prototype");
+    assert_eq!(defs[5]["function"]["name"], "publish_prototype");
+    assert_eq!(defs[6]["function"]["name"], "patch_prototype");
     assert!(!defs.to_string().contains("list_files"));
     assert!(requests[2].get("tools").is_none());
     let next_tools = requests.last().unwrap()["tools"].to_string();

@@ -1,5 +1,56 @@
 # Ollie Desktop IPC Contract
 
+## Interactive prototypes
+
+All prototype commands are main-window-only, use generated Rust wire DTOs, and
+never evaluate HTML on the host:
+
+- `list_prototypes(threadId) -> PrototypeSummary[]` returns conversation-owned
+  revision metadata (including nullable `restoredFrom`), without source bodies.
+- `get_prototype(threadId, prototypeId, version) -> PrototypeRevision` returns
+  an immutable revision including HTML (resolved from deduplicated `prototype_blobs`).
+- `restore_prototype(threadId, prototypeId, version, baseVersion) -> PrototypeSummary`
+  verifies no active/unsaved turn conflicts and `baseVersion` matches the
+  latest version, prefers the latest completed non-review turn that already
+  owns a revision of `prototypeId`, and appends an immutable copy with
+  `restoredFrom = version` sharing the content blob without rewriting historical revisions.
+- `rename_prototype(threadId, prototypeId, title) -> PrototypeSummary` validates
+  title length (1–120 chars), updates all revisions of `prototypeId` in the
+  thread, and synchronizes FTS5 search documents.
+- `delete_prototype(threadId, prototypeId) -> number` refuses deletion while
+  turns are running or pending, removes all revisions of `prototypeId`, prunes
+  unreferenced `prototype_blobs`, and updates FTS5 search documents.
+- `promote_prototype_to_project(threadId, prototypeId, version, projectId, threadTitle?) -> PromotePrototypeResult`
+  atomically creates a new project thread (inheriting Ollie Agent when the
+  source thread used Ollie and clamping `executionMode` to the target project's
+  ceiling), seeds a completed turn, copies the selected revision as V1 sharing
+  the deduplicated `prototype_blobs` row, emits `thread_updated`, and returns
+  `{ thread, prototype }`.
+- `export_prototype(threadId, prototypeId, version, png?: string | null) -> boolean`
+  verifies the saved revision, formats a safe title-slugged default filename
+  (`<slug>-v<version>.html|png`, fallback `Ollie-v<version>`), validates any
+  supplied PNG (≤6 MiB base64 and PNG magic header, captured up to 2x Retina
+  with scroll offsets and rasterized `<canvas>`) or wraps the HTML and
+  CSP-protected runner as base64 in the offline sandbox shell (`standalone.html`),
+  and writes to the user-selected native save-dialog path.
+
+Prototype tools (`list_prototypes`, `read_prototype` with optional `startLine` /
+`endLine` / `search`, `publish_prototype`, and `patch_prototype`) are exposed on
+all tool-capable built-in Ollie turns; `publish_prototype` and `patch_prototype`
+are gated out during explicit prototype-to-code implementation turns, and
+project write/shell tools are withheld only on deterministic prototype-only
+turns (`<prototype-selection>`, leading `/prototype`, or explicit Ollie draft
+headers), which also skip Git snapshots. Vision-capable prototype refinement
+turns retain up to 3 recent deduplicated raster reference images from earlier
+turns in the thread. During CLI handoff or CLI implementation turns, `peer_summary`
+and `ReplayFolded` include published prototype metadata and the host materializes
+referenced local prototypes into `<workspace>/.ollie/prototypes/<slug>-v<version>.html`
+(added to `.git/info/exclude`; remote workspaces receive a bounded `<= 24 KiB`
+`<prototype-html-reference>` block). Source bodies stay outside turn Markdown
+and bootstrap metadata. See [interactive prototypes](interactive-prototypes.md)
+for lifecycle, bounds, `MessageChannel` multi-element picking and the distinct,
+non-IPC preview frame protocol.
+
 All frontend-to-backend communication uses Tauri v2 `invoke(command, args)` and single event channel `listen<EngineEvent>("ollie://event")`. No HTTP/WS loopback server exists.
 
 ## Generated source of truth
@@ -101,7 +152,7 @@ Each model has `id`, `name`, `context` in tokens, `tools`, `enabled`, `vision` a
 
 For the local `ollie` agent, `primary`, `activeModelId` and `modelId` use `JSON.stringify([provider.id, provider.version, model.id])`. Send this exact string when enqueuing. Invalid references stop dispatch before queue consumption. Only the raw model ID goes on the wire.
 
-`SendMessageInput.allowProjectRead` defaults to false. Only a local project message using a tool-capable model can grant access. Keep the grant with that message in the queue and clear it when changing recipient or workspace. The engine enforces both the grant and the project execution ceiling.
+`SendMessageInput.allowProjectRead` defaults to false on the wire. Only a local project message using a tool-capable model can grant access. In the desktop chat UI, `composerProjectGrant` automatically maps new project messages to the thread's effective execution mode (`plan` → version 2 read-only; `supervised` / `accept_edits` / `auto` → version 3 execution), downgrading prototype-region edits (`<prototype-selection>`) to read-only (`plan`) and never expanding an older queued message's saved grant. Keep the grant with that message in the queue and clear it when changing recipient or workspace. The engine enforces both the grant and the project execution ceiling, and blocks `allow_actions` only on deterministic prototype-only turns (`<prototype-selection>`, leading `/prototype`, or explicit Ollie prototype draft headers)—normal coding prompts mentioning `"prototype"` or `"原型"` retain full project execution permissions.
 
 | Granted `projectReadVersion` | Available tools |
 | --- | --- |

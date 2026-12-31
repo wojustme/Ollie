@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Ollie · isolated mock preview</title>
+</head>
+<body>
+<script>
+// This fixed runner is served with its OWN restrictive response CSP. Do not
+// replace it with srcdoc/blob: those inherit the privileged app's script CSP.
+// No Tauri script, token, project path or credentials are passed to this frame.
+(() => {
+  "use strict";
+  const host = window.parent;
+  const send = host.postMessage.bind(host);
+  const listen = window.addEventListener.bind(window);
+  let initialized = false;
+  let session = "";
+  let issues = 0;
+  const report = (kind, message) => {
+    if (issues++ < 12) send({ type: "ollie-prototype-status", session, kind, message: String(message || "").slice(0, 400) }, "*");
+  };
+  // CSP covers fetch/XHR/WebSocket/resources, not all WebRTC transports.
+  // With child/worker contexts blocked there is no fresh unrestricted realm.
+  for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "mozRTCPeerConnection", "RTCIceGatherer"]) {
+    Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false });
+  }
+  listen("error", event => report("error", event.message || "A preview resource failed to load."));
+  listen("unhandledrejection", event => report("error", event.reason?.message || "An interaction failed."));
+  listen("securitypolicyviolation", event => report("blocked", "Blocked by preview policy: " + event.effectiveDirective));
+  // The port is delivered once before model scripts run. Generated content never
+  // gets an action channel. Only narrow structural hints and viewport pixels
+  // are returned, each in response to an active host request.
+  function controls(port) {
+    if (!port) return;
+    const reply = port.postMessage.bind(port);
+    const MAX_PICKS = 5;
+    const SKIP_LABEL_TAGS = new Set(["input", "textarea", "select", "script", "style", "noscript"]);
+    const SKIP_SCROLL_TAGS = new Set(["textarea", "select", "input", "table", "thead", "tbody", "tfoot", "tr", "svg", "canvas", "iframe"]);
+    let picking = false, rawHover = null, hover = null, climbDepth = 0;
+    let pickedNodes = [];
+
+    const style = document.createElement("style");
+    style.setAttribute("data-ollie-style", "");
+    style.textContent = `
+      html[data-ollie-picking] * { cursor: crosshair !important; }
+      [data-ollie-hover],[data-ollie-picked] { outline: 3px solid #456ce0 !important; outline-offset: -2px !important; }
+      [data-ollie-hover] { box-shadow: inset 0 0 0 9999px #456ce019 !important; }
+      [data-ollie-picked] { box-shadow: inset 0 0 0 9999px #456ce014 !important; }
+      [data-ollie-badge] {
+        position: fixed !important; z-index: 2147483647 !important; pointer-events: none !important;
+        display: none; max-width: 280px !important; padding: 3px 8px !important;
+        border-radius: 6px !important; border: 1px solid #456ce0 !important;
+        background: #182238 !important; color: #f8fafc !important;
+        font: 600 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace !important;
+        white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis !important;
+        box-shadow: 0 4px 12px rgba(15, 23, 42, 0.28) !important;
+      }
+    `;
+    document.head.append(style);
+
+    const badge = document.createElement("div");
+    badge.setAttribute("data-ollie-badge", "");
+    badge.setAttribute("aria-hidden", "true");
+    document.documentElement.append(badge);
+
+    function hideBadge() {
+      badge.style.display = "none";
+    }
+
+    function sanitizeLabel(text) {
+      if (typeof text !== "string") return "";
+      return text
+        .replace(/[\u0000-\u001f\u007f<>{}]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 48)
+        .trim();
+    }
+
+    function visibleTextSnippet(node) {
+      if (SKIP_LABEL_TAGS.has(node.localName)) return "";
+      let out = "";
+      const walk = el => {
+        if (out.length >= 80) return;
+        for (let child = el.firstChild; child && out.length < 80; child = child.nextSibling) {
+          if (child.nodeType === 3) {
+            const chunk = child.nodeValue;
+            if (chunk && chunk.trim()) out += (out ? " " : "") + chunk.trim();
+          } else if (child.nodeType === 1 && !SKIP_LABEL_TAGS.has(child.localName)) {
+            walk(child);
+          }
+        }
+      };
+      walk(node);
+      return out;
+    }
+
+    // Bounded structural path + strictly sanitized semantic hints (never form values).
+    function describe(node) {
+      const path = [];
+      for (let e = node; e && e !== document.body && path.length < 10; e = e.parentElement) {
+        const tag = e.localName.toLowerCase();
+        if (!/^[a-z][a-z0-9-]{0,39}$/.test(tag)) break;
+        let index = 1;
+        for (let s = e.previousElementSibling; s; s = s.previousElementSibling) {
+          if (s.localName === e.localName) index++;
+        }
+        const id = /^[a-zA-Z_][a-zA-Z0-9_-]{0,47}$/.test(e.id) ? e.id : "";
+        path.unshift({ tag, index, id });
+        if (id) break;
+      }
+      const rawRole = (node.getAttribute("role") || "").trim().toLowerCase();
+      const role = /^[a-z-]{1,32}$/.test(rawRole) ? rawRole : "";
+      const classes = [];
+      for (const token of node.classList) {
+        if (classes.length >= 4) break;
+        if (/^[a-zA-Z_-][a-zA-Z0-9_-]{0,31}$/.test(token)) classes.push(token);
+      }
+      const aria = node.getAttribute("aria-label") || "";
+      const label = sanitizeLabel(aria) || sanitizeLabel(visibleTextSnippet(node));
+      const detail = { path };
+      if (role) detail.role = role;
+      if (classes.length) detail.classes = classes;
+      if (label) detail.label = label;
+      return detail;
+    }
+
+    function positionBadge(node) {
+      if (!picking || !node || !document.body.contains(node)) {
+        hideBadge();
+        return;
+      }
+      const info = describe(node);
+      const leaf = info.path[info.path.length - 1];
+      if (!leaf) {
+        hideBadge();
+        return;
+      }
+      let anchor = leaf.tag;
+      if (leaf.id) anchor += "#" + leaf.id;
+      else if (info.role) anchor += "[" + info.role + "]";
+      else if (info.classes && info.classes.length) anchor += "." + info.classes[0];
+      const prefix = pickedNodes.length > 0 ? `(${pickedNodes.length}/${MAX_PICKS}) ` : "";
+      badge.textContent = prefix + (info.label ? `${anchor} · ${info.label}` : anchor);
+      badge.style.display = "block";
+      const rect = node.getBoundingClientRect();
+      const bw = badge.offsetWidth || 120;
+      const bh = badge.offsetHeight || 22;
+      const top = rect.top - bh - 6 >= 4 ? rect.top - bh - 6 : Math.min(innerHeight - bh - 6, rect.bottom + 6);
+      const left = Math.max(6, Math.min(innerWidth - bw - 6, rect.left));
+      badge.style.top = Math.max(4, Math.round(top)) + "px";
+      badge.style.left = Math.round(left) + "px";
+    }
+
+    function setHover(node) {
+      if (hover === node) {
+        if (hover) positionBadge(hover);
+        return;
+      }
+      hover?.removeAttribute("data-ollie-hover");
+      hover = node;
+      hover?.setAttribute("data-ollie-hover", "");
+      positionBadge(hover);
+    }
+
+    function resolveClimb(base, depth) {
+      let cur = base;
+      for (let i = 0; i < depth && cur && cur.parentElement && cur.parentElement !== document.body && cur.parentElement !== document.documentElement; i++) {
+        cur = cur.parentElement;
+      }
+      return cur;
+    }
+
+    function mode(active) {
+      picking = active;
+      document.documentElement.toggleAttribute("data-ollie-picking", active);
+      if (!active) {
+        setHover(null);
+        rawHover = null;
+        climbDepth = 0;
+        hideBadge();
+      } else {
+        try { window.focus(); } catch {}
+      }
+    }
+
+    function clear() {
+      for (const entry of pickedNodes) entry.node.removeAttribute("data-ollie-picked");
+      pickedNodes = [];
+      if (hover) positionBadge(hover);
+    }
+
+    function syncPickedAttributes() {
+      pickedNodes.forEach((entry, i) => entry.node.setAttribute("data-ollie-picked", String(i + 1)));
+    }
+
+    function baseTarget(event) {
+      const el = event.target;
+      if (!(el instanceof Element) || !document.body.contains(el) || el === document.body) return null;
+      return el.closest("button,a,label,select,textarea,[role=button],svg") || el;
+    }
+
+    for (const name of ["pointerdown","pointerup","mousedown","mouseup","touchstart","touchend","click","dblclick","auxclick","contextmenu","pointerover","mouseover","pointermove","mousemove"]) {
+      listen(name, event => {
+        if (!picking) return;
+        event.stopImmediatePropagation();
+        if (!name.startsWith("touch")) event.preventDefault();
+        if (!event.isTrusted) return;
+        const base = baseTarget(event);
+        if (name === "pointermove" || name === "pointerover") {
+          if (base !== rawHover) {
+            rawHover = base;
+            climbDepth = 0;
+          }
+          setHover(base ? resolveClimb(base, climbDepth + (event.shiftKey ? 1 : 0)) : null);
+        } else if (name === "click" && base) {
+          const node = base === rawHover && hover
+            ? (event.shiftKey && hover.parentElement && hover.parentElement !== document.body ? hover.parentElement : hover)
+            : resolveClimb(base, event.shiftKey ? 1 : 0);
+          if (!node) return;
+          const detail = describe(node);
+          if (!detail.path.length) return;
+          if (event.metaKey || event.ctrlKey) {
+            const existing = pickedNodes.findIndex(p => p.node === node);
+            if (existing >= 0) {
+              pickedNodes[existing].node.removeAttribute("data-ollie-picked");
+              pickedNodes.splice(existing, 1);
+            } else if (pickedNodes.length < MAX_PICKS) {
+              pickedNodes.push({ node, detail });
+            }
+            syncPickedAttributes();
+            positionBadge(node);
+            reply({ type: "picked-multi", items: pickedNodes.map(p => p.detail) });
+            return;
+          }
+          if (pickedNodes.length > 0) {
+            if (!pickedNodes.some(p => p.node === node) && pickedNodes.length < MAX_PICKS) {
+              pickedNodes.push({ node, detail });
+              syncPickedAttributes();
+            }
+            mode(false);
+            reply({ type: "picked-done", items: pickedNodes.map(p => p.detail) });
+            return;
+          }
+          mode(false);
+          clear();
+          pickedNodes = [{ node, detail }];
+          syncPickedAttributes();
+          reply({ type: "picked", ...detail });
+        }
+      }, true);
+    }
+
+    listen("keydown", event => {
+      if (!picking) return;
+      if (event.key === "Escape") {
+        event.stopImmediatePropagation();
+        event.preventDefault();
+        mode(false);
+        reply({ type: "cancel" });
+      } else if (event.key === "ArrowUp" || event.key === "[") {
+        event.stopImmediatePropagation();
+        event.preventDefault();
+        if (rawHover && hover && hover.parentElement && hover.parentElement !== document.body && hover.parentElement !== document.documentElement) {
+          climbDepth++;
+          setHover(resolveClimb(rawHover, climbDepth));
+        }
+      } else if (event.key === "ArrowDown" || event.key === "]") {
+        event.stopImmediatePropagation();
+        event.preventDefault();
+        if (rawHover && climbDepth > 0) {
+          climbDepth--;
+          setHover(resolveClimb(rawHover, climbDepth));
+        }
+      } else if (event.key === "Enter") {
+        event.stopImmediatePropagation();
+        event.preventDefault();
+        if (pickedNodes.length > 0) {
+          mode(false);
+          reply({ type: "picked-done", items: pickedNodes.map(p => p.detail) });
+        } else if (hover) {
+          const detail = describe(hover);
+          if (detail.path.length) {
+            const node = hover;
+            mode(false);
+            clear();
+            pickedNodes = [{ node, detail }];
+            syncPickedAttributes();
+            reply({ type: "picked", ...detail });
+          }
+        }
+      }
+    }, true);
+
+    // Rasterize entirely in the opaque child. Only fixed-size RGBA data may
+    // leave it, never an SVG document to be parsed by the privileged host.
+    async function snapshot(request) {
+      try {
+        const width = innerWidth, height = innerHeight;
+        const scale = Math.min(2, Math.max(1, Math.round(window.devicePixelRatio || 1)));
+        const pixelWidth = Math.round(width * scale);
+        const pixelHeight = Math.round(height * scale);
+        if (width <= 0 || height <= 0 || width * height > 1100 * 780 || pixelWidth * pixelHeight > 2200 * 1560) {
+          throw new Error();
+        }
+        const tree = document.documentElement.cloneNode(true);
+        // Sync live DOM states before mutating cloned structure so indices match 1:1.
+        const liveForms = document.querySelectorAll("input,textarea,select");
+        tree.querySelectorAll("input,textarea,select").forEach((copy, i) => {
+          const original = liveForms[i];
+          if (!original) return;
+          if (copy.localName === "input") {
+            copy.toggleAttribute("checked", original.checked);
+            copy.setAttribute("value", ["password", "file"].includes(original.type) ? "" : original.value);
+          } else if (copy.localName === "textarea") copy.textContent = original.value;
+          else Array.from(copy.options).forEach((opt, j) => opt.toggleAttribute("selected", original.options[j]?.selected));
+        });
+
+        // Pair live <canvas> elements for rasterization.
+        const liveCanvases = document.querySelectorAll("canvas");
+        const canvasPairs = [];
+        tree.querySelectorAll("canvas").forEach((copy, i) => {
+          const original = liveCanvases[i];
+          if (original) canvasPairs.push([original, copy]);
+        });
+
+        // Collect scrolled internal containers while 1:1 body order holds.
+        const scrolled = [];
+        if (document.body && tree.body) {
+          const liveBodyEls = document.body.querySelectorAll("*");
+          const treeBodyEls = tree.body.querySelectorAll("*");
+          for (let i = 0; i < liveBodyEls.length; i++) {
+            const original = liveBodyEls[i];
+            const copy = treeBodyEls[i];
+            if (!original || !copy || SKIP_SCROLL_TAGS.has(original.localName)) continue;
+            if (original.scrollTop > 0 || original.scrollLeft > 0) {
+              const cs = getComputedStyle(original);
+              if (/(auto|scroll|overlay)/.test(cs.overflowX + " " + cs.overflowY)) {
+                scrolled.push([original, copy, cs]);
+              }
+            }
+          }
+        }
+
+        // Rasterize live <canvas> elements to <img> so charts/sparklines export cleanly.
+        for (const [original, copy] of canvasPairs) {
+          try {
+            if (original.width <= 0 || original.height <= 0) continue;
+            const dataUrl = original.toDataURL("image/png");
+            if (!dataUrl || dataUrl === "data:,") continue;
+            const img = document.createElement("img");
+            for (const attr of Array.from(copy.attributes)) {
+              if (attr.name !== "src") img.setAttribute(attr.name, attr.value);
+            }
+            const rect = original.getBoundingClientRect();
+            const cs = getComputedStyle(original);
+            if (rect.width > 0 && rect.height > 0) {
+              img.style.width = rect.width + "px";
+              img.style.height = rect.height + "px";
+            }
+            if (cs.display) img.style.display = cs.display;
+            if (cs.borderRadius && cs.borderRadius !== "0px") img.style.borderRadius = cs.borderRadius;
+            if (cs.boxSizing) img.style.boxSizing = cs.boxSizing;
+            img.style.objectFit = "fill";
+            img.src = dataUrl;
+            copy.replaceWith(img);
+          } catch {}
+        }
+
+        // Preserve internal scroll offsets innermost-first.
+        for (let i = scrolled.length - 1; i >= 0; i--) {
+          const [original, copy, cs] = scrolled[i];
+          try {
+            const wrap = document.createElement("div");
+            wrap.setAttribute("data-ollie-scroll-wrap", "");
+            const ws = wrap.style;
+            ws.transform = `translate(${-original.scrollLeft}px, ${-original.scrollTop}px)`;
+            ws.minWidth = "100%";
+            ws.minHeight = "100%";
+            if (/flex|grid/.test(cs.display)) {
+              ws.display = cs.display;
+              ws.flexDirection = cs.flexDirection;
+              ws.flexWrap = cs.flexWrap;
+              ws.justifyContent = cs.justifyContent;
+              ws.alignItems = cs.alignItems;
+              ws.alignContent = cs.alignContent;
+              ws.gap = cs.gap;
+              ws.gridTemplateColumns = cs.gridTemplateColumns;
+              ws.gridTemplateRows = cs.gridTemplateRows;
+              ws.gridAutoFlow = cs.gridAutoFlow;
+            }
+            while (copy.firstChild) wrap.appendChild(copy.firstChild);
+            copy.appendChild(wrap);
+            copy.style.overflow = "hidden";
+          } catch {}
+        }
+
+        tree.removeAttribute("data-ollie-picking");
+        for (const el of tree.querySelectorAll("script,meta,link,iframe,object,embed,base,[data-ollie-badge],[data-ollie-style]")) el.remove();
+        for (const el of tree.querySelectorAll("[data-ollie-hover],[data-ollie-picked]")) {
+          el.removeAttribute("data-ollie-hover");
+          el.removeAttribute("data-ollie-picked");
+        }
+
+        const sx = Math.max(0, scrollX || 0);
+        const sy = Math.max(0, scrollY || 0);
+        const foWidth = Math.max(width, Math.ceil(sx) + width);
+        const foHeight = Math.max(height, Math.ceil(sy) + height);
+        const xml = new XMLSerializer().serializeToString(tree);
+        const svg =
+          '<svg xmlns="http://www.w3.org/2000/svg" width="' + pixelWidth + '" height="' + pixelHeight +
+          '" viewBox="0 0 ' + width + ' ' + height + '">' +
+          '<foreignObject width="' + foWidth + '" height="' + foHeight +
+          '" x="' + (-sx) + '" y="' + (-sy) + '">' + xml + '</foreignObject></svg>';
+        const image = new Image();
+        image.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+        const ctx = canvas.getContext("2d");
+        ctx.scale(scale, scale);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(image, 0, 0, width, height);
+        const pixels = ctx.getImageData(0, 0, pixelWidth, pixelHeight).data.buffer;
+        reply({ type: "pixels", request, pixels, width: pixelWidth, height: pixelHeight }, [pixels]);
+      } catch { reply({ type: "pixels", request, error: true }); }
+    }
+
+    port.onmessage = ({ data }) => {
+      if (data?.type === "pick") mode(data.active === true);
+      if (data?.type === "clear") clear();
+      if (data?.type === "remove-pick" && typeof data.index === "number" && data.index >= 0 && data.index < pickedNodes.length) {
+        pickedNodes[data.index].node.removeAttribute("data-ollie-picked");
+        pickedNodes.splice(data.index, 1);
+        syncPickedAttributes();
+        if (hover) positionBadge(hover);
+      }
+      if (data?.type === "capture") void snapshot(data.request);
+    };
+  }
+  listen("message", event => {
+    if (initialized || event.source !== host || !event.data || event.data.type !== "ollie-prototype-init") return;
+    const data = event.data;
+    if (typeof data.html !== "string" || new TextEncoder().encode(data.html).length > 262144 ||
+        typeof data.session !== "string" || data.session.length > 100) return;
+    initialized = true;
+    session = data.session;
+    try {
+      const parsed = new DOMParser().parseFromString(data.html, "text/html");
+      // Header CSP remains authoritative even if the generated DOM is replaced.
+      // Remove navigation, policy and embedding elements before materializing.
+      for (const el of parsed.querySelectorAll("meta,base,link,iframe,frame,frameset,object,embed")) {
+        el.remove();
+        if (el.tagName !== "META" || /refresh/i.test(el.getAttribute("http-equiv") || "")) {
+          report("blocked", "External resources, embedded documents and navigation are not supported in mock previews.");
+        }
+      }
+      for (const el of parsed.querySelectorAll("[srcdoc],[ping]")) {
+        el.removeAttribute("srcdoc");
+        el.removeAttribute("ping");
+      }
+      const head = document.importNode(parsed.head, true);
+      const body = document.importNode(parsed.body, true);
+      // Parser-created scripts are inert; execute only the explicitly accepted
+      // inline classic scripts, after mounting the mock DOM.
+      const slots = [...head.querySelectorAll("script"), ...body.querySelectorAll("script")];
+      document.documentElement.replaceChildren(head, body);
+      document.documentElement.lang = parsed.documentElement.lang || "en";
+      const viewport = document.createElement("meta");
+      viewport.name = "viewport";
+      viewport.content = "width=device-width,initial-scale=1";
+      head.prepend(viewport);
+      controls(event.ports[0]);
+      for (let i = 0; i < slots.length; i++) {
+        const original = slots[i];
+        const type = (original?.getAttribute("type") || "").trim().toLowerCase();
+        if (!original || original.hasAttribute("src") || (type && !["text/javascript", "application/javascript"].includes(type))) {
+          slots[i].remove();
+          report("blocked", "Use inline vanilla JavaScript without imports or external dependencies.");
+          continue;
+        }
+        const script = document.createElement("script");
+        script.textContent = original.textContent;
+        slots[i].replaceWith(script);
+      }
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+      window.dispatchEvent(new Event("load"));
+      send({ type: "ollie-prototype-status", session, kind: "rendered", message: "" }, "*");
+    } catch (error) {
+      report("error", error?.message || "Cannot render this prototype.");
+    }
+  });
+  const ready = () => send({ type: "ollie-prototype-ready" }, "*");
+  if (document.readyState === "complete") ready();
+  else listen("load", ready, { once: true });
+})();
+</script>
+</body>
+</html>

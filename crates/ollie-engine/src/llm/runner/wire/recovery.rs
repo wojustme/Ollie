@@ -209,6 +209,7 @@ pub(in crate::llm::runner) async fn request(
             return Ok(Reply {
                 calls: vec![],
                 replay: vec![],
+                early_started: Default::default(),
             });
         }
         retry = true;

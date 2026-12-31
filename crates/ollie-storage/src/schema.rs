@@ -530,6 +530,65 @@ BEGIN
 END;
 "#;
 
+const SCHEMA_V16_SQL: &str = r#"
+CREATE TABLE prototype_revisions (
+    thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    prototype_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK(version > 0),
+    turn_id TEXT NOT NULL REFERENCES turns(turn_id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    html TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(thread_id, prototype_id, version)
+);
+CREATE INDEX prototype_revisions_turn ON prototype_revisions(turn_id);
+"#;
+
+const SCHEMA_V18_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS prototype_blobs (
+    sha256 TEXT PRIMARY KEY,
+    html TEXT NOT NULL
+);
+ALTER TABLE prototype_revisions ADD COLUMN blob_sha256 TEXT REFERENCES prototype_blobs(sha256);
+CREATE INDEX IF NOT EXISTS prototype_revisions_blob ON prototype_revisions(blob_sha256);
+
+DROP VIEW IF EXISTS search_turns;
+CREATE VIEW search_turns AS
+SELECT thread_id, turn_id, prompt || char(10) ||
+    COALESCE((SELECT group_concat(value, char(10)) FROM json_each(
+        CASE WHEN json_valid(steering_notes_json) THEN steering_notes_json ELSE '[]' END
+    )) || char(10), '') || assistant_text ||
+    COALESCE(char(10) || (
+        SELECT group_concat(DISTINCT title)
+        FROM prototype_revisions
+        WHERE turn_id = turns.turn_id
+    ), '') AS body
+FROM turns;
+
+CREATE TRIGGER IF NOT EXISTS search_prototype_insert AFTER INSERT ON prototype_revisions BEGIN
+    UPDATE search_documents
+    SET body = (SELECT body FROM search_turns WHERE turn_id = NEW.turn_id)
+    WHERE turn_id = NEW.turn_id
+      AND EXISTS (SELECT 1 FROM turns WHERE turn_id = NEW.turn_id)
+      AND body <> (SELECT body FROM search_turns WHERE turn_id = NEW.turn_id);
+END;
+CREATE TRIGGER IF NOT EXISTS search_prototype_update AFTER UPDATE OF title ON prototype_revisions
+WHEN OLD.title <> NEW.title BEGIN
+    UPDATE search_documents
+    SET body = (SELECT body FROM search_turns WHERE turn_id = NEW.turn_id)
+    WHERE turn_id = NEW.turn_id
+      AND EXISTS (SELECT 1 FROM turns WHERE turn_id = NEW.turn_id)
+      AND body <> (SELECT body FROM search_turns WHERE turn_id = NEW.turn_id);
+END;
+CREATE TRIGGER IF NOT EXISTS search_prototype_delete AFTER DELETE ON prototype_revisions BEGIN
+    UPDATE search_documents
+    SET body = (SELECT body FROM search_turns WHERE turn_id = OLD.turn_id)
+    WHERE turn_id = OLD.turn_id
+      AND EXISTS (SELECT 1 FROM turns WHERE turn_id = OLD.turn_id)
+      AND body <> (SELECT body FROM search_turns WHERE turn_id = OLD.turn_id);
+END;
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -559,6 +618,9 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         (13, "analytics_and_activity_indexes", SCHEMA_V13_SQL, false),
         (14, "turn_trajectory", SCHEMA_V14_SQL, false),
         (15, "trajectory_metrics", SCHEMA_V15_SQL, false),
+        (16, "interactive_prototypes", SCHEMA_V16_SQL, false),
+        (17, "prototype_restore", "ALTER TABLE prototype_revisions ADD COLUMN restored_from INTEGER", false),
+        (18, "prototype_blobs", SCHEMA_V18_SQL, false),
     ];
 
     for &(version, name, sql, disable_foreign_keys) in migrations {
@@ -593,6 +655,53 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
             tx.execute_batch(sql).map_err(|e| {
                 OllieError::Storage(format!("migration v{version} ({name}) failed: {e}"))
             })?;
+
+            if version == 18 {
+                let rows: Vec<(i64, String)> = {
+                    let mut stmt = tx
+                        .prepare("SELECT rowid, html FROM prototype_revisions WHERE blob_sha256 IS NULL")
+                        .map_err(|e| {
+                            OllieError::Storage(format!("migration v18 backfill query failed: {e}"))
+                        })?;
+                    let collected = stmt
+                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .map_err(|e| {
+                            OllieError::Storage(format!("migration v18 backfill read failed: {e}"))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| {
+                            OllieError::Storage(format!("migration v18 backfill collect failed: {e}"))
+                        })?;
+                    collected
+                };
+                for (rowid, html) in rows {
+                    let sha = ollie_core::sha256_hex(html.as_bytes());
+                    tx.execute(
+                        "INSERT OR IGNORE INTO prototype_blobs (sha256, html) VALUES (?1, ?2)",
+                        params![sha, html],
+                    )
+                    .map_err(|e| {
+                        OllieError::Storage(format!("migration v18 blob insert failed: {e}"))
+                    })?;
+                    tx.execute(
+                        "UPDATE prototype_revisions SET blob_sha256 = ?1, html = '' WHERE rowid = ?2",
+                        params![sha, rowid],
+                    )
+                    .map_err(|e| {
+                        OllieError::Storage(format!("migration v18 revision update failed: {e}"))
+                    })?;
+                }
+                tx.execute(
+                    "UPDATE search_documents
+                     SET body = (SELECT body FROM search_turns WHERE turn_id = search_documents.turn_id)
+                     WHERE turn_id IN (SELECT DISTINCT turn_id FROM prototype_revisions)
+                       AND body <> (SELECT body FROM search_turns WHERE turn_id = search_documents.turn_id)",
+                    [],
+                )
+                .map_err(|e| {
+                    OllieError::Storage(format!("migration v18 search backfill failed: {e}"))
+                })?;
+            }
 
             if disable_foreign_keys {
                 let mut stmt = tx.prepare("PRAGMA foreign_key_check").map_err(|e| {

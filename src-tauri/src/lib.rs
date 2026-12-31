@@ -7,6 +7,7 @@
 pub mod commands;
 pub mod engine;
 pub mod platform;
+mod prototype_preview;
 #[cfg(feature = "bindings")]
 pub mod bindings;
 
@@ -102,6 +103,7 @@ pub fn run() {
     };
 
     let app = tauri::Builder::default()
+        .register_uri_scheme_protocol("ollie-prototype", |_context, request| prototype_preview::response(&request))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(
@@ -245,6 +247,13 @@ pub fn run() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
+            commands::prototypes::list_prototypes,
+            commands::prototypes::get_prototype,
+            commands::prototypes::restore_prototype,
+            commands::prototypes::rename_prototype,
+            commands::prototypes::delete_prototype,
+            commands::prototypes::promote_prototype_to_project,
+            commands::prototypes::export_prototype,
             // Bootstrap & Settings
             commands::bootstrap::bootstrap_state,
             commands::bootstrap::update_settings,

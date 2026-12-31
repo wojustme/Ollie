@@ -249,6 +249,19 @@
     ],
     "raw": false
   },
+  "delete_prototype": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "prototypeId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
   "delete_thread": {
     "args": [
       {
@@ -286,6 +299,27 @@
   },
   "emergency_stop_computer": {
     "args": [],
+    "raw": false
+  },
+  "export_prototype": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "prototypeId",
+        "optional": false
+      },
+      {
+        "name": "version",
+        "optional": false
+      },
+      {
+        "name": "png",
+        "optional": true
+      }
+    ],
     "raw": false
   },
   "export_thread_patch": {
@@ -326,6 +360,23 @@
       },
       {
         "name": "turnId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "get_prototype": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "prototypeId",
+        "optional": false
+      },
+      {
+        "name": "version",
         "optional": false
       }
     ],
@@ -561,6 +612,15 @@
     "args": [
       {
         "name": "projectId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "list_prototypes": {
+    "args": [
+      {
+        "name": "threadId",
         "optional": false
       }
     ],
@@ -827,6 +887,31 @@
     "args": [],
     "raw": false
   },
+  "promote_prototype_to_project": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "prototypeId",
+        "optional": false
+      },
+      {
+        "name": "version",
+        "optional": false
+      },
+      {
+        "name": "projectId",
+        "optional": false
+      },
+      {
+        "name": "threadTitle",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
   "push_project_branch": {
     "args": [
       {
@@ -942,6 +1027,23 @@
     ],
     "raw": false
   },
+  "rename_prototype": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "prototypeId",
+        "optional": false
+      },
+      {
+        "name": "title",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
   "request_computer_permission": {
     "args": [
       {
@@ -989,6 +1091,27 @@
       {
         "name": "reason",
         "optional": true
+      }
+    ],
+    "raw": false
+  },
+  "restore_prototype": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "prototypeId",
+        "optional": false
+      },
+      {
+        "name": "version",
+        "optional": false
+      },
+      {
+        "name": "baseVersion",
+        "optional": false
       }
     ],
     "raw": false

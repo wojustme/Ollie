@@ -23,6 +23,8 @@ pub(super) struct Target {
     pub(super) images: Vec<String>,
     pub(super) documents: String,
     pub(super) external: Option<Box<runner::External>>,
+    pub(super) prototype_store: Option<std::sync::Arc<ollie_storage::OllieStore>>,
+    pub(super) prototype_publish: bool,
     pub(super) api_key: String,
     pub(super) model: LlmModel,
     pub(super) allow_read: bool,
@@ -71,7 +73,11 @@ pub(super) fn validate_input(
 
 impl Target {
     pub(super) fn has_tools(&self) -> bool {
-        self.model.tools && (self.allow_read || self.external.is_some() || self.planning)
+        self.model.tools
+            && (self.allow_read
+                || self.external.is_some()
+                || self.planning
+                || self.prototype_store.is_some())
     }
 
     // Plain chat keeps its role-preserving history and small prompt. Decide

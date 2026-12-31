@@ -1,11 +1,12 @@
 //! Stateless Responses. A function's item id is not its call_id. Only the
 //! latter identifies a function_call_output. Replay the original signed items.
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct Responses {
     items: BTreeMap<u64, Value>,
+    announced: HashSet<String>,
     has_delta: bool,
     error: Option<&'static str>,
 }
@@ -30,11 +31,43 @@ impl Responses {
                 update.text = field(&event, "delta")?;
                 self.has_delta |= !update.text.is_empty();
             }
+            "response.output_item.added" => {
+                let item = &event["item"];
+                if item["type"] == "function_call" {
+                    if let (Some(id), Some(name)) =
+                        (item["call_id"].as_str(), item["name"].as_str())
+                    {
+                        if !id.is_empty()
+                            && is_early_stream_tool(name)
+                            && self.announced.insert(id.to_owned())
+                        {
+                            update.tool_starts.push(EarlyToolStart {
+                                id: id.into(),
+                                name: name.into(),
+                            });
+                        }
+                    }
+                }
+            }
             "response.output_item.done" => {
-                self.items.insert(
-                    event["output_index"].as_u64().ok_or(INVALID)?,
-                    event["item"].take(),
-                );
+                let item = event["item"].take();
+                if item["type"] == "function_call" {
+                    if let (Some(id), Some(name)) =
+                        (item["call_id"].as_str(), item["name"].as_str())
+                    {
+                        if !id.is_empty()
+                            && is_early_stream_tool(name)
+                            && self.announced.insert(id.to_owned())
+                        {
+                            update.tool_starts.push(EarlyToolStart {
+                                id: id.into(),
+                                name: name.into(),
+                            });
+                        }
+                    }
+                }
+                self.items
+                    .insert(event["output_index"].as_u64().ok_or(INVALID)?, item);
             }
             // Function argument fragments remain provisional until the output
             // item is done. The final response also carries the complete items.
@@ -110,6 +143,10 @@ impl Responses {
             }
             replay.push(item);
         }
-        Ok(Reply { calls, replay })
+        Ok(Reply {
+            calls,
+            replay,
+            early_started: Default::default(),
+        })
     }
 }

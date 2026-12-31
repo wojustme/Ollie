@@ -439,6 +439,61 @@ impl OllieStore {
         Ok(omitted)
     }
 
+    /// Return up to `max_images` most recent raster image attachments from completed
+    /// earlier turns (`seq < before`), ordered oldest-to-newest and deduplicated by
+    /// attachment path so vision-capable prototype refinement turns can re-attach
+    /// design reference screenshots without replaying unbounded media history.
+    pub fn recent_thread_image_attachments(
+        &self,
+        thread_id: &str,
+        before: Option<i64>,
+        max_images: usize,
+    ) -> OllieResult<Vec<AttachmentRef>> {
+        if max_images == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.read_conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT attachments_json
+                 FROM turns
+                 WHERE thread_id = ?1 AND seq < ?2
+                   AND status NOT IN ('running', 'pending')
+                   AND attachments_json != '[]'
+                 ORDER BY seq DESC
+                 LIMIT 32",
+            )
+            .map_err(storage_err)?;
+        let mut rows = stmt
+            .query(params![thread_id, before.unwrap_or(i64::MAX)])
+            .map_err(storage_err)?;
+        let mut collected = Vec::with_capacity(max_images.min(8));
+        let mut seen_paths = HashSet::new();
+        while let Some(row) = rows.next().map_err(storage_err)? {
+            let raw: String = row.get(0).map_err(storage_err)?;
+            let Ok(attachments) = serde_json::from_str::<Vec<AttachmentRef>>(&raw) else {
+                continue;
+            };
+            for file in attachments.into_iter().rev() {
+                if !matches!(
+                    file.mime_type.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                ) {
+                    continue;
+                }
+                if seen_paths.insert(file.path.clone()) {
+                    collected.push(file);
+                    if collected.len() >= max_images {
+                        collected.reverse();
+                        return Ok(collected);
+                    }
+                }
+            }
+        }
+        collected.reverse();
+        Ok(collected)
+    }
+
     /// No tool payloads, reasoning or large assistant bodies are decoded for cold history.
     pub fn cold_history(&self, thread_id: &str, through: i64, after: i64) -> OllieResult<String> {
         let conn = self.read_conn();

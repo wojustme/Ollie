@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  AppWindow,
   GitBranch,
   PanelsTopLeft,
   MessageSquare,
@@ -29,6 +30,7 @@ import {
   storeActions,
   useStoreSelector,
 } from "../ipc/store";
+import { requestPrototypeCanvasToggle, usePrototypeCanvasStatus } from "../prototypes/canvasBridge";
 
 const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
 
@@ -233,6 +235,8 @@ export const Header: React.FC = () => {
           : null;
 
   const isDiffActive = activeTab === "diff" || diffDrawerOpen;
+  const protoStatus = usePrototypeCanvasStatus(thread?.threadId ?? null);
+  const isProtoActive = activeTab === "chat" && protoStatus.open;
 
   return (
     <header
@@ -397,6 +401,28 @@ export const Header: React.FC = () => {
             onClick={() => activeTab === "workbench" ? storeActions.setActiveTab("chat") : storeActions.openWorkbench()}>
             <PanelsTopLeft size={14} />
             <span className="header-workbench-label">{t("tabWorkbench")}</span>
+          </button>
+        )}
+        {isThreadView && thread && protoStatus.count > 0 && (
+          <button
+            type="button"
+            className={`btn btn-sm header-diff-btn header-proto-btn${isProtoActive ? " is-active" : ""}`}
+            aria-pressed={isProtoActive}
+            title={`${t("prototypeCanvasToggle")} (${isMac ? "⌘⇧P" : "Ctrl+Shift+P"})`}
+            onClick={() => {
+              const nextOpen = !isProtoActive;
+              if (nextOpen) {
+                if (activeTab !== "chat") storeActions.setActiveTab("chat");
+                if (diffDrawerOpen) storeActions.toggleDiffDrawer(false);
+              }
+              requestPrototypeCanvasToggle(thread.threadId, nextOpen);
+            }}
+          >
+            <AppWindow size={13} />
+            <span className="header-diff-label">{t("tabPrototype")}</span>
+            <span className="tab-count">
+              {protoStatus.count > 1 ? protoStatus.count : `V${protoStatus.latestVersion}`}
+            </span>
           </button>
         )}
         {isThreadView && !hideDiff && (

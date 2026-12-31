@@ -55,9 +55,16 @@ impl Google {
                         .as_str()
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("google-{}", self.base + self.calls.len()));
+                    let name = field(call, "name")?;
+                    if is_early_stream_tool(&name) {
+                        update.tool_starts.push(EarlyToolStart {
+                            id: id.clone(),
+                            name: name.clone(),
+                        });
+                    }
                     self.calls.push(Call {
                         id,
-                        name: field(call, "name")?,
+                        name,
                         arguments: if call["args"].is_null() {
                             "{}".into()
                         } else {
@@ -96,6 +103,7 @@ impl Google {
         Ok(Reply {
             calls: self.calls,
             replay: vec![json!({"role":"model","parts":self.parts})],
+            early_started: Default::default(),
         })
     }
 }

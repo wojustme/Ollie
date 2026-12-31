@@ -49,13 +49,14 @@ import {
 } from "../i18n";
 import * as cmd from "../ipc/commands";
 import { extractScreenshotPath, getScreenshotFileName } from "../ipc/computer";
-import { pushToast, storeActions, useStoreSelector, useThreadTurns } from "../ipc/store";
+import { getState, pushToast, storeActions, usePendingThreadUpdate, useStoreSelector, useThreadTurns } from "../ipc/store";
 import { composerDrafts } from "../ipc/drafts";
-import { builtinModelName, isBuiltinAgent, isBuiltinContextFull, limitedChatgptVersion } from "../ipc/builtin";
+import { builtinModelName, composerProjectGrant, findBuiltinModel, isBuiltinAgent, isBuiltinContextFull, limitedChatgptVersion } from "../ipc/builtin";
 import { hasInterruptedSteps } from "../ipc/ollieUsage";
 import { ChatgptUsageButton } from "../components/ChatgptUsageButton";
 import { historyActions, isThreadRunning, reviewerForTurn, shouldShowContextTag } from "../ipc/collaboration";
 import {
+  clampExecutionMode,
   formatEffortLabel,
   getAgentMeta,
   isAgentEnabled,
@@ -91,6 +92,16 @@ import { QuickStartCards } from "../components/QuickStartCards";
 import { ComputerPipPreview } from "../components/ComputerPipPreview";
 import { useProjectAgents } from "../components/useProjectAgents";
 import { useSshOnline } from "../components/SshStatus";
+import type { PrototypeSummary } from "../ipc/generated";
+import { PrototypeCard, draftPrototype } from "../prototypes/PrototypeCard";
+import { prototypePrompt, prototypesForTurn, selectionInPrompt } from "../prototypes/model";
+import { PrototypeCanvas } from "../prototypes/PrototypeCanvas";
+import { usePrototypes } from "../prototypes/usePrototypes";
+import {
+  consumePendingPrototypeCanvasOpen,
+  publishPrototypeCanvasStatus,
+  subscribePrototypeCanvasToggle,
+} from "../prototypes/canvasBridge";
 
 const TrajectoryView = lazy(() => import("./trajectory/TrajectoryView"));
 
@@ -601,6 +612,10 @@ function StopTurnButton({ threadId }: { threadId: string }) {
 
 interface TurnViewProps {
   turn: TurnRecord;
+  prototypes: PrototypeSummary[];
+  canEditPrototype: boolean;
+  openCanvas: (item: PrototypeSummary) => void;
+  canvasOpen: boolean;
   canStop: boolean;
   remote: boolean;
   busy: boolean;
@@ -626,6 +641,8 @@ interface TurnViewProps {
 const TurnView: React.FC<TurnViewProps> = React.memo(
   ({
     turn,
+    prototypes,
+    canEditPrototype, openCanvas, canvasOpen,
     canStop,
     remote,
     busy,
@@ -648,6 +665,8 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
     onOpenFile,
   }) => {
     const { locale, t } = useI18n();
+    const selection = useMemo(() => selectionInPrompt(turn.prompt, prototypes), [turn.prompt, prototypes]);
+    const turnPrototypes = useMemo(() => prototypesForTurn(prototypes, turn.turnId), [prototypes, turn.turnId]);
     const isRunning = turn.status === "running" || turn.status === "pending";
     const planLimit = limitedChatgptVersion(turn, customAgents) !== null;
     const waitState = useStoreSelector((s) =>
@@ -943,7 +962,21 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
             turn.prompt && (
               <>
                 <div className="user-bubble">
-                  <MarkdownView content={turn.prompt} />
+                  {selection && <details className="proto-sent">
+                    <summary>
+                      {locale === "zh-CN" ? "局部修改" : "Selection"} · V{selection.target.item.version} · {
+                        selection.targets.length > 1
+                          ? (locale === "zh-CN"
+                            ? `${selection.targets.length} 处区域 (${selection.targets.map(t => t.label || t.selector.split(" > ").at(-1)).join("、")})`
+                            : `${selection.targets.length} regions (${selection.targets.map(t => t.label || t.selector.split(" > ").at(-1)).join(", ")})`)
+                          : (selection.target.label
+                            ? `${selection.target.selector.split(" > ").at(-1)} · ${selection.target.label}`
+                            : selection.target.selector.split(" > ").at(-1))
+                      }
+                    </summary>
+                    <pre>{selection.context}</pre>
+                  </details>}
+                  <MarkdownView content={selection?.text ?? turn.prompt} />
                 </div>
                 <div className="user-bubble-hoverbar">
                   {timestampText && (
@@ -1075,6 +1108,16 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
               />
             )}
 
+            {turnPrototypes.map(item => <PrototypeCard
+              key={`${item.prototypeId}:${item.version}`}
+              item={item}
+              versions={prototypes.filter(v => v.prototypeId === item.prototypeId)}
+              autoOpen={latest && !canvasOpen}
+              openCanvas={openCanvas}
+              canvasOpen={canvasOpen}
+              canEdit={canEditPrototype}
+            />)}
+
             {latestBuiltin && turn.footprint?.builtinContext?.builtin?.canContinue && (
               <div className="turn-meta-bar">
                 <span>{t("ollieContinueHint")}</span>
@@ -1165,6 +1208,16 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                     >
                       {copiedAnswer ? <Check size={12.5} /> : <Copy size={12.5} />}
                       <span>{copiedAnswer ? t("copied") : t("copyReply")}</span>
+                    </button>
+                  )}
+                  {turn.assistantText && !turnPrototypes.length && reviewSeq == null && (
+                    <button type="button" className="btn btn-ghost btn-xs turn-meta-action-btn"
+                      disabled={!canEditPrototype}
+                      title={locale === "zh-CN" ? "将方案带入草稿，使用内置 Ollie Agent 生成模拟原型；不会直接发送或修改项目" : "Prepare a draft for the built-in Ollie Agent; no automatic send or project edits"}
+                      onClick={() => draftPrototype(turn.threadId,
+                        prototypePrompt(locale === "zh-CN", undefined, turn.seq) +
+                        `\n<reference-proposal>\n${turn.assistantText.slice(0, 24000)}${turn.assistantText.length > 24000 ? "\n[reference truncated]" : ""}\n</reference-proposal>`)}>
+                      <Sparkles size={12.5} /><span>{locale === "zh-CN" ? "生成交互原型" : "Create prototype"}</span>
                     </button>
                   )}
 
@@ -1348,6 +1401,7 @@ export const ConversationPane: React.FC = () => {
   );
   const hasProjects = useStoreSelector((s) => s.projects.length > 0);
   const turns = useThreadTurns(activeThreadId);
+  const prototypes = usePrototypes(activeThreadId, turns);
   const saveFailure = useStoreSelector((s) => activeThreadId ? s.turnSaveFailures[activeThreadId] : undefined);
   const pendingApprovals = useStoreSelector((s) => s.pendingApprovals);
   const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
@@ -1451,27 +1505,31 @@ export const ConversationPane: React.FC = () => {
   const handleRetry = useCallback(
     (turn: TurnRecord) => {
       if (!thread) return;
-      if ((isBuiltinAgent(turn.agentId, customAgents) || isBuiltinAgent(thread.activeAgentId, customAgents)) &&
+      const builtin = isBuiltinAgent(turn.agentId, customAgents);
+      if ((builtin || isBuiltinAgent(thread.activeAgentId, customAgents)) &&
           (turn.agentId !== thread.activeAgentId || !turn.modelId || turn.modelId !== thread.activeModelId)) {
         pushToast(t("ollieRetryChanged"), "warn");
         return;
       }
-      if (hasInterruptedSteps(turn) && isBuiltinAgent(turn.agentId, customAgents)) {
+      if (hasInterruptedSteps(turn) && builtin) {
         storeActions.prepareInterruptedTurn(turn);
         return;
       }
+      const mode = clampExecutionMode(thread.executionMode, project?.maxExecutionMode);
+      const tools = builtin && !!project && !!findBuiltinModel(getState().llmConfig, thread.activeModelId)?.model.tools;
       void storeActions.sendMessage({
         threadId: thread.threadId,
         prompt: turn.prompt,
         agentId: thread.activeAgentId,
         modelId: thread.activeModelId ?? null,
-        reasoningEffort: isBuiltinAgent(turn.agentId, customAgents) ? turn.reasoningEffort : thread.reasoningEffort ?? null,
+        reasoningEffort: builtin ? turn.reasoningEffort : thread.reasoningEffort ?? null,
         inferenceSpeed: thread.inferenceSpeed ?? null,
-        executionMode: thread.executionMode,
+        executionMode: mode,
+        ...(builtin && composerProjectGrant(mode, tools)),
         attachments: turn.attachments.length > 0 ? turn.attachments : undefined,
       });
     },
-    [thread, customAgents, t]
+    [thread, project, customAgents, t]
   );
 
   const workspaceRoot =
@@ -1531,6 +1589,80 @@ export const ConversationPane: React.FC = () => {
   const busy = !!preparing || forking || isTurnRunning || editingQueue;
   const worktreePath = thread?.worktreePath ?? null;
   const threadActiveAgentId = thread?.activeAgentId ?? null;
+  const pendingChoice = usePendingThreadUpdate(activeThreadId ?? "");
+  const effectiveAgentId = pendingChoice?.activeAgentId ?? threadActiveAgentId;
+  const effectiveModelId = pendingChoice && "activeModelId" in pendingChoice
+    ? pendingChoice.activeModelId
+    : thread?.activeModelId ?? null;
+  const effectiveIsBuiltin = isBuiltinAgent(effectiveAgentId ?? "", customAgents);
+  const effectiveExecutionMode = clampExecutionMode(
+    pendingChoice?.executionMode ?? thread?.executionMode ?? "plan",
+    project?.maxExecutionMode,
+  );
+  const builtinToolsSupported = useStoreSelector((s) =>
+    effectiveIsBuiltin &&
+    !!findBuiltinModel(s.llmConfig, effectiveModelId)?.model.tools
+  );
+  const canEditPrototype = !busy && reEditSeq == null && !pendingChoice && builtinToolsSupported;
+  const canImplementPrototype = !busy && reEditSeq == null && !pendingChoice;
+  const diffDrawerOpen = useStoreSelector((s) => s.diffDrawerOpen);
+  const canvasOpen = !!prototypes.panel;
+  const prevPanels = useRef({ diff: diffDrawerOpen, canvas: canvasOpen });
+  useEffect(() => {
+    const prev = prevPanels.current;
+    prevPanels.current = { diff: diffDrawerOpen, canvas: canvasOpen };
+    if (canvasOpen && !prev.canvas && diffDrawerOpen) {
+      storeActions.toggleDiffDrawer(false);
+    } else if (diffDrawerOpen && !prev.diff && canvasOpen) {
+      prototypes.open(null);
+    }
+  }, [canvasOpen, diffDrawerOpen, prototypes.open]);
+
+  useEffect(() => {
+    if (!activeThreadId) return;
+    publishPrototypeCanvasStatus({
+      threadId: activeThreadId,
+      count: prototypes.latestByPrototype.length,
+      latestVersion: prototypes.latestItem?.version ?? 0,
+      latestTitle: prototypes.latestItem?.title ?? "",
+      open: canvasOpen,
+    });
+  }, [activeThreadId, prototypes.latestByPrototype.length, prototypes.latestItem, canvasOpen]);
+
+  useEffect(() => {
+    if (!activeThreadId || !prototypes.latestItem) return;
+    const pending = consumePendingPrototypeCanvasOpen(activeThreadId);
+    if (!pending) return;
+    storeActions.toggleDiffDrawer(false);
+    const match = pending.item
+      ? prototypes.items.find(i => i.prototypeId === pending.item!.prototypeId && i.version === pending.item!.version)
+      : undefined;
+    prototypes.open(match ?? prototypes.latestItem);
+  }, [activeThreadId, prototypes.items, prototypes.latestItem, prototypes.open]);
+
+  useEffect(() => {
+    if (!activeThreadId) return;
+    return subscribePrototypeCanvasToggle((req) => {
+      if (req.threadId && req.threadId !== activeThreadId) return;
+      const shouldOpen = req.open ?? !canvasOpen;
+      if (shouldOpen) {
+        const chosen = req.item
+          ? prototypes.items.find(i => i.prototypeId === req.item!.prototypeId && i.version === req.item!.version) ?? prototypes.latestItem
+          : prototypes.panel ?? prototypes.latestItem;
+        if (chosen) {
+          storeActions.toggleDiffDrawer(false);
+          prototypes.open(chosen);
+        }
+      } else {
+        prototypes.open(null);
+      }
+    });
+  }, [activeThreadId, canvasOpen, prototypes.items, prototypes.latestItem, prototypes.panel, prototypes.open]);
+
+  const openCanvas = useCallback((item: PrototypeSummary) => {
+    storeActions.toggleDiffDrawer(false);
+    prototypes.open(item);
+  }, [prototypes.open]);
   const threadActiveModelId = thread?.activeModelId?.trim() || null;
   const online = useSshOnline(project?.ssh);
   const allowDiff = !isDirectChat && online;
@@ -1573,6 +1705,10 @@ export const ConversationPane: React.FC = () => {
           <ErrorBoundary key={turn.turnId} scope={`turn #${turn.seq}`} resetKey={`${turn.turnId}:${turn.status}`} compact>
             <TurnView
               turn={turn}
+              prototypes={prototypes.items}
+              canEditPrototype={canEditPrototype}
+              openCanvas={openCanvas}
+              canvasOpen={canvasOpen}
               canStop={turn === runningTurn}
               remote={!!project?.ssh}
               busy={busy || !online}
@@ -1599,7 +1735,7 @@ export const ConversationPane: React.FC = () => {
       footer={historyFooter}
     />
   ) : null, [
-    activeThreadId, turns, runningTurn, scrollToTurnSeq, scrollBottomSignal, busy, hasQueue, online, allowDiff, project, worktreePath,
+    activeThreadId, turns, prototypes.items, canEditPrototype, openCanvas, canvasOpen, runningTurn, scrollToTurnSeq, scrollBottomSignal, busy, hasQueue, online, allowDiff, project, worktreePath,
     reEditSeq, customAgents, doctorItems, discoveredModels, agentOverrides, threadActiveAgentId, threadActiveModelId,
     handleFork, handleRevert, handleViewDiff, handleRetry, handleJumpToPending, handleOpenFile, historyFooter,
   ]);
@@ -1708,8 +1844,13 @@ export const ConversationPane: React.FC = () => {
   }
 
   return (
+    <div className="proto-layout">
     <div className="conversation-shell">
       <ComputerPipPreview threadId={thread.threadId} />
+      {prototypes.error && <div className="prototype-error" role="status">
+        <span>{locale === "zh-CN" ? "原型列表读取失败：" : "Cannot load prototypes: "}{prototypes.error}</span>
+        <button type="button" className="btn btn-xs" onClick={prototypes.reload}>{t("retryLoad")}</button>
+      </div>}
       <div className="conversation-body-wrap">
         {!loaded && turns.length === 0 ? (
           <div className="empty-state">
@@ -1854,7 +1995,36 @@ export const ConversationPane: React.FC = () => {
         thread={thread}
         project={project}
         isTurnRunning={isTurnRunning}
+        prototypeTarget={prototypes.target}
+        prototypeTargets={prototypes.targets}
+        removePrototypeTarget={prototypes.removeTarget}
+        clearPrototypeTarget={prototypes.clearTargets}
+        activePrototypePanel={prototypes.panel}
+        prototypeCount={prototypes.latestByPrototype.length}
+        prototypeLatestVersion={
+          prototypes.panel
+            ? prototypes.latestByPrototype.find(p => p.prototypeId === prototypes.panel!.prototypeId)?.version
+            : undefined
+        }
       />
+    </div>
+    {prototypes.panel && <PrototypeCanvas
+      key={JSON.stringify([thread.threadId, prototypes.panel.prototypeId])}
+      catalog={prototypes}
+      item={prototypes.panel}
+      busy={busy || reEditSeq != null}
+      project={project}
+      canEdit={canEditPrototype}
+      canImplement={canImplementPrototype}
+      isBuiltin={effectiveIsBuiltin}
+      executionMode={effectiveExecutionMode}
+      onSwitchMode={(nextMode) => {
+        void storeActions.updateThread({
+          threadId: thread.threadId,
+          executionMode: clampExecutionMode(nextMode, project?.maxExecutionMode),
+        });
+      }}
+    />}
     </div>
   );
 };

@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src 'self'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ollie · Interactive prototype</title>
+<style>body{margin:0;background:#f6f5f0;color:#4b65b1;font:12px/34px system-ui;text-align:center}iframe{display:block;width:100%;height:calc(100vh - 34px);border:0;background:white}</style>
+</head><body>Ollie · 模拟数据 / Mock data
+<iframe title="Prototype" sandbox="allow-scripts" referrerpolicy="no-referrer" allow="camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'; display-capture 'none'; payment 'none'; usb 'none'; serial 'none'; hid 'none'"></iframe>
+<script>
+const frame=document.querySelector("iframe");
+const decode=value=>new TextDecoder().decode(Uint8Array.from(atob(value),c=>c.charCodeAt(0)));
+frame.onload=()=>frame.contentWindow.postMessage({type:"ollie-prototype-init",session:"offline",html:decode("__DOCUMENT__")},"*");
+frame.srcdoc=decode("__RUNNER__");
+</script></body></html>

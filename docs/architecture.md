@@ -8,7 +8,7 @@ Ollie targets macOS 13.5+ (Intel and Apple Silicon) and Windows 11 x64. The Taur
 React UI → Tauri commands → HostBridge / ollie-engine
    ↑                               ├─ ollie-core       Domain, context and settings
    └──── ollie://event ────────────┤
-                                   ├─ ollie-storage    SQLite (v15) and attachments
+                                   ├─ ollie-storage    SQLite (v18), prototypes and attachments
                                    ├─ ollie-remote     SSH protocol and Linux helper
                                    ├─ ollie-workspace  Git, snapshots and diffs
                                    ├─ ollie-mcp        Stdio MCP framework & tool suites
@@ -25,7 +25,7 @@ Ollie's backend is organized into eight workspace crates plus the `src-tauri` de
 | Crate | Responsibility |
 | --- | --- |
 | `crates/ollie-core` | Canonical domain types & IPC DTOs (including MCP/Browser-Use settings and project-less chats), `OllieError`, unified 4-tier execution modes (`Plan < Supervised < AcceptEdits < Auto`) with project ceiling clamping, dual-mode context compiler (`NativeResume` vs `ReplayFolded`), BYOS account selection/cooldown helpers, and cross-platform `OlliePaths`. |
-| `crates/ollie-storage` | Thread-safe `OllieStore` wrapping `parking_lot::Mutex<rusqlite::Connection>` (`rusqlite` with `bundled` + `modern_sqlite`), idempotent schema migrations (v1–v15), WAL pragmas, FTS5 `search_index` with safe query sanitization and LIKE fallback, and SHA-256 content-addressed attachment blob staging. |
+| `crates/ollie-storage` | Thread-safe `OllieStore` wrapping `parking_lot::Mutex<rusqlite::Connection>` (`rusqlite` with `bundled` + `modern_sqlite`), idempotent schema migrations (v1–v18), WAL pragmas, FTS5 `search_index` with safe query sanitization, prototype title indexing and LIKE fallback, deduplicated immutable conversation prototype revisions (`prototype_blobs` + restore lineage), and SHA-256 content-addressed attachment blob staging. |
 | `crates/ollie-remote` | Versioned SSH frames and the on-demand Linux helper for the four built-in CLIs, approvals, attachments and isolated Git operations. |
 | `crates/ollie-workspace` | Async Git runner (`tokio::process::Command`), `WorktreeEngine` for per-thread isolation and GC, and hidden-ref snapshots, diffs, revert and land operations. |
 | `crates/ollie-mcp` | Transport-agnostic MCP tool & suite traits (`McpTool`, `McpToolSuite`, `ToolRegistry`), fail-closed Plan-mode enforcement, newline-delimited JSON-RPC 2.0 stdio server (`2024-11-05` / `2025-03-26`), the 17-tool `BrowserToolSuite`, and the `ollie-mcp` CLI entrypoint. |
@@ -104,7 +104,7 @@ The first text delta is immediate. On losing window focus the engine batches tex
 
 Full-text search stores each conversation title once and each turn's prompt, steering notes and answer together. SQLite triggers keep `search_documents` and its external-content FTS5 table `search_index` in sync within the source transaction. A stable integer key addresses each FTS row. Renaming a thread changes only its title document. Cascading deletes remove the affected documents when history is truncated. The FTS query and the escaped substring fallback both apply scope filters before limiting results.
 
-Schema migrations run idempotently through **v15**.
+Schema migrations run idempotently through **v18**.
 
 - **v5 (`nullable_thread_project_id`)** rebuilds `threads` with a nullable `project_id` and validates foreign keys so standalone Direct Chats can coexist with project threads.
 - **v6 (`session_binding_override_flags`)** adds `has_model_override`, `has_effort_override`, and `has_speed_override` columns to `session_bindings` to preserve explicit overrides when recording the effective model, effort and speed for a turn.
@@ -115,6 +115,9 @@ Schema migrations run idempotently through **v15**.
 - **v11 (`pending_messages`)** stores ordered, per-thread messages and their delivery context. A failed first submission can also be stored against a project draft or the standalone draft. The retry moves it into the new conversation in the thread creation transaction. Delivery receipts survive history truncation and are deleted with the conversation.
 - **v14 (`turn_trajectory`)** stores chronological execution steps alongside each turn.
 - **v15 (`trajectory_metrics`)** materializes small per-turn counters with transactional triggers, including migration backfill, fork and cascading history deletion. Paginated trajectory reads aggregate these counters without loading historical text. Only explicit exports load the full trajectory.
+- **v16 (`interactive_prototypes`)** stores immutable, turn-bound HTML revisions outside Markdown. Publishing is conversation-scoped and compare-and-append; fork remaps owning turns transactionally and history deletion cascades. The frontend loads metadata separately and executes previews only in an opaque-origin sandbox served by a dedicated, non-IPC custom protocol with its own CSP.
+- **v17 (`prototype_restore`)** adds nullable `restored_from` to `prototype_revisions` for immutable compare-and-append restores without rewriting history.
+- **v18 (`prototype_blobs`)** normalizes prototype HTML into a SHA-256 deduplicated `prototype_blobs` table referenced by `prototype_revisions.blob_sha256` (backfilling existing inline HTML and pruning unreferenced blobs on delete/truncation), and extends `search_turns` + prototype triggers so distinct prototype titles are indexed in FTS5 `search_documents`. Built-in prototype tools (`list_prototypes`, `read_prototype` with line slices/search, `publish_prototype`, and `patch_prototype`) are attached on all tool-capable built-in turns with early streaming `ToolCallStarted` emission, deterministic-only permission gating (`is_prototype_only_turn`), cross-turn reference image retention (up to 3 images), and Git snapshot skipping on pure prototype turns. Cross-agent handoff surfaces published prototypes in `peer_summary` / `ReplayFolded` and materializes local references to `.ollie/prototypes/` (excluded via `.git/info/exclude`). The desktop UI pairs this with a right-side split canvas (`PrototypeCanvas`), Header `原型` toggle (`⌘⇧P`/`Ctrl+Shift+P`), Tablet viewport & persisted preferences, multi-element `MessageChannel` picking (up to 5) with parent climbing, one-click `修复预览` & generating banner, side-by-side & cross-prototype comparison, HTML line diff + Source copy, inline rename/delete, Direct Chat `选择项目实现` (`promote_prototype_to_project`), and Retina 2x scroll/`<canvas>`-aware PNG + title-slugged standalone HTML export. See [interactive prototypes](interactive-prototypes.md).
 
 ### Turn durability and shutdown
 
@@ -295,7 +298,7 @@ Ollie/
 │   ├── ollie-engine/               # Scheduler, turn lifecycle, MCP resolution, sessions & host bridge
 │   ├── ollie-core/                 # Domain types, context engine, BYOS, paths
 │   ├── ollie-remote/               # SSH transport protocol + remote helper
-│   ├── ollie-storage/              # Bundled SQLite WAL (v15) + FTS5 + blob store
+│   ├── ollie-storage/              # Bundled SQLite WAL (v18) + prototype blobs + FTS5 + blob store
 │   ├── ollie-workspace/            # Cross-platform Git worktrees & hidden-ref snapshots
 │   ├── ollie-mcp/                  # Pure-Rust stdio MCP framework & BrowserToolSuite
 │   ├── ollie-browser/              # Pure-Rust CDP Browser-Use engine

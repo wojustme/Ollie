@@ -10,6 +10,18 @@ import { builtinDefault, builtinDefaultEffort, builtinInputIssue, executionGrant
   isBuiltinAgent, PROJECT_EXECUTION_VERSION } from "./builtin.ts";
 import { clampExecutionMode } from "../utils/agents.ts";
 import { getLlmConfig } from "./llmPreview.ts";
+import { isImplementationPrompt, requestsPrototype } from "../prototypes/model.ts";
+import {
+  copyPreviewPrototypeToThread,
+  deletePreviewPrototype,
+  forkPreviewPrototypes,
+  previewPrototype,
+  previewPrototypes,
+  prunePreviewPrototypes,
+  publishPreviewPrototype,
+  renamePreviewPrototype,
+  restorePreviewPrototype,
+} from "../prototypes/preview.ts";
 import { handoffFrom, reviewerFor, reviewerForTurn } from "./collaboration.ts";
 import { supportsSshSteering, validPort } from "./ssh.ts";
 import type {
@@ -1507,6 +1519,132 @@ const recoveryPoints = new Map<string, Rescue[]>();
 const pendingMessages = new Map<string, QueueEntry[]>();
 const receipts = new Map<string, Map<string, string>>();
 export const previewBackend = {
+  async listPrototypes(threadId: string) {
+    if (!db.threads.some(t => t.threadId === threadId)) throw new IpcCommandError("not_found", "Thread not found");
+    return previewPrototypes(threadId, db.turnsByThread[threadId] ?? []);
+  },
+
+  async restorePrototype(threadId: string, prototypeId: string, version: number, baseVersion: number) {
+    return restorePreviewPrototype(threadId, prototypeId, version, baseVersion, db.turnsByThread[threadId] ?? []);
+  },
+
+  async getPrototype(threadId: string, prototypeId: string, version: number) {
+    try { return previewPrototype(threadId, prototypeId, version, db.turnsByThread[threadId] ?? []); }
+    catch { throw new IpcCommandError("not_found", "Prototype version not found in this conversation."); }
+  },
+
+  async renamePrototype(threadId: string, prototypeId: string, title: string) {
+    if (!db.threads.some(t => t.threadId === threadId)) throw new IpcCommandError("not_found", "Thread not found");
+    try { return renamePreviewPrototype(threadId, prototypeId, title, db.turnsByThread[threadId] ?? []); }
+    catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new IpcCommandError(msg.includes("not found") ? "not_found" : "invalid_input", msg);
+    }
+  },
+
+  async deletePrototype(threadId: string, prototypeId: string) {
+    if (!db.threads.some(t => t.threadId === threadId)) throw new IpcCommandError("not_found", "Thread not found");
+    try { return deletePreviewPrototype(threadId, prototypeId, db.turnsByThread[threadId] ?? []); }
+    catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new IpcCommandError(msg.includes("not found") ? "not_found" : "invalid_input", msg);
+    }
+  },
+
+  async promotePrototypeToProject(
+    threadId: string,
+    prototypeId: string,
+    version: number,
+    projectId: string,
+    threadTitle?: string | null,
+  ) {
+    const sourceThread = db.threads.find(t => t.threadId === threadId);
+    if (!sourceThread) throw new IpcCommandError("not_found", "Source thread not found");
+    const project = db.projects.find(p => p.projectId === projectId);
+    if (!project) throw new IpcCommandError("not_found", "Project not found");
+    const sourceTurns = db.turnsByThread[threadId] ?? [];
+    let sourceRev;
+    try { sourceRev = previewPrototype(threadId, prototypeId, version, sourceTurns); }
+    catch { throw new IpcCommandError("not_found", "Prototype version not found in this conversation."); }
+
+    const inheritOllie = isBuiltinAgent(sourceThread.activeAgentId, db.customAgents);
+    const activeAgentId = inheritOllie ? sourceThread.activeAgentId : project.defaultAgentId;
+    const activeModelId = inheritOllie ? sourceThread.activeModelId : project.defaultModelId;
+    const reasoningEffort = inheritOllie ? sourceThread.reasoningEffort : project.defaultReasoningEffort;
+    const inferenceSpeed = inheritOllie ? sourceThread.inferenceSpeed : project.defaultInferenceSpeed;
+    const modes = ["plan", "supervised", "accept_edits", "auto"] as const;
+    const baseMode = project.defaultExecutionMode ?? "supervised";
+    const executionMode = project.maxExecutionMode && modes.indexOf(baseMode) > modes.indexOf(project.maxExecutionMode)
+      ? project.maxExecutionMode : baseMode;
+
+    const newThreadId = uid("thr");
+    const seedTurnId = uid("turn");
+    const now = nowIso();
+    const title = threadTitle?.trim() || sourceRev.summary.title;
+    const thread: ThreadRecord = {
+      threadId: newThreadId,
+      projectId: project.projectId,
+      title,
+      status: "idle",
+      activeAgentId,
+      activeModelId,
+      reasoningEffort,
+      inferenceSpeed,
+      executionMode,
+      nativeSessionId: null,
+      nativeSessionAgentId: null,
+      historyEpoch: 1,
+      pinned: false,
+      archived: false,
+      worktreePath: !project.ssh
+        ? project.worktreePolicy === "isolated_worktree"
+          ? `/Users/dev/.ollie/worktrees/${newThreadId}`
+          : project.repoRootPath
+        : null,
+      worktreeBranch: !project.ssh
+        ? project.worktreePolicy === "isolated_worktree"
+          ? `ollie/${newThreadId.slice(-6)}`
+          : project.defaultBranch
+        : null,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const seedTurn: TurnRecord = {
+      reviewOfSeq: null,
+      handoffFromAgentId: null,
+      turnId: seedTurnId,
+      threadId: newThreadId,
+      seq: 1,
+      agentId: activeAgentId,
+      modelId: activeModelId,
+      reasoningEffort,
+      inferenceSpeed,
+      executionMode,
+      prompt: `Imported prototype "${sourceRev.summary.title}" (V${version})`,
+      attachments: [],
+      steeringNotes: [],
+      assistantText: `Imported prototype **${sourceRev.summary.title}** as V1 for implementation in **${project.name}**.`,
+      reasoningText: "",
+      toolCalls: [],
+      planItems: [],
+      status: "completed",
+      errorMessage: null,
+      preSnapshotRef: null,
+      postSnapshotRef: null,
+      footprint: null,
+      usage: null,
+      contextMode: "native_resume",
+      startedAt: now,
+      completedAt: now,
+    };
+    const prototype = copyPreviewPrototypeToThread(threadId, prototypeId, version, sourceTurns, newThreadId, seedTurnId);
+    db.threads.unshift(thread);
+    db.turnsByThread[newThreadId] = [seedTurn];
+    emit({ type: "thread_updated", thread: clone(thread) });
+    return { thread: clone(thread), prototype };
+  },
   async listPendingMessages(threadId?: string): Promise<QueueEntry[]> {
     return clone(threadId ? pendingMessages.get(threadId) ?? [] : [...pendingMessages.values()].flat());
   },
@@ -1941,6 +2079,7 @@ export const previewBackend = {
   },
 
   async deleteThread(threadId: string): Promise<void> {
+    prunePreviewPrototypes(threadId, []);
     const stream = activeStreams.get(threadId);
     if (stream) {
       stream.cancelled = true;
@@ -2011,6 +2150,7 @@ export const previewBackend = {
     }
     db.threads.unshift(forked);
     db.turnsByThread[newId] = copiedTurns;
+    forkPreviewPrototypes(threadId, srcTurns, copiedTurns);
     emit({ type: "thread_updated", thread: clone(forked) });
     return clone(forked);
   },
@@ -2301,6 +2441,7 @@ export const previewBackend = {
     if (editTarget) {
       existing = existing.filter((t) => t.seq < editTarget!.seq);
       db.turnsByThread[thread.threadId] = existing;
+      prunePreviewPrototypes(thread.threadId, existing);
       thread.historyEpoch += 1;
       thread.nativeSessionId = null;
       thread.nativeSessionAgentId = null;
@@ -2379,11 +2520,16 @@ export const previewBackend = {
       previewPlan(turn, db.settings.locale === "zh-CN"
         ? ["整理需求", "逐项分析", "汇总结果"] : ["Identify goals", "Review each item", "Summarize results"]);
     }
-    const external = builtin
+    const prototypeRequest = builtin && builtinModelTools && !isImplementationPrompt(input.prompt) && (requestsPrototype(input.prompt) ||
+      (previewPrototypes(thread.threadId, existing).length > 0 && /修改|调整|改成|update|change|modify/i.test(input.prompt)));
+    const external = builtin && !prototypeRequest
       ? previewTool(input, turn.executionMode, db.threadComputerScopes[thread.threadId], builtinModelTools)
       : null;
-    const simulatedGate = (!!external || execute) && turn.executionMode !== "auto";
-    if (simulatedGate || (remote && turn.executionMode === "supervised")) {
+    // Project tools are available throughout the session. Simulate a write
+    // request only for action prompts, so a simple question stays read-only.
+    const actionPrompt = /\b(edit|write|create|delete|fix|implement|run|test|change|modify|update)\b|编辑|修改|新建|创建|删除|修复|实现|运行|执行|测试|更新/i.test(input.prompt);
+    const simulatedGate = !prototypeRequest && (!!external || (execute && actionPrompt)) && turn.executionMode !== "auto";
+    if (simulatedGate || (remote && !builtin && turn.executionMode === "supervised")) {
       const command = !external && simulatedGate && turn.executionMode === "accept_edits";
       const workspaceRoot = thread.worktreePath ?? project?.repoRootPath;
       const path = "tests/health.test.ts";
@@ -2428,7 +2574,11 @@ export const previewBackend = {
             "Planning minimal, well-typed edits with snapshot protection.",
           ];
 
-    const responseText = builtin
+    const responseText = prototypeRequest
+      ? db.settings.locale === "zh-CN"
+        ? "已生成交互原型。可以体验配对确认、管理权限，以及手机端的会话和审批场景。全部为本地模拟，未联系模型服务或真实设备。"
+        : "Created an interactive prototype. Try pairing, permissions, and the phone conversation/approval scenes. This is a local fixture; no model service or real device was contacted."
+      : builtin
       ? db.settings.locale === "zh-CN"
         ? "这是 Ollie Agent 的浏览器预览。消息已绑定所选模型。此回复为模拟生成，未联系服务商，也未读取项目。"
         : "This is the Ollie Agent browser preview. Your message is bound to the selected model. This reply is simulated. No provider was contacted and no project files were read."
@@ -2502,7 +2652,7 @@ export const previewBackend = {
       }
 
       if (streamToken.cancelled) return;
-      if (external || (!source && !isDirect && (!builtin || input.allowProjectRead))) {
+      if (!prototypeRequest && (external || (!source && !isDirect && (!builtin || input.allowProjectRead)))) {
         const toolCall: TurnRecord["toolCalls"][number] = {
           callId: uid("tc"),
           name: external?.toolName ?? (builtin ? "read_file" : "search_workspace"),
@@ -2568,6 +2718,16 @@ export const previewBackend = {
 
       while (streamToken.paused && !streamToken.cancelled) await waitWhilePaused();
       if (streamToken.cancelled) return;
+      if (prototypeRequest) {
+        const saved = publishPreviewPrototype(turn, existing);
+        const toolCall: TurnRecord["toolCalls"][number] = {
+          callId: uid("tc"), name: "publish_prototype", kind: "other", inputSummary: saved.title,
+          outputPreview: `Saved interactive prototype v${saved.version} · mock data`,
+          status: "completed", startedAt: nowIso(), completedAt: nowIso(),
+        };
+        turn.toolCalls.push(toolCall);
+        emit({ type: "tool_call_updated", threadId: turn.threadId, turnId: turn.turnId, toolCall: clone(toolCall) });
+      }
       if (!builtin) turn.planItems = source || isDirect ? [] : [
         { id: "s1", title: "Analyze prompt & workspace context", status: "completed" },
         { id: "s2", title: "Draft verified implementation response", status: "completed" },
@@ -2960,6 +3120,7 @@ export const previewBackend = {
       await previewBackend.forkThread(threadId, null, true);
       const remaining = (db.turnsByThread[threadId] ?? []).filter((t) => t.seq <= target.seq);
       db.turnsByThread[threadId] = remaining;
+      prunePreviewPrototypes(threadId, remaining);
       updateTokenTotals(thread, remaining);
     }
     if (thread.projectId && plan.changes.length) {

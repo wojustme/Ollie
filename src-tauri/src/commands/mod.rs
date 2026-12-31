@@ -10,6 +10,7 @@ pub mod files;
 pub mod llm;
 pub mod native;
 pub mod projects;
+pub mod prototypes;
 pub mod tasks;
 pub mod terminal;
 pub mod threads;

@@ -4,6 +4,7 @@ import { createTranslator, I18nContext } from "./i18n";
 import { isTauriRuntime } from "./ipc/commands";
 import { DIFF_MIN, diffLayout } from "./ipc/diffLayout";
 import { getState, storeActions, useStoreSelector } from "./ipc/store";
+import { getPrototypeCanvasStatus, requestPrototypeCanvasToggle } from "./prototypes/canvasBridge";
 import { Sidebar } from "./panes/Sidebar";
 import { Header } from "./panes/Header";
 import { ConversationPane } from "./panes/ConversationPane";
@@ -298,6 +299,18 @@ export const App: React.FC = () => {
         if (s.activeModal !== null || !s.activeThreadId) return;
         ev.preventDefault();
         storeActions.toggleConversationView();
+      } else if (lower === "p" && ev.shiftKey && !ev.altKey) {
+        const s = getState();
+        if (s.activeModal !== null || !s.activeThreadId) return;
+        const status = getPrototypeCanvasStatus(s.activeThreadId);
+        if (status.count === 0) return;
+        ev.preventDefault();
+        const nextOpen = !(s.activeTab === "chat" && status.open);
+        if (nextOpen) {
+          if (s.activeTab !== "chat") storeActions.setActiveTab("chat");
+          if (s.diffDrawerOpen) storeActions.toggleDiffDrawer(false);
+        }
+        requestPrototypeCanvasToggle(s.activeThreadId, nextOpen);
       } else if (lower === "d" && !ev.shiftKey && !ev.altKey) {
         const s = getState();
         if (s.activeModal !== null) return;

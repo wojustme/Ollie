@@ -1,5 +1,6 @@
 import React, { useCallback, useMemo, useSyncExternalStore } from "react";
 import {
+  AppWindow,
   Bug,
   Code2,
   Compass,
@@ -29,6 +30,7 @@ import {
   clampExecutionMode,
   resolveModelTiers,
 } from "../utils/agents";
+import { prototypePrompt } from "../prototypes/model";
 import { useModelChoices } from "./ConversationConfig";
 import { useProjectAgents } from "./useProjectAgents";
 import { useSshOnline } from "./SshStatus";
@@ -137,6 +139,12 @@ function readOnlyCards(zh: boolean): QuickStartCardItem[] {
       prompt: zh ? "请查看 Git 状态和差异，概括当前工作区的改动，指出潜在风险并引用具体文件和行号。"
         : "Check Git status and diffs in this workspace. Summarize the changes and flag risks with file and line references.",
     },
+    {
+      id: "prototype-ui", tone: "accent", icon: AppWindow,
+      title: zh ? "画一个可点击界面原型" : "Mock up an interactive UI",
+      description: zh ? "在右侧隔离画布里直接预览并点选调整" : "Preview and refine a clickable mockup in the split canvas",
+      prompt: prototypePrompt(zh),
+    },
   ];
 }
 
@@ -169,6 +177,12 @@ function directToolCards(zh: boolean): QuickStartCardItem[] {
       description: zh ? "添加日志或粘贴异常堆栈" : "Attach logs or paste a stack trace",
       prompt: zh ? "请从日志中找出首个关键错误，按可能性列出原因和验证步骤。"
         : "Identify the first significant error in the log, rank likely causes and suggest how to check each one.",
+    },
+    {
+      id: "direct-prototype", tone: "accent", icon: AppWindow,
+      title: zh ? "画一个可点击界面原型" : "Mock up an interactive UI",
+      description: zh ? "用模拟数据生成可交互界面，随时点选修改" : "Build a clickable mock UI with inline selection edits",
+      prompt: prototypePrompt(zh),
     },
   ];
 }
@@ -491,7 +505,7 @@ export const QuickStartCards: React.FC<QuickStartCardsProps> = React.memo(
       ? isZh
         ? "点击填入 · Shift+点击直接发送"
         : "Click to fill · Shift+Click to send"
-      : readOnly ? (isZh ? "点击填入后，选择本轮项目权限「只读」" : "Fill the composer, then choose read-only access for this message")
+      : readOnly ? (isZh ? "点击填入，项目权限沿用当前执行模式" : "Click to fill using the current session mode")
       : isZh
         ? "点击填入输入框"
         : "Click to fill composer";
