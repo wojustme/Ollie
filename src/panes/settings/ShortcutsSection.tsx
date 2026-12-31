@@ -176,7 +176,7 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
         id: "chat-approvals",
         title: isZh ? "对话与审批" : "Chat & Approvals",
         description: isZh
-          ? "仅对已聚焦且目标可见的本地审批卡生效。Ollie Agent 授权、完全访问、高风险授权、额外沙箱权限和远端审批请使用卡片按钮。"
+          ? "仅对已聚焦且目标可见的本地审批卡生效。Ollie Agent 授权、自动执行、高风险授权、额外沙箱权限和远端审批请使用卡片按钮。"
           : "Approval keys require a focused local card with a visible target. Use the buttons for Ollie Agent grants, Full access, high-risk grants, sandbox requests and SSH.",
         icon: <MessageSquare size={15} />,
         items: [

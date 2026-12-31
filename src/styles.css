@@ -2085,7 +2085,7 @@ pre,
    ========================================================================== */
 
 .conversation-shell {
-  --conversation-max: 860px;
+  --conversation-max: 1000px;
   --conversation-gutter: clamp(16px, 3%, 48px);
   --conversation-start: max(46px, var(--conversation-gutter));
   flex: 1;

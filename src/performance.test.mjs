@@ -44,13 +44,17 @@ test("permission choices use the same project ceiling for every agent and restri
   const zh = createTranslator("zh-CN");
   const modes = executionModeOptions(zh, "accept_edits");
   assert.deepEqual(modes.map(({ value, label }) => [value, label]), [
-    ["plan", "规划"], ["supervised", "请求批准"], ["accept_edits", "自动改码"], ["auto", "完全访问"],
+    ["plan", "仅规划（只读）"], ["supervised", "每次确认"], ["accept_edits", "自动编辑"], ["auto", "自动执行"],
   ]);
   assert.deepEqual(modes.filter((m) => m.locked && m.disabled).map((m) => m.value), ["auto"]);
   assert.ok(executionModeOptions(zh).every((m) => !m.disabled));
+  assert.deepEqual(
+    executionModeOptions(zh, null, { agentId: "ollie", direct: true }).map((m) => m.value),
+    ["plan", "supervised", "auto"]
+  );
   for (const agentId of ["antigravity", "dsh"]) {
     const options = executionModeOptions(zh, null, { agentId });
-    assert.match(options.find((opt) => opt.value === "accept_edits").description, /执行命令前请你确认/);
+    assert.match(options.find((opt) => opt.value === "accept_edits").description, /执行命令前需确认/);
     assert.equal(options.find((opt) => opt.value === "auto").description, zh("modeAcpAutoDesc"));
     assert.match(options.find((opt) => opt.value === "auto").description, /免审批自动放行/);
   }
@@ -153,7 +157,7 @@ test("web approval cards offer the four scopes in order in both languages", asyn
   const thread = { threadId, projectId: null, activeAgentId: "ollie", status: "awaiting_approval", executionMode: "supervised" };
   try {
     handleEngineEvent({ type: "thread_updated", thread });
-    assert.deepEqual(buttons("zh-CN"), ["允许本次", "允许本轮", "完全访问", "拒绝"]);
+    assert.deepEqual(buttons("zh-CN"), ["允许本次", "允许本轮", "自动执行", "拒绝"]);
     assert.deepEqual(buttons("en-US"), ["Allow once", "Allow this turn", "Full access", "Deny"]);
     handleEngineEvent({ type: "thread_updated", thread: { ...thread, executionMode: "plan" } });
     assert.deepEqual(buttons("zh-CN"), ["允许本次", "允许本轮", "拒绝"]);

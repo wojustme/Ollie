@@ -654,6 +654,7 @@ export function ProjectModal({ project, remote }: { project?: ProjectRecord; rem
             <Select
               value={defaultExecutionMode}
               onChange={(v) => setDefaultExecutionMode(v as AgentExecutionMode)}
+              menuMinWidth={324}
               options={modeOptions}
             />
           </div>
@@ -663,6 +664,7 @@ export function ProjectModal({ project, remote }: { project?: ProjectRecord; rem
             <Select
               value={maxExecutionMode}
               onChange={setMaxExecutionMode}
+              menuMinWidth={324}
               options={[
                 { value: "", label: t("noCeiling") },
                 ...modeOptions,

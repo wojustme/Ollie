@@ -852,11 +852,12 @@ export const EXECUTION_MODE_ORDER: AgentExecutionMode[] = [
 export function executionModeOptions(
   t: (k: TranslationKey) => string,
   ceiling?: AgentExecutionMode | null,
-  { remote, agentId }: { remote?: boolean; agentId?: string } = {}
+  { remote, agentId, direct }: { remote?: boolean; agentId?: string; direct?: boolean } = {}
 ): SelectOption<AgentExecutionMode>[] {
   const acp = agentId === "antigravity" || agentId === "dsh";
   return EXECUTION_MODE_ORDER
     .filter((mode) => !remote || agentId === "ollie" || mode === "plan" || mode === "supervised")
+    .filter((mode) => !(direct && agentId === "ollie" && mode === "accept_edits"))
     .map((mode) => {
       const locked = !isModeAllowedByCeiling(mode, ceiling);
       return {

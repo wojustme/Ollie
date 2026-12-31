@@ -671,11 +671,12 @@ export const ArenaPane: React.FC = () => {
               value={mode}
               onChange={setMode}
               ariaLabel={t("composePermissions")}
-              menuMinWidth={296}
+              menuMinWidth={324}
               disabled={launching}
               options={executionModeOptions(t, ceiling, {
                 remote: !!ssh,
                 agentId: bothBuiltin ? "ollie" : undefined,
+                direct: scopeId === DIRECT_CHAT_SCOPE && mode !== "accept_edits",
               })}
             />
 

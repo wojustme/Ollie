@@ -720,11 +720,15 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
   };
 
   const modeOptions = useMemo(() => {
-    const items = executionModeOptions(t, project?.maxExecutionMode, { remote: !!ssh, agentId });
+    const items = executionModeOptions(t, project?.maxExecutionMode, {
+      remote: !!ssh,
+      agentId,
+      direct: !project && mode !== "accept_edits",
+    });
     return builtin ? items.map(item => ({ ...item, description: t(ollieModeHints[item.value]) })) : items;
-  }, [project?.maxExecutionMode, ssh, agentId, builtin, t]);
+  }, [project, ssh, agentId, builtin, mode, t]);
   const genericStdio = customAgents.some((a) => a.agentId === agentId && a.protocol === "generic-stdio");
-  const permissionScope = builtin ? "olliePermissionScope" : genericStdio
+  const permissionScope = builtin ? (project ? "olliePermissionScope" : "ollieDirectPermissionScope") : genericStdio
     ? "modeStdioScope"
     : agentId === "dsh"
       ? "modeDshScope"
@@ -1160,7 +1164,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({ thread, project, 
                   disabled={busy || !!pending}
                   onChange={handleModeChange}
                   ariaLabel={`${t("composePermissions")} · ${formatModeLabel(mode, t)}`}
-                  menuMinWidth={296}
+                  menuMinWidth={324}
                   footer={
                     <div className="compose-permission-scope">
                       {project?.maxExecutionMode &&

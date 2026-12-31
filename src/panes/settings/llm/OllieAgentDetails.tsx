@@ -30,8 +30,8 @@ function Capabilities({ zh }: { zh: boolean }) {
       status: zh ? "逐条授权" : "Per message",
     },
     {
-      title: zh ? "浏览器、电脑控制与 MCP" : "Browser, computer and MCP",
-      detail: zh ? "先在「工具与 MCP」中启用服务，再为当前消息选择工具。规划模式下不可用。可批准单次调用或整轮操作，完全访问会自动批准。结果和截图会发给模型服务商。"
+      title: zh ? "浏览器、桌面操控与 MCP" : "Browser, computer and MCP",
+      detail: zh ? "先在「工具与 MCP」中启用服务，再为当前消息选择工具。仅规划（只读）模式下不可用。可批准单次调用或整轮操作，自动执行会自动批准。结果和截图会发给模型服务商。"
         : "Enable services in Tools & MCP, then select them per message outside Plan mode. Approve one call or the whole turn, or use Full access for automatic approval. Results and screenshots go to the model provider.",
       status: zh ? "逐条授权" : "Per message",
     },
@@ -43,7 +43,7 @@ function Capabilities({ zh }: { zh: boolean }) {
     },
     {
       title: zh ? "文件写入和终端命令" : "File writes and terminal commands",
-      detail: zh ? "在本地项目选择「编辑与终端」。规划模式只读。请求批准时可允许本次或本轮，自动改码仅在删除文件或运行命令前询问，完全访问免审批。命令以你的本机权限运行，无沙箱隔离，输出将发送给模型服务商。"
+      detail: zh ? "在本地项目选择「编辑与终端」。仅规划（只读）模式只读。每次确认时可允许本次或本轮，自动编辑仅在删除文件或运行命令前询问，自动执行免审批。命令以你的本机权限运行，无沙箱隔离，输出将发送给模型服务商。"
         : "Choose Edit & run in a local project. Plan is read-only. Approve a single call or a whole turn. Accept edits asks before deletions and commands. Full access skips approval. Commands run unsandboxed with your local permissions and send output to the model provider.",
       status: zh ? "逐条授权" : "Per message",
     },
@@ -118,7 +118,7 @@ export function OllieAgentDetails({ tab }: { tab: string }) {
             : zh ? "连接 DeepSeek 或 ChatGPT 套餐后，即可将 Ollie Agent 设为桌面默认。"
             : "Connect DeepSeek or your ChatGPT plan to set Ollie Agent as the desktop default."}</p>
           <button className="btn btn-primary" onClick={openProviders}>
-            {zh ? "配置模型与服务商" : "Set up models and providers"}<ArrowRight size={14} />
+            {zh ? "前往内置智能体设置" : "Set up models and providers"}<ArrowRight size={14} />
           </button>
         </section>
       }
