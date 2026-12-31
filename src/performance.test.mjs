@@ -2858,7 +2858,7 @@ test("Ollie identifies project tools and distinguishes a path mention from the c
   for (const locale of ["en-US", "zh-CN"]) {
     const t = createTranslator(locale);
     assert.match(t("ollieReadScope", { provider: "Example" }), /Git.*Example/);
-    assert.notEqual(t("ollieMentionGrant"), t("ollieMentionRead"));
+    assert.notEqual(t("ollieMentionPath"), t("ollieMentionRead"));
     assert.notEqual(t("ollieRead"), t("ollieReadLegacy"));
     for (const name of ["search_text", "list_files", "read_file", "git_diff", "git_status"]) {
       assert.notEqual(toolDisplayName(name, true, t), name);
@@ -4123,10 +4123,52 @@ test("Ollie warns when partial replies cross providers and scopes read access to
   assert.equal(queueContextChanged(context, thread, { ...project, worktreePolicy: "isolated_worktree" }), true);
 });
 
-test("Ollie execution grants require the same mode and versioned model and never survive edits", async () => {
+test("Ollie project chats follow the session mode without upgrading queued messages", async () => {
+  ensureTsHooks();
+  const { composerProjectGrant } = await import("./ipc/builtin.ts");
+  const off = { allowProjectRead: false };
+  const read = { allowProjectRead: true, projectReadVersion: 2 };
+  const execute = { allowProjectRead: true, projectReadVersion: 3 };
+  for (const mode of ["plan", "supervised", "accept_edits", "auto"]) {
+    const expected = mode === "plan" ? read : execute;
+    assert.deepEqual(composerProjectGrant(mode, true), expected);
+    assert.deepEqual(composerProjectGrant(mode, true, execute), expected);
+    assert.deepEqual(composerProjectGrant(mode, false), off);
+    assert.deepEqual(composerProjectGrant(mode, false, execute), off);
+    assert.deepEqual(composerProjectGrant(mode, true, off), off);
+    assert.deepEqual(composerProjectGrant(mode, true, {}), off);
+    for (const projectReadVersion of [undefined, 1, 2]) {
+      const saved = { allowProjectRead: true, projectReadVersion };
+      assert.deepEqual(composerProjectGrant(mode, true, saved), saved);
+    }
+  }
+});
+
+test("Composer and Arena use a single permission control and consolidated plus menu", () => {
+  const composer = readFileSync(new URL("./components/Composer.tsx", import.meta.url), "utf8");
+  const arena = readFileSync(new URL("./panes/ArenaPane.tsx", import.meta.url), "utf8");
+  assert.ok(composer.includes("<ComposerPlusMenu"));
+  assert.ok(!composer.includes("<OllieToolPicker"));
+  assert.ok(!composer.includes("<OllieSkillPicker"));
+  assert.ok(!composer.includes("ollie-project-access"));
+  assert.ok(composer.includes("composer-toolbar-divider"));
+  assert.ok(composer.includes("composer-plan-footer"));
+  const controlsIdx = composer.indexOf('className="composer-controls"');
+  const actionsIdx = composer.indexOf('className="composer-actions"');
+  const permIdx = composer.indexOf("compose-permissions");
+  const editorIdx = composer.indexOf("<RichMarkdownInput\n");
+  const toolsSelectionIdx = composer.indexOf("<OllieToolSelection");
+  assert.ok(controlsIdx > 0 && actionsIdx > controlsIdx);
+  assert.ok(permIdx > controlsIdx && permIdx < actionsIdx, "permission selector belongs in composer-controls");
+  assert.ok(toolsSelectionIdx > 0 && toolsSelectionIdx < editorIdx, "selected tool chips render above editor");
+  assert.ok(!arena.includes("ollieProjectAccess"));
+  assert.ok(arena.includes("composerProjectGrant("));
+});
+
+test("Ollie execution grants require the same mode and versioned model", async () => {
   ensureTsHooks();
   const { queueNeedsReview } = await import("./ipc/store.ts?ollie-grants");
-  const { editableProjectGrant, executionGrantMatches } = await import("./ipc/builtin.ts");
+  const { executionGrantMatches } = await import("./ipc/builtin.ts");
   const saved = { agentId: "ollie", modelId: "version-one", executionMode: "supervised" };
   const input = { ...saved, allowProjectRead: true, projectReadVersion: 3 };
   assert.equal(executionGrantMatches(input, saved.modelId, saved.executionMode), true);
@@ -4135,10 +4177,6 @@ test("Ollie execution grants require the same mode and versioned model and never
     assert.equal(executionGrantMatches({ ...input, ...change }, saved.modelId, saved.executionMode), false);
   }
   assert.equal(executionGrantMatches({ ...input, executionMode: "plan" }, saved.modelId, "plan"), false);
-  assert.equal(editableProjectGrant(input), null);
-  for (const version of [undefined, 1, 2]) {
-    assert.deepEqual(editableProjectGrant({ ...input, projectReadVersion: version }), { version });
-  }
   assert.equal(queueNeedsReview(saved, saved, 3), false);
   for (const executionMode of ["plan", "accept_edits", "auto"]) {
     assert.equal(queueNeedsReview(saved, { ...saved, executionMode }, 3), true);

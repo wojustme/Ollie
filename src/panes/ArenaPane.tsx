@@ -11,9 +11,9 @@ import { storeActions, useStoreSelector, useThreadTurns } from "../ipc/store";
 import {
   builtinModelName,
   builtinModels,
+  composerProjectGrant,
+  findBuiltinModel,
   isBuiltinAgent,
-  PROJECT_EXECUTION_VERSION,
-  PROJECT_READ_VERSION,
 } from "../ipc/builtin";
 import type { AgentExecutionMode, SendMessageInput, TurnRecord } from "../ipc/types";
 import {
@@ -378,7 +378,6 @@ export const ArenaPane: React.FC = () => {
   );
   const [modelA, setModelA] = useState("");
   const [modelB, setModelB] = useState("");
-  const [ollieProjectAccess, setOllieProjectAccess] = useState<"off" | "read" | "exec">("read");
   const [selectedMode, setMode] = useState<AgentExecutionMode>("supervised");
   const bothBuiltin =
     isBuiltinAgent(agentA, customAgents) && isBuiltinAgent(agentB, customAgents);
@@ -414,14 +413,6 @@ export const ArenaPane: React.FC = () => {
       ),
     [agentA, agentB, modelB, modelsB, customAgents, resolvedModelA]
   );
-  const hasBuiltinSide =
-    isBuiltinAgent(agentA, customAgents) || isBuiltinAgent(agentB, customAgents);
-  const effectiveOllieAccess =
-    scopeId === DIRECT_CHAT_SCOPE
-      ? "off"
-      : mode === "plan" && ollieProjectAccess === "exec"
-        ? "read"
-        : ollieProjectAccess;
 
   useEffect(() => {
     if (!ssh && doctorItems.length === 0 && !doctorLoading && !doctorRequestedRef.current) {
@@ -484,10 +475,13 @@ export const ArenaPane: React.FC = () => {
       modelId: model || null,
       executionMode: mode,
     };
-    if (isBuiltinAgent(id, customAgents) && scopeId !== DIRECT_CHAT_SCOPE && effectiveOllieAccess !== "off") {
-      input.allowProjectRead = true;
-      input.projectReadVersion =
-        effectiveOllieAccess === "exec" ? PROJECT_EXECUTION_VERSION : PROJECT_READ_VERSION;
+    if (isBuiltinAgent(id, customAgents)) {
+      const target = findBuiltinModel(llmConfig, model);
+      const grant = composerProjectGrant(mode, scopeId !== DIRECT_CHAT_SCOPE && !!target?.model.tools);
+      if (grant.allowProjectRead) {
+        input.allowProjectRead = true;
+        input.projectReadVersion = grant.projectReadVersion;
+      }
     }
     return input;
   };
@@ -679,24 +673,6 @@ export const ArenaPane: React.FC = () => {
                 direct: scopeId === DIRECT_CHAT_SCOPE && mode !== "accept_edits",
               })}
             />
-
-            {hasBuiltinSide && scopeId !== DIRECT_CHAT_SCOPE && (
-              <Select
-                size="compact"
-                value={effectiveOllieAccess}
-                onChange={(val) => setOllieProjectAccess(val as "off" | "read" | "exec")}
-                ariaLabel={zh ? "Ollie 项目权限" : "Ollie project access"}
-                disabled={launching}
-                menuMinWidth={190}
-                options={[
-                  { value: "off", label: zh ? "Ollie 项目权限: 关闭" : "Ollie project: Off" },
-                  { value: "read", label: zh ? "Ollie 项目权限: 只读" : "Ollie project: Read-only" },
-                  ...(mode !== "plan"
-                    ? [{ value: "exec", label: zh ? "Ollie 项目权限: 编辑与终端" : "Ollie project: Edit & shell" }]
-                    : []),
-                ]}
-              />
-            )}
           </div>
         </div>
 

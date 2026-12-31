@@ -70,17 +70,25 @@
   overflow-y: auto;
   padding-inline: 7px;
 }
-.composer-box .chatgpt-plan-note {
+.composer-plan-footer {
+  display: flex;
   align-items: center;
+  justify-content: flex-end;
   flex-wrap: wrap;
-  gap: 3px 9px;
-}
-.chatgpt-plan-note span {
+  gap: 4px 10px;
+  padding: 5px 8px 0;
   color: var(--ink-muted);
-  max-width: 55%;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.composer-plan-footer .composer-plan-account {
+  max-width: 220px;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  overflow: hidden;
+}
+.composer-plan-footer .config-link-btn {
+  font-size: 11.5px;
 }
 .ollie-model-warning, .ollie-access-row {
   display: flex;
@@ -90,50 +98,20 @@
   gap: 4px 8px;
   padding-inline: 7px;
 }
-.ollie-project-access {
-  display: flex;
-  flex: none;
-  flex-direction: column;
-  gap: 4px;
-  font-size: var(--text-xs);
-  color: var(--ink-muted);
-}
 .ollie-access-row {
   font-size: 12px;
   color: var(--ink-secondary);
 }
-.ollie-access-choices {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 8px;
-  background: var(--bg-muted);
-}
-.ollie-access-choices button {
-  border: 1px solid transparent;
-  padding: 3px 9px;
-  border-radius: 6px;
-  color: var(--ink-secondary);
-  background: transparent;
-  font-size: inherit;
-}
-.ollie-access-choices button:hover:enabled { color: var(--accent); }
-.ollie-access-choices button[aria-pressed=true] {
-  border-color: var(--border-subtle);
-  background: var(--bg-elevated);
-  color: var(--accent);
-  font-weight: 600;
-  box-shadow: var(--shadow-sm);
-}
 .ollie-access-info {
+  color: var(--ink-muted);
+  font-size: var(--text-xs);
   padding-inline: 7px;
   max-height: 13vh;
   overflow-y: auto;
   overflow-wrap: anywhere;
   line-height: 1.5;
 }
-.ollie-project-access[data-executing=true] :is(.ollie-access-mode, .ollie-access-info) {
+.ollie-auto-warning {
   color: var(--status-warn);
 }
 
@@ -166,12 +144,84 @@
   color: var(--ink-secondary);
   font-size: var(--text-xs);
 }
-.composer-anchor:has(.ollie-tools-trigger) { position: static; }
+.composer-anchor:has(.ollie-tools-trigger),
+.composer-anchor:has(.composer-plus-trigger),
+.computer-scope-anchor { position: static; }
+.composer-plus-trigger {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--border-default);
+  border-radius: 999px;
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.composer-plus-trigger:hover:not(:disabled),
+.composer-plus-trigger[aria-expanded="true"] {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+.composer-plus-trigger.has-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.composer-plus-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--accent-solid);
+  color: var(--ink-inverse);
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 15px;
+  text-align: center;
+}
 .composer-popover.ollie-tools-panel {
-  width: min(342px, 100cqw);
-  max-height: min(460px, calc(100vh - 115px));
+  width: min(352px, 100cqw);
+  max-height: min(500px, calc(100vh - 115px));
   gap: 2px;
   padding: 7px;
+}
+.composer-plus-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.composer-plus-section.has-divider {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+.composer-plus-section-title {
+  padding: 2px 10px 3px;
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.composer-plus-meta {
+  margin-left: auto;
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+.composer-toolbar-divider {
+  flex: none;
+  width: 1px;
+  height: 15px;
+  margin-inline: 2px;
+  background: var(--border-default);
 }
 .ollie-tools-header {
   display: flex;
@@ -646,7 +696,7 @@
   color: var(--ink-primary);
 }
 .compose-fold { gap: 3px; padding-inline: 5px; }
-.composer-actions .compose-permissions {
+.composer-toolbar .compose-permissions {
   padding-inline: 8px;
   gap: 5px;
   color: var(--ink-secondary);
@@ -654,11 +704,11 @@
   border-color: transparent;
   box-shadow: none;
 }
-.composer-actions .compose-permissions:is(:hover:not(:disabled), .open) {
+.composer-toolbar .compose-permissions:is(:hover:not(:disabled), .open) {
   background: var(--bg-hover);
   border-color: transparent;
 }
-.composer-actions .compose-permissions:focus-visible {
+.composer-toolbar .compose-permissions:focus-visible {
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
 .compose-permissions :is(.ui-select-prefix, .ui-select-chevron) { color: inherit; }
@@ -678,7 +728,7 @@
   border-color: var(--status-danger-border);
   font-weight: 600;
 }
-.composer-actions .compose-permissions.mode-auto:is(:hover:not(:disabled), .open) {
+.composer-toolbar .compose-permissions.mode-auto:is(:hover:not(:disabled), .open) {
   background: color-mix(in srgb, var(--status-danger-bg) 140%, transparent);
   border-color: var(--status-danger-border);
 }
@@ -693,6 +743,21 @@
   align-items: center;
   gap: 5px;
   margin-bottom: 3px;
+}
+
+/* Let the toolbar wrap gracefully before the model picker collapses. */
+.composer-toolbar {
+  flex-wrap: wrap;
+}
+.composer-controls {
+  flex: 1 1 min-content;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.composer-controls .composer-anchor:has(.composer-config-trigger) {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 .compose-aa { font-size: 13px; font-weight: 650; }
 .compose-chevron { transition: transform 120ms; }
@@ -1191,10 +1256,10 @@
 .compose-check { margin-left: auto; color: var(--accent); }
 
 .composer-config-panel {
-  /* Align to the trigger after two tools. Slide left as the available
+  /* Align to the trigger after the unified '+' button. Slide left as the available
      space narrows, then shrink with the toolbar, keeping both edges inside. */
   --panel-width: 504px;
-  left: clamp(0px, 100% - var(--panel-width), 2 * (28px + var(--tool-gap)));
+  left: clamp(0px, 100% - var(--panel-width), 28px + var(--tool-gap));
   width: min(var(--panel-width), 100%);
   /* Leave room for the app header and the composer toolbar at minimum window height. */
   max-height: calc(100vh - 120px);
@@ -1246,10 +1311,6 @@
   .config-pill-detail { display: none; }
   .composer-toolbar { flex-wrap: wrap; }
   .composer-controls { max-width: 100%; }
-}
-@container (max-width: 760px) {
-  .composer-toolbar:has(.ollie-tools-trigger) { flex-wrap: wrap; }
-  .composer-toolbar:has(.ollie-tools-trigger) .composer-controls { max-width: 100%; }
 }
 @container (max-width: 460px) {
   .compose-queue-attach span { display: none; }
@@ -1349,7 +1410,7 @@
 }
 
 .computer-scope-popover {
-  width: min(332px, calc(100vw - 28px));
+  width: min(332px, 100cqw);
   padding: 0;
   overflow: hidden;
 }

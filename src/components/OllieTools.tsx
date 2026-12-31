@@ -17,14 +17,92 @@ interface Options {
   toggle: (group: OllieToolGrant) => void;
 }
 
-export function OllieToolPicker({ selected, disabled, toggle, mode, settings, computerScope, ssh }: Options & {
+export interface OllieToolListProps extends Options {
   settings: AppSettings;
   mode: AgentExecutionMode;
   computerScope?: ThreadComputerScope;
   ssh?: SshBinding | null;
-}) {
+  onClose?: () => void;
+}
+
+export function OllieToolList({ selected, disabled, toggle, mode, settings, computerScope, ssh, onClose }: OllieToolListProps) {
   const { t, locale } = useI18n();
   const fallback = useStoreSelector(s => s.llmConfig.searchFallback?.provider);
+  return (
+    <>
+      <p>{t("ollieToolOnce")}</p>
+      {TOOL_GROUPS.map(group => {
+        const Icon = icons[group];
+        if (group === "web") {
+          const autoActive = webAutoAvailable();
+          const detail = fallback
+            ? t("ollieWebAutoFallbackHint", { provider: searchProviders[fallback].label })
+            : t("ollieWebAutoHint");
+          return (
+            <div key={group}
+              className={`ollie-tools-option ollie-tools-status${autoActive ? " is-auto" : " is-unavailable"}`}
+              aria-disabled={!autoActive}>
+              <Icon size={16} />
+              <span>
+                <strong className="ollie-tools-title-row">
+                  {t(TOOL_LABELS[group])}
+                  {autoActive && <em className="ollie-tools-auto-badge">{t("ollieAuto")}</em>}
+                </strong>
+                <small title={detail}>{detail}</small>
+              </span>
+              <i aria-hidden="true">{autoActive && <Check size={12} strokeWidth={3} />}</i>
+            </div>
+          );
+        }
+        if (group === "computer") {
+          const unavailable = toolDisabledReason(group, settings, mode, ssh) ||
+            (computerScope?.mode === "paused" ? "ollieComputerAutoPaused" : null);
+          const autoActive = !unavailable && computerAutoAvailable(settings, mode, computerScope, ssh);
+          const detail = unavailable ? t(unavailable) : t("ollieComputerAutoHint");
+          return (
+            <div key={group}
+              className={`ollie-tools-option ollie-tools-status${autoActive ? " is-auto" : " is-unavailable"}`}
+              aria-disabled={!autoActive}>
+              <Icon size={16} />
+              <span>
+                <strong className="ollie-tools-title-row">
+                  {t(TOOL_LABELS[group])}
+                  {autoActive && <em className="ollie-tools-auto-badge">{t("ollieAuto")}</em>}
+                </strong>
+                <small title={detail}>{detail}</small>
+              </span>
+              <i aria-hidden="true">{autoActive && <Check size={12} strokeWidth={3} />}</i>
+            </div>
+          );
+        }
+        const unavailable = toolDisabledReason(group, settings, mode, ssh);
+        const active = selected.includes(group);
+        const mcpNames = ssh
+          ? (ssh.mcpServers ?? []).map(s => s.id)
+          : enabledMcpServices(settings).map(s => s.name);
+        const detail = unavailable ? t(unavailable) : group === "mcp"
+          ? t(hints.mcp, { servers: mcpNames.join(locale === "zh-CN" ? "、" : ", ") })
+          : t(hints[group]);
+        return (
+          <button key={group} type="button" className="ollie-tools-option"
+            disabled={disabled || !!unavailable} aria-pressed={active} onClick={() => toggle(group)}>
+            <Icon size={16} />
+            <span><strong>{t(TOOL_LABELS[group])}</strong><small title={detail}>{detail}</small></span>
+            <i aria-hidden="true">{active && <Check size={12} strokeWidth={3} />}</i>
+          </button>
+        );
+      })}
+      <button type="button" className="ollie-tools-settings"
+        onClick={() => { onClose?.(); storeActions.openSettings("mcp"); }}>
+        <Settings2 size={15} />{t("ollieToolSettings")}
+      </button>
+    </>
+  );
+}
+
+export function OllieToolPicker(props: Omit<OllieToolListProps, "onClose">) {
+  const { t } = useI18n();
+  const { selected, disabled } = props;
   return (
     <ComposerPopover
       label={t("ollieTools")}
@@ -41,72 +119,7 @@ export function OllieToolPicker({ selected, disabled, toggle, mode, settings, co
               <X size={15} />
             </button>
           </div>
-          <p>{t("ollieToolOnce")}</p>
-          {TOOL_GROUPS.map(group => {
-            const Icon = icons[group];
-            if (group === "web") {
-              const autoActive = webAutoAvailable();
-              const detail = fallback
-                ? t("ollieWebAutoFallbackHint", { provider: searchProviders[fallback].label })
-                : t("ollieWebAutoHint");
-              return (
-                <div key={group}
-                  className={`ollie-tools-option ollie-tools-status${autoActive ? " is-auto" : " is-unavailable"}`}
-                  aria-disabled={!autoActive}>
-                  <Icon size={16} />
-                  <span>
-                    <strong className="ollie-tools-title-row">
-                      {t(TOOL_LABELS[group])}
-                      {autoActive && <em className="ollie-tools-auto-badge">{t("ollieAuto")}</em>}
-                    </strong>
-                    <small title={detail}>{detail}</small>
-                  </span>
-                  <i aria-hidden="true">{autoActive && <Check size={12} strokeWidth={3} />}</i>
-                </div>
-              );
-            }
-            if (group === "computer") {
-              const unavailable = toolDisabledReason(group, settings, mode, ssh) ||
-                (computerScope?.mode === "paused" ? "ollieComputerAutoPaused" : null);
-              const autoActive = !unavailable && computerAutoAvailable(settings, mode, computerScope, ssh);
-              const detail = unavailable ? t(unavailable) : t("ollieComputerAutoHint");
-              return (
-                <div key={group}
-                  className={`ollie-tools-option ollie-tools-status${autoActive ? " is-auto" : " is-unavailable"}`}
-                  aria-disabled={!autoActive}>
-                  <Icon size={16} />
-                  <span>
-                    <strong className="ollie-tools-title-row">
-                      {t(TOOL_LABELS[group])}
-                      {autoActive && <em className="ollie-tools-auto-badge">{t("ollieAuto")}</em>}
-                    </strong>
-                    <small title={detail}>{detail}</small>
-                  </span>
-                  <i aria-hidden="true">{autoActive && <Check size={12} strokeWidth={3} />}</i>
-                </div>
-              );
-            }
-            const unavailable = toolDisabledReason(group, settings, mode, ssh);
-            const active = selected.includes(group);
-            const mcpNames = ssh
-              ? (ssh.mcpServers ?? []).map(s => s.id)
-              : enabledMcpServices(settings).map(s => s.name);
-            const detail = unavailable ? t(unavailable) : group === "mcp"
-              ? t(hints.mcp, { servers: mcpNames.join(locale === "zh-CN" ? "、" : ", ") })
-              : t(hints[group]);
-            return (
-              <button key={group} type="button" className="ollie-tools-option"
-                disabled={!!unavailable} aria-pressed={active} onClick={() => toggle(group)}>
-                <Icon size={16} />
-                <span><strong>{t(TOOL_LABELS[group])}</strong><small title={detail}>{detail}</small></span>
-                <i aria-hidden="true">{active && <Check size={12} strokeWidth={3} />}</i>
-              </button>
-            );
-          })}
-          <button type="button" className="ollie-tools-settings"
-            onClick={() => { close(); storeActions.openSettings("mcp"); }}>
-            <Settings2 size={15} />{t("ollieToolSettings")}
-          </button>
+          <OllieToolList {...props} onClose={close} />
         </>
       )}
     </ComposerPopover>

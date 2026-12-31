@@ -15,9 +15,7 @@ interface Props {
   pick: (skill: SelectedSkill | null) => void;
 }
 
-export function OllieSkillPicker({ projectId, selected, disabled, pick }: Props) {
-  const { t, locale } = useI18n();
-  const zh = locale === "zh-CN";
+export function useOllieContextItems(projectId: string | null) {
   const [items, setItems] = useState<OllieContextItem[]>([]);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -30,8 +28,45 @@ export function OllieSkillPicker({ projectId, selected, disabled, pick }: Props)
     );
     return () => { mounted = false; };
   }, [projectId]);
-  const memories = items.filter(item => !item.skillName);
-  const skills = items.filter(item => item.skillName);
+  return {
+    memories: items.filter(item => !item.skillName),
+    skills: items.filter(item => item.skillName),
+    error,
+  };
+}
+
+export function OllieSkillList({ projectId, selected, disabled, pick, onClose }: Props & { onClose?: () => void }) {
+  const { locale } = useI18n();
+  const zh = locale === "zh-CN";
+  const { memories, skills, error } = useOllieContextItems(projectId);
+  const note = zh ? `发送时会附上 ${memories.length} 条个人或项目记忆。`
+    : `${memories.length} saved memories will accompany this message.`;
+  return (
+    <>
+      {error && <p role="alert">{error}</p>}
+      {!!memories.length && <p>{note}</p>}
+      <p>{skills.length
+        ? zh ? "本轮可选一个技能，完整文字将发给模型。" : "Choose one skill for this message. Its full text goes to the model."
+        : zh ? "导入 SKILL.md 后，可在这里按消息选用。" : "Import a SKILL.md file, then select it here for a message."}</p>
+      {skills.map(item => {
+        const active = selected?.id === item.id;
+        return <button key={item.id} type="button" className="ollie-tools-option" disabled={disabled} aria-pressed={active}
+          onClick={() => { pick(active ? null : { id: item.id, name: item.skillName! }); onClose?.(); }}>
+          <FileText size={15} /><strong>{item.skillName}</strong><i>{active && <Check size={12} />}</i>
+        </button>;
+      })}
+      <button type="button" className="ollie-tools-settings"
+        onClick={() => { onClose?.(); storeActions.openSettings("agents", "context"); }}>
+        <Settings2 size={14} />{zh ? "管理记忆与技能" : "Manage memory & skills"}
+      </button>
+    </>
+  );
+}
+
+export function OllieSkillPicker({ projectId, selected, disabled, pick }: Props) {
+  const { t, locale } = useI18n();
+  const zh = locale === "zh-CN";
+  const { memories } = useOllieContextItems(projectId);
   const label = t("agentTabContext");
   const note = zh ? `发送时会附上 ${memories.length} 条个人或项目记忆。`
     : `${memories.length} saved memories will accompany this message.`;
@@ -49,22 +84,7 @@ export function OllieSkillPicker({ projectId, selected, disabled, pick }: Props)
             <X size={15} />
           </button>
         </div>
-        {error && <p role="alert">{error}</p>}
-        {!!memories.length && <p>{note}</p>}
-        <p>{skills.length
-          ? zh ? "本轮可选一个技能，完整文字将发给模型。" : "Choose one skill for this message. Its full text goes to the model."
-          : zh ? "导入 SKILL.md 后，可在这里按消息选用。" : "Import a SKILL.md file, then select it here for a message."}</p>
-        {skills.map(item => {
-          const active = selected?.id === item.id;
-          return <button key={item.id} type="button" className="ollie-tools-option" aria-pressed={active}
-            onClick={() => { pick(active ? null : { id: item.id, name: item.skillName! }); close(); }}>
-            <FileText size={15} /><strong>{item.skillName}</strong><i>{active && <Check size={12} />}</i>
-          </button>;
-        })}
-        <button type="button" className="ollie-tools-settings"
-          onClick={() => { close(); storeActions.openSettings("agents", "context"); }}>
-          <Settings2 size={14} />{zh ? "管理记忆与技能" : "Manage memory & skills"}
-        </button>
+        <OllieSkillList projectId={projectId} selected={selected} disabled={disabled} pick={pick} onClose={close} />
       </>}
     </ComposerPopover>
   );

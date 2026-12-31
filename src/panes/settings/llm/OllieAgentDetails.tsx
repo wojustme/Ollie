@@ -37,15 +37,15 @@ function Capabilities({ zh }: { zh: boolean }) {
     },
     {
       title: zh ? "只读项目工具" : "Read-only project tools",
-      detail: zh ? "使用支持工具调用的模型时，仅在当前消息获得授权后搜索和读取项目文件。"
-        : "With a tool-capable model, Ollie can search and read project files when you allow it for that message.",
-      status: zh ? "逐条授权" : "Per message",
+      detail: zh ? "在项目对话中，支持工具调用的模型可搜索和读取文件，结果会发送给模型服务商。"
+        : "In project chats, tool-capable models can search and read files. Results go to the model provider.",
+      status: zh ? "沿用会话模式" : "Session mode",
     },
     {
       title: zh ? "文件写入和终端命令" : "File writes and terminal commands",
-      detail: zh ? "在本地项目选择「编辑与终端」。仅规划（只读）模式只读。每次确认时可允许本次或本轮，自动编辑仅在删除文件或运行命令前询问，自动执行免审批。命令以你的本机权限运行，无沙箱隔离，输出将发送给模型服务商。"
-        : "Choose Edit & run in a local project. Plan is read-only. Approve a single call or a whole turn. Accept edits asks before deletions and commands. Full access skips approval. Commands run unsandboxed with your local permissions and send output to the model provider.",
-      status: zh ? "逐条授权" : "Per message",
+      detail: zh ? "规划模式下不可修改文件或执行命令。每次确认时可允许本次或本轮，自动编辑仅在删除文件或运行命令前询问，自动执行免审批。命令以你的本机权限运行，无沙箱隔离，输出将发送给模型服务商。"
+        : "Plan is read-only. Approve a single call or a whole turn. Accept edits asks before deletions and commands. Full access skips approval. Commands run unsandboxed with your local permissions and send output to the model provider.",
+      status: zh ? "沿用会话模式" : "Session mode",
     },
     {
       title: zh ? "查看与撤销更改" : "Review and undo changes",
@@ -68,8 +68,8 @@ function Capabilities({ zh }: { zh: boolean }) {
     },
     {
       title: zh ? "中断恢复" : "Recovery",
-      detail: zh ? "尚未收到内容时，临时网络故障可自动重试一次。已有执行记录时，点击「从中断处继续」核对草稿，重新选择权限后发送。"
-        : "A transient failure before any content arrives can trigger one retry. After partial work, review the continuation draft and choose permissions again before sending.",
+      detail: zh ? "尚未收到内容时，临时网络故障可自动重试一次。已有执行记录时，点击「从中断处继续」核对草稿和会话执行模式后发送。"
+        : "A transient failure before any content arrives can trigger one retry. After partial work, review the continuation draft and session mode before sending.",
       status: zh ? "支持" : "Supported",
       supported: true,
     },

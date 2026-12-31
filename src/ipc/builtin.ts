@@ -1,15 +1,25 @@
 import { availableEfforts, modelKey, modelProviderLabel, providerLabel, supportedProvider, type LlmConfig, type LlmModel, type LlmProvider } from "./llm.ts";
-import type { AgentModelDescriptor, AttachmentRef, CustomAgentConfig, ProjectRecord, SendMessageInput, TurnRecord } from "./types.ts";
+import type { AgentExecutionMode, AgentModelDescriptor, AttachmentRef, CustomAgentConfig, ProjectRecord, SendMessageInput, TurnRecord } from "./types.ts";
 import { isOllieDocument } from "./attachmentBatch.ts";
 
 export const PROJECT_READ_VERSION = 2;
 export const PROJECT_EXECUTION_VERSION = 3;
 
-// An execution grant is tied to one message. Editing a pending message
-// requires a fresh opt-in. Never upgrade older read-only grants.
-export function editableProjectGrant(input?: Pick<SendMessageInput, "allowProjectRead" | "projectReadVersion">) {
-  if (!input?.allowProjectRead || input.projectReadVersion === PROJECT_EXECUTION_VERSION) return null;
-  return { version: input.projectReadVersion };
+// Only the chat UI opts new messages into the effective session mode. Keep the
+// wire default closed and never expand an older queued message's permissions.
+type ProjectGrant = Pick<SendMessageInput, "allowProjectRead" | "projectReadVersion">;
+
+export function composerProjectGrant(
+  mode: AgentExecutionMode, enabled: boolean, queued?: ProjectGrant,
+): ProjectGrant {
+  if (!enabled || (queued && !queued.allowProjectRead)) return { allowProjectRead: false };
+  if (queued && queued.projectReadVersion !== PROJECT_EXECUTION_VERSION) {
+    return { allowProjectRead: true, projectReadVersion: queued.projectReadVersion };
+  }
+  return {
+    allowProjectRead: true,
+    projectReadVersion: mode === "plan" ? PROJECT_READ_VERSION : PROJECT_EXECUTION_VERSION,
+  };
 }
 
 export function executionGrantMatches(
