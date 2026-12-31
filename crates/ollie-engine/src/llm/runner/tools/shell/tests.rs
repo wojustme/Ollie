@@ -120,6 +120,29 @@ exit 7
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_command_preserves_module_cache_without_inheriting_startup_overrides() {
+    let cmd = command(Path::new("powershell.exe"));
+    let cache = cmd
+        .as_std()
+        .get_envs()
+        .find(|(key, _)| *key == "PSModuleAnalysisCachePath")
+        .and_then(|(_, value)| value);
+    assert_eq!(
+        cache,
+        std::env::var_os("PSModuleAnalysisCachePath").as_deref()
+    );
+    for key in [
+        "PSModulePath",
+        "PSExecutionPolicyPreference",
+        "OPENAI_API_KEY",
+        "OLLIE_UNRELATED_SECRET",
+    ] {
+        assert!(cmd.as_std().get_envs().all(|(name, _)| name != key));
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn preserves_home_and_user_while_clearing_unrelated_parent_env() {

@@ -217,6 +217,13 @@ fn command(shell: &Path) -> Command {
             cmd.env(key, value);
         }
     }
+    #[cfg(windows)]
+    if let Some(cache) = std::env::var_os("PSModuleAnalysisCachePath") {
+        // Falling back from the configured cache to the default location can
+        // stall PowerShell 5.1 command discovery on hosted Windows images.
+        // Preserve only this data cache, not PSModulePath or startup hooks.
+        cmd.env("PSModuleAnalysisCachePath", cache);
+    }
     cmd.env("GIT_TERMINAL_PROMPT", "0").env("TERM", "dumb");
     cmd
 }
