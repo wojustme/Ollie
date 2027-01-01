@@ -11,7 +11,7 @@ const SAMPLE_PROJECT_YML = `name: ollie-mobile
 settingGroups:
   app:
     base:
-      PRODUCT_NAME: Ollie Mobile
+      PRODUCT_NAME: OllieMobile
       PRODUCT_BUNDLE_IDENTIFIER: dev.ollie.mobile
 targets:
   ollie-mobile_iOS:
@@ -36,6 +36,7 @@ test("patchIosProjectYml merges Info.plist keys, AVFoundation, Externals exclusi
   assert.match(first, /DEVELOPMENT_TEAM: TEAM123456/);
   assert.match(first, /- path: Externals\n\s+excludes: \["\*\*\/\*\.a"\]/);
   assert.match(first, /- sdk: AVFoundation\.framework/);
+  assert.match(first, /CFBundleDisplayName: OllieMobile/);
   assert.match(first, /NSLocalNetworkUsageDescription:/);
   assert.match(first, /- _ollie\._tcp/);
   assert.match(first, /NSCameraUsageDescription:/);
@@ -75,7 +76,7 @@ test("mergeAndroidManifestPermissions merges all LAN/Camera/Notification permiss
   const baseManifest = `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
-    <application android:label="Ollie Mobile">
+    <application android:label="OllieMobile">
     </application>
 </manifest>
 `;
@@ -103,6 +104,47 @@ test("mergeAndroidManifestPermissions merges all LAN/Camera/Notification permiss
     prepareMobileAndroid({ mobileRoot: tmp });
     const out = readFileSync(join(tmp, "gen", "android", "app", "src", "main", "AndroidManifest.xml"), "utf8");
     assert.match(out, /android\.permission\.CAMERA/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("prepareMobileAndroid aligns adaptive and legacy icons with iOS icon.png", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ollie-android-icons-"));
+  try {
+    mkdirSync(join(tmp, "icons"), { recursive: true });
+    mkdirSync(join(tmp, "gen", "android", "app", "src", "main"), { recursive: true });
+    writeFileSync(
+      join(tmp, "icons", "icon.png"),
+      readFileSync(join(process.cwd(), "src-mobile", "icons", "icon.png"))
+    );
+    writeFileSync(
+      join(tmp, "android-manifest-permissions.xml"),
+      `<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.CAMERA" /></manifest>`,
+      "utf8"
+    );
+    writeFileSync(
+      join(tmp, "gen", "android", "app", "src", "main", "AndroidManifest.xml"),
+      `<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application android:icon="@mipmap/ic_launcher" android:label="OllieMobile"></application></manifest>`,
+      "utf8"
+    );
+    prepareMobileAndroid({ mobileRoot: tmp });
+
+    const manifest = readFileSync(
+      join(tmp, "gen", "android", "app", "src", "main", "AndroidManifest.xml"),
+      "utf8"
+    );
+    assert.match(manifest, /android:roundIcon="@mipmap\/ic_launcher_round"/);
+    const adaptiveXml = readFileSync(
+      join(tmp, "gen", "android", "app", "src", "main", "res", "mipmap-anydpi-v26", "ic_launcher.xml"),
+      "utf8"
+    );
+    assert.match(adaptiveXml, /@mipmap\/ic_launcher_foreground/);
+    const fgPng = readFileSync(
+      join(tmp, "gen", "android", "app", "src", "main", "res", "mipmap-xxxhdpi", "ic_launcher_foreground.png")
+    );
+    assert.equal(fgPng.readUInt32BE(16), 432);
+    assert.equal(fgPng.readUInt32BE(20), 432);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

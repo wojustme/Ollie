@@ -75,7 +75,7 @@ export const PairingScreen: React.FC<PairingScreenProps> = ({
     <div className="om-pairing">
       <div className="om-pairing-hero">
         <OllieMark size={44} />
-        <h1 className="om-pairing-title">Ollie Mobile</h1>
+        <h1 className="om-pairing-title">OllieMobile</h1>
         <p className="om-pairing-sub">
           局域网 Noise IK 端到端加密直连桌面主机，随时盯盘会话、审批权限与收口代码变更。
         </p>

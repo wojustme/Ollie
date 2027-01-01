@@ -254,28 +254,28 @@ jobs:
 
             APP_DIR=""
             for candidate in \
-              "src-mobile/gen/apple/build/ollie-mobile_iOS.xcarchive/Products/Applications/Ollie Mobile.app" \
-              "src-mobile/gen/apple/build/arm64/Ollie Mobile.app"; do
+              "src-mobile/gen/apple/build/ollie-mobile_iOS.xcarchive/Products/Applications/OllieMobile.app" \
+              "src-mobile/gen/apple/build/arm64/OllieMobile.app"; do
               if [[ -d "$candidate" ]]; then
                 APP_DIR="$candidate"
                 break
               fi
             done
             if [[ -z "$APP_DIR" ]]; then
-              APP_DIR="$(find src-mobile/gen/apple/build -maxdepth 5 -type d -name 'Ollie Mobile.app' | head -n 1 || true)"
+              APP_DIR="$(find src-mobile/gen/apple/build -maxdepth 5 -type d -name 'OllieMobile.app' | head -n 1 || true)"
             fi
             if [[ -z "$APP_DIR" ]]; then
-              APP_DIR="$(find "$HOME/Library/Developer/Xcode/DerivedData" -maxdepth 6 -type d -path '*/Build/Products/*iphoneos*/Ollie Mobile.app' | head -n 1 || true)"
+              APP_DIR="$(find "$HOME/Library/Developer/Xcode/DerivedData" -maxdepth 6 -type d -path '*/Build/Products/*iphoneos*/OllieMobile.app' | head -n 1 || true)"
             fi
             if [[ -z "$APP_DIR" || ! -d "$APP_DIR" ]]; then
-              echo "::error::Failed to locate built 'Ollie Mobile.app' bundle for unsigned IPA packaging"
+              echo "::error::Failed to locate built 'OllieMobile.app' bundle for unsigned IPA packaging"
               exit 1
             fi
 
             STAGE_DIR="${RUNNER_TEMP}/ipa-stage"
             rm -rf "$STAGE_DIR"
             mkdir -p "${STAGE_DIR}/Payload"
-            ditto "$APP_DIR" "${STAGE_DIR}/Payload/Ollie Mobile.app"
+            ditto "$APP_DIR" "${STAGE_DIR}/Payload/OllieMobile.app"
 
             OUT_IPA="${GITHUB_WORKSPACE}/release-artifacts/Ollie_${VERSION}_ios_arm64_unsigned.ipa"
             (cd "$STAGE_DIR" && zip -qry "$OUT_IPA" Payload)
@@ -285,7 +285,7 @@ jobs:
           IPA_FILE="$(find release-artifacts -type f -name '*.ipa' | head -n 1)"
           unzip -t "$IPA_FILE" >/dev/null
           entries="$(unzip -Z1 "$IPA_FILE")"
-          grep -Fq "Payload/Ollie Mobile.app/Info.plist" <<< "$entries"
+          grep -Fq "Payload/OllieMobile.app/Info.plist" <<< "$entries"
           ls -lh "$IPA_FILE"
 
       - name: Upload iOS artifact
@@ -422,7 +422,7 @@ jobs:
               -alias "ollie-adhoc" \
               -keypass "$ADHOC_PASS" \
               -keyalg RSA -keysize 2048 -validity 3650 \
-              -dname "CN=Ollie Mobile AdHoc, O=Ollie" >/dev/null 2>&1
+              -dname "CN=OllieMobile AdHoc, O=Ollie" >/dev/null 2>&1
             OUT_APK="release-artifacts/Ollie_${VERSION}_android_arm64_adhoc.apk"
             "${BUILD_TOOLS}/apksigner" sign \
               --ks "$KEYSTORE_PATH" \

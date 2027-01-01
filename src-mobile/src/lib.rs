@@ -207,7 +207,7 @@ pub fn run() {
             let client = LanControlClient::with_pinned_store(
                 keypair,
                 current_mobile_platform(),
-                "Ollie Mobile".to_owned(),
+                "OllieMobile".to_owned(),
                 Arc::new(move |ev| {
                     let _ = handle_ev.emit("ollie-mobile://event", ev);
                 }),

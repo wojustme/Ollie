@@ -686,7 +686,7 @@ impl LanControlClient {
                 let err = RemoteError {
                     code: RemoteErrorCode::HostOffline,
                     message: format!(
-                        "无法连接桌面局域网端点 ({details})。请确认手机与电脑在同一 Wi-Fi，且在 iPhone「设置 → 隐私与安全性 → 本地网络」中允许 Ollie Mobile。"
+                        "无法连接桌面局域网端点 ({details})。请确认手机与电脑在同一 Wi-Fi，且在 iPhone「设置 → 隐私与安全性 → 本地网络」中允许 OllieMobile。"
                     ),
                 };
                 self.update_state(|st| {

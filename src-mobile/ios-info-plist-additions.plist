@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Merge into src-mobile/gen/apple/ollie-mobile_iOS/Info.plist after `tauri ios init` -->
 <dict>
+  <key>CFBundleDisplayName</key>
+  <string>OllieMobile</string>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Ollie Mobile uses your local Wi-Fi network to discover and establish an end-to-end encrypted LAN connection with Ollie.app on your computer.</string>
+  <string>OllieMobile uses your local Wi-Fi network to discover and establish an end-to-end encrypted LAN connection with Ollie.app on your computer.</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_ollie._tcp</string>

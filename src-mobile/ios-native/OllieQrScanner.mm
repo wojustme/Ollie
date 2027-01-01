@@ -815,7 +815,7 @@ void ollie_ios_present_qr_scanner(void *ctx, OllieQrScanCallback callback) {
                             ollie_present_scanner_on_main(ctx, callback);
                         } else if (callback != NULL) {
                             callback(ctx, kOllieQrStatusPermissionDenied,
-                                     "相机权限未开启，请在 iPhone「设置 → Ollie Mobile → 相机」中允许访问");
+                                     "相机权限未开启，请在 iPhone「设置 → OllieMobile → 相机」中允许访问");
                         }
                     });
                 }];
@@ -825,7 +825,7 @@ void ollie_ios_present_qr_scanner(void *ctx, OllieQrScanCallback callback) {
             default:
                 if (callback != NULL) {
                     callback(ctx, kOllieQrStatusPermissionDenied,
-                             "相机权限被拒绝，请在 iPhone「设置 → Ollie Mobile → 相机」中允许访问");
+                             "相机权限被拒绝，请在 iPhone「设置 → OllieMobile → 相机」中允许访问");
                 }
                 break;
         }

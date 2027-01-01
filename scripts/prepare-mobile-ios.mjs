@@ -18,9 +18,13 @@ const NATIVE_FILES = ["OllieQrScanner.h", "OllieQrScanner.mm", "main.mm"];
 
 const INFO_PLIST_YAML_ENTRIES = [
   {
+    key: "CFBundleDisplayName",
+    block: "        CFBundleDisplayName: OllieMobile",
+  },
+  {
     key: "NSLocalNetworkUsageDescription",
     block:
-      "        NSLocalNetworkUsageDescription: Ollie Mobile uses your local Wi-Fi network to discover and establish an end-to-end encrypted LAN connection with Ollie.app on your computer.",
+      "        NSLocalNetworkUsageDescription: OllieMobile uses your local Wi-Fi network to discover and establish an end-to-end encrypted LAN connection with Ollie.app on your computer.",
   },
   {
     key: "NSBonjourServices",
@@ -251,5 +255,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }
 
   prepareMobileIos({ mobileRoot, teamId, skipIcons, skipXcodegen });
-  console.log("Prepared Ollie Mobile iOS XcodeGen project.");
+  console.log("Prepared OllieMobile iOS XcodeGen project.");
 }

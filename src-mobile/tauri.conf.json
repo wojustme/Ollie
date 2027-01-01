@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Ollie Mobile",
+  "productName": "OllieMobile",
   "version": "1.8.1",
   "identifier": "dev.ollie.mobile",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Ollie Mobile",
+        "title": "OllieMobile",
         "url": "mobile.html",
         "width": 393,
         "height": 852,
