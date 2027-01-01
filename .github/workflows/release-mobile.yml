@@ -2,8 +2,6 @@ name: Release Mobile
 
 on:
   push:
-    branches:
-      - 'ci/release-mobile'
     tags:
       - 'v*'
   release:
