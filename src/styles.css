@@ -73,6 +73,8 @@
 
   --user-bubble-bg: #ebe9e1;
   --user-bubble-border: #dcd9cf;
+  --user-bubble-addendum-bg: rgba(255, 255, 255, 0.52);
+  --user-bubble-addendum-divider: rgba(28, 33, 40, 0.09);
   --user-bubble-muted: #656d78;
   --user-bubble-action-ink: #47505c;
   --user-bubble-hover: rgba(28, 33, 40, 0.068);
@@ -197,6 +199,8 @@
 
   --user-bubble-bg: #1e222b;
   --user-bubble-border: rgba(236, 239, 244, 0.10);
+  --user-bubble-addendum-bg: rgba(255, 255, 255, 0.035);
+  --user-bubble-addendum-divider: rgba(236, 239, 244, 0.09);
   --user-bubble-muted: #939dad;
   --user-bubble-action-ink: #c2cad6;
   --user-bubble-hover: rgba(236, 239, 244, 0.08);
@@ -2642,6 +2646,15 @@ pre,
   color: var(--ink-primary);
 }
 
+.user-bubble.has-steering {
+  padding: 0;
+  overflow: hidden;
+}
+
+.user-bubble-body {
+  padding: 10px 15px;
+}
+
 .user-bubble-hoverbar {
   display: inline-flex;
   align-items: center;
@@ -2714,7 +2727,8 @@ pre,
   transition: opacity 150ms ease;
 }
 
-.user-bubble > .markdown-body {
+.user-bubble > .markdown-body,
+.user-bubble-body > .markdown-body {
   margin-top: 0;
   font-size: var(--text-base);
   line-height: 1.6;
@@ -2922,39 +2936,63 @@ pre,
   display: block;
 }
 
-.steering-pills {
+.steering-addendum {
   display: flex;
-  max-width: 100%;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 5px;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 15px 9px;
+  border-top: 1px dashed var(--user-bubble-addendum-divider);
+  background: var(--user-bubble-addendum-bg);
 }
 
-.steering-pill {
+.steering-addendum.is-standalone {
+  border-top: none;
+}
+
+.steering-item {
   display: flex;
   align-items: baseline;
-  max-width: 100%;
-  gap: 5px;
-  padding: 3px 9px;
-  border-radius: 12px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent);
-  font-size: 11.5px;
-  font-weight: 500;
+  gap: 8px;
+  min-width: 0;
 }
 
-.steering-label {
+.steering-badge {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
 }
 
-.steering-pill > .markdown-body,
+.steering-body {
+  min-width: 0;
+  flex: 1;
+  color: var(--ink-primary);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.steering-body > .markdown-body,
 .arena-prompt > .markdown-body {
+  margin-top: 0;
   font-size: inherit;
+  line-height: inherit;
   color: inherit;
+}
+
+.steering-body > .markdown-body > :first-child {
+  margin-top: 0;
+}
+
+.steering-body > .markdown-body > :last-child {
+  margin-bottom: 0;
 }
 
 .assistant-card {

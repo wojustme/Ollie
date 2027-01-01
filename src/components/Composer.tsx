@@ -61,7 +61,7 @@ import { prototypeAutoAvailable, toolDisabledReason, toolStateIssue } from "../i
 import { useComposerAttachments } from "./useComposerAttachments";
 import { SshOffline, useSshOnline } from "./SshStatus";
 import { useProjectAgents } from "./useProjectAgents";
-import { sshLabel, supportsSshSteering } from "../ipc/ssh";
+import { sshLabel } from "../ipc/ssh";
 import { useI18n } from "../i18n";
 import { providerLabel } from "../ipc/llm";
 import * as cmd from "../ipc/commands";
@@ -84,6 +84,7 @@ import {
   formatModeLabel,
   getAgentMeta,
   resolveModelTiers,
+  supportsQueuedSteering,
 } from "../utils/agents";
 
 const formatActions: ReadonlyArray<{
@@ -241,7 +242,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
   const canSteerQueued = online && isTurnRunning && !reviewing && !preparing &&
     !isBuiltinAgent(lastTurnAgentId ?? agentId, customAgents) &&
     !queue?.items.some((item) => item.steering) &&
-    (!ssh || supportsSshSteering(lastTurnAgentId ?? agentId));
+    supportsQueuedSteering(lastTurnAgentId ?? agentId, customAgents, Boolean(ssh));
   const modelId = options.activeModelId ?? "";
   const choices = useModelChoices(agentId, modelId, ssh ? doctorItems : undefined);
   const { builtin, target } = choices;

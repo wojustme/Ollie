@@ -1,5 +1,8 @@
-import { supportsSshSteering } from "../ipc/ssh.ts";
-import { clampExecutionMode } from "../utils/agents.ts";
+import {
+  clampExecutionMode,
+  configuredTurnModelId,
+  supportsQueuedSteering,
+} from "../utils/agents.ts";
 import type {
   AgentDoctorItem,
   AgentExecutionMode,
@@ -808,20 +811,29 @@ function mergeTurnMetadataFields(
     modelId?: string | null;
     reasoningEffort?: string | null;
     inferenceSpeed?: string | null;
-  }
+  },
+  preserveRequested = false
 ): TurnRecord {
-  const modelId = patch.modelId?.trim() || turn.modelId;
+  const nextModelId = patch.modelId?.trim() || null;
+  const currentModelId = turn.modelId ?? null;
+  const modelId = nextModelId ?? currentModelId;
   const reasoningEffort = patch.reasoningEffort?.trim() || turn.reasoningEffort;
   const inferenceSpeed = patch.inferenceSpeed?.trim() || turn.inferenceSpeed || null;
   if (
-    modelId === turn.modelId &&
+    modelId === currentModelId &&
     reasoningEffort === turn.reasoningEffort &&
     inferenceSpeed === (turn.inferenceSpeed ?? null)
   ) {
     return turn;
   }
+  const keepRequested =
+    preserveRequested &&
+    nextModelId !== null &&
+    nextModelId !== currentModelId &&
+    !("requestedModelId" in turn && turn.requestedModelId !== undefined);
   return {
     ...turn,
+    ...(keepRequested ? { requestedModelId: currentModelId } : {}),
     modelId,
     reasoningEffort,
     inferenceSpeed,
@@ -885,9 +897,17 @@ export function mergeFetchedTurns(
       toolMap.set(tc.callId, prior ? mergeToolCallPair(prior, tc) : tc);
     }
 
+    const requestedModelId =
+      "requestedModelId" in incoming && incoming.requestedModelId !== undefined
+        ? incoming.requestedModelId
+        : "requestedModelId" in prev && prev.requestedModelId !== undefined
+          ? prev.requestedModelId
+          : undefined;
+
     return mergeTurnMetadataFields(
       {
         ...incoming,
+        ...(requestedModelId !== undefined ? { requestedModelId } : {}),
         assistantText:
           prev.assistantText.length > incoming.assistantText.length
             ? prev.assistantText
@@ -907,7 +927,8 @@ export function mergeFetchedTurns(
         modelId: prev.modelId,
         reasoningEffort: prev.reasoningEffort,
         inferenceSpeed: prev.inferenceSpeed,
-      }
+      },
+      true
     );
   });
 
@@ -1047,11 +1068,15 @@ export function applyStreamEventToTurns(
       const idx = current.findIndex((t) => t.turnId === action.turnId);
       if (idx === -1) return turnsByThread;
       const existing = current[idx]!;
-      const updated = mergeTurnMetadataFields(existing, {
-        modelId: action.modelId,
-        reasoningEffort: action.reasoningEffort,
-        inferenceSpeed: action.inferenceSpeed,
-      });
+      const updated = mergeTurnMetadataFields(
+        existing,
+        {
+          modelId: action.modelId,
+          reasoningEffort: action.reasoningEffort,
+          inferenceSpeed: action.inferenceSpeed,
+        },
+        true
+      );
       if (updated === existing) return turnsByThread;
       const nextArr = current.slice();
       nextArr[idx] = updated;
@@ -1610,10 +1635,10 @@ export function canSteerQueuedEntry(params: {
     activeTurn.status === "running" &&
     activeTurn.reviewOfSeq == null &&
     !isMobileBuiltinAgent(activeTurn.agentId, customAgents) &&
-    (!project?.ssh || supportsSshSteering(activeTurn.agentId))
+    supportsQueuedSteering(activeTurn.agentId, customAgents, Boolean(project?.ssh))
       ? {
           agentId: activeTurn.agentId,
-          modelId: activeTurn.modelId ?? null,
+          modelId: configuredTurnModelId(activeTurn),
           executionMode: activeTurn.executionMode,
         }
       : null;

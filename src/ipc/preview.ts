@@ -2719,6 +2719,13 @@ export const previewBackend = {
             const resolvedSpeed =
               turn.inferenceSpeed ??
               (doc?.supportedSpeeds?.length ? "standard" : null);
+            if (
+              resolvedModel !== null &&
+              resolvedModel !== (turn.modelId ?? null) &&
+              turn.requestedModelId === undefined
+            ) {
+              turn.requestedModelId = turn.modelId ?? null;
+            }
             turn.modelId = resolvedModel;
             turn.reasoningEffort = resolvedEffort;
             turn.inferenceSpeed = resolvedSpeed;
@@ -2816,6 +2823,7 @@ export const previewBackend = {
         { id: "s2", title: "Draft verified implementation response", status: "completed" },
       ];
       turn.status = "completed";
+      delete turn.requestedModelId;
       turn.completedAt = nowIso();
       turn.postSnapshotRef =
         !turn.preSnapshotRef

@@ -106,6 +106,10 @@ impl EventHubState {
             } => {
                 if let Some(live) = self.live_turns.get_mut(turn_id) {
                     if let Some(m) = model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        if live.requested_model_id.is_none() && live.model_id.as_deref() != Some(m)
+                        {
+                            live.requested_model_id = Some(live.model_id.clone());
+                        }
                         live.model_id = Some(m.to_owned());
                     }
                     if let Some(e) = reasoning_effort
@@ -1299,6 +1303,7 @@ mod tests {
             seq: 1,
             agent_id: "codex".into(),
             model_id: None,
+            requested_model_id: None,
             reasoning_effort: None,
             inference_speed: None,
             execution_mode: AgentExecutionMode::Supervised,
@@ -1380,6 +1385,42 @@ mod tests {
         assert_eq!(overlaid[0].tool_calls.len(), 1);
         assert_eq!(overlaid[0].tool_calls[0].status, ToolCallStatus::Completed);
         assert_eq!(overlaid[0].model_id.as_deref(), Some("gpt-5"));
+        assert_eq!(overlaid[0].requested_model_id, Some(None));
+        let wire = serde_json::to_value(&overlaid[0]).unwrap();
+        assert_eq!(wire["modelId"], "gpt-5");
+        assert!(wire.get("requestedModelId").is_some_and(|v| v.is_null()));
+        let roundtrip: TurnRecord = serde_json::from_value(wire).unwrap();
+        assert_eq!(roundtrip.requested_model_id, Some(None));
+
+        // Alias resolution (e.g. Claude "sonnet" -> "claude-sonnet-4-6") preserves the original alias
+        // even across multiple metadata updates.
+        let mut alias_turn = initial_turn.clone();
+        alias_turn.turn_id = "turn-live-alias".into();
+        alias_turn.agent_id = "claude".into();
+        alias_turn.model_id = Some("sonnet".into());
+        hub.publish(EngineEvent::TurnStarted {
+            turn: alias_turn.clone(),
+        });
+        hub.publish(EngineEvent::TurnMetadataUpdated {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-live-alias".into(),
+            model_id: Some("claude-sonnet-4-6".into()),
+            reasoning_effort: None,
+            inference_speed: None,
+        });
+        hub.publish(EngineEvent::TurnMetadataUpdated {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-live-alias".into(),
+            model_id: Some("claude-opus-4-6".into()),
+            reasoning_effort: None,
+            inference_speed: None,
+        });
+        let (alias_overlaid, _) = hub.overlay_live_turns_with_cursor(vec![alias_turn]);
+        assert_eq!(alias_overlaid[0].model_id.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(
+            alias_overlaid[0].requested_model_id,
+            Some(Some("sonnet".to_string()))
+        );
 
         // Finishing the turn clears the live overlay entry.
         let mut finished = overlaid[0].clone();

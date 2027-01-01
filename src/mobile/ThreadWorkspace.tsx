@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
+  Compass,
   GitBranch,
   Image as ImageIcon,
   Loader2,
@@ -322,8 +323,8 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
                 const turnAgent = getAgentMeta(turn.agentId, catalog.customAgents);
                 return (
                   <article key={turn.turnId} className="om-turn">
-                    {/* User Prompt */}
-                    {(turn.prompt || turn.attachments.length > 0) && (
+                    {/* User Prompt & Integrated Steering Addendum */}
+                    {(turn.prompt || turn.attachments.length > 0 || turn.steeringNotes.length > 0) && (
                       <div className="om-user-wrap">
                         {turn.attachments.length > 0 && (
                           <div className="om-user-att-row">
@@ -335,32 +336,53 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
                             ))}
                           </div>
                         )}
-                        {turn.prompt && <div className="om-user-bubble">{turn.prompt}</div>}
-                      </div>
-                    )}
-
-                    {/* Steering Notes injected mid-turn */}
-                    {turn.steeringNotes.length > 0 && (
-                      <div className="om-steer-notes">
-                        {turn.steeringNotes.map((note, idx) => {
-                          const steps = previewRevision(note);
-                          return (
-                            <div key={idx} className="om-steer-note">
-                              {steps.length > 0 ? (
-                                <>
-                                  <div>↳ 实时引导（调整计划）：</div>
-                                  <ol className="om-steer-plan-list">
-                                    {steps.map((step, sIdx) => (
-                                      <li key={sIdx}>{step}</li>
-                                    ))}
-                                  </ol>
-                                </>
+                        {(turn.prompt || turn.steeringNotes.length > 0) && (
+                          <div
+                            className={`om-user-bubble${turn.steeringNotes.length > 0 ? " has-steering" : ""}`}
+                          >
+                            {turn.prompt && (
+                              turn.steeringNotes.length > 0 ? (
+                                <div className="om-user-prompt">{turn.prompt}</div>
                               ) : (
-                                <>↳ 实时引导：{note}</>
-                              )}
-                            </div>
-                          );
-                        })}
+                                turn.prompt
+                              )
+                            )}
+                            {turn.steeringNotes.length > 0 && (
+                              <div
+                                className={`om-steer-addendum${turn.prompt ? "" : " is-standalone"}`}
+                              >
+                                {turn.steeringNotes.map((note, idx) => {
+                                  const steps = previewRevision(note);
+                                  const suffix =
+                                    turn.steeringNotes.length > 1 ? ` ${idx + 1}` : "";
+                                  return (
+                                    <div
+                                      key={idx}
+                                      className={`om-steer-row${steps.length > 0 ? " is-plan" : ""}`}
+                                    >
+                                      <span className="om-steer-badge">
+                                        <Compass size={11} aria-hidden="true" />
+                                        <span>
+                                          {steps.length > 0 ? "调整计划" : "引导"}
+                                          {suffix}
+                                        </span>
+                                      </span>
+                                      {steps.length > 0 ? (
+                                        <ol className="om-steer-plan-list">
+                                          {steps.map((step, sIdx) => (
+                                            <li key={sIdx}>{step}</li>
+                                          ))}
+                                        </ol>
+                                      ) : (
+                                        <span className="om-steer-text">{note}</span>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
 

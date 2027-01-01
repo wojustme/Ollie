@@ -274,6 +274,7 @@ mod tests {
             seq,
             agent_id: "dsh".into(),
             model_id: Some("deepseek-v3".into()),
+            requested_model_id: None,
             reasoning_effort: None,
             inference_speed: None,
             execution_mode: AgentExecutionMode::Supervised,

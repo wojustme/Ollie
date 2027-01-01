@@ -23,12 +23,14 @@ import { approvalChoices, approvalShortcut, TURN_PERMISSIONS } from "./ipc/appro
 import { createThreadUpdates, shouldApplyThreadUpdate } from "./ipc/threadUpdates.ts";
 import {
   compactSpeedLabel,
+  configuredTurnModelId,
   executionModeOptions,
   getEffortsForModel,
   getSpeedsForModel,
   mergeTurnMetadata,
   resolveModelTiers,
   resolveTurnHeaderMeta,
+  supportsQueuedSteering,
 } from "./utils/agents.ts";
 import { updateMarkdownStream, clearMarkdownCache, renderMarkdownCached } from "./utils/markdown.ts";
 import {
@@ -1223,7 +1225,7 @@ test("mergeTurnMetadata applies incremental turn_metadata_updated patches withou
     initial
   );
 
-  // First event supplies model + effort
+  // First event supplies model + effort and preserves original configured default (null)
   const step1 = mergeTurnMetadata(initial, {
     modelId: " gpt-6.3-astra ",
     reasoningEffort: "xhigh",
@@ -1233,11 +1235,13 @@ test("mergeTurnMetadata applies incremental turn_metadata_updated patches withou
   assert.deepEqual(step1, {
     agentId: "codex",
     modelId: "gpt-6.3-astra",
+    requestedModelId: null,
     reasoningEffort: "xhigh",
     inferenceSpeed: null,
   });
+  assert.equal(configuredTurnModelId(step1), null);
 
-  // Second event fills speed while preserving model + effort
+  // Second event fills speed while preserving model + effort + requestedModelId
   const step2 = mergeTurnMetadata(step1, {
     modelId: null,
     reasoningEffort: "",
@@ -1246,6 +1250,7 @@ test("mergeTurnMetadata applies incremental turn_metadata_updated patches withou
   assert.deepEqual(step2, {
     agentId: "codex",
     modelId: "gpt-6.3-astra",
+    requestedModelId: null,
     reasoningEffort: "xhigh",
     inferenceSpeed: "standard",
   });
@@ -1259,6 +1264,27 @@ test("mergeTurnMetadata applies incremental turn_metadata_updated patches withou
     }),
     step2
   );
+
+  // Alias resolution (e.g. Claude "sonnet" -> "claude-sonnet-4-6") preserves original alias
+  // across subsequent metadata updates.
+  const aliasInitial = {
+    agentId: "claude",
+    modelId: "sonnet",
+    reasoningEffort: null,
+    inferenceSpeed: null,
+  };
+  const aliasResolved = mergeTurnMetadata(aliasInitial, {
+    modelId: "claude-sonnet-4-6",
+  });
+  assert.equal(aliasResolved.modelId, "claude-sonnet-4-6");
+  assert.equal(aliasResolved.requestedModelId, "sonnet");
+  assert.equal(configuredTurnModelId(aliasResolved), "sonnet");
+  const aliasUpdatedAgain = mergeTurnMetadata(aliasResolved, {
+    modelId: "claude-opus-4-6",
+  });
+  assert.equal(aliasUpdatedAgain.modelId, "claude-opus-4-6");
+  assert.equal(aliasUpdatedAgain.requestedModelId, "sonnet");
+  assert.equal(configuredTurnModelId(aliasUpdatedAgain), "sonnet");
 });
 
 let storeModulePromise = null;
@@ -2140,6 +2166,66 @@ test("queued steering consumes only accepted text and edits preserve the paused 
     await storeActions.cancelTurn(threadId);
     await storeActions.deleteThread(threadId);
   }
+});
+
+test("queued steering still works after live turn_metadata_updated resolves default or alias models across agents", async (t) => {
+  const { getState, storeActions } = await loadStoreModule();
+  await storeActions.init();
+
+  // 1. Default-model Codex/ACP turns resolve modelId via turn_metadata_updated (null -> concrete ID)
+  for (const agentId of ["codex", "antigravity", "dsh"]) {
+    const { threadId } = await storeActions.createThread({ projectId: null, agentId });
+    try {
+      await storeActions.sendOrQueueMessage({ threadId, prompt: "start default" });
+      await t.waitFor(() => {
+        const turn = getState().turnsByThread[threadId]?.at(-1);
+        assert.ok(turn && turn.status === "running" && turn.modelId !== null);
+      });
+      const runningTurn = getState().turnsByThread[threadId].at(-1);
+      assert.equal(configuredTurnModelId(runningTurn), null);
+      await storeActions.sendOrQueueMessage({ threadId, prompt: "steer after metadata" });
+      const queued = getState().messageQueues[threadId].items[0];
+      assert.equal(queued.settings.modelId, null);
+      assert.equal(await storeActions.steerQueuedMessage(threadId, queued.id), true);
+      assert.deepEqual(getState().turnsByThread[threadId].at(-1).steeringNotes, ["steer after metadata"]);
+    } finally {
+      await storeActions.cancelTurn(threadId);
+      await storeActions.deleteThread(threadId);
+    }
+  }
+
+  // 2. Explicit model turn cannot be steered by a message queued after switching to default (null)
+  {
+    const { threadId } = await storeActions.createThread({
+      projectId: null,
+      agentId: "codex",
+      modelId: "gpt-5.3-codex",
+    });
+    try {
+      await storeActions.sendOrQueueMessage({ threadId, prompt: "start explicit" });
+      await storeActions.updateThread({ threadId, activeModelId: null });
+      await storeActions.sendOrQueueMessage({ threadId, prompt: "default after explicit" });
+      const queued = getState().messageQueues[threadId].items[0];
+      assert.equal(queued.settings.modelId, null);
+      assert.equal(await storeActions.steerQueuedMessage(threadId, queued.id), false);
+    } finally {
+      await storeActions.cancelTurn(threadId);
+      await storeActions.deleteThread(threadId);
+    }
+  }
+
+  // 3. Transport & protocol capability matrix for queued steering
+  const customAgents = [
+    { agentId: "custom-acp", protocol: "acp" },
+    { agentId: "custom-stdio", protocol: "generic-stdio" },
+  ];
+  assert.equal(supportsQueuedSteering("codex", customAgents, false), true);
+  assert.equal(supportsQueuedSteering("claude", customAgents, false), true);
+  assert.equal(supportsQueuedSteering("claude", customAgents, true), false);
+  assert.equal(supportsQueuedSteering("antigravity", customAgents, true), true);
+  assert.equal(supportsQueuedSteering("dsh", customAgents, true), true);
+  assert.equal(supportsQueuedSteering("custom-acp", customAgents, false), true);
+  assert.equal(supportsQueuedSteering("custom-stdio", customAgents, false), false);
 });
 
 test("queued edits isolate staged files from the composer and allow attachment-only replacements", async () => {

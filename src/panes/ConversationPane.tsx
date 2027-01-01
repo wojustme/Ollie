@@ -960,67 +960,77 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
               <AgentBadge agentId={turn.agentId} />
             </button>
           ) : (
-            turn.prompt && (
+            (turn.prompt || turn.steeringNotes.length > 0) && (
               <>
-                <div className="user-bubble">
-                  {selection && <details className="proto-sent">
-                    <summary>
-                      {locale === "zh-CN" ? "局部修改" : "Selection"} · V{selection.target.item.version} · {
-                        selection.targets.length > 1
-                          ? (locale === "zh-CN"
-                            ? `${selection.targets.length} 处区域 (${selection.targets.map(t => t.label || t.selector.split(" > ").at(-1)).join("、")})`
-                            : `${selection.targets.length} regions (${selection.targets.map(t => t.label || t.selector.split(" > ").at(-1)).join(", ")})`)
-                          : (selection.target.label
-                            ? `${selection.target.selector.split(" > ").at(-1)} · ${selection.target.label}`
-                            : selection.target.selector.split(" > ").at(-1))
-                      }
-                    </summary>
-                    <pre>{selection.context}</pre>
-                  </details>}
-                  <MarkdownView content={selection?.text ?? turn.prompt} />
-                </div>
-                <div className="user-bubble-hoverbar">
-                  {timestampText && (
-                    <time className="user-bubble-time" dateTime={turn.startedAt}>
-                      {timestampText}
-                    </time>
+                <div className={`user-bubble${turn.steeringNotes.length > 0 ? " has-steering" : ""}`}>
+                  {turn.prompt && (
+                    <div className={turn.steeringNotes.length > 0 ? "user-bubble-body" : undefined}>
+                      {selection && <details className="proto-sent">
+                        <summary>
+                          {locale === "zh-CN" ? "局部修改" : "Selection"} · V{selection.target.item.version} · {
+                            selection.targets.length > 1
+                              ? (locale === "zh-CN"
+                                ? `${selection.targets.length} 处区域 (${selection.targets.map(t => t.label || t.selector.split(" > ").at(-1)).join("、")})`
+                                : `${selection.targets.length} regions (${selection.targets.map(t => t.label || t.selector.split(" > ").at(-1)).join(", ")})`)
+                              : (selection.target.label
+                                ? `${selection.target.selector.split(" > ").at(-1)} · ${selection.target.label}`
+                                : selection.target.selector.split(" > ").at(-1))
+                          }
+                        </summary>
+                        <pre>{selection.context}</pre>
+                      </details>}
+                      <MarkdownView content={selection?.text ?? turn.prompt} />
+                    </div>
                   )}
-                  <button
-                    type="button"
-                    className="user-bubble-action"
-                    onClick={handleCopyPrompt}
-                  >
-                    {copiedPrompt ? <Check size={12} /> : <Copy size={12} />}
-                    <span>{copiedPrompt ? t("copied") : t("copyCode")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`user-bubble-action${reEditState === "editing" ? " is-active" : ""}`}
-                    aria-pressed={reEditState === "editing"}
-                    title={hasQueue ? t("queueBlocksEdit") : undefined}
-                    disabled={busy || hasQueue || isRunning}
-                    onClick={handleReEdit}
-                  >
-                    <Pencil size={12} />
-                    <span>{reEditState === "editing" ? t("reEditEditingBadge") : t("reEdit")}</span>
-                  </button>
+                  {turn.steeringNotes.length > 0 && (
+                    <div className={`steering-addendum${turn.prompt ? "" : " is-standalone"}`}>
+                      {turn.steeringNotes.map((note, idx) => (
+                        <div key={idx} className="steering-item">
+                          <span className="steering-badge">
+                            <Compass size={11} aria-hidden="true" />
+                            <span>
+                              {t("steer")}
+                              {turn.steeringNotes.length > 1 ? ` ${idx + 1}` : ""}
+                            </span>
+                          </span>
+                          <div className="steering-body">
+                            <MarkdownView content={note} />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
+                {turn.prompt && (
+                  <div className="user-bubble-hoverbar">
+                    {timestampText && (
+                      <time className="user-bubble-time" dateTime={turn.startedAt}>
+                        {timestampText}
+                      </time>
+                    )}
+                    <button
+                      type="button"
+                      className="user-bubble-action"
+                      onClick={handleCopyPrompt}
+                    >
+                      {copiedPrompt ? <Check size={12} /> : <Copy size={12} />}
+                      <span>{copiedPrompt ? t("copied") : t("copyCode")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`user-bubble-action${reEditState === "editing" ? " is-active" : ""}`}
+                      aria-pressed={reEditState === "editing"}
+                      title={hasQueue ? t("queueBlocksEdit") : undefined}
+                      disabled={busy || hasQueue || isRunning}
+                      onClick={handleReEdit}
+                    >
+                      <Pencil size={12} />
+                      <span>{reEditState === "editing" ? t("reEditEditingBadge") : t("reEdit")}</span>
+                    </button>
+                  </div>
+                )}
               </>
             )
-          )}
-
-          {turn.steeringNotes.length > 0 && (
-            <div className="steering-pills">
-              {turn.steeringNotes.map((note, idx) => (
-                <div key={idx} className="steering-pill">
-                  <span className="steering-label">
-                    <Compass size={11} />
-                    {t("steeringNote")}:
-                  </span>
-                  <MarkdownView content={note} />
-                </div>
-              ))}
-            </div>
           )}
         </div>
 

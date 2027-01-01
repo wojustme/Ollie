@@ -5274,6 +5274,16 @@
             ]
           }
         },
+        "requestedModelId": {
+          "shape": {
+            "union": [
+              "string",
+              "null",
+              "null"
+            ]
+          },
+          "optional": true
+        },
         "reasoningEffort": {
           "shape": {
             "union": [

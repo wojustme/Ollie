@@ -1,3 +1,4 @@
+import { supportsSshSteering } from "../ipc/ssh.ts";
 import type { TranslationKey } from "../i18n";
 import {
   BUILTIN_AGENT_IDS,
@@ -677,9 +678,38 @@ export function compactSpeedLabel(speed: string, t: TranslatorFn): string {
 export interface TurnHeaderMetaTurn {
   agentId: string;
   modelId?: string | null;
+  requestedModelId?: string | null;
   reasoningEffort?: string | null;
   inferenceSpeed?: string | null;
   reviewOfSeq?: number | null;
+}
+
+/**
+ * Returns the original model preference that started `turn`, even after live
+ * `turn_metadata_updated` events overwrite `turn.modelId` with a CLI-resolved model ID
+ * (e.g. default `null` -> `"gpt-6.3-astra"` or Claude alias `"sonnet"` -> `"claude-sonnet-4-6"`).
+ */
+export function configuredTurnModelId(
+  turn: Pick<TurnHeaderMetaTurn, "modelId" | "requestedModelId">
+): string | null {
+  return "requestedModelId" in turn && turn.requestedModelId !== undefined
+    ? turn.requestedModelId
+    : (turn.modelId ?? null);
+}
+
+/**
+ * Returns whether an external/custom CLI agent accepts mid-turn steering notes in the
+ * current transport mode (local vs SSH). Built-in Ollie uses its dedicated turn controls.
+ */
+export function supportsQueuedSteering(
+  agentId: string,
+  customAgents: readonly Pick<CustomAgentConfig, "agentId" | "protocol">[],
+  ssh: boolean
+): boolean {
+  if (ssh) return supportsSshSteering(agentId);
+  const custom = customAgents.find((a) => a.agentId === agentId);
+  if (custom) return custom.protocol !== "generic-stdio";
+  return true;
 }
 
 export interface TurnHeaderThreadFallback {
@@ -709,18 +739,24 @@ export function mergeTurnMetadata<T extends TurnHeaderMetaTurn>(
   const nextModelId = patch.modelId?.trim() || null;
   const nextReasoningEffort = patch.reasoningEffort?.trim() || null;
   const nextInferenceSpeed = patch.inferenceSpeed?.trim() || null;
-  const modelId = nextModelId ?? turn.modelId ?? null;
+  const currentModelId = turn.modelId ?? null;
+  const modelId = nextModelId ?? currentModelId;
   const reasoningEffort = nextReasoningEffort ?? turn.reasoningEffort ?? null;
   const inferenceSpeed = nextInferenceSpeed ?? turn.inferenceSpeed ?? null;
   if (
-    modelId === (turn.modelId ?? null) &&
+    modelId === currentModelId &&
     reasoningEffort === (turn.reasoningEffort ?? null) &&
     inferenceSpeed === (turn.inferenceSpeed ?? null)
   ) {
     return turn;
   }
+  const preserveRequested =
+    nextModelId !== null &&
+    nextModelId !== currentModelId &&
+    !("requestedModelId" in turn && turn.requestedModelId !== undefined);
   return {
     ...turn,
+    ...(preserveRequested ? { requestedModelId: currentModelId } : {}),
     modelId,
     reasoningEffort,
     inferenceSpeed,

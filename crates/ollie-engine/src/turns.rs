@@ -712,6 +712,7 @@ impl OllieEngine {
             seq,
             agent_id: agent_id.clone(),
             model_id: model_id.clone(),
+            requested_model_id: None,
             reasoning_effort: reasoning_effort.clone(),
             inference_speed: inference_speed.clone(),
             execution_mode,

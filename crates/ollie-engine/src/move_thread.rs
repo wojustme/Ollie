@@ -217,6 +217,7 @@ mod tests {
             seq: 1,
             agent_id: "codex".to_string(),
             model_id: Some("o3".to_string()),
+            requested_model_id: None,
             reasoning_effort: Some("high".to_string()),
             inference_speed: Some("fast".to_string()),
             execution_mode: AgentExecutionMode::Supervised,

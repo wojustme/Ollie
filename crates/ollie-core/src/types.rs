@@ -501,6 +501,11 @@ pub struct TurnRecord {
     pub seq: i64,
     pub agent_id: String,
     pub model_id: Option<String>,
+    /// Original configured model preference before live `TurnMetadataUpdated` overwrote `model_id`.
+    /// Omitted when unchanged so persisted history records stay compact.
+    #[serde(default, deserialize_with = "patch_field", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "bindings", ts(optional = nullable))]
+    pub requested_model_id: Option<Option<String>>,
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub inference_speed: Option<String>,

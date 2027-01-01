@@ -1,7 +1,9 @@
 import { createTranslator } from "../../i18n";
 import {
   clampExecutionMode,
-  isAgentEnabled
+  configuredTurnModelId,
+  isAgentEnabled,
+  supportsQueuedSteering
 } from "../../utils/agents";
 import { builtinInputIssue, executionGrantMatches, findBuiltinModel, isBuiltinAgent, isBuiltinContextFull, isChatgptModel, PROJECT_EXECUTION_VERSION } from "../builtin";
 import { clearPreparing, isThreadRunning, reviewerForTurn, type PendingTurn } from "../collaboration";
@@ -654,13 +656,19 @@ export function createMessages(ctx: Pick<StoreContext, "actions" | "api" | "clea
         const item = queue?.items.find((entry) => entry.id === id);
         const turn = ctx.state.turnsByThread[threadId]?.at(-1);
         const thread = ctx.state.threads.find((th) => th.threadId === threadId);
+        const project = thread ? ctx.state.projects.find((p) => p.projectId === thread.projectId) : undefined;
+        const runningSettings = turn
+          ? { agentId: turn.agentId, modelId: configuredTurnModelId(turn), executionMode: turn.executionMode }
+          : null;
         if (!queue || !item || !thread || item.unsaved || item.uncertain || item.editDraft || queueDrags.has(threadId) ||
           isBuiltinAgent(item.settings.agentId, ctx.state.customAgents) ||
-          queueContextChanged(item, thread, ctx.state.projects.find((p) => p.projectId === thread.projectId)) ||
+          queueContextChanged(item, thread, project) ||
           queueNeedsReview(item.settings, queueSettings(thread)) ||
           queue.items.some((entry) => entry.steering) ||
-          turn?.status !== "running" || turn.reviewOfSeq != null || ctx.state.preparingThreads[threadId] ||
-          queueNeedsReview(turn, item.settings) ||
+          !turn || !runningSettings || turn.status !== "running" || turn.reviewOfSeq != null ||
+          ctx.state.preparingThreads[threadId] ||
+          !supportsQueuedSteering(turn.agentId, ctx.state.customAgents, Boolean(project?.ssh)) ||
+          queueNeedsReview(runningSettings, item.settings) ||
           item.input.attachments?.length || !item.input.prompt.trim()) return false;
 
         updateQueuedMessage(threadId, { ...item, steering: true });

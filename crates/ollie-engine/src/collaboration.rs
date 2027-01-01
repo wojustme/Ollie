@@ -184,6 +184,7 @@ impl OllieEngine {
             review_of_seq: Some(turn_seq),
             handoff_from_agent_id: Some(source.agent_id),
             model_id: None,
+            requested_model_id: None,
             reasoning_effort: None,
             inference_speed: None,
             execution_mode: AgentExecutionMode::Plan,

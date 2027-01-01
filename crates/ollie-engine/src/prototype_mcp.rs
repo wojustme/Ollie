@@ -393,6 +393,7 @@ mod tests {
             seq: 1,
             agent_id: "codex".into(),
             model_id: None,
+            requested_model_id: None,
             reasoning_effort: None,
             inference_speed: None,
             execution_mode: AgentExecutionMode::Supervised,

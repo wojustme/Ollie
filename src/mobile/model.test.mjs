@@ -347,6 +347,7 @@ test("applyStreamEventToTurns handles full turn_started -> delta burst -> tools/
   assert.equal(live.toolCalls[0].outputPreview, "read 380 lines");
   assert.equal(live.planItems.length, 1);
   assert.equal(live.modelId, "gpt-5");
+  assert.equal(live.requestedModelId, null);
   assert.equal(live.reasoningEffort, "high");
 
   // Repeated turn_started MUST NOT wipe already streamed text
@@ -916,6 +917,94 @@ test("canSteerQueuedEntry mirrors Desktop steering eligibility rules for CLI and
     }).enabled,
     true
   );
+
+  // Default-model turn after turn_metadata_updated (modelId resolved to "gpt-6.3-astra",
+  // requestedModelId preserved as null) still allows steering a default-model queued entry.
+  assert.equal(
+    canSteerQueuedEntry({
+      entry: { ...baseEntry, input: { ...baseEntry.input, modelId: null } },
+      activeTurn: { ...activeTurn, modelId: "gpt-6.3-astra", requestedModelId: null },
+      thread: { ...thread, activeModelId: null },
+      project: null,
+      customAgents: [],
+      sshConnected: true,
+      canWrite: true,
+      steeringRequestId: null,
+      editingRequestId: null,
+    }).enabled,
+    true
+  );
+
+  // Claude alias turn ("sonnet" resolved to "claude-sonnet-4-6") still allows steering a "sonnet" entry.
+  assert.equal(
+    canSteerQueuedEntry({
+      entry: { ...baseEntry, input: { ...baseEntry.input, agentId: "claude", modelId: "sonnet" } },
+      activeTurn: {
+        ...activeTurn,
+        agentId: "claude",
+        modelId: "claude-sonnet-4-6",
+        requestedModelId: "sonnet",
+      },
+      thread: { ...thread, activeAgentId: "claude", activeModelId: "sonnet" },
+      project: null,
+      customAgents: [],
+      sshConnected: true,
+      canWrite: true,
+      steeringRequestId: null,
+      editingRequestId: null,
+    }).enabled,
+    true
+  );
+
+  // Explicit model turn without requestedModelId cannot be steered after switching to default (null).
+  assert.equal(
+    canSteerQueuedEntry({
+      entry: { ...baseEntry, input: { ...baseEntry.input, modelId: null } },
+      activeTurn: { ...activeTurn, modelId: "gpt-6.3-astra" },
+      thread: { ...thread, activeModelId: null },
+      project: null,
+      customAgents: [],
+      sshConnected: true,
+      canWrite: true,
+      steeringRequestId: null,
+      editingRequestId: null,
+    }).enabled,
+    false
+  );
+
+  // Custom generic_stdio agent does not support steering even locally.
+  assert.equal(
+    canSteerQueuedEntry({
+      entry: { ...baseEntry, input: { ...baseEntry.input, agentId: "custom-stdio" } },
+      activeTurn: { ...activeTurn, agentId: "custom-stdio" },
+      thread: { ...thread, activeAgentId: "custom-stdio" },
+      project: null,
+      customAgents: [
+        {
+          agentId: "custom-stdio",
+          displayName: "Custom Stdio",
+          command: ["echo"],
+          protocol: "generic-stdio",
+          envAllowlist: [],
+          enabled: true,
+          createdAt: "2026-01-01T00:00:00Z",
+        },
+      ],
+      sshConnected: true,
+      canWrite: true,
+      steeringRequestId: null,
+      editingRequestId: null,
+    }).enabled,
+    false
+  );
+
+  // mergeFetchedTurns preserves requestedModelId across live refreshes
+  const refreshed = mergeFetchedTurns(
+    [{ ...activeTurn, modelId: "gpt-6.3-astra", requestedModelId: null }],
+    [{ ...activeTurn, modelId: null }]
+  );
+  assert.equal(refreshed[0].modelId, "gpt-6.3-astra");
+  assert.equal(refreshed[0].requestedModelId, null);
 
   // Context & settings conflict helpers
   assert.equal(mobileQueueContextChanged(baseEntry, thread, null), false);

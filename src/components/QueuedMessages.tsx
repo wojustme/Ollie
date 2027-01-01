@@ -4,7 +4,7 @@ import { useI18n } from "../i18n";
 import { browserAutoAvailable, computerAutoAvailable, TOOL_LABELS, toolStateIssue, toolsAvailable, webAutoAvailable } from "../ipc/ollieTools";
 import { builtinInputIssue, builtinModelName, findBuiltinModel, isBuiltinAgent, PROJECT_EXECUTION_VERSION, PROJECT_READ_VERSION } from "../ipc/builtin";
 import { queueContextChanged, queueNeedsReview, storeActions, useStoreSelector, type MessageQueue, type QueueSettings } from "../ipc/store";
-import { formatEffortLabel, formatModeLabel, getAgentMeta } from "../utils/agents";
+import { configuredTurnModelId, formatEffortLabel, formatModeLabel, getAgentMeta } from "../utils/agents";
 
 interface QueuedMessagesProps {
   threadId: string;
@@ -121,7 +121,10 @@ export const QueuedMessages = React.memo(function QueuedMessages({
   const chromeStatus = useStoreSelector((s) => s.chromeStatus);
   const threadComputerScope = useStoreSelector((s) => s.threadComputerScopes[threadId]);
   const runningAgent = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.agentId);
-  const runningModel = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.modelId);
+  const runningModel = useStoreSelector((s) => {
+    const turn = s.turnsByThread[threadId]?.at(-1);
+    return turn ? configuredTurnModelId(turn) : null;
+  });
   const runningMode = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.executionMode);
   const running = canSteer && runningAgent && runningMode
     ? { agentId: runningAgent, modelId: runningModel ?? null, executionMode: runningMode }
