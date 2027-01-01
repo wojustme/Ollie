@@ -80,6 +80,13 @@ type MobileRoute =
       returnTo: { screen: "home" } | { screen: "project"; scope: ProjectListScope };
     };
 
+interface ThreadDiffState {
+  status: "idle" | "loaded" | "error";
+  loading: boolean;
+  error: string | null;
+  stale: boolean;
+}
+
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -107,7 +114,7 @@ export const MobileApp: React.FC = () => {
   const [loadingTurnsByThread, setLoadingTurnsByThread] = useState<Record<string, boolean>>({});
   const [hasOlderByThread, setHasOlderByThread] = useState<Record<string, boolean>>({});
   const [diffByThread, setDiffByThread] = useState<Record<string, WorktreeDiffResponse>>({});
-  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffStateByThread, setDiffStateByThread] = useState<Record<string, ThreadDiffState>>({});
   const [prototypesByThread, setPrototypesByThread] = useState<Record<string, PrototypeSummary[]>>(
     {}
   );
@@ -144,6 +151,9 @@ export const MobileApp: React.FC = () => {
   const connRef = useRef<MobileConnectionState>(conn);
   const cursorRef = useRef<number>(0);
   const routeRef = useRef<MobileRoute>(route);
+  const diffStateRef = useRef<Record<string, ThreadDiffState>>({});
+  const inFlightDiffRef = useRef<Map<string, Promise<void>>>(new Map());
+  const diffSeqRef = useRef<Record<string, number>>({});
   const deltaBufferRef = useRef<StreamingDeltaBuffer | null>(null);
   const bootstrapPromiseRef = useRef<Promise<boolean> | null>(null);
   const mountedAtRef = useRef<number>(Date.now());
@@ -161,6 +171,10 @@ export const MobileApp: React.FC = () => {
   useEffect(() => {
     routeRef.current = route;
   }, [route]);
+
+  useEffect(() => {
+    diffStateRef.current = diffStateByThread;
+  }, [diffStateByThread]);
 
   // Theme application + system preference listener
   useEffect(() => {
@@ -209,19 +223,106 @@ export const MobileApp: React.FC = () => {
     }
   }, []);
 
-  const refreshDiffForThread = useCallback(
-    async (threadId: string) => {
-      setDiffLoading(true);
-      try {
-        const res = await remoteApi.workspaceDiff(threadId);
-        setDiffByThread((prev) => ({ ...prev, [threadId]: res.diff }));
-      } catch (err) {
-        notify(formatMobileError(err), true);
-      } finally {
-        setDiffLoading(false);
+  const patchThreadDiffState = useCallback(
+    (
+      threadId: string,
+      updater: (prev: ThreadDiffState | undefined) => ThreadDiffState | null
+    ) => {
+      const nextEntry = updater(diffStateRef.current[threadId]);
+      if (nextEntry === null) {
+        if (threadId in diffStateRef.current) {
+          const copy = { ...diffStateRef.current };
+          delete copy[threadId];
+          diffStateRef.current = copy;
+        }
+        setDiffStateByThread((prev) => {
+          if (!(threadId in prev)) return prev;
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        });
+        return;
       }
+      diffStateRef.current = { ...diffStateRef.current, [threadId]: nextEntry };
+      setDiffStateByThread((prev) => ({ ...prev, [threadId]: nextEntry }));
     },
-    [notify]
+    []
+  );
+
+  const refreshDiffForThread = useCallback(
+    async (threadId: string, opts?: { force?: boolean; silent?: boolean }) => {
+      if (!threadId || isMobileDraftThreadId(threadId) || !connRef.current.controlReady) {
+        return;
+      }
+
+      const existingFlight = inFlightDiffRef.current.get(threadId);
+      if (existingFlight) {
+        return existingFlight;
+      }
+
+      const cur = diffStateRef.current[threadId];
+      if (!opts?.force && cur && (cur.status === "loaded" || cur.status === "error") && !cur.stale) {
+        return;
+      }
+
+      const seq = (diffSeqRef.current[threadId] ?? 0) + 1;
+      diffSeqRef.current[threadId] = seq;
+
+      patchThreadDiffState(threadId, (prev) => ({
+        status: prev?.status ?? "idle",
+        loading: true,
+        error: prev?.error ?? null,
+        stale: prev?.stale ?? false,
+      }));
+
+      const task = (async () => {
+        try {
+          const res = await remoteApi.workspaceDiff(threadId);
+          if (diffSeqRef.current[threadId] !== seq) return;
+          setDiffByThread((prev) => ({ ...prev, [threadId]: res.diff }));
+          patchThreadDiffState(threadId, () => ({
+            status: "loaded",
+            loading: false,
+            error: null,
+            stale: false,
+          }));
+        } catch (err) {
+          if (diffSeqRef.current[threadId] !== seq) return;
+          const msg = formatMobileError(err);
+          patchThreadDiffState(threadId, () => ({
+            status: "error",
+            loading: false,
+            error: msg,
+            stale: false,
+          }));
+          if (!opts?.silent) {
+            notify(msg, true);
+          }
+        } finally {
+          if (diffSeqRef.current[threadId] === seq) {
+            inFlightDiffRef.current.delete(threadId);
+          }
+        }
+      })();
+
+      inFlightDiffRef.current.set(threadId, task);
+      return task;
+    },
+    [notify, patchThreadDiffState]
+  );
+
+  const handleEnsureDiff = useCallback(
+    (threadId: string) => {
+      void refreshDiffForThread(threadId, { force: false, silent: true });
+    },
+    [refreshDiffForThread]
+  );
+
+  const handleRefreshDiff = useCallback(
+    (threadId: string) => {
+      void refreshDiffForThread(threadId, { force: true, silent: false });
+    },
+    [refreshDiffForThread]
   );
 
   const syncAgentsCatalog = useCallback(async () => {
@@ -262,6 +363,16 @@ export const MobileApp: React.FC = () => {
           serverEpoch: snap.serverEpoch,
           lastCursor: snap.cursor,
         }));
+        // Mark any previously cached diffs stale after a full resync/reconnect
+        const cachedDiffEntries = Object.entries(diffStateRef.current);
+        if (cachedDiffEntries.length > 0) {
+          const nextDiffStates: Record<string, ThreadDiffState> = {};
+          for (const [key, entry] of cachedDiffEntries) {
+            nextDiffStates[key] = { ...entry, stale: true };
+          }
+          diffStateRef.current = nextDiffStates;
+          setDiffStateByThread(nextDiffStates);
+        }
         // Reload active thread turns if currently inside a persisted thread
         const curRoute = routeRef.current;
         if (curRoute.screen === "thread" && !isMobileDraftThreadId(curRoute.threadId)) {
@@ -340,8 +451,27 @@ export const MobileApp: React.FC = () => {
         setTurnsByThread((prev) => applyStreamEventToTurns(prev, ev));
       }
 
+      if (ev.payload.type === "turn_finished") {
+        const finishedTid = ev.payload.turn.threadId;
+        const existingDiffState = diffStateRef.current[finishedTid];
+        if (existingDiffState && !existingDiffState.stale) {
+          patchThreadDiffState(finishedTid, (prev) =>
+            prev ? { ...prev, stale: true } : null
+          );
+        }
+        const curRoute = routeRef.current;
+        if (curRoute.screen === "thread" && curRoute.threadId === finishedTid) {
+          const threadRec = snapshotRef.current?.threads.find((t) => t.threadId === finishedTid);
+          if (threadRec?.projectId) {
+            void refreshDiffForThread(finishedTid, { force: true, silent: true });
+          }
+        }
+      }
+
       if (ev.payload.type === "thread_deleted") {
         const deletedId = ev.payload.thread_id;
+        inFlightDiffRef.current.delete(deletedId);
+        delete diffSeqRef.current[deletedId];
         setArchivedThreads((prev) => prev.filter((t) => t.threadId !== deletedId));
         setDiffByThread((prev) => {
           if (!(deletedId in prev)) return prev;
@@ -349,6 +479,7 @@ export const MobileApp: React.FC = () => {
           delete next[deletedId];
           return next;
         });
+        patchThreadDiffState(deletedId, () => null);
         setPrototypesByThread((prev) => {
           if (!(deletedId in prev)) return prev;
           const next = { ...prev };
@@ -400,7 +531,7 @@ export const MobileApp: React.FC = () => {
         });
       }
     },
-    [performBootstrap]
+    [performBootstrap, refreshDiffForThread, patchThreadDiffState]
   );
 
   const handleStateUpdate = useCallback(
@@ -533,7 +664,7 @@ export const MobileApp: React.FC = () => {
     };
   }, [handleControlEvent, handleStateUpdate]);
 
-  // Load turns & prototypes whenever entering a persisted thread (once controlReady is true)
+  // Load turns, prototypes & initial project diff whenever entering a persisted thread
   useEffect(() => {
     if (
       route.screen !== "thread" ||
@@ -545,12 +676,17 @@ export const MobileApp: React.FC = () => {
     }
     void loadThreadTurns(route.threadId);
     void loadThreadPrototypes(route.threadId);
+    const threadRec = snapshot.threads.find((t) => t.threadId === route.threadId);
+    if (threadRec?.projectId) {
+      void refreshDiffForThread(route.threadId, { force: false, silent: true });
+    }
   }, [
     route.screen === "thread" ? route.threadId : null,
     Boolean(snapshot),
     conn.controlReady,
     loadThreadTurns,
     loadThreadPrototypes,
+    refreshDiffForThread,
   ]);
 
   // Load archived threads lazily when entering Archived scope
@@ -646,6 +782,11 @@ export const MobileApp: React.FC = () => {
       }));
     }
     setSnapshot(null);
+    inFlightDiffRef.current.clear();
+    diffSeqRef.current = {};
+    diffStateRef.current = {};
+    setDiffByThread({});
+    setDiffStateByThread({});
     setRoute({ screen: "home" });
   }, []);
 
@@ -664,6 +805,11 @@ export const MobileApp: React.FC = () => {
       }));
     }
     setSnapshot(null);
+    inFlightDiffRef.current.clear();
+    diffSeqRef.current = {};
+    diffStateRef.current = {};
+    setDiffByThread({});
+    setDiffStateByThread({});
     setRoute({ screen: "home" });
   }, []);
 
@@ -803,12 +949,15 @@ export const MobileApp: React.FC = () => {
           delete next[threadId];
           return next;
         });
+        inFlightDiffRef.current.delete(threadId);
+        delete diffSeqRef.current[threadId];
         setDiffByThread((prev) => {
           if (!(threadId in prev)) return prev;
           const next = { ...prev };
           delete next[threadId];
           return next;
         });
+        patchThreadDiffState(threadId, () => null);
         setPrototypesByThread((prev) => {
           if (!(threadId in prev)) return prev;
           const next = { ...prev };
@@ -840,7 +989,7 @@ export const MobileApp: React.FC = () => {
         setMetaBusy(false);
       }
     },
-    [notify]
+    [notify, patchThreadDiffState]
   );
 
   const handleRefreshAgentModels = useCallback(
@@ -1069,7 +1218,8 @@ export const MobileApp: React.FC = () => {
               questions={activeQuestions}
               queue={activeQueue}
               diff={diffByThread[activeThread.threadId] ?? null}
-              diffLoading={diffLoading}
+              diffLoading={Boolean(diffStateByThread[activeThread.threadId]?.loading)}
+              diffError={diffStateByThread[activeThread.threadId]?.error ?? null}
               prototypes={prototypesByThread[activeThread.threadId] ?? []}
               sshConnected={isProjectInteractive(activeProject, snapshot.connectedSshIdentities)}
               canWrite={canWrite}
@@ -1088,7 +1238,8 @@ export const MobileApp: React.FC = () => {
                 const oldestSeq = list[0]?.seq ?? null;
                 if (oldestSeq != null) void loadThreadTurns(activeThread.threadId, oldestSeq);
               }}
-              onRefreshDiff={() => void refreshDiffForThread(activeThread.threadId)}
+              onEnsureDiff={handleEnsureDiff}
+              onRefreshDiff={handleRefreshDiff}
               onSend={async (prompt, attachments) => {
                 try {
                   if (isMobileDraftThreadId(activeThread.threadId)) {

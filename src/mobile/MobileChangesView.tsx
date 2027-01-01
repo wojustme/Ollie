@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
+  AlertCircle,
   ChevronDown,
   ChevronRight,
   GitMerge,
@@ -24,6 +25,7 @@ export interface MobileChangesViewProps {
   turns: readonly TurnRecord[];
   diff: WorktreeDiffResponse | null;
   loading: boolean;
+  error: string | null;
   canWrite: boolean;
   canWorkspaceActions: boolean;
   isRunning: boolean;
@@ -57,6 +59,7 @@ export const MobileChangesView: React.FC<MobileChangesViewProps> = ({
   turns,
   diff,
   loading,
+  error,
   canWrite,
   canWorkspaceActions,
   isRunning,
@@ -65,6 +68,11 @@ export const MobileChangesView: React.FC<MobileChangesViewProps> = ({
 }) => {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [landOpen, setLandOpen] = useState(false);
+
+  // Reset per-file accordion state only when switching to another thread (never on refresh)
+  useEffect(() => {
+    setExpanded({});
+  }, [thread.threadId]);
   const [targetBranch, setTargetBranch] = useState(project?.defaultBranch ?? "main");
   const [commitMessage, setCommitMessage] = useState("");
   const [landPreview, setLandPreview] = useState<LandingPreview | null>(null);
@@ -188,10 +196,45 @@ export const MobileChangesView: React.FC<MobileChangesViewProps> = ({
       </div>
 
       <div className="om-diff-list">
-        {loading && files.length === 0 ? (
+        {diff !== null && error && (
+          <div
+            className="om-conn-banner error"
+            style={{ borderRadius: 10, marginBottom: 4 }}
+            role="status"
+          >
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              刷新失败：{error}
+            </span>
+            <button
+              type="button"
+              className="om-btn sm ghost"
+              style={{ minHeight: 24, padding: "0 8px", color: "inherit", flexShrink: 0 }}
+              disabled={loading}
+              onClick={onRefresh}
+            >
+              重试
+            </button>
+          </div>
+        )}
+        {diff === null && loading ? (
           <div className="om-empty-state">
             <Loader2 size={20} className="om-spin" />
             <div className="om-empty-sub">正在读取工作区代码变更…</div>
+          </div>
+        ) : diff === null && error ? (
+          <div className="om-empty-state">
+            <AlertCircle size={20} color="var(--om-red)" />
+            <div className="om-empty-title">无法读取工作区变更</div>
+            <div className="om-empty-sub">{error}</div>
+            <button
+              type="button"
+              className="om-btn sm"
+              disabled={loading || !canWrite}
+              onClick={onRefresh}
+            >
+              <RefreshCw size={13} className={loading ? "om-spin" : undefined} />
+              <span>重试</span>
+            </button>
           </div>
         ) : files.length === 0 ? (
           <div className="om-empty-state">

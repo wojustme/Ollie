@@ -48,6 +48,7 @@ export interface ThreadWorkspaceProps {
   queue: ThreadQueueState | null;
   diff: WorktreeDiffResponse | null;
   diffLoading: boolean;
+  diffError: string | null;
   prototypes: readonly PrototypeSummary[];
   sshConnected: boolean;
   canWrite: boolean;
@@ -62,7 +63,8 @@ export interface ThreadWorkspaceProps {
   onBack: () => void;
   onOpenThreadMenu: () => void;
   onLoadOlderTurns: () => void;
-  onRefreshDiff: () => void;
+  onEnsureDiff: (threadId: string) => void;
+  onRefreshDiff: (threadId: string) => void;
   onSend: (prompt: string, attachments: AttachmentRef[]) => Promise<void>;
   onUploadImage: (file: File) => Promise<AttachmentRef>;
   onUpdateConfig: (patch: {
@@ -100,6 +102,7 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
   queue,
   diff,
   diffLoading,
+  diffError,
   prototypes,
   sshConnected,
   canWrite,
@@ -114,6 +117,7 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
   onBack,
   onOpenThreadMenu,
   onLoadOlderTurns,
+  onEnsureDiff,
   onRefreshDiff,
   onSend,
   onUploadImage,
@@ -132,17 +136,21 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
   const [subTab, setSubTab] = useState<ThreadSubTab>("chat");
   const feedRef = useRef<HTMLDivElement>(null);
   const autoScrollRef = useRef(true);
+  const onEnsureDiffRef = useRef(onEnsureDiff);
+  onEnsureDiffRef.current = onEnsureDiff;
+  const isDraft = isMobileDraftThreadId(thread.threadId);
 
   useEffect(() => {
     setSubTab("chat");
     autoScrollRef.current = true;
   }, [thread.threadId]);
 
+  // Fetch diff strictly once on entering Changes tab (only if unloaded or marked stale)
   useEffect(() => {
-    if (subTab === "changes") {
-      onRefreshDiff();
+    if (subTab === "changes" && !isDraft && canWrite) {
+      onEnsureDiffRef.current(thread.threadId);
     }
-  }, [subTab, onRefreshDiff]);
+  }, [subTab, thread.threadId, isDraft, canWrite]);
 
   useEffect(() => {
     if (subTab !== "chat" || !autoScrollRef.current) return;
@@ -159,7 +167,6 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
     [turns, runningTurnId]
   );
 
-  const isDraft = isMobileDraftThreadId(thread.threadId);
   const effectiveRunningTurnId = runningTurnId ?? (activeTurn ? activeTurn.turnId : null);
   const diffCount = diff?.files.length ?? 0;
 
@@ -424,10 +431,11 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
           turns={turns}
           diff={diff}
           loading={diffLoading}
+          error={diffError}
           canWrite={canWrite}
           canWorkspaceActions={canWorkspaceActions}
           isRunning={Boolean(effectiveRunningTurnId)}
-          onRefresh={onRefreshDiff}
+          onRefresh={() => onRefreshDiff(thread.threadId)}
           onNotify={onNotify}
         />
       ) : (
