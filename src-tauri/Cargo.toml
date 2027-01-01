@@ -13,6 +13,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 ollie-core.workspace = true
+ollie-control-protocol.workspace = true
+ollie-control.workspace = true
 ollie-storage.workspace = true
 ollie-engine.workspace = true
 ollie-workspace.workspace = true
@@ -46,7 +48,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 
 [features]
 performance-bench = []
-bindings = ["dep:ts-rs", "dep:syn", "ollie-core/bindings", "ollie-engine/bindings", "ollie-workspace/bindings"]
+bindings = ["dep:ts-rs", "dep:syn", "ollie-core/bindings", "ollie-control-protocol/bindings", "ollie-engine/bindings", "ollie-workspace/bindings"]
 
 [[example]]
 name = "ipc_bindings"

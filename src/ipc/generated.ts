@@ -60,6 +60,28 @@ export type DeletionEntry = { threadId: string, title: string, path: string | nu
 export type DeletionState = "clean" | "dirty" | "unmerged" | "dirty_unmerged" | "unknown" | "remote" | "shared" | "chat_files" | "chat_empty";
 export type DesktopDisplayInfo = { displayId: number, name: string, x: number, y: number, width: number, height: number, scaleFactor: number, isPrimary: boolean, };
 export type DesktopWindowInfo = { windowId: number, appName: string, processName: string, pid: number, title: string, displayId: number | null, x: number, y: number, width: number, height: number, isFocused: boolean, blockedReason: string | null, };
+export type DeviceCapabilities = { read: boolean, send: boolean, approveOnce: boolean, answer: boolean, control: boolean, manageThreads: boolean, workspaceActions: boolean, uploadAttachments: boolean, };
+export type DeviceScope = {
+/**
+ * When true, all local projects except those in `excluded_project_ids` are visible.
+ */
+allLocalProjects: boolean,
+/**
+ * When true, all SSH projects currently connected on desktop are visible (minus exclusions).
+ */
+allOnlineSshProjects: boolean,
+/**
+ * Explicit allowlist used when `all_local_projects` / `all_online_ssh_projects` is false.
+ */
+projectIds: Array<string>,
+/**
+ * Explicit exclusions when wildcard project access is enabled.
+ */
+excludedProjectIds: Array<string>,
+/**
+ * Allow project-less direct chats (`thread.project_id == None`).
+ */
+allowDirectChats: boolean, };
 export type DiffFileEntry = {
 /**
  * Git modes, before/after blob IDs and status, used for revision-aware review marks.
@@ -115,10 +137,14 @@ envSecretId?: string | null,
  */
 envReplace?: boolean, enabled: boolean, };
 export type McpTransport = "stdio" | "streamable-http";
+export type MobilePlatform = "ios" | "android" | "unknown";
 export type ModelCallStep = { id: string, step: number, model: string, protocol: string, effort?: string | null, toolNames?: Array<string>, hasImage: boolean, messageCount: number, inputTokens?: number | null, cacheReadTokens?: number | null, outputTokens?: number | null, estimatedTokens: boolean, responseSummary?: string | null, returnedTools?: Array<string>, isError: boolean, requestPreview?: string | null, startedAt: string, completedAt?: string | null, };
 export type ModelUsage = { provider: string, model: string, turns: number, reportedTurns: number, failedTurns: number, measuredTurns: number, requests: number, retries: number, durationMs: number, input: number, cached: number, output: number, pricedTurns: number, costUsd: number | null, };
 export type OllieContextItem = { id: string, projectId: string | null, skillName: string | null, content: string, };
+export type OllieHostRef = { hostPubkeyB64: string, fingerprint: string, displayName: string, };
 export type OllieSkillRef = { id: string, name: string, };
+export type PairingInvite = { protocolVersion: number, inviteId: string, hostPubkeyB64: string, hostFingerprint: string, hostName: string, lanEndpoints: Array<string>, qrUri: string, dynamicPin: string, expiresAt: string, };
+export type PendingPairingRequest = { requestId: string, inviteId: string, devicePubkeyB64: string, deviceFingerprint: string, displayName: string, platform: MobilePlatform, sasCode: string, peerAddr: string, createdAt: string, };
 export type PerformanceMode = "eco" | "balanced" | "performance";
 export type PlanItem = { id: string, title: string, status: PlanItemStatus, };
 export type PlanItemStatus = "pending" | "in_progress" | "completed";
@@ -148,6 +174,25 @@ export type RemoteAgentSync = {
  * One of `"up_to_date"`, `"missing"`, `"version_mismatch"`, `"checksum_mismatch"`.
  */
 reason: string, remoteVersion?: string | null, desktopVersion: string, autoUpdated: boolean, };
+export type RemoteControlSettings = { enabled: boolean,
+/**
+ * Prevent idle sleep on AC power while remote control is enabled.
+ */
+keepAwakeOnAc: boolean,
+/**
+ * Keep awake on battery only while a turn is running or approval/question gates are pending.
+ */
+keepAwakeOnBatteryWhenBusy: boolean,
+/**
+ * Newly created local/SSH projects are automatically visible to devices with `all_*` scope.
+ */
+autoIncludeNewProjects: boolean,
+/**
+ * Preferred LAN listen port (0 = ephemeral; default 51820).
+ */
+listenPort: number, };
+export type RemoteControlStatus = { enabled: boolean, listening: boolean, host: OllieHostRef, lanEndpoints: Array<string>, mdnsActive: boolean, settings: RemoteControlSettings, activeInvite: PairingInvite | null, pendingRequests: Array<PendingPairingRequest>, devices: Array<RemoteDeviceRecord>, onBattery: boolean, keepAwakeActive: boolean, minimizeToTrayEnforced: boolean, };
+export type RemoteDeviceRecord = { deviceId: string, devicePubkeyB64: string, deviceFingerprint: string, displayName: string, platform: MobilePlatform, scope: DeviceScope, capabilities: DeviceCapabilities, authVersion: number, createdAt: string, lastSeenAt: string | null, revokedAt: string | null, online: boolean, peerAddr?: string | null, };
 export type Rescue = { commit: string, createdAt: number, destination: string, };
 export type RiskLevel = "low" | "medium" | "high";
 export type ScheduledTask = { threadId: string, taskId: string, waiting: boolean, autoReview: boolean, stopping: boolean, };
@@ -232,6 +277,7 @@ export interface CommandArgs {
   apply_recovery: { stamp: RecoveryStamp; };
   bootstrap_state: {  };
   builtin_usage: { days: number; };
+  cancel_remote_pairing_invite: {  };
   cancel_turn: { threadId: string; };
   chatgpt_cancel_sign_in: {  };
   chatgpt_refresh_models: {  };
@@ -243,11 +289,13 @@ export interface CommandArgs {
   clear_computer_screenshots: {  };
   close_managed_browser: {  };
   close_terminal: { projectId: string; threadId?: string | null; id: string; };
+  confirm_remote_pairing: { requestId: string; scope?: DeviceScope | null; capabilities?: DeviceCapabilities | null; };
   connect_current_chrome: {  };
   connect_ssh: { target: SshTarget; fingerprint?: string | null; install?: boolean | null; expectedIdentity?: string | null; };
   create_account: { input: CreateAccountInput; };
   create_project: { input: CreateProjectInput; };
   create_pull_request: { projectId: string; headBranch: string; baseBranch: string; title: string; body: string; };
+  create_remote_pairing_invite: {  };
   create_thread: { input: CreateThreadInput; computerScope?: ThreadComputerScope | null; requestId?: string | null; };
   current_chrome_status: {  };
   delete_account: { accountId: string; };
@@ -267,6 +315,7 @@ export interface CommandArgs {
   get_llm_config: {  };
   get_ollie_paused: { threadId: string; turnId: string; };
   get_prototype: { threadId: string; prototypeId: string; version: number; };
+  get_remote_control_status: {  };
   get_thread_computer_scope: { threadId: string; };
   get_thread_diff: { threadId: string; turnSeq?: number | null; };
   get_thread_diff_count: { threadId: string; afterTurnSeq?: number | null; };
@@ -317,6 +366,7 @@ export interface CommandArgs {
   read_workbench_log: { projectId: string; threadId?: string | null; taskId: string; cursor?: number | null; };
   reconnect_chrome_extension: {  };
   refresh_agent_models: { agentId: string; force?: boolean | null; };
+  reject_remote_pairing: { requestId: string; };
   rename_prototype: { threadId: string; prototypeId: string; title: string; };
   request_computer_permission: { kind: string; };
   resize_terminal: { projectId: string; threadId?: string | null; id: string; cols: number; rows: number; };
@@ -325,6 +375,7 @@ export interface CommandArgs {
   retry_turn_save: { threadId: string; turnId: string; };
   reveal_in_file_manager: { path: string; };
   review_turn: { threadId: string; turnSeq: number; };
+  revoke_remote_device: { deviceId: string; };
   run_agent_doctor: {  };
   save_llm_provider: { provider: LlmProvider; apiKey?: string | null; ticket?: string | null; };
   save_ollie_context_item: { id?: string | null; projectId?: string | null; skillName?: string | null; content: string; };
@@ -335,6 +386,7 @@ export interface CommandArgs {
   set_keep_awake_mode: { mode: KeepAwakeMode; };
   set_llm_defaults: { primary: string; reasoningEffort?: string | null; };
   set_ollie_paused: { threadId: string; turnId: string; paused: boolean; };
+  set_remote_control_enabled: { enabled: boolean; };
   set_search_fallback: { provider?: SearchProvider | null; apiKey?: string | null; };
   set_thread_computer_scope: { threadId: string; scope: ThreadComputerScope; };
   ssh_agents: { ssh: SshBinding; };
@@ -350,6 +402,8 @@ export interface CommandArgs {
   thread_usage: { threadId: string; };
   update_account: { accountId: string; label?: string | null; priority?: number | null; enabled?: boolean | null; };
   update_project: { input: UpdateProjectInput; };
+  update_remote_control_settings: { settings: RemoteControlSettings; };
+  update_remote_device: { deviceId: string; displayName?: string | null; scope?: DeviceScope | null; capabilities?: DeviceCapabilities | null; };
   update_settings: { settings: AppSettings; };
   update_thread: { input: UpdateThreadInput; };
   upsert_custom_agent: { config: CustomAgentConfig; };
@@ -362,6 +416,7 @@ export interface CommandResults {
   apply_recovery: ThreadRecord;
   bootstrap_state: BootstrapState;
   builtin_usage: BuiltinUsage;
+  cancel_remote_pairing_invite: void;
   cancel_turn: void;
   chatgpt_cancel_sign_in: void;
   chatgpt_refresh_models: ChatgptResult;
@@ -373,11 +428,13 @@ export interface CommandResults {
   clear_computer_screenshots: ClearScreenshotsResult;
   close_managed_browser: BrowserDoctorStatus;
   close_terminal: void;
+  confirm_remote_pairing: RemoteDeviceRecord;
   connect_current_chrome: CurrentChromeStatus;
   connect_ssh: SshProbe;
   create_account: ByosAccount;
   create_project: ProjectRecord;
   create_pull_request: PullRequestResult;
+  create_remote_pairing_invite: PairingInvite;
   create_thread: ThreadRecord;
   current_chrome_status: CurrentChromeStatus;
   delete_account: void;
@@ -397,6 +454,7 @@ export interface CommandResults {
   get_llm_config: LlmConfig;
   get_ollie_paused: boolean;
   get_prototype: PrototypeRevision;
+  get_remote_control_status: RemoteControlStatus;
   get_thread_computer_scope: ThreadComputerScope;
   get_thread_diff: WorktreeDiffResponse;
   get_thread_diff_count: number;
@@ -447,6 +505,7 @@ export interface CommandResults {
   read_workbench_log: TaskLog;
   reconnect_chrome_extension: CurrentChromeStatus;
   refresh_agent_models: RefreshAgentModelsResponse;
+  reject_remote_pairing: void;
   rename_prototype: PrototypeSummary;
   request_computer_permission: ComputerDoctorStatus;
   resize_terminal: void;
@@ -455,6 +514,7 @@ export interface CommandResults {
   retry_turn_save: void;
   reveal_in_file_manager: void;
   review_turn: TurnRecord;
+  revoke_remote_device: RemoteDeviceRecord;
   run_agent_doctor: Array<AgentDoctorItem>;
   save_llm_provider: LlmConfig;
   save_ollie_context_item: void;
@@ -465,6 +525,7 @@ export interface CommandResults {
   set_keep_awake_mode: KeepAwakeStatus;
   set_llm_defaults: LlmConfig;
   set_ollie_paused: void;
+  set_remote_control_enabled: RemoteControlStatus;
   set_search_fallback: LlmConfig;
   set_thread_computer_scope: ThreadComputerScope;
   ssh_agents: Array<AgentDoctorItem>;
@@ -480,6 +541,8 @@ export interface CommandResults {
   thread_usage: ThreadUsage;
   update_account: ByosAccount;
   update_project: ProjectRecord;
+  update_remote_control_settings: RemoteControlStatus;
+  update_remote_device: RemoteDeviceRecord;
   update_settings: AppSettings;
   update_thread: ThreadRecord;
   upsert_custom_agent: CustomAgentConfig;
@@ -493,6 +556,7 @@ export interface PreviewApi {
   applyRecovery(stamp: RecoveryStamp): Promise<ThreadRecord>;
   bootstrapState(): Promise<BootstrapState>;
   builtinUsage(days: number): Promise<BuiltinUsage>;
+  cancelRemotePairingInvite(): Promise<void>;
   cancelTurn(threadId: string): Promise<void>;
   chatgptCancelSignIn(): Promise<void>;
   chatgptRefreshModels(): Promise<ChatgptResult>;
@@ -504,11 +568,13 @@ export interface PreviewApi {
   clearComputerScreenshots(): Promise<ClearScreenshotsResult>;
   closeManagedBrowser(): Promise<BrowserDoctorStatus>;
   closeTerminal(projectId: string, threadId: string | null | undefined, id: string): Promise<void>;
+  confirmRemotePairing(requestId: string, scope?: DeviceScope | null, capabilities?: DeviceCapabilities | null): Promise<RemoteDeviceRecord>;
   connectCurrentChrome(): Promise<CurrentChromeStatus>;
   connectSsh(target: SshTarget, fingerprint?: string | null, install?: boolean | null, expectedIdentity?: string | null): Promise<SshProbe>;
   createAccount(input: CreateAccountInput): Promise<ByosAccount>;
   createProject(input: CreateProjectInput): Promise<ProjectRecord>;
   createPullRequest(projectId: string, headBranch: string, baseBranch: string, title: string, body: string): Promise<PullRequestResult>;
+  createRemotePairingInvite(): Promise<PairingInvite>;
   createThread(input: CreateThreadInput, computerScope?: ThreadComputerScope | null, requestId?: string | null): Promise<ThreadRecord>;
   currentChromeStatus(): Promise<CurrentChromeStatus>;
   deleteAccount(accountId: string): Promise<void>;
@@ -528,6 +594,7 @@ export interface PreviewApi {
   getLlmConfig(): Promise<LlmConfig>;
   getOlliePaused(threadId: string, turnId: string): Promise<boolean>;
   getPrototype(threadId: string, prototypeId: string, version: number): Promise<PrototypeRevision>;
+  getRemoteControlStatus(): Promise<RemoteControlStatus>;
   getThreadComputerScope(threadId: string): Promise<ThreadComputerScope>;
   getThreadDiff(threadId: string, turnSeq?: number | null): Promise<WorktreeDiffResponse>;
   getThreadDiffCount(threadId: string, afterTurnSeq?: number | null): Promise<number>;
@@ -578,6 +645,7 @@ export interface PreviewApi {
   readWorkbenchLog(projectId: string, threadId: string | null | undefined, taskId: string, cursor?: number | null): Promise<TaskLog>;
   reconnectChromeExtension(): Promise<CurrentChromeStatus>;
   refreshAgentModels(agentId: string, force?: boolean | null): Promise<RefreshAgentModelsResponse>;
+  rejectRemotePairing(requestId: string): Promise<void>;
   renamePrototype(threadId: string, prototypeId: string, title: string): Promise<PrototypeSummary>;
   requestComputerPermission(kind: string): Promise<ComputerDoctorStatus>;
   resizeTerminal(projectId: string, threadId: string | null | undefined, id: string, cols: number, rows: number): Promise<void>;
@@ -586,6 +654,7 @@ export interface PreviewApi {
   retryTurnSave(threadId: string, turnId: string): Promise<void>;
   revealInFileManager(path: string): Promise<void>;
   reviewTurn(threadId: string, turnSeq: number): Promise<TurnRecord>;
+  revokeRemoteDevice(deviceId: string): Promise<RemoteDeviceRecord>;
   runAgentDoctor(): Promise<Array<AgentDoctorItem>>;
   saveLlmProvider(provider: LlmProvider, apiKey?: string | null, ticket?: string | null): Promise<LlmConfig>;
   saveOllieContextItem(id: string | null | undefined, projectId: string | null | undefined, skillName: string | null | undefined, content: string): Promise<void>;
@@ -596,6 +665,7 @@ export interface PreviewApi {
   setKeepAwakeMode(mode: KeepAwakeMode): Promise<KeepAwakeStatus>;
   setLlmDefaults(primary: string, reasoningEffort?: string | null): Promise<LlmConfig>;
   setOlliePaused(threadId: string, turnId: string, paused: boolean): Promise<void>;
+  setRemoteControlEnabled(enabled: boolean): Promise<RemoteControlStatus>;
   setSearchFallback(provider?: SearchProvider | null, apiKey?: string | null): Promise<LlmConfig>;
   setThreadComputerScope(threadId: string, scope: ThreadComputerScope): Promise<ThreadComputerScope>;
   sshAgents(ssh: SshBinding): Promise<Array<AgentDoctorItem>>;
@@ -610,6 +680,8 @@ export interface PreviewApi {
   threadUsage(threadId: string): Promise<ThreadUsage>;
   updateAccount(accountId: string, label?: string | null, priority?: number | null, enabled?: boolean | null): Promise<ByosAccount>;
   updateProject(input: UpdateProjectInput): Promise<ProjectRecord>;
+  updateRemoteControlSettings(settings: RemoteControlSettings): Promise<RemoteControlStatus>;
+  updateRemoteDevice(deviceId: string, displayName?: string | null, scope?: DeviceScope | null, capabilities?: DeviceCapabilities | null): Promise<RemoteDeviceRecord>;
   updateSettings(settings: AppSettings): Promise<AppSettings>;
   updateThread(input: UpdateThreadInput): Promise<ThreadRecord>;
   upsertCustomAgent(config: CustomAgentConfig): Promise<CustomAgentConfig>;

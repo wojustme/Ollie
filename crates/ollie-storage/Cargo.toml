@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 ollie-core.workspace = true
+ollie-control-protocol.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true

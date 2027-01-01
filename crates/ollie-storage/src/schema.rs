@@ -589,6 +589,45 @@ CREATE TRIGGER IF NOT EXISTS search_prototype_delete AFTER DELETE ON prototype_r
 END;
 "#;
 
+const SCHEMA_V19_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS remote_devices (
+    device_id TEXT PRIMARY KEY,
+    device_pubkey_b64 TEXT NOT NULL UNIQUE,
+    device_fingerprint TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    scope_json TEXT NOT NULL,
+    capabilities_json TEXT NOT NULL,
+    auth_version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT,
+    revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS remote_requests (
+    request_id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    method TEXT NOT NULL,
+    target_id TEXT,
+    input_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_json TEXT,
+    error_code TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS remote_requests_device_created
+    ON remote_requests(device_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS thread_queue_control (
+    thread_id TEXT PRIMARY KEY,
+    paused INTEGER NOT NULL DEFAULT 0,
+    editing_by TEXT,
+    revision INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+"#;
+
 /// Apply all pending schema migrations idempotently.
 pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
     conn.execute_batch(
@@ -621,6 +660,7 @@ pub fn run_migrations(conn: &mut Connection) -> OllieResult<()> {
         (16, "interactive_prototypes", SCHEMA_V16_SQL, false),
         (17, "prototype_restore", "ALTER TABLE prototype_revisions ADD COLUMN restored_from INTEGER", false),
         (18, "prototype_blobs", SCHEMA_V18_SQL, false),
+        (19, "remote_control_and_queue_authority", SCHEMA_V19_SQL, false),
     ];
 
     for &(version, name, sql, disable_foreign_keys) in migrations {

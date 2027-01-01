@@ -20,6 +20,11 @@ use std::sync::mpsc;
 struct KeepAwakeInner {
     mode: KeepAwakeMode,
     running_turns: usize,
+    pending_gates: usize,
+    on_battery: bool,
+    remote_control_enabled: bool,
+    remote_keep_awake_on_ac: bool,
+    remote_keep_awake_on_battery_when_busy: bool,
     active: bool,
     #[cfg(target_os = "macos")]
     caffeinate_child: Option<Child>,
@@ -41,6 +46,11 @@ impl KeepAwakeController {
             inner: Mutex::new(KeepAwakeInner {
                 mode: initial_mode,
                 running_turns: 0,
+                pending_gates: 0,
+                on_battery: false,
+                remote_control_enabled: false,
+                remote_keep_awake_on_ac: true,
+                remote_keep_awake_on_battery_when_busy: true,
                 active: false,
                 #[cfg(target_os = "macos")]
                 caffeinate_child: None,
@@ -60,6 +70,11 @@ impl KeepAwakeController {
             inner: Mutex::new(KeepAwakeInner {
                 mode: initial_mode,
                 running_turns: 0,
+                pending_gates: 0,
+                on_battery: false,
+                remote_control_enabled: false,
+                remote_keep_awake_on_ac: true,
+                remote_keep_awake_on_battery_when_busy: true,
                 active: false,
                 #[cfg(target_os = "macos")]
                 caffeinate_child: None,
@@ -105,10 +120,47 @@ impl KeepAwakeController {
         self.reconcile()
     }
 
+    /// Update remote-control power inputs (running turns, pending gates, AC/battery state,
+    /// and remote control policy flags) and reconcile OS sleep prevention.
+    pub fn update_activity_and_power(
+        &self,
+        running_turns: usize,
+        pending_gates: usize,
+        on_battery: bool,
+    ) -> (bool, bool) {
+        {
+            let mut st = self.inner.lock();
+            st.running_turns = running_turns;
+            st.pending_gates = pending_gates;
+            st.on_battery = on_battery;
+        }
+        self.reconcile()
+    }
+
+    /// Configure remote-control sleep policy (AC always keep-awake, battery only while busy).
+    pub fn set_remote_control_policy(
+        &self,
+        enabled: bool,
+        keep_awake_on_ac: bool,
+        keep_awake_on_battery_when_busy: bool,
+        on_battery: bool,
+    ) -> (bool, bool) {
+        {
+            let mut st = self.inner.lock();
+            st.remote_control_enabled = enabled;
+            st.remote_keep_awake_on_ac = keep_awake_on_ac;
+            st.remote_keep_awake_on_battery_when_busy = keep_awake_on_battery_when_busy;
+            st.on_battery = on_battery;
+        }
+        self.reconcile()
+    }
+
     /// Immediately disable OS keep-awake (used on application shutdown and `Drop`).
     pub fn disable(&self) {
         let mut st = self.inner.lock();
         st.running_turns = 0;
+        st.pending_gates = 0;
+        st.remote_control_enabled = false;
         st.mode = KeepAwakeMode::Off;
         if st.active {
             st.active = false;
@@ -120,7 +172,15 @@ impl KeepAwakeController {
 
     fn reconcile(&self) -> (bool, bool) {
         let mut st = self.inner.lock();
-        let desired = desired_active(st.mode, st.running_turns);
+        let desired = desired_active_with_remote(
+            st.mode,
+            st.running_turns,
+            st.pending_gates,
+            st.on_battery,
+            st.remote_control_enabled,
+            st.remote_keep_awake_on_ac,
+            st.remote_keep_awake_on_battery_when_busy,
+        );
         if desired == st.active {
             return (false, st.active);
         }
@@ -158,6 +218,32 @@ pub fn desired_active(mode: KeepAwakeMode, running_turns: usize) -> bool {
         KeepAwakeMode::On => true,
         KeepAwakeMode::Auto => running_turns > 0,
     }
+}
+
+/// Extended policy evaluation incorporating LAN remote-control AC/battery rules.
+pub fn desired_active_with_remote(
+    mode: KeepAwakeMode,
+    running_turns: usize,
+    pending_gates: usize,
+    on_battery: bool,
+    remote_enabled: bool,
+    remote_keep_awake_on_ac: bool,
+    remote_keep_awake_on_battery_when_busy: bool,
+) -> bool {
+    if desired_active(mode, running_turns) {
+        return true;
+    }
+    if !remote_enabled || mode == KeepAwakeMode::Off {
+        return false;
+    }
+    if !on_battery && remote_keep_awake_on_ac {
+        return true;
+    }
+    if on_battery && remote_keep_awake_on_battery_when_busy && (running_turns > 0 || pending_gates > 0)
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg(target_os = "macos")]

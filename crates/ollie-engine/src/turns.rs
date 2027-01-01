@@ -19,6 +19,7 @@ pub(super) enum TurnRole {
         prototype_only: bool,
         prototype_mcp_active: bool,
         allow_prototype_publish: bool,
+        allow_computer_use: bool,
     },
     // Keep the isolated working directory alive until the CLI exits.
     Reviewer {
@@ -125,25 +126,57 @@ impl OllieEngine {
         thread_id: &str,
         id: &str,
     ) -> OllieResult<TurnRecord> {
+        self.send_queued_message_with_origin(thread_id, id, RequestOrigin::Desktop)
+            .await
+    }
+
+    pub async fn send_queued_message_with_origin(
+        self: &Arc<Self>,
+        thread_id: &str,
+        id: &str,
+        origin: RequestOrigin,
+    ) -> OllieResult<TurnRecord> {
         if let Some(turn_id) = self.queue_receipt(thread_id, id)? {
             return self.store.get_turn(&turn_id);
         }
         let entry = self.store.queued_message(thread_id, id)?;
-        self.send_inner(entry.input.clone(), Some(entry)).await
+        self.send_inner(entry.input.clone(), Some(entry), origin)
+            .await
     }
 
     pub async fn send_message(
         self: &Arc<Self>,
         input: SendMessageInput,
     ) -> OllieResult<TurnRecord> {
-        self.send_inner(input, None).await
+        self.send_inner(input, None, RequestOrigin::Desktop).await
+    }
+
+    pub async fn send_message_with_origin(
+        self: &Arc<Self>,
+        input: SendMessageInput,
+        origin: RequestOrigin,
+    ) -> OllieResult<TurnRecord> {
+        self.send_inner(input, None, origin).await
     }
 
     async fn send_inner(
         self: &Arc<Self>,
         input: SendMessageInput,
         queued: Option<QueueEntry>,
+        origin: RequestOrigin,
     ) -> OllieResult<TurnRecord> {
+        let allow_computer_use = !origin.is_remote();
+        if !allow_computer_use
+            && input
+                .tool_grants
+                .iter()
+                .any(|g| matches!(g, ollie_core::BuiltinToolGrant::Computer))
+        {
+            return Err(OllieError::PermissionDenied(
+                "Physical computer control (ollie_computer) is disabled for remote mobile turns."
+                    .into(),
+            ));
+        }
         let prompt_trimmed = input.prompt.trim();
         if prompt_trimmed.is_empty() && input.attachments.is_empty() {
             return Err(OllieError::InvalidInput(
@@ -766,7 +799,11 @@ impl OllieEngine {
         let mcp_servers = if remote.is_some() || in_process {
             Vec::new()
         } else {
-            self.resolve_turn_mcp_servers(cli_effective_mode)
+            let mut servers = self.resolve_turn_mcp_servers(cli_effective_mode);
+            if !allow_computer_use {
+                servers.retain(|s| !s.id.eq_ignore_ascii_case(BUILTIN_COMPUTER_MCP_ID));
+            }
+            servers
         };
         let cli_prompt = match cli_prototype_note {
             Some(note) => format!("{}{note}", input.prompt),
@@ -793,6 +830,7 @@ impl OllieEngine {
         };
 
         let turn_for_task = persisted_turn.clone();
+        let thread_for_queue = thread.thread_id.clone();
         self.spawn_turn_task(async move {
             let follow_up = engine
                 .execute_turn_task(
@@ -808,6 +846,7 @@ impl OllieEngine {
                         prototype_only: pure_prototype_turn,
                         prototype_mcp_active: cli_has_prototype_mcp,
                         allow_prototype_publish: !prototype_impl,
+                        allow_computer_use,
                     },
                     lease,
                 )
@@ -815,6 +854,7 @@ impl OllieEngine {
             if let Some(lease) = follow_up {
                 engine.run_queued_review(lease, seq).await;
             }
+            engine.spawn_next_queued_if_ready(&thread_for_queue);
         });
 
         Ok(persisted_turn)
@@ -857,6 +897,7 @@ impl OllieEngine {
             prototype_only,
             prototype_mcp_active,
             allow_prototype_publish,
+            allow_computer_use,
         ) = match &mut role {
             TurnRole::Writer {
                 binding,
@@ -867,6 +908,7 @@ impl OllieEngine {
                 prototype_only,
                 prototype_mcp_active,
                 allow_prototype_publish,
+                allow_computer_use,
                 ..
             } => (
                 Some(binding),
@@ -877,10 +919,19 @@ impl OllieEngine {
                 *prototype_only,
                 *prototype_mcp_active,
                 *allow_prototype_publish,
+                *allow_computer_use,
             ),
-            TurnRole::Reviewer { remote, .. } => {
-                (None, None, false, remote.as_deref(), None, false, false, false)
-            }
+            TurnRole::Reviewer { remote, .. } => (
+                None,
+                None,
+                false,
+                remote.as_deref(),
+                None,
+                false,
+                false,
+                false,
+                false,
+            ),
         };
         let is_review = binding.is_none();
         let builtin = llm.is_some();
@@ -888,8 +939,11 @@ impl OllieEngine {
             .as_ref()
             .and_then(|task| task.target.external.as_deref())
             .is_some_and(llm::runner::External::uses_computer);
-        let computer_turn_guard =
-            if remote.is_none() && !is_review && (!builtin || desktop_authorized) {
+        let computer_turn_guard = if allow_computer_use
+            && remote.is_none()
+            && !is_review
+            && (!builtin || desktop_authorized)
+        {
                 self.computer.restore_thread_scope(&self.store, &thread_id);
                 Some(self.computer.register_turn(
                     &thread_id,

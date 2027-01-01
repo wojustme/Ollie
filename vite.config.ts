@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
@@ -115,7 +116,7 @@ export default defineConfig({
         }
       : undefined,
     watch: {
-      ignored: ["**/src-tauri/**", "**/crates/**", "**/target/**"],
+      ignored: ["**/src-tauri/**", "**/src-mobile/**", "**/crates/**", "**/target/**"],
     },
   },
   build: {
@@ -123,6 +124,10 @@ export default defineConfig({
     minify: "esbuild",
     sourcemap: false,
     rollupOptions: {
+      input: {
+        desktop: fileURLToPath(new URL("./index.html", import.meta.url)),
+        mobile: fileURLToPath(new URL("./mobile.html", import.meta.url)),
+      },
       output: {
         manualChunks(id) {
           const normalized = id.replace(/\\/g, "/");

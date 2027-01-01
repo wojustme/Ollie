@@ -11,7 +11,10 @@ members = [
   "crates/ollie-computer",
   "crates/ollie-engine",
   "crates/ollie-remote",
+  "crates/ollie-control-protocol",
+  "crates/ollie-control",
   "src-tauri",
+  "src-mobile",
 ]
 
 [workspace.package]
@@ -21,6 +24,8 @@ edition = "2021"
 [workspace.dependencies]
 ollie-engine = { path = "crates/ollie-engine" }
 ollie-remote = { path = "crates/ollie-remote" }
+ollie-control-protocol = { path = "crates/ollie-control-protocol" }
+ollie-control = { path = "crates/ollie-control" }
 ollie-core = { path = "crates/ollie-core" }
 ollie-storage = { path = "crates/ollie-storage" }
 ollie-workspace = { path = "crates/ollie-workspace" }

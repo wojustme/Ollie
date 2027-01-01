@@ -3831,4 +3831,129 @@ export const previewBackend = {
     if (!q) return sample.slice(0, limit);
     return sample.filter((p) => p.toLowerCase().includes(q)).slice(0, limit);
   },
+
+  async getRemoteControlStatus(): Promise<import("./types").RemoteControlStatus> {
+    return clone(previewRemoteStatus);
+  },
+
+  async setRemoteControlEnabled(enabled: boolean): Promise<import("./types").RemoteControlStatus> {
+    previewRemoteStatus.enabled = enabled;
+    previewRemoteStatus.listening = enabled;
+    previewRemoteStatus.mdnsActive = enabled;
+    previewRemoteStatus.settings.enabled = enabled;
+    previewRemoteStatus.lanEndpoints = enabled ? ["192.168.31.42:51820"] : [];
+    if (!enabled) {
+      previewRemoteStatus.activeInvite = null;
+      previewRemoteStatus.pendingRequests = [];
+    }
+    return clone(previewRemoteStatus);
+  },
+
+  async updateRemoteControlSettings(
+    settings: import("./types").RemoteControlSettings
+  ): Promise<import("./types").RemoteControlStatus> {
+    previewRemoteStatus.settings = clone(settings);
+    return clone(previewRemoteStatus);
+  },
+
+  async createRemotePairingInvite(): Promise<import("./types").PairingInvite> {
+    const invite: import("./types").PairingInvite = {
+      protocolVersion: 1,
+      inviteId: uid("inv"),
+      hostPubkeyB64: previewRemoteStatus.host.hostPubkeyB64,
+      hostFingerprint: previewRemoteStatus.host.fingerprint,
+      hostName: previewRemoteStatus.host.displayName,
+      lanEndpoints: previewRemoteStatus.lanEndpoints.length ? previewRemoteStatus.lanEndpoints : ["192.168.31.42:51820"],
+      qrUri: `ollie://pair?v=1&id=inv_preview&pk=${previewRemoteStatus.host.hostPubkeyB64}&host=Ollie-Mac&ep=192.168.31.42:51820#s=preview_secret_128bit`,
+      dynamicPin: "842917",
+      expiresAt: nowIso(120_000),
+    };
+    previewRemoteStatus.activeInvite = invite;
+    return clone(invite);
+  },
+
+  async cancelRemotePairingInvite(): Promise<void> {
+    previewRemoteStatus.activeInvite = null;
+    previewRemoteStatus.pendingRequests = [];
+  },
+
+  async confirmRemotePairing(
+    requestId: string,
+    scope?: import("./types").DeviceScope | null,
+    capabilities?: import("./types").DeviceCapabilities | null
+  ): Promise<import("./types").RemoteDeviceRecord> {
+    const pending = previewRemoteStatus.pendingRequests.find((r) => r.requestId === requestId);
+    previewRemoteStatus.pendingRequests = previewRemoteStatus.pendingRequests.filter((r) => r.requestId !== requestId);
+    previewRemoteStatus.activeInvite = null;
+    const device: import("./types").RemoteDeviceRecord = {
+      deviceId: uid("mdev"),
+      devicePubkeyB64: pending?.devicePubkeyB64 ?? "preview_phone_pk",
+      deviceFingerprint: pending?.deviceFingerprint ?? "ollie:4B19:A02C:7E11:E08A",
+      displayName: pending?.displayName ?? "iPhone 16 Pro",
+      platform: pending?.platform ?? "ios",
+      scope: scope ?? { allLocalProjects: true, allOnlineSshProjects: true, projectIds: [], excludedProjectIds: [], allowDirectChats: true },
+      capabilities: capabilities ?? { read: true, send: true, approveOnce: true, answer: true, control: true, manageThreads: true, workspaceActions: true, uploadAttachments: true },
+      authVersion: 1,
+      createdAt: nowIso(),
+      lastSeenAt: nowIso(),
+      revokedAt: null,
+      online: true,
+      peerAddr: "192.168.31.77:54312",
+    };
+    previewRemoteStatus.devices.unshift(device);
+    return clone(device);
+  },
+
+  async rejectRemotePairing(requestId: string): Promise<void> {
+    previewRemoteStatus.pendingRequests = previewRemoteStatus.pendingRequests.filter((r) => r.requestId !== requestId);
+  },
+
+  async updateRemoteDevice(
+    deviceId: string,
+    displayName?: string | null,
+    scope?: import("./types").DeviceScope | null,
+    capabilities?: import("./types").DeviceCapabilities | null
+  ): Promise<import("./types").RemoteDeviceRecord> {
+    const dev = previewRemoteStatus.devices.find((d) => d.deviceId === deviceId);
+    if (!dev) throw new IpcCommandError("not_found", "Remote device not found");
+    if (displayName) dev.displayName = displayName;
+    if (scope) dev.scope = clone(scope);
+    if (capabilities) dev.capabilities = clone(capabilities);
+    dev.authVersion += 1;
+    return clone(dev);
+  },
+
+  async revokeRemoteDevice(deviceId: string): Promise<import("./types").RemoteDeviceRecord> {
+    const dev = previewRemoteStatus.devices.find((d) => d.deviceId === deviceId);
+    if (!dev) throw new IpcCommandError("not_found", "Remote device not found");
+    dev.revokedAt = nowIso();
+    dev.online = false;
+    previewRemoteStatus.devices = previewRemoteStatus.devices.filter((d) => d.deviceId !== deviceId);
+    return clone(dev);
+  },
+};
+
+const previewRemoteStatus: import("./types").RemoteControlStatus = {
+  enabled: false,
+  listening: false,
+  host: {
+    hostPubkeyB64: "preview_host_pubkey_32bytes_base64url",
+    fingerprint: "ollie:7F3A:91B0:44E2:9C12",
+    displayName: "Ollie Preview Mac",
+  },
+  lanEndpoints: [],
+  mdnsActive: false,
+  settings: {
+    enabled: false,
+    keepAwakeOnAc: true,
+    keepAwakeOnBatteryWhenBusy: true,
+    autoIncludeNewProjects: true,
+    listenPort: 51820,
+  },
+  activeInvite: null,
+  pendingRequests: [],
+  devices: [],
+  onBattery: false,
+  keepAwakeActive: false,
+  minimizeToTrayEnforced: true,
 };

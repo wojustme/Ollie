@@ -42,8 +42,11 @@ mod trajectory;
 mod lifecycle;
 #[path = "prototypes.rs"]
 mod prototypes;
+#[path = "remote_control.rs"]
+mod remote_control;
 pub use lifecycle::TurnCommit;
 pub use history::{SessionBinding, SnapshotRecord};
+pub use remote_control::{RemoteRequestReceipt, RemoteRequestRegistration};
 
 const SETTINGS_KEY: &str = "app_settings";
 

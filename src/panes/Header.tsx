@@ -261,6 +261,7 @@ export const Header: React.FC = () => {
     llm: t("llmSettings"),
     agents: t("agentsModeCli"),
     mcp: t("agentsModeMcp"),
+    remote: locale === "zh-CN" ? "远程控制" : "Remote Control",
     shortcuts: locale === "zh-CN" ? "快捷键" : "Shortcuts",
   }[settingsSection];
 

@@ -1,0 +1,704 @@
+/* ==========================================================================
+   Desktop Settings — Mobile LAN Remote Control Section
+   Aligned with Warm Alabaster / Obsidian Slate SettingsWorkbench tokens
+   ========================================================================== */
+
+.rc-section-inner {
+  container-type: inline-size;
+  container-name: rc;
+}
+
+/* Keep header actions pinned top-right without shifting when pill width changes */
+.rc-section-header {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+.rc-section-titles {
+  flex: 1;
+  min-width: 0;
+}
+
+.rc-section .sw-section-subtitle,
+.rc-section .sw-card-desc,
+.rc-empty-desc {
+  text-wrap: pretty;
+}
+
+.rc-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding-top: 1px;
+}
+
+.rc-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-full);
+  font-size: 11.5px;
+  font-weight: 560;
+  white-space: nowrap;
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-muted);
+}
+
+.rc-live-pill.active {
+  background: var(--status-ok-bg);
+  border-color: var(--status-ok-border);
+  color: var(--status-ok);
+}
+
+.rc-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.rc-live-pill.active .rc-live-dot {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-ok) 22%, transparent);
+}
+
+.rc-spin {
+  animation: rc-spin 0.75s linear infinite;
+}
+
+@keyframes rc-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Card Header Polish */
+.rc-section .sw-card-head:last-child {
+  border-bottom: none;
+}
+
+.rc-card-head-control {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+/* Keep switch setting rows horizontal even on compact desktop widths */
+.rc-section .rc-toggle-row {
+  flex-direction: row;
+  align-items: center;
+  gap: 18px;
+}
+
+/* Host Identity & LAN Endpoints Strip — balanced 3-column horizontal bar */
+.rc-host-strip {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1.05fr) auto;
+  gap: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  align-items: start;
+}
+
+.rc-host-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.rc-host-metric + .rc-host-metric {
+  padding-left: 14px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.rc-host-metric-label {
+  font-size: 11px;
+  font-weight: 560;
+  color: var(--ink-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  line-height: 1.3;
+}
+
+.rc-host-metric-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 22px;
+}
+
+.rc-host-metric-code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--ink-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rc-host-metric-placeholder {
+  font-size: 12px;
+  font-weight: 480;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rc-inline-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.rc-inline-copy:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+  border-color: var(--border-subtle);
+}
+
+.rc-inline-copy:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+.rc-inline-copy.copied {
+  color: var(--status-ok);
+  background: var(--status-ok-bg);
+  border-color: var(--status-ok-border);
+}
+
+.rc-power-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: var(--radius-full);
+  font-size: 11.2px;
+  font-weight: 550;
+  background: var(--bg-muted);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+  margin-top: 6px;
+  width: fit-content;
+}
+
+.rc-power-pill.awake {
+  background: var(--status-ok-bg);
+  border-color: var(--status-ok-border);
+  color: var(--status-ok);
+}
+
+/* Pairing Invite Stage (QR + 6-Digit PIN) */
+.rc-invite-stage {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  gap: 22px;
+  padding: 18px;
+  border-radius: 11px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  align-items: center;
+}
+
+.rc-qr-frame {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 9px;
+}
+
+.rc-qr-box {
+  width: 212px;
+  height: 212px;
+  padding: 6px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+[data-theme="dark"] .rc-qr-box {
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.36);
+}
+
+.rc-qr-box svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  shape-rendering: crispEdges;
+}
+
+.rc-qr-ttl {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  padding: 3px 9px;
+  border-radius: var(--radius-full);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.rc-qr-ttl.expiring {
+  background: var(--status-warn-bg);
+  border-color: var(--status-warn-border);
+  color: var(--status-warn);
+}
+
+.rc-invite-details {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  width: 100%;
+}
+
+.rc-pin-label {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--ink-secondary);
+}
+
+.rc-pin-digits {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.rc-pin-tile {
+  width: 36px;
+  height: 44px;
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--inset-highlight), var(--shadow-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.rc-pin-sep {
+  color: var(--ink-muted);
+  font-weight: 600;
+  padding: 0 3px;
+  user-select: none;
+}
+
+.rc-invite-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rc-btn-copied {
+  background: var(--status-ok-bg) !important;
+  border-color: var(--status-ok-border) !important;
+  color: var(--status-ok) !important;
+}
+
+.rc-uri-preview {
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+}
+
+.rc-uri-preview-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink-muted);
+  word-break: break-all;
+}
+
+/* Pending Pairing Request Confirmation Card */
+.rc-pending-card {
+  padding: 15px 16px;
+  border-radius: 11px;
+  border: 1px solid var(--accent-border);
+  background: color-mix(in srgb, var(--bg-elevated) 86%, var(--accent-soft));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 12%, transparent), var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rc-pending-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.rc-pending-device {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rc-sas-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 7px 12px;
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent-border);
+}
+
+.rc-sas-label {
+  font-size: 10.5px;
+  font-weight: 560;
+  color: var(--ink-muted);
+}
+
+.rc-sas-code {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 18px;
+  font-weight: 750;
+  letter-spacing: 0.14em;
+  color: var(--accent);
+}
+
+.rc-scope-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rc-scope-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 520;
+  color: var(--ink-secondary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.rc-scope-chip.checked {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.rc-scope-chip input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.rc-project-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rc-project-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: var(--radius-full);
+  font-size: 11.5px;
+  font-weight: 540;
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-muted);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.rc-project-pill.included {
+  border-color: var(--accent-border);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+}
+
+.rc-pending-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+/* Paired Devices List */
+.rc-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-full);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--bg-muted);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.rc-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 24px 16px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-default);
+  background: var(--bg-canvas);
+}
+
+.rc-empty-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-muted);
+  box-shadow: var(--shadow-sm);
+}
+
+.rc-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.rc-empty-desc {
+  font-size: 12px;
+  color: var(--ink-muted);
+  max-width: 460px;
+  line-height: 1.5;
+}
+
+.rc-device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rc-device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-sm);
+}
+
+.rc-device-main {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.rc-device-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-muted);
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.rc-device-avatar.online {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+}
+
+.rc-device-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.rc-device-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--ink-primary);
+}
+
+.rc-device-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 11.2px;
+  color: var(--ink-muted);
+}
+
+.rc-revoke-btn {
+  color: var(--status-danger);
+  flex-shrink: 0;
+}
+
+.rc-revoke-btn:hover:not(:disabled) {
+  background: var(--status-danger-bg);
+  border-color: var(--status-danger-border);
+  color: var(--status-danger);
+}
+
+.rc-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  font-size: 11px;
+  font-weight: 580;
+  line-height: 1.35;
+  white-space: nowrap;
+  background: var(--bg-muted);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+}
+
+.rc-badge.ok {
+  background: var(--status-ok-bg);
+  border-color: var(--status-ok-border);
+  color: var(--status-ok);
+}
+
+.rc-badge.accent {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+/* Reduced motion (Eco mode) */
+[data-performance="eco"] .rc-inline-copy,
+[data-performance="eco"] .rc-scope-chip,
+[data-performance="eco"] .rc-project-pill {
+  transition: none;
+}
+
+[data-performance="eco"] .rc-spin {
+  animation: none;
+}
+
+/* Container-responsive adjustments based on actual settings stage width */
+@container rc (max-width: 560px) {
+  .rc-section-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+}
+
+@container rc (max-width: 660px) {
+  .rc-host-strip {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .rc-host-metric + .rc-host-metric {
+    padding-left: 0;
+    padding-top: 10px;
+    border-left: none;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .rc-invite-stage {
+    grid-template-columns: 1fr;
+    justify-items: center;
+    gap: 16px;
+    padding: 16px;
+  }
+
+  .rc-invite-details {
+    align-items: center;
+    text-align: center;
+  }
+
+  .rc-invite-actions {
+    justify-content: center;
+  }
+
+  .rc-uri-preview {
+    width: 100%;
+    text-align: left;
+  }
+}
+
+@container rc (max-width: 420px) {
+  .rc-pin-tile {
+    width: 32px;
+    height: 40px;
+    font-size: 18px;
+  }
+}

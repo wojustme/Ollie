@@ -1,0 +1,1202 @@
+import type {
+  AgentDoctorItem,
+  AgentExecutionMode,
+  ApprovalRequest,
+  DeviceCapabilities,
+  DeviceScope,
+  EngineEvent,
+  OllieHostRef,
+  PlanItem,
+  ProjectRecord,
+  PrototypeSummary,
+  QuestionRequest,
+  QueueEntry,
+  RemoteDeviceRecord,
+  ThreadRecord,
+  ToolCallRecord,
+  TurnRecord,
+} from "../ipc/types.ts";
+
+export const EXECUTION_MODE_ORDER: readonly AgentExecutionMode[] = [
+  "plan",
+  "supervised",
+  "accept_edits",
+  "auto",
+];
+
+export type MobileLinkPhase =
+  | "unpaired"
+  | "pairing_pending"
+  | "connecting"
+  | "resyncing"
+  | "ready"
+  | "offline"
+  | "revoked";
+
+export interface MobileRemoteError {
+  code: string;
+  message: string;
+}
+
+export interface MobileConnectionState {
+  phase: MobileLinkPhase;
+  linkReady: boolean;
+  controlReady: boolean;
+  connectionGeneration: number;
+  host: OllieHostRef | null;
+  deviceId: string | null;
+  activeEndpoint: string | null;
+  serverEpoch: string | null;
+  lastCursor: number;
+  latencyMs?: number | null;
+  reconnecting?: boolean;
+  reconnectAttempt?: number;
+  sasCode: string | null;
+  lastError: MobileRemoteError | null;
+}
+
+export interface ThreadQueueState {
+  threadId: string;
+  paused: boolean;
+  editingBy: string | null;
+  revision: number;
+  entries: QueueEntry[];
+}
+
+export interface ActiveTurnSummary {
+  threadId: string;
+  turnId: string;
+}
+
+export interface RemoteBootstrapSnapshot {
+  serverEpoch: string;
+  cursor: number;
+  authVersion: number;
+  host: OllieHostRef;
+  device: RemoteDeviceRecord;
+  projects: ProjectRecord[];
+  connectedSshIdentities: string[];
+  threads: ThreadRecord[];
+  pendingApprovals: ApprovalRequest[];
+  pendingQuestions: QuestionRequest[];
+  queues: ThreadQueueState[];
+  runningTurns: ActiveTurnSummary[];
+  desktopOnBattery: boolean;
+  desktopKeepAwakeActive: boolean;
+}
+
+export type MessageDeliveryStage = "persisted" | "queued" | "running" | "completed";
+
+export interface MessageSendReceipt {
+  requestId: string;
+  threadId: string;
+  stage: MessageDeliveryStage;
+  queueRevision: number;
+  turnId?: string | null;
+}
+
+export interface SequencedControlEvent {
+  serverEpoch: string;
+  cursor: number;
+  authVersion: number;
+  payload: ControlEventPayload;
+}
+
+export type ControlEventPayload =
+  | { type: "project_updated"; project: ProjectRecord }
+  | { type: "project_deleted"; project_id: string }
+  | { type: "thread_updated"; thread: ThreadRecord }
+  | { type: "thread_deleted"; thread_id: string }
+  | { type: "turn_started"; turn: TurnRecord }
+  | {
+      type: "turn_delta";
+      thread_id: string;
+      turn_id: string;
+      text_delta: string | null;
+      reasoning_delta: string | null;
+    }
+  | { type: "turn_finished"; turn: TurnRecord }
+  | { type: "approval_requested"; approval: ApprovalRequest }
+  | { type: "approval_resolved"; approval: ApprovalRequest }
+  | { type: "question_requested"; question: QuestionRequest }
+  | { type: "question_resolved"; question: QuestionRequest }
+  | { type: "queue_updated"; queue: ThreadQueueState }
+  | { type: "prototype_changed"; thread_id: string; prototype: PrototypeSummary }
+  | {
+      type: "ssh_status_changed";
+      identity: string;
+      connected: boolean;
+      agents?: AgentDoctorItem[];
+    }
+  | { type: "power_status_changed"; on_battery: boolean; keep_awake_active: boolean }
+  | { type: "scope_changed"; auth_version: number; resync_required: boolean }
+  | { type: "device_revoked"; reason: string }
+  | { type: "engine_event"; thread_id: string | null; event: EngineEvent };
+
+export type TurnsByThread = Record<string, TurnRecord[]>;
+export type MobileStreamEvent = SequencedControlEvent | ControlEventPayload | EngineEvent;
+
+export interface CoalescedTurnDelta {
+  threadId: string;
+  turnId: string;
+  textDelta: string;
+  reasoningDelta: string;
+  toolCalls: ToolCallRecord[];
+  planItems: PlanItem[] | null;
+}
+
+export interface StreamingDeltaBufferOptions {
+  /** Invoked at most once per animation frame with all coalesced deltas keyed by turnId. */
+  onFlush: (deltas: readonly CoalescedTurnDelta[]) => void;
+  /** Optional frame scheduler override (defaults to `requestAnimationFrame` or 16ms `setTimeout`). */
+  scheduleFrame?: (cb: () => void) => number;
+  /** Optional frame canceller paired with `scheduleFrame`. */
+  cancelFrame?: (id: number) => void;
+  /** Optional hidden-document probe matching Desktop's WebKit background frame guard. */
+  isHidden?: () => boolean;
+  /** Immediate flush char limit while hidden (default 65536). */
+  hiddenFlushCharLimit?: number;
+}
+
+export interface StreamingDeltaBuffer {
+  /**
+   * Buffer a coalescible streaming event (`turn_delta`, `tool_call_updated`, `plan_updated`).
+   * Returns `true` if buffered for the next animation frame, or `false` if this is a lifecycle
+   * or control event that should be applied immediately via `applyStreamEventToTurns`.
+   *
+   * Automatically discards stale queued deltas for the finished turn on `turn_finished` /
+   * `turn_save_failed`, clears prior turns on the same thread on `turn_started`, and clears
+   * deleted threads on `thread_deleted`.
+   */
+  enqueueEvent(event: MobileStreamEvent): boolean;
+  /** Direct delta enqueue matching Desktop's `enqueueTurnDelta`. */
+  enqueueDelta(
+    threadId: string,
+    turnId: string,
+    textDelta?: string | null,
+    reasoningDelta?: string | null,
+    toolCall?: ToolCallRecord | null,
+    planItems?: PlanItem[] | null
+  ): void;
+  /** Immediately flush all buffered deltas via `onFlush` (e.g. on thread switch or turn finalize). */
+  flush(): void;
+  /** Discard any buffered deltas for a finished/cancelled turn so late deltas never overwrite it. */
+  discardTurn(turnId: string): void;
+  /** Discard buffered deltas for other turns on the same thread when a new turn starts. */
+  discardOtherTurns(threadId: string, keepTurnId: string): void;
+  /** Discard all buffered deltas for a deleted thread. */
+  discardThread(threadId: string): void;
+  /** Cancel any scheduled frame and optionally flush pending deltas (call on unmount). */
+  dispose(flushPending?: boolean): void;
+  /** True when at least one turn has un-flushed deltas queued. */
+  hasPending(): boolean;
+}
+
+export type { DeviceCapabilities, DeviceScope };
+
+/** Enforce the lower-only execution mode ratchet on mobile UI controls. */
+export function canLowerModeTo(
+  current: AgentExecutionMode,
+  requested: AgentExecutionMode
+): boolean {
+  const curIdx = EXECUTION_MODE_ORDER.indexOf(current);
+  const reqIdx = EXECUTION_MODE_ORDER.indexOf(requested);
+  if (curIdx < 0 || reqIdx < 0) return false;
+  return reqIdx <= curIdx;
+}
+
+/** Two-layer readiness gate: write controls remain disabled until link + snapshot converge. */
+export function canWriteToDesktop(conn: MobileConnectionState): boolean {
+  return conn.linkReady && conn.controlReady && conn.phase === "ready";
+}
+
+/** Ignore stale events or state callbacks emitted by superseded connection generations. */
+export function isGenerationCurrent(activeGeneration: number, eventGeneration: number): boolean {
+  return eventGeneration === activeGeneration;
+}
+
+/** Check whether an SSH project is currently online on Desktop. */
+export function isProjectInteractive(
+  project: ProjectRecord | null | undefined,
+  connectedSshIdentities: readonly string[]
+): boolean {
+  if (!project || !project.ssh) return true;
+  return connectedSshIdentities.includes(project.ssh.identity);
+}
+
+/** Monotonic progression of 3-stage server-authoritative message receipts. */
+export function mergeReceiptStage(
+  current: MessageDeliveryStage,
+  next: MessageDeliveryStage
+): MessageDeliveryStage {
+  const rank: Record<MessageDeliveryStage, number> = {
+    persisted: 0,
+    queued: 1,
+    running: 2,
+    completed: 3,
+  };
+  return rank[next] >= rank[current] ? next : current;
+}
+
+/** True when a turn is still live and eligible to receive streaming deltas. */
+export function isTurnActive(turn: TurnRecord | null | undefined): boolean {
+  return turn?.status === "running" || turn?.status === "pending";
+}
+
+export interface MobileEventApplyResult {
+  snapshot: RemoteBootstrapSnapshot;
+  needsResync: boolean;
+  revokedReason: string | null;
+  /** False when the event was ignored as a stale/duplicate cursor or epoch mismatch. */
+  applied: boolean;
+}
+
+/**
+ * Returns true if applying `event` changes any field of `RemoteBootstrapSnapshot` other than
+ * `cursor`. Callers can use this alongside a cursor ref to avoid redundant top-level snapshot
+ * re-renders during high-frequency 60fps `turn_delta` streaming.
+ */
+export function doesEventMutateSnapshot(event: SequencedControlEvent): boolean {
+  const p = event.payload;
+  switch (p.type) {
+    case "turn_delta":
+      return false;
+    case "engine_event":
+      return p.event.type === "turn_save_failed";
+    default:
+      return true;
+  }
+}
+
+/** Check whether `event` is strictly newer than `lastCursor` within the same `serverEpoch`. */
+export function isEventFreshForSnapshot(
+  snapshot: Pick<RemoteBootstrapSnapshot, "serverEpoch" | "cursor">,
+  event: SequencedControlEvent
+): boolean {
+  if (event.serverEpoch !== snapshot.serverEpoch) return false;
+  if (event.payload.type === "device_revoked" || event.payload.type === "scope_changed") {
+    return true;
+  }
+  return event.cursor > snapshot.cursor;
+}
+
+/** Pure reducer applying a sequenced control event to the mobile snapshot with cursor deduplication. */
+export function applyControlEvent(
+  snapshot: RemoteBootstrapSnapshot,
+  event: SequencedControlEvent
+): MobileEventApplyResult {
+  if (event.serverEpoch !== snapshot.serverEpoch) {
+    return { snapshot, needsResync: true, revokedReason: null, applied: false };
+  }
+  if (event.payload.type === "device_revoked") {
+    return { snapshot, needsResync: false, revokedReason: event.payload.reason, applied: true };
+  }
+  if (event.payload.type === "scope_changed") {
+    return {
+      snapshot: { ...snapshot, authVersion: event.payload.auth_version },
+      needsResync: event.payload.resync_required,
+      revokedReason: null,
+      applied: true,
+    };
+  }
+  if (event.cursor <= snapshot.cursor) {
+    return { snapshot, needsResync: false, revokedReason: null, applied: false };
+  }
+
+  let next: RemoteBootstrapSnapshot = { ...snapshot, cursor: event.cursor };
+  const p = event.payload;
+  switch (p.type) {
+    case "project_updated": {
+      const idx = next.projects.findIndex((x) => x.projectId === p.project.projectId);
+      const projects = next.projects.slice();
+      if (idx >= 0) projects[idx] = p.project;
+      else projects.unshift(p.project);
+      next = { ...next, projects };
+      break;
+    }
+    case "project_deleted": {
+      next = {
+        ...next,
+        projects: next.projects.filter((x) => x.projectId !== p.project_id),
+      };
+      break;
+    }
+    case "thread_updated": {
+      const idx = next.threads.findIndex((x) => x.threadId === p.thread.threadId);
+      const threads = next.threads.slice();
+      if (idx >= 0) threads[idx] = p.thread;
+      else threads.unshift(p.thread);
+      next = { ...next, threads };
+      break;
+    }
+    case "thread_deleted": {
+      next = {
+        ...next,
+        threads: next.threads.filter((x) => x.threadId !== p.thread_id),
+        runningTurns: next.runningTurns.filter((r) => r.threadId !== p.thread_id),
+        pendingApprovals: next.pendingApprovals.filter((a) => a.threadId !== p.thread_id),
+        pendingQuestions: next.pendingQuestions.filter((q) => q.threadId !== p.thread_id),
+        queues: next.queues.filter((q) => q.threadId !== p.thread_id),
+      };
+      break;
+    }
+    case "turn_started": {
+      const rest = next.runningTurns.filter((r) => r.threadId !== p.turn.threadId);
+      next = {
+        ...next,
+        runningTurns: [...rest, { threadId: p.turn.threadId, turnId: p.turn.turnId }],
+      };
+      break;
+    }
+    case "turn_finished": {
+      next = {
+        ...next,
+        runningTurns: next.runningTurns.filter((r) => r.turnId !== p.turn.turnId),
+      };
+      break;
+    }
+    case "approval_requested": {
+      const idx = next.pendingApprovals.findIndex(
+        (a) => a.approvalId === p.approval.approvalId
+      );
+      const pendingApprovals = next.pendingApprovals.slice();
+      if (idx >= 0) pendingApprovals[idx] = p.approval;
+      else pendingApprovals.unshift(p.approval);
+      next = { ...next, pendingApprovals };
+      break;
+    }
+    case "approval_resolved": {
+      next = {
+        ...next,
+        pendingApprovals: next.pendingApprovals.filter(
+          (a) => a.approvalId !== p.approval.approvalId
+        ),
+      };
+      break;
+    }
+    case "question_requested": {
+      const idx = next.pendingQuestions.findIndex(
+        (q) => q.questionId === p.question.questionId
+      );
+      const pendingQuestions = next.pendingQuestions.slice();
+      if (idx >= 0) pendingQuestions[idx] = p.question;
+      else pendingQuestions.unshift(p.question);
+      next = { ...next, pendingQuestions };
+      break;
+    }
+    case "question_resolved": {
+      next = {
+        ...next,
+        pendingQuestions: next.pendingQuestions.filter(
+          (q) => q.questionId !== p.question.questionId
+        ),
+      };
+      break;
+    }
+    case "queue_updated": {
+      const queues = next.queues.filter((q) => q.threadId !== p.queue.threadId);
+      queues.push(p.queue);
+      next = { ...next, queues };
+      break;
+    }
+    case "ssh_status_changed": {
+      const set = new Set(next.connectedSshIdentities);
+      if (p.connected) set.add(p.identity);
+      else set.delete(p.identity);
+      next = { ...next, connectedSshIdentities: Array.from(set) };
+      break;
+    }
+    case "power_status_changed": {
+      next = {
+        ...next,
+        desktopOnBattery: p.on_battery,
+        desktopKeepAwakeActive: p.keep_awake_active,
+      };
+      break;
+    }
+    case "engine_event": {
+      if (p.event.type === "turn_save_failed") {
+        const failedTurn = p.event.failure.turn;
+        next = {
+          ...next,
+          runningTurns: next.runningTurns.filter((r) => r.turnId !== failedTurn.turnId),
+          threads: next.threads.map((th) =>
+            th.threadId === failedTurn.threadId ? { ...th, status: "error" } : th
+          ),
+        };
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  return { snapshot: next, needsResync: false, revokedReason: null, applied: true };
+}
+
+// ============================================================================
+// Desktop-Parity Streaming Turns State Management & 60fps Delta Coalescer
+// ============================================================================
+
+type NormalizedStreamAction =
+  | { kind: "turn_started"; turn: TurnRecord }
+  | {
+      kind: "turn_delta";
+      threadId: string;
+      turnId: string;
+      textDelta: string | null;
+      reasoningDelta: string | null;
+    }
+  | { kind: "tool_call_updated"; threadId: string; turnId: string; toolCall: ToolCallRecord }
+  | { kind: "plan_updated"; threadId: string; turnId: string; planItems: PlanItem[] }
+  | {
+      kind: "turn_metadata_updated";
+      threadId: string;
+      turnId: string;
+      modelId: string | null;
+      reasoningEffort: string | null;
+      inferenceSpeed: string | null;
+    }
+  | { kind: "ollie_pause_changed"; threadId: string; turnId: string; paused: boolean }
+  | { kind: "turn_finished"; turn: TurnRecord }
+  | { kind: "turn_save_failed"; turn: TurnRecord }
+  | { kind: "thread_deleted"; threadId: string }
+  | null;
+
+function isSequencedControlEvent(ev: MobileStreamEvent): ev is SequencedControlEvent {
+  return "payload" in ev && typeof ev.payload === "object" && ev.payload !== null;
+}
+
+function normalizeStreamEvent(event: MobileStreamEvent): NormalizedStreamAction {
+  const raw: ControlEventPayload | EngineEvent = isSequencedControlEvent(event)
+    ? event.payload
+    : event;
+
+  if (raw.type === "engine_event") {
+    return normalizeStreamEvent(raw.event);
+  }
+
+  switch (raw.type) {
+    case "turn_started":
+      return { kind: "turn_started", turn: raw.turn };
+    case "turn_delta": {
+      if ("thread_id" in raw) {
+        return {
+          kind: "turn_delta",
+          threadId: raw.thread_id,
+          turnId: raw.turn_id,
+          textDelta: raw.text_delta,
+          reasoningDelta: raw.reasoning_delta,
+        };
+      }
+      return {
+        kind: "turn_delta",
+        threadId: raw.threadId,
+        turnId: raw.turnId,
+        textDelta: raw.textDelta,
+        reasoningDelta: raw.reasoningDelta,
+      };
+    }
+    case "tool_call_updated":
+      return {
+        kind: "tool_call_updated",
+        threadId: raw.threadId,
+        turnId: raw.turnId,
+        toolCall: raw.toolCall,
+      };
+    case "plan_updated":
+      return {
+        kind: "plan_updated",
+        threadId: raw.threadId,
+        turnId: raw.turnId,
+        planItems: raw.planItems,
+      };
+    case "turn_metadata_updated":
+      return {
+        kind: "turn_metadata_updated",
+        threadId: raw.threadId,
+        turnId: raw.turnId,
+        modelId: raw.modelId,
+        reasoningEffort: raw.reasoningEffort,
+        inferenceSpeed: raw.inferenceSpeed,
+      };
+    case "ollie_pause_changed":
+      return {
+        kind: "ollie_pause_changed",
+        threadId: raw.threadId,
+        turnId: raw.turnId,
+        paused: raw.paused,
+      };
+    case "turn_finished":
+      return { kind: "turn_finished", turn: raw.turn };
+    case "turn_save_failed":
+      return { kind: "turn_save_failed", turn: raw.failure.turn };
+    case "thread_deleted":
+      return {
+        kind: "thread_deleted",
+        threadId: "thread_id" in raw ? raw.thread_id : raw.threadId,
+      };
+    default:
+      return null;
+  }
+}
+
+function sortTurnsChronologically(turns: TurnRecord[]): TurnRecord[] {
+  let sorted = true;
+  for (let i = 1; i < turns.length; i += 1) {
+    if (turns[i - 1]!.seq > turns[i]!.seq) {
+      sorted = false;
+      break;
+    }
+  }
+  if (sorted) return turns;
+  return turns.slice().sort((a, b) => a.seq - b.seq);
+}
+
+function upsertToolCalls(
+  existing: readonly ToolCallRecord[],
+  updates: readonly ToolCallRecord[]
+): ToolCallRecord[] {
+  if (updates.length === 0) return existing as ToolCallRecord[];
+  const pendingById = new Map<string, ToolCallRecord>();
+  for (const call of updates) {
+    pendingById.set(call.callId, call);
+  }
+  const next = existing.map((call) => {
+    const replacement = pendingById.get(call.callId);
+    if (replacement) {
+      pendingById.delete(call.callId);
+      return replacement;
+    }
+    return call;
+  });
+  for (const added of pendingById.values()) {
+    next.push(added);
+  }
+  return next;
+}
+
+function mergeTurnMetadataFields(
+  turn: TurnRecord,
+  patch: {
+    modelId?: string | null;
+    reasoningEffort?: string | null;
+    inferenceSpeed?: string | null;
+  }
+): TurnRecord {
+  const modelId = patch.modelId?.trim() || turn.modelId;
+  const reasoningEffort = patch.reasoningEffort?.trim() || turn.reasoningEffort;
+  const inferenceSpeed = patch.inferenceSpeed?.trim() || turn.inferenceSpeed || null;
+  if (
+    modelId === turn.modelId &&
+    reasoningEffort === turn.reasoningEffort &&
+    inferenceSpeed === (turn.inferenceSpeed ?? null)
+  ) {
+    return turn;
+  }
+  return {
+    ...turn,
+    modelId,
+    reasoningEffort,
+    inferenceSpeed,
+  };
+}
+
+function mergeToolCallPair(a: ToolCallRecord, b: ToolCallRecord): ToolCallRecord {
+  const aTerminal = a.status !== "running";
+  const bTerminal = b.status !== "running";
+  if (bTerminal && !aTerminal) return b;
+  if (aTerminal && !bTerminal) return a;
+  return b.outputPreview.length >= a.outputPreview.length ? b : a;
+}
+
+/**
+ * Safely reconcile a fetched `turns_page` response with live streamed turns already in memory.
+ * - Canonical terminal turns win over running turns.
+ * - A stale `running` turn from `turns_page` never clobbers a turn that already finished locally.
+ * - When both copies are still active (`running`/`pending`), preserves the richer accumulated
+ *   `assistantText`, `reasoningText`, `toolCalls`, `planItems`, and metadata.
+ */
+export function mergeFetchedTurns(
+  existing: readonly TurnRecord[] | undefined,
+  fetched: readonly TurnRecord[]
+): TurnRecord[] {
+  if (!existing || existing.length === 0) {
+    return sortTurnsChronologically(fetched.slice());
+  }
+  const existingById = new Map<string, TurnRecord>();
+  for (const turn of existing) {
+    existingById.set(turn.turnId, turn);
+  }
+
+  let maxFetchedSeq = -Infinity;
+  const merged: TurnRecord[] = fetched.map((incoming) => {
+    if (incoming.seq > maxFetchedSeq) maxFetchedSeq = incoming.seq;
+    const prev = existingById.get(incoming.turnId);
+    if (!prev) return incoming;
+    existingById.delete(incoming.turnId);
+
+    const prevActive = isTurnActive(prev);
+    const incomingActive = isTurnActive(incoming);
+
+    if (!incomingActive) {
+      return mergeTurnMetadataFields(incoming, {
+        modelId: prev.modelId,
+        reasoningEffort: prev.reasoningEffort,
+        inferenceSpeed: prev.inferenceSpeed,
+      });
+    }
+    if (!prevActive && incomingActive) {
+      // Stale page read racing behind an already-received `turn_finished`.
+      return prev;
+    }
+
+    // Both active: preserve whichever has progressed further without losing live deltas.
+    const toolMap = new Map<string, ToolCallRecord>();
+    for (const tc of prev.toolCalls) toolMap.set(tc.callId, tc);
+    for (const tc of incoming.toolCalls) {
+      const prior = toolMap.get(tc.callId);
+      toolMap.set(tc.callId, prior ? mergeToolCallPair(prior, tc) : tc);
+    }
+
+    return mergeTurnMetadataFields(
+      {
+        ...incoming,
+        assistantText:
+          prev.assistantText.length > incoming.assistantText.length
+            ? prev.assistantText
+            : incoming.assistantText,
+        reasoningText:
+          prev.reasoningText.length > incoming.reasoningText.length
+            ? prev.reasoningText
+            : incoming.reasoningText,
+        toolCalls: Array.from(toolMap.values()),
+        planItems:
+          incoming.planItems.length >= prev.planItems.length
+            ? incoming.planItems
+            : prev.planItems,
+        olliePaused: prev.olliePaused ?? incoming.olliePaused,
+      },
+      {
+        modelId: prev.modelId,
+        reasoningEffort: prev.reasoningEffort,
+        inferenceSpeed: prev.inferenceSpeed,
+      }
+    );
+  });
+
+  // Preserve any brand-new live turn that started after `turns_page` was queried on Desktop.
+  for (const leftover of existingById.values()) {
+    if (isTurnActive(leftover) && leftover.seq > maxFetchedSeq) {
+      merged.push(leftover);
+    }
+  }
+
+  return sortTurnsChronologically(merged);
+}
+
+/**
+ * Pure reducer applying a single streaming or turn-lifecycle event to `turnsByThread`.
+ * Mirrors Desktop's `src/ipc/store/events.ts` + `src/ipc/store/stream.ts` invariants:
+ * - Ordered chronologically by `seq` (and truncates re-edited turns at `>= turn.seq`).
+ * - Idempotent on repeated `turn_started` (never wipes streamed text or resurrects finished turns).
+ * - Immune to late `turn_delta` / `tool_call_updated` / `plan_updated` after terminal status.
+ * - Preserves referential equality when an event produces no state change.
+ */
+export function applyStreamEventToTurns(
+  turnsByThread: TurnsByThread,
+  event: MobileStreamEvent
+): TurnsByThread {
+  const action = normalizeStreamEvent(event);
+  if (!action) return turnsByThread;
+
+  switch (action.kind) {
+    case "turn_started": {
+      const { turn } = action;
+      const existing = turnsByThread[turn.threadId] ?? [];
+      if (existing.some((t) => t.turnId === turn.turnId)) {
+        // Repeated start is not a new execution and must never wipe text or resurrect a finished turn.
+        return turnsByThread;
+      }
+      const kept = existing.filter((t) => t.seq < turn.seq || t.turnId === turn.turnId);
+      kept.push(turn);
+      return {
+        ...turnsByThread,
+        [turn.threadId]: sortTurnsChronologically(kept),
+      };
+    }
+
+    case "turn_delta": {
+      if (!action.textDelta && !action.reasoningDelta) return turnsByThread;
+      const current = turnsByThread[action.threadId];
+      if (!current) return turnsByThread;
+      const idx = current.findIndex((t) => t.turnId === action.turnId);
+      if (idx === -1) return turnsByThread;
+      const existing = current[idx]!;
+      if (!isTurnActive(existing)) return turnsByThread;
+
+      const updated: TurnRecord = {
+        ...existing,
+        assistantText: action.textDelta
+          ? existing.assistantText + action.textDelta
+          : existing.assistantText,
+        reasoningText: action.reasoningDelta
+          ? existing.reasoningText + action.reasoningDelta
+          : existing.reasoningText,
+      };
+      const nextArr = current.slice();
+      nextArr[idx] = updated;
+      return {
+        ...turnsByThread,
+        [action.threadId]: nextArr,
+      };
+    }
+
+    case "tool_call_updated": {
+      const current = turnsByThread[action.threadId];
+      if (!current) return turnsByThread;
+      const idx = current.findIndex((t) => t.turnId === action.turnId);
+      if (idx === -1) return turnsByThread;
+      const existing = current[idx]!;
+      if (!isTurnActive(existing)) return turnsByThread;
+
+      const nextArr = current.slice();
+      nextArr[idx] = {
+        ...existing,
+        toolCalls: upsertToolCalls(existing.toolCalls, [action.toolCall]),
+      };
+      return {
+        ...turnsByThread,
+        [action.threadId]: nextArr,
+      };
+    }
+
+    case "plan_updated": {
+      const current = turnsByThread[action.threadId];
+      if (!current) return turnsByThread;
+      const idx = current.findIndex((t) => t.turnId === action.turnId);
+      if (idx === -1) return turnsByThread;
+      const existing = current[idx]!;
+      if (!isTurnActive(existing)) return turnsByThread;
+
+      const nextArr = current.slice();
+      nextArr[idx] = {
+        ...existing,
+        planItems: action.planItems,
+      };
+      return {
+        ...turnsByThread,
+        [action.threadId]: nextArr,
+      };
+    }
+
+    case "turn_metadata_updated": {
+      const current = turnsByThread[action.threadId];
+      if (!current) return turnsByThread;
+      const idx = current.findIndex((t) => t.turnId === action.turnId);
+      if (idx === -1) return turnsByThread;
+      const existing = current[idx]!;
+      const updated = mergeTurnMetadataFields(existing, {
+        modelId: action.modelId,
+        reasoningEffort: action.reasoningEffort,
+        inferenceSpeed: action.inferenceSpeed,
+      });
+      if (updated === existing) return turnsByThread;
+      const nextArr = current.slice();
+      nextArr[idx] = updated;
+      return {
+        ...turnsByThread,
+        [action.threadId]: nextArr,
+      };
+    }
+
+    case "ollie_pause_changed": {
+      const current = turnsByThread[action.threadId];
+      if (!current) return turnsByThread;
+      const idx = current.findIndex((t) => t.turnId === action.turnId);
+      if (idx === -1) return turnsByThread;
+      const existing = current[idx]!;
+      if (existing.olliePaused === action.paused) return turnsByThread;
+      const nextArr = current.slice();
+      nextArr[idx] = { ...existing, olliePaused: action.paused };
+      return {
+        ...turnsByThread,
+        [action.threadId]: nextArr,
+      };
+    }
+
+    case "turn_finished":
+    case "turn_save_failed": {
+      const { turn } = action;
+      const existing = turnsByThread[turn.threadId] ?? [];
+      const idx = existing.findIndex((t) => t.turnId === turn.turnId);
+      const prevTurn = idx >= 0 ? existing[idx]! : null;
+      const mergedTurn = prevTurn
+        ? mergeTurnMetadataFields(turn, {
+            modelId: prevTurn.modelId,
+            reasoningEffort: prevTurn.reasoningEffort,
+            inferenceSpeed: prevTurn.inferenceSpeed,
+          })
+        : turn;
+
+      const nextArr = existing.slice();
+      if (idx >= 0) nextArr[idx] = mergedTurn;
+      else nextArr.push(mergedTurn);
+
+      return {
+        ...turnsByThread,
+        [turn.threadId]: sortTurnsChronologically(nextArr),
+      };
+    }
+
+    case "thread_deleted": {
+      if (!(action.threadId in turnsByThread)) return turnsByThread;
+      const { [action.threadId]: _removed, ...rest } = turnsByThread;
+      return rest;
+    }
+  }
+}
+
+/** Apply an ordered sequence of streaming events to `turnsByThread`. */
+export function applyStreamEventsToTurns(
+  turnsByThread: TurnsByThread,
+  events: readonly MobileStreamEvent[]
+): TurnsByThread {
+  let state = turnsByThread;
+  for (const ev of events) {
+    state = applyStreamEventToTurns(state, ev);
+  }
+  return state;
+}
+
+/**
+ * Pure coalescer that collapses a burst of `turn_delta`, `tool_call_updated`, and `plan_updated`
+ * events into one `CoalescedTurnDelta` per `turnId`, matching Desktop's frame batching semantics.
+ */
+export function batchTurnDeltas(events: readonly MobileStreamEvent[]): CoalescedTurnDelta[] {
+  const byTurn = new Map<
+    string,
+    {
+      threadId: string;
+      turnId: string;
+      textDelta: string;
+      reasoningDelta: string;
+      tools: Map<string, ToolCallRecord>;
+      planItems: PlanItem[] | null;
+    }
+  >();
+
+  const ensureEntry = (threadId: string, turnId: string) => {
+    let entry = byTurn.get(turnId);
+    if (!entry) {
+      entry = {
+        threadId,
+        turnId,
+        textDelta: "",
+        reasoningDelta: "",
+        tools: new Map(),
+        planItems: null,
+      };
+      byTurn.set(turnId, entry);
+    }
+    return entry;
+  };
+
+  for (const ev of events) {
+    const action = normalizeStreamEvent(ev);
+    if (!action) continue;
+    switch (action.kind) {
+      case "turn_delta": {
+        if (!action.textDelta && !action.reasoningDelta) break;
+        const entry = ensureEntry(action.threadId, action.turnId);
+        if (action.textDelta) entry.textDelta += action.textDelta;
+        if (action.reasoningDelta) entry.reasoningDelta += action.reasoningDelta;
+        break;
+      }
+      case "tool_call_updated": {
+        const entry = ensureEntry(action.threadId, action.turnId);
+        entry.tools.set(action.toolCall.callId, action.toolCall);
+        break;
+      }
+      case "plan_updated": {
+        const entry = ensureEntry(action.threadId, action.turnId);
+        entry.planItems = action.planItems;
+        break;
+      }
+      case "turn_finished":
+      case "turn_save_failed": {
+        byTurn.delete(action.turn.turnId);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  const out: CoalescedTurnDelta[] = [];
+  for (const entry of byTurn.values()) {
+    out.push({
+      threadId: entry.threadId,
+      turnId: entry.turnId,
+      textDelta: entry.textDelta,
+      reasoningDelta: entry.reasoningDelta,
+      toolCalls: Array.from(entry.tools.values()),
+      planItems: entry.planItems,
+    });
+  }
+  return out;
+}
+
+/**
+ * Apply a flushed batch of `CoalescedTurnDelta` records to `turnsByThread` in a single immutable
+ * state update. Ignores deltas targeting unknown or already-terminal turns (late-delta immunity).
+ */
+export function applyCoalescedDeltasToTurns(
+  turnsByThread: TurnsByThread,
+  deltas: readonly CoalescedTurnDelta[]
+): TurnsByThread {
+  if (deltas.length === 0) return turnsByThread;
+  let nextMap: TurnsByThread | null = null;
+
+  for (const delta of deltas) {
+    const source = nextMap ?? turnsByThread;
+    const current = source[delta.threadId];
+    if (!current) continue;
+    const idx = current.findIndex((t) => t.turnId === delta.turnId);
+    if (idx === -1) continue;
+    const existing = current[idx]!;
+    if (!isTurnActive(existing)) continue;
+
+    const hasText = delta.textDelta.length > 0;
+    const hasReasoning = delta.reasoningDelta.length > 0;
+    const hasTools = delta.toolCalls.length > 0;
+    const hasPlan = delta.planItems !== null;
+    if (!hasText && !hasReasoning && !hasTools && !hasPlan) continue;
+
+    const updatedTurn: TurnRecord = {
+      ...existing,
+      assistantText: hasText ? existing.assistantText + delta.textDelta : existing.assistantText,
+      reasoningText: hasReasoning
+        ? existing.reasoningText + delta.reasoningDelta
+        : existing.reasoningText,
+      toolCalls: hasTools ? upsertToolCalls(existing.toolCalls, delta.toolCalls) : existing.toolCalls,
+      planItems: hasPlan ? delta.planItems! : existing.planItems,
+    };
+
+    const nextArr = current.slice();
+    nextArr[idx] = updatedTurn;
+    if (!nextMap) nextMap = { ...turnsByThread };
+    nextMap[delta.threadId] = nextArr;
+  }
+
+  return nextMap ?? turnsByThread;
+}
+
+interface PendingTurnEntry {
+  threadId: string;
+  turnId: string;
+  textDelta: string;
+  reasoningDelta: string;
+  tools: Map<string, ToolCallRecord>;
+  planItems: PlanItem[] | null;
+}
+
+/**
+ * 60fps `requestAnimationFrame` delta coalescer matching Desktop Ollie's `src/ipc/store/stream.ts`:
+ * - Coalesces bursts of `turn_delta`, `tool_call_updated`, and `plan_updated` into one render
+ *   callback per animation frame.
+ * - Immediately discards stale deltas on `turn_finished` / `turn_save_failed` so canonical
+ *   final turns are never overwritten by late chunks.
+ * - Guards against WebKit background rAF suspension via configurable hidden char/tool thresholds.
+ */
+export function createStreamingDeltaBuffer(
+  options: StreamingDeltaBufferOptions
+): StreamingDeltaBuffer {
+  const {
+    onFlush,
+    hiddenFlushCharLimit = 65_536,
+  } = options;
+
+  const scheduleFrame: (cb: () => void) => number =
+    options.scheduleFrame ??
+    ((cb) => {
+      if (typeof globalThis.requestAnimationFrame === "function") {
+        return globalThis.requestAnimationFrame(cb);
+      }
+      return Number(globalThis.setTimeout(cb, 16));
+    });
+
+  const cancelFrame: (id: number) => void =
+    options.cancelFrame ??
+    ((id) => {
+      if (typeof globalThis.cancelAnimationFrame === "function") {
+        globalThis.cancelAnimationFrame(id);
+      } else {
+        globalThis.clearTimeout(id);
+      }
+    });
+
+  const isHidden: () => boolean =
+    options.isHidden ??
+    (() => typeof document !== "undefined" && Boolean(document.hidden));
+
+  const pending = new Map<string, PendingTurnEntry>();
+  let frameId: number | null = null;
+  let disposed = false;
+
+  function clearScheduledFrame() {
+    if (frameId !== null) {
+      cancelFrame(frameId);
+      frameId = null;
+    }
+  }
+
+  function flush() {
+    clearScheduledFrame();
+    if (pending.size === 0) return;
+
+    const batch: CoalescedTurnDelta[] = [];
+    for (const entry of pending.values()) {
+      batch.push({
+        threadId: entry.threadId,
+        turnId: entry.turnId,
+        textDelta: entry.textDelta,
+        reasoningDelta: entry.reasoningDelta,
+        toolCalls: Array.from(entry.tools.values()),
+        planItems: entry.planItems,
+      });
+    }
+    pending.clear();
+    onFlush(batch);
+  }
+
+  function enqueueDelta(
+    threadId: string,
+    turnId: string,
+    textDelta?: string | null,
+    reasoningDelta?: string | null,
+    toolCall?: ToolCallRecord | null,
+    planItems?: PlanItem[] | null
+  ) {
+    if (disposed) return;
+    if (!textDelta && !reasoningDelta && !toolCall && planItems == null) return;
+
+    let entry = pending.get(turnId);
+    if (!entry) {
+      entry = {
+        threadId,
+        turnId,
+        textDelta: "",
+        reasoningDelta: "",
+        tools: new Map(),
+        planItems: null,
+      };
+      pending.set(turnId, entry);
+    }
+    if (textDelta) entry.textDelta += textDelta;
+    if (reasoningDelta) entry.reasoningDelta += reasoningDelta;
+    if (toolCall) entry.tools.set(toolCall.callId, toolCall);
+    if (planItems != null) entry.planItems = planItems;
+
+    // WebKit may suspend animation frames while backgrounded; bound buffered work just like Desktop.
+    if (
+      isHidden() &&
+      (entry.textDelta.length + entry.reasoningDelta.length >= hiddenFlushCharLimit ||
+        entry.tools.size >= 128)
+    ) {
+      flush();
+      return;
+    }
+
+    if (frameId === null) {
+      frameId = scheduleFrame(() => {
+        frameId = null;
+        flush();
+      });
+    }
+  }
+
+  function discardTurn(turnId: string) {
+    pending.delete(turnId);
+    if (pending.size === 0) {
+      clearScheduledFrame();
+    }
+  }
+
+  function discardOtherTurns(threadId: string, keepTurnId: string) {
+    for (const [turnId, entry] of pending) {
+      if (entry.threadId === threadId && turnId !== keepTurnId) {
+        pending.delete(turnId);
+      }
+    }
+    if (pending.size === 0) {
+      clearScheduledFrame();
+    }
+  }
+
+  function discardThread(threadId: string) {
+    for (const [turnId, entry] of pending) {
+      if (entry.threadId === threadId) {
+        pending.delete(turnId);
+      }
+    }
+    if (pending.size === 0) {
+      clearScheduledFrame();
+    }
+  }
+
+  function enqueueEvent(event: MobileStreamEvent): boolean {
+    const action = normalizeStreamEvent(event);
+    if (!action) return false;
+
+    switch (action.kind) {
+      case "turn_delta":
+        enqueueDelta(
+          action.threadId,
+          action.turnId,
+          action.textDelta,
+          action.reasoningDelta
+        );
+        return true;
+      case "tool_call_updated":
+        enqueueDelta(action.threadId, action.turnId, null, null, action.toolCall, null);
+        return true;
+      case "plan_updated":
+        enqueueDelta(action.threadId, action.turnId, null, null, null, action.planItems);
+        return true;
+      case "turn_started":
+        discardOtherTurns(action.turn.threadId, action.turn.turnId);
+        return false;
+      case "turn_finished":
+      case "turn_save_failed":
+        discardTurn(action.turn.turnId);
+        return false;
+      case "thread_deleted":
+        discardThread(action.threadId);
+        return false;
+      default:
+        return false;
+    }
+  }
+
+  function dispose(flushPending = false) {
+    if (flushPending) {
+      flush();
+    } else {
+      clearScheduledFrame();
+      pending.clear();
+    }
+    disposed = true;
+  }
+
+  return {
+    enqueueEvent,
+    enqueueDelta,
+    flush,
+    discardTurn,
+    discardOtherTurns,
+    discardThread,
+    dispose,
+    hasPending: () => pending.size > 0,
+  };
+}

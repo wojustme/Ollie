@@ -14,6 +14,7 @@ uuid.workspace = true
 sha2.workspace = true
 hex.workspace = true
 ollie-core.workspace = true
+ollie-control-protocol.workspace = true
 ollie-storage.workspace = true
 ollie-workspace.workspace = true
 ollie-agents.workspace = true

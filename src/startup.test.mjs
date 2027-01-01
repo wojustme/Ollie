@@ -29,13 +29,31 @@ test("desktop and HUD entry graphs exclude the browser preview database and isol
   }
 
   const entries = [...chunks.values()].filter((c) => c.isEntry);
+  const desktopEntries = entries.filter((c) => hasModule(c, "/src/main.tsx"));
+  const mobileEntries = entries.filter((c) => hasModule(c, "/src/mobile/main.tsx"));
+  assert.equal(desktopEntries.length, 1, "desktop build should emit one index.html entry");
+  assert.equal(mobileEntries.length, 1, "mobile build should emit one mobile.html entry");
+
   const desktopRoot = [...chunks.values()].find((c) => hasModule(c, "/src/DesktopApp.tsx"));
   assert.ok(desktopRoot?.isDynamicEntry, "desktop shell should load via a dedicated dynamic entry");
-  const initial = collectGraph([...entries, desktopRoot]);
+  const initial = collectGraph([...desktopEntries, desktopRoot]);
   const bytes = [...initial].reduce((size, c) => size + Buffer.byteLength(c.code), 0);
   const zipped = [...initial].reduce((size, c) => size + gzipSync(c.code).length, 0);
   t.diagnostic(`Desktop startup JavaScript: ${bytes} bytes, ${zipped} bytes gzipped`);
   assert.ok(initial.size);
+  for (const chunk of initial) {
+    assert.equal(hasModule(chunk, "/src/mobile/MobileApp.tsx"), false, "desktop startup must not load MobileApp.tsx");
+  }
+
+  const mobileGraph = collectGraph(mobileEntries);
+  const mobileBytes = [...mobileGraph].reduce((size, c) => size + Buffer.byteLength(c.code), 0);
+  t.diagnostic(`Mobile startup JavaScript: ${mobileBytes} bytes`);
+  for (const chunk of mobileGraph) {
+    assert.equal(hasModule(chunk, "/src/App.tsx"), false, "mobile entry must not load desktop App.tsx");
+    assert.equal(hasModule(chunk, "/src/ipc/preview.ts"), false, "mobile entry must not load desktop preview.ts");
+    assert.equal(hasModule(chunk, "/src/ipc/commands.ts"), false, "mobile entry must not load desktop commands.ts");
+    assert.equal(hasModuleSegment(chunk, "/@xterm/"), false, "mobile entry must not load xterm");
+  }
 
   const preview = [...chunks.values()].filter((c) => hasModule(c, "/src/ipc/preview.ts"));
   assert.equal(preview.length, 1, "all browser IPC calls should share one preview module");
@@ -57,7 +75,7 @@ test("desktop and HUD entry graphs exclude the browser preview database and isol
   // HUD WebViews must stay isolated from the main desktop App shell and heavy chat dependencies.
   const hudRoot = [...chunks.values()].find((c) => hasModule(c, "/src/components/ComputerHudWindow.tsx"));
   assert.ok(hudRoot?.isDynamicEntry, "computer HUD must be a dynamic entry");
-  const hudGraph = collectGraph([...entries, hudRoot]);
+  const hudGraph = collectGraph([...desktopEntries, hudRoot]);
   const hudBytes = [...hudGraph].reduce((size, c) => size + Buffer.byteLength(c.code), 0);
   t.diagnostic(`Computer HUD JavaScript: ${hudBytes} bytes`);
   for (const chunk of hudGraph) {
@@ -69,7 +87,7 @@ test("desktop and HUD entry graphs exclude the browser preview database and isol
 
   const rippleRoot = [...chunks.values()].find((c) => hasModule(c, "/src/components/ComputerRippleWindow.tsx"));
   assert.ok(rippleRoot?.isDynamicEntry, "click ripple HUD must be a dynamic entry");
-  const rippleGraph = collectGraph([...entries, rippleRoot]);
+  const rippleGraph = collectGraph([...desktopEntries, rippleRoot]);
   const rippleBytes = [...rippleGraph].reduce((size, c) => size + Buffer.byteLength(c.code), 0);
   t.diagnostic(`Click Ripple HUD JavaScript: ${rippleBytes} bytes`);
   for (const chunk of rippleGraph) {

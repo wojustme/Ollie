@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "default",
+  "description": "Default capability for Ollie Mobile (iOS, Android, and local shell) enabling Tauri core events and webview IPC",
+  "windows": ["main"],
+  "platforms": ["iOS", "android", "macOS", "windows", "linux"],
+  "permissions": [
+    "core:default",
+    "core:event:default"
+  ]
+}

@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Bot, Boxes, Keyboard, Plug, SlidersHorizontal } from "lucide-react";
+import { Bot, Boxes, Keyboard, Plug, SlidersHorizontal, Smartphone } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { type SettingsSection, useStoreSelector } from "../../ipc/store";
 import { AgentsPane } from "../AgentsPane";
 import { enabledToolCount } from "../ToolsPane";
 import { useAgentReadiness } from "../useAgentReadiness";
 import { GeneralSettingsSection } from "./GeneralSettingsSection";
+import { RemoteControlSection } from "./RemoteControlSection";
 import { ShortcutsSection } from "./ShortcutsSection";
 import "./settings-workbench.css";
 
@@ -96,6 +97,11 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
         label: t("agentsModeMcp"),
         icon: <Plug size={15} />,
         badge: String(activeMcpCount),
+      },
+      {
+        id: "remote",
+        label: isZh ? "远程控制" : "Remote Control",
+        icon: <Smartphone size={15} />,
       },
       {
         id: "shortcuts",
@@ -221,6 +227,7 @@ export const SettingsWorkbench: React.FC<SettingsWorkbenchProps> = ({
             <AgentsPane key="embedded-mcp" embeddedMode="mcp" />
           </div>
         )}
+        {activeSection === "remote" && <RemoteControlSection />}
         {activeSection === "shortcuts" && (
           <ShortcutsSection onNavigateSection={handleSelectSection} />
         )}

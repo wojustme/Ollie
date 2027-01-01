@@ -1,0 +1,26 @@
+[package]
+name = "ollie-control"
+version.workspace = true
+edition.workspace = true
+description = "Desktop LAN remote-control server, Noise IK pairing/authentication, mDNS responder, and Remote API dispatcher for Ollie.app"
+
+[dependencies]
+ollie-core.workspace = true
+ollie-control-protocol = { path = "../ollie-control-protocol", features = ["net"] }
+ollie-storage.workspace = true
+ollie-engine.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64 = "0.23"
+
+[dev-dependencies]
+tempfile.workspace = true
+ollie-agents.workspace = true

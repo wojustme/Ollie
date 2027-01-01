@@ -1,0 +1,920 @@
+//! Engine-side primitives for LAN mobile remote control:
+//! - Monotonic cursor & bounded non-blocking `EngineEventHub`
+//! - `RequestOrigin` propagation (remote turns inherit thread mode, forbid elevation, strip `ollie_computer`)
+//! - Atomic single-use remote approvals, exact `turnId` stop/steer, raster-only remote image staging
+//! - Authoritative server-side queue control (`expectedRevision`, pause/resume, auto-dispatch)
+
+use super::*;
+use ollie_control_protocol::{
+    validate_lower_only_mode, ActiveTurnSummary, MessageDeliveryStage, MessageSendReceipt,
+    RemoteApprovalDecision, RemoteControlSettings, ThreadQueueState,
+};
+use ollie_core::{attachments::MAX_FILE_BYTES, QueueEntry};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicU64;
+use tokio::sync::broadcast;
+
+const EVENT_RING_CAPACITY: usize = 2048;
+const EVENT_BROADCAST_CAPACITY: usize = 1024;
+
+/// Distinguishes desktop-originated operations from authenticated mobile remote-device actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestOrigin {
+    Desktop,
+    Remote { device_id: String },
+}
+
+impl RequestOrigin {
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+}
+
+struct EventHubState {
+    ring: VecDeque<(u64, EngineEvent)>,
+    /// Live in-flight turn accumulator keyed by `turn_id` so mobile clients joining or
+    /// reconnecting mid-turn receive complete accumulated text/reasoning/tools/plan immediately.
+    live_turns: HashMap<String, TurnRecord>,
+    /// Highest cursor folded into `live_turns`.
+    live_cursor: u64,
+}
+
+impl EventHubState {
+    fn new() -> Self {
+        Self {
+            ring: VecDeque::with_capacity(EVENT_RING_CAPACITY),
+            live_turns: HashMap::new(),
+            live_cursor: 0,
+        }
+    }
+
+    fn apply_live_event(&mut self, seq: u64, event: &EngineEvent) {
+        match event {
+            EngineEvent::TurnStarted { turn } => {
+                self.live_turns.insert(turn.turn_id.clone(), turn.clone());
+                self.live_cursor = seq;
+            }
+            EngineEvent::TurnDelta {
+                turn_id,
+                text_delta,
+                reasoning_delta,
+                ..
+            } => {
+                if let Some(live) = self.live_turns.get_mut(turn_id) {
+                    if let Some(text) = text_delta {
+                        live.assistant_text.push_str(text);
+                    }
+                    if let Some(reasoning) = reasoning_delta {
+                        live.reasoning_text.push_str(reasoning);
+                    }
+                    self.live_cursor = seq;
+                }
+            }
+            EngineEvent::ToolCallUpdated {
+                turn_id, tool_call, ..
+            } => {
+                if let Some(live) = self.live_turns.get_mut(turn_id) {
+                    if let Some(existing) = live
+                        .tool_calls
+                        .iter_mut()
+                        .find(|tc| tc.call_id == tool_call.call_id)
+                    {
+                        *existing = tool_call.clone();
+                    } else {
+                        live.tool_calls.push(tool_call.clone());
+                    }
+                    self.live_cursor = seq;
+                }
+            }
+            EngineEvent::PlanUpdated {
+                turn_id,
+                plan_items,
+                ..
+            } => {
+                if let Some(live) = self.live_turns.get_mut(turn_id) {
+                    live.plan_items = plan_items.clone();
+                    self.live_cursor = seq;
+                }
+            }
+            EngineEvent::TurnMetadataUpdated {
+                turn_id,
+                model_id,
+                reasoning_effort,
+                inference_speed,
+                ..
+            } => {
+                if let Some(live) = self.live_turns.get_mut(turn_id) {
+                    if let Some(m) = model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        live.model_id = Some(m.to_owned());
+                    }
+                    if let Some(e) = reasoning_effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        live.reasoning_effort = Some(e.to_owned());
+                    }
+                    if let Some(s) = inference_speed
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        live.inference_speed = Some(s.to_owned());
+                    }
+                    self.live_cursor = seq;
+                }
+            }
+            EngineEvent::TurnFinished { turn } => {
+                if self.live_turns.remove(&turn.turn_id).is_some() {
+                    self.live_cursor = seq;
+                }
+            }
+            EngineEvent::TurnSaveFailed { failure } => {
+                if self.live_turns.remove(&failure.turn.turn_id).is_some() {
+                    self.live_cursor = seq;
+                }
+            }
+            EngineEvent::ThreadDeleted { thread_id } => {
+                let before = self.live_turns.len();
+                self.live_turns.retain(|_, t| t.thread_id != *thread_id);
+                if self.live_turns.len() != before {
+                    self.live_cursor = seq;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Non-blocking, bounded event fan-out hub with monotonic cursor, live running-turn
+/// accumulator, and delta ring buffer. Never blocks `OllieEngine::emit` even when
+/// mobile clients are slow or disconnected.
+pub struct EngineEventHub {
+    server_epoch: String,
+    cursor: AtomicU64,
+    state: Mutex<EventHubState>,
+    tx: broadcast::Sender<(u64, EngineEvent)>,
+}
+
+impl Default for EngineEventHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngineEventHub {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(EVENT_BROADCAST_CAPACITY);
+        Self {
+            server_epoch: new_id("epoch"),
+            cursor: AtomicU64::new(0),
+            state: Mutex::new(EventHubState::new()),
+            tx,
+        }
+    }
+
+    pub fn server_epoch(&self) -> &str {
+        &self.server_epoch
+    }
+
+    pub fn current_cursor(&self) -> u64 {
+        self.cursor.load(Ordering::SeqCst)
+    }
+
+    /// Allocate a fresh strictly monotonic cursor for control-plane events synthesized
+    /// outside `EngineEvent` (e.g. `QueueUpdated`) so clients never drop them as duplicates.
+    pub fn allocate_cursor(&self) -> u64 {
+        let _guard = self.state.lock();
+        self.cursor.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn publish(&self, event: EngineEvent) -> u64 {
+        let mut state = self.state.lock();
+        let seq = self.cursor.fetch_add(1, Ordering::SeqCst) + 1;
+        state.apply_live_event(seq, &event);
+        if state.ring.len() >= EVENT_RING_CAPACITY {
+            state.ring.pop_front();
+        }
+        state.ring.push_back((seq, event.clone()));
+        drop(state);
+        // Non-blocking fan-out: slow receivers lag and trigger `resync_required`.
+        let _ = self.tx.send((seq, event));
+        seq
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<(u64, EngineEvent)> {
+        self.tx.subscribe()
+    }
+
+    /// Overlay live in-flight streaming state onto a page of turns read from SQLite.
+    /// Returns `(overlaid_turns, Some(live_cursor))` if any running/pending turn was overlaid
+    /// so the remote control gateway can align its FIFO event stream before replying.
+    pub fn overlay_live_turns_with_cursor(
+        &self,
+        mut turns: Vec<TurnRecord>,
+    ) -> (Vec<TurnRecord>, Option<u64>) {
+        let state = self.state.lock();
+        if state.live_turns.is_empty() {
+            return (turns, None);
+        }
+        let mut overlaid = false;
+        for turn in &mut turns {
+            if matches!(turn.status, TurnStatus::Running | TurnStatus::Pending) {
+                if let Some(live) = state.live_turns.get(&turn.turn_id) {
+                    *turn = live.clone();
+                    overlaid = true;
+                }
+            }
+        }
+        let cursor = overlaid.then_some(state.live_cursor);
+        (turns, cursor)
+    }
+
+    /// Return buffered events strictly after `last_cursor`, or `None` if `last_cursor` fell out
+    /// of the ring buffer (meaning the client must perform a full `session.bootstrap` resync).
+    pub fn replay_since(&self, last_cursor: u64) -> Option<Vec<(u64, EngineEvent)>> {
+        let state = self.state.lock();
+        let current = self.cursor.load(Ordering::SeqCst);
+        if last_cursor > current {
+            return None;
+        }
+        if last_cursor == current {
+            return Some(Vec::new());
+        }
+        let earliest = state.ring.front().map(|(seq, _)| *seq).unwrap_or(current + 1);
+        if last_cursor + 1 < earliest {
+            return None;
+        }
+        Some(
+            state
+                .ring
+                .iter()
+                .filter(|(seq, _)| *seq > last_cursor)
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+/// Stable hash of an approval's visible target and detail preview to prevent stale-card races.
+pub fn approval_preview_hash(approval: &ApprovalRequest) -> String {
+    let payload = serde_json::json!({
+        "approvalId": approval.approval_id,
+        "turnId": approval.turn_id,
+        "toolName": approval.tool_name,
+        "targetSummary": approval.target_summary,
+        "detail": approval.detail,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    hex::encode(Sha256::digest(&bytes))
+}
+
+impl OllieEngine {
+    pub fn event_hub(&self) -> &Arc<EngineEventHub> {
+        &self.event_hub
+    }
+
+    pub fn store_arc(&self) -> Arc<OllieStore> {
+        Arc::clone(&self.store)
+    }
+
+    pub fn is_remote_control_enabled(&self) -> bool {
+        self.remote_control_enabled.load(Ordering::SeqCst)
+    }
+
+    /// Synchronize desktop tray residence and AC/battery keep-awake policy with remote control state.
+    pub fn sync_remote_control_power(&self, settings: &RemoteControlSettings) {
+        self.remote_control_enabled
+            .store(settings.enabled, Ordering::SeqCst);
+        let on_battery = platform::power::on_battery();
+        let (changed, active) = self.keep_awake.set_remote_control_policy(
+            settings.enabled,
+            settings.keep_awake_on_ac,
+            settings.keep_awake_on_battery_when_busy,
+            on_battery,
+        );
+        if changed {
+            self.emit(EngineEvent::KeepAwakeChanged {
+                active,
+                mode: self.keep_awake.mode(),
+            });
+        }
+        self.refresh_tray();
+    }
+
+    /// Identities of all currently connected desktop SSH sessions.
+    pub fn connected_ssh_identities(&self) -> Vec<String> {
+        self.connected_ssh_keys()
+    }
+
+    /// Summary of currently running `(thread_id, turn_id)` pairs.
+    pub fn running_turn_summaries(&self) -> Vec<ActiveTurnSummary> {
+        self.running_turns
+            .lock()
+            .iter()
+            .map(|(thread_id, turn_id)| ActiveTurnSummary {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+            })
+            .collect()
+    }
+
+    /// Update thread configuration from a remote device, enforcing the lower-only execution mode ratchet.
+    pub fn update_thread_config_from_remote(
+        &self,
+        thread_id: &str,
+        agent_id: Option<String>,
+        model_id: Option<Option<String>>,
+        reasoning_effort: Option<Option<String>>,
+        execution_mode: Option<AgentExecutionMode>,
+    ) -> OllieResult<ThreadRecord> {
+        let current = self.store.get_thread(thread_id)?;
+        let validated_mode = match execution_mode {
+            Some(requested) => {
+                validate_lower_only_mode(current.execution_mode, requested)
+                    .map_err(|err| OllieError::PermissionDenied(err.message))?;
+                Some(requested)
+            }
+            None => None,
+        };
+        self.update_thread(UpdateThreadInput {
+            thread_id: thread_id.to_owned(),
+            title: None,
+            pinned: None,
+            archived: None,
+            active_agent_id: agent_id,
+            active_model_id: model_id,
+            reasoning_effort,
+            inference_speed: None,
+            execution_mode: validated_mode,
+        })
+    }
+
+    /// Resolve an active approval from a remote device: strictly single-use (`AllowOnce` or `Deny`),
+    /// verifying exact `turn_id` and `preview_hash` when supplied.
+    pub fn resolve_approval_from_remote(
+        &self,
+        device_id: &str,
+        approval_id: &str,
+        expected_turn_id: Option<&str>,
+        preview_hash: Option<&str>,
+        decision: RemoteApprovalDecision,
+    ) -> OllieResult<ApprovalRequest> {
+        let stored = self
+            .store
+            .list_pending_approvals(None)?
+            .into_iter()
+            .find(|a| a.approval_id == approval_id)
+            .ok_or_else(|| OllieError::InvalidInput("approval is already resolved or expired".into()))?;
+
+        if let Some(expected_turn) = expected_turn_id {
+            if stored.turn_id != expected_turn {
+                return Err(OllieError::InvalidInput(
+                    "approval turn mismatch (stale card)".into(),
+                ));
+            }
+        }
+        if let Some(expected_hash) = preview_hash {
+            if approval_preview_hash(&stored) != expected_hash {
+                return Err(OllieError::InvalidInput(
+                    "approval preview mismatch (stale card)".into(),
+                ));
+            }
+        }
+        let mapped = match decision {
+            RemoteApprovalDecision::AllowOnce => ApprovalDecision::Allow,
+            RemoteApprovalDecision::Deny => ApprovalDecision::Deny,
+        };
+        let note = format!("remote:{device_id}");
+        self.resolve_approval(approval_id, mapped, Some(&note))
+    }
+
+    /// Cancel an active turn only if the currently running turn on `thread_id` matches `expected_turn_id`.
+    pub fn cancel_turn_exact(&self, thread_id: &str, expected_turn_id: &str) -> OllieResult<()> {
+        let active = self.running_turns.lock().get(thread_id).cloned();
+        match active {
+            Some(ref current) if current == expected_turn_id => self.cancel_turn(thread_id),
+            Some(current) => Err(OllieError::InvalidInput(format!(
+                "stale turn cancel: expected {expected_turn_id}, active {current}"
+            ))),
+            None => Err(OllieError::InvalidInput(
+                "no active turn running on thread".into(),
+            )),
+        }
+    }
+
+    /// Steer an active turn only if `expected_turn_id` matches the active turn.
+    pub async fn steer_turn_exact(
+        &self,
+        thread_id: &str,
+        expected_turn_id: &str,
+        note: String,
+    ) -> OllieResult<()> {
+        let active = self.running_turns.lock().get(thread_id).cloned();
+        match active {
+            Some(ref current) if current == expected_turn_id => self.steer_turn(thread_id, note).await,
+            Some(current) => Err(OllieError::InvalidInput(format!(
+                "stale turn steer: expected {expected_turn_id}, active {current}"
+            ))),
+            None => Err(OllieError::InvalidInput(
+                "no active turn running on thread".into(),
+            )),
+        }
+    }
+
+    /// Stage a raster image uploaded from a mobile device directly into `state/blobs`.
+    /// Strictly sniffs magic bytes (`png`/`jpeg`/`webp`/`gif`) and enforces `MAX_FILE_BYTES`.
+    pub fn stage_remote_image(&self, filename: &str, bytes: &[u8]) -> OllieResult<AttachmentRef> {
+        if bytes.is_empty() || bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(OllieError::InvalidInput(
+                "image attachment is empty or exceeds size limit".into(),
+            ));
+        }
+        let mime = crate::attachments::sniff_raster_image_mime(bytes).ok_or_else(|| {
+            OllieError::InvalidInput(
+                "only valid PNG, JPEG, WebP, or GIF image uploads are permitted from mobile".into(),
+            )
+        })?;
+        // Normalize extension if filename lacks a matching image extension.
+        let safe_name = if filename
+            .rsplit('.')
+            .next()
+            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+        {
+            filename.to_owned()
+        } else {
+            let ext = match mime {
+                "image/png" => "png",
+                "image/jpeg" => "jpg",
+                "image/webp" => "webp",
+                "image/gif" => "gif",
+                _ => "png",
+            };
+            format!("mobile_upload.{ext}")
+        };
+        self.store
+            .stage_attachment_bytes(&self.paths.blobs_dir(), &safe_name, bytes)
+    }
+
+    /// Authoritative queue state for a thread.
+    pub fn thread_queue_state(&self, thread_id: &str) -> OllieResult<ThreadQueueState> {
+        self.store.get_thread_queue_state(thread_id)
+    }
+
+    pub fn pause_thread_queue(
+        &self,
+        thread_id: &str,
+        expected_revision: Option<i64>,
+    ) -> OllieResult<ThreadQueueState> {
+        self.store
+            .set_thread_queue_paused(thread_id, true, expected_revision)
+    }
+
+    pub fn resume_thread_queue(
+        self: &Arc<Self>,
+        thread_id: &str,
+        expected_revision: Option<i64>,
+    ) -> OllieResult<ThreadQueueState> {
+        let state = self
+            .store
+            .set_thread_queue_paused(thread_id, false, expected_revision)?;
+        self.spawn_next_queued_if_ready(thread_id);
+        Ok(state)
+    }
+
+    pub fn remove_queued_message_checked(
+        &self,
+        thread_id: &str,
+        target_request_id: &str,
+        expected_revision: i64,
+    ) -> OllieResult<ThreadQueueState> {
+        self.store
+            .remove_queued_checked(thread_id, target_request_id, expected_revision)
+    }
+
+    /// Submit a message from a remote mobile device:
+    /// 1. Validates thread existence, SSH connectivity, `history_epoch`, lower-only `execution_mode`,
+    ///    and rejects `ollie_computer` grants.
+    /// 2. Persists immediately to the authoritative queue (`pending_messages` + `revision` bump)
+    ///    so the phone receives a durable `Persisted` receipt right away.
+    /// 3. Asynchronously dispatches on the engine if the thread is idle and queue is unpaused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_remote_message(
+        self: &Arc<Self>,
+        device_id: &str,
+        request_id: String,
+        thread_id: String,
+        prompt: String,
+        attachments: Vec<AttachmentRef>,
+        expected_history_epoch: Option<i64>,
+        expected_queue_revision: Option<i64>,
+        requested_mode: Option<AgentExecutionMode>,
+    ) -> OllieResult<MessageSendReceipt> {
+        if let Some(existing_turn_id) = self.store.queue_receipt(&thread_id, &request_id)? {
+            let q = self.store.get_thread_queue_state(&thread_id)?;
+            return Ok(MessageSendReceipt {
+                request_id,
+                thread_id,
+                stage: MessageDeliveryStage::Completed,
+                queue_revision: q.revision,
+                turn_id: Some(existing_turn_id),
+            });
+        }
+
+        if prompt.trim().is_empty() && attachments.is_empty() {
+            return Err(OllieError::InvalidInput(
+                "message prompt cannot be empty".into(),
+            ));
+        }
+
+        let thread = self.store.get_thread(&thread_id)?;
+        if let Some(expected_epoch) = expected_history_epoch {
+            if thread.history_epoch != expected_epoch {
+                return Err(OllieError::InvalidInput(format!(
+                    "stale history epoch: expected {expected_epoch}, actual {}",
+                    thread.history_epoch
+                )));
+            }
+        }
+        let project = match thread.project_id.as_deref() {
+            Some(pid) => Some(self.store.get_project(pid)?),
+            None => None,
+        };
+        if let Some(ssh) = project.as_ref().and_then(|p| p.ssh.as_ref()) {
+            if !self.ssh_status(ssh) {
+                return Err(OllieError::PermissionDenied(
+                    "SSH project is disconnected on Desktop".into(),
+                ));
+            }
+        }
+
+        let effective_mode = match requested_mode {
+            Some(req) => validate_lower_only_mode(thread.execution_mode, req)
+                .map_err(|e| OllieError::PermissionDenied(e.message))?,
+            None => thread.execution_mode,
+        }
+        .clamp_to_ceiling(project.as_ref().and_then(|p| p.max_execution_mode));
+
+        let mut input = ollie_control_protocol::build_remote_send_input(
+            thread_id.clone(),
+            prompt,
+            attachments,
+            Some(effective_mode),
+        );
+        input.agent_id = Some(thread.active_agent_id.clone());
+        input.model_id = Some(thread.active_model_id.clone());
+        input.reasoning_effort = Some(thread.reasoning_effort.clone());
+
+        let entry = QueueEntry {
+            request_id: request_id.clone(),
+            input,
+            history_epoch: thread.history_epoch,
+            project_id: thread.project_id.clone(),
+            worktree_path: thread.worktree_path.clone(),
+            worktree_branch: thread.worktree_branch.clone(),
+            repo_root_path: project.as_ref().map(|p| p.repo_root_path.clone()),
+            worktree_policy: project.as_ref().map(|p| p.worktree_policy),
+            default_branch: project.as_ref().and_then(|p| p.default_branch.clone()),
+            ssh_identity: project
+                .as_ref()
+                .and_then(|p| p.ssh.as_ref())
+                .map(|s| s.identity.clone()),
+            uncertain: false,
+        };
+
+        let queue_state = self
+            .store
+            .enqueue_checked(&thread_id, &entry, expected_queue_revision)?;
+
+        // Keep desktop streaming flush cadence responsive (30–60 FPS instead of 250ms background
+        // throttle) when a user is actively conversing from their phone.
+        self.set_window_focused(true);
+
+        let is_busy = self.running_turns.lock().contains_key(&thread_id)
+            || self.pending_turn_saves.lock().contains_key(&thread_id)
+            || queue_state.paused
+            || queue_state.editing_by.is_some();
+
+        let stage = if is_busy {
+            MessageDeliveryStage::Queued
+        } else {
+            self.spawn_remote_queued_head(&thread_id, device_id.to_owned());
+            MessageDeliveryStage::Persisted
+        };
+
+        Ok(MessageSendReceipt {
+            request_id,
+            thread_id,
+            stage,
+            queue_revision: queue_state.revision,
+            turn_id: None,
+        })
+    }
+
+    pub(crate) fn spawn_next_queued_if_ready(self: &Arc<Self>, thread_id: &str) {
+        if self.is_quitting()
+            || self.running_turns.lock().contains_key(thread_id)
+            || self.pending_turn_saves.lock().contains_key(thread_id)
+        {
+            return;
+        }
+        let Ok(state) = self.store.get_thread_queue_state(thread_id) else {
+            return;
+        };
+        if state.paused || state.editing_by.is_some() || state.entries.is_empty() {
+            return;
+        }
+        // Only auto-dispatch if the head entry originated from remote control.
+        let head_id = state.entries[0].request_id.clone();
+        if let Ok(Some(req)) = self.store.get_remote_request(&head_id) {
+            self.spawn_remote_queued_head(thread_id, req.device_id);
+        }
+    }
+
+    fn spawn_remote_queued_head(self: &Arc<Self>, thread_id: &str, device_id: String) {
+        let engine = Arc::clone(self);
+        let thread_id = thread_id.to_owned();
+        tokio::spawn(async move {
+            let Ok(state) = engine.store.get_thread_queue_state(&thread_id) else {
+                return;
+            };
+            if state.paused || state.editing_by.is_some() {
+                return;
+            }
+            let Some(head) = state.entries.into_iter().next() else {
+                return;
+            };
+            let req_id = head.request_id.clone();
+            let res = engine
+                .send_queued_message_with_origin(
+                    &thread_id,
+                    &req_id,
+                    RequestOrigin::Remote { device_id },
+                )
+                .await;
+            match res {
+                Ok(turn) => {
+                    let result_json = serde_json::json!({
+                        "turnId": turn.turn_id,
+                        "status": turn.status,
+                    })
+                    .to_string();
+                    let _ = engine.store.complete_remote_request(
+                        &req_id,
+                        "completed",
+                        Some(&result_json),
+                        None,
+                    );
+                    engine.spawn_next_queued_if_ready(&thread_id);
+                }
+                Err(err) => {
+                    let _ = engine
+                        .store
+                        .set_thread_queue_paused(&thread_id, true, None);
+                    let _ = engine.store.complete_remote_request(
+                        &req_id,
+                        "failed",
+                        None,
+                        Some(&err.to_string()),
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::keep_awake::KeepAwakeController;
+    use tempfile::TempDir;
+
+    struct NoopBridge;
+    impl HostBridge for NoopBridge {
+        fn emit_event(&self, _event: &EngineEvent) {}
+        fn notify(&self, _title: &str, _body: &str) {}
+        fn update_tray(&self, _: usize, _: usize, _: KeepAwakeMode, _: bool) {}
+    }
+
+    fn test_engine() -> (TempDir, Arc<OllieEngine>) {
+        let tmp = TempDir::new().unwrap();
+        let paths = OlliePaths::new(tmp.path().join("ollie-home"));
+        paths.ensure_dirs().unwrap();
+        let store = Arc::new(OllieStore::open_in_memory().unwrap());
+        let agents = Arc::new(AgentRuntime::new());
+        let keep_awake = Arc::new(KeepAwakeController::new_simulated(KeepAwakeMode::Auto));
+        let engine = OllieEngine::new(paths, store, agents, keep_awake, Arc::new(NoopBridge));
+        (tmp, engine)
+    }
+
+    #[test]
+    fn remote_keep_awake_policy_stays_awake_on_ac_and_only_when_busy_on_battery() {
+        let ctrl = KeepAwakeController::new_simulated(KeepAwakeMode::Auto);
+        assert!(!ctrl.is_active());
+
+        // Enable remote control on AC power -> awake even with 0 running turns
+        ctrl.set_remote_control_policy(true, true, true, false);
+        assert!(ctrl.is_active());
+
+        // Switch to battery with 0 running turns and 0 pending gates -> sleep allowed
+        ctrl.update_activity_and_power(0, 0, true);
+        assert!(!ctrl.is_active());
+
+        // Pending approval gate on battery -> keep awake!
+        ctrl.update_activity_and_power(0, 1, true);
+        assert!(ctrl.is_active());
+
+        // Gate resolved on battery -> sleep allowed again
+        ctrl.update_activity_and_power(0, 0, true);
+        assert!(!ctrl.is_active());
+
+        // KeepAwakeMode::Off overrides remote keep-awake
+        ctrl.set_mode(KeepAwakeMode::Off);
+        ctrl.update_activity_and_power(1, 1, false);
+        assert!(!ctrl.is_active());
+    }
+
+    #[test]
+    fn lower_only_ratchet_enforced_in_engine_remote_config_update() {
+        let (_tmp, engine) = test_engine();
+        let thread = engine
+            .store
+            .create_thread(CreateThreadInput {
+                project_id: None,
+                title: Some("Auto Thread".into()),
+                agent_id: Some("codex".into()),
+                model_id: Some("gpt-5".into()),
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: Some(AgentExecutionMode::Auto),
+            })
+            .unwrap();
+
+        // Lowering Auto -> Supervised succeeds
+        let lowered = engine
+            .update_thread_config_from_remote(
+                &thread.thread_id,
+                None,
+                None,
+                None,
+                Some(AgentExecutionMode::Supervised),
+            )
+            .unwrap();
+        assert_eq!(lowered.execution_mode, AgentExecutionMode::Supervised);
+
+        // Attempting to raise Supervised -> Auto from remote is denied
+        let err = engine
+            .update_thread_config_from_remote(
+                &thread.thread_id,
+                None,
+                None,
+                None,
+                Some(AgentExecutionMode::Auto),
+            )
+            .unwrap_err();
+        assert!(matches!(err, OllieError::PermissionDenied(_)));
+    }
+
+    #[test]
+    fn remote_image_staging_rejects_spoofed_non_raster_bytes_and_accepts_png() {
+        let (_tmp, engine) = test_engine();
+        assert!(engine
+            .stage_remote_image("fake.png", b"#!/bin/sh\nrm -rf /")
+            .is_err());
+
+        // Minimal valid 1x1 PNG header + bytes
+        let valid_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE,
+        ];
+        let staged = engine.stage_remote_image("photo.png", &valid_png).unwrap();
+        assert_eq!(staged.mime_type, "image/png");
+        assert!(staged.path.contains("blobs"));
+    }
+
+    #[test]
+    fn event_hub_replays_deltas_and_signals_resync_when_ring_wraps() {
+        let hub = EngineEventHub::new();
+        for i in 0..5 {
+            hub.publish(EngineEvent::PowerChanged {
+                on_battery: i % 2 == 0,
+            });
+        }
+        assert_eq!(hub.current_cursor(), 5);
+        let delta = hub.replay_since(3).unwrap();
+        assert_eq!(delta.len(), 2);
+        assert_eq!(delta[0].0, 4);
+        assert_eq!(delta[1].0, 5);
+
+        // Overflow ring buffer beyond EVENT_RING_CAPACITY
+        for _ in 0..(EVENT_RING_CAPACITY + 20) {
+            hub.publish(EngineEvent::PowerChanged { on_battery: false });
+        }
+        assert!(hub.replay_since(1).is_none());
+        assert!(hub.replay_since(hub.current_cursor() - 5).is_some());
+    }
+
+    #[test]
+    fn event_hub_overlays_live_streaming_turns_and_clears_on_finish() {
+        use ollie_core::{ToolCallKind, ToolCallStatus};
+        let hub = EngineEventHub::new();
+        let initial_turn = TurnRecord {
+            review_of_seq: None,
+            handoff_from_agent_id: None,
+            turn_id: "turn-live-1".into(),
+            thread_id: "thread-1".into(),
+            seq: 1,
+            agent_id: "codex".into(),
+            model_id: None,
+            reasoning_effort: None,
+            inference_speed: None,
+            execution_mode: AgentExecutionMode::Supervised,
+            prompt: "implement streaming".into(),
+            attachments: vec![],
+            steering_notes: vec![],
+            assistant_text: String::new(),
+            reasoning_text: String::new(),
+            tool_calls: vec![],
+            plan_items: vec![],
+            status: TurnStatus::Running,
+            error_message: None,
+            pre_snapshot_ref: None,
+            post_snapshot_ref: None,
+            footprint: None,
+            usage: None,
+            context_mode: ollie_core::ContextExecutionMode::default(),
+            started_at: now_rfc3339(),
+            completed_at: None,
+        };
+
+        hub.publish(EngineEvent::TurnStarted {
+            turn: initial_turn.clone(),
+        });
+        hub.publish(EngineEvent::TurnDelta {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-live-1".into(),
+            text_delta: Some("Hello ".into()),
+            reasoning_delta: Some("Thinking...".into()),
+        });
+        hub.publish(EngineEvent::TurnDelta {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-live-1".into(),
+            text_delta: Some("mobile!".into()),
+            reasoning_delta: None,
+        });
+        hub.publish(EngineEvent::ToolCallUpdated {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-live-1".into(),
+            tool_call: ToolCallRecord {
+                parent_call_id: None,
+                call_id: "call-1".into(),
+                name: "read_file".into(),
+                kind: ToolCallKind::Read,
+                input_summary: "service.rs".into(),
+                output_preview: String::new(),
+                status: ToolCallStatus::Running,
+                started_at: now_rfc3339(),
+                completed_at: None,
+            },
+        });
+        hub.publish(EngineEvent::ToolCallUpdated {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-live-1".into(),
+            tool_call: ToolCallRecord {
+                parent_call_id: None,
+                call_id: "call-1".into(),
+                name: "read_file".into(),
+                kind: ToolCallKind::Read,
+                input_summary: "service.rs".into(),
+                output_preview: "ok".into(),
+                status: ToolCallStatus::Completed,
+                started_at: now_rfc3339(),
+                completed_at: Some(now_rfc3339()),
+            },
+        });
+        let last_seq = hub.publish(EngineEvent::TurnMetadataUpdated {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-live-1".into(),
+            model_id: Some("gpt-5".into()),
+            reasoning_effort: Some("high".into()),
+            inference_speed: None,
+        });
+
+        let (overlaid, cursor) = hub.overlay_live_turns_with_cursor(vec![initial_turn.clone()]);
+        assert_eq!(cursor, Some(last_seq));
+        assert_eq!(overlaid[0].assistant_text, "Hello mobile!");
+        assert_eq!(overlaid[0].reasoning_text, "Thinking...");
+        assert_eq!(overlaid[0].tool_calls.len(), 1);
+        assert_eq!(overlaid[0].tool_calls[0].status, ToolCallStatus::Completed);
+        assert_eq!(overlaid[0].model_id.as_deref(), Some("gpt-5"));
+
+        // Finishing the turn clears the live overlay entry.
+        let mut finished = overlaid[0].clone();
+        finished.status = TurnStatus::Completed;
+        hub.publish(EngineEvent::TurnFinished { turn: finished });
+        let (_, cursor_after) = hub.overlay_live_turns_with_cursor(vec![initial_turn]);
+        assert_eq!(cursor_after, None);
+    }
+}

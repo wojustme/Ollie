@@ -1,0 +1,24 @@
+[package]
+name = "ollie-control-protocol"
+version.workspace = true
+edition.workspace = true
+description = "Versioned LAN/Relay remote-control wire protocol and Noise IK E2EE session framing for Ollie Desktop & Mobile"
+
+[dependencies]
+ollie-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+base64 = "0.23"
+ring = "0.17"
+x25519-dalek = { version = "3.0", features = ["static_secrets"] }
+tokio = { workspace = true, optional = true }
+ts-rs = { workspace = true, optional = true }
+
+[features]
+bindings = ["dep:ts-rs", "ollie-core/bindings"]
+net = ["dep:tokio"]

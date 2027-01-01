@@ -34,6 +34,10 @@
     ],
     "raw": false
   },
+  "cancel_remote_pairing_invite": {
+    "args": [],
+    "raw": false
+  },
   "cancel_turn": {
     "args": [
       {
@@ -116,6 +120,23 @@
     ],
     "raw": false
   },
+  "confirm_remote_pairing": {
+    "args": [
+      {
+        "name": "requestId",
+        "optional": false
+      },
+      {
+        "name": "scope",
+        "optional": true
+      },
+      {
+        "name": "capabilities",
+        "optional": true
+      }
+    ],
+    "raw": false
+  },
   "connect_current_chrome": {
     "args": [],
     "raw": false
@@ -182,6 +203,10 @@
         "optional": false
       }
     ],
+    "raw": false
+  },
+  "create_remote_pairing_invite": {
+    "args": [],
     "raw": false
   },
   "create_thread": {
@@ -380,6 +405,10 @@
         "optional": false
       }
     ],
+    "raw": false
+  },
+  "get_remote_control_status": {
+    "args": [],
     "raw": false
   },
   "get_thread_computer_scope": {
@@ -1044,6 +1073,15 @@
     ],
     "raw": false
   },
+  "reject_remote_pairing": {
+    "args": [
+      {
+        "name": "requestId",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
   "rename_prototype": {
     "args": [
       {
@@ -1163,6 +1201,15 @@
       },
       {
         "name": "turnSeq",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "revoke_remote_device": {
+    "args": [
+      {
+        "name": "deviceId",
         "optional": false
       }
     ],
@@ -1312,6 +1359,15 @@
       },
       {
         "name": "paused",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "set_remote_control_enabled": {
+    "args": [
+      {
+        "name": "enabled",
         "optional": false
       }
     ],
@@ -1515,6 +1571,36 @@
       {
         "name": "input",
         "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "update_remote_control_settings": {
+    "args": [
+      {
+        "name": "settings",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
+  "update_remote_device": {
+    "args": [
+      {
+        "name": "deviceId",
+        "optional": false
+      },
+      {
+        "name": "displayName",
+        "optional": true
+      },
+      {
+        "name": "scope",
+        "optional": true
+      },
+      {
+        "name": "capabilities",
+        "optional": true
       }
     ],
     "raw": false

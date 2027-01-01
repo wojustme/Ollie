@@ -32,7 +32,7 @@ import type {
   TurnRecord,
   TurnSaveFailure
 } from "../types";
-export type SettingsSection = "general" | "agents" | "llm" | "mcp" | "shortcuts";
+export type SettingsSection = "general" | "agents" | "llm" | "mcp" | "remote" | "shortcuts";
 
 export type WorkbenchTool = "files" | "terminal" | "checks" | "services";
 

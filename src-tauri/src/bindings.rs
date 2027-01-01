@@ -324,6 +324,12 @@ pub fn export(check: bool) -> Result<(), String> {
         crate::commands::tasks::ProjectCheck,
         crate::commands::terminal::TerminalInfo,
         crate::commands::terminal::TerminalData,
+        ollie_control_protocol::RemoteControlStatus,
+        ollie_control_protocol::RemoteControlSettings,
+        ollie_control_protocol::PairingInvite,
+        ollie_control_protocol::RemoteDeviceRecord,
+        ollie_control_protocol::DeviceScope,
+        ollie_control_protocol::DeviceCapabilities,
     );
     let (commands, metadata) = commands(root, &types)?;
     let mut source =

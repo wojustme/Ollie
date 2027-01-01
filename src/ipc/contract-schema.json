@@ -1691,6 +1691,57 @@
         }
       }
     },
+    "DeviceCapabilities": {
+      "object": {
+        "read": {
+          "shape": "boolean"
+        },
+        "send": {
+          "shape": "boolean"
+        },
+        "approveOnce": {
+          "shape": "boolean"
+        },
+        "answer": {
+          "shape": "boolean"
+        },
+        "control": {
+          "shape": "boolean"
+        },
+        "manageThreads": {
+          "shape": "boolean"
+        },
+        "workspaceActions": {
+          "shape": "boolean"
+        },
+        "uploadAttachments": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "DeviceScope": {
+      "object": {
+        "allLocalProjects": {
+          "shape": "boolean"
+        },
+        "allOnlineSshProjects": {
+          "shape": "boolean"
+        },
+        "projectIds": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "excludedProjectIds": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "allowDirectChats": {
+          "shape": "boolean"
+        }
+      }
+    },
     "DiffFileEntry": {
       "object": {
         "reviewKey": {
@@ -2760,6 +2811,19 @@
         }
       ]
     },
+    "MobilePlatform": {
+      "union": [
+        {
+          "literal": "ios"
+        },
+        {
+          "literal": "android"
+        },
+        {
+          "literal": "unknown"
+        }
+      ]
+    },
     "ModelCallStep": {
       "object": {
         "id": {
@@ -2943,12 +3007,91 @@
         }
       }
     },
+    "OllieHostRef": {
+      "object": {
+        "hostPubkeyB64": {
+          "shape": "string"
+        },
+        "fingerprint": {
+          "shape": "string"
+        },
+        "displayName": {
+          "shape": "string"
+        }
+      }
+    },
     "OllieSkillRef": {
       "object": {
         "id": {
           "shape": "string"
         },
         "name": {
+          "shape": "string"
+        }
+      }
+    },
+    "PairingInvite": {
+      "object": {
+        "protocolVersion": {
+          "shape": "number"
+        },
+        "inviteId": {
+          "shape": "string"
+        },
+        "hostPubkeyB64": {
+          "shape": "string"
+        },
+        "hostFingerprint": {
+          "shape": "string"
+        },
+        "hostName": {
+          "shape": "string"
+        },
+        "lanEndpoints": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "qrUri": {
+          "shape": "string"
+        },
+        "dynamicPin": {
+          "shape": "string"
+        },
+        "expiresAt": {
+          "shape": "string"
+        }
+      }
+    },
+    "PendingPairingRequest": {
+      "object": {
+        "requestId": {
+          "shape": "string"
+        },
+        "inviteId": {
+          "shape": "string"
+        },
+        "devicePubkeyB64": {
+          "shape": "string"
+        },
+        "deviceFingerprint": {
+          "shape": "string"
+        },
+        "displayName": {
+          "shape": "string"
+        },
+        "platform": {
+          "shape": {
+            "ref": "MobilePlatform"
+          }
+        },
+        "sasCode": {
+          "shape": "string"
+        },
+        "peerAddr": {
+          "shape": "string"
+        },
+        "createdAt": {
           "shape": "string"
         }
       }
@@ -3661,6 +3804,151 @@
         },
         "autoUpdated": {
           "shape": "boolean"
+        }
+      }
+    },
+    "RemoteControlSettings": {
+      "object": {
+        "enabled": {
+          "shape": "boolean"
+        },
+        "keepAwakeOnAc": {
+          "shape": "boolean"
+        },
+        "keepAwakeOnBatteryWhenBusy": {
+          "shape": "boolean"
+        },
+        "autoIncludeNewProjects": {
+          "shape": "boolean"
+        },
+        "listenPort": {
+          "shape": "number"
+        }
+      }
+    },
+    "RemoteControlStatus": {
+      "object": {
+        "enabled": {
+          "shape": "boolean"
+        },
+        "listening": {
+          "shape": "boolean"
+        },
+        "host": {
+          "shape": {
+            "ref": "OllieHostRef"
+          }
+        },
+        "lanEndpoints": {
+          "shape": {
+            "array": "string"
+          }
+        },
+        "mdnsActive": {
+          "shape": "boolean"
+        },
+        "settings": {
+          "shape": {
+            "ref": "RemoteControlSettings"
+          }
+        },
+        "activeInvite": {
+          "shape": {
+            "union": [
+              {
+                "ref": "PairingInvite"
+              },
+              "null"
+            ]
+          }
+        },
+        "pendingRequests": {
+          "shape": {
+            "array": {
+              "ref": "PendingPairingRequest"
+            }
+          }
+        },
+        "devices": {
+          "shape": {
+            "array": {
+              "ref": "RemoteDeviceRecord"
+            }
+          }
+        },
+        "onBattery": {
+          "shape": "boolean"
+        },
+        "keepAwakeActive": {
+          "shape": "boolean"
+        },
+        "minimizeToTrayEnforced": {
+          "shape": "boolean"
+        }
+      }
+    },
+    "RemoteDeviceRecord": {
+      "object": {
+        "deviceId": {
+          "shape": "string"
+        },
+        "devicePubkeyB64": {
+          "shape": "string"
+        },
+        "deviceFingerprint": {
+          "shape": "string"
+        },
+        "displayName": {
+          "shape": "string"
+        },
+        "platform": {
+          "shape": {
+            "ref": "MobilePlatform"
+          }
+        },
+        "scope": {
+          "shape": {
+            "ref": "DeviceScope"
+          }
+        },
+        "capabilities": {
+          "shape": {
+            "ref": "DeviceCapabilities"
+          }
+        },
+        "authVersion": {
+          "shape": "number"
+        },
+        "createdAt": {
+          "shape": "string"
+        },
+        "lastSeenAt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "revokedAt": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "online": {
+          "shape": "boolean"
+        },
+        "peerAddr": {
+          "shape": {
+            "union": [
+              "string",
+              "null"
+            ]
+          },
+          "optional": true
         }
       }
     },
@@ -5482,6 +5770,11 @@
             }
           }
         },
+        "cancel_remote_pairing_invite": {
+          "shape": {
+            "object": {}
+          }
+        },
         "cancel_turn": {
           "shape": {
             "object": {
@@ -5579,6 +5872,37 @@
             }
           }
         },
+        "confirm_remote_pairing": {
+          "shape": {
+            "object": {
+              "requestId": {
+                "shape": "string"
+              },
+              "scope": {
+                "shape": {
+                  "union": [
+                    {
+                      "ref": "DeviceScope"
+                    },
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "capabilities": {
+                "shape": {
+                  "union": [
+                    {
+                      "ref": "DeviceCapabilities"
+                    },
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
         "connect_current_chrome": {
           "shape": {
             "object": {}
@@ -5663,6 +5987,11 @@
                 "shape": "string"
               }
             }
+          }
+        },
+        "create_remote_pairing_invite": {
+          "shape": {
+            "object": {}
           }
         },
         "create_thread": {
@@ -5885,6 +6214,11 @@
                 "shape": "number"
               }
             }
+          }
+        },
+        "get_remote_control_status": {
+          "shape": {
+            "object": {}
           }
         },
         "get_thread_computer_scope": {
@@ -6761,6 +7095,15 @@
             }
           }
         },
+        "reject_remote_pairing": {
+          "shape": {
+            "object": {
+              "requestId": {
+                "shape": "string"
+              }
+            }
+          }
+        },
         "rename_prototype": {
           "shape": {
             "object": {
@@ -6882,6 +7225,15 @@
               },
               "turnSeq": {
                 "shape": "number"
+              }
+            }
+          }
+        },
+        "revoke_remote_device": {
+          "shape": {
+            "object": {
+              "deviceId": {
+                "shape": "string"
               }
             }
           }
@@ -7105,6 +7457,15 @@
                 "shape": "string"
               },
               "paused": {
+                "shape": "boolean"
+              }
+            }
+          }
+        },
+        "set_remote_control_enabled": {
+          "shape": {
+            "object": {
+              "enabled": {
                 "shape": "boolean"
               }
             }
@@ -7380,6 +7741,57 @@
             }
           }
         },
+        "update_remote_control_settings": {
+          "shape": {
+            "object": {
+              "settings": {
+                "shape": {
+                  "ref": "RemoteControlSettings"
+                }
+              }
+            }
+          }
+        },
+        "update_remote_device": {
+          "shape": {
+            "object": {
+              "deviceId": {
+                "shape": "string"
+              },
+              "displayName": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "scope": {
+                "shape": {
+                  "union": [
+                    {
+                      "ref": "DeviceScope"
+                    },
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "capabilities": {
+                "shape": {
+                  "union": [
+                    {
+                      "ref": "DeviceCapabilities"
+                    },
+                    "null"
+                  ]
+                },
+                "optional": true
+              }
+            }
+          }
+        },
         "update_settings": {
           "shape": {
             "object": {
@@ -7503,6 +7915,9 @@
             "ref": "BuiltinUsage"
           }
         },
+        "cancel_remote_pairing_invite": {
+          "shape": "void"
+        },
         "cancel_turn": {
           "shape": "void"
         },
@@ -7552,6 +7967,11 @@
         "close_terminal": {
           "shape": "void"
         },
+        "confirm_remote_pairing": {
+          "shape": {
+            "ref": "RemoteDeviceRecord"
+          }
+        },
         "connect_current_chrome": {
           "shape": {
             "ref": "CurrentChromeStatus"
@@ -7575,6 +7995,11 @@
         "create_pull_request": {
           "shape": {
             "ref": "PullRequestResult"
+          }
+        },
+        "create_remote_pairing_invite": {
+          "shape": {
+            "ref": "PairingInvite"
           }
         },
         "create_thread": {
@@ -7655,6 +8080,11 @@
         "get_prototype": {
           "shape": {
             "ref": "PrototypeRevision"
+          }
+        },
+        "get_remote_control_status": {
+          "shape": {
+            "ref": "RemoteControlStatus"
           }
         },
         "get_thread_computer_scope": {
@@ -7914,6 +8344,9 @@
             "ref": "RefreshAgentModelsResponse"
           }
         },
+        "reject_remote_pairing": {
+          "shape": "void"
+        },
         "rename_prototype": {
           "shape": {
             "ref": "PrototypeSummary"
@@ -7946,6 +8379,11 @@
         "review_turn": {
           "shape": {
             "ref": "TurnRecord"
+          }
+        },
+        "revoke_remote_device": {
+          "shape": {
+            "ref": "RemoteDeviceRecord"
           }
         },
         "run_agent_doctor": {
@@ -7997,6 +8435,11 @@
         },
         "set_ollie_paused": {
           "shape": "void"
+        },
+        "set_remote_control_enabled": {
+          "shape": {
+            "ref": "RemoteControlStatus"
+          }
         },
         "set_search_fallback": {
           "shape": {
@@ -8063,6 +8506,16 @@
         "update_project": {
           "shape": {
             "ref": "ProjectRecord"
+          }
+        },
+        "update_remote_control_settings": {
+          "shape": {
+            "ref": "RemoteControlStatus"
+          }
+        },
+        "update_remote_device": {
+          "shape": {
+            "ref": "RemoteDeviceRecord"
           }
         },
         "update_settings": {

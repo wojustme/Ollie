@@ -5,6 +5,6 @@ pub mod store;
 
 pub use schema::{apply_pragmas, run_migrations};
 pub use store::{
-    sanitize_fts_query, MoveThreadAgentOverride, OllieStore, SessionBinding, ThreadRuntimeUpdate,
-    TurnCommit,
+    sanitize_fts_query, MoveThreadAgentOverride, OllieStore, RemoteRequestReceipt,
+    RemoteRequestRegistration, SessionBinding, ThreadRuntimeUpdate, TurnCommit,
 };

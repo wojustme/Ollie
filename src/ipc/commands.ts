@@ -839,3 +839,73 @@ export async function pickFiles(policy: AttachmentPolicy = "all"): Promise<strin
   if (!selected) return [];
   return Array.isArray(selected) ? selected : [selected];
 }
+
+// LAN Mobile Remote Control
+export async function getRemoteControlStatus(): Promise<import("./types").RemoteControlStatus> {
+  if (!isTauriRuntime()) return withPreview((api) => api.getRemoteControlStatus());
+  return invoke("get_remote_control_status");
+}
+
+export async function setRemoteControlEnabled(enabled: boolean): Promise<import("./types").RemoteControlStatus> {
+  if (!isTauriRuntime()) return withPreview((api) => api.setRemoteControlEnabled(enabled));
+  return invoke("set_remote_control_enabled", { enabled });
+}
+
+export async function updateRemoteControlSettings(
+  settings: import("./types").RemoteControlSettings
+): Promise<import("./types").RemoteControlStatus> {
+  if (!isTauriRuntime()) return withPreview((api) => api.updateRemoteControlSettings(settings));
+  return invoke("update_remote_control_settings", { settings });
+}
+
+export async function createRemotePairingInvite(): Promise<import("./types").PairingInvite> {
+  if (!isTauriRuntime()) return withPreview((api) => api.createRemotePairingInvite());
+  return invoke("create_remote_pairing_invite");
+}
+
+export async function cancelRemotePairingInvite(): Promise<void> {
+  if (!isTauriRuntime()) return withPreview((api) => api.cancelRemotePairingInvite());
+  return invoke("cancel_remote_pairing_invite");
+}
+
+export async function confirmRemotePairing(
+  requestId: string,
+  scope?: import("./types").DeviceScope | null,
+  capabilities?: import("./types").DeviceCapabilities | null
+): Promise<import("./types").RemoteDeviceRecord> {
+  if (!isTauriRuntime()) return withPreview((api) => api.confirmRemotePairing(requestId, scope ?? null, capabilities ?? null));
+  return invoke("confirm_remote_pairing", {
+    requestId,
+    scope: scope ?? null,
+    capabilities: capabilities ?? null,
+  });
+}
+
+export async function rejectRemotePairing(requestId: string): Promise<void> {
+  if (!isTauriRuntime()) return withPreview((api) => api.rejectRemotePairing(requestId));
+  return invoke("reject_remote_pairing", { requestId });
+}
+
+export async function updateRemoteDevice(
+  deviceId: string,
+  displayName?: string | null,
+  scope?: import("./types").DeviceScope | null,
+  capabilities?: import("./types").DeviceCapabilities | null
+): Promise<import("./types").RemoteDeviceRecord> {
+  if (!isTauriRuntime()) {
+    return withPreview((api) =>
+      api.updateRemoteDevice(deviceId, displayName ?? null, scope ?? null, capabilities ?? null)
+    );
+  }
+  return invoke("update_remote_device", {
+    deviceId,
+    displayName: displayName ?? null,
+    scope: scope ?? null,
+    capabilities: capabilities ?? null,
+  });
+}
+
+export async function revokeRemoteDevice(deviceId: string): Promise<import("./types").RemoteDeviceRecord> {
+  if (!isTauriRuntime()) return withPreview((api) => api.revokeRemoteDevice(deviceId));
+  return invoke("revoke_remote_device", { deviceId });
+}

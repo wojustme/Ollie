@@ -25,7 +25,7 @@ pub(super) async fn validate_attachments(
         .map_err(|error| OllieError::Storage(error.to_string()))?
 }
 
-fn sniff_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn sniff_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Some("image/png");
     }

@@ -320,6 +320,15 @@ impl OllieEngine {
         self.session(ssh).is_ok()
     }
 
+    pub(crate) fn connected_ssh_keys(&self) -> Vec<String> {
+        self.ssh
+            .lock()
+            .iter()
+            .filter(|(_, session)| !session.revoked.is_cancelled())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub fn ssh_agents(&self, ssh: &SshBinding) -> Vec<AgentDoctorItem> {
         self.session(ssh)
             .map(|s| s.agents.lock().clone())

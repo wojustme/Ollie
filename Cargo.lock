@@ -3817,6 +3817,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "ollie-control"
+version = "1.8.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "hex",
+ "ollie-agents",
+ "ollie-control-protocol",
+ "ollie-core",
+ "ollie-engine",
+ "ollie-storage",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "ollie-control-protocol"
+version = "1.8.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "hex",
+ "ollie-core",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.24",
+ "tokio",
+ "ts-rs",
+ "uuid",
+ "x25519-dalek",
+]
+
+[[package]]
 name = "ollie-core"
 version = "1.8.0"
 dependencies = [
@@ -3839,6 +3881,8 @@ dependencies = [
  "libc",
  "objc2-app-kit",
  "ollie-agents",
+ "ollie-control",
+ "ollie-control-protocol",
  "ollie-core",
  "ollie-engine",
  "ollie-mcp",
@@ -3887,6 +3931,7 @@ dependencies = [
  "ollie-agents",
  "ollie-browser",
  "ollie-computer",
+ "ollie-control-protocol",
  "ollie-core",
  "ollie-mcp",
  "ollie-remote",
@@ -3931,6 +3976,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ollie-mobile"
+version = "1.8.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "ollie-control-protocol",
+ "ollie-core",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ollie-remote"
 version = "1.8.0"
 dependencies = [
@@ -3952,6 +4014,7 @@ dependencies = [
 name = "ollie-storage"
 version = "1.8.0"
 dependencies = [
+ "ollie-control-protocol",
  "ollie-core",
  "parking_lot",
  "rusqlite",

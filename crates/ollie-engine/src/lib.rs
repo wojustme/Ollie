@@ -20,6 +20,8 @@ mod permissions;
 pub mod platform;
 mod prototype_mcp;
 mod remote;
+mod remote_control;
+pub use remote_control::{approval_preview_hash, EngineEventHub, RequestOrigin};
 mod scheduler;
 pub use scheduler::ScheduledTask;
 mod session_manager;
@@ -145,6 +147,8 @@ pub struct OllieEngine {
     live_trajectory_senders: Mutex<HashMap<String, mpsc::Sender<AgentRuntimeEvent>>>,
     pending_approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
     pending_questions: Mutex<HashMap<String, PendingQuestionEntry>>,
+    event_hub: Arc<EngineEventHub>,
+    remote_control_enabled: AtomicBool,
     quitting: AtomicBool,
 }
 
@@ -193,6 +197,8 @@ impl OllieEngine {
             live_trajectory_senders: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
+            event_hub: Arc::new(EngineEventHub::new()),
+            remote_control_enabled: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
         });
         engine.chrome_ext.attach_engine(Arc::downgrade(&engine));
@@ -247,6 +253,8 @@ impl OllieEngine {
             live_trajectory_senders: Mutex::new(HashMap::new()),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
+            event_hub: Arc::new(EngineEventHub::new()),
+            remote_control_enabled: AtomicBool::new(false),
             quitting: AtomicBool::new(false),
         });
         engine.chrome_ext.attach_engine(Arc::downgrade(&engine));
@@ -261,6 +269,7 @@ impl OllieEngine {
     }
 
     pub fn emit(&self, event: EngineEvent) {
+        self.event_hub.publish(event.clone());
         self.bridge.emit_event(&event);
     }
 
@@ -281,6 +290,9 @@ impl OllieEngine {
     }
 
     pub fn should_minimize_to_tray(&self) -> bool {
+        if self.remote_control_enabled.load(Ordering::SeqCst) {
+            return true;
+        }
         self.store
             .get_settings()
             .map(|s| s.minimize_to_tray)
@@ -289,7 +301,12 @@ impl OllieEngine {
 
     fn refresh_keep_awake_and_tray(&self) {
         let running = self.running_turns.lock().len();
-        let (changed, active) = self.keep_awake.set_running_turns(running);
+        let pending_gates =
+            self.pending_approvals.lock().len() + self.pending_questions.lock().len();
+        let on_battery = platform::power::on_battery();
+        let (changed, active) =
+            self.keep_awake
+                .update_activity_and_power(running, pending_gates, on_battery);
         if changed {
             self.emit(EngineEvent::KeepAwakeChanged {
                 active,

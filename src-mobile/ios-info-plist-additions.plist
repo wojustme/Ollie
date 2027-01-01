@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Merge into src-mobile/gen/apple/ollie-mobile_iOS/Info.plist after `tauri ios init` -->
+<dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Ollie Mobile uses your local Wi-Fi network to discover and establish an end-to-end encrypted LAN connection with Ollie.app on your computer.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_ollie._tcp</string>
+  </array>
+  <key>NSCameraUsageDescription</key>
+  <string>Scan pairing QR codes from Ollie.app and capture photos to attach to coding threads.</string>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>Select screenshots or photos from your library to attach to coding threads.</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>CFBundleURLName</key>
+      <string>dev.ollie.mobile</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>ollie</string>
+      </array>
+    </dict>
+  </array>
+</dict>

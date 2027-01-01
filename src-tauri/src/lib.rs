@@ -134,6 +134,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             bridge.sync_theme(&initial_settings.theme);
             let window_state = platform::window_state::WindowStateStore::new(&paths.state_dir());
+            let host_id_path = paths.state_dir().join("remote_host_identity.json");
             let engine = OllieEngine::new(
                 paths,
                 store,
@@ -141,6 +142,24 @@ pub fn run() {
                 keep_awake,
                 bridge.clone() as Arc<dyn HostBridge>,
             );
+
+            let id_store = ollie_control::FileHostIdentityStore::new(host_id_path);
+            let remote_control =
+                ollie_control::RemoteControlService::new(Arc::clone(&engine), &id_store, None)
+                    .expect("failed to initialize LAN remote control service");
+            let remote_on_boot = engine
+                .store_arc()
+                .get_remote_control_settings()
+                .unwrap_or_default()
+                .enabled;
+            if remote_on_boot {
+                let svc_boot = Arc::clone(&remote_control);
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = svc_boot.start_from_settings().await {
+                        warn!(error = %err, "failed to auto-start LAN remote control service");
+                    }
+                });
+            }
 
             engine.recover_interrupted_state()?;
             let engine_for_ext = Arc::clone(&engine);
@@ -176,6 +195,7 @@ pub fn run() {
             app.manage(commands::terminal::TerminalState::default());
             app.manage(commands::tasks::TaskRunner::default());
             app.manage(bridge);
+            app.manage(remote_control);
             app.manage(engine.clone());
             engine.start_computer_use();
             info!(
@@ -386,6 +406,16 @@ pub fn run() {
             commands::native::open_in_ide,
             commands::native::reveal_in_file_manager,
             commands::native::open_external_url,
+            // LAN Mobile Remote Control
+            commands::remote_control::get_remote_control_status,
+            commands::remote_control::set_remote_control_enabled,
+            commands::remote_control::update_remote_control_settings,
+            commands::remote_control::create_remote_pairing_invite,
+            commands::remote_control::cancel_remote_pairing_invite,
+            commands::remote_control::confirm_remote_pairing,
+            commands::remote_control::reject_remote_pairing,
+            commands::remote_control::update_remote_device,
+            commands::remote_control::revoke_remote_device,
         ])
         .build(context)
         .expect("error while building Ollie desktop application");
@@ -432,6 +462,11 @@ pub fn run() {
             }
         }
         if let RunEvent::Exit = event {
+            if let Some(remote) =
+                app_handle.try_state::<Arc<ollie_control::RemoteControlService>>()
+            {
+                let _ = remote.stop();
+            }
             if let Some(terminals) = app_handle.try_state::<commands::terminal::TerminalState>() {
                 terminals.shutdown();
             }

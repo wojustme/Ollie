@@ -1,6 +1,7 @@
 # Build artifacts
 /target
 /src-tauri/target
+/src-mobile/target
 /dist
 /node_modules
 
@@ -17,6 +18,7 @@ Thumbs.db
 
 # Tauri generated schemas
 /src-tauri/gen
+/src-mobile/gen
 
 # Pinned Cua Driver staging (scripts/cua-driver.mjs)
 /src-tauri/binaries/

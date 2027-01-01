@@ -11,6 +11,7 @@ pub mod llm;
 pub mod native;
 pub mod projects;
 pub mod prototypes;
+pub mod remote_control;
 pub mod tasks;
 pub mod terminal;
 pub mod threads;
