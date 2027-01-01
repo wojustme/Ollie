@@ -17,6 +17,9 @@ import type {
 import type {
   MessageSendReceipt,
   MobileConnectionState,
+  RemoteAgentModelsResult,
+  RemoteAgentsCatalog,
+  RemoteApprovalDecision,
   RemoteBootstrapSnapshot,
   SequencedControlEvent,
   ThreadQueueState,
@@ -215,6 +218,10 @@ export async function disconnectHost(): Promise<void> {
   return invokeMobile("mobile_disconnect");
 }
 
+export async function forgetPinnedHost(): Promise<void> {
+  return invokeMobile("mobile_forget_pinned_host");
+}
+
 export async function mobileRpc<T>(
   method: string,
   params?: Record<string, unknown>,
@@ -254,26 +261,52 @@ export function subscribeMobileEvents(
 // High-level typed RPC wrappers matching `ollie-control-protocol`
 export const remoteApi = {
   bootstrap: () => mobileRpc<RemoteBootstrapSnapshot>("session_bootstrap"),
+  agentsCatalog: () => mobileRpc<RemoteAgentsCatalog>("agents_catalog"),
+  refreshAgentModels: (agentId: string, force = false) =>
+    mobileRpc<RemoteAgentModelsResult>("agents_refresh_models", {
+      agent_id: agentId,
+      force,
+    }),
+  threadsList: (projectId: string | null = null, includeArchived = false) =>
+    mobileRpc<ThreadRecord[]>("threads_list", {
+      project_id: projectId,
+      include_archived: includeArchived,
+    }),
   turnsPage: (threadId: string, beforeSeq?: number | null, limit = 30) =>
     mobileRpc<TurnRecord[]>("turns_page", { thread_id: threadId, before_seq: beforeSeq ?? null, limit }),
-  createThread: (projectId: string | null, title?: string, agentId?: string) =>
+  createThread: (
+    projectId: string | null,
+    title?: string,
+    agentId?: string,
+    modelId?: string | null
+  ) =>
     mobileRpc<ThreadRecord>("threads_create", {
       project_id: projectId,
       title: title ?? null,
       agent_id: agentId ?? null,
-      model_id: null,
+      model_id: modelId ?? null,
     }),
   updateThreadMeta: (threadId: string, patch: { title?: string; pinned?: boolean; archived?: boolean }) =>
     mobileRpc<ThreadRecord>("threads_update_meta", { thread_id: threadId, ...patch }),
   updateThreadConfig: (
     threadId: string,
-    patch: { agentId?: string; executionMode?: AgentExecutionMode }
-  ) =>
-    mobileRpc<ThreadRecord>("threads_update_config", {
-      thread_id: threadId,
-      agent_id: patch.agentId ?? null,
-      execution_mode: patch.executionMode ?? null,
-    }),
+    patch: {
+      agentId?: string;
+      modelId?: string | null;
+      reasoningEffort?: string | null;
+      inferenceSpeed?: string | null;
+      executionMode?: AgentExecutionMode;
+    }
+  ) => {
+    const params: Record<string, unknown> = { thread_id: threadId };
+    if (patch.agentId !== undefined) params.agent_id = patch.agentId;
+    // Empty string clears stored Option<String> via `clean_opt_string` on Desktop.
+    if (patch.modelId !== undefined) params.model_id = patch.modelId ?? "";
+    if (patch.reasoningEffort !== undefined) params.reasoning_effort = patch.reasoningEffort ?? "";
+    if (patch.inferenceSpeed !== undefined) params.inference_speed = patch.inferenceSpeed ?? "";
+    if (patch.executionMode !== undefined) params.execution_mode = patch.executionMode;
+    return mobileRpc<ThreadRecord>("threads_update_config", params);
+  },
   uploadImage: (filename: string, dataB64: string) =>
     mobileRpc<AttachmentRef>("attachments_upload_image", { filename, data_b64: dataB64 }),
   sendMessage: (
@@ -282,7 +315,8 @@ export const remoteApi = {
     prompt: string,
     attachments: AttachmentRef[],
     expectedHistoryEpoch?: number,
-    expectedQueueRevision?: number
+    expectedQueueRevision?: number,
+    executionMode?: AgentExecutionMode
   ) =>
     mobileRpc<MessageSendReceipt>(
       "messages_send",
@@ -292,6 +326,7 @@ export const remoteApi = {
         attachments,
         expected_history_epoch: expectedHistoryEpoch ?? null,
         expected_queue_revision: expectedQueueRevision ?? null,
+        execution_mode: executionMode ?? null,
       },
       requestId
     ),
@@ -311,7 +346,11 @@ export const remoteApi = {
       target_request_id: targetRequestId,
       expected_revision: expectedRevision,
     }),
-  resolveApproval: (approvalId: string, decision: "allow_once" | "deny", expectedTurnId?: string) =>
+  resolveApproval: (
+    approvalId: string,
+    decision: RemoteApprovalDecision,
+    expectedTurnId?: string
+  ) =>
     mobileRpc<ApprovalRequest>("approvals_resolve", {
       approval_id: approvalId,
       expected_turn_id: expectedTurnId ?? null,
@@ -323,6 +362,12 @@ export const remoteApi = {
     mobileRpc<{ stopping: boolean }>("turns_cancel", {
       thread_id: threadId,
       expected_turn_id: expectedTurnId,
+    }),
+  steerTurn: (threadId: string, expectedTurnId: string, note: string) =>
+    mobileRpc<{ steered: boolean }>("turns_steer", {
+      thread_id: threadId,
+      expected_turn_id: expectedTurnId,
+      note,
     }),
   workspaceDiff: (threadId: string) =>
     mobileRpc<{ threadId: string; diff: WorktreeDiffResponse }>("workspace_diff", {

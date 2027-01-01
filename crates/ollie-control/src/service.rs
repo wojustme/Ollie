@@ -15,10 +15,10 @@ use ollie_control_protocol::{
     build_pairing_qr_uri, pubkey_fingerprint, pubkey_short_tag, random_pin_6, random_secret_b64,
     ControlEventPayload, ControlRequest, ControlResponse, DeviceCapabilities, DeviceScope,
     HandshakeClientPayload, HandshakeServerPayload, NoiseResponder, OllieHostRef,
-    PairingInvite, PendingPairingRequest, RemoteBootstrapSnapshot, RemoteControlSettings,
-    RemoteControlStatus, RemoteDeviceRecord, RemoteDiffResult, RemoteError, RemoteErrorCode,
-    RemoteLandResult, RemoteRequestPayload, SequencedControlEvent, StaticKeypair, WireFrame,
-    PROTOCOL_VERSION,
+    PairingInvite, PendingPairingRequest, RemoteAgentModelsResult, RemoteAgentsCatalog,
+    RemoteBootstrapSnapshot, RemoteControlSettings, RemoteControlStatus, RemoteDeviceRecord,
+    RemoteDiffResult, RemoteError, RemoteErrorCode, RemoteLandResult, RemoteRequestPayload,
+    SequencedControlEvent, StaticKeypair, WireFrame, PROTOCOL_VERSION,
 };
 use ollie_core::{
     new_id, now_rfc3339, CreateThreadInput, EngineEvent, OllieError, OllieResult, ProjectRecord,
@@ -28,7 +28,7 @@ use ollie_engine::{OllieEngine, RecoveryStamp, RecoveryTarget};
 use ollie_storage::RemoteRequestRegistration;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1689,8 +1689,9 @@ impl RemoteControlService {
                     .collect();
                 let thread_ids: Vec<String> =
                     threads.iter().map(|t| t.thread_id.clone()).collect();
-                let pending_approvals = store
-                    .list_pending_approvals(None)
+                let pending_approvals = self
+                    .engine
+                    .list_pending_approvals_with_previews()
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|a| thread_ids.contains(&a.thread_id))
@@ -1710,6 +1711,24 @@ impl RemoteControlService {
                     .into_iter()
                     .filter(|rt| thread_ids.contains(&rt.thread_id))
                     .collect();
+                let custom_agents = store.list_custom_agents().unwrap_or_default();
+                let agent_overrides: BTreeMap<_, _> = store
+                    .get_settings()
+                    .ok()
+                    .map(|s| s.agent_overrides.into_iter().collect())
+                    .unwrap_or_default();
+                let llm_config = self.engine.get_llm_config().unwrap_or_default();
+                let mut ssh_agents = BTreeMap::new();
+                for project in &projects {
+                    if let Some(ref ssh) = project.ssh {
+                        if self.engine.ssh_status(ssh)
+                            && !ssh_agents.contains_key(&ssh.identity)
+                        {
+                            ssh_agents
+                                .insert(ssh.identity.clone(), self.engine.ssh_agents(ssh));
+                        }
+                    }
+                }
 
                 let snap = RemoteBootstrapSnapshot {
                     server_epoch: self.engine.event_hub().server_epoch().to_owned(),
@@ -1726,6 +1745,10 @@ impl RemoteControlService {
                     running_turns,
                     desktop_on_battery: ollie_engine::platform::power::on_battery(),
                     desktop_keep_awake_active: self.engine.keep_awake_active(),
+                    custom_agents,
+                    agent_overrides,
+                    llm_config,
+                    ssh_agents,
                 };
                 ControlResponse::ok(req_id, snap)
             }
@@ -1957,6 +1980,7 @@ impl RemoteControlService {
                 agent_id,
                 model_id,
                 reasoning_effort,
+                inference_speed,
                 execution_mode,
             } => {
                 if !dev.capabilities.manage_threads {
@@ -1974,9 +1998,74 @@ impl RemoteControlService {
                     agent_id,
                     model_id,
                     reasoning_effort,
+                    inference_speed,
                     execution_mode,
+                    dev.capabilities.elevate_permissions,
                 ) {
                     Ok(th) => ControlResponse::ok(req_id, th),
+                    Err(e) => {
+                        let (c, m) = Self::map_engine_err(e);
+                        ControlResponse::err(req_id, c, m)
+                    }
+                }
+            }
+
+            RemoteRequestPayload::AgentsCatalog => {
+                if !dev.capabilities.read {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "read denied");
+                }
+                let doctor_items = self.engine.run_agent_doctor().await;
+                let projects: Vec<ProjectRecord> = store
+                    .list_projects()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| dev.scope.allows_project(p))
+                    .collect();
+                let mut ssh_agents = BTreeMap::new();
+                for project in &projects {
+                    if let Some(ref ssh) = project.ssh {
+                        if self.engine.ssh_status(ssh)
+                            && !ssh_agents.contains_key(&ssh.identity)
+                        {
+                            ssh_agents
+                                .insert(ssh.identity.clone(), self.engine.ssh_agents(ssh));
+                        }
+                    }
+                }
+                let custom_agents = store.list_custom_agents().unwrap_or_default();
+                let agent_overrides: BTreeMap<_, _> = store
+                    .get_settings()
+                    .ok()
+                    .map(|s| s.agent_overrides.into_iter().collect())
+                    .unwrap_or_default();
+                let llm_config = self.engine.get_llm_config().unwrap_or_default();
+                ControlResponse::ok(
+                    req_id,
+                    RemoteAgentsCatalog {
+                        doctor_items,
+                        ssh_agents,
+                        custom_agents,
+                        agent_overrides,
+                        llm_config,
+                    },
+                )
+            }
+
+            RemoteRequestPayload::AgentsRefreshModels { agent_id, force } => {
+                if !dev.capabilities.read {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "read denied");
+                }
+                match self.engine.refresh_agent_models(&agent_id, force).await {
+                    Ok(res) => ControlResponse::ok(
+                        req_id,
+                        RemoteAgentModelsResult {
+                            agent_id,
+                            models: res.models,
+                            supported_efforts: res.supported_efforts,
+                            supported_speeds: res.supported_speeds,
+                            live: res.live,
+                        },
+                    ),
                     Err(e) => {
                         let (c, m) = Self::map_engine_err(e);
                         ControlResponse::err(req_id, c, m)
@@ -2038,6 +2127,7 @@ impl RemoteControlService {
                     expected_history_epoch,
                     expected_queue_revision,
                     execution_mode,
+                    dev.capabilities.elevate_permissions,
                 ) {
                     Ok(receipt) => {
                         if let Ok(q) = self.engine.thread_queue_state(&thread_id) {
@@ -2176,6 +2266,7 @@ impl RemoteControlService {
                     expected_turn_id.as_deref(),
                     preview_hash.as_deref(),
                     decision,
+                    dev.capabilities.elevate_permissions,
                 ) {
                     Ok(resolved) => ControlResponse::ok(req_id, resolved),
                     Err(e) => {
@@ -2477,10 +2568,11 @@ mod tests {
         (tmp, engine, svc)
     }
 
-    async fn pair_phone(
+    async fn pair_phone_with_caps(
         svc: &Arc<RemoteControlService>,
         phone_kp: &StaticKeypair,
         scope: Option<DeviceScope>,
+        capabilities: Option<DeviceCapabilities>,
     ) -> (EncryptedWsStream<TcpStream>, String) {
         let invite = svc.create_pairing_invite().unwrap();
         let parsed = parse_pairing_qr_uri(&invite.qr_uri).unwrap();
@@ -2520,7 +2612,7 @@ mod tests {
         assert_eq!(status.pending_requests[0].sas_code, enc.noise.sas_code());
 
         let device = svc
-            .confirm_pairing_request(&req_id, scope, None)
+            .confirm_pairing_request(&req_id, scope, capabilities)
             .unwrap();
 
         match enc.recv_json::<WireFrame>().await.unwrap() {
@@ -2548,6 +2640,14 @@ mod tests {
         }
 
         (enc, device.device_id)
+    }
+
+    async fn pair_phone(
+        svc: &Arc<RemoteControlService>,
+        phone_kp: &StaticKeypair,
+        scope: Option<DeviceScope>,
+    ) -> (EncryptedWsStream<TcpStream>, String) {
+        pair_phone_with_caps(svc, phone_kp, scope, None).await
     }
 
     #[tokio::test]
@@ -2609,7 +2709,7 @@ mod tests {
         assert_eq!(snap.threads.len(), 1);
         assert_eq!(snap.threads[0].execution_mode, AgentExecutionMode::Auto);
 
-        // 2. Lower mode Auto -> Supervised succeeds
+        // 2. Lower mode Auto -> Supervised + set inferenceSpeed succeeds
         enc.send_json(&WireFrame::Request(ControlRequest::new(
             "req-lower",
             RemoteRequestPayload::ThreadsUpdateConfig {
@@ -2617,6 +2717,7 @@ mod tests {
                 agent_id: None,
                 model_id: None,
                 reasoning_effort: None,
+                inference_speed: Some(Some("fast".into())),
                 execution_mode: Some(AgentExecutionMode::Supervised),
             },
         )))
@@ -2629,21 +2730,72 @@ mod tests {
         };
         assert!(lower_resp.ok);
 
-        // 3. Raising Supervised -> Auto from phone MUST fail with ModeElevationDenied
+        // 3a. With default elevate_permissions = true, raising Supervised -> Auto succeeds
         enc.send_json(&WireFrame::Request(ControlRequest::new(
-            "req-raise",
+            "req-raise-allowed",
             RemoteRequestPayload::ThreadsUpdateConfig {
                 thread_id: thread.thread_id.clone(),
                 agent_id: None,
                 model_id: None,
                 reasoning_effort: None,
+                inference_speed: None,
                 execution_mode: Some(AgentExecutionMode::Auto),
             },
         )))
         .await
         .unwrap();
-        let raise_resp = loop {
+        let raise_allowed_resp = loop {
             if let WireFrame::Response(r) = enc.recv_json::<WireFrame>().await.unwrap() {
+                break r;
+            }
+        };
+        assert!(raise_allowed_resp.ok);
+
+        // 3b. A device paired with elevate_permissions = false cannot raise Supervised -> Auto
+        let restricted_kp = StaticKeypair::generate().unwrap();
+        let restricted_caps = DeviceCapabilities {
+            elevate_permissions: false,
+            ..DeviceCapabilities::default()
+        };
+        let (mut restricted_enc, _restricted_id) =
+            pair_phone_with_caps(&svc, &restricted_kp, None, Some(restricted_caps)).await;
+        restricted_enc
+            .send_json(&WireFrame::Request(ControlRequest::new(
+                "req-lower-restricted",
+                RemoteRequestPayload::ThreadsUpdateConfig {
+                    thread_id: thread.thread_id.clone(),
+                    agent_id: None,
+                    model_id: None,
+                    reasoning_effort: None,
+                    inference_speed: None,
+                    execution_mode: Some(AgentExecutionMode::Supervised),
+                },
+            )))
+            .await
+            .unwrap();
+        let r_lower = loop {
+            if let WireFrame::Response(r) = restricted_enc.recv_json::<WireFrame>().await.unwrap() {
+                break r;
+            }
+        };
+        assert!(r_lower.ok);
+
+        restricted_enc
+            .send_json(&WireFrame::Request(ControlRequest::new(
+                "req-raise-denied",
+                RemoteRequestPayload::ThreadsUpdateConfig {
+                    thread_id: thread.thread_id.clone(),
+                    agent_id: None,
+                    model_id: None,
+                    reasoning_effort: None,
+                    inference_speed: None,
+                    execution_mode: Some(AgentExecutionMode::Auto),
+                },
+            )))
+            .await
+            .unwrap();
+        let raise_resp = loop {
+            if let WireFrame::Response(r) = restricted_enc.recv_json::<WireFrame>().await.unwrap() {
                 break r;
             }
         };

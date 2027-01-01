@@ -320,22 +320,81 @@ impl OllieEngine {
             .collect()
     }
 
-    /// Update thread configuration from a remote device, enforcing the lower-only execution mode ratchet.
+    /// List pending approvals with live in-memory preview payloads (e.g. inline diffs) overlaid.
+    pub fn list_pending_approvals_with_previews(&self) -> OllieResult<Vec<ApprovalRequest>> {
+        let mut pending_approvals = self.store.list_pending_approvals(None)?;
+        let live = self.pending_approvals.lock();
+        for approval in &mut pending_approvals {
+            if let Some(preview) = live
+                .get(&approval.approval_id)
+                .and_then(|p| p.preview.as_ref())
+            {
+                approval.detail.clone_from(preview);
+            }
+        }
+        Ok(pending_approvals)
+    }
+
+    fn validate_remote_mode(
+        project: Option<&ProjectRecord>,
+        agent_id: &str,
+        current: AgentExecutionMode,
+        requested: AgentExecutionMode,
+        allow_elevation: bool,
+    ) -> OllieResult<AgentExecutionMode> {
+        if !allow_elevation {
+            validate_lower_only_mode(current, requested)
+                .map_err(|err| OllieError::PermissionDenied(err.message))?;
+        }
+        if project.and_then(|p| p.ssh.as_ref()).is_some()
+            && agent_id != ollie_core::OLLIE_AGENT_ID
+            && !matches!(
+                requested,
+                AgentExecutionMode::Plan | AgentExecutionMode::Supervised
+            )
+        {
+            return Err(OllieError::PermissionDenied(
+                "Remote SSH CLI threads cannot elevate execution mode above supervised".into(),
+            ));
+        }
+        if let Some(max_mode) = project.and_then(|p| p.max_execution_mode) {
+            if requested > max_mode {
+                return Err(OllieError::PermissionDenied(format!(
+                    "Cannot elevate execution mode to {:?} above project ceiling {:?}",
+                    requested, max_mode
+                )));
+            }
+        }
+        Ok(requested)
+    }
+
+    /// Update thread configuration from a remote device, enforcing either desktop-parity
+    /// project/SSH rules (`allow_elevation == true`) or the lower-only ratchet (`false`).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_thread_config_from_remote(
         &self,
         thread_id: &str,
         agent_id: Option<String>,
         model_id: Option<Option<String>>,
         reasoning_effort: Option<Option<String>>,
+        inference_speed: Option<Option<String>>,
         execution_mode: Option<AgentExecutionMode>,
+        allow_elevation: bool,
     ) -> OllieResult<ThreadRecord> {
         let current = self.store.get_thread(thread_id)?;
+        let project = match current.project_id.as_deref() {
+            Some(pid) => Some(self.store.get_project(pid)?),
+            None => None,
+        };
+        let target_agent = agent_id.as_deref().unwrap_or(&current.active_agent_id);
         let validated_mode = match execution_mode {
-            Some(requested) => {
-                validate_lower_only_mode(current.execution_mode, requested)
-                    .map_err(|err| OllieError::PermissionDenied(err.message))?;
-                Some(requested)
-            }
+            Some(requested) => Some(Self::validate_remote_mode(
+                project.as_ref(),
+                target_agent,
+                current.execution_mode,
+                requested,
+                allow_elevation,
+            )?),
             None => None,
         };
         self.update_thread(UpdateThreadInput {
@@ -346,13 +405,13 @@ impl OllieEngine {
             active_agent_id: agent_id,
             active_model_id: model_id,
             reasoning_effort,
-            inference_speed: None,
+            inference_speed,
             execution_mode: validated_mode,
         })
     }
 
-    /// Resolve an active approval from a remote device: strictly single-use (`AllowOnce` or `Deny`),
-    /// verifying exact `turn_id` and `preview_hash` when supplied.
+    /// Resolve an active approval from a remote device, verifying exact `turn_id` and
+    /// `preview_hash` when supplied. Multi-scope decisions require `allow_elevation`.
     pub fn resolve_approval_from_remote(
         &self,
         device_id: &str,
@@ -360,7 +419,14 @@ impl OllieEngine {
         expected_turn_id: Option<&str>,
         preview_hash: Option<&str>,
         decision: RemoteApprovalDecision,
+        allow_elevation: bool,
     ) -> OllieResult<ApprovalRequest> {
+        if !allow_elevation && decision.requires_elevation() {
+            return Err(OllieError::PermissionDenied(
+                "Remote device is restricted to single-use approvals; enable permission elevation on Desktop".into(),
+            ));
+        }
+
         let stored = self
             .store
             .list_pending_approvals(None)?
@@ -384,6 +450,9 @@ impl OllieEngine {
         }
         let mapped = match decision {
             RemoteApprovalDecision::AllowOnce => ApprovalDecision::Allow,
+            RemoteApprovalDecision::AllowTurn => ApprovalDecision::AllowTurn,
+            RemoteApprovalDecision::AllowSession => ApprovalDecision::AllowSession,
+            RemoteApprovalDecision::AllowAlways => ApprovalDecision::AllowAlways,
             RemoteApprovalDecision::Deny => ApprovalDecision::Deny,
         };
         let note = format!("remote:{device_id}");
@@ -510,6 +579,7 @@ impl OllieEngine {
         expected_history_epoch: Option<i64>,
         expected_queue_revision: Option<i64>,
         requested_mode: Option<AgentExecutionMode>,
+        allow_elevation: bool,
     ) -> OllieResult<MessageSendReceipt> {
         if let Some(existing_turn_id) = self.store.queue_receipt(&thread_id, &request_id)? {
             let q = self.store.get_thread_queue_state(&thread_id)?;
@@ -550,8 +620,13 @@ impl OllieEngine {
         }
 
         let effective_mode = match requested_mode {
-            Some(req) => validate_lower_only_mode(thread.execution_mode, req)
-                .map_err(|e| OllieError::PermissionDenied(e.message))?,
+            Some(req) => Self::validate_remote_mode(
+                project.as_ref(),
+                &thread.active_agent_id,
+                thread.execution_mode,
+                req,
+                allow_elevation,
+            )?,
             None => thread.execution_mode,
         }
         .clamp_to_ceiling(project.as_ref().and_then(|p| p.max_execution_mode));
@@ -565,6 +640,7 @@ impl OllieEngine {
         input.agent_id = Some(thread.active_agent_id.clone());
         input.model_id = Some(thread.active_model_id.clone());
         input.reasoning_effort = Some(thread.reasoning_effort.clone());
+        input.inference_speed = Some(thread.inference_speed.clone());
 
         let entry = QueueEntry {
             request_id: request_id.clone(),
@@ -736,44 +812,99 @@ mod tests {
     }
 
     #[test]
-    fn lower_only_ratchet_enforced_in_engine_remote_config_update() {
-        let (_tmp, engine) = test_engine();
+    fn remote_config_update_enforces_elevation_flag_project_ceiling_and_speed() {
+        let (tmp, engine) = test_engine();
+        let repo_dir = tmp.path().join("repo-ceiling");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let project = engine
+            .store
+            .create_project(
+                CreateProjectInput {
+                    ssh: None,
+                    name: "Capped".into(),
+                    repo_root_path: repo_dir.to_string_lossy().into_owned(),
+                    default_agent_id: Some("codex".into()),
+                    default_model_id: Some("gpt-5".into()),
+                    default_reasoning_effort: None,
+                    default_inference_speed: None,
+                    default_execution_mode: Some(AgentExecutionMode::AcceptEdits),
+                    max_execution_mode: Some(AgentExecutionMode::AcceptEdits),
+                    worktree_policy: Some(ollie_core::WorktreePolicy::default()),
+                    system_prompt: None,
+                },
+                false,
+                None,
+            )
+            .unwrap();
         let thread = engine
             .store
             .create_thread(CreateThreadInput {
-                project_id: None,
-                title: Some("Auto Thread".into()),
+                project_id: Some(project.project_id.clone()),
+                title: Some("Ceiling Thread".into()),
                 agent_id: Some("codex".into()),
                 model_id: Some("gpt-5".into()),
                 reasoning_effort: None,
                 inference_speed: None,
-                execution_mode: Some(AgentExecutionMode::Auto),
+                execution_mode: Some(AgentExecutionMode::AcceptEdits),
             })
             .unwrap();
 
-        // Lowering Auto -> Supervised succeeds
+        // Lowering AcceptEdits -> Supervised succeeds even when elevation is disabled
         let lowered = engine
             .update_thread_config_from_remote(
                 &thread.thread_id,
                 None,
                 None,
                 None,
+                Some(Some("fast".into())),
                 Some(AgentExecutionMode::Supervised),
+                false,
             )
             .unwrap();
         assert_eq!(lowered.execution_mode, AgentExecutionMode::Supervised);
+        assert_eq!(lowered.inference_speed.as_deref(), Some("fast"));
 
-        // Attempting to raise Supervised -> Auto from remote is denied
+        // Raising Supervised -> AcceptEdits is denied when allow_elevation == false
         let err = engine
             .update_thread_config_from_remote(
                 &thread.thread_id,
                 None,
                 None,
                 None,
-                Some(AgentExecutionMode::Auto),
+                None,
+                Some(AgentExecutionMode::AcceptEdits),
+                false,
             )
             .unwrap_err();
         assert!(matches!(err, OllieError::PermissionDenied(_)));
+
+        // Raising Supervised -> AcceptEdits succeeds when allow_elevation == true
+        let raised = engine
+            .update_thread_config_from_remote(
+                &thread.thread_id,
+                None,
+                None,
+                None,
+                None,
+                Some(AgentExecutionMode::AcceptEdits),
+                true,
+            )
+            .unwrap();
+        assert_eq!(raised.execution_mode, AgentExecutionMode::AcceptEdits);
+
+        // Raising above project max_execution_mode (AcceptEdits -> Auto) is STILL denied
+        let capped_err = engine
+            .update_thread_config_from_remote(
+                &thread.thread_id,
+                None,
+                None,
+                None,
+                None,
+                Some(AgentExecutionMode::Auto),
+                true,
+            )
+            .unwrap_err();
+        assert!(matches!(capped_err, OllieError::PermissionDenied(_)));
     }
 
     #[test]

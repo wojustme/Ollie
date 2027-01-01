@@ -1702,6 +1702,9 @@
         "approveOnce": {
           "shape": "boolean"
         },
+        "elevatePermissions": {
+          "shape": "boolean"
+        },
         "answer": {
           "shape": "boolean"
         },

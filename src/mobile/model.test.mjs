@@ -6,15 +6,20 @@ import {
   applyStreamEventsToTurns,
   applyStreamEventToTurns,
   batchTurnDeltas,
+  buildMobileDraftThread,
   canLowerModeTo,
+  canSelectModeOnMobile,
   canWriteToDesktop,
   createStreamingDeltaBuffer,
   doesEventMutateSnapshot,
   isEventFreshForSnapshot,
   isGenerationCurrent,
+  isMobileDraftThreadId,
   isProjectInteractive,
   mergeFetchedTurns,
+  mergeOlderTurnsPage,
   mergeReceiptStage,
+  mobileDraftKey,
 } from "./model.ts";
 
 function makeTurn(overrides = {}) {
@@ -537,4 +542,104 @@ test("batchTurnDeltas and mergeFetchedTurns preserve chronological order and liv
   assert.equal(merged.length, 2);
   assert.equal(merged[0].assistantText, "already streamed 100 chars");
   assert.equal(merged[1].turnId, "t2");
+});
+
+test("canSelectModeOnMobile enforces elevation flag, project ceiling, and SSH CLI rules", () => {
+  const uncappedLocal = { projectId: "p1", ssh: null, maxExecutionMode: null };
+  const cappedLocal = { projectId: "p2", ssh: null, maxExecutionMode: "accept_edits" };
+  const sshProject = {
+    projectId: "p3",
+    ssh: { identity: "dev@host", target: { host: "host", port: 22 } },
+    maxExecutionMode: null,
+  };
+
+  // Default allowElevation = true permits bidirectional switching up to ceiling
+  assert.equal(canSelectModeOnMobile("plan", "auto", uncappedLocal, "codex", true), true);
+  assert.equal(canSelectModeOnMobile("plan", "accept_edits", cappedLocal, "codex", true), true);
+  assert.equal(canSelectModeOnMobile("plan", "auto", cappedLocal, "codex", true), false);
+
+  // Non-ollie SSH CLI threads remain limited to plan | supervised
+  assert.equal(canSelectModeOnMobile("plan", "supervised", sshProject, "codex", true), true);
+  assert.equal(canSelectModeOnMobile("supervised", "accept_edits", sshProject, "codex", true), false);
+  // Built-in ollie agent on SSH is allowed up to project ceiling
+  assert.equal(canSelectModeOnMobile("supervised", "auto", sshProject, "ollie", true), true);
+
+  // When device elevation is disabled, lower-only ratchet applies
+  assert.equal(canSelectModeOnMobile("supervised", "plan", uncappedLocal, "codex", false), true);
+  assert.equal(canSelectModeOnMobile("supervised", "accept_edits", uncappedLocal, "codex", false), false);
+});
+
+test("applyControlEvent updates sshAgents map on ssh_status_changed", () => {
+  const snap = makeSnapshot({ sshAgents: {} });
+  const connected = applyControlEvent(snap, {
+    serverEpoch: "epoch-1",
+    cursor: 11,
+    authVersion: 1,
+    payload: {
+      type: "ssh_status_changed",
+      identity: "dev@box",
+      connected: true,
+      agents: [{ agentId: "codex", installed: true }],
+    },
+  });
+  assert.equal(connected.applied, true);
+  assert.deepEqual(connected.snapshot.connectedSshIdentities, ["dev@box"]);
+  assert.equal(connected.snapshot.sshAgents["dev@box"].length, 1);
+
+  const disconnected = applyControlEvent(connected.snapshot, {
+    serverEpoch: "epoch-1",
+    cursor: 12,
+    authVersion: 1,
+    payload: {
+      type: "ssh_status_changed",
+      identity: "dev@box",
+      connected: false,
+    },
+  });
+  assert.deepEqual(disconnected.snapshot.connectedSshIdentities, []);
+  assert.equal(disconnected.snapshot.sshAgents["dev@box"], undefined);
+});
+
+test("mobile draft thread keys and records align with desktop draft-until-first-send behavior", () => {
+  assert.equal(mobileDraftKey(null), "__draft__:direct");
+  assert.equal(mobileDraftKey("proj-42"), "__draft__:proj-42");
+  assert.equal(isMobileDraftThreadId("__draft__:direct"), true);
+  assert.equal(isMobileDraftThreadId("__draft__:proj-42"), true);
+  assert.equal(isMobileDraftThreadId("th-123"), false);
+
+  const draft = buildMobileDraftThread({
+    project: { projectId: "proj-42" },
+    agentId: "claude",
+    modelId: "claude-sonnet-4-6",
+    reasoningEffort: "high",
+    inferenceSpeed: null,
+    executionMode: "accept_edits",
+  });
+  assert.equal(draft.threadId, "__draft__:proj-42");
+  assert.equal(draft.projectId, "proj-42");
+  assert.equal(draft.activeAgentId, "claude");
+  assert.equal(draft.executionMode, "accept_edits");
+  assert.equal(draft.archived, false);
+});
+
+test("initial desktop history fetch and older-page pagination preserve all completed turns", () => {
+  const latestPage = [
+    makeTurn({ turnId: "t3", seq: 3, status: "completed", prompt: "Q3", assistantText: "A3" }),
+    makeTurn({ turnId: "t4", seq: 4, status: "completed", prompt: "Q4", assistantText: "A4" }),
+  ];
+  const initial = mergeFetchedTurns([], latestPage);
+  assert.deepEqual(
+    initial.map((t) => t.turnId),
+    ["t3", "t4"]
+  );
+
+  const olderPage = [
+    makeTurn({ turnId: "t1", seq: 1, status: "completed", prompt: "Q1", assistantText: "A1" }),
+    makeTurn({ turnId: "t2", seq: 2, status: "completed", prompt: "Q2", assistantText: "A2" }),
+  ];
+  const paginated = mergeOlderTurnsPage(initial, olderPage);
+  assert.deepEqual(
+    paginated.map((t) => t.turnId),
+    ["t1", "t2", "t3", "t4"]
+  );
 });

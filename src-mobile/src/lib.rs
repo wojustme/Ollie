@@ -99,6 +99,11 @@ fn mobile_disconnect(client: State<'_, Arc<LanControlClient>>) {
 }
 
 #[tauri::command]
+fn mobile_forget_pinned_host(client: State<'_, Arc<LanControlClient>>) {
+    client.forget_pinned_host();
+}
+
+#[tauri::command]
 async fn mobile_rpc(
     client: State<'_, Arc<LanControlClient>>,
     request_id: String,
@@ -235,6 +240,7 @@ pub fn run() {
             mobile_connect_pinned_host,
             mobile_resume_connection,
             mobile_disconnect,
+            mobile_forget_pinned_host,
             mobile_rpc,
             mobile_scan_qr_native,
             mobile_take_pending_deep_link,

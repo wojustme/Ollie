@@ -3892,7 +3892,7 @@ export const previewBackend = {
       displayName: pending?.displayName ?? "iPhone 16 Pro",
       platform: pending?.platform ?? "ios",
       scope: scope ?? { allLocalProjects: true, allOnlineSshProjects: true, projectIds: [], excludedProjectIds: [], allowDirectChats: true },
-      capabilities: capabilities ?? { read: true, send: true, approveOnce: true, answer: true, control: true, manageThreads: true, workspaceActions: true, uploadAttachments: true },
+      capabilities: capabilities ?? { read: true, send: true, approveOnce: true, elevatePermissions: true, answer: true, control: true, manageThreads: true, workspaceActions: true, uploadAttachments: true },
       authVersion: 1,
       createdAt: nowIso(),
       lastSeenAt: nowIso(),

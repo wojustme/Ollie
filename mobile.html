@@ -10,14 +10,18 @@
     <script>
       (function () {
         try {
-          var saved = localStorage.getItem("ollie:theme");
+          var saved = localStorage.getItem("ollie:mobile:theme") || localStorage.getItem("ollie:theme");
           var prefersDark =
             window.matchMedia &&
             window.matchMedia("(prefers-color-scheme: dark)").matches;
           var resolved =
-            saved === "dark" || (saved !== "light" && prefersDark)
+            saved === "dark"
               ? "dark"
-              : "light";
+              : saved === "light"
+                ? "light"
+                : prefersDark
+                  ? "dark"
+                  : "light";
           document.documentElement.dataset.theme = resolved;
         } catch (e) {}
       })();

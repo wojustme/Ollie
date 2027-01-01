@@ -40,6 +40,7 @@ const DEFAULT_CAPABILITIES: DeviceCapabilities = {
   read: true,
   send: true,
   approveOnce: true,
+  elevatePermissions: true,
   answer: true,
   control: true,
   manageThreads: true,
@@ -714,6 +715,18 @@ export const RemoteControlSection: React.FC = () => {
                           {isZh ? "允许合并 Worktree 与回滚" : "Worktree landing & recovery"}
                         </span>
                       </label>
+                      <label className={`rc-scope-chip${confirmCaps.elevatePermissions ? " checked" : ""}`}>
+                        <input
+                          type="checkbox"
+                          checked={confirmCaps.elevatePermissions}
+                          onChange={(e) =>
+                            setConfirmCaps((c) => ({ ...c, elevatePermissions: e.target.checked }))
+                          }
+                        />
+                        <span>
+                          {isZh ? "允许模式提权与持久授权" : "Mode elevation & persistent approvals"}
+                        </span>
+                      </label>
                     </div>
 
                     {projects.length > 0 && (
@@ -827,6 +840,11 @@ export const RemoteControlSection: React.FC = () => {
                                 ? "离线"
                                 : "Offline"}
                           </span>
+                          {!dev.capabilities.elevatePermissions && (
+                            <span className="rc-badge">
+                              {isZh ? "仅单次审批/禁提权" : "No elevation"}
+                            </span>
+                          )}
                         </div>
                         <div className="rc-device-meta">
                           <KeyRound size={11} />

@@ -49,6 +49,7 @@ pub struct ClientResilienceConfig {
     pub write_timeout: Duration,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
+    pub max_auto_reconnect_attempts: u32,
 }
 
 impl Default for ClientResilienceConfig {
@@ -56,10 +57,11 @@ impl Default for ClientResilienceConfig {
         Self {
             ping_interval: Duration::from_secs(10),
             pong_deadline: Duration::from_secs(5),
-            resume_probe_deadline: Duration::from_millis(1500),
+            resume_probe_deadline: Duration::from_millis(3000),
             write_timeout: Duration::from_secs(10),
             initial_backoff: Duration::from_millis(250),
             max_backoff: Duration::from_secs(5),
+            max_auto_reconnect_attempts: 2,
         }
     }
 }
@@ -393,6 +395,9 @@ impl LanControlClient {
         tokio::spawn(async move {
             let mut attempt: u32 = 0;
             loop {
+                if attempt >= client.config.max_auto_reconnect_attempts {
+                    break;
+                }
                 // Verify stop conditions before sleeping.
                 {
                     let rc = client.reconnect.lock();
@@ -462,9 +467,9 @@ impl LanControlClient {
                     }
                 };
 
-                // Run targeted mDNS discovery after 2 consecutive direct failures (and periodically
-                // thereafter) to recover automatically from DHCP IP drift or Desktop port change.
-                let allow_mdns = attempt >= 2 && attempt.is_multiple_of(2);
+                // Run targeted mDNS discovery starting on the second attempt (index 1)
+                // to recover quickly from DHCP IP drift or Desktop port change without looping.
+                let allow_mdns = attempt >= 1;
                 match client
                     .connect_pinned_internal(
                         target.host,
@@ -478,8 +483,16 @@ impl LanControlClient {
                     Ok(_) => {
                         break;
                     }
-                    Err(err) if err.code == RemoteErrorCode::Unauthorized => {
-                        // Device was revoked on Desktop: never retry.
+                    Err(err)
+                        if matches!(
+                            err.code,
+                            RemoteErrorCode::Unauthorized
+                                | RemoteErrorCode::IdentityChanged
+                                | RemoteErrorCode::Forbidden
+                                | RemoteErrorCode::InvalidInput
+                        ) =>
+                    {
+                        // Non-retryable auth/identity failure: never retry.
                         break;
                     }
                     Err(_) => {
@@ -947,14 +960,16 @@ impl LanControlClient {
             .connect_pinned_internal(host.clone(), cached_endpoints, true, false, 0)
             .await;
         if let Err(ref err) = res {
-            if err.code != RemoteErrorCode::Unauthorized && err.code != RemoteErrorCode::InvalidInput
+            if !matches!(
+                err.code,
+                RemoteErrorCode::Unauthorized
+                    | RemoteErrorCode::IdentityChanged
+                    | RemoteErrorCode::InvalidInput
+            ) && !cached_endpoints.is_empty()
             {
-                // Persist pinned target and hand off to background auto-reconnect supervisor so
-                // transient Wi-Fi / iOS wake failures heal automatically without manual retries.
-                if !cached_endpoints.is_empty() {
-                    self.save_pinned_target(host, None, cached_endpoints);
-                    self.ensure_supervisor_running();
-                }
+                // Persist pinned target so manual retry / future foreground resume knows the host,
+                // but do NOT spin an immediate background reconnect loop right after a direct+mDNS failure.
+                self.save_pinned_target(host, None, cached_endpoints);
             }
         }
         res
@@ -1608,6 +1623,35 @@ impl LanControlClient {
             if st.phase != MobileLinkPhase::Unpaired && st.phase != MobileLinkPhase::Revoked {
                 st.phase = MobileLinkPhase::Offline;
             }
+        });
+    }
+
+    /// Forget the saved pinned Desktop host on disk, stop any reconnect supervisor, and return to `Unpaired`.
+    pub fn forget_pinned_host(&self) {
+        {
+            let mut rc = self.reconnect.lock();
+            rc.user_disconnected = true;
+            rc.pinned = None;
+            rc.supervisor_epoch = rc.supervisor_epoch.wrapping_add(1);
+            rc.supervisor_running = false;
+        }
+        self.immediate_reconnect.store(false, Ordering::SeqCst);
+        self.reconnect_wake.notify_waiters();
+        self.close_active_transport();
+        (self.on_pinned_change)(None);
+        self.update_state(|st| {
+            st.phase = MobileLinkPhase::Unpaired;
+            st.link_ready = false;
+            st.control_ready = false;
+            st.host = None;
+            st.device_id = None;
+            st.active_endpoint = None;
+            st.server_epoch = None;
+            st.latency_ms = None;
+            st.reconnecting = false;
+            st.reconnect_attempt = 0;
+            st.sas_code = None;
+            st.last_error = None;
         });
     }
 
@@ -2467,5 +2511,71 @@ mod tests {
         assert!(!after_disc.reconnecting);
         assert!(!after_disc.link_ready);
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_pinned_host_stops_after_max_auto_reconnect_attempts_and_forget_clears_host() {
+        let host_kp = StaticKeypair::generate().unwrap();
+        let phone_kp = StaticKeypair::generate().unwrap();
+        // Bind and immediately drop a loopback listener so the port refuses connections fast.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let host_ref = OllieHostRef {
+            host_pubkey_b64: host_kp.public_key_b64(),
+            fingerprint: host_kp.fingerprint(),
+            display_name: "Offline Mac".into(),
+        };
+
+        let cleared = Arc::new(AtomicBool::new(false));
+        let cleared_cb = Arc::clone(&cleared);
+        let cfg = ClientResilienceConfig {
+            initial_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(50),
+            max_auto_reconnect_attempts: 1,
+            ..ClientResilienceConfig::default()
+        };
+        let client = LanControlClient::with_options(
+            phone_kp,
+            MobilePlatform::Ios,
+            "Test iPhone".into(),
+            cfg,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(move |target| {
+                if target.is_none() {
+                    cleared_cb.store(true, Ordering::SeqCst);
+                }
+            }),
+        );
+
+        client.restore_pinned_host(PinnedHostTarget {
+            host: host_ref,
+            endpoints: vec![closed_addr],
+        });
+
+        // Supervisor must stop cleanly after max_auto_reconnect_attempts instead of looping forever.
+        let stopped = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let st = client.state();
+                if !st.reconnecting && st.phase == MobileLinkPhase::Offline && st.reconnect_attempt >= 1 {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("supervisor did not stop after reaching max_auto_reconnect_attempts");
+
+        assert_eq!(stopped.phase, MobileLinkPhase::Offline);
+        assert!(!stopped.reconnecting);
+        assert_eq!(stopped.reconnect_attempt, 1);
+
+        client.forget_pinned_host();
+        assert!(cleared.load(Ordering::SeqCst));
+        let after_forget = client.state();
+        assert_eq!(after_forget.phase, MobileLinkPhase::Unpaired);
+        assert!(after_forget.host.is_none());
     }
 }

@@ -60,7 +60,12 @@ export type DeletionEntry = { threadId: string, title: string, path: string | nu
 export type DeletionState = "clean" | "dirty" | "unmerged" | "dirty_unmerged" | "unknown" | "remote" | "shared" | "chat_files" | "chat_empty";
 export type DesktopDisplayInfo = { displayId: number, name: string, x: number, y: number, width: number, height: number, scaleFactor: number, isPrimary: boolean, };
 export type DesktopWindowInfo = { windowId: number, appName: string, processName: string, pid: number, title: string, displayId: number | null, x: number, y: number, width: number, height: number, isFocused: boolean, blockedReason: string | null, };
-export type DeviceCapabilities = { read: boolean, send: boolean, approveOnce: boolean, answer: boolean, control: boolean, manageThreads: boolean, workspaceActions: boolean, uploadAttachments: boolean, };
+export type DeviceCapabilities = { read: boolean, send: boolean, approveOnce: boolean,
+/**
+ * Allow bidirectional execution mode elevation (up to project ceiling / SSH rules)
+ * and multi-scope approvals (`allow_turn`, `allow_session`, `allow_always`).
+ */
+elevatePermissions: boolean, answer: boolean, control: boolean, manageThreads: boolean, workspaceActions: boolean, uploadAttachments: boolean, };
 export type DeviceScope = {
 /**
  * When true, all local projects except those in `excluded_project_ids` are visible.

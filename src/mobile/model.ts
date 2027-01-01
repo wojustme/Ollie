@@ -1,7 +1,10 @@
 import type {
   AgentDoctorItem,
   AgentExecutionMode,
+  AgentModelDescriptor,
+  AgentOverrideConfig,
   ApprovalRequest,
+  CustomAgentConfig,
   DeviceCapabilities,
   DeviceScope,
   EngineEvent,
@@ -16,6 +19,7 @@ import type {
   ToolCallRecord,
   TurnRecord,
 } from "../ipc/types.ts";
+import type { LlmConfig } from "../ipc/generated.ts";
 
 export const EXECUTION_MODE_ORDER: readonly AgentExecutionMode[] = [
   "plan",
@@ -23,6 +27,50 @@ export const EXECUTION_MODE_ORDER: readonly AgentExecutionMode[] = [
   "accept_edits",
   "auto",
 ];
+
+export const MOBILE_DRAFT_PREFIX = "__draft__:";
+
+export function mobileDraftKey(projectId: string | null | undefined): string {
+  const normalized = projectId?.trim();
+  return normalized ? `${MOBILE_DRAFT_PREFIX}${normalized}` : `${MOBILE_DRAFT_PREFIX}direct`;
+}
+
+export function isMobileDraftThreadId(threadId: string | null | undefined): boolean {
+  return typeof threadId === "string" && threadId.startsWith(MOBILE_DRAFT_PREFIX);
+}
+
+export function buildMobileDraftThread(params: {
+  project: ProjectRecord | null;
+  agentId: string;
+  modelId: string | null;
+  reasoningEffort: string | null;
+  inferenceSpeed: string | null;
+  executionMode: AgentExecutionMode;
+}): ThreadRecord {
+  const now = new Date().toISOString();
+  return {
+    threadId: mobileDraftKey(params.project?.projectId ?? null),
+    projectId: params.project?.projectId ?? null,
+    title: "新会话",
+    activeAgentId: params.agentId,
+    activeModelId: params.modelId,
+    reasoningEffort: params.reasoningEffort,
+    inferenceSpeed: params.inferenceSpeed,
+    executionMode: params.executionMode,
+    worktreePath: null,
+    worktreeBranch: null,
+    nativeSessionId: null,
+    nativeSessionAgentId: null,
+    totalInputTokens: 0,
+    totalOutputTokens: 0,
+    historyEpoch: 0,
+    pinned: false,
+    archived: false,
+    status: "idle",
+    createdAt: now,
+    updatedAt: now,
+  };
+}
 
 export type MobileLinkPhase =
   | "unpaired"
@@ -68,6 +116,29 @@ export interface ActiveTurnSummary {
   turnId: string;
 }
 
+export type RemoteApprovalDecision =
+  | "allow_once"
+  | "allow_turn"
+  | "allow_session"
+  | "allow_always"
+  | "deny";
+
+export interface RemoteAgentsCatalog {
+  doctorItems: AgentDoctorItem[];
+  sshAgents: Record<string, AgentDoctorItem[]>;
+  customAgents: CustomAgentConfig[];
+  agentOverrides: Record<string, AgentOverrideConfig>;
+  llmConfig: LlmConfig;
+}
+
+export interface RemoteAgentModelsResult {
+  agentId: string;
+  models: AgentModelDescriptor[];
+  supportedEfforts: string[];
+  supportedSpeeds: string[];
+  live: boolean;
+}
+
 export interface RemoteBootstrapSnapshot {
   serverEpoch: string;
   cursor: number;
@@ -83,6 +154,10 @@ export interface RemoteBootstrapSnapshot {
   runningTurns: ActiveTurnSummary[];
   desktopOnBattery: boolean;
   desktopKeepAwakeActive: boolean;
+  customAgents?: CustomAgentConfig[];
+  agentOverrides?: Record<string, AgentOverrideConfig>;
+  llmConfig?: LlmConfig;
+  sshAgents?: Record<string, AgentDoctorItem[]>;
 }
 
 export type MessageDeliveryStage = "persisted" | "queued" | "running" | "completed";
@@ -194,7 +269,7 @@ export interface StreamingDeltaBuffer {
 
 export type { DeviceCapabilities, DeviceScope };
 
-/** Enforce the lower-only execution mode ratchet on mobile UI controls. */
+/** Enforce the lower-only execution mode ratchet when elevation is disabled on a device. */
 export function canLowerModeTo(
   current: AgentExecutionMode,
   requested: AgentExecutionMode
@@ -203,6 +278,68 @@ export function canLowerModeTo(
   const reqIdx = EXECUTION_MODE_ORDER.indexOf(requested);
   if (curIdx < 0 || reqIdx < 0) return false;
   return reqIdx <= curIdx;
+}
+
+/**
+ * Desktop-parity execution mode eligibility check for Mobile UI:
+ * - Honors device `elevatePermissions` (falling back to lower-only ratchet when false)
+ * - Restricts non-built-in SSH CLI threads to `plan | supervised`
+ * - Enforces project `maxExecutionMode` ceiling
+ */
+export function canSelectModeOnMobile(
+  current: AgentExecutionMode,
+  requested: AgentExecutionMode,
+  project: ProjectRecord | null | undefined,
+  agentId: string,
+  allowElevation = true
+): boolean {
+  if (!allowElevation && !canLowerModeTo(current, requested)) {
+    return false;
+  }
+  if (project?.ssh && agentId !== "ollie" && requested !== "plan" && requested !== "supervised") {
+    return false;
+  }
+  if (project?.maxExecutionMode) {
+    const reqIdx = EXECUTION_MODE_ORDER.indexOf(requested);
+    const maxIdx = EXECUTION_MODE_ORDER.indexOf(project.maxExecutionMode);
+    if (reqIdx < 0 || maxIdx < 0 || reqIdx > maxIdx) return false;
+  }
+  return true;
+}
+
+export type MobileThemePreference = "system" | "dark" | "light";
+
+const MOBILE_THEME_KEY = "ollie:mobile:theme";
+
+export function readMobileThemePreference(): MobileThemePreference {
+  try {
+    const saved = localStorage.getItem(MOBILE_THEME_KEY);
+    if (saved === "dark" || saved === "light" || saved === "system") return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return "system";
+}
+
+export function resolveMobileTheme(pref: MobileThemePreference): "dark" | "light" {
+  if (pref === "dark" || pref === "light") return pref;
+  if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches) {
+    return "dark";
+  }
+  return "light";
+}
+
+export function applyMobileTheme(pref: MobileThemePreference): "dark" | "light" {
+  try {
+    localStorage.setItem(MOBILE_THEME_KEY, pref);
+  } catch {
+    // ignore storage errors
+  }
+  const resolved = resolveMobileTheme(pref);
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = resolved;
+  }
+  return resolved;
 }
 
 /** Two-layer readiness gate: write controls remain disabled until link + snapshot converge. */
@@ -401,9 +538,17 @@ export function applyControlEvent(
     }
     case "ssh_status_changed": {
       const set = new Set(next.connectedSshIdentities);
-      if (p.connected) set.add(p.identity);
-      else set.delete(p.identity);
-      next = { ...next, connectedSshIdentities: Array.from(set) };
+      const sshAgents = { ...(next.sshAgents ?? {}) };
+      if (p.connected) {
+        set.add(p.identity);
+        if (Array.isArray(p.agents)) {
+          sshAgents[p.identity] = p.agents;
+        }
+      } else {
+        set.delete(p.identity);
+        delete sshAgents[p.identity];
+      }
+      next = { ...next, connectedSshIdentities: Array.from(set), sshAgents };
       break;
     }
     case "power_status_changed": {
@@ -693,6 +838,31 @@ export function mergeFetchedTurns(
   }
 
   return sortTurnsChronologically(merged);
+}
+
+/**
+ * Merge an older history page (`beforeSeq != null`) with already-loaded turns on the thread.
+ * Unlike `mergeFetchedTurns` (which replaces the latest window), older-page pagination preserves
+ * all existing newer completed/live turns while prepending newly fetched older turns chronologically.
+ */
+export function mergeOlderTurnsPage(
+  existing: readonly TurnRecord[] | undefined,
+  olderFetched: readonly TurnRecord[]
+): TurnRecord[] {
+  if (!existing || existing.length === 0) {
+    return sortTurnsChronologically(olderFetched.slice());
+  }
+  if (olderFetched.length === 0) {
+    return sortTurnsChronologically(existing.slice());
+  }
+  const byId = new Map<string, TurnRecord>();
+  for (const turn of olderFetched) {
+    byId.set(turn.turnId, turn);
+  }
+  for (const turn of existing) {
+    byId.set(turn.turnId, turn);
+  }
+  return sortTurnsChronologically(Array.from(byId.values()));
 }
 
 /**

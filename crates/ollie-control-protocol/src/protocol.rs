@@ -1,8 +1,11 @@
 //! Versioned Remote Control API DTOs and compile-time method whitelist.
 
+use std::collections::BTreeMap;
+
 use ollie_core::{
-    AgentDoctorItem, AgentExecutionMode, ApprovalRequest, AttachmentRef, LandWorktreeResult,
-    LandingRequest, ProjectRecord, PrototypeSummary, QuestionRequest, QueueEntry, SendMessageInput,
+    AgentDoctorItem, AgentExecutionMode, AgentModelDescriptor, AgentOverrideConfig,
+    ApprovalRequest, AttachmentRef, CustomAgentConfig, LandWorktreeResult, LandingRequest,
+    LlmConfig, ProjectRecord, PrototypeSummary, QuestionRequest, QueueEntry, SendMessageInput,
     ThreadRecord, TurnRecord, WorktreeDiffResponse,
 };
 use serde::{Deserialize, Serialize};
@@ -120,6 +123,10 @@ pub struct DeviceCapabilities {
     pub send: bool,
     #[serde(default = "default_true")]
     pub approve_once: bool,
+    /// Allow bidirectional execution mode elevation (up to project ceiling / SSH rules)
+    /// and multi-scope approvals (`allow_turn`, `allow_session`, `allow_always`).
+    #[serde(default = "default_true")]
+    pub elevate_permissions: bool,
     #[serde(default = "default_true")]
     pub answer: bool,
     #[serde(default = "default_true")]
@@ -138,6 +145,7 @@ impl Default for DeviceCapabilities {
             read: true,
             send: true,
             approve_once: true,
+            elevate_permissions: true,
             answer: true,
             control: true,
             manage_threads: true,
@@ -248,13 +256,24 @@ pub struct RemoteError {
     pub message: String,
 }
 
-/// Strict mobile approval decision: compile-time impossible to grant session/turn-wide escalation.
+/// Mobile approval decision: supports full desktop-parity scopes when the device has
+/// `elevate_permissions` enabled, and falls back to strict `AllowOnce` / `Deny` otherwise.
 #[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteApprovalDecision {
+    #[serde(alias = "allow")]
     AllowOnce,
+    AllowTurn,
+    AllowSession,
+    AllowAlways,
     Deny,
+}
+
+impl RemoteApprovalDecision {
+    pub fn requires_elevation(self) -> bool {
+        matches!(self, Self::AllowTurn | Self::AllowSession | Self::AllowAlways)
+    }
 }
 
 /// Authoritative per-thread queue control state managed by `OllieEngine`.
@@ -446,7 +465,7 @@ pub enum RemoteRequestPayload {
         #[serde(default)]
         archived: Option<bool>,
     },
-    /// Switch ready Agent/model/reasoning effort or lower `execution_mode` (never raise).
+    /// Switch ready Agent/model/reasoning effort/inference speed or update `execution_mode`.
     ThreadsUpdateConfig {
         thread_id: String,
         #[serde(default)]
@@ -456,7 +475,17 @@ pub enum RemoteRequestPayload {
         #[serde(default)]
         reasoning_effort: Option<Option<String>>,
         #[serde(default)]
+        inference_speed: Option<Option<String>>,
+        #[serde(default)]
         execution_mode: Option<AgentExecutionMode>,
+    },
+    /// Fetch live desktop & connected SSH Agent doctor items, custom agents, overrides, and sanitized built-in LLM catalog.
+    AgentsCatalog,
+    /// Dynamically probe/refresh discovered models for a specific Agent on Desktop.
+    AgentsRefreshModels {
+        agent_id: String,
+        #[serde(default)]
+        force: bool,
     },
     AttachmentsUploadImage {
         filename: String,
@@ -553,6 +582,8 @@ impl RemoteRequestPayload {
             Self::ThreadsCreate { .. } => "threads.create",
             Self::ThreadsUpdateMeta { .. } => "threads.update_meta",
             Self::ThreadsUpdateConfig { .. } => "threads.update_config",
+            Self::AgentsCatalog => "agents.catalog",
+            Self::AgentsRefreshModels { .. } => "agents.refresh_models",
             Self::AttachmentsUploadImage { .. } => "attachments.upload_image",
             Self::MessagesSend { .. } => "messages.send",
             Self::QueueList { .. } => "queue.list",
@@ -594,6 +625,45 @@ pub struct RemoteBootstrapSnapshot {
     pub running_turns: Vec<ActiveTurnSummary>,
     pub desktop_on_battery: bool,
     pub desktop_keep_awake_active: bool,
+    #[serde(default)]
+    pub custom_agents: Vec<CustomAgentConfig>,
+    #[serde(default)]
+    pub agent_overrides: BTreeMap<String, AgentOverrideConfig>,
+    #[serde(default)]
+    pub llm_config: LlmConfig,
+    #[serde(default)]
+    pub ssh_agents: BTreeMap<String, Vec<AgentDoctorItem>>,
+}
+
+/// Live Agent & model catalog synced from Desktop to power desktop-parity Composer configuration on Mobile.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentsCatalog {
+    #[serde(default)]
+    pub doctor_items: Vec<AgentDoctorItem>,
+    #[serde(default)]
+    pub ssh_agents: BTreeMap<String, Vec<AgentDoctorItem>>,
+    #[serde(default)]
+    pub custom_agents: Vec<CustomAgentConfig>,
+    #[serde(default)]
+    pub agent_overrides: BTreeMap<String, AgentOverrideConfig>,
+    #[serde(default)]
+    pub llm_config: LlmConfig,
+}
+
+/// Response payload for `agents.refresh_models`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentModelsResult {
+    pub agent_id: String,
+    #[serde(default)]
+    pub models: Vec<AgentModelDescriptor>,
+    #[serde(default)]
+    pub supported_efforts: Vec<String>,
+    #[serde(default)]
+    pub supported_speeds: Vec<String>,
+    #[serde(default)]
+    pub live: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
