@@ -10,8 +10,10 @@ import {
   canLowerModeTo,
   canSelectModeOnMobile,
   canWriteToDesktop,
+  computePullRefreshOffset,
   createStreamingDeltaBuffer,
   doesEventMutateSnapshot,
+  isDeletionEntryProtected,
   isEventFreshForSnapshot,
   isGenerationCurrent,
   isMobileDraftThreadId,
@@ -20,6 +22,9 @@ import {
   mergeOlderTurnsPage,
   mergeReceiptStage,
   mobileDraftKey,
+  PULL_REFRESH_MAX_PX,
+  PULL_REFRESH_THRESHOLD_PX,
+  resolveEffectiveKeepWorkspaces,
 } from "./model.ts";
 
 function makeTurn(overrides = {}) {
@@ -642,4 +647,67 @@ test("initial desktop history fetch and older-page pagination preserve all compl
     paginated.map((t) => t.turnId),
     ["t1", "t2", "t3", "t4"]
   );
+});
+
+test("mobile thread deletion safety locks keepWorkspaces for protected worktrees or missing workspaceActions", () => {
+  for (const state of ["dirty", "unmerged", "dirty_unmerged", "unknown"]) {
+    assert.equal(isDeletionEntryProtected({ state }), true);
+    const resolved = resolveEffectiveKeepWorkspaces({
+      entry: { state },
+      requestedKeep: false,
+      canWorkspaceActions: true,
+    });
+    assert.deepEqual(resolved, {
+      hasLocalWorktree: true,
+      mustKeep: true,
+      keepWorkspaces: true,
+    });
+  }
+
+  // Clean worktree allows cleanup when device has workspaceActions
+  assert.equal(isDeletionEntryProtected({ state: "clean" }), false);
+  assert.deepEqual(
+    resolveEffectiveKeepWorkspaces({
+      entry: { state: "clean" },
+      requestedKeep: false,
+      canWorkspaceActions: true,
+    }),
+    { hasLocalWorktree: true, mustKeep: false, keepWorkspaces: false }
+  );
+
+  // Clean worktree stays locked to keepWorkspaces=true when workspaceActions is disabled
+  assert.deepEqual(
+    resolveEffectiveKeepWorkspaces({
+      entry: { state: "clean" },
+      requestedKeep: false,
+      canWorkspaceActions: false,
+    }),
+    { hasLocalWorktree: true, mustKeep: true, keepWorkspaces: true }
+  );
+
+  // Shared, remote, and direct chat threads do not show worktree toggle and keep default true
+  for (const state of ["shared", "remote", "chat_empty", "chat_files"]) {
+    assert.deepEqual(
+      resolveEffectiveKeepWorkspaces({
+        entry: { state },
+        requestedKeep: false,
+        canWorkspaceActions: true,
+      }),
+      { hasLocalWorktree: false, mustKeep: false, keepWorkspaces: true }
+    );
+  }
+});
+
+test("pull-to-refresh offset applies responsive damping and caps at max pull distance", () => {
+  assert.equal(computePullRefreshOffset(0), 0);
+  assert.equal(computePullRefreshOffset(-40), 0);
+  assert.equal(computePullRefreshOffset(Number.NaN), 0);
+
+  const mid = computePullRefreshOffset(60);
+  assert.ok(mid > 0 && mid < PULL_REFRESH_THRESHOLD_PX);
+
+  const armed = computePullRefreshOffset(Math.ceil(PULL_REFRESH_THRESHOLD_PX / 0.55) + 4);
+  assert.ok(armed >= PULL_REFRESH_THRESHOLD_PX && armed < PULL_REFRESH_MAX_PX);
+
+  assert.equal(computePullRefreshOffset(1000), PULL_REFRESH_MAX_PX);
 });

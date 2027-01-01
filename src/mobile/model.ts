@@ -5,6 +5,7 @@ import type {
   AgentOverrideConfig,
   ApprovalRequest,
   CustomAgentConfig,
+  DeletionEntry,
   DeviceCapabilities,
   DeviceScope,
   EngineEvent,
@@ -268,6 +269,64 @@ export interface StreamingDeltaBuffer {
 }
 
 export type { DeviceCapabilities, DeviceScope };
+
+/** True when a thread's isolated worktree cannot be safely removed without losing work. */
+export function isDeletionEntryProtected(entry: Pick<DeletionEntry, "state">): boolean {
+  return (
+    entry.state === "dirty" ||
+    entry.state === "unmerged" ||
+    entry.state === "dirty_unmerged" ||
+    entry.state === "unknown"
+  );
+}
+
+/**
+ * Compute effective `keepWorkspaces` policy on Mobile matching Desktop's safety guarantees:
+ * - Protected worktrees (`dirty`/`unmerged`/`dirty_unmerged`/`unknown`) always force `keepWorkspaces = true`.
+ * - Devices without `workspaceActions` capability cannot remove local worktrees and stay locked to `keepWorkspaces = true`.
+ */
+export function resolveEffectiveKeepWorkspaces(params: {
+  entry: Pick<DeletionEntry, "state"> | null | undefined;
+  requestedKeep: boolean;
+  canWorkspaceActions: boolean;
+}): { hasLocalWorktree: boolean; mustKeep: boolean; keepWorkspaces: boolean } {
+  if (!params.entry) {
+    return { hasLocalWorktree: false, mustKeep: false, keepWorkspaces: true };
+  }
+  const protectedEntry = isDeletionEntryProtected(params.entry);
+  const hasLocalWorktree = protectedEntry || params.entry.state === "clean";
+  if (!hasLocalWorktree) {
+    return { hasLocalWorktree: false, mustKeep: false, keepWorkspaces: true };
+  }
+  const mustKeep = protectedEntry || !params.canWorkspaceActions;
+  return {
+    hasLocalWorktree: true,
+    mustKeep,
+    keepWorkspaces: mustKeep || params.requestedKeep,
+  };
+}
+
+export const PULL_REFRESH_THRESHOLD_PX = 64;
+export const PULL_REFRESH_MAX_PX = 98;
+
+/**
+ * Compute rubber-banded pull-to-refresh indicator height from raw downward touch delta.
+ * Uses responsive 0.55x drag up to `threshold`, then heavier 0.22x resistance up to `maxPull`.
+ */
+export function computePullRefreshOffset(
+  rawDeltaY: number,
+  threshold = PULL_REFRESH_THRESHOLD_PX,
+  maxPull = PULL_REFRESH_MAX_PX
+): number {
+  if (!Number.isFinite(rawDeltaY) || rawDeltaY <= 0) return 0;
+  const primarySlope = 0.55;
+  const thresholdRaw = threshold / primarySlope;
+  if (rawDeltaY <= thresholdRaw) {
+    return Math.min(maxPull, Math.round(rawDeltaY * primarySlope));
+  }
+  const extra = (rawDeltaY - thresholdRaw) * 0.22;
+  return Math.min(maxPull, Math.round(threshold + extra));
+}
 
 /** Enforce the lower-only execution mode ratchet when elevation is disabled on a device. */
 export function canLowerModeTo(

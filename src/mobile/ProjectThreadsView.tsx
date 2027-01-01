@@ -17,6 +17,7 @@ import type { ProjectRecord, ThreadRecord } from "../ipc/types.ts";
 import { getAgentMeta } from "../utils/agents.ts";
 import { MobileAgentGlyph } from "./MobileConfigSheet.tsx";
 import { isProjectInteractive, type RemoteBootstrapSnapshot } from "./model.ts";
+import { PullToRefreshScroll } from "./PullToRefreshScroll.tsx";
 import { formatRelativeTime, MODE_META } from "./utils.ts";
 
 export type ProjectListScope =
@@ -34,6 +35,7 @@ export interface ProjectThreadsViewProps {
   onCreateThread: (projectId: string | null) => void;
   onOpenThreadMenu: (thread: ThreadRecord) => void;
   onRestoreArchived: (thread: ThreadRecord) => void;
+  onRefresh: () => Promise<boolean | void>;
   creating: boolean;
   canWrite: boolean;
 }
@@ -50,6 +52,7 @@ export const ProjectThreadsView: React.FC<ProjectThreadsViewProps> = ({
   onCreateThread,
   onOpenThreadMenu,
   onRestoreArchived,
+  onRefresh,
   creating,
   canWrite,
 }) => {
@@ -242,7 +245,10 @@ export const ProjectThreadsView: React.FC<ProjectThreadsViewProps> = ({
         </div>
       )}
 
-      <div className="om-scroll">
+      <PullToRefreshScroll
+        key={scope.kind === "project" ? `proj:${scope.projectId}` : scope.kind}
+        onRefresh={onRefresh}
+      >
         {scope.kind === "archived" && archivedLoading ? (
           <div className="om-empty-state">
             <Loader2 size={20} className="om-spin" />
@@ -316,16 +322,27 @@ export const ProjectThreadsView: React.FC<ProjectThreadsViewProps> = ({
 
                   {scope.kind === "archived" ? (
                     snapshot.device.capabilities.manageThreads && (
-                      <button
-                        type="button"
-                        className="om-thread-more-btn"
-                        aria-label="恢复会话"
-                        title="恢复会话"
-                        disabled={!canWrite}
-                        onClick={() => onRestoreArchived(thread)}
-                      >
-                        <RotateCcw size={16} />
-                      </button>
+                      <div className="om-thread-actions">
+                        <button
+                          type="button"
+                          className="om-thread-more-btn"
+                          aria-label="恢复会话"
+                          title="恢复会话"
+                          disabled={!canWrite}
+                          onClick={() => onRestoreArchived(thread)}
+                        >
+                          <RotateCcw size={16} />
+                        </button>
+                        <button
+                          type="button"
+                          className="om-thread-more-btn"
+                          aria-label="会话管理"
+                          title="会话管理"
+                          onClick={() => onOpenThreadMenu(thread)}
+                        >
+                          <MoreHorizontal size={17} />
+                        </button>
+                      </div>
                     )
                   ) : (
                     snapshot.device.capabilities.manageThreads && (
@@ -344,7 +361,7 @@ export const ProjectThreadsView: React.FC<ProjectThreadsViewProps> = ({
             })}
           </div>
         )}
-      </div>
+      </PullToRefreshScroll>
     </>
   );
 };

@@ -4,6 +4,7 @@ import type {
   AgentExecutionMode,
   ApprovalRequest,
   AttachmentRef,
+  DeletionEntry,
   LandingPreview,
   LandingRequest,
   LandWorktreeResult,
@@ -288,6 +289,18 @@ export const remoteApi = {
     }),
   updateThreadMeta: (threadId: string, patch: { title?: string; pinned?: boolean; archived?: boolean }) =>
     mobileRpc<ThreadRecord>("threads_update_meta", { thread_id: threadId, ...patch }),
+  previewDeleteThread: (threadId: string) =>
+    mobileRpc<DeletionEntry[]>("threads_preview_delete", { thread_id: threadId }),
+  deleteThread: (
+    threadId: string,
+    keepWorkspaces = true,
+    requestId: string = crypto.randomUUID()
+  ) =>
+    mobileRpc<{ threadId: string; deleted: boolean }>(
+      "threads_delete",
+      { thread_id: threadId, keep_workspaces: keepWorkspaces },
+      requestId
+    ),
   updateThreadConfig: (
     threadId: string,
     patch: {

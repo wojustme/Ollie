@@ -415,7 +415,7 @@ body.ollie-mobile-body #root {
   border-bottom-color: var(--om-blue-border);
 }
 
-/* ---------- Scrollable Body ---------- */
+/* ---------- Scrollable Body & Pull-to-Refresh ---------- */
 .om-scroll {
   flex: 1;
   min-height: 0;
@@ -423,6 +423,43 @@ body.ollie-mobile-body #root {
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
+}
+
+.om-ptr-indicator {
+  width: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: height 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  flex-shrink: 0;
+}
+
+.om-ptr-indicator.dragging {
+  transition: none;
+}
+
+.om-ptr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.2px;
+  font-weight: 600;
+  color: var(--om-ink-3);
+  user-select: none;
+  white-space: nowrap;
+}
+
+.om-ptr-indicator.armed .om-ptr-pill {
+  color: var(--om-blue);
+}
+
+.om-ptr-indicator.done .om-ptr-pill {
+  color: var(--om-green);
+}
+
+.om-ptr-arrow {
+  transition: transform 140ms ease;
 }
 
 /* ---------- Pairing Screen ---------- */
@@ -799,6 +836,12 @@ body.ollie-mobile-body #root {
   gap: 6px;
   font-size: 11.8px;
   color: var(--om-ink-3);
+}
+
+.om-thread-actions {
+  display: inline-flex;
+  align-items: stretch;
+  flex-shrink: 0;
 }
 
 .om-thread-more-btn {
@@ -1854,9 +1897,159 @@ body.ollie-mobile-body #root {
   background: var(--om-blue-bg);
 }
 
+.om-option-row.danger {
+  border-color: var(--om-red-border);
+  background: var(--om-red-bg);
+}
+
+.om-option-row.danger .om-option-name {
+  color: var(--om-red);
+}
+
 .om-option-row:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+/* ---------- Delete Confirmation Sheet ---------- */
+.om-delete-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--om-red-border);
+  background: var(--om-red-bg);
+  color: var(--om-red);
+  font-size: 12.6px;
+  line-height: 1.48;
+}
+
+.om-delete-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--om-border);
+  background: var(--om-bg);
+  color: var(--om-ink-2);
+  font-size: 13px;
+}
+
+.om-delete-error,
+.om-delete-error-row {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--om-red-border);
+  background: var(--om-red-bg);
+  color: var(--om-red);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.om-delete-error-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.om-delete-card {
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--om-border);
+  background: var(--om-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.om-delete-card-title {
+  font-size: 13.8px;
+  font-weight: 660;
+  color: var(--om-ink);
+  overflow-wrap: anywhere;
+}
+
+.om-delete-card-state {
+  font-size: 12.4px;
+  color: var(--om-ink-2);
+  line-height: 1.42;
+}
+
+.om-delete-card-state.danger {
+  color: var(--om-red);
+  font-weight: 600;
+}
+
+.om-delete-card-path {
+  margin-top: 2px;
+  font-size: 11.4px;
+  color: var(--om-ink-3);
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.om-toggle-row {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--om-border);
+  background: var(--om-bg);
+  color: var(--om-ink);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.om-toggle-row:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+
+.om-switch {
+  width: 42px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--om-surface-3);
+  border: 1px solid var(--om-border-strong);
+  padding: 2px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.om-switch.checked {
+  background: var(--om-blue);
+  border-color: var(--om-blue);
+}
+
+.om-switch-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+  transform: translateX(0);
+  transition: transform 140ms ease;
+}
+
+.om-switch.checked .om-switch-thumb {
+  transform: translateX(18px);
+}
+
+.om-delete-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
 }
 
 .om-option-copy {

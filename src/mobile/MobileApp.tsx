@@ -145,7 +145,7 @@ export const MobileApp: React.FC = () => {
   const cursorRef = useRef<number>(0);
   const routeRef = useRef<MobileRoute>(route);
   const deltaBufferRef = useRef<StreamingDeltaBuffer | null>(null);
-  const bootstrapInFlightRef = useRef(false);
+  const bootstrapPromiseRef = useRef<Promise<boolean> | null>(null);
   const mountedAtRef = useRef<number>(Date.now());
   const lastResumeAtRef = useRef<number>(0);
 
@@ -244,39 +244,61 @@ export const MobileApp: React.FC = () => {
     }
   }, []);
 
-  const performBootstrap = useCallback(async () => {
-    if (bootstrapInFlightRef.current) return;
-    bootstrapInFlightRef.current = true;
-    setResyncing(true);
-    try {
-      const snap = await remoteApi.bootstrap();
-      snapshotRef.current = snap;
-      cursorRef.current = snap.cursor;
-      setSnapshot(snap);
-      setConn((prev) => ({
-        ...prev,
-        phase: prev.linkReady ? "ready" : prev.phase,
-        controlReady: true,
-        host: snap.host,
-        deviceId: snap.device.deviceId,
-        serverEpoch: snap.serverEpoch,
-        lastCursor: snap.cursor,
-      }));
-      // Reload active thread turns if currently inside a persisted thread
-      const curRoute = routeRef.current;
-      if (curRoute.screen === "thread" && !isMobileDraftThreadId(curRoute.threadId)) {
-        void loadThreadTurns(curRoute.threadId);
-        void loadThreadPrototypes(curRoute.threadId);
+  const performBootstrap = useCallback((): Promise<boolean> => {
+    if (bootstrapPromiseRef.current) return bootstrapPromiseRef.current;
+    const task = (async () => {
+      setResyncing(true);
+      try {
+        const snap = await remoteApi.bootstrap();
+        snapshotRef.current = snap;
+        cursorRef.current = snap.cursor;
+        setSnapshot(snap);
+        setConn((prev) => ({
+          ...prev,
+          phase: prev.linkReady ? "ready" : prev.phase,
+          controlReady: true,
+          host: snap.host,
+          deviceId: snap.device.deviceId,
+          serverEpoch: snap.serverEpoch,
+          lastCursor: snap.cursor,
+        }));
+        // Reload active thread turns if currently inside a persisted thread
+        const curRoute = routeRef.current;
+        if (curRoute.screen === "thread" && !isMobileDraftThreadId(curRoute.threadId)) {
+          void loadThreadTurns(curRoute.threadId);
+          void loadThreadPrototypes(curRoute.threadId);
+        }
+        // Non-blocking sync of full desktop CLI doctor & SSH agent catalog
+        void syncAgentsCatalog();
+        return true;
+      } catch (err) {
+        notify(formatMobileError(err), true);
+        return false;
+      } finally {
+        bootstrapPromiseRef.current = null;
+        setResyncing(false);
       }
-      // Non-blocking sync of full desktop CLI doctor & SSH agent catalog
-      void syncAgentsCatalog();
-    } catch (err) {
-      notify(formatMobileError(err), true);
-    } finally {
-      bootstrapInFlightRef.current = false;
-      setResyncing(false);
-    }
+    })();
+    bootstrapPromiseRef.current = task;
+    return task;
   }, [loadThreadTurns, loadThreadPrototypes, syncAgentsCatalog, notify]);
+
+  const loadArchivedThreads = useCallback(
+    async (showLoading = true): Promise<boolean> => {
+      if (showLoading) setArchivedLoading(true);
+      try {
+        const list = await remoteApi.threadsList(null, true);
+        setArchivedThreads(list.filter((t) => t.archived));
+        return true;
+      } catch (err) {
+        notify(formatMobileError(err), true);
+        return false;
+      } finally {
+        if (showLoading) setArchivedLoading(false);
+      }
+    },
+    [notify]
+  );
 
   // 60fps StreamingDeltaBuffer (preserved from V1)
   useEffect(() => {
@@ -316,6 +338,39 @@ export const MobileApp: React.FC = () => {
           deltaBufferRef.current?.flush();
         }
         setTurnsByThread((prev) => applyStreamEventToTurns(prev, ev));
+      }
+
+      if (ev.payload.type === "thread_deleted") {
+        const deletedId = ev.payload.thread_id;
+        setArchivedThreads((prev) => prev.filter((t) => t.threadId !== deletedId));
+        setDiffByThread((prev) => {
+          if (!(deletedId in prev)) return prev;
+          const next = { ...prev };
+          delete next[deletedId];
+          return next;
+        });
+        setPrototypesByThread((prev) => {
+          if (!(deletedId in prev)) return prev;
+          const next = { ...prev };
+          delete next[deletedId];
+          return next;
+        });
+        setLoadingTurnsByThread((prev) => {
+          if (!(deletedId in prev)) return prev;
+          const next = { ...prev };
+          delete next[deletedId];
+          return next;
+        });
+        setHasOlderByThread((prev) => {
+          if (!(deletedId in prev)) return prev;
+          const next = { ...prev };
+          delete next[deletedId];
+          return next;
+        });
+        setMenuThread((prev) => (prev?.threadId === deletedId ? null : prev));
+        setRoute((prev) =>
+          prev.screen === "thread" && prev.threadId === deletedId ? prev.returnTo : prev
+        );
       }
 
       if (ev.payload.type === "prototype_changed") {
@@ -368,6 +423,31 @@ export const MobileApp: React.FC = () => {
       });
     },
     []
+  );
+
+  const handleRefreshList = useCallback(
+    async (opts?: { includeArchived?: boolean }): Promise<boolean> => {
+      if (!connRef.current.linkReady) {
+        try {
+          const st = await resumeConnection();
+          handleStateUpdate(st);
+          if (!st.linkReady) {
+            notify("局域网尚未连接，正在重连桌面主机", true);
+            return false;
+          }
+        } catch (err) {
+          notify(formatMobileError(err), true);
+          return false;
+        }
+      }
+      const snapOk = await performBootstrap();
+      if (!snapOk) return false;
+      if (opts?.includeArchived) {
+        return loadArchivedThreads(false);
+      }
+      return true;
+    },
+    [handleStateUpdate, performBootstrap, loadArchivedThreads, notify]
   );
 
   // Trigger bootstrap whenever transport reports linkReady & needs sync
@@ -476,22 +556,11 @@ export const MobileApp: React.FC = () => {
   // Load archived threads lazily when entering Archived scope
   useEffect(() => {
     if (route.screen !== "project" || route.scope.kind !== "archived" || !snapshot) return;
-    let cancelled = false;
-    setArchivedLoading(true);
-    void remoteApi
-      .threadsList(null, true)
-      .then((list) => {
-        if (!cancelled) setArchivedThreads(list.filter((t) => t.archived));
-      })
-      .catch((err) => !cancelled && notify(formatMobileError(err), true))
-      .finally(() => !cancelled && setArchivedLoading(false));
-    return () => {
-      cancelled = true;
-    };
+    void loadArchivedThreads(true);
   }, [
     route.screen === "project" ? route.scope.kind : null,
     Boolean(snapshot),
-    notify,
+    loadArchivedThreads,
   ]);
 
   const handleDiscoverLan = useCallback(async () => {
@@ -706,6 +775,74 @@ export const MobileApp: React.FC = () => {
     [notify]
   );
 
+  const handlePreviewDeleteThread = useCallback(async (threadId: string) => {
+    return remoteApi.previewDeleteThread(threadId);
+  }, []);
+
+  const handleDeleteThread = useCallback(
+    async (threadId: string, keepWorkspaces: boolean, recoveryPath?: string | null) => {
+      setMetaBusy(true);
+      try {
+        await remoteApi.deleteThread(threadId, keepWorkspaces);
+        deltaBufferRef.current?.discardThread(threadId);
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            threads: prev.threads.filter((t) => t.threadId !== threadId),
+            runningTurns: prev.runningTurns.filter((r) => r.threadId !== threadId),
+            pendingApprovals: prev.pendingApprovals.filter((a) => a.threadId !== threadId),
+            pendingQuestions: prev.pendingQuestions.filter((q) => q.threadId !== threadId),
+            queues: prev.queues.filter((q) => q.threadId !== threadId),
+          };
+        });
+        setArchivedThreads((prev) => prev.filter((t) => t.threadId !== threadId));
+        setTurnsByThread((prev) => {
+          if (!(threadId in prev)) return prev;
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        });
+        setDiffByThread((prev) => {
+          if (!(threadId in prev)) return prev;
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        });
+        setPrototypesByThread((prev) => {
+          if (!(threadId in prev)) return prev;
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        });
+        setLoadingTurnsByThread((prev) => {
+          if (!(threadId in prev)) return prev;
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        });
+        setHasOlderByThread((prev) => {
+          if (!(threadId in prev)) return prev;
+          const next = { ...prev };
+          delete next[threadId];
+          return next;
+        });
+        setRoute((prev) =>
+          prev.screen === "thread" && prev.threadId === threadId ? prev.returnTo : prev
+        );
+        notify(
+          recoveryPath ? `会话已删除，文件已保留至 ${recoveryPath}` : "会话已删除"
+        );
+      } catch (err) {
+        notify(formatMobileError(err), true);
+        throw err;
+      } finally {
+        setMetaBusy(false);
+      }
+    },
+    [notify]
+  );
+
   const handleRefreshAgentModels = useCallback(
     async (agentId: string, force = false) => {
       try {
@@ -892,6 +1029,7 @@ export const MobileApp: React.FC = () => {
               }
               onOpenThreadMenu={(th) => setMenuThread(th)}
               onQuickCreateDirectThread={() => handleStartDraftThread(null, { screen: "home" })}
+              onRefresh={() => handleRefreshList()}
               canWrite={canWrite}
             />
           ) : route.screen === "project" ? (
@@ -913,6 +1051,9 @@ export const MobileApp: React.FC = () => {
               }
               onOpenThreadMenu={(th) => setMenuThread(th)}
               onRestoreArchived={(th) => void handleUpdateThreadMeta(th.threadId, { archived: false })}
+              onRefresh={() =>
+                handleRefreshList({ includeArchived: route.scope.kind === "archived" })
+              }
               creating={false}
               canWrite={canWrite}
             />
@@ -1225,11 +1366,14 @@ export const MobileApp: React.FC = () => {
                 : false
             }
             canWrite={canWrite}
+            canWorkspaceActions={snapshot.device.capabilities.workspaceActions}
             busy={metaBusy}
             onClose={() => setMenuThread(null)}
             onRename={(tid, title) => handleUpdateThreadMeta(tid, { title })}
             onTogglePin={(tid, pinned) => handleUpdateThreadMeta(tid, { pinned })}
             onToggleArchive={(tid, archived) => handleUpdateThreadMeta(tid, { archived })}
+            onPreviewDelete={handlePreviewDeleteThread}
+            onDelete={handleDeleteThread}
           />
         </>
       )}

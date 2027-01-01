@@ -465,6 +465,16 @@ pub enum RemoteRequestPayload {
         #[serde(default)]
         archived: Option<bool>,
     },
+    /// Inspect local git worktree / chat file state before deleting a thread.
+    ThreadsPreviewDelete {
+        thread_id: String,
+    },
+    /// Permanently delete a thread's conversation history, optionally removing a clean local worktree.
+    ThreadsDelete {
+        thread_id: String,
+        #[serde(default = "default_true")]
+        keep_workspaces: bool,
+    },
     /// Switch ready Agent/model/reasoning effort/inference speed or update `execution_mode`.
     ThreadsUpdateConfig {
         thread_id: String,
@@ -581,6 +591,8 @@ impl RemoteRequestPayload {
             Self::TurnsPage { .. } => "turns.page",
             Self::ThreadsCreate { .. } => "threads.create",
             Self::ThreadsUpdateMeta { .. } => "threads.update_meta",
+            Self::ThreadsPreviewDelete { .. } => "threads.preview_delete",
+            Self::ThreadsDelete { .. } => "threads.delete",
             Self::ThreadsUpdateConfig { .. } => "threads.update_config",
             Self::AgentsCatalog => "agents.catalog",
             Self::AgentsRefreshModels { .. } => "agents.refresh_models",

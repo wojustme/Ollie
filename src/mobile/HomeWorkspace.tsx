@@ -23,6 +23,7 @@ import {
   type MobileConnectionState,
   type RemoteBootstrapSnapshot,
 } from "./model.ts";
+import { PullToRefreshScroll } from "./PullToRefreshScroll.tsx";
 import { formatRelativeTime } from "./utils.ts";
 
 export type HomeTabMode = "directory" | "stream";
@@ -40,6 +41,7 @@ export interface HomeWorkspaceProps {
   onOpenThread: (threadId: string, source: { kind: "stream" }) => void;
   onOpenThreadMenu: (thread: ThreadRecord) => void;
   onQuickCreateDirectThread: () => void;
+  onRefresh: () => Promise<boolean | void>;
   canWrite: boolean;
 }
 
@@ -58,6 +60,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   onOpenThread,
   onOpenThreadMenu,
   onQuickCreateDirectThread,
+  onRefresh,
   canWrite,
 }) => {
   const [query, setQuery] = useState("");
@@ -353,7 +356,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         </div>
       )}
 
-      <div className="om-scroll">
+      <PullToRefreshScroll key={homeMode} onRefresh={onRefresh}>
         {homeMode === "directory" ? (
           <div className="om-list">
             {localProjects.length > 0 && (
@@ -512,7 +515,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
             )}
           </div>
         )}
-      </div>
+      </PullToRefreshScroll>
     </>
   );
 };

@@ -1587,6 +1587,7 @@ impl RemoteControlService {
         let is_idempotent_write = matches!(
             req.payload,
             RemoteRequestPayload::ThreadsCreate { .. }
+                | RemoteRequestPayload::ThreadsDelete { .. }
                 | RemoteRequestPayload::MessagesSend { .. }
                 | RemoteRequestPayload::ApprovalsResolve { .. }
                 | RemoteRequestPayload::QuestionsAnswer { .. }
@@ -1968,6 +1969,75 @@ impl RemoteControlService {
                     execution_mode: None,
                 }) {
                     Ok(th) => ControlResponse::ok(req_id, th),
+                    Err(e) => {
+                        let (c, m) = Self::map_engine_err(e);
+                        ControlResponse::err(req_id, c, m)
+                    }
+                }
+            }
+
+            RemoteRequestPayload::ThreadsPreviewDelete { thread_id } => {
+                if !dev.capabilities.manage_threads {
+                    return ControlResponse::err(
+                        req_id,
+                        RemoteErrorCode::Forbidden,
+                        "thread management disabled",
+                    );
+                }
+                if let Err(err) = self.authorize_thread(dev, &thread_id) {
+                    return ControlResponse::err(req_id, err.code, err.message);
+                }
+                match self.engine.preview_deletion(None, Some(&thread_id)).await {
+                    Ok(entries) => ControlResponse::ok(req_id, entries),
+                    Err(e) => {
+                        let (c, m) = Self::map_engine_err(e);
+                        ControlResponse::err(req_id, c, m)
+                    }
+                }
+            }
+
+            RemoteRequestPayload::ThreadsDelete {
+                thread_id,
+                keep_workspaces,
+            } => {
+                if !dev.capabilities.manage_threads {
+                    return ControlResponse::err(
+                        req_id,
+                        RemoteErrorCode::Forbidden,
+                        "thread management disabled",
+                    );
+                }
+                if !keep_workspaces && !dev.capabilities.workspace_actions {
+                    return ControlResponse::err(
+                        req_id,
+                        RemoteErrorCode::Forbidden,
+                        "workspace actions disabled; keep workspaces to delete history only",
+                    );
+                }
+                if let Err(err) = self.authorize_thread(dev, &thread_id) {
+                    return ControlResponse::err(req_id, err.code, err.message);
+                }
+                if self
+                    .engine
+                    .running_turn_summaries()
+                    .iter()
+                    .any(|r| r.thread_id == thread_id)
+                {
+                    return ControlResponse::err(
+                        req_id,
+                        RemoteErrorCode::Conflict,
+                        "cannot delete a running thread",
+                    );
+                }
+                match self
+                    .engine
+                    .delete_thread_checked(&thread_id, keep_workspaces)
+                    .await
+                {
+                    Ok(()) => ControlResponse::ok(
+                        req_id,
+                        serde_json::json!({ "threadId": thread_id, "deleted": true }),
+                    ),
                     Err(e) => {
                         let (c, m) = Self::map_engine_err(e);
                         ControlResponse::err(req_id, c, m)
@@ -3283,6 +3353,248 @@ mod tests {
                 _ => {}
             }
         }
+
+        svc.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_preview_and_delete_thread_enforces_scope_caps_and_emits_event() {
+        let (tmp, engine, svc) = setup_service();
+        let allowed_dir = tmp.path().join("allowed");
+        let blocked_dir = tmp.path().join("blocked");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+
+        let allowed_proj = engine
+            .store_arc()
+            .create_project(
+                CreateProjectInput {
+                    name: "Allowed".into(),
+                    repo_root_path: allowed_dir.to_string_lossy().into_owned(),
+                    default_agent_id: Some("codex".into()),
+                    default_model_id: None,
+                    default_reasoning_effort: None,
+                    default_inference_speed: None,
+                    default_execution_mode: Some(AgentExecutionMode::Supervised),
+                    max_execution_mode: None,
+                    worktree_policy: Some(WorktreePolicy::default()),
+                    ssh: None,
+                    system_prompt: None,
+                },
+                false,
+                None,
+            )
+            .unwrap();
+        let blocked_proj = engine
+            .store_arc()
+            .create_project(
+                CreateProjectInput {
+                    name: "Blocked".into(),
+                    repo_root_path: blocked_dir.to_string_lossy().into_owned(),
+                    default_agent_id: Some("codex".into()),
+                    default_model_id: None,
+                    default_reasoning_effort: None,
+                    default_inference_speed: None,
+                    default_execution_mode: Some(AgentExecutionMode::Supervised),
+                    max_execution_mode: None,
+                    worktree_policy: Some(WorktreePolicy::default()),
+                    ssh: None,
+                    system_prompt: None,
+                },
+                false,
+                None,
+            )
+            .unwrap();
+
+        let allowed_thread = engine
+            .create_thread(CreateThreadInput {
+                project_id: Some(allowed_proj.project_id.clone()),
+                title: Some("Delete me".into()),
+                agent_id: Some("codex".into()),
+                model_id: None,
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: None,
+            })
+            .unwrap();
+        let blocked_thread = engine
+            .create_thread(CreateThreadInput {
+                project_id: Some(blocked_proj.project_id.clone()),
+                title: Some("Out of scope".into()),
+                agent_id: Some("codex".into()),
+                model_id: None,
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: None,
+            })
+            .unwrap();
+
+        svc.start_on("127.0.0.1:0", false).await.unwrap();
+
+        // Device 1: allowed_proj only, manage_threads = true, workspace_actions = false
+        let scope = DeviceScope {
+            all_local_projects: false,
+            all_online_ssh_projects: false,
+            project_ids: vec![allowed_proj.project_id.clone()],
+            excluded_project_ids: Vec::new(),
+            allow_direct_chats: true,
+        };
+        let caps_no_ws = DeviceCapabilities {
+            workspace_actions: false,
+            ..DeviceCapabilities::default()
+        };
+        let phone_kp = StaticKeypair::generate().unwrap();
+        let (mut enc, _) =
+            pair_phone_with_caps(&svc, &phone_kp, Some(scope.clone()), Some(caps_no_ws)).await;
+
+        async fn rpc(
+            enc: &mut EncryptedWsStream<TcpStream>,
+            req_id: &str,
+            payload: RemoteRequestPayload,
+        ) -> (ControlResponse, Vec<ControlEventPayload>) {
+            enc.send_json(&WireFrame::Request(ControlRequest::new(req_id, payload)))
+                .await
+                .unwrap();
+            let mut events = Vec::new();
+            loop {
+                let frame = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    enc.recv_json::<WireFrame>(),
+                )
+                .await
+                .expect("timed out waiting for rpc response")
+                .unwrap();
+                match frame {
+                    WireFrame::Response(r) if r.request_id == req_id => return (r, events),
+                    WireFrame::Event(ev) => events.push(ev.payload),
+                    _ => {}
+                }
+            }
+        }
+
+        // Out-of-scope preview and delete must be rejected
+        let (resp, _) = rpc(
+            &mut enc,
+            "req-prev-blocked",
+            RemoteRequestPayload::ThreadsPreviewDelete {
+                thread_id: blocked_thread.thread_id.clone(),
+            },
+        )
+        .await;
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, RemoteErrorCode::Forbidden);
+
+        let (resp, _) = rpc(
+            &mut enc,
+            "req-del-blocked",
+            RemoteRequestPayload::ThreadsDelete {
+                thread_id: blocked_thread.thread_id.clone(),
+                keep_workspaces: true,
+            },
+        )
+        .await;
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, RemoteErrorCode::Forbidden);
+
+        // Removing local workspace without `workspace_actions` capability must be forbidden
+        let (resp, _) = rpc(
+            &mut enc,
+            "req-del-no-ws",
+            RemoteRequestPayload::ThreadsDelete {
+                thread_id: allowed_thread.thread_id.clone(),
+                keep_workspaces: false,
+            },
+        )
+        .await;
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, RemoteErrorCode::Forbidden);
+
+        // Preview in-scope thread succeeds and returns DeletionEntry
+        let (resp, _) = rpc(
+            &mut enc,
+            "req-prev-ok",
+            RemoteRequestPayload::ThreadsPreviewDelete {
+                thread_id: allowed_thread.thread_id.clone(),
+            },
+        )
+        .await;
+        assert!(resp.ok);
+        let entries = resp.result.unwrap();
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["threadId"], allowed_thread.thread_id);
+        assert_eq!(entries[0]["state"], "shared");
+
+        // Deleting in-scope thread with keep_workspaces=true succeeds, removes from store, and emits ThreadDeleted
+        let (resp, mut events) = rpc(
+            &mut enc,
+            "req-del-ok",
+            RemoteRequestPayload::ThreadsDelete {
+                thread_id: allowed_thread.thread_id.clone(),
+                keep_workspaces: true,
+            },
+        )
+        .await;
+        assert!(resp.ok);
+        assert!(engine.store_arc().get_thread(&allowed_thread.thread_id).is_err());
+
+        // Wait briefly for ThreadDeleted event if it arrived right after the RPC response
+        let mut saw_deleted = events.iter().any(|ev| {
+            matches!(
+                ev,
+                ControlEventPayload::ThreadDeleted { thread_id } if thread_id == &allowed_thread.thread_id
+            )
+        });
+        while !saw_deleted {
+            let frame = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                enc.recv_json::<WireFrame>(),
+            )
+            .await
+            .expect("expected ThreadDeleted control event")
+            .unwrap();
+            if let WireFrame::Event(ev) = frame {
+                events.push(ev.payload);
+                saw_deleted = events.iter().any(|e| {
+                    matches!(
+                        e,
+                        ControlEventPayload::ThreadDeleted { thread_id } if thread_id == &allowed_thread.thread_id
+                    )
+                });
+            }
+        }
+        assert!(saw_deleted);
+
+        // Idempotent retry with the same requestId returns the cached OK receipt instead of NotFound
+        let (retry_resp, _) = rpc(
+            &mut enc,
+            "req-del-ok",
+            RemoteRequestPayload::ThreadsDelete {
+                thread_id: allowed_thread.thread_id.clone(),
+                keep_workspaces: true,
+            },
+        )
+        .await;
+        assert!(retry_resp.ok);
+
+        // Device 2: manage_threads = false must be denied
+        let phone2_kp = StaticKeypair::generate().unwrap();
+        let caps_no_manage = DeviceCapabilities {
+            manage_threads: false,
+            ..DeviceCapabilities::default()
+        };
+        let (mut enc2, _) =
+            pair_phone_with_caps(&svc, &phone2_kp, None, Some(caps_no_manage)).await;
+        let (resp, _) = rpc(
+            &mut enc2,
+            "req-del-no-manage",
+            RemoteRequestPayload::ThreadsDelete {
+                thread_id: blocked_thread.thread_id.clone(),
+                keep_workspaces: true,
+            },
+        )
+        .await;
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, RemoteErrorCode::Forbidden);
 
         svc.stop().unwrap();
     }
