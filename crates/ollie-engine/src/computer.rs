@@ -1790,6 +1790,7 @@ mod tests {
         let mut settings = engine.store.get_settings().unwrap();
         settings.browser_use.enabled = false;
         settings.computer_use.enabled = true;
+        settings.prototype_use.enabled = false;
         engine.update_settings(settings).unwrap();
 
         let servers_initial = engine.resolve_turn_mcp_servers(AgentExecutionMode::Auto);

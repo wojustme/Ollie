@@ -1878,9 +1878,10 @@ async fn current_chrome_can_cancel_pending_approval_and_respects_disabled_settin
         engine.current_chrome_status().await.unwrap().state,
         State::Connecting
     );
-    assert!(engine
+    assert!(!engine
         .resolve_turn_mcp_servers(AgentExecutionMode::Plan)
-        .is_empty());
+        .iter()
+        .any(|s| s.id == crate::BUILTIN_BROWSER_MCP_ID));
     engine.disconnect_current_chrome();
     assert!(matches!(pending.await, Err(OllieError::Cancelled(_))));
     assert_eq!(
@@ -1963,9 +1964,10 @@ async fn current_chrome_uses_live_targets_without_overwriting_manual_settings() 
     })
     .await
     .expect("Chrome connection should be lost after managed browser shutdown");
-    assert!(engine
+    assert!(!engine
         .resolve_turn_mcp_servers(AgentExecutionMode::Auto)
-        .is_empty());
+        .iter()
+        .any(|s| s.id == crate::BUILTIN_BROWSER_MCP_ID));
 }
 
 fn ssh_create_input(ssh: ollie_core::SshBinding, path: String) -> CreateProjectInput {

@@ -5,12 +5,15 @@ import { externalGroup, TOOL_LABELS } from "../ipc/ollieTools.ts";
 export function toolDisplayName(name: string, builtin: boolean, t: I18nContextValue["t"]) {
   if (name === "subAgentActivity") return t("subAgentActivity");
   if (name === "collabAgentToolCall") return t("subAgentCollaboration");
+  const normalizedProto = name.replace(/^(?:mcp__)?ollie_prototype(?:__|\/|:)/i, "");
+  switch (normalizedProto) {
+    case "list_prototypes": return t("ollieListPrototypes");
+    case "read_prototype": return t("ollieReadPrototype");
+    case "publish_prototype": return t("olliePublishPrototype");
+    case "patch_prototype": return t("olliePatchPrototype");
+  }
   if (builtin) {
     switch (name) {
-      case "list_prototypes": return t("ollieListPrototypes");
-      case "read_prototype": return t("ollieReadPrototype");
-      case "publish_prototype": return t("olliePublishPrototype");
-      case "patch_prototype": return t("olliePatchPrototype");
       case "list_files": return t("ollieListFiles");
       case "read_file": return t("ollieReadFile");
       case "search_text": return t("ollieSearchText");

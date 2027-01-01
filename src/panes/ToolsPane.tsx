@@ -4,12 +4,14 @@ import { useI18n } from "../i18n";
 import {
   DEFAULT_BROWSER_USE_SETTINGS,
   DEFAULT_COMPUTER_USE_SETTINGS,
+  DEFAULT_PROTOTYPE_USE_SETTINGS,
   useStoreSelector,
 } from "../ipc/store";
 import type { AppSettings } from "../ipc/types";
 import { BrowserUseSection } from "./BrowserUseSection";
 import { ComputerUseSection } from "./ComputerUseSection";
 import { ExternalMcpSection } from "./ExternalMcpSection";
+import { PrototypeUseSection } from "./PrototypeUseSection";
 import { SearchFallbackSection } from "./SearchFallbackSection";
 import "./tools-pane.css";
 
@@ -26,6 +28,11 @@ const builtins = [
     id: "computer",
     section: ComputerUseSection,
     enabled: (s: AppSettings) => s.computerUse?.enabled ?? DEFAULT_COMPUTER_USE_SETTINGS.enabled,
+  },
+  {
+    id: "prototype",
+    section: PrototypeUseSection,
+    enabled: (s: AppSettings) => s.prototypeUse?.enabled ?? DEFAULT_PROTOTYPE_USE_SETTINGS.enabled,
   },
   {
     id: "search",

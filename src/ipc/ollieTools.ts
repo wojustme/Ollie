@@ -10,7 +10,7 @@ export function enabledMcpServices(settings: AppSettings) {
   for (const server of settings.mcpServers ?? []) {
     const id = server.id.trim().toLowerCase();
     if (!server.enabled || !server.command.trim() || !/^[a-zA-Z0-9_-]{1,128}$/.test(server.id.trim()) || id === "ollie_browser" ||
-      id === "ollie_computer" || servers.has(id)) continue;
+      id === "ollie_computer" || id === "ollie_prototype" || servers.has(id)) continue;
     servers.set(id, { id: server.id.trim(), name: server.name.trim() || server.id.trim() });
   }
   return [...servers.values()];
@@ -20,6 +20,20 @@ export function webAutoAvailable(hasTools = true) {
   return hasTools;
 }
 
+export function browserAutoAvailable(
+  settings: AppSettings,
+  mode: AgentExecutionMode,
+  chrome?: CurrentChromeStatus | null,
+  remote?: SshBinding | null,
+) {
+  if (remote || mode === "plan" || settings.browserUse?.enabled === false) return false;
+  if (chrome?.state === "lost" || chrome?.state === "connecting") return false;
+  if (chrome?.state === "connected" && !chrome.selectedTargetId && chrome.source !== "extension") {
+    return false;
+  }
+  return true;
+}
+
 export function computerAutoAvailable(
   settings: AppSettings,
   mode: AgentExecutionMode,
@@ -27,6 +41,33 @@ export function computerAutoAvailable(
   remote?: SshBinding | null,
 ) {
   return !remote && !!settings.computerUse?.enabled && mode !== "plan" && scope?.mode !== "paused";
+}
+
+export function isBuiltinMcpCli(agentId: string): boolean {
+  return agentId === "codex" || agentId === "claude" || agentId === "antigravity" || agentId === "dsh";
+}
+
+export function prototypeAutoAvailable(
+  settings: AppSettings,
+  builtinToolsSupported: boolean,
+  agentId: string,
+  remote?: SshBinding | null,
+): boolean {
+  if (settings.prototypeUse?.enabled === false) return false;
+  if (builtinToolsSupported) return true;
+  return !remote && isBuiltinMcpCli(agentId);
+}
+
+export function prototypeDisabledReason(
+  settings: AppSettings,
+  builtinToolsSupported: boolean,
+  agentId: string,
+  remote?: SshBinding | null,
+): "olliePrototypeOff" | "olliePrototypeSshOff" | null {
+  if (settings.prototypeUse?.enabled === false) return "olliePrototypeOff";
+  if (builtinToolsSupported) return null;
+  if (remote && isBuiltinMcpCli(agentId)) return "olliePrototypeSshOff";
+  return null;
 }
 
 export function toolDisabledReason(

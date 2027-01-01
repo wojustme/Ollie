@@ -16,12 +16,19 @@ pub(super) enum TurnRole {
         reviewer: Option<&'static str>,
         capture_snapshots: bool,
         edited: bool,
+        prototype_only: bool,
+        prototype_mcp_active: bool,
+        allow_prototype_publish: bool,
     },
     // Keep the isolated working directory alive until the CLI exits.
     Reviewer {
         _workspace: Option<tempfile::TempDir>,
         remote: Option<Box<remote::RemoteTurn>>,
     },
+}
+
+fn is_builtin_mcp_cli(agent_id: &str) -> bool {
+    matches!(agent_id, "codex" | "claude" | "antigravity" | "dsh")
 }
 
 // Do not infer execution consent from a saved thread mode, CLI session,
@@ -254,8 +261,19 @@ impl OllieEngine {
             .unwrap_or(thread.execution_mode)
             .clamp_to_ceiling(project.as_ref().and_then(|p| p.max_execution_mode));
 
-        let pure_prototype_turn =
-            in_process && ollie_core::is_prototype_only_turn(&input.prompt);
+        let prototype_enabled = self
+            .store
+            .get_settings()
+            .map(|s| s.prototype_use.enabled)
+            .unwrap_or(true);
+        let cli_has_prototype_mcp =
+            !in_process && ssh.is_none() && prototype_enabled && is_builtin_mcp_cli(&agent_id);
+        let prototype_selection = ollie_core::is_prototype_selection_prompt(&input.prompt);
+        let prototype_impl =
+            ollie_core::is_prototype_implementation_request(&input.prompt) && !prototype_selection;
+        let pure_prototype_turn = (in_process || cli_has_prototype_mcp)
+            && prototype_enabled
+            && ollie_core::is_prototype_only_turn(&input.prompt);
         let llm = if in_process {
             if inference_speed.is_some() {
                 return Err(OllieError::InvalidInput(
@@ -304,7 +322,8 @@ impl OllieEngine {
                 let prototype_impl =
                     ollie_core::is_prototype_implementation_request(&input.prompt)
                         && !prototype_selection;
-                let prototype_only = ollie_core::is_prototype_only_turn(&input.prompt);
+                let prototype_only =
+                    prototype_enabled && ollie_core::is_prototype_only_turn(&input.prompt);
                 target.extended_read =
                     input.allow_project_read && (input.project_read_version == Some(2) || actions);
                 target.allow_actions =
@@ -339,12 +358,16 @@ impl OllieEngine {
                     .map(|a| a.path.clone())
                     .collect();
                 tokio::task::spawn_blocking(move || {
-                    if target.can_plan() {
+                    if target.can_plan() && prototype_enabled {
                         target.prototype_store = Some(Arc::clone(&store));
                         target.prototype_publish = !prototype_impl;
                     }
                     let mut retained_reference_images = 0usize;
-                    if target.model.vision && target.images.len() < 3 && !prototype_impl {
+                    if target.model.vision
+                        && target.images.len() < 3
+                        && !prototype_impl
+                        && prototype_enabled
+                    {
                         let should_retain =
                             prototype_only || !store.list_prototypes(&id, before)?.is_empty();
                         if should_retain {
@@ -470,19 +493,30 @@ impl OllieEngine {
             lease.lock_workspace(&workspace_dir)?;
         }
 
-        // For CLI agents (Claude Code / Codex / Gemini CLI) implementing or
-        // referencing a saved prototype, materialize a read-only HTML snapshot
-        // under `.ollie/prototypes/` (excluded via `.git/info/exclude`) before
-        // taking any Git pre-turn snapshot.
+        // When local MCP-capable CLIs have `ollie_prototype` enabled, read/write
+        // prototypes directly over the host bridge with zero files written into the
+        // workspace; only fall back to `.ollie/prototypes/` or remote excerpts when
+        // prototype MCP is unavailable (toggle off, custom generic-stdio, or SSH).
         let cli_prototype_note = if !in_process {
-            materialize_cli_prototype_reference(
-                &self.store,
-                &thread.thread_id,
-                input.edit_from_seq,
-                &input.prompt,
-                &workspace_dir,
-                remote.is_none() && project.is_some(),
-            )?
+            if cli_has_prototype_mcp {
+                build_cli_prototype_mcp_note(
+                    &self.store,
+                    &thread.thread_id,
+                    input.edit_from_seq,
+                    &input.prompt,
+                    pure_prototype_turn,
+                    prototype_impl,
+                )?
+            } else {
+                materialize_cli_prototype_reference(
+                    &self.store,
+                    &thread.thread_id,
+                    input.edit_from_seq,
+                    &input.prompt,
+                    &workspace_dir,
+                    remote.is_none() && project.is_some(),
+                )?
+            }
         } else {
             None
         };
@@ -722,10 +756,17 @@ impl OllieEngine {
 
         // Spawn asynchronous turn runner task.
         let engine = Arc::clone(self);
+        let cli_effective_mode = if pure_prototype_turn && !in_process {
+            // Enforce read-only workspace sandbox + mandatory permission gate without
+            // putting Codex into text-only `plan` collaboration mode.
+            AgentExecutionMode::Supervised
+        } else {
+            execution_mode
+        };
         let mcp_servers = if remote.is_some() || in_process {
             Vec::new()
         } else {
-            self.resolve_turn_mcp_servers(execution_mode)
+            self.resolve_turn_mcp_servers(cli_effective_mode)
         };
         let cli_prompt = match cli_prototype_note {
             Some(note) => format!("{}{note}", input.prompt),
@@ -742,7 +783,7 @@ impl OllieEngine {
             model_id,
             reasoning_effort,
             inference_speed,
-            execution_mode,
+            execution_mode: cli_effective_mode,
             native_session_id,
             account: selected_account,
             api_key_secret,
@@ -764,6 +805,9 @@ impl OllieEngine {
                         reviewer,
                         capture_snapshots,
                         edited: input.edit_from_seq.is_some(),
+                        prototype_only: pure_prototype_turn,
+                        prototype_mcp_active: cli_has_prototype_mcp,
+                        allow_prototype_publish: !prototype_impl,
                     },
                     lease,
                 )
@@ -804,13 +848,25 @@ impl OllieEngine {
 
         let edit =
             matches!(&role, TurnRole::Writer { edited: true, .. }).then_some(turn_id.as_str());
-        let (binding, reviewer, capture_snapshots, remote, llm) = match &mut role {
+        let (
+            binding,
+            reviewer,
+            capture_snapshots,
+            remote,
+            llm,
+            prototype_only,
+            prototype_mcp_active,
+            allow_prototype_publish,
+        ) = match &mut role {
             TurnRole::Writer {
                 binding,
                 llm,
                 remote,
                 reviewer,
                 capture_snapshots,
+                prototype_only,
+                prototype_mcp_active,
+                allow_prototype_publish,
                 ..
             } => (
                 Some(binding),
@@ -818,8 +874,13 @@ impl OllieEngine {
                 *capture_snapshots,
                 remote.as_deref(),
                 llm.take(),
+                *prototype_only,
+                *prototype_mcp_active,
+                *allow_prototype_publish,
             ),
-            TurnRole::Reviewer { remote, .. } => (None, None, false, remote.as_deref(), None),
+            TurnRole::Reviewer { remote, .. } => {
+                (None, None, false, remote.as_deref(), None, false, false, false)
+            }
         };
         let is_review = binding.is_none();
         let builtin = llm.is_some();
@@ -840,6 +901,17 @@ impl OllieEngine {
             } else {
                 None
             };
+        let prototype_turn_guard =
+            if remote.is_none() && !is_review && !builtin && prototype_mcp_active {
+                Some(self.prototypes.register_turn(
+                    &thread_id,
+                    &turn_id,
+                    request.workspace_root.clone(),
+                    allow_prototype_publish,
+                ))
+            } else {
+                None
+            };
         let (permission_gate, question_gate): (Arc<dyn PermissionGate>, Arc<dyn QuestionGate>) =
             if builtin {
                 (
@@ -856,9 +928,10 @@ impl OllieEngine {
                 )
             } else {
                 (
-                    Arc::new(EnginePermissionGate::new(
+                    Arc::new(EnginePermissionGate::new_with_prototype_isolation(
                         Arc::clone(self),
                         request.execution_mode,
+                        prototype_only,
                     )),
                     Arc::new(EngineQuestionGate {
                         engine: Arc::clone(self),
@@ -1038,6 +1111,7 @@ impl OllieEngine {
             self.llm.controls.lock().remove(&turn_id);
         }
         // Release any active Computer-Use turn lease and hide the HUD as soon as the agent finishes.
+        drop(prototype_turn_guard);
         drop(computer_turn_guard);
         let selected_account = request.account;
         let workspace_dir = request.workspace_root;
@@ -1703,6 +1777,47 @@ fn select_referenced_prototype<'a>(
         return prototypes.last();
     }
     None
+}
+
+/// Build layered on-demand MCP instructions for local CLI turns that have
+/// `ollie_prototype` mounted, avoiding any `.ollie/prototypes/` disk writes and
+/// adding zero prompt overhead to ordinary coding turns.
+pub(crate) fn build_cli_prototype_mcp_note(
+    store: &OllieStore,
+    thread_id: &str,
+    before_seq: Option<i64>,
+    prompt: &str,
+    pure_prototype_turn: bool,
+    prototype_impl: bool,
+) -> OllieResult<Option<String>> {
+    if prototype_impl {
+        let prototypes = store.list_prototypes(thread_id, before_seq)?;
+        let header = if let Some(chosen) = select_referenced_prototype(&prototypes, prompt) {
+            let clean_title: String = chosen
+                .title
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(120)
+                .collect();
+            format!(
+                "Target prototype: {clean_title} ({} V{}).\n",
+                chosen.prototype_id, chosen.version
+            )
+        } else {
+            String::new()
+        };
+        return Ok(Some(format!(
+            "\n\n[Ollie Prototype MCP — Design Reference Only]\n{header}{}",
+            llm::runner::PROTOTYPE_IMPLEMENT_INSTRUCTIONS
+        )));
+    }
+    if pure_prototype_turn {
+        return Ok(Some(format!(
+            "\n\n[Ollie Interactive Prototype MCP]\nUse the `ollie_prototype` MCP tools (`list_prototypes`, `read_prototype`, `publish_prototype`, `patch_prototype`) for this turn. Do NOT write files to the project workspace or run shell commands.\n{}",
+            llm::runner::PROTOTYPE_INSTRUCTIONS
+        )));
+    }
+    Ok(None)
 }
 
 /// For CLI agents (Claude Code / Codex / Gemini CLI), materialize a read-only

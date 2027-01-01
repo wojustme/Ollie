@@ -101,16 +101,29 @@ async fn web_is_independent_of_project_access_and_prompts_in_supervised_and_plan
     finish(&bridge, &next).await;
     let requests = server.await.unwrap();
     let defs = &requests[1]["tools"];
-    assert_eq!(defs.as_array().unwrap().len(), 7);
-    assert_eq!(defs[0]["function"]["name"], "update_plan");
-    assert_eq!(defs[3]["function"]["name"], "list_prototypes");
-    assert_eq!(defs[4]["function"]["name"], "read_prototype");
-    assert_eq!(defs[5]["function"]["name"], "publish_prototype");
-    assert_eq!(defs[6]["function"]["name"], "patch_prototype");
+    let def_names: Vec<&str> = defs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str())
+        .collect();
+    assert_eq!(def_names[0], "update_plan");
+    for expected in [
+        "web_search",
+        "web_fetch",
+        "browser_tabs",
+        "list_prototypes",
+        "read_prototype",
+        "publish_prototype",
+        "patch_prototype",
+    ] {
+        assert!(def_names.contains(&expected), "missing {expected} in {def_names:?}");
+    }
     assert!(!defs.to_string().contains("list_files"));
     assert!(requests[2].get("tools").is_none());
     let next_tools = requests.last().unwrap()["tools"].to_string();
     assert!(next_tools.contains("web_search") && next_tools.contains("web_fetch"));
+    assert!(!next_tools.contains("browser_tabs"));
     assert!(!next_tools.contains("list_files") && !next_tools.contains("computer_windows"));
     assert!(!requests
         .last()
@@ -357,11 +370,11 @@ async fn full_access_applies_to_this_thread_until_lowered_without_adding_tools()
     let paused_tools = requests[3]["tools"].to_string();
     assert!(!paused_tools.contains("computer_windows"));
     assert!(paused_tools.contains("web_search") && paused_tools.contains("web_fetch"));
-    assert!(!paused_tools.contains("browser_tabs") && !paused_tools.contains("list_files"));
+    assert!(paused_tools.contains("browser_tabs") && !paused_tools.contains("list_files"));
     let auto_tools = requests[4]["tools"].to_string();
     assert!(auto_tools.contains("computer_windows"));
     assert!(auto_tools.contains("web_search") && auto_tools.contains("web_fetch"));
-    assert!(!auto_tools.contains("browser_tabs") && !auto_tools.contains("list_files"));
+    assert!(auto_tools.contains("browser_tabs") && !auto_tools.contains("list_files"));
 }
 
 #[tokio::test]
@@ -520,10 +533,10 @@ async fn computer_use_auto_exposes_when_enabled_and_respects_approval_scope_and_
     assert!(first_tools.contains("web_search"));
     assert!(first_tools.contains("web_fetch"));
     assert!(
-        first_tools.find("web_search").unwrap() < first_tools.find("computer_windows").unwrap(),
-        "web_search must be declared ahead of computer_* tools"
+        first_tools.find("web_search").unwrap() < first_tools.find("browser_tabs").unwrap()
+            && first_tools.find("browser_tabs").unwrap() < first_tools.find("computer_windows").unwrap(),
+        "tool declaration order must enforce web_search < browser_tabs < computer_windows"
     );
-    assert!(!first_tools.contains("browser_tabs"));
     assert!(!first_tools.contains("list_files"));
     let first_system = requests[1]["messages"].to_string();
     assert!(first_system.contains("Tool selection priority: web_search / web_fetch > browser_* > computer_*."));
@@ -533,6 +546,11 @@ async fn computer_use_auto_exposes_when_enabled_and_respects_approval_scope_and_
         let tools_json = requests[idx]["tools"].to_string();
         assert!(!tools_json.contains("computer_windows"));
         assert!(tools_json.contains("web_search") && tools_json.contains("web_fetch"));
+        if idx == 6 {
+            assert!(!tools_json.contains("browser_tabs"));
+        } else {
+            assert!(tools_json.contains("browser_tabs"));
+        }
     }
     // requests[8]: probe, requests[9]: no-tools model — no tools at all
     assert!(requests.last().unwrap().get("tools").is_none());
@@ -615,6 +633,7 @@ async fn web_search_auto_exposes_before_browser_and_computer_with_priority_promp
 
     let plan_tools = requests[3]["tools"].to_string();
     assert!(plan_tools.contains("web_search") && plan_tools.contains("web_fetch"));
+    assert!(!plan_tools.contains("browser_tabs"));
     assert!(!plan_tools.contains("computer_windows"));
 
     let combined_tools = requests[5]["tools"].to_string();

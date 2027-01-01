@@ -41,6 +41,7 @@ test("MCP validation rejects missing fields, reserved IDs and duplicate renames"
     ["id", "bad id", "mcpValidationIdFormat"],
     ["id", "OLLIE_BROWSER", "mcpValidationIdReserved"],
     ["id", "ollie_computer", "mcpValidationIdReserved"],
+    ["id", "ollie_prototype", "mcpValidationIdReserved"],
     ["id", "Other", "mcpValidationIdDuplicate"],
     ["name", "", "mcpValidationNameRequired"],
     ["command", " ", "mcpValidationCommandRequired"],

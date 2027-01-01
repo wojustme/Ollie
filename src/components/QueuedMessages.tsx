@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from "react";
 import { Compass, GripVertical, ListOrdered, Loader2, Paperclip, Pencil, Play, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { computerAutoAvailable, TOOL_LABELS, toolStateIssue, toolsAvailable, webAutoAvailable } from "../ipc/ollieTools";
+import { browserAutoAvailable, computerAutoAvailable, TOOL_LABELS, toolStateIssue, toolsAvailable, webAutoAvailable } from "../ipc/ollieTools";
 import { builtinInputIssue, builtinModelName, findBuiltinModel, isBuiltinAgent, PROJECT_EXECUTION_VERSION, PROJECT_READ_VERSION } from "../ipc/builtin";
 import { queueContextChanged, queueNeedsReview, storeActions, useStoreSelector, type MessageQueue, type QueueSettings } from "../ipc/store";
 import { formatEffortLabel, formatModeLabel, getAgentMeta } from "../utils/agents";
@@ -118,6 +118,7 @@ export const QueuedMessages = React.memo(function QueuedMessages({
   const agents = useStoreSelector((s) => s.customAgents);
   const config = useStoreSelector((s) => s.llmConfig);
   const appSettings = useStoreSelector((s) => s.settings);
+  const chromeStatus = useStoreSelector((s) => s.chromeStatus);
   const threadComputerScope = useStoreSelector((s) => s.threadComputerScopes[threadId]);
   const runningAgent = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.agentId);
   const runningModel = useStoreSelector((s) => s.turnsByThread[threadId]?.at(-1)?.modelId);
@@ -200,11 +201,14 @@ export const QueuedMessages = React.memo(function QueuedMessages({
           const itemTarget = builtin ? findBuiltinModel(config, settings.modelId) : undefined;
           const explicitGrants = input.toolGrants ?? [];
           const autoWeb = builtin && webAutoAvailable(!!itemTarget?.model.tools) && !explicitGrants.includes("web");
+          const autoBrowser = builtin && !!itemTarget?.model.tools && !explicitGrants.includes("browser") &&
+            browserAutoAvailable(appSettings, settings.executionMode, chromeStatus, project?.ssh);
           const autoComputer = builtin && !!itemTarget?.model.tools && !explicitGrants.includes("computer") &&
-            computerAutoAvailable(appSettings, settings.executionMode, threadComputerScope);
+            computerAutoAvailable(appSettings, settings.executionMode, threadComputerScope, project?.ssh);
           const effectiveGrants = [
             ...explicitGrants,
             ...(autoWeb ? ["web" as const] : []),
+            ...(autoBrowser ? ["browser" as const] : []),
             ...(autoComputer ? ["computer" as const] : []),
           ];
           const model = builtin ? builtinModelName(config, settings.modelId) : settings.modelId;

@@ -56,8 +56,8 @@ import {
 } from "./RichMarkdownInput";
 import { QueuedMessages } from "./QueuedMessages";
 import { AttachmentList } from "./AttachmentList";
-import { isOllieDocument } from "../ipc/attachmentBatch";
-import { toolDisabledReason, toolStateIssue } from "../ipc/ollieTools";
+import { isOllieDocument, MAX_ATTACHMENTS } from "../ipc/attachmentBatch";
+import { prototypeAutoAvailable, toolDisabledReason, toolStateIssue } from "../ipc/ollieTools";
 import { useComposerAttachments } from "./useComposerAttachments";
 import { SshOffline, useSshOnline } from "./SshStatus";
 import { useProjectAgents } from "./useProjectAgents";
@@ -260,6 +260,12 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
     : null;
   const toolsSupported = composingBuiltin && !!readTarget?.model.tools &&
     (!queueEdit || !queueContextChanged(queueEdit, thread, project));
+  const prototypeSupported = prototypeAutoAvailable(
+    settings,
+    toolsSupported,
+    queueEdit?.settings.agentId ?? agentId,
+    ssh,
+  );
   const canRead = !!project && toolsSupported;
   const mode = clampExecutionMode(options.executionMode, project?.maxExecutionMode);
   const canUseTools = toolsSupported && !pendingChoice &&
@@ -283,7 +289,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
   const computerSelected = selectedTools.includes("computer") || queue?.items.some(item => item.input.toolGrants?.includes("computer"));
   useEffect(() => { if (!validExternal) setExternal(null); }, [validExternal]);
   const toggleTool = (group: OllieToolGrant) => {
-    if (group === "computer" && !selectedTools.includes(group)) return;
+    if ((group === "web" || group === "browser" || group === "computer") && !selectedTools.includes(group)) return;
     if (!canUseTools || toolDisabledReason(group, settings, mode, ssh)) return;
     setExternal({ scope: toolScope, groups: selectedTools.includes(group)
       ? selectedTools.filter(g => g !== group) : [...selectedTools, group] });
@@ -470,7 +476,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
     !staging &&
     (!autoReview || reviewAvailable);
   const hasContent = !!prompt.trim() || attachments.length > 0;
-  const canSubmit = (!region || (toolsSupported && !!prompt.trim())) && hasContent && !toolIssue && !checkingScope && (queueEdit
+  const canSubmit = (!region || (prototypeSupported && !!prompt.trim())) && hasContent && !toolIssue && !checkingScope && (queueEdit
     ? !pending && !pickingFolder && !inputIssue
     : readyToSend && !forking && !(queueing && (reEdit || isDraft)));
 
@@ -499,7 +505,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
         { cmd: "/full-access", desc: t("slashFullAccessDesc"), run: () => handleModeChange("auto") }
       );
     }
-    if (builtin && toolsSupported) {
+    if (prototypeSupported) {
       items.push({
         cmd: "/prototype",
         desc: t("slashPrototypeDesc"),
@@ -1036,7 +1042,7 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
                 ))}
               </div>
             )}
-            {!toolsSupported && <span>{locale === "zh-CN" ? "请选择支持工具的内置模型" : "Select a tool-capable built-in model"}</span>}
+            {!prototypeSupported && <span>{t("olliePrototypeOff")}</span>}
             <button
               type="button"
               className="icon-btn"
@@ -1124,12 +1130,8 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
               busy={busy}
               queueEdit={!!queueEdit}
               composingBuiltin={composingBuiltin}
+              agentId={queueEdit?.settings.agentId ?? agentId}
               ssh={ssh}
-              attachmentLabel={attachmentLabel}
-              attachmentHint={attachmentHint}
-              attachmentsCount={attachments.length}
-              attachDisabled={forking || !!pending}
-              onPickFiles={() => void fileInput.pickFiles()}
               canMentionWorkspace={canMentionWorkspace}
               mentionHint={mentionHint}
               onMentionInsert={triggerMentionInsert}
@@ -1151,6 +1153,18 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
               selectedSkill={ollieSkill}
               onPickSkill={(skill) => setPickedSkill(skill ? { scope: toolScope, skill } : null)}
             />
+
+            <button
+              type="button"
+              className={queueEdit ? "btn btn-sm compose-queue-attach" : "icon-btn composer-attach-btn"}
+              title={`${attachmentLabel} · ${composingBuiltin ? attachmentHint + "\n" : ""}${t("attachmentsLimit")}`}
+              aria-label={attachmentLabel}
+              disabled={forking || !!pending || attachments.length >= MAX_ATTACHMENTS}
+              onClick={() => void fileInput.pickFiles()}
+            >
+              <Paperclip size={15} />
+              {queueEdit && <span>{attachmentLabel}</span>}
+            </button>
 
             {queueEdit ? (
               <>
@@ -1188,48 +1202,48 @@ export const Composer: React.FC<ComposerProps> = React.memo(({
                   </button>
                 )}
 
-                {((!builtin || toolsSupported) || (settings.computerUse?.enabled && !ssh && (controlsComputer || computerSelected))) && (
-                  <span className="composer-toolbar-divider" aria-hidden="true" />
-                )}
-
-                {(!builtin || toolsSupported) && (
-                  <Select
-                    className={`compose-permissions mode-${mode}`}
-                    size="compact"
-                    prefix={<ModeIcon size={13.5} />}
-                    value={mode}
-                    options={modeOptions}
-                    disabled={busy || !!pending}
-                    onChange={handleModeChange}
-                    ariaLabel={`${t("composePermissions")} · ${formatModeLabel(mode, t)}`}
-                    menuMinWidth={340}
-                    footer={
-                      <div className="compose-permission-scope">
-                        {project?.maxExecutionMode && modeOptions.some(option => option.locked) && (
-                          <strong>
-                            <Lock size={12} />{t("modeCappedByProject")} · {formatModeLabel(project.maxExecutionMode, t)}
-                          </strong>
-                        )}
-                        {canRead && readTarget ? (
-                          <>
-                            {t(mode === "plan" ? "ollieReadScope" : "ollieExecuteScope",
-                              { provider: providerLabel(readTarget.provider, locale === "zh-CN") })}
-                            {mode !== "plan" && !project.isGitRepo && <strong>{t("ollieNoUndo")}</strong>}
-                          </>
-                        ) : t(permissionScope)}
-                      </div>
-                    }
-                  />
-                )}
-
                 {settings.computerUse?.enabled && !ssh && ((!builtin || toolsSupported) || controlsComputer || computerSelected) && (
-                  <ComputerScopePill threadId={thread.threadId} />
+                  <>
+                    <span className="composer-toolbar-divider" aria-hidden="true" />
+                    <ComputerScopePill threadId={thread.threadId} />
+                  </>
                 )}
               </>
             )}
           </div>
 
           <div className="composer-actions">
+            {!queueEdit && (!builtin || toolsSupported) && (
+              <Select
+                className={`compose-permissions mode-${mode}`}
+                size="compact"
+                prefix={<ModeIcon size={13.5} />}
+                value={mode}
+                options={modeOptions}
+                disabled={busy || !!pending}
+                onChange={handleModeChange}
+                ariaLabel={`${t("composePermissions")} · ${formatModeLabel(mode, t)}`}
+                menuMinWidth={340}
+                menuAlign="right"
+                footer={
+                  <div className="compose-permission-scope">
+                    {project?.maxExecutionMode && modeOptions.some(option => option.locked) && (
+                      <strong>
+                        <Lock size={12} />{t("modeCappedByProject")} · {formatModeLabel(project.maxExecutionMode, t)}
+                      </strong>
+                    )}
+                    {canRead && readTarget ? (
+                      <>
+                        {t(mode === "plan" ? "ollieReadScope" : "ollieExecuteScope",
+                          { provider: providerLabel(readTarget.provider, locale === "zh-CN") })}
+                        {mode !== "plan" && !project.isGitRepo && <strong>{t("ollieNoUndo")}</strong>}
+                      </>
+                    ) : t(permissionScope)}
+                  </div>
+                }
+              />
+            )}
+
             {!queueEdit && !isDraft && (
               <ContextUsageRing
                 thread={thread}

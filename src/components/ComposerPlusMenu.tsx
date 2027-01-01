@@ -1,6 +1,7 @@
-import { AtSign, Check, FolderClosed, Paperclip, Plus, ScanSearch, X } from "lucide-react";
+import { AtSign, Check, FolderClosed, Plus, ScanSearch, Settings2, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { MAX_ATTACHMENTS } from "../ipc/attachmentBatch";
+import { isBuiltinMcpCli } from "../ipc/ollieTools";
+import { storeActions } from "../ipc/store";
 import type {
   AgentExecutionMode,
   AppSettings,
@@ -10,20 +11,15 @@ import type {
 } from "../ipc/types";
 import { ComposerPopover } from "./ComposerPopover";
 import { OllieSkillList, type SelectedSkill } from "./OllieSkillPicker";
-import { OllieToolList } from "./OllieTools";
+import { OllieToolList, PrototypeToolStatusRow } from "./OllieTools";
 
 export interface ComposerPlusMenuProps {
   disabled: boolean;
   busy: boolean;
   queueEdit: boolean;
   composingBuiltin: boolean;
+  agentId: string;
   ssh?: SshBinding | null;
-  // Attachments
-  attachmentLabel: string;
-  attachmentHint: string;
-  attachmentsCount: number;
-  attachDisabled: boolean;
-  onPickFiles: () => void;
   // Workspace / review actions
   canMentionWorkspace: boolean;
   mentionHint: string | null;
@@ -54,12 +50,8 @@ export function ComposerPlusMenu({
   busy,
   queueEdit,
   composingBuiltin,
+  agentId,
   ssh,
-  attachmentLabel,
-  attachmentHint,
-  attachmentsCount,
-  attachDisabled,
-  onPickFiles,
   canMentionWorkspace,
   mentionHint,
   onMentionInsert,
@@ -83,8 +75,14 @@ export function ComposerPlusMenu({
 }: ComposerPlusMenuProps) {
   const { t, locale } = useI18n();
   const zh = locale === "zh-CN";
+  const hasQuickActions = !queueEdit && (canMentionWorkspace || (!ssh && !composingBuiltin) || !!reviewerName);
+  const hasTools = toolsSupported;
+  const hasCliPrototypeRow = !queueEdit && !composingBuiltin && isBuiltinMcpCli(agentId);
+  const hasSkills = composingBuiltin;
+  if (!hasQuickActions && !hasTools && !hasCliPrototypeRow && !hasSkills) return null;
+
   const activeCount = selectedTools.length + (selectedSkill ? 1 : 0) + (autoReview ? 1 : 0);
-  const label = zh ? "添加附件、工具与技能" : "Add attachments, tools & skills";
+  const label = zh ? "工具、技能与更多操作" : "Tools, skills & actions";
 
   return (
     <ComposerPopover
@@ -103,7 +101,7 @@ export function ComposerPlusMenu({
       {(close) => (
         <>
           <div className="ollie-tools-header">
-            <strong>{zh ? "添加内容与工具" : "Add context & tools"}</strong>
+            <strong>{zh ? "工具与更多操作" : "Tools & actions"}</strong>
             <button
               type="button"
               className="icon-btn config-close"
@@ -115,76 +113,61 @@ export function ComposerPlusMenu({
             </button>
           </div>
 
-          <div className="composer-plus-section">
-            <button
-              type="button"
-              className="compose-menu-item"
-              title={`${attachmentLabel} · ${composingBuiltin ? attachmentHint + "\n" : ""}${t("attachmentsLimit")}`}
-              disabled={attachDisabled || attachmentsCount >= MAX_ATTACHMENTS}
-              onClick={() => {
-                close();
-                onPickFiles();
-              }}
-            >
-              <Paperclip size={15} />
-              <span>{attachmentLabel}</span>
-              <span className="composer-plus-meta">
-                {attachmentsCount > 0 ? `${attachmentsCount}/${MAX_ATTACHMENTS}` : `${MAX_ATTACHMENTS}`}
-              </span>
-            </button>
+          {hasQuickActions && (
+            <div className="composer-plus-section">
+              {canMentionWorkspace && (
+                <button
+                  type="button"
+                  className="compose-menu-item"
+                  title={mentionHint ?? t("mentionButtonHint")}
+                  disabled={busy}
+                  onClick={() => {
+                    close();
+                    onMentionInsert();
+                  }}
+                >
+                  <AtSign size={15} />
+                  <span>{t("mentionButtonHint")}</span>
+                </button>
+              )}
 
-            {!queueEdit && canMentionWorkspace && (
-              <button
-                type="button"
-                className="compose-menu-item"
-                title={mentionHint ?? t("mentionButtonHint")}
-                disabled={busy}
-                onClick={() => {
-                  close();
-                  onMentionInsert();
-                }}
-              >
-                <AtSign size={15} />
-                <span>{t("mentionButtonHint")}</span>
-              </button>
-            )}
+              {!ssh && !composingBuiltin && (
+                <button
+                  type="button"
+                  className="compose-menu-item"
+                  disabled={pickingFolder}
+                  onClick={() => {
+                    close();
+                    onPickFolder();
+                  }}
+                >
+                  <FolderClosed size={15} />
+                  <span>{t("composeFolder")}</span>
+                </button>
+              )}
 
-            {!queueEdit && !ssh && !composingBuiltin && (
-              <button
-                type="button"
-                className="compose-menu-item"
-                disabled={pickingFolder}
-                onClick={() => {
-                  close();
-                  onPickFolder();
-                }}
-              >
-                <FolderClosed size={15} />
-                <span>{t("composeFolder")}</span>
-              </button>
-            )}
+              {reviewerName && (
+                <button
+                  type="button"
+                  className="compose-menu-item"
+                  aria-pressed={autoReview}
+                  disabled={busy || (!autoReview && !reviewAvailable)}
+                  title={t(reviewAvailable ? "reviewOnceDetail" : "reviewUnavailable", { agent: reviewerName })}
+                  onClick={() => {
+                    close();
+                    onToggleAutoReview();
+                  }}
+                >
+                  <ScanSearch size={15} />
+                  <span>{t("reviewOnce")} · {reviewerName}</span>
+                  {autoReview && <Check size={14} className="compose-check" />}
+                </button>
+              )}
+            </div>
+          )}
 
-            {!queueEdit && reviewerName && (
-              <button
-                type="button"
-                className="compose-menu-item"
-                aria-pressed={autoReview}
-                disabled={busy || (!autoReview && !reviewAvailable)}
-                title={t(reviewAvailable ? "reviewOnceDetail" : "reviewUnavailable", { agent: reviewerName })}
-                onClick={() => {
-                  close();
-                  onToggleAutoReview();
-                }}
-              >
-                <ScanSearch size={15} />
-                <span>{t("reviewOnce")} · {reviewerName}</span>
-                {autoReview && <Check size={14} className="compose-check" />}
-              </button>
-            )}
-          </div>
-
-          {toolsSupported && (
-            <div className="composer-plus-section has-divider">
+          {hasTools && (
+            <div className={`composer-plus-section${hasQuickActions ? " has-divider" : ""}`}>
               <div className="composer-plus-section-title">{t("ollieTools")}</div>
               <OllieToolList
                 selected={selectedTools}
@@ -194,13 +177,38 @@ export function ComposerPlusMenu({
                 mode={mode}
                 computerScope={computerScope}
                 ssh={ssh}
+                agentId={agentId}
+                builtinToolsSupported={toolsSupported}
                 onClose={close}
               />
             </div>
           )}
 
-          {composingBuiltin && (
-            <div className="composer-plus-section has-divider ollie-skills-panel">
+          {hasCliPrototypeRow && (
+            <div className={`composer-plus-section${hasQuickActions ? " has-divider" : ""}`}>
+              <div className="composer-plus-section-title">{t("ollieTools")}</div>
+              <PrototypeToolStatusRow
+                settings={settings}
+                builtinToolsSupported={false}
+                agentId={agentId}
+                ssh={ssh}
+              />
+              <button
+                type="button"
+                className="ollie-tools-settings"
+                onClick={() => {
+                  close();
+                  storeActions.openSettings("mcp");
+                }}
+              >
+                <Settings2 size={15} />
+                {t("ollieToolSettings")}
+              </button>
+            </div>
+          )}
+
+          {hasSkills && (
+            <div className={`composer-plus-section${hasQuickActions || hasTools ? " has-divider" : ""} ollie-skills-panel`}>
               <div className="composer-plus-section-title">{t("agentTabContext")}</div>
               <OllieSkillList
                 projectId={projectId}

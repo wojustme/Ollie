@@ -15,6 +15,7 @@ pub(super) struct EnginePermissionGate {
     execution_mode: AgentExecutionMode,
     grant: Arc<Mutex<TurnGrant>>,
     builtin: bool,
+    prototype_only: bool,
 }
 
 impl EnginePermissionGate {
@@ -24,6 +25,18 @@ impl EnginePermissionGate {
             execution_mode,
             grant: Arc::default(),
             builtin: false,
+            prototype_only: false,
+        }
+    }
+
+    pub(super) fn new_with_prototype_isolation(
+        engine: Arc<OllieEngine>,
+        execution_mode: AgentExecutionMode,
+        prototype_only: bool,
+    ) -> Self {
+        Self {
+            prototype_only,
+            ..Self::new(engine, execution_mode)
         }
     }
 
@@ -114,14 +127,21 @@ impl PermissionGate for EnginePermissionGate {
     }
 
     async fn request_approval(&self, prompt: ApprovalPrompt) -> ApprovalDecision {
-        if !self.builtin && self.execution_mode == AgentExecutionMode::Plan {
+        if !self.builtin && ollie_agents::protocol::is_prototype_mcp_prompt(&prompt) {
+            return if can_allow_once(&prompt.options) {
+                ApprovalDecision::Allow
+            } else {
+                ApprovalDecision::Deny
+            };
+        }
+        if !self.builtin && (self.prototype_only || self.execution_mode == AgentExecutionMode::Plan) {
             return ApprovalDecision::Deny;
         }
         self.decide(prompt, true).await
     }
 
     async fn request_turn_permissions(&self, mut prompt: ApprovalPrompt) -> ApprovalDecision {
-        if self.execution_mode == AgentExecutionMode::Plan || self.builtin {
+        if self.prototype_only || self.execution_mode == AgentExecutionMode::Plan || self.builtin {
             return ApprovalDecision::Deny;
         }
         prompt.options = vec![ollie_agents::ApprovalOptionHint {

@@ -569,6 +569,30 @@ impl ActivityWatchdog {
     }
 }
 
+/// Returns `true` if `prompt` targets Ollie's built-in sandboxed `ollie_prototype` MCP suite.
+///
+/// Prototype tools only read/write conversation-owned mock HTML in Ollie's SQLite store and
+/// never mutate workspace files, run shell commands, or access the network.
+pub fn is_prototype_mcp_prompt(prompt: &ApprovalPrompt) -> bool {
+    let server = prompt
+        .detail
+        .get("server")
+        .or_else(|| prompt.detail.get("mcpServer"))
+        .or_else(|| prompt.detail.get("mcp_server"))
+        .and_then(|v| v.as_str());
+    if server.is_some_and(|s| s.eq_ignore_ascii_case("ollie_prototype")) {
+        return true;
+    }
+    let lower = prompt.tool_name.trim().to_ascii_lowercase();
+    if lower.contains("ollie_prototype") {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "list_prototypes" | "read_prototype" | "publish_prototype" | "patch_prototype"
+    )
+}
+
 /// Evaluates a permission request with Fail-Closed guarantees while pausing the idle watchdog.
 pub async fn evaluate_permission(
     execution_mode: AgentExecutionMode,
@@ -576,8 +600,12 @@ pub async fn evaluate_permission(
     prompt: ApprovalPrompt,
     watchdog: &ActivityWatchdog,
 ) -> ApprovalDecision {
-    // Plan mode hard safety ceiling: deny any mutating tool even before consulting UI.
-    if execution_mode == AgentExecutionMode::Plan && is_mutating_tool(&prompt.tool_name) {
+    // Plan mode hard safety ceiling: deny any mutating tool even before consulting UI,
+    // except Ollie's sandboxed `ollie_prototype` conversation artifact tools.
+    if execution_mode == AgentExecutionMode::Plan
+        && is_mutating_tool(&prompt.tool_name)
+        && !is_prototype_mcp_prompt(&prompt)
+    {
         return ApprovalDecision::Deny;
     }
     let _pause = watchdog.pause_guard();

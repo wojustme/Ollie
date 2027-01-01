@@ -93,6 +93,7 @@ import { ComputerPipPreview } from "../components/ComputerPipPreview";
 import { useProjectAgents } from "../components/useProjectAgents";
 import { useSshOnline } from "../components/SshStatus";
 import type { PrototypeSummary } from "../ipc/generated";
+import { prototypeAutoAvailable } from "../ipc/ollieTools";
 import { PrototypeCard, draftPrototype } from "../prototypes/PrototypeCard";
 import { prototypePrompt, prototypesForTurn, selectionInPrompt } from "../prototypes/model";
 import { PrototypeCanvas } from "../prototypes/PrototypeCanvas";
@@ -1213,7 +1214,7 @@ const TurnView: React.FC<TurnViewProps> = React.memo(
                   {turn.assistantText && !turnPrototypes.length && reviewSeq == null && (
                     <button type="button" className="btn btn-ghost btn-xs turn-meta-action-btn"
                       disabled={!canEditPrototype}
-                      title={locale === "zh-CN" ? "将方案带入草稿，使用内置 Ollie Agent 生成模拟原型；不会直接发送或修改项目" : "Prepare a draft for the built-in Ollie Agent; no automatic send or project edits"}
+                      title={locale === "zh-CN" ? "将方案带入草稿，生成可交互模拟原型；不会直接发送或修改项目" : "Prepare a draft to generate an interactive UI mockup; no automatic send or project edits"}
                       onClick={() => draftPrototype(turn.threadId,
                         prototypePrompt(locale === "zh-CN", undefined, turn.seq) +
                         `\n<reference-proposal>\n${turn.assistantText.slice(0, 24000)}${turn.assistantText.length > 24000 ? "\n[reference truncated]" : ""}\n</reference-proposal>`)}>
@@ -1603,7 +1604,10 @@ export const ConversationPane: React.FC = () => {
     effectiveIsBuiltin &&
     !!findBuiltinModel(s.llmConfig, effectiveModelId)?.model.tools
   );
-  const canEditPrototype = !busy && reEditSeq == null && !pendingChoice && builtinToolsSupported;
+  const prototypeMcpAvailable = useStoreSelector((s) =>
+    prototypeAutoAvailable(s.settings, builtinToolsSupported, effectiveAgentId ?? "", project?.ssh)
+  );
+  const canEditPrototype = !busy && reEditSeq == null && !pendingChoice && prototypeMcpAvailable;
   const canImplementPrototype = !busy && reEditSeq == null && !pendingChoice;
   const diffDrawerOpen = useStoreSelector((s) => s.diffDrawerOpen);
   const canvasOpen = !!prototypes.panel;
@@ -2016,7 +2020,7 @@ export const ConversationPane: React.FC = () => {
       project={project}
       canEdit={canEditPrototype}
       canImplement={canImplementPrototype}
-      isBuiltin={effectiveIsBuiltin}
+      isBuiltin={effectiveIsBuiltin || prototypeMcpAvailable}
       executionMode={effectiveExecutionMode}
       onSwitchMode={(nextMode) => {
         void storeActions.updateThread({

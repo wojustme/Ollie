@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { PrototypeSummary, TurnRecord } from "../ipc/generated";
 import { listPrototypes } from "../ipc/commands";
 import { errorMessage } from "../ipc/errors";
+import { useStoreSelector } from "../ipc/store";
 import { prototypeRefreshKey, type PrototypeTarget } from "./model";
 
 const EMPTY: PrototypeSummary[] = [];
@@ -26,6 +27,7 @@ export function usePrototypes(threadId: string | null, turns: readonly TurnRecor
     threadId: null, items: EMPTY, error: null, panel: null, targets: EMPTY_TARGETS,
   });
   const [retry, setRetry] = useState(0);
+  const liveRev = useStoreSelector(s => (threadId ? s.prototypeRevisionByThread[threadId] ?? 0 : 0));
   const key = prototypeRefreshKey(turns);
   const lastTurn = turns.at(-1)?.turnId;
   useEffect(() => {
@@ -62,7 +64,7 @@ export function usePrototypes(threadId: string | null, turns: readonly TurnRecor
       },
     );
     return () => { current = false; };
-  }, [threadId, key, lastTurn, retry]);
+  }, [threadId, key, liveRev, lastTurn, retry]);
 
   const open = useCallback((panel: PrototypeSummary | null) => {
     setSnapshot(prev => prev.threadId !== threadId || (panel && panel.threadId !== threadId) ? prev

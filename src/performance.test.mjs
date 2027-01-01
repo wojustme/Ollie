@@ -4155,11 +4155,16 @@ test("Composer and Arena use a single permission control and consolidated plus m
   assert.ok(composer.includes("composer-plan-footer"));
   const controlsIdx = composer.indexOf('className="composer-controls"');
   const actionsIdx = composer.indexOf('className="composer-actions"');
+  const plusIdx = composer.indexOf("<ComposerPlusMenu");
+  const attachIdx = composer.indexOf("composer-attach-btn");
+  const configIdx = composer.indexOf("<ConversationConfig");
   const permIdx = composer.indexOf("compose-permissions");
+  const ringIdx = composer.indexOf("<ContextUsageRing");
   const editorIdx = composer.indexOf("<RichMarkdownInput\n");
   const toolsSelectionIdx = composer.indexOf("<OllieToolSelection");
   assert.ok(controlsIdx > 0 && actionsIdx > controlsIdx);
-  assert.ok(permIdx > controlsIdx && permIdx < actionsIdx, "permission selector belongs in composer-controls");
+  assert.ok(plusIdx > controlsIdx && attachIdx > plusIdx && configIdx > attachIdx, "attachment button sits between '+' and agent selector");
+  assert.ok(permIdx > actionsIdx && permIdx < ringIdx, "permission selector belongs in composer-actions before ContextUsageRing");
   assert.ok(toolsSelectionIdx > 0 && toolsSelectionIdx < editorIdx, "selected tool chips render above editor");
   assert.ok(!arena.includes("ollieProjectAccess"));
   assert.ok(arena.includes("composerProjectGrant("));
@@ -4187,7 +4192,7 @@ test("Ollie external tool grants pin the mode and model, check availability, and
   ensureTsHooks();
   const { queueNeedsReview } = await import("./ipc/store.ts?external-grants");
   const { executionGrantMatches } = await import("./ipc/builtin.ts");
-  const { computerAutoAvailable, enabledMcpServices, toolsAvailable, toolStateIssue, webAutoAvailable } = await import("./ipc/ollieTools.ts");
+  const { browserAutoAvailable, computerAutoAvailable, enabledMcpServices, toolsAvailable, toolStateIssue, webAutoAvailable } = await import("./ipc/ollieTools.ts");
   const saved = { agentId: "ollie", modelId: "version-one", executionMode: "supervised" };
   const external = { ...saved, toolGrants: ["web", "browser", "computer", "mcp"] };
   const settings = { browserUse: { enabled: true }, computerUse: { enabled: true },
@@ -4195,6 +4200,15 @@ test("Ollie external tool grants pin the mode and model, check availability, and
       .map(id => ({ id, name: id, enabled: true, command: "demo" })) };
   assert.equal(webAutoAvailable(true), true);
   assert.equal(webAutoAvailable(false), false);
+  assert.equal(browserAutoAvailable(settings, "supervised"), true);
+  assert.equal(browserAutoAvailable(settings, "supervised", { state: "disconnected" }), true);
+  assert.equal(browserAutoAvailable(settings, "supervised", { state: "connected", source: "extension" }), true);
+  assert.equal(browserAutoAvailable(settings, "supervised", { state: "connected", source: "remote_debugging", selectedTargetId: "tab" }), true);
+  assert.equal(browserAutoAvailable(settings, "supervised", { state: "connected", source: "remote_debugging" }), false);
+  assert.equal(browserAutoAvailable(settings, "supervised", { state: "lost" }), false);
+  assert.equal(browserAutoAvailable(settings, "supervised", { state: "connecting" }), false);
+  assert.equal(browserAutoAvailable(settings, "plan", { state: "disconnected" }), false);
+  assert.equal(browserAutoAvailable({ ...settings, browserUse: { enabled: false } }, "supervised", { state: "disconnected" }), false);
   assert.equal(computerAutoAvailable(settings, "supervised"), true);
   assert.equal(computerAutoAvailable(settings, "supervised", { mode: "full_desktop" }), true);
   assert.equal(computerAutoAvailable(settings, "auto", { mode: "locked_app", appName: "Feishu" }), true);

@@ -257,6 +257,9 @@ pub fn run_stdio_from_args(args: &[String]) -> i32 {
         if flag == "--computer-bridge" {
             return crate::bridge::run_computer_stdio_relay(address);
         }
+        if flag == "--prototype-bridge" {
+            return crate::bridge::run_prototype_stdio_relay(address);
+        }
     }
 
     let opts = match parse_stdio_args(args) {

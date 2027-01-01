@@ -1071,6 +1071,21 @@ pub struct ComputerControlStatus {
     pub latest_screenshot_path: Option<String>,
 }
 
+/// Built-in Interactive Prototype MCP settings stored inside [`AppSettings`].
+#[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrototypeUseSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for PrototypeUseSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 /// Built-in Browser-Use MCP settings stored inside [`AppSettings`].
 #[cfg_attr(feature = "bindings", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1387,6 +1402,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub computer_use: ComputerUseSettings,
     #[serde(default)]
+    pub prototype_use: PrototypeUseSettings,
+    #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
 }
 
@@ -1405,6 +1422,7 @@ impl Default for AppSettings {
             agent_overrides: BTreeMap::new(),
             browser_use: BrowserUseSettings::default(),
             computer_use: ComputerUseSettings::default(),
+            prototype_use: PrototypeUseSettings::default(),
             mcp_servers: Vec::new(),
         }
     }
@@ -1570,6 +1588,11 @@ pub enum EngineEvent {
     ThreadComputerScopeChanged {
         thread_id: String,
         scope: ThreadComputerScope,
+    },
+    #[serde(rename_all = "camelCase")]
+    PrototypeChanged {
+        thread_id: String,
+        prototype: crate::PrototypeSummary,
     },
     #[serde(rename_all = "camelCase")]
     PowerChanged { on_battery: bool },

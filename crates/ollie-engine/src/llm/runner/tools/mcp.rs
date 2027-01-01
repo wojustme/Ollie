@@ -67,6 +67,9 @@ async fn execute(
         || server
             .id
             .eq_ignore_ascii_case(crate::mcp::BUILTIN_COMPUTER_MCP_ID)
+        || server
+            .id
+            .eq_ignore_ascii_case(crate::mcp::BUILTIN_PROTOTYPE_MCP_ID)
         || (http_url.is_none() && server.command.trim().is_empty())
         || tool.is_some_and(|s| !valid_name(s))
         || (tool.is_none() && !args.is_empty())

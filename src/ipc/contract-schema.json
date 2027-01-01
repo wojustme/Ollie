@@ -319,6 +319,11 @@
             "ref": "ComputerUseSettings"
           }
         },
+        "prototypeUse": {
+          "shape": {
+            "ref": "PrototypeUseSettings"
+          }
+        },
         "mcpServers": {
           "shape": {
             "array": {
@@ -2272,6 +2277,23 @@
           "object": {
             "type": {
               "shape": {
+                "literal": "prototype_changed"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            },
+            "prototype": {
+              "shape": {
+                "ref": "PrototypeSummary"
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
                 "literal": "power_changed"
               }
             },
@@ -3208,6 +3230,13 @@
         "restoredFrom": {
           "shape": "number",
           "optional": true
+        }
+      }
+    },
+    "PrototypeUseSettings": {
+      "object": {
+        "enabled": {
+          "shape": "boolean"
         }
       }
     },

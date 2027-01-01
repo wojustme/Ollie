@@ -1,6 +1,17 @@
-import { Check, ChevronDown, Globe2, GitFork, Monitor, PanelsTopLeft, Plug, Settings2, Wrench, X } from "lucide-react";
+import { AppWindow, Check, ChevronDown, Globe2, GitFork, Monitor, PanelsTopLeft, Plug, Settings2, Wrench, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { computerAutoAvailable, enabledMcpServices, toolDisabledReason, TOOL_GROUPS, TOOL_LABELS, webAutoAvailable } from "../ipc/ollieTools";
+import {
+  browserAutoAvailable,
+  computerAutoAvailable,
+  enabledMcpServices,
+  prototypeAutoAvailable,
+  prototypeDisabledReason,
+  toolDisabledReason,
+  toolStateIssue,
+  TOOL_GROUPS,
+  TOOL_LABELS,
+  webAutoAvailable,
+} from "../ipc/ollieTools";
 import { searchProviders } from "../ipc/llm";
 import { storeActions, useStoreSelector } from "../ipc/store";
 import type { AgentExecutionMode, AppSettings, OllieToolGrant, SshBinding, ThreadComputerScope } from "../ipc/types";
@@ -22,15 +33,68 @@ export interface OllieToolListProps extends Options {
   mode: AgentExecutionMode;
   computerScope?: ThreadComputerScope;
   ssh?: SshBinding | null;
+  agentId?: string;
+  builtinToolsSupported?: boolean;
   onClose?: () => void;
 }
 
-export function OllieToolList({ selected, disabled, toggle, mode, settings, computerScope, ssh, onClose }: OllieToolListProps) {
+export function PrototypeToolStatusRow({
+  settings,
+  builtinToolsSupported,
+  agentId,
+  ssh,
+}: {
+  settings: AppSettings;
+  builtinToolsSupported: boolean;
+  agentId: string;
+  ssh?: SshBinding | null;
+}) {
+  const { t } = useI18n();
+  const unavailable = prototypeDisabledReason(settings, builtinToolsSupported, agentId, ssh);
+  const autoActive = !unavailable && prototypeAutoAvailable(settings, builtinToolsSupported, agentId, ssh);
+  const detail = unavailable ? t(unavailable) : t("olliePrototypeAutoHint");
+  return (
+    <div
+      className={`ollie-tools-option ollie-tools-status${autoActive ? " is-auto" : " is-unavailable"}`}
+      aria-disabled={!autoActive}
+    >
+      <AppWindow size={16} />
+      <span>
+        <strong className="ollie-tools-title-row">
+          {t("olliePrototype")}
+          {autoActive && <em className="ollie-tools-auto-badge">{t("ollieAuto")}</em>}
+        </strong>
+        <small title={detail}>{detail}</small>
+      </span>
+      <i aria-hidden="true">{autoActive && <Check size={12} strokeWidth={3} />}</i>
+    </div>
+  );
+}
+
+export function OllieToolList({
+  selected,
+  disabled,
+  toggle,
+  mode,
+  settings,
+  computerScope,
+  ssh,
+  agentId = "ollie",
+  builtinToolsSupported = true,
+  onClose,
+}: OllieToolListProps) {
   const { t, locale } = useI18n();
   const fallback = useStoreSelector(s => s.llmConfig.searchFallback?.provider);
+  const chromeStatus = useStoreSelector(s => s.chromeStatus);
   return (
     <>
       <p>{t("ollieToolOnce")}</p>
+      <PrototypeToolStatusRow
+        settings={settings}
+        builtinToolsSupported={builtinToolsSupported}
+        agentId={agentId}
+        ssh={ssh}
+      />
       {TOOL_GROUPS.map(group => {
         const Icon = icons[group];
         if (group === "web") {
@@ -38,6 +102,27 @@ export function OllieToolList({ selected, disabled, toggle, mode, settings, comp
           const detail = fallback
             ? t("ollieWebAutoFallbackHint", { provider: searchProviders[fallback].label })
             : t("ollieWebAutoHint");
+          return (
+            <div key={group}
+              className={`ollie-tools-option ollie-tools-status${autoActive ? " is-auto" : " is-unavailable"}`}
+              aria-disabled={!autoActive}>
+              <Icon size={16} />
+              <span>
+                <strong className="ollie-tools-title-row">
+                  {t(TOOL_LABELS[group])}
+                  {autoActive && <em className="ollie-tools-auto-badge">{t("ollieAuto")}</em>}
+                </strong>
+                <small title={detail}>{detail}</small>
+              </span>
+              <i aria-hidden="true">{autoActive && <Check size={12} strokeWidth={3} />}</i>
+            </div>
+          );
+        }
+        if (group === "browser") {
+          const unavailable = toolDisabledReason(group, settings, mode, ssh) ||
+            toolStateIssue(["browser"], chromeStatus, undefined);
+          const autoActive = !unavailable && browserAutoAvailable(settings, mode, chromeStatus, ssh);
+          const detail = unavailable ? t(unavailable) : t("ollieBrowserAutoHint");
           return (
             <div key={group}
               className={`ollie-tools-option ollie-tools-status${autoActive ? " is-auto" : " is-unavailable"}`}

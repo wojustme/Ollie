@@ -211,11 +211,6 @@
   font-weight: 600;
   letter-spacing: 0.01em;
 }
-.composer-plus-meta {
-  margin-left: auto;
-  color: var(--ink-muted);
-  font-size: 11px;
-}
 .composer-toolbar-divider {
   flex: none;
   width: 1px;
@@ -1256,10 +1251,10 @@
 .compose-check { margin-left: auto; color: var(--accent); }
 
 .composer-config-panel {
-  /* Align to the trigger after the unified '+' button. Slide left as the available
-     space narrows, then shrink with the toolbar, keeping both edges inside. */
+  /* Align to the trigger after '+' and the attachment button. Slide left as the
+     available space narrows, then shrink with the toolbar, keeping both edges inside. */
   --panel-width: 504px;
-  left: clamp(0px, 100% - var(--panel-width), 28px + var(--tool-gap));
+  left: clamp(0px, 100% - var(--panel-width), 2 * (28px + var(--tool-gap)));
   width: min(var(--panel-width), 100%);
   /* Leave room for the app header and the composer toolbar at minimum window height. */
   max-height: calc(100vh - 120px);

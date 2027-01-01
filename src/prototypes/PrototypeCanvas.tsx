@@ -15,6 +15,7 @@ import {
   restorePrototype,
 } from "../ipc/commands";
 import { isBuiltinAgent } from "../ipc/builtin";
+import { isBuiltinMcpCli } from "../ipc/ollieTools";
 import { errorMessage } from "../ipc/errors";
 import { storeActions, useStoreSelector } from "../ipc/store";
 import { useI18n } from "../i18n";
@@ -94,6 +95,7 @@ export function PrototypeCanvas({
   const t = (cn: string, en: string) => zh ? cn : en;
   const projects = useStoreSelector(s => s.projects);
   const customAgents = useStoreSelector(s => s.customAgents);
+  const settings = useStoreSelector(s => s.settings);
   const [device, setDevice] = useState<PrototypeDevice>(loadStoredDevice);
   const [large, setLarge] = useState(false);
   const [zoom, setZoom] = useState(false);
@@ -299,8 +301,11 @@ export function PrototypeCanvas({
       requestPrototypeCanvasOpen(res.thread.threadId, res.prototype);
       storeActions.selectThread(res.thread.threadId, { tab: "chat" });
       void storeActions.loadTurns(res.thread.threadId);
-      const cliAgent = !isBuiltinAgent(res.thread.activeAgentId, customAgents);
-      draftPrototype(res.thread.threadId, implementationPrompt(zh, res.prototype, { cliAgent }));
+      const usesPrototypeMcp =
+        settings.prototypeUse?.enabled !== false &&
+        (isBuiltinAgent(res.thread.activeAgentId, customAgents) ||
+          (!targetProject.ssh && isBuiltinMcpCli(res.thread.activeAgentId)));
+      draftPrototype(res.thread.threadId, implementationPrompt(zh, res.prototype, { cliAgent: !usesPrototypeMcp }));
       return "";
     });
   };

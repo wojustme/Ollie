@@ -3065,8 +3065,11 @@ mod tests {
 
         // Even with selected_target_id == None, Extension mode injects ollie_browser MCP bridge!
         let servers = engine.resolve_turn_mcp_servers(AgentExecutionMode::Plan);
-        assert_eq!(servers.len(), 1);
-        assert_eq!(servers[0].args[1], "--browser-bridge");
+        let browser_server = servers
+            .iter()
+            .find(|s| s.id == crate::BUILTIN_BROWSER_MCP_ID)
+            .expect("ollie_browser should be injected in Extension mode");
+        assert_eq!(browser_server.args[1], "--browser-bridge");
 
         // Pin tab-42, then reset back to auto new tab (None).
         let pinned = engine
@@ -3098,9 +3101,10 @@ mod tests {
         })
         .await
         .expect("unexpected drop should transition to Lost");
-        assert!(engine
+        assert!(!engine
             .resolve_turn_mcp_servers(AgentExecutionMode::Auto)
-            .is_empty());
+            .iter()
+            .any(|s| s.id == crate::BUILTIN_BROWSER_MCP_ID));
 
         // 3. Extension reconnects -> automatically recovers from `Lost` to `Connected`!
         let (relay2, ext2) = spawn_mock_extension(engine.paths.clone(), false);
@@ -3122,8 +3126,11 @@ mod tests {
         assert_eq!(disconnected.state, ChromeConnectionState::Disconnected);
         assert!(engine.chrome_ext.is_paused());
         let managed_servers = engine.resolve_turn_mcp_servers(AgentExecutionMode::Plan);
-        assert_eq!(managed_servers.len(), 1);
-        assert_ne!(managed_servers[0].args.get(1).map(String::as_str), Some("--browser-bridge"));
+        let managed_browser = managed_servers
+            .iter()
+            .find(|s| s.id == crate::BUILTIN_BROWSER_MCP_ID)
+            .expect("managed ollie_browser should be injected");
+        assert_ne!(managed_browser.args.get(1).map(String::as_str), Some("--browser-bridge"));
         let _ = tokio::time::timeout(Duration::from_secs(2), relay2).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), ext2).await;
 

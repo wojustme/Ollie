@@ -154,6 +154,42 @@ test("standalone export template hardens its iframe and Composer omits the rejec
   assert.ok(composer.includes('region ? "plan" : mode, !!project && canUseTools'));
 });
 
+test("prototype MCP tool names, CLI availability and localized labels work across agents", async () => {
+  const { isPrototypeWriteTool, prototypeRefreshKey } = await import("./model.ts");
+  const { prototypeAutoAvailable, prototypeDisabledReason } = await import("../ipc/ollieTools.ts");
+  const { toolDisplayName } = await import("../utils/toolSummary.ts");
+  const { createTranslator } = await import("../i18n/index.ts");
+
+  assert.equal(isPrototypeWriteTool("publish_prototype"), true);
+  assert.equal(isPrototypeWriteTool("mcp__ollie_prototype__publish_prototype"), true);
+  assert.equal(isPrototypeWriteTool("ollie_prototype:patch_prototype"), true);
+  assert.equal(isPrototypeWriteTool("ollie_prototype/read_prototype"), false);
+
+  const key = prototypeRefreshKey([{
+    turnId: "t1",
+    status: "running",
+    toolCalls: [{ name: "mcp__ollie_prototype__publish_prototype", callId: "c1", status: "completed" }],
+  }]);
+  assert.ok(key.includes("c1:completed"));
+
+  const on = { prototypeUse: { enabled: true } };
+  const off = { prototypeUse: { enabled: false } };
+  assert.equal(prototypeAutoAvailable(on, true, "ollie", null), true);
+  assert.equal(prototypeAutoAvailable(on, false, "codex", null), true);
+  assert.equal(prototypeAutoAvailable(on, false, "claude", null), true);
+  assert.equal(prototypeAutoAvailable(on, false, "antigravity", null), true);
+  assert.equal(prototypeAutoAvailable(on, false, "dsh", null), true);
+  assert.equal(prototypeAutoAvailable(on, false, "codex", { identity: "ssh", target: "h", address: "h" }), false);
+  assert.equal(prototypeDisabledReason(on, false, "codex", { identity: "ssh", target: "h", address: "h" }), "olliePrototypeSshOff");
+  assert.equal(prototypeAutoAvailable(off, true, "ollie", null), false);
+  assert.equal(prototypeDisabledReason(off, false, "codex", null), "olliePrototypeOff");
+
+  const tZh = createTranslator("zh-CN");
+  assert.equal(toolDisplayName("mcp__ollie_prototype__publish_prototype", false, tZh), "保存交互原型");
+  assert.equal(toolDisplayName("ollie_prototype:patch_prototype", false, tZh), "局部更新交互原型");
+  assert.equal(toolDisplayName("ollie_prototype/read_prototype", false, tZh), "读取原型");
+});
+
 test("multi-target picks, tablet viewport, semantic hints, and CLI/repair prompts round-trip safely", async () => {
   const {
     PROTOTYPE_VIEWPORTS,

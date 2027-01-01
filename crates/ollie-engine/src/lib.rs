@@ -17,6 +17,7 @@ mod llm;
 mod mcp;
 mod permissions;
 pub mod platform;
+mod prototype_mcp;
 mod remote;
 mod scheduler;
 pub use scheduler::ScheduledTask;
@@ -37,7 +38,7 @@ pub use workspace::recovery::{RecoveryPreview, RecoveryStamp, RecoveryTarget, Re
 pub use computer::computer_config_from_settings;
 pub use mcp::{
     browser_config_from_settings, resolve_mcp_servers, BUILTIN_BROWSER_MCP_ID,
-    BUILTIN_COMPUTER_MCP_ID,
+    BUILTIN_COMPUTER_MCP_ID, BUILTIN_PROTOTYPE_MCP_ID,
 };
 
 use async_trait::async_trait;
@@ -132,6 +133,7 @@ pub struct OllieEngine {
     chrome: Mutex<chrome::ChromeSession>,
     chrome_ext: chrome_extension::ChromeExtensionRuntime,
     computer: Arc<computer::ComputerCoordinator>,
+    prototypes: Arc<prototype_mcp::PrototypeCoordinator>,
     ssh: Mutex<HashMap<String, Arc<remote::Session>>>,
     keep_awake: Arc<KeepAwakeController>,
     bridge: Arc<dyn HostBridge>,
@@ -167,6 +169,10 @@ impl OllieEngine {
             &initial_computer_settings,
             Arc::clone(&bridge),
         ));
+        let prototypes = Arc::new(prototype_mcp::PrototypeCoordinator::new(
+            Arc::clone(&store),
+            Arc::clone(&bridge),
+        ));
         let engine = Arc::new(Self {
             paths,
             store,
@@ -175,6 +181,7 @@ impl OllieEngine {
             chrome: Mutex::default(),
             chrome_ext: chrome_extension::ChromeExtensionRuntime::default(),
             computer,
+            prototypes,
             ssh: Mutex::default(),
             keep_awake,
             bridge,
@@ -216,6 +223,10 @@ impl OllieEngine {
             backend,
             std::time::Duration::from_millis(0),
         ));
+        let prototypes = Arc::new(prototype_mcp::PrototypeCoordinator::new(
+            Arc::clone(&store),
+            Arc::clone(&bridge),
+        ));
         let engine = Arc::new(Self {
             paths,
             store,
@@ -224,6 +235,7 @@ impl OllieEngine {
             chrome: Mutex::default(),
             chrome_ext: chrome_extension::ChromeExtensionRuntime::default(),
             computer,
+            prototypes,
             ssh: Mutex::default(),
             keep_awake,
             bridge,
@@ -358,6 +370,7 @@ impl OllieEngine {
         mcp::redact_settings_for_ipc(&mut saved);
         self.apply_chrome_settings_update(previous.as_ref(), &saved);
         self.apply_computer_settings_update(previous.as_ref(), &saved);
+        self.apply_prototype_settings_update(previous.as_ref(), &saved);
         self.scheduler.set_mode(saved.performance_mode);
         self.agents
             .set_agent_overrides(saved.agent_overrides.clone());
@@ -1095,6 +1108,7 @@ impl OllieEngine {
         self.mark_quitting();
         self.chatgpt_cancel_sign_in();
         self.computer.shutdown();
+        self.prototypes.shutdown();
         self.stop_chrome_extension_bridge();
         self.disconnect_current_chrome();
         self.scheduler.shutdown();

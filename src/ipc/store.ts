@@ -6,7 +6,7 @@ import { createOllieStore } from './store/create.ts';
 import type { OllieState } from './store/state.ts';
 import type { TurnRecord } from './types.ts';
 export type * from './store/state.ts';
-export { DRAFT_THREAD_PREFIX, DEFAULT_BROWSER_USE_SETTINGS, DEFAULT_COMPUTER_USE_SETTINGS } from './store/state.ts';
+export { DRAFT_THREAD_PREFIX, DEFAULT_BROWSER_USE_SETTINGS, DEFAULT_COMPUTER_USE_SETTINGS, DEFAULT_PROTOTYPE_USE_SETTINGS } from './store/state.ts';
 export { draftKeyForProject, isDraftThreadId, queueNeedsReview, queueContext, queueContextChanged } from './store/shared.ts';
 export { createOllieStore } from './store/create.ts';
 

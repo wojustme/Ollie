@@ -12,7 +12,10 @@ pub mod registry;
 pub mod server;
 pub mod suites;
 
-pub use bridge::{BrowserBridge, ComputerBridge, COMPUTER_BRIDGE_SESSION_ENV};
+pub use bridge::{
+    BrowserBridge, ComputerBridge, PrototypeBridge, COMPUTER_BRIDGE_SESSION_ENV,
+    PROTOTYPE_BRIDGE_SESSION_ENV,
+};
 pub use cli::{build_registry, parse_stdio_args, run_stdio_from_args, StdioCliOptions};
 pub use protocol::{
     negotiate_protocol_version, ContentBlock, JsonRpcError, JsonRpcResponse, ToolAnnotations,
@@ -25,9 +28,10 @@ pub use protocol::{
 pub use registry::{McpError, McpTool, McpToolSuite, ToolRegistry};
 pub use server::StdioMcpServer;
 pub use suites::{
-    BrowserToolSuite, ComputerLeaseGuard, ComputerLeaseProvider, ComputerToolContext,
-    ComputerToolSuite, DefaultComputerLeaseProvider, BROWSER_TOOL_COUNT, COMPUTER_MCP_SERVER_ID,
-    COMPUTER_TOOL_COUNT,
+    format_prototype_read_slice, BrowserToolSuite, ComputerLeaseGuard, ComputerLeaseProvider,
+    ComputerToolContext, ComputerToolSuite, DefaultComputerLeaseProvider, PrototypeProvider,
+    PrototypeToolSuite, BROWSER_TOOL_COUNT, COMPUTER_MCP_SERVER_ID, COMPUTER_TOOL_COUNT,
+    PROTOTYPE_MCP_SERVER_ID, PROTOTYPE_TOOL_COUNT,
 };
 
 pub use suites::computer::CuaDriver;

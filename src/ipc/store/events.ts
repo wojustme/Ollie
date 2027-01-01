@@ -446,6 +446,16 @@ export function createEvents(ctx: Pick<StoreContext, "actions" | "applyThreadUpd
         }));
         break;
 
+      case "prototype_changed":
+        ctx.setState((prev) => ({
+          ...prev,
+          prototypeRevisionByThread: {
+            ...prev.prototypeRevisionByThread,
+            [event.threadId]: (prev.prototypeRevisionByThread[event.threadId] ?? 0) + 1,
+          },
+        }));
+        break;
+
       case "system_notice": {
         const level: ToastItem["level"] =
           event.level === "error"

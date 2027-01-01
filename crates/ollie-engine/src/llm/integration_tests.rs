@@ -1182,14 +1182,26 @@ async fn builtin_v2_git_tool_context_is_per_request_not_cumulative() {
     let next = engine.send_message(message(&t, "next")).await.unwrap();
     finish(&bridge, &next).await;
     let bodies = server.await.unwrap();
-    assert_eq!(bodies[1]["tools"].as_array().unwrap().len(), 12);
-    assert_eq!(bodies[1]["tools"][5]["function"]["name"], "update_plan");
-    assert_eq!(bodies[1]["tools"][6]["function"]["name"], "web_search");
-    assert_eq!(bodies[1]["tools"][7]["function"]["name"], "web_fetch");
-    assert_eq!(bodies[1]["tools"][8]["function"]["name"], "list_prototypes");
-    assert_eq!(bodies[1]["tools"][9]["function"]["name"], "read_prototype");
-    assert_eq!(bodies[1]["tools"][10]["function"]["name"], "publish_prototype");
-    assert_eq!(bodies[1]["tools"][11]["function"]["name"], "patch_prototype");
+    let body_names: Vec<&str> = bodies[1]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str())
+        .collect();
+    assert_eq!(body_names[5], "update_plan");
+    for expected in [
+        "list_files",
+        "git_diff",
+        "web_search",
+        "web_fetch",
+        "browser_tabs",
+        "list_prototypes",
+        "read_prototype",
+        "publish_prototype",
+        "patch_prototype",
+    ] {
+        assert!(body_names.contains(&expected), "missing {expected} in {body_names:?}");
+    }
     assert!(bodies[2].to_string().contains("changed.txt"));
     assert!(!bodies[2].to_string().contains(".env.local"));
     let next_tools = bodies[3]["tools"].to_string();

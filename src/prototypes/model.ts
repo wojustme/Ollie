@@ -12,9 +12,13 @@ const ROLE_RE = /^[a-z-]{1,32}$/;
 const CLASS_RE = /^[a-zA-Z_-][a-zA-Z0-9_-]{0,31}$/;
 const SELECTOR_PART_RE = /^[a-z][a-z0-9-]{0,39}(?:#[a-zA-Z_][a-zA-Z0-9_-]{0,47}|:nth-of-type\([1-9][0-9]{0,5}\))$/;
 
+export function isPrototypeWriteTool(name: string): boolean {
+  return /(?:^|__|\/|:)(?:publish_prototype|patch_prototype)$/.test(name);
+}
+
 export function prototypeRefreshKey(turns: readonly TurnRecord[]): string {
   return turns.map(turn => `${turn.turnId}:${turn.status}:` + turn.toolCalls
-    .filter(call => call.name === "publish_prototype" || call.name === "patch_prototype")
+    .filter(call => isPrototypeWriteTool(call.name))
     .map(call => `${call.callId}:${call.status}`).join(",")).join("|");
 }
 

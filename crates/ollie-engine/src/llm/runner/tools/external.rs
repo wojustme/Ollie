@@ -1,7 +1,10 @@
 //! Per-message external capabilities. Constructing a catalog is side-effect free:
 //! no sockets, page queries, desktop input or subprocesses until the gate allows the call.
 use super::{mcp, web, Call, INVALID, MAX_RESULT, TRUNCATED};
-use crate::{chrome::BrowserBinding, OllieEngine, BUILTIN_BROWSER_MCP_ID, BUILTIN_COMPUTER_MCP_ID};
+use crate::{
+    chrome::BrowserBinding, OllieEngine, BUILTIN_BROWSER_MCP_ID, BUILTIN_COMPUTER_MCP_ID,
+    BUILTIN_PROTOTYPE_MCP_ID,
+};
 use ollie_agents::{protocol::ApprovalPrompt, ResolvedMcpServer};
 use ollie_core::{
     AgentExecutionMode as Mode, BrowserUseSettings, BuiltinToolGrant as Grant, ComputerUseSettings,
@@ -155,6 +158,7 @@ fn servers(
         .filter(|s| {
             !s.id.eq_ignore_ascii_case(BUILTIN_BROWSER_MCP_ID)
                 && !s.id.eq_ignore_ascii_case(BUILTIN_COMPUTER_MCP_ID)
+                && !s.id.eq_ignore_ascii_case(BUILTIN_PROTOTYPE_MCP_ID)
                 && s.id.len() <= 128
                 && s.id
                     .bytes()
@@ -203,6 +207,7 @@ impl External {
             ));
         }
         let auto_web = auto_tools && model.tools;
+        let auto_browser = auto_tools && remote_ssh.is_none();
         let auto_computer = auto_tools && remote_ssh.is_none();
         if !grants.is_empty()
             && (!model.tools || (mode == Mode::Plan && grants.iter().any(|g| *g != Grant::Web)))
@@ -211,6 +216,7 @@ impl External {
         }
         let settings = engine.store.get_settings()?;
         let web_enabled = grants.contains(&Grant::Web) || auto_web;
+        let explicit_browser = grants.contains(&Grant::Browser);
         let explicit_computer = grants.contains(&Grant::Computer);
         let computer = if explicit_computer {
             if !settings.computer_use.enabled {
@@ -231,7 +237,33 @@ impl External {
         } else {
             None
         };
-        if grants.is_empty() && !web_enabled && computer.is_none() {
+        let browser_spec = if explicit_browser {
+            if !settings.browser_use.enabled {
+                return Err(unavailable());
+            }
+            Some(
+                engine
+                    .chrome
+                    .lock()
+                    .builtin_browser(&engine.paths, &settings.browser_use)
+                    .ok_or_else(|| {
+                        OllieError::PermissionDenied(
+                    "请先重新连接 Chrome 或选择标签页。 / Reconnect Chrome or choose a tab.".into())
+                    })?,
+            )
+        } else if auto_browser
+            && model.tools
+            && mode != Mode::Plan
+            && settings.browser_use.enabled
+        {
+            engine
+                .chrome
+                .lock()
+                .builtin_browser(&engine.paths, &settings.browser_use)
+        } else {
+            None
+        };
+        if grants.is_empty() && !web_enabled && browser_spec.is_none() && computer.is_none() {
             return Ok(None);
         }
         let mut registry = ToolRegistry::new();
@@ -245,19 +277,7 @@ impl External {
         } else {
             web::Web::default()
         };
-        let browser = if grants.contains(&Grant::Browser) {
-            if !settings.browser_use.enabled {
-                return Err(unavailable());
-            }
-            let (binding, manager, target) =
-                engine
-                    .chrome
-                    .lock()
-                    .builtin_browser(&engine.paths, &settings.browser_use)
-                    .ok_or_else(|| {
-                        OllieError::PermissionDenied(
-                    "请先重新连接 Chrome 或选择标签页。 / Reconnect Chrome or choose a tab.".into())
-                    })?;
+        let browser = if let Some((binding, manager, target)) = browser_spec {
             let manager = Arc::new(manager.web_only());
             registry.register_suite(Box::new(BrowserToolSuite::new(manager.clone())));
             Some(Browser {

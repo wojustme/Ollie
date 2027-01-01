@@ -1,7 +1,7 @@
 import type { TranslationKey } from "../i18n";
 import type { McpServerConfig } from "../ipc/types.ts";
 
-const RESERVED_MCP_IDS = new Set(["ollie_browser", "ollie_computer"]);
+const RESERVED_MCP_IDS = new Set(["ollie_browser", "ollie_computer", "ollie_prototype"]);
 
 export interface McpServerDraft {
   name: string;

@@ -59,6 +59,9 @@
       "minimizeToTray": true,
       "performanceMode": "balanced",
       "preferredIde": "cursor",
+      "prototypeUse": {
+        "enabled": true
+      },
       "sendShortcut": "enter",
       "sidebarWidth": 280,
       "theme": "light"

@@ -200,6 +200,9 @@ pub const BUILTIN_BROWSER_MCP_ID: &str = "ollie_browser";
 /// Reserved MCP server identifier for Ollie's built-in Computer-Use suite.
 pub const BUILTIN_COMPUTER_MCP_ID: &str = "ollie_computer";
 
+/// Reserved MCP server identifier for Ollie's built-in Interactive Prototype suite.
+pub const BUILTIN_PROTOTYPE_MCP_ID: &str = "ollie_prototype";
+
 const SIBLING_MCP_BINARY: &str = if cfg!(windows) {
     "ollie-mcp.exe"
 } else {
@@ -333,6 +336,7 @@ fn resolve_mcp_servers_with_exe(
         }
         if id.eq_ignore_ascii_case(BUILTIN_BROWSER_MCP_ID)
             || id.eq_ignore_ascii_case(BUILTIN_COMPUTER_MCP_ID)
+            || id.eq_ignore_ascii_case(BUILTIN_PROTOTYPE_MCP_ID)
         {
             continue;
         }
@@ -434,6 +438,9 @@ impl OllieEngine {
         }
         if settings.computer_use.enabled {
             self.computer.apply_to_turn(execution_mode, &mut servers);
+        }
+        if settings.prototype_use.enabled {
+            self.prototypes.apply_to_turn(&mut servers);
         }
         servers
     }

@@ -23,6 +23,7 @@ import type {
   CustomAgentConfig,
   IdeDescriptor,
   ProjectRecord,
+  PrototypeUseSettings,
   QuestionRequest,
   QueueEntry,
   ThreadComputerScope,
@@ -151,6 +152,7 @@ export interface OllieState {
   conversationView: ConversationViewMode;
   liveTrajectoryByTurn: Record<string, TrajectoryStep[]>;
   trajectoryVersionByThread: Record<string, number>;
+  prototypeRevisionByThread: Record<string, number>;
   workbenchTool: WorkbenchTool;
   workbenchTarget?: Scope & WorkbenchTarget;
   workbenchLaunch: number;
@@ -190,6 +192,10 @@ export const DEFAULT_BROWSER_USE_SETTINGS: BrowserUseSettings = {
 export const DEFAULT_COMPUTER_USE_SETTINGS: ComputerUseSettings =
   createDefaultComputerUseSettings();
 
+export const DEFAULT_PROTOTYPE_USE_SETTINGS: PrototypeUseSettings = {
+  enabled: true,
+};
+
 const DEFAULT_SETTINGS: AppSettings = {
   agentOverrides: {},
   performanceMode: "balanced",
@@ -203,6 +209,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   minimizeToTray: true,
   browserUse: { ...DEFAULT_BROWSER_USE_SETTINGS },
   computerUse: { ...DEFAULT_COMPUTER_USE_SETTINGS },
+  prototypeUse: { ...DEFAULT_PROTOTYPE_USE_SETTINGS },
   mcpServers: [],
 };
 
@@ -273,6 +280,7 @@ export function initialState(preview: boolean): OllieState {
     conversationView: "chat",
     liveTrajectoryByTurn: {},
     trajectoryVersionByThread: {},
+    prototypeRevisionByThread: {},
     workbenchTool: "files",
     workbenchLaunch: 0,
     settingsSection: "general",

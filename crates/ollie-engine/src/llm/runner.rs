@@ -9,6 +9,10 @@ mod payload;
 #[cfg(test)]
 pub(in crate::llm) mod tests;
 mod tools;
+pub(crate) use tools::prototype::{
+    IMPLEMENT_INSTRUCTIONS as PROTOTYPE_IMPLEMENT_INSTRUCTIONS,
+    INSTRUCTIONS as PROTOTYPE_INSTRUCTIONS,
+};
 pub(crate) use tools::External;
 pub(in crate::llm) mod wire;
 

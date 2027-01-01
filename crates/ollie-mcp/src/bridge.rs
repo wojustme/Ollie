@@ -6,7 +6,9 @@
 //!   `ComputerCoordinator` using a `{"token":"...","cwd":"..."}` handshake so warm-pool
 //!   CLI signatures remain invariant while per-thread desktop scopes resolve dynamically.
 
-use crate::{BrowserToolSuite, ComputerToolSuite, StdioMcpServer, ToolRegistry};
+use crate::{
+    BrowserToolSuite, ComputerToolSuite, PrototypeToolSuite, StdioMcpServer, ToolRegistry,
+};
 use ollie_browser::{BrowserConfig, BrowserManager, CdpClient};
 use ollie_core::AgentExecutionMode;
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,9 @@ const SESSION_ENV: &str = "OLLIE_BROWSER_BRIDGE_SESSION";
 
 /// Environment variable carrying the per-mode capability token for [`ComputerBridge`].
 pub const COMPUTER_BRIDGE_SESSION_ENV: &str = "OLLIE_COMPUTER_BRIDGE_SESSION";
+
+/// Environment variable carrying the capability token for [`PrototypeBridge`].
+pub const PROTOTYPE_BRIDGE_SESSION_ENV: &str = "OLLIE_PROTOTYPE_BRIDGE_SESSION";
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
@@ -268,6 +273,100 @@ impl ComputerBridge {
     }
 }
 
+/// Private host IPC bridge for Ollie's built-in `ollie_prototype` MCP suite.
+///
+/// Reused across all local CLI sessions and modes so warm-pool MCP signatures remain invariant
+/// while active `(thread_id, turn_id)` ownership resolves dynamically from the client `cwd`.
+pub struct PrototypeBridge {
+    address: String,
+    session: String,
+    _lifetime: watch::Sender<()>,
+    #[cfg(unix)]
+    _directory: tempfile::TempDir,
+}
+
+impl PrototypeBridge {
+    pub fn start<F>(suite_factory: F) -> io::Result<Self>
+    where
+        F: Fn(Option<PathBuf>) -> PrototypeToolSuite + Send + Sync + 'static,
+    {
+        #[cfg(unix)]
+        let (directory, address, listener) = {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::Builder::new()
+                .prefix("ollie-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")?;
+            let path = directory.path().join("mcp");
+            let listener = tokio::net::UnixListener::bind(&path)?;
+            (directory, path.to_string_lossy().into_owned(), listener)
+        };
+        #[cfg(windows)]
+        let address = format!(r"\\.\pipe\{}", ollie_core::new_id("ollie"));
+        #[cfg(windows)]
+        let mut listener = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&address)?;
+
+        let session = ollie_core::new_id("mcp");
+        let expected = session.clone();
+        let factory: Arc<dyn Fn(Option<PathBuf>) -> PrototypeToolSuite + Send + Sync> =
+            Arc::new(suite_factory);
+        let (lifetime, mut stop) = watch::channel(());
+        #[cfg(windows)]
+        let pipe = address.clone();
+
+        tokio::spawn(async move {
+            loop {
+                #[cfg(unix)]
+                let stream = tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    result = listener.accept() => match result {
+                        Ok((stream, _)) => stream,
+                        Err(_) => break,
+                    },
+                };
+                #[cfg(windows)]
+                let stream = tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    result = listener.connect() => {
+                        if result.is_err() { break; }
+                        let Ok(next) = tokio::net::windows::named_pipe::ServerOptions::new()
+                            .reject_remote_clients(true)
+                            .create(&pipe) else { break };
+                        std::mem::replace(&mut listener, next)
+                    },
+                };
+                tokio::spawn(serve_prototype(
+                    stream,
+                    Arc::clone(&factory),
+                    expected.clone(),
+                    stop.clone(),
+                ));
+            }
+        });
+
+        Ok(Self {
+            address,
+            session,
+            _lifetime: lifetime,
+            #[cfg(unix)]
+            _directory: directory,
+        })
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    pub fn relay_env(&self) -> (String, String) {
+        (PROTOTYPE_BRIDGE_SESSION_ENV.into(), self.session.clone())
+    }
+}
+
 async fn serve_browser(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     manager: BrowserManager,
@@ -360,6 +459,68 @@ async fn serve_computer(
     }
 }
 
+async fn serve_prototype(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    factory: Arc<dyn Fn(Option<PathBuf>) -> PrototypeToolSuite + Send + Sync>,
+    expected: String,
+    mut stop: watch::Receiver<()>,
+) {
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut buf_reader = BufReader::new(reader);
+
+    let handshake_line = match tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        read_line_limited(&mut buf_reader, MAX_HANDSHAKE_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(Some(line))) => line,
+        _ => return,
+    };
+
+    let Ok(handshake) = serde_json::from_str::<ComputerHandshake>(handshake_line.trim()) else {
+        return;
+    };
+    if !constant_time_eq(handshake.token.as_bytes(), expected.as_bytes()) {
+        return;
+    }
+
+    let cwd = handshake
+        .cwd
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let suite = (factory)(cwd);
+    let mut registry = ToolRegistry::new();
+    registry.register_suite(Box::new(suite));
+    // All 4 prototype tools are conversation-sandbox operations allowed across every mode,
+    // while write blocking during implementation turns is enforced dynamically by the host.
+    let server = StdioMcpServer::new(
+        "ollie-mcp",
+        env!("CARGO_PKG_VERSION"),
+        registry,
+        AgentExecutionMode::Supervised,
+    );
+
+    let mut requests = buf_reader.lines();
+    let serve_requests = async {
+        while let Some(request) = requests.next_line().await? {
+            if let Some(response) = server.handle_line(&request).await {
+                writer.write_all(&serde_json::to_vec(&response)?).await?;
+            }
+            writer.write_all(b"\n").await?;
+            writer.flush().await?;
+        }
+        Ok::<(), io::Error>(())
+    };
+    tokio::select! {
+        biased;
+        _ = stop.changed() => (),
+        _ = serve_requests => (),
+    }
+}
+
 #[cfg(unix)]
 pub(crate) async fn connect(address: &str) -> io::Result<tokio::net::UnixStream> {
     tokio::net::UnixStream::connect(address).await
@@ -434,12 +595,30 @@ async fn relay_browser(address: &str) -> io::Result<()> {
 }
 
 async fn relay_computer(address: &str) -> io::Result<()> {
-    let token = std::env::var(COMPUTER_BRIDGE_SESSION_ENV).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Missing computer bridge session",
-        )
-    })?;
+    relay_cwd_handshake(
+        address,
+        COMPUTER_BRIDGE_SESSION_ENV,
+        "Missing computer bridge session",
+    )
+    .await
+}
+
+async fn relay_prototype(address: &str) -> io::Result<()> {
+    relay_cwd_handshake(
+        address,
+        PROTOTYPE_BRIDGE_SESSION_ENV,
+        "Missing prototype bridge session",
+    )
+    .await
+}
+
+async fn relay_cwd_handshake(
+    address: &str,
+    env_var: &str,
+    missing_msg: &'static str,
+) -> io::Result<()> {
+    let token =
+        std::env::var(env_var).map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, missing_msg))?;
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
@@ -487,6 +666,24 @@ pub(crate) fn run_computer_stdio_relay(address: &str) -> i32 {
         Ok(()) => 0,
         Err(err) => {
             eprintln!("ollie-mcp: Computer-Use session unavailable: {err}");
+            1
+        }
+    }
+}
+
+pub(crate) fn run_prototype_stdio_relay(address: &str) -> i32 {
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .and_then(|runtime| {
+            let result = runtime.block_on(relay_prototype(address));
+            runtime.shutdown_background();
+            result
+        });
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("ollie-mcp: Prototype session unavailable: {err}");
             1
         }
     }
@@ -604,5 +801,212 @@ mod tests {
             scope: ComputerScope::FullDesktop,
             cancel: None,
         };
+    }
+
+    #[tokio::test]
+    async fn prototype_bridge_validates_token_forwards_cwd_and_serves_all_four_tools() {
+        use crate::suites::PrototypeProvider;
+        use ollie_core::{PatchPrototype, PrototypeRevision, PrototypeSummary, PublishPrototype};
+
+        struct FakePrototypeProvider {
+            saved: Arc<Mutex<Vec<PrototypeRevision>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl PrototypeProvider for FakePrototypeProvider {
+            async fn list(&self) -> Result<Vec<PrototypeSummary>, String> {
+                Ok(self.saved.lock().unwrap().iter().map(|r| r.summary.clone()).collect())
+            }
+            async fn read(&self, prototype_id: &str, version: u32) -> Result<PrototypeRevision, String> {
+                self.saved
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r.summary.prototype_id == prototype_id && r.summary.version == version)
+                    .cloned()
+                    .ok_or_else(|| "not found".to_string())
+            }
+            async fn publish(&self, input: PublishPrototype) -> Result<PrototypeSummary, String> {
+                let mut guard = self.saved.lock().unwrap();
+                let version = guard.len() as u32 + 1;
+                let summary = PrototypeSummary {
+                    thread_id: "thr_demo".into(),
+                    prototype_id: input.prototype_id.unwrap_or_else(|| "proto_1".into()),
+                    version,
+                    turn_id: "turn_1".into(),
+                    title: input.title,
+                    restored_from: None,
+                    created_at: "2027-01-01T00:00:00.000Z".into(),
+                };
+                guard.push(PrototypeRevision {
+                    summary: summary.clone(),
+                    html: input.html,
+                });
+                Ok(summary)
+            }
+            async fn patch(&self, input: PatchPrototype) -> Result<PrototypeSummary, String> {
+                let mut guard = self.saved.lock().unwrap();
+                let base = guard
+                    .iter()
+                    .find(|r| {
+                        r.summary.prototype_id == input.prototype_id
+                            && r.summary.version == input.base_version
+                    })
+                    .cloned()
+                    .ok_or_else(|| "missing base".to_string())?;
+                let mut html = base.html;
+                for edit in input.edits {
+                    html = html.replacen(&edit.old_text, &edit.new_text, 1);
+                }
+                let summary = PrototypeSummary {
+                    version: input.base_version + 1,
+                    title: input.title.unwrap_or(base.summary.title),
+                    ..base.summary
+                };
+                guard.push(PrototypeRevision {
+                    summary: summary.clone(),
+                    html,
+                });
+                Ok(summary)
+            }
+        }
+
+        let observed_cwds: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let saved: Arc<Mutex<Vec<PrototypeRevision>>> = Arc::new(Mutex::new(Vec::new()));
+        let cwds_for_factory = Arc::clone(&observed_cwds);
+        let saved_for_factory = Arc::clone(&saved);
+
+        let bridge = PrototypeBridge::start(move |cwd| {
+            cwds_for_factory.lock().unwrap().push(cwd);
+            PrototypeToolSuite::new(Arc::new(FakePrototypeProvider {
+                saved: Arc::clone(&saved_for_factory),
+            }))
+        })
+        .unwrap();
+
+        let (env_key, token) = bridge.relay_env();
+        assert_eq!(env_key, PROTOTYPE_BRIDGE_SESSION_ENV);
+
+        // 1. Bad token is rejected immediately
+        {
+            let stream = connect(bridge.address()).await.unwrap();
+            let (reader, mut writer) = tokio::io::split(stream);
+            writer
+                .write_all(b"{\"token\":\"wrong\",\"cwd\":\"/tmp/x\"}\n")
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let mut lines = BufReader::new(reader).lines();
+            let reply = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(reply.is_none());
+        }
+
+        // 2. Valid handshake exposes all 4 tools and supports publish -> patch -> read slice -> list
+        {
+            let stream = connect(bridge.address()).await.unwrap();
+            let (reader, mut writer) = tokio::io::split(stream);
+            let good = serde_json::to_string(&json!({
+                "token": token,
+                "cwd": "/Users/test/repo"
+            }))
+            .unwrap();
+            writer.write_all(good.as_bytes()).await.unwrap();
+            writer.write_all(b"\n").await.unwrap();
+
+            let mut lines = BufReader::new(reader).lines();
+
+            let send = |id: u32, method: &str, params: Value| {
+                let mut s = serde_json::to_string(&json!({
+                    "jsonrpc": "2.0", "id": id, "method": method, "params": params
+                }))
+                .unwrap();
+                s.push('\n');
+                s
+            };
+
+            writer.write_all(send(1, "tools/list", json!({})).as_bytes()).await.unwrap();
+            writer.flush().await.unwrap();
+            let list_val: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(
+                list_val["result"]["tools"].as_array().unwrap().len(),
+                crate::PROTOTYPE_TOOL_COUNT
+            );
+
+            writer
+                .write_all(
+                    send(
+                        2,
+                        "tools/call",
+                        json!({
+                            "name": "publish_prototype",
+                            "arguments": {
+                                "title": "Login Demo",
+                                "html": "<!doctype html>\n<html><body><button>Sign in</button></body></html>"
+                            }
+                        }),
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let pub_val: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_ne!(pub_val["result"]["isError"], true);
+            assert!(pub_val["result"]["content"][0]["text"].as_str().unwrap().contains("\"version\":1"));
+
+            writer
+                .write_all(
+                    send(
+                        3,
+                        "tools/call",
+                        json!({
+                            "name": "patch_prototype",
+                            "arguments": {
+                                "prototypeId": "proto_1",
+                                "baseVersion": 1,
+                                "edits": [{ "oldText": "Sign in", "newText": "Continue" }]
+                            }
+                        }),
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let patch_val: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_ne!(patch_val["result"]["isError"], true);
+            assert!(patch_val["result"]["content"][0]["text"].as_str().unwrap().contains("\"version\":2"));
+
+            writer
+                .write_all(
+                    send(
+                        4,
+                        "tools/call",
+                        json!({
+                            "name": "read_prototype",
+                            "arguments": {
+                                "prototypeId": "proto_1",
+                                "version": 2,
+                                "search": "Continue"
+                            }
+                        }),
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let read_val: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_ne!(read_val["result"]["isError"], true);
+            assert!(read_val["result"]["content"][0]["text"].as_str().unwrap().contains("Continue"));
+
+            assert_eq!(
+                observed_cwds.lock().unwrap().as_slice(),
+                &[Some(PathBuf::from("/Users/test/repo"))]
+            );
+        }
     }
 }

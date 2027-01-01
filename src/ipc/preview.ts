@@ -3,7 +3,7 @@ import { toJsonValue } from "./wire.ts";
 import type { RecoveryPreview, RecoveryStamp, RecoveryTarget, Rescue } from "./recovery.ts";
 import manifest from "../../package.json" with { type: "json" };
 import { approvalChoices } from "./approvals.ts";
-import { computerAutoAvailable, enabledMcpServices, toolStateIssue, toolsAvailable, webAutoAvailable } from "./ollieTools.ts";
+import { browserAutoAvailable, computerAutoAvailable, enabledMcpServices, toolStateIssue, toolsAvailable, webAutoAvailable } from "./ollieTools.ts";
 import { documentMime } from "./attachmentBatch.ts";
 import { previewRevision, STEER_BYTES } from "./ollieSteering.ts";
 import { builtinDefault, builtinDefaultEffort, builtinInputIssue, executionGrantMatches, findBuiltinModel,
@@ -117,10 +117,12 @@ function previewTool(
   const autoWeb = webAutoAvailable(modelTools) &&
     (/\b(search|weather|news|latest|forecast|price|http|https)\b|搜索|查一下|天气|新闻|最新|股价|汇率|官网|网页/i.test(input.prompt) ||
       /https?:\/\/[^\s，。]+/i.test(input.prompt));
+  const autoBrowser = modelTools && browserAutoAvailable(db.settings, mode, previewChrome) &&
+    /\b(browser|chrome|tab|tabs|webpage|click link|fill form)\b|浏览器|标签页|打开页面|点一下网页/i.test(input.prompt);
   const autoComputer = modelTools && computerAutoAvailable(db.settings, mode, scope) &&
     /\b(desktop|window|app|screen|screenshot|click|open)\b|桌面|窗口|应用|屏幕|截图|截屏|点击|打开/i.test(input.prompt);
-  // Mirror backend priority: explicit grants > web_search/web_fetch > computer_*.
-  const group = input.toolGrants?.[0] ?? (autoWeb ? "web" : autoComputer ? "computer" : undefined);
+  // Mirror backend priority: explicit grants > web_search/web_fetch > browser_* > computer_*.
+  const group = input.toolGrants?.[0] ?? (autoWeb ? "web" : autoBrowser ? "browser" : autoComputer ? "computer" : undefined);
   if (!group) return null;
   const url = input.prompt.match(/https?:\/\/[^\s，。]+/i)?.[0];
   const server = enabledMcpServices(db.settings)[0]?.id;
@@ -1350,6 +1352,7 @@ function createInitialDb(): PreviewDb {
         customBlockedApps: [],
         emergencyStopShortcut: "CommandOrControl+Shift+Escape",
       },
+      prototypeUse: { enabled: true },
       mcpServers: [],
     },
     keepAwakeActive: true,
