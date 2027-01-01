@@ -837,3 +837,158 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"MCP pr
     let all = serde_json::to_string(&requests).unwrap();
     assert!(!all.contains("private-mock-server") && !all.contains("mock-secret-853"));
 }
+
+#[tokio::test]
+async fn remote_mobile_turns_execute_computer_use_in_auto_and_supervised_modes() {
+    let (_tmp, engine, bridge) = mock_desktop();
+    let (target, server) = mock(vec![
+        response("OK"),
+        calls(&[("auto-win", "ollie_tool_computer_windows", json!({}))]),
+        response("已打开微信并检查窗口。"),
+        calls(&[("sup-win", "ollie_tool_computer_windows", json!({}))]),
+        response("已打开浏览器。"),
+        calls(&[("explicit-win", "ollie_tool_computer_windows", json!({}))]),
+        response("已执行显式桌面操控。"),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let t = direct(&engine);
+
+    // 1. Auto mode via mobile remote enqueue executes Computer-Use directly without blocking.
+    engine
+        .update_thread_config_from_remote(
+            &t.thread_id,
+            None,
+            None,
+            None,
+            None,
+            Some(Mode::Auto),
+            true,
+        )
+        .unwrap();
+    engine
+        .enqueue_remote_message(
+            "mdev-1",
+            "remote-cua-auto".into(),
+            t.thread_id.clone(),
+            "打开微信".into(),
+            vec![],
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+    let done_auto = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(turn) = bridge.events.lock().iter().find_map(|event| match event {
+                EngineEvent::TurnFinished { turn }
+                    if turn.thread_id == t.thread_id && turn.seq == 1 =>
+                {
+                    Some(turn.clone())
+                }
+                _ => None,
+            }) {
+                return turn;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done_auto.status, TurnStatus::Completed);
+    assert_eq!(done_auto.tool_calls.len(), 1);
+    assert_eq!(done_auto.tool_calls[0].name, "ollie_tool_computer_windows");
+    assert_eq!(done_auto.tool_calls[0].status, ToolCallStatus::Completed);
+
+    // 2. Supervised mode via mobile remote enqueue prompts computer approval and executes after remote approval.
+    engine
+        .enqueue_remote_message(
+            "mdev-1",
+            "remote-cua-sup".into(),
+            t.thread_id.clone(),
+            "打开浏览器".into(),
+            vec![],
+            None,
+            None,
+            Some(Mode::Supervised),
+            false,
+        )
+        .unwrap();
+    let req = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(req) = bridge.events.lock().iter().find_map(|event| match event {
+                EngineEvent::ApprovalRequested { approval }
+                    if approval.thread_id == t.thread_id
+                        && approval.tool_name == "ollie_tool_computer_windows" =>
+                {
+                    Some(approval.clone())
+                }
+                _ => None,
+            }) {
+                return req;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(req.detail["category"], "computer");
+    engine
+        .resolve_approval_from_remote(
+            "mdev-1",
+            &req.approval_id,
+            Some(&req.turn_id),
+            None,
+            ollie_control_protocol::RemoteApprovalDecision::AllowOnce,
+            false,
+        )
+        .unwrap();
+    let done_sup = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(turn) = bridge.events.lock().iter().find_map(|event| match event {
+                EngineEvent::TurnFinished { turn }
+                    if turn.thread_id == t.thread_id && turn.seq == 2 =>
+                {
+                    Some(turn.clone())
+                }
+                _ => None,
+            }) {
+                return turn;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done_sup.status, TurnStatus::Completed);
+    assert_eq!(done_sup.tool_calls.len(), 1);
+    assert_eq!(done_sup.tool_calls[0].name, "ollie_tool_computer_windows");
+    assert_eq!(done_sup.tool_calls[0].status, ToolCallStatus::Completed);
+
+    // 3. Explicit Grant::Computer on RequestOrigin::Remote is also permitted.
+    let explicit_turn = engine
+        .send_message_with_origin(
+            grant(&t, Mode::Auto, &[Grant::Computer]),
+            crate::RequestOrigin::Remote {
+                device_id: "mdev-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let done_explicit = finish(&bridge, &explicit_turn).await;
+    assert_eq!(done_explicit.status, TurnStatus::Completed);
+    assert_eq!(done_explicit.tool_calls.len(), 1);
+    assert_eq!(
+        done_explicit.tool_calls[0].status,
+        ToolCallStatus::Completed
+    );
+
+    let requests = server.await.unwrap();
+    assert!(requests[1]["tools"]
+        .to_string()
+        .contains("ollie_tool_computer_windows"));
+    assert!(requests[3]["tools"]
+        .to_string()
+        .contains("ollie_tool_computer_windows"));
+}

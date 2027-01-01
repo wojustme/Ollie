@@ -527,3 +527,137 @@ async fn cancelling_pending_approval_leaves_no_active_grant_or_file() {
         .is_empty());
     assert_eq!(server.await.unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn remote_mobile_message_to_builtin_project_thread_can_read_project_files() {
+    let (tmp, engine, bridge) = make_test_engine();
+    let root = tmp.path().join("repo-remote-read");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("delay_capture.txt"), "countdown=3s,5s,10s\n").unwrap();
+
+    let (target, server) = mock(vec![
+        response("OK"),
+        calls(&[(
+            "1",
+            "ollie_tool_read_file",
+            json!({"path": "delay_capture.txt"}),
+        )]),
+        response("Read delay_capture.txt successfully."),
+        calls(&[(
+            "2",
+            "ollie_tool_read_file",
+            json!({"path": "delay_capture.txt"}),
+        )]),
+        response("Read delay_capture.txt in plan mode."),
+    ])
+    .await;
+    connect(&engine, target).await;
+    let t = project(&engine, &root, Mode::Auto).await;
+    engine
+        .update_thread_config_from_remote(
+            &t.thread_id,
+            None,
+            None,
+            None,
+            None,
+            Some(Mode::Auto),
+            true,
+        )
+        .unwrap();
+
+    // Auto mode: remote message should get full project access (v3) and read project files.
+    engine
+        .enqueue_remote_message(
+            "mdev-1",
+            "remote-auto-read".into(),
+            t.thread_id.clone(),
+            "Read delay_capture.txt".into(),
+            vec![],
+            None,
+            None,
+            Some(Mode::Auto),
+            true,
+        )
+        .unwrap();
+    let done_auto = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(turn) = bridge.events.lock().iter().find_map(|event| match event {
+                EngineEvent::TurnFinished { turn }
+                    if turn.thread_id == t.thread_id && turn.seq == 1 =>
+                {
+                    Some(turn.clone())
+                }
+                _ => None,
+            }) {
+                return turn;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done_auto.status, TurnStatus::Completed);
+    assert_eq!(done_auto.tool_calls.len(), 1);
+    assert_eq!(done_auto.tool_calls[0].name, "ollie_tool_read_file");
+    assert_eq!(done_auto.tool_calls[0].status, ToolCallStatus::Completed);
+
+    // Plan mode: remote message should get read-only project access (v2), no write tools.
+    engine
+        .enqueue_remote_message(
+            "mdev-1",
+            "remote-plan-read".into(),
+            t.thread_id.clone(),
+            "Plan from delay_capture.txt".into(),
+            vec![],
+            None,
+            None,
+            Some(Mode::Plan),
+            false,
+        )
+        .unwrap();
+    let done_plan = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(turn) = bridge.events.lock().iter().find_map(|event| match event {
+                EngineEvent::TurnFinished { turn }
+                    if turn.thread_id == t.thread_id && turn.seq == 2 =>
+                {
+                    Some(turn.clone())
+                }
+                _ => None,
+            }) {
+                return turn;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done_plan.status, TurnStatus::Completed);
+    assert_eq!(done_plan.tool_calls.len(), 1);
+    assert_eq!(done_plan.tool_calls[0].name, "ollie_tool_read_file");
+    assert_eq!(done_plan.tool_calls[0].status, ToolCallStatus::Completed);
+
+    let requests = server.await.unwrap();
+    // requests[0] is the connection test; requests[1..=2] are Auto turn; requests[3..=4] are Plan turn.
+    let auto_req = &requests[1];
+    assert!(auto_req["tools"]
+        .to_string()
+        .contains("ollie_tool_read_file"));
+    assert!(auto_req["tools"]
+        .to_string()
+        .contains("ollie_tool_run_command"));
+    assert!(!auto_req["messages"]
+        .to_string()
+        .contains("There is no project or terminal access"));
+
+    let plan_req = &requests[3];
+    assert!(plan_req["tools"]
+        .to_string()
+        .contains("ollie_tool_read_file"));
+    assert!(!plan_req["tools"]
+        .to_string()
+        .contains("ollie_tool_run_command"));
+    assert!(!plan_req["messages"]
+        .to_string()
+        .contains("There is no project or terminal access"));
+}

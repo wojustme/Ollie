@@ -2,7 +2,6 @@ import React from "react";
 import {
   Battery,
   BatteryCharging,
-  KeyRound,
   LogOut,
   RefreshCw,
   ShieldCheck,
@@ -103,10 +102,6 @@ export const HostStatusSheet: React.FC<HostStatusSheetProps> = ({
             </span>
             {scope.allOnlineSshProjects && <span className="om-badge purple">在线 SSH 项目</span>}
             {scope.allowDirectChats && <span className="om-badge">临时单聊</span>}
-            <span className="om-badge">
-              <KeyRound size={11} />
-              <span>物理键鼠已硬禁用</span>
-            </span>
           </div>
         </div>
       )}

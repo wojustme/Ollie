@@ -96,7 +96,7 @@ export const MobilePermissionSheet: React.FC<MobilePermissionSheetProps> = ({
       </div>
 
       <div className="om-approval-note">
-        安全边界：远程操作始终与桌面项目权限上限保持一致，且远控通道硬禁用桌面物理键鼠控制（ollie_computer）。
+        安全边界：远程操作始终与桌面项目权限上限及桌面端工具授权设置保持一致。
       </div>
     </BottomSheet>
   );

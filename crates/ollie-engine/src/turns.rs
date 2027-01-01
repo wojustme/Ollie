@@ -19,7 +19,6 @@ pub(super) enum TurnRole {
         prototype_only: bool,
         prototype_mcp_active: bool,
         allow_prototype_publish: bool,
-        allow_computer_use: bool,
     },
     // Keep the isolated working directory alive until the CLI exits.
     Reviewer {
@@ -163,20 +162,8 @@ impl OllieEngine {
         self: &Arc<Self>,
         input: SendMessageInput,
         queued: Option<QueueEntry>,
-        origin: RequestOrigin,
+        _origin: RequestOrigin,
     ) -> OllieResult<TurnRecord> {
-        let allow_computer_use = !origin.is_remote();
-        if !allow_computer_use
-            && input
-                .tool_grants
-                .iter()
-                .any(|g| matches!(g, ollie_core::BuiltinToolGrant::Computer))
-        {
-            return Err(OllieError::PermissionDenied(
-                "Physical computer control (ollie_computer) is disabled for remote mobile turns."
-                    .into(),
-            ));
-        }
         let prompt_trimmed = input.prompt.trim();
         if prompt_trimmed.is_empty() && input.attachments.is_empty() {
             return Err(OllieError::InvalidInput(
@@ -799,11 +786,7 @@ impl OllieEngine {
         let mcp_servers = if remote.is_some() || in_process {
             Vec::new()
         } else {
-            let mut servers = self.resolve_turn_mcp_servers(cli_effective_mode);
-            if !allow_computer_use {
-                servers.retain(|s| !s.id.eq_ignore_ascii_case(BUILTIN_COMPUTER_MCP_ID));
-            }
-            servers
+            self.resolve_turn_mcp_servers(cli_effective_mode)
         };
         let cli_prompt = match cli_prototype_note {
             Some(note) => format!("{}{note}", input.prompt),
@@ -846,7 +829,6 @@ impl OllieEngine {
                         prototype_only: pure_prototype_turn,
                         prototype_mcp_active: cli_has_prototype_mcp,
                         allow_prototype_publish: !prototype_impl,
-                        allow_computer_use,
                     },
                     lease,
                 )
@@ -897,7 +879,6 @@ impl OllieEngine {
             prototype_only,
             prototype_mcp_active,
             allow_prototype_publish,
-            allow_computer_use,
         ) = match &mut role {
             TurnRole::Writer {
                 binding,
@@ -908,7 +889,6 @@ impl OllieEngine {
                 prototype_only,
                 prototype_mcp_active,
                 allow_prototype_publish,
-                allow_computer_use,
                 ..
             } => (
                 Some(binding),
@@ -919,7 +899,6 @@ impl OllieEngine {
                 *prototype_only,
                 *prototype_mcp_active,
                 *allow_prototype_publish,
-                *allow_computer_use,
             ),
             TurnRole::Reviewer { remote, .. } => (
                 None,
@@ -927,7 +906,6 @@ impl OllieEngine {
                 false,
                 remote.as_deref(),
                 None,
-                false,
                 false,
                 false,
                 false,
@@ -939,11 +917,8 @@ impl OllieEngine {
             .as_ref()
             .and_then(|task| task.target.external.as_deref())
             .is_some_and(llm::runner::External::uses_computer);
-        let computer_turn_guard = if allow_computer_use
-            && remote.is_none()
-            && !is_review
-            && (!builtin || desktop_authorized)
-        {
+        let computer_turn_guard =
+            if remote.is_none() && !is_review && (!builtin || desktop_authorized) {
                 self.computer.restore_thread_scope(&self.store, &thread_id);
                 Some(self.computer.register_turn(
                     &thread_id,

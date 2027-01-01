@@ -167,6 +167,6 @@ export const MODE_META: Record<
   auto: {
     label: "自动执行",
     shortLabel: "自动执行",
-    desc: "工作区内自动读写与运行命令（远程仍禁用物理键鼠）。",
+    desc: "工作区内自动读写与运行命令，并遵循桌面端已开启的工具权限。",
   },
 };

@@ -1,6 +1,6 @@
 //! Engine-side primitives for LAN mobile remote control:
 //! - Monotonic cursor & bounded non-blocking `EngineEventHub`
-//! - `RequestOrigin` propagation (remote turns inherit thread mode, forbid elevation, strip `ollie_computer`)
+//! - `RequestOrigin` propagation (remote turns follow desktop tool & project permissions)
 //! - Atomic single-use remote approvals, exact `turnId` stop/steer, raster-only remote image staging
 //! - Authoritative server-side queue control (`expectedRevision`, pause/resume, auto-dispatch)
 
@@ -563,8 +563,9 @@ impl OllieEngine {
     }
 
     /// Submit a message from a remote mobile device:
-    /// 1. Validates thread existence, SSH connectivity, `history_epoch`, lower-only `execution_mode`,
-    ///    and rejects `ollie_computer` grants.
+    /// 1. Validates thread existence, SSH connectivity, `history_epoch`, and `execution_mode`
+    ///    (respecting device `allow_elevation` and project ceiling), and aligns built-in Ollie
+    ///    project access grants with Desktop.
     /// 2. Persists immediately to the authoritative queue (`pending_messages` + `revision` bump)
     ///    so the phone receives a durable `Persisted` receipt right away.
     /// 3. Asynchronously dispatches on the engine if the thread is idle and queue is unpaused.
@@ -641,6 +642,12 @@ impl OllieEngine {
         input.model_id = Some(thread.active_model_id.clone());
         input.reasoning_effort = Some(thread.reasoning_effort.clone());
         input.inference_speed = Some(thread.inference_speed.clone());
+        self.apply_remote_builtin_project_grant(
+            &mut input,
+            &thread,
+            project.as_ref(),
+            effective_mode,
+        )?;
 
         let entry = QueueEntry {
             request_id: request_id.clone(),
@@ -686,6 +693,39 @@ impl OllieEngine {
             queue_revision: queue_state.revision,
             turn_id: None,
         })
+    }
+
+    fn apply_remote_builtin_project_grant(
+        &self,
+        input: &mut SendMessageInput,
+        thread: &ThreadRecord,
+        project: Option<&ProjectRecord>,
+        effective_mode: AgentExecutionMode,
+    ) -> OllieResult<()> {
+        if project.is_none() || !self.is_llm_agent(&thread.active_agent_id)? {
+            return Ok(());
+        }
+        let Some(model_key) = thread
+            .active_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        if self
+            .get_llm_config()?
+            .resolve(model_key)
+            .is_some_and(|(_, m)| m.tools)
+        {
+            input.allow_project_read = true;
+            input.project_read_version = Some(if effective_mode == AgentExecutionMode::Plan {
+                2
+            } else {
+                3
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn spawn_next_queued_if_ready(self: &Arc<Self>, thread_id: &str) {
@@ -1047,5 +1087,273 @@ mod tests {
         hub.publish(EngineEvent::TurnFinished { turn: finished });
         let (_, cursor_after) = hub.overlay_live_turns_with_cursor(vec![initial_turn]);
         assert_eq!(cursor_after, None);
+    }
+
+    #[test]
+    fn remote_enqueue_grants_project_access_for_builtin_ollie_matching_desktop() {
+        let (tmp, engine) = test_engine();
+        let mut llm_config = ollie_core::LlmConfig::default();
+        let provider = llm_config
+            .providers
+            .iter_mut()
+            .find(|p| p.id == ollie_core::DEEPSEEK_PROVIDER_ID)
+            .unwrap();
+        provider.connected = true;
+        provider.version = "v1".into();
+        let tool_model_key = provider.model_key(&provider.models[0]);
+        let mut no_tools_model = provider.models[0].clone();
+        no_tools_model.id = "no-tools".into();
+        no_tools_model.name = "No Tools".into();
+        no_tools_model.tools = false;
+        let no_tools_model_key = provider.model_key(&no_tools_model);
+        provider.models.push(no_tools_model);
+        llm_config.primary = tool_model_key.clone();
+        engine.store.save_llm_config(&llm_config).unwrap();
+
+        let repo_dir = tmp.path().join("repo-remote-ollie");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let project = engine
+            .store
+            .create_project(
+                CreateProjectInput {
+                    ssh: None,
+                    name: "RemoteOllie".into(),
+                    repo_root_path: repo_dir.to_string_lossy().into_owned(),
+                    default_agent_id: Some(ollie_core::OLLIE_AGENT_ID.into()),
+                    default_model_id: Some(tool_model_key.clone()),
+                    default_reasoning_effort: None,
+                    default_inference_speed: None,
+                    default_execution_mode: Some(AgentExecutionMode::Auto),
+                    max_execution_mode: Some(AgentExecutionMode::Auto),
+                    worktree_policy: Some(ollie_core::WorktreePolicy::SharedInPlace),
+                    system_prompt: None,
+                },
+                false,
+                None,
+            )
+            .unwrap();
+
+        // Pause each thread queue so enqueue_remote_message persists without spawning async turns.
+        let auto_thread = engine
+            .store
+            .create_thread(CreateThreadInput {
+                project_id: Some(project.project_id.clone()),
+                title: Some("Auto".into()),
+                agent_id: Some(ollie_core::OLLIE_AGENT_ID.into()),
+                model_id: Some(tool_model_key.clone()),
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: Some(AgentExecutionMode::Auto),
+            })
+            .unwrap();
+        engine.pause_thread_queue(&auto_thread.thread_id, None).unwrap();
+        engine
+            .enqueue_remote_message(
+                "dev-1",
+                "req-auto".into(),
+                auto_thread.thread_id.clone(),
+                "inspect code".into(),
+                vec![],
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let auto_entry = engine
+            .store
+            .queued_message(&auto_thread.thread_id, "req-auto")
+            .unwrap();
+        assert!(auto_entry.input.allow_project_read);
+        assert_eq!(auto_entry.input.project_read_version, Some(3));
+        assert_eq!(
+            auto_entry.input.model_id,
+            Some(Some(tool_model_key.clone()))
+        );
+
+        // Lowering to Plan via requested_mode downgrades grant to read-only (v2).
+        engine
+            .enqueue_remote_message(
+                "dev-1",
+                "req-plan".into(),
+                auto_thread.thread_id.clone(),
+                "plan only".into(),
+                vec![],
+                None,
+                None,
+                Some(AgentExecutionMode::Plan),
+                false,
+            )
+            .unwrap();
+        let plan_entry = engine
+            .store
+            .get_thread_queue_state(&auto_thread.thread_id)
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.request_id == "req-plan")
+            .unwrap();
+        assert!(plan_entry.input.allow_project_read);
+        assert_eq!(plan_entry.input.project_read_version, Some(2));
+
+        // Thread with active_model_id explicitly cleared keeps input.model_id aligned with thread
+        // (so queue validation does not reject it) and leaves allow_project_read false.
+        let unset_model_thread = engine
+            .store
+            .create_thread(CreateThreadInput {
+                project_id: Some(project.project_id.clone()),
+                title: Some("UnsetModel".into()),
+                agent_id: Some(ollie_core::OLLIE_AGENT_ID.into()),
+                model_id: None,
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: Some(AgentExecutionMode::Supervised),
+            })
+            .unwrap();
+        engine
+            .store
+            .update_thread(UpdateThreadInput {
+                thread_id: unset_model_thread.thread_id.clone(),
+                title: None,
+                pinned: None,
+                archived: None,
+                active_agent_id: None,
+                active_model_id: Some(None),
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: None,
+            })
+            .unwrap();
+        engine
+            .pause_thread_queue(&unset_model_thread.thread_id, None)
+            .unwrap();
+        engine
+            .enqueue_remote_message(
+                "dev-1",
+                "req-default-model".into(),
+                unset_model_thread.thread_id.clone(),
+                "check".into(),
+                vec![],
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let default_entry = engine
+            .store
+            .queued_message(&unset_model_thread.thread_id, "req-default-model")
+            .unwrap();
+        assert!(!default_entry.input.allow_project_read);
+        assert_eq!(default_entry.input.project_read_version, None);
+        assert_eq!(default_entry.input.model_id, Some(None));
+
+        // Model without tools keeps allow_project_read = false.
+        let no_tools_thread = engine
+            .store
+            .create_thread(CreateThreadInput {
+                project_id: Some(project.project_id.clone()),
+                title: Some("NoTools".into()),
+                agent_id: Some(ollie_core::OLLIE_AGENT_ID.into()),
+                model_id: Some(no_tools_model_key),
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: Some(AgentExecutionMode::Auto),
+            })
+            .unwrap();
+        engine
+            .pause_thread_queue(&no_tools_thread.thread_id, None)
+            .unwrap();
+        engine
+            .enqueue_remote_message(
+                "dev-1",
+                "req-no-tools".into(),
+                no_tools_thread.thread_id.clone(),
+                "chat".into(),
+                vec![],
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let no_tools_entry = engine
+            .store
+            .queued_message(&no_tools_thread.thread_id, "req-no-tools")
+            .unwrap();
+        assert!(!no_tools_entry.input.allow_project_read);
+        assert_eq!(no_tools_entry.input.project_read_version, None);
+
+        // Direct chat (no project) keeps allow_project_read = false.
+        let direct_thread = engine
+            .store
+            .create_thread(CreateThreadInput {
+                project_id: None,
+                title: Some("Direct".into()),
+                agent_id: Some(ollie_core::OLLIE_AGENT_ID.into()),
+                model_id: Some(tool_model_key),
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: Some(AgentExecutionMode::Auto),
+            })
+            .unwrap();
+        engine
+            .pause_thread_queue(&direct_thread.thread_id, None)
+            .unwrap();
+        engine
+            .enqueue_remote_message(
+                "dev-1",
+                "req-direct".into(),
+                direct_thread.thread_id.clone(),
+                "hello".into(),
+                vec![],
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let direct_entry = engine
+            .store
+            .queued_message(&direct_thread.thread_id, "req-direct")
+            .unwrap();
+        assert!(!direct_entry.input.allow_project_read);
+        assert_eq!(direct_entry.input.project_read_version, None);
+
+        // Non-builtin CLI agent keeps allow_project_read = false.
+        let cli_thread = engine
+            .store
+            .create_thread(CreateThreadInput {
+                project_id: Some(project.project_id),
+                title: Some("CLI".into()),
+                agent_id: Some("codex".into()),
+                model_id: Some("gpt-5".into()),
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: Some(AgentExecutionMode::Auto),
+            })
+            .unwrap();
+        engine
+            .pause_thread_queue(&cli_thread.thread_id, None)
+            .unwrap();
+        engine
+            .enqueue_remote_message(
+                "dev-1",
+                "req-cli".into(),
+                cli_thread.thread_id.clone(),
+                "inspect".into(),
+                vec![],
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let cli_entry = engine
+            .store
+            .queued_message(&cli_thread.thread_id, "req-cli")
+            .unwrap();
+        assert!(!cli_entry.input.allow_project_read);
+        assert_eq!(cli_entry.input.project_read_version, None);
     }
 }
