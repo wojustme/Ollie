@@ -3723,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-agent"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "base64 0.23.1",
  "dirs 6.0.0",
@@ -3748,7 +3748,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-agents"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3772,7 +3772,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-browser"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "base64 0.21.7",
  "bytes",
@@ -3792,7 +3792,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-computer"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3818,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-control"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3841,7 +3841,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-control-protocol"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3860,7 +3860,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-core"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -3875,7 +3875,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-desktop"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "base64 0.23.1",
  "libc",
@@ -3909,7 +3909,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-engine"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -3959,7 +3959,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-mcp"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -3977,7 +3977,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-mobile"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3994,7 +3994,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-remote"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4012,7 +4012,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-storage"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "ollie-control-protocol",
  "ollie-core",
@@ -4025,7 +4025,7 @@ dependencies = [
 
 [[package]]
 name = "ollie-workspace"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "hex",
  "ollie-core",
