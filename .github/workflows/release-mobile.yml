@@ -1,0 +1,574 @@
+name: Release Mobile
+
+on:
+  push:
+    branches:
+      - 'ci/release-mobile'
+    tags:
+      - 'v*'
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag (e.g. v1.8.1) to build and publish. Leave blank to build artifacts only.'
+        required: false
+        type: string
+      platforms:
+        description: 'Mobile platforms to build'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - ios
+          - android
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-mobile-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve & Validate Mobile Release Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      version: ${{ steps.verify.outputs.version }}
+      run_ios: ${{ steps.platforms.outputs.run_ios }}
+      run_android: ${{ steps.platforms.outputs.run_android }}
+    steps:
+      - name: Resolve requested platforms
+        id: platforms
+        shell: bash
+        env:
+          INPUT_PLATFORMS: ${{ inputs.platforms || 'all' }}
+        run: |
+          set -euo pipefail
+          if [[ "$INPUT_PLATFORMS" == "all" || "$INPUT_PLATFORMS" == "ios" ]]; then
+            echo "run_ios=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_ios=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$INPUT_PLATFORMS" == "all" || "$INPUT_PLATFORMS" == "android" ]]; then
+            echo "run_android=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_android=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve tag and target commit
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          TAG=""
+          if [[ -n "$RELEASE_TAG" ]]; then
+            TAG="$RELEASE_TAG"
+          elif [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          elif [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
+            TAG="$GITHUB_REF_NAME"
+          fi
+
+          if [[ -z "$TAG" && ( "$GITHUB_EVENT_NAME" == "workflow_dispatch" || "$GITHUB_REF_TYPE" == "branch" ) ]]; then
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$TAG'. Expected format vX.Y.Z (e.g. v1.8.1)."
+            exit 1
+          fi
+
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          echo "ref=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout target commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.resolve.outputs.ref }}
+
+      - name: Verify version consistency across all manifests (including src-mobile)
+        id: verify
+        shell: bash
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          version=$(node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const mobile = JSON.parse(fs.readFileSync("src-mobile/tauri.conf.json", "utf8")).version;
+            const ext = JSON.parse(fs.readFileSync("extensions/ollie-chrome/manifest.json", "utf8")).version;
+            const cargoToml = fs.readFileSync("Cargo.toml", "utf8");
+            const m = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
+            if (!m) {
+              console.error("Failed to parse [workspace.package].version from Cargo.toml");
+              process.exit(1);
+            }
+            const cargo = m[1];
+            if (pkg !== cargo || pkg !== tauri || pkg !== mobile || pkg !== ext) {
+              console.error(`Version mismatch: package.json=${pkg}, Cargo.toml=${cargo}, src-tauri=${tauri}, src-mobile=${mobile}, chrome-ext=${ext}`);
+              process.exit(1);
+            }
+            const tag = process.env.TAG || "";
+            if (tag && tag.replace(/^v/, "") !== pkg) {
+              console.error(`Tag ${tag} does not match manifest version ${pkg}`);
+              process.exit(1);
+            }
+            process.stdout.write(pkg);
+          ')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Verified mobile release version: $version (tag=${TAG:-none})"
+
+  build-ios:
+    name: Build iOS IPA (arm64)
+    needs: [prepare]
+    if: needs.prepare.outputs.run_ios == 'true'
+    runs-on: macos-15
+    timeout-minutes: 55
+    env:
+      CARGO_TERM_COLOR: always
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v6
+        with:
+          version: '10'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Setup Rust stable (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust build artifacts (src-mobile)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-mobile -> target'
+          key: release-mobile-ios-macos-15
+
+      - name: Ensure XcodeGen is installed
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Initialize and prepare iOS XcodeGen project
+        shell: bash
+        env:
+          IOS_DEVELOPMENT_TEAM: ${{ secrets.IOS_DEVELOPMENT_TEAM }}
+        run: |
+          set -euo pipefail
+          (cd src-mobile && ../node_modules/.bin/tauri ios init --ci)
+          if [[ -n "${IOS_DEVELOPMENT_TEAM:-}" ]]; then
+            node scripts/prepare-mobile-ios.mjs --team "$IOS_DEVELOPMENT_TEAM"
+          else
+            node scripts/prepare-mobile-ios.mjs
+          fi
+
+      - name: Build & package iOS IPA (signed or unsigned fallback)
+        shell: bash
+        env:
+          CI: true
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_DEVELOPMENT_TEAM: ${{ secrets.IOS_DEVELOPMENT_TEAM }}
+          IOS_EXPORT_METHOD: ${{ secrets.IOS_EXPORT_METHOD }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+
+          KEYCHAIN_PATH=""
+          CERT_PATH=""
+          PROFILE_PATH=""
+          cleanup() {
+            if [[ -n "$KEYCHAIN_PATH" && -f "$KEYCHAIN_PATH" ]]; then
+              security delete-keychain "$KEYCHAIN_PATH" || true
+            fi
+            [[ -n "$CERT_PATH" && -f "$CERT_PATH" ]] && rm -f "$CERT_PATH" || true
+            [[ -n "$PROFILE_PATH" && -f "$PROFILE_PATH" ]] && rm -f "$PROFILE_PATH" || true
+          }
+          trap cleanup EXIT
+
+          if [[ -n "${IOS_CERTIFICATE_BASE64:-}" && -n "${IOS_CERTIFICATE_PASSWORD:-}" && -n "${IOS_PROVISIONING_PROFILE_BASE64:-}" && -n "${IOS_DEVELOPMENT_TEAM:-}" ]]; then
+            echo "iOS signing secrets detected; building signed arm64 IPA."
+            KEYCHAIN_PATH="${RUNNER_TEMP}/ollie-ios-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            CERT_PATH="${RUNNER_TEMP}/ollie-ios-cert.p12"
+            PROFILE_PATH="${RUNNER_TEMP}/ollie-ios.mobileprovision"
+
+            printf '%s' "$IOS_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
+            printf '%s' "$IOS_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$PROFILE_PATH"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$IOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+            PROFILE_UUID=$(security cms -D -i "$PROFILE_PATH" | /usr/libexec/PlistBuddy -c "Print :UUID" /dev/stdin)
+            mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+            cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+
+            EXPORT_METHOD="${IOS_EXPORT_METHOD:-release-testing}"
+            (cd src-mobile && ../node_modules/.bin/tauri ios build --target aarch64 --export-method "$EXPORT_METHOD" --ci)
+
+            IPA_SRC="$(find src-mobile/gen/apple/build -type f -name '*.ipa' | head -n 1)"
+            if [[ -z "$IPA_SRC" || ! -s "$IPA_SRC" ]]; then
+              echo "::error::Signed iOS IPA not found after tauri ios build"
+              exit 1
+            fi
+            OUT_IPA="release-artifacts/Ollie_${VERSION}_ios_arm64.ipa"
+            cp "$IPA_SRC" "$OUT_IPA"
+          else
+            echo "iOS signing secrets not configured; building unsigned sideloadable arm64 IPA."
+            (cd src-mobile && ../node_modules/.bin/tauri ios build --target aarch64 --no-sign --archive-only --ci)
+
+            APP_DIR=""
+            for candidate in \
+              "src-mobile/gen/apple/build/ollie-mobile_iOS.xcarchive/Products/Applications/Ollie Mobile.app" \
+              "src-mobile/gen/apple/build/arm64/Ollie Mobile.app"; do
+              if [[ -d "$candidate" ]]; then
+                APP_DIR="$candidate"
+                break
+              fi
+            done
+            if [[ -z "$APP_DIR" ]]; then
+              APP_DIR="$(find src-mobile/gen/apple/build -maxdepth 5 -type d -name 'Ollie Mobile.app' | head -n 1 || true)"
+            fi
+            if [[ -z "$APP_DIR" ]]; then
+              APP_DIR="$(find "$HOME/Library/Developer/Xcode/DerivedData" -maxdepth 6 -type d -path '*/Build/Products/*iphoneos*/Ollie Mobile.app' | head -n 1 || true)"
+            fi
+            if [[ -z "$APP_DIR" || ! -d "$APP_DIR" ]]; then
+              echo "::error::Failed to locate built 'Ollie Mobile.app' bundle for unsigned IPA packaging"
+              exit 1
+            fi
+
+            STAGE_DIR="${RUNNER_TEMP}/ipa-stage"
+            rm -rf "$STAGE_DIR"
+            mkdir -p "${STAGE_DIR}/Payload"
+            ditto "$APP_DIR" "${STAGE_DIR}/Payload/Ollie Mobile.app"
+
+            OUT_IPA="${GITHUB_WORKSPACE}/release-artifacts/Ollie_${VERSION}_ios_arm64_unsigned.ipa"
+            (cd "$STAGE_DIR" && zip -qry "$OUT_IPA" Payload)
+          fi
+
+          # Verify IPA structure
+          IPA_FILE="$(find release-artifacts -type f -name '*.ipa' | head -n 1)"
+          unzip -t "$IPA_FILE" >/dev/null
+          entries="$(unzip -Z1 "$IPA_FILE")"
+          grep -Fq "Payload/Ollie Mobile.app/Info.plist" <<< "$entries"
+          ls -lh "$IPA_FILE"
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ollie-mobile-ios
+          path: release-artifacts/*.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+  build-android:
+    name: Build Android APK (arm64-v8a)
+    needs: [prepare]
+    if: needs.prepare.outputs.run_android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      VERSION: ${{ needs.prepare.outputs.version }}
+      ANDROID_NDK_VERSION: '27.2.12479018'
+      ANDROID_BUILD_TOOLS_VERSION: '35.0.0'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v6
+        with:
+          version: '10'
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK platform, build-tools, and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Setup Rust stable (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build artifacts (src-mobile Android)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-mobile -> target'
+          key: release-mobile-android-ubuntu
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Initialize and prepare Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd src-mobile && ../node_modules/.bin/tauri android init --ci)
+          node scripts/prepare-mobile-android.mjs
+
+      - name: Build & sign Android arm64 APK
+        shell: bash
+        env:
+          CI: true
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+
+          (cd src-mobile && ../node_modules/.bin/tauri android build --apk --target aarch64 --ci)
+
+          RAW_APK="$(find src-mobile/gen/android/app/build/outputs/apk -type f -name '*.apk' | grep -E 'arm64|universal' | head -n 1 || true)"
+          if [[ -z "$RAW_APK" ]]; then
+            RAW_APK="$(find src-mobile/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1 || true)"
+          fi
+          if [[ -z "$RAW_APK" || ! -s "$RAW_APK" ]]; then
+            echo "::error::Failed to locate built Android APK"
+            exit 1
+          fi
+
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+          ALIGNED_APK="${RUNNER_TEMP}/ollie-aligned.apk"
+          "${BUILD_TOOLS}/zipalign" -p -f 4 "$RAW_APK" "$ALIGNED_APK"
+
+          KEYSTORE_PATH="${RUNNER_TEMP}/ollie-release.jks"
+          cleanup() {
+            rm -f "$KEYSTORE_PATH" "$ALIGNED_APK" || true
+          }
+          trap cleanup EXIT
+
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" && -n "${ANDROID_KEYSTORE_PASSWORD:-}" && -n "${ANDROID_KEY_ALIAS:-}" && -n "${ANDROID_KEY_PASSWORD:-}" ]]; then
+            echo "Android release keystore secrets detected; signing release APK."
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            OUT_APK="release-artifacts/Ollie_${VERSION}_android_arm64.apk"
+            "${BUILD_TOOLS}/apksigner" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+          else
+            echo "Android keystore secrets not configured; signing sideloadable ad-hoc APK."
+            ADHOC_PASS="ollie-adhoc-signing"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass "$ADHOC_PASS" \
+              -alias "ollie-adhoc" \
+              -keypass "$ADHOC_PASS" \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=Ollie Mobile AdHoc, O=Ollie" >/dev/null 2>&1
+            OUT_APK="release-artifacts/Ollie_${VERSION}_android_arm64_adhoc.apk"
+            "${BUILD_TOOLS}/apksigner" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-pass "pass:${ADHOC_PASS}" \
+              --ks-key-alias "ollie-adhoc" \
+              --key-pass "pass:${ADHOC_PASS}" \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+          fi
+
+          "${BUILD_TOOLS}/apksigner" verify --verbose "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ollie-mobile-android
+          path: release-artifacts/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish Mobile Installers to GitHub Release
+    needs: [prepare, build-ios, build-android]
+    if: |
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.tag != '' &&
+      (needs.build-ios.result == 'success' || needs.build-ios.result == 'skipped') &&
+      (needs.build-android.result == 'success' || needs.build-android.result == 'skipped') &&
+      (needs.build-ios.result == 'success' || needs.build-android.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release-notes helper
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Download built mobile artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ollie-mobile-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify artifacts and generate SHA256SUMS-mobile.txt
+        shell: bash
+        working-directory: release-assets
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(Ollie_${VERSION}_ios_*.ipa Ollie_${VERSION}_android_*.apk)
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "::error::No mobile release artifacts found to publish."
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            if [[ ! -s "$f" ]]; then
+              echo "::error::Empty mobile release artifact: $f"
+              exit 1
+            fi
+          done
+          sha256sum "${files[@]}" > SHA256SUMS-mobile.txt
+          cat SHA256SUMS-mobile.txt
+          {
+            echo "## Ollie v${VERSION} Mobile Release Artifacts"
+            echo ""
+            echo '```text'
+            cat SHA256SUMS-mobile.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload mobile assets and update Release notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_SHA: ${{ needs.prepare.outputs.ref }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          cd release-assets
+          ios_file="$(ls Ollie_${VERSION}_ios_*.ipa 2>/dev/null | head -n 1 || true)"
+          android_file="$(ls Ollie_${VERSION}_android_*.apk 2>/dev/null | head -n 1 || true)"
+
+          assets=()
+          [[ -n "$ios_file" ]] && assets+=("$ios_file")
+          [[ -n "$android_file" ]] && assets+=("$android_file")
+          assets+=("SHA256SUMS-mobile.txt")
+
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
+          section_file="$RUNNER_TEMP/mobile-section.md"
+          {
+            echo "### Mobile Companion Apps / 手机端安装包"
+            if [[ -n "$ios_file" ]]; then
+              if [[ "$ios_file" == *"_unsigned.ipa" ]]; then
+                echo "- **iOS 16+ (arm64, 未签名侧载包 / Unsigned IPA)**: [\`${ios_file}\`](${url}/${ios_file}) — 可使用 AltStore / SideStore / Sideloadly / TrollStore 自签安装"
+              else
+                echo "- **iOS 16+ (arm64, Signed IPA)**: [\`${ios_file}\`](${url}/${ios_file})"
+              fi
+            fi
+            if [[ -n "$android_file" ]]; then
+              if [[ "$android_file" == *"_adhoc.apk" ]]; then
+                echo "- **Android (arm64-v8a, 侧载包 / Ad-Hoc Signed APK)**: [\`${android_file}\`](${url}/${android_file})"
+              else
+                echo "- **Android (arm64-v8a, Signed APK)**: [\`${android_file}\`](${url}/${android_file})"
+              fi
+            fi
+            echo "- **Mobile Checksums**: [\`SHA256SUMS-mobile.txt\`](${url}/SHA256SUMS-mobile.txt)"
+          } > "$section_file"
+
+          cd "$GITHUB_WORKSPACE"
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading mobile assets with --clobber."
+            gh release upload "$TAG" "${assets[@]/#/release-assets\/}" -R "$GITHUB_REPOSITORY" --clobber
+          else
+            node scripts/release-notes.mjs \
+              --marker ollie-mobile-assets \
+              --position append \
+              --section-file "$section_file" \
+              --out-file "$RUNNER_TEMP/initial-mobile-notes.md"
+
+            echo "Creating GitHub Release $TAG with mobile assets (if Desktop has not created it yet)."
+            if ! gh release create "$TAG" "${assets[@]/#/release-assets\/}" \
+              -R "$GITHUB_REPOSITORY" \
+              --target "$TARGET_SHA" \
+              --title "Ollie ${TAG}" \
+              --notes-file "$RUNNER_TEMP/initial-mobile-notes.md"; then
+              echo "Release $TAG was created concurrently; uploading mobile assets with --clobber."
+              gh release upload "$TAG" "${assets[@]/#/release-assets\/}" -R "$GITHUB_REPOSITORY" --clobber
+            fi
+          fi
+
+          # Idempotently merge mobile section into the latest Release notes without clobbering Desktop notes.
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/current-body.md"
+          node scripts/release-notes.mjs \
+            --marker ollie-mobile-assets \
+            --position append \
+            --body-file "$RUNNER_TEMP/current-body.md" \
+            --section-file "$section_file" \
+            --out-file "$RUNNER_TEMP/merged-body.md"
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/merged-body.md"
