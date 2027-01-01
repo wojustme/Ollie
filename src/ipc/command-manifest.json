@@ -755,6 +755,23 @@
     ],
     "raw": false
   },
+  "move_thread": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "targetProjectId",
+        "optional": true
+      },
+      {
+        "name": "keepWorkspaces",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
   "mutate_message_queue": {
     "args": [
       {

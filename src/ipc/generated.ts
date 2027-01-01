@@ -295,6 +295,7 @@ export interface CommandArgs {
   list_workbench_files: { threadId?: string | null; projectId: string; path: string; query?: string | null; };
   list_workbench_tasks: { threadId?: string | null; projectId: string; };
   list_workspace_files: { threadId?: string | null; projectId?: string | null; query?: string | null; limit?: number | null; };
+  move_thread: { threadId: string; targetProjectId?: string | null; keepWorkspaces: boolean; };
   mutate_message_queue: { threadId: string; change: QueueMutation; };
   open_chatgpt_usage: {  };
   open_external_url: { url: string; };
@@ -424,6 +425,7 @@ export interface CommandResults {
   list_workbench_files: Listing;
   list_workbench_tasks: Array<WorkbenchTask>;
   list_workspace_files: Array<string>;
+  move_thread: ThreadRecord;
   mutate_message_queue: void;
   open_chatgpt_usage: void;
   open_external_url: void;
@@ -554,6 +556,7 @@ export interface PreviewApi {
   listWorkbenchFiles(threadId: string | null | undefined, projectId: string, path: string, query?: string | null): Promise<Listing>;
   listWorkbenchTasks(threadId: string | null | undefined, projectId: string): Promise<Array<WorkbenchTask>>;
   listWorkspaceFiles(threadId?: string | null, projectId?: string | null, query?: string | null, limit?: number | null): Promise<Array<string>>;
+  moveThread(threadId: string, targetProjectId: string | null | undefined, keepWorkspaces: boolean): Promise<ThreadRecord>;
   mutateMessageQueue(threadId: string, change: QueueMutation): Promise<void>;
   openChatgptUsage(): Promise<void>;
   openExternalUrl(url: string): Promise<void>;

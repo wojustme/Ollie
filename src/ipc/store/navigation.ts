@@ -180,6 +180,10 @@ export function createNavigation(ctx: Pick<StoreContext, "setState" | "state">) 
           ...prev,
           activeModal: modal,
           editingProjectId,
+          pendingMoveAfterCreateProject:
+            (modal === "project" || modal === "ssh") && !editingProjectId
+              ? prev.pendingMoveAfterCreateProject
+              : null,
         }));
       },
 
@@ -188,7 +192,28 @@ export function createNavigation(ctx: Pick<StoreContext, "setState" | "state">) 
           ...prev,
           activeModal: null,
           editingProjectId: null,
+          pendingMoveAfterCreateProject: null,
         }));
+      },
+
+      beginCreateProjectForMove(threadIds: string[], keepWorkspaces: boolean) {
+        ctx.setState((prev) => ({
+          ...prev,
+          activeModal: "project",
+          editingProjectId: null,
+          pendingMoveAfterCreateProject: {
+            threadIds: [...threadIds],
+            keepWorkspaces,
+          },
+        }));
+      },
+
+      clearPendingMoveAfterCreateProject() {
+        ctx.setState((prev) =>
+          prev.pendingMoveAfterCreateProject === null
+            ? prev
+            : { ...prev, pendingMoveAfterCreateProject: null }
+        );
       },
 
       setArenaThreads(leftId: string | null, rightId: string | null) {

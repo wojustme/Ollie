@@ -2100,6 +2100,84 @@ export const previewBackend = {
     emit({ type: "thread_deleted", threadId });
   },
 
+  async moveThread(
+    threadId: string,
+    targetProjectId: string | null,
+    _keepWorkspaces = true
+  ): Promise<ThreadRecord> {
+    const thread = db.threads.find((t) => t.threadId === threadId);
+    if (!thread) throw new IpcCommandError("not_found", "Thread not found");
+    if (
+      activeStreams.has(threadId) ||
+      queuedReviews.has(threadId) ||
+      ["running", "awaiting_approval", "awaiting_question"].includes(thread.status)
+    ) {
+      throw new IpcCommandError(
+        "invalid_input",
+        "Wait for this conversation to finish before moving."
+      );
+    }
+    const normalizedTarget = targetProjectId?.trim() || null;
+    const targetProject = normalizedTarget
+      ? db.projects.find((p) => p.projectId === normalizedTarget)
+      : undefined;
+    if (normalizedTarget && !targetProject) {
+      throw new IpcCommandError("not_found", "Target project not found");
+    }
+    if (thread.projectId === normalizedTarget && !thread.archived) {
+      return clone(thread);
+    }
+
+    thread.projectId = normalizedTarget;
+    thread.archived = false;
+    if (thread.status === "archived") thread.status = "idle";
+    thread.historyEpoch += 1;
+    thread.nativeSessionId = null;
+    thread.nativeSessionAgentId = null;
+    thread.worktreePath = null;
+    thread.worktreeBranch = null;
+    boundModels.delete(threadId);
+
+    if (targetProject) {
+      const effectiveCeiling = targetProject.ssh
+        ? clampExecutionMode(
+            targetProject.maxExecutionMode ?? "supervised",
+            "supervised"
+          )
+        : targetProject.maxExecutionMode;
+      thread.executionMode = clampExecutionMode(
+        thread.executionMode,
+        effectiveCeiling
+      );
+      if (targetProject.ssh) {
+        const isCustom = db.customAgents.some(
+          (a) => a.agentId === thread.activeAgentId
+        );
+        const remoteUnavailable =
+          thread.activeAgentId !== "ollie" &&
+          sshConnections.has(targetProject.ssh.identity) &&
+          !previewRemoteAgents.some(
+            (a) => a.agentId === thread.activeAgentId && a.installed
+          );
+        if (isCustom || remoteUnavailable) {
+          thread.activeAgentId = targetProject.defaultAgentId;
+          thread.activeModelId = targetProject.defaultModelId;
+          thread.reasoningEffort = targetProject.defaultReasoningEffort;
+          thread.inferenceSpeed = targetProject.defaultInferenceSpeed;
+        }
+      }
+    }
+
+    for (const turn of db.turnsByThread[threadId] ?? []) {
+      turn.preSnapshotRef = null;
+      turn.postSnapshotRef = null;
+    }
+
+    thread.updatedAt = nowIso();
+    emit({ type: "thread_updated", thread: clone(thread) });
+    return clone(thread);
+  },
+
   async forkThread(threadId: string, throughSeq?: number | null, archive = false): Promise<ThreadRecord> {
     const src = db.threads.find((t) => t.threadId === threadId);
     if (!src) throw new IpcCommandError("not_found", "Thread not found");

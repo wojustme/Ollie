@@ -59,6 +59,30 @@ pub async fn delete_thread(
 }
 
 #[tauri::command]
+pub async fn move_thread(
+    terminal: State<'_, super::terminal::TerminalState>,
+    tasks: State<'_, super::tasks::TaskRunner>,
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    target_project_id: Option<String>,
+    keep_workspaces: bool,
+) -> Result<ThreadRecord, IpcError> {
+    let _guard = super::WORKBENCH_LIFECYCLE.write().await;
+    if terminal.busy(None, Some(&thread_id)) || tasks.busy(None, Some(&thread_id)) {
+        return Err(IpcError::invalid_input(
+            "请先关闭工作台中的终端并停止运行中的任务。 / Close active terminals and stop workbench tasks before moving.",
+        ));
+    }
+    let thread = engine
+        .move_thread(&thread_id, target_project_id.as_deref(), keep_workspaces)
+        .await
+        .map_err(err_to_ipc)?;
+    terminal.forget_scope(None, Some(&thread_id));
+    tasks.forget_scope(None, Some(&thread_id));
+    Ok(thread)
+}
+
+#[tauri::command]
 pub async fn fork_thread(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,

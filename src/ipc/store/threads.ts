@@ -100,6 +100,96 @@ export function createThreads(ctx: Pick<StoreContext, "actions" | "api" | "compo
     check();
   }
 
+  async function moveSingleThread(
+    threadId: string,
+    targetProjectId: string | null,
+    keepWorkspaces = true
+  ): Promise<{ thread: ThreadRecord; previousProjectId: string | null }> {
+    const normalizedTarget = targetProjectId?.trim() || null;
+    ctx.actions.pauseMessageQueue(threadId);
+    const settings = threadUpdates.pending(threadId);
+    if (settings) await settings;
+    if (!await ctx.actions.flushMessageQueue(threadId)) {
+      throw new Error("Could not save pending messages.");
+    }
+    const previousProjectId =
+      ctx.state.threads.find((th) => th.threadId === threadId)?.projectId ?? null;
+    const updated = await ctx.api.moveThread(threadId, normalizedTarget, keepWorkspaces);
+    applyThreadUpdate(updated, true);
+    ctx.invalidateDiffCount(threadId);
+    ctx.setState((prev) => {
+      const diffCountByThread = { ...prev.diffCountByThread };
+      const diffStatsByThread = { ...prev.diffStatsByThread };
+      delete diffCountByThread[threadId];
+      delete diffStatsByThread[threadId];
+
+      const scopeChanged = previousProjectId !== updated.projectId;
+      let turnsByThread = prev.turnsByThread;
+      const cachedTurns = prev.turnsByThread[threadId];
+      if (
+        scopeChanged &&
+        cachedTurns?.some((turn) => turn.preSnapshotRef !== null || turn.postSnapshotRef !== null)
+      ) {
+        turnsByThread = {
+          ...prev.turnsByThread,
+          [threadId]: cachedTurns.map((turn) =>
+            turn.preSnapshotRef !== null || turn.postSnapshotRef !== null
+              ? { ...turn, preSnapshotRef: null, postSnapshotRef: null }
+              : turn
+          ),
+        };
+      }
+
+      const isActive = prev.activeThreadId === threadId;
+      const isDirect = updated.projectId === null;
+      const targetIsSsh =
+        updated.projectId !== null &&
+        prev.projects.some((p) => p.projectId === updated.projectId && Boolean(p.ssh));
+      const invalidateActiveWorkspace = isActive && (isDirect || scopeChanged || targetIsSsh);
+      const nextTab =
+        invalidateActiveWorkspace && (prev.activeTab === "diff" || prev.activeTab === "workbench")
+          ? "chat"
+          : prev.activeTab;
+
+      return {
+        ...prev,
+        turnsByThread,
+        diffCountByThread,
+        diffStatsByThread,
+        activeTab: nextTab,
+        diffDrawerOpen: invalidateActiveWorkspace ? false : prev.diffDrawerOpen,
+        diffSelectedFile: invalidateActiveWorkspace ? null : prev.diffSelectedFile,
+        diffTurnSeq: invalidateActiveWorkspace ? null : prev.diffTurnSeq,
+        lastMovedTarget: {
+          projectId: updated.projectId,
+          seq: (prev.lastMovedTarget?.seq ?? 0) + 1,
+        },
+      };
+    });
+    return { thread: updated, previousProjectId };
+  }
+
+  async function undoMovedThreads(
+    entries: { thread: ThreadRecord; previousProjectId: string | null }[]
+  ) {
+    const t = createTranslator(ctx.state.settings.locale);
+    let failedReason: string | null = null;
+    let restored = 0;
+    for (const entry of entries) {
+      try {
+        await moveSingleThread(entry.thread.threadId, entry.previousProjectId, true);
+        restored++;
+      } catch (err) {
+        failedReason ??= errorMessage(err);
+      }
+    }
+    if (failedReason) {
+      ctx.pushToast(t("moveUndoFailed", { reason: failedReason }), "error", undefined, undefined, "top-center");
+    } else if (restored > 0) {
+      ctx.pushToast(t("moveUndoSuccessToast"), "info", undefined, undefined, "top-center");
+    }
+  }
+
   return {
     applyThreadUpdate, threadUpdates, forgetThreads,
     actions: {
@@ -253,6 +343,94 @@ export function createThreads(ctx: Pick<StoreContext, "actions" | "api" | "compo
           ctx.pushToast(`Delete thread failed: ${errorMessage(err)}`, "error");
           return false;
         }
+      },
+
+      async moveThread(
+        threadId: string,
+        targetProjectId: string | null,
+        keepWorkspaces = true,
+        options?: { silent?: boolean }
+      ): Promise<ThreadRecord | null> {
+        const { moved } = await ctx.actions.moveThreads(
+          [threadId],
+          targetProjectId,
+          keepWorkspaces,
+          options
+        );
+        return moved[0]?.thread ?? null;
+      },
+
+      async moveThreads(
+        threadIds: string[],
+        targetProjectId: string | null,
+        keepWorkspaces = true,
+        options?: { silent?: boolean }
+      ): Promise<{
+        moved: { thread: ThreadRecord; previousProjectId: string | null }[];
+        failed: { threadId: string; error: string }[];
+      }> {
+        const uniqueIds = Array.from(new Set(threadIds));
+        const normalizedTarget = targetProjectId?.trim() || null;
+        const moved: { thread: ThreadRecord; previousProjectId: string | null }[] = [];
+        const failed: { threadId: string; error: string }[] = [];
+        for (const threadId of uniqueIds) {
+          try {
+            const result = await moveSingleThread(threadId, normalizedTarget, keepWorkspaces);
+            moved.push(result);
+          } catch (err) {
+            failed.push({ threadId, error: errorMessage(err) });
+          }
+        }
+        if (!options?.silent) {
+          const t = createTranslator(ctx.state.settings.locale);
+          if (moved.length > 0) {
+            const targetLabel = normalizedTarget
+              ? (ctx.state.projects.find((p) => p.projectId === normalizedTarget)?.name ?? normalizedTarget)
+              : t("directChat");
+            let undone = false;
+            const undoAction = {
+              label: t("undo"),
+              onClick: () => {
+                if (undone) return;
+                undone = true;
+                void undoMovedThreads(moved);
+              },
+            };
+            if (failed.length === 0) {
+              const message =
+                moved.length === 1
+                  ? t("moveThreadSuccessToast", {
+                      title: moved[0]!.thread.title,
+                      target: targetLabel,
+                    })
+                  : t("moveThreadsSuccessToast", {
+                      count: moved.length,
+                      target: targetLabel,
+                    });
+              ctx.pushToast(message, "info", undoAction, 6500, "top-center");
+            } else {
+              ctx.pushToast(
+                t("moveThreadsPartialToast", {
+                  moved: moved.length,
+                  failed: failed.length,
+                }),
+                "warn",
+                undoAction,
+                6500,
+                "top-center"
+              );
+            }
+          } else if (failed.length > 0) {
+            ctx.pushToast(
+              t("moveThreadFailed", { reason: failed[0]!.error }),
+              "error",
+              undefined,
+              undefined,
+              "top-center"
+            );
+          }
+        }
+        return { moved, failed };
       },
 
       async archiveThreads(threadIds: string[], archived: boolean): Promise<{

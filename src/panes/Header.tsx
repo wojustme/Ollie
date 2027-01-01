@@ -11,7 +11,9 @@ import {
   SlidersHorizontal,
   Code2,
   Folder,
+  FolderInput,
   FolderOpen,
+  Server,
   Coffee,
   Palette,
   Languages,
@@ -34,7 +36,15 @@ import { requestPrototypeCanvasToggle, usePrototypeCanvasStatus } from "../proto
 
 const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
 
-function DisplayPreferences({ threadId }: { threadId?: string }) {
+function DisplayPreferences({
+  threadId,
+  onMoveThread,
+  moveDisabled,
+}: {
+  threadId?: string;
+  onMoveThread?: () => void;
+  moveDisabled?: boolean;
+}) {
   const { t, locale } = useI18n();
   const theme = useStoreSelector(s => s.settings.theme);
   const awake = useStoreSelector(s => s.settings.keepAwakeMode);
@@ -74,6 +84,24 @@ function DisplayPreferences({ threadId }: { threadId?: string }) {
       {open && (
         <div className="dropdown-menu header-preferences" role="dialog" aria-label={t("moreActions")}>
           {threadId && <>
+            {onMoveThread && (
+              <button
+                type="button"
+                className="dropdown-item"
+                disabled={moveDisabled}
+                title={moveDisabled ? t("moveThreadBusyHint") : `${t("moveThreadToProject")} (${isMac ? "⌘⇧M" : "Ctrl+Shift+M"})`}
+                onClick={() => {
+                  setOpen(false);
+                  onMoveThread();
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                  <FolderInput size={13} aria-hidden="true" />
+                  <span>{t("moveThreadToProject")}</span>
+                </span>
+                <span className="kbd">{isMac ? "⌘⇧M" : "Ctrl+Shift+M"}</span>
+              </button>
+            )}
             <CopyThreadId threadId={threadId} placement="header" onClose={() => {
               setOpen(false);
               trigger.current?.focus();
@@ -139,6 +167,16 @@ export const Header: React.FC = () => {
   );
   const availableIdes = useStoreSelector((s) => s.availableIdes);
   const settings = useStoreSelector((s) => s.settings);
+  const threadBusy = useStoreSelector((s) => {
+    const id = s.activeThreadId;
+    if (!id) return false;
+    const th = s.threads.find((item) => item.threadId === id);
+    return Boolean(
+      s.preparingThreads[id] ||
+      s.forkingThreads[id] ||
+      (th && ["running", "awaiting_approval", "awaiting_question"].includes(th.status))
+    );
+  });
 
   const activeDraft = thread ? null : draftThread;
   const isThreadView = activeTab === "chat" || activeTab === "diff" || activeTab === "workbench";
@@ -146,6 +184,15 @@ export const Header: React.FC = () => {
     (!!thread && thread.projectId === null) ||
     (!!activeDraft && activeDraft.projectId === null);
   const hideDiff = isDirectChat || !!activeDraft || !thread;
+
+  const openMoveCurrentThread = () => {
+    if (!thread) return;
+    if (threadBusy) {
+      pushToast(t("moveThreadBusyHint"), "warn");
+      return;
+    }
+    storeActions.openModal({ type: "move-threads", threadIds: [thread.threadId] });
+  };
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -313,20 +360,37 @@ export const Header: React.FC = () => {
                 )}
 
                 {isDirectChat ? (
-                  <span
-                    className="branch-pill direct-chat-pill"
-                    title={t("directChatHint")}
+                  <button
+                    type="button"
+                    className="branch-pill scope-pill direct-chat-pill"
+                    title={threadBusy ? t("moveThreadBusyHint") : t("moveScopePillHint")}
+                    onClick={openMoveCurrentThread}
                   >
                     <MessageSquare size={11} />
                     <span>{t("directChat")}</span>
-                  </span>
+                    <ChevronDown size={11} className="scope-pill-caret" />
+                  </button>
                 ) : (
-                  thread.worktreeBranch && (
-                    <span className="branch-pill" title={thread.worktreePath ?? ""}>
-                      <GitBranch size={11} />
-                      <span>{thread.worktreeBranch}</span>
-                    </span>
-                  )
+                  <>
+                    {project && (
+                      <button
+                        type="button"
+                        className="branch-pill scope-pill project-scope-pill"
+                        title={threadBusy ? t("moveThreadBusyHint") : `${project.repoRootPath} · ${t("moveScopePillHint")}`}
+                        onClick={openMoveCurrentThread}
+                      >
+                        {project.ssh ? <Server size={11} /> : <Folder size={11} />}
+                        <span>{project.name}</span>
+                        <ChevronDown size={11} className="scope-pill-caret" />
+                      </button>
+                    )}
+                    {thread.worktreeBranch && (
+                      <span className="branch-pill" title={thread.worktreePath ?? ""}>
+                        <GitBranch size={11} />
+                        <span>{thread.worktreeBranch}</span>
+                      </span>
+                    )}
+                  </>
                 )}
               </>
             ) : activeDraft ? (
@@ -529,7 +593,11 @@ export const Header: React.FC = () => {
           </>
         )}
 
-        <DisplayPreferences threadId={isThreadView ? thread?.threadId : undefined} />
+        <DisplayPreferences
+          threadId={isThreadView ? thread?.threadId : undefined}
+          onMoveThread={isThreadView && thread ? openMoveCurrentThread : undefined}
+          moveDisabled={threadBusy}
+        />
       </div>
     </header>
   );

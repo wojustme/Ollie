@@ -30,7 +30,7 @@ pub struct DeletionEntry {
     pub state: DeletionState,
 }
 
-fn chat_has_files(dir: &Path) -> OllieResult<bool> {
+pub(super) fn chat_has_files(dir: &Path) -> OllieResult<bool> {
     match fs::read_dir(dir) {
         Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -134,7 +134,7 @@ impl OllieEngine {
         }
     }
 
-    async fn prepare_workspace_deletion(
+    pub(super) async fn prepare_workspace_deletion(
         &self,
         project: &ProjectRecord,
         threads: &[ThreadRecord],
@@ -174,6 +174,15 @@ impl OllieEngine {
     // during Git checks. Never remove a checkout or its recovery refs before
     // SQLite commits the conditional history deletion.
     async fn finish_workspace_deletion(&self, project: &ProjectRecord, thread: &ThreadRecord) {
+        self.finish_workspace_cleanup(project, thread, false).await;
+    }
+
+    pub(super) async fn finish_workspace_cleanup(
+        &self,
+        project: &ProjectRecord,
+        thread: &ThreadRecord,
+        moved: bool,
+    ) {
         if let Err(err) = self.cleanup_thread_workspace(project, thread).await {
             let path = thread
                 .worktree_path
@@ -182,7 +191,15 @@ impl OllieEngine {
             let zh = self.store.get_settings().is_ok_and(|s| s.locale == "zh-CN");
             self.emit(EngineEvent::SystemNotice {
                 level: "warning".into(),
-                message: if zh {
+                message: if moved {
+                    if zh {
+                        format!("对话已移动，旧工作树未清理完成。请检查 {path}。{err}")
+                    } else {
+                        format!(
+                            "Conversation moved. Old workspace cleanup incomplete. Check {path}. {err}"
+                        )
+                    }
+                } else if zh {
                     format!("对话记录已删除，工作树未清理完成。请检查 {path}。{err}")
                 } else {
                     format!("History deleted. Workspace cleanup incomplete. Check {path}. {err}")

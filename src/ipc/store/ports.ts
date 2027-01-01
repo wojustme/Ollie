@@ -63,6 +63,8 @@ export interface StoreActions {
   setDiffTurnSeq(turnSeq: number | null): void;
   openModal(modal: ActiveModal, editingProjectId?: string | null): void;
   closeModal(): void;
+  beginCreateProjectForMove(threadIds: string[], keepWorkspaces: boolean): void;
+  clearPendingMoveAfterCreateProject(): void;
   setArenaThreads(leftId: string | null, rightId: string | null): void;
   updateSettings(patch: Partial<AppSettings>): Promise<boolean>;
   setKeepAwake(mode: KeepAwakeMode): Promise<void>;
@@ -73,6 +75,8 @@ export interface StoreActions {
   createThread(input: CreateThreadInput, select?: boolean): Promise<ThreadRecord | null>;
   updateThread(input: UpdateThreadInput): Promise<boolean>;
   deleteThread(threadId: string, keepWorkspaces?: boolean): Promise<boolean>;
+  moveThread(threadId: string, targetProjectId: string | null, keepWorkspaces?: boolean, options?: { silent?: boolean }): Promise<ThreadRecord | null>;
+  moveThreads(threadIds: string[], targetProjectId: string | null, keepWorkspaces?: boolean, options?: { silent?: boolean }): Promise<{ moved: { thread: ThreadRecord; previousProjectId: string | null }[]; failed: { threadId: string; error: string }[] }>;
   archiveThreads(threadIds: string[], archived: boolean): Promise<{ succeeded: string[]; failed: string[]; }>;
   deleteThreads(threadIds: string[], keepWorkspaces?: boolean): Promise<{ deletedIds: string[]; failed: { threadId: string; error: string; }[]; }>;
   forkThread(threadId: string, throughSeq?: number | null): Promise<void>;
@@ -148,7 +152,7 @@ export interface StoreContext {
   readonly pauseMessageQueue: (threadId: string) => void;
   readonly discardTurnDelta: (id: string) => void;
   readonly discardOtherTurnDeltas: (thread: string, turn: string) => void;
-  readonly pushToast: (message: string, level?: ToastItem["level"], action?: ToastAction, durationMs?: number) => void;
+  readonly pushToast: (message: string, level?: ToastItem["level"], action?: ToastAction, durationMs?: number, placement?: ToastItem["placement"]) => void;
   readonly forgetQueueDrag: (id: string) => void;
   readonly forgetViewedThread: (id: string) => void;
   readonly requestPage: (threadId: string, beforeSeq: number | null, force?: boolean, limit?: number) => Promise<boolean>;

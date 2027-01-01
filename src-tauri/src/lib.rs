@@ -273,6 +273,7 @@ pub fn run() {
             commands::threads::create_thread,
             commands::threads::update_thread,
             commands::threads::delete_thread,
+            commands::threads::move_thread,
             commands::threads::fork_thread,
             commands::threads::list_turns,
             commands::threads::retry_turn_save,

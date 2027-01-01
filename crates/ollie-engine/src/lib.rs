@@ -15,6 +15,7 @@ mod lifecycle;
 mod fork;
 mod llm;
 mod mcp;
+mod move_thread;
 mod permissions;
 pub mod platform;
 mod prototype_mcp;

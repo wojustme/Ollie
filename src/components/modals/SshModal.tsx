@@ -320,6 +320,7 @@ function RemoteRepository({ ssh, onBack }: { ssh: SshBinding; onBack: () => void
   const [error, setError] = useState("");
   const connected = useStoreSelector((s) => s.connectedSsh.has(ssh.identity));
   const desktopDefaultAgent = useStoreSelector((s) => s.settings.defaultAgentId);
+  const pendingMove = useStoreSelector((s) => s.pendingMoveAfterCreateProject);
   const { selectableAgents } = useProjectAgents(ssh, undefined, { includeBuiltin: true });
   const [selection, setSelection] = useState("");
   const preferredDefault =
@@ -369,8 +370,21 @@ function RemoteRepository({ ssh, onBack }: { ssh: SshBinding; onBack: () => void
       worktreePolicy: "isolated_worktree",
     });
     if (created && mounted.current) {
-      storeActions.startDraftThread(created.projectId);
-      close();
+      const move = pendingMove;
+      if (move && move.threadIds.length > 0) {
+        try {
+          await storeActions.moveThreads(
+            move.threadIds,
+            created.projectId,
+            move.keepWorkspaces
+          );
+        } finally {
+          close();
+        }
+      } else {
+        storeActions.startDraftThread(created.projectId);
+        close();
+      }
     } else setSaving(false);
   }
 
@@ -394,6 +408,15 @@ function RemoteRepository({ ssh, onBack }: { ssh: SshBinding; onBack: () => void
       }
     >
       <Destination ssh={ssh} />
+      {pendingMove && pendingMove.threadIds.length > 0 && (
+        <div className="move-pending-banner">
+          <span>
+            {t("movePendingProjectBanner", {
+              count: pendingMove.threadIds.length,
+            })}
+          </span>
+        </div>
+      )}
       <div className="field-group">
         <label htmlFor="ssh-path" className="field-label">{t("repoPath")}</label>
         <div className="ssh-row">

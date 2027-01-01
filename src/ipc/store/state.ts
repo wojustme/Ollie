@@ -50,10 +50,21 @@ export type ActiveModal =
   | { type: "ssh-delete-thread"; threadId: string; }
   | { type: "delete-thread"; threadId: string; }
   | { type: "delete-threads"; threadIds: string[]; }
+  | { type: "move-threads"; threadIds: string[]; preselectProjectId?: string | null; }
   | { type: "recovery"; threadId: string; seq?: number; undoFiles?: boolean; }
   | "search"
   | "tasks"
   | "command";
+
+export interface PendingMoveAfterCreateProject {
+  threadIds: string[];
+  keepWorkspaces: boolean;
+}
+
+export interface LastMovedTarget {
+  projectId: string | null;
+  seq: number;
+}
 
 export interface DraftThread {
   draftKey: string;
@@ -79,11 +90,14 @@ export interface ToastAction {
   onClick: () => void;
 }
 
+export type ToastPlacement = "bottom-right" | "top-center";
+
 export interface ToastItem {
   id: string;
   level: "info" | "warn" | "error";
   message: string;
   action?: ToastAction;
+  placement?: ToastPlacement;
 }
 
 export interface QueueSettings {
@@ -160,6 +174,8 @@ export interface OllieState {
   agentSettingsTab?: "context";
   activeModal: ActiveModal;
   editingProjectId: string | null;
+  pendingMoveAfterCreateProject: PendingMoveAfterCreateProject | null;
+  lastMovedTarget: LastMovedTarget | null;
   sidebarCollapsed: boolean;
   diffDrawerOpen: boolean;
   diffDrawerWidth: number;
@@ -286,6 +302,8 @@ export function initialState(preview: boolean): OllieState {
     settingsSection: "general",
     activeModal: null,
     editingProjectId: null,
+    pendingMoveAfterCreateProject: null,
+    lastMovedTarget: null,
     sidebarCollapsed: readStoredBool("ollie:sidebarCollapsed", false),
     diffDrawerOpen: false,
     diffDrawerWidth: readDiffWidth(),

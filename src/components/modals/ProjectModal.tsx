@@ -47,6 +47,7 @@ export function ProjectModal({ project, remote }: { project?: ProjectRecord; rem
   const modelsLoadingByAgent = useStoreSelector((s) => s.modelsLoadingByAgent);
   const agentOverrides = useStoreSelector((s) => s.settings.agentOverrides);
   const defaultAgentSetting = useStoreSelector((s) => s.settings.defaultAgentId);
+  const pendingMove = useStoreSelector((s) => s.pendingMoveAfterCreateProject);
 
   const doctorReady = useStoreSelector((s) => s.doctorChecked);
   const detectingAgents = !doctorReady && doctorLoading;
@@ -401,7 +402,22 @@ export function ProjectModal({ project, remote }: { project?: ProjectRecord; rem
           systemPrompt: systemPrompt.trim() || null,
         });
         if (created) {
-          storeActions.startDraftThread(created.projectId);
+          const move = pendingMove;
+          if (move && move.threadIds.length > 0) {
+            try {
+              await storeActions.moveThreads(
+                move.threadIds,
+                created.projectId,
+                move.keepWorkspaces
+              );
+            } finally {
+              storeActions.closeModal();
+            }
+          } else {
+            storeActions.startDraftThread(created.projectId);
+            storeActions.closeModal();
+          }
+          return;
         }
       }
       storeActions.closeModal();
@@ -473,6 +489,15 @@ export function ProjectModal({ project, remote }: { project?: ProjectRecord; rem
       )}
     >
       <form id={formId} className="project-fields" hidden={remote} onSubmit={(e) => void handleSave(e)}>
+        {!existing && pendingMove && pendingMove.threadIds.length > 0 && (
+          <div className="move-pending-banner">
+            <span>
+              {t("movePendingProjectBanner", {
+                count: pendingMove.threadIds.length,
+              })}
+            </span>
+          </div>
+        )}
         <div className="field-group">
           <label className="field-label">{t("repoPath")}</label>
           <div style={{ display: "flex", gap: 8 }}>

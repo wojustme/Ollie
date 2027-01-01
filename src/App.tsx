@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { createTranslator, I18nContext } from "./i18n";
 import { isTauriRuntime } from "./ipc/commands";
 import { DIFF_MIN, diffLayout } from "./ipc/diffLayout";
-import { getState, storeActions, useStoreSelector } from "./ipc/store";
+import { getState, pushToast, storeActions, useStoreSelector } from "./ipc/store";
 import { getPrototypeCanvasStatus, requestPrototypeCanvasToggle } from "./prototypes/canvasBridge";
 import { Sidebar } from "./panes/Sidebar";
 import { Header } from "./panes/Header";
@@ -48,6 +48,11 @@ const DeleteThreadModal = lazy(() =>
 const DeleteThreadsModal = lazy(() =>
   import("./components/modals/DeleteThreadModal").then((m) => ({
     default: m.DeleteThreadsModal,
+  }))
+);
+const MoveThreadModal = lazy(() =>
+  import("./components/modals/MoveThreadModal").then((m) => ({
+    default: m.MoveThreadModal,
   }))
 );
 const SearchModal = lazy(() =>
@@ -294,6 +299,30 @@ export const App: React.FC = () => {
         if (target?.closest(".composer-rich-editor")) return;
         ev.preventDefault();
         storeActions.toggleSidebar();
+      } else if (lower === "m" && ev.shiftKey && !ev.altKey) {
+        const s = getState();
+        if (s.activeModal !== null || !s.activeThreadId) return;
+        const thread = s.threads.find((th) => th.threadId === s.activeThreadId);
+        if (!thread) return;
+        ev.preventDefault();
+        const busy = Boolean(
+          s.preparingThreads[thread.threadId] ||
+          s.forkingThreads[thread.threadId] ||
+          ["running", "awaiting_approval", "awaiting_question"].includes(
+            thread.status
+          )
+        );
+        if (busy) {
+          pushToast(
+            createTranslator(s.settings.locale)("moveThreadBusyHint"),
+            "warn"
+          );
+          return;
+        }
+        storeActions.openModal({
+          type: "move-threads",
+          threadIds: [thread.threadId],
+        });
       } else if (lower === "t" && ev.shiftKey && !ev.altKey) {
         const s = getState();
         if (s.activeModal !== null || !s.activeThreadId) return;
@@ -402,6 +431,7 @@ export const App: React.FC = () => {
             </div>
           )}
           <div ref={paneBody} className={`app-pane-body${showSplitDiff ? " has-split-diff" : ""}`}>
+            <ToastHost placement="top-center" />
             {activeTab === "chat" && (!drawerRequested || showSplitDiff) && (
               <div className="app-chat-column">
                 <ErrorBoundary scope="conversation" resetKey={activeThreadId} allowReload>
@@ -498,6 +528,12 @@ export const App: React.FC = () => {
           <DeleteThreadModal threadId={activeModal.threadId} />}
         {activeModal && typeof activeModal === "object" && activeModal.type === "delete-threads" &&
           <DeleteThreadsModal threadIds={activeModal.threadIds} />}
+        {activeModal && typeof activeModal === "object" && activeModal.type === "move-threads" &&
+          <MoveThreadModal
+            key={`${activeModal.threadIds.join(",")}:${activeModal.preselectProjectId ?? ""}`}
+            threadIds={activeModal.threadIds}
+            preselectProjectId={activeModal.preselectProjectId}
+          />}
         {activeModal && typeof activeModal === "object" && activeModal.type === "recovery" &&
           <RecoveryModal key={`${activeModal.threadId}:${activeModal.seq}:${activeModal.undoFiles}`} {...activeModal} />}
         {activeModal === "search" && <SearchModal />}

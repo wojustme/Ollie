@@ -249,6 +249,17 @@ export async function deleteThread(threadId: string, keepWorkspaces: boolean): P
   return invoke("delete_thread", { threadId, keepWorkspaces });
 }
 
+export async function moveThread(
+  threadId: string,
+  targetProjectId: string | null,
+  keepWorkspaces = true
+): Promise<ThreadRecord> {
+  if (!isTauriRuntime()) {
+    return withPreview((api) => api.moveThread(threadId, targetProjectId, keepWorkspaces));
+  }
+  return invoke("move_thread", { threadId, targetProjectId, keepWorkspaces });
+}
+
 export async function forkThread(
   threadId: string,
   throughSeq?: number | null

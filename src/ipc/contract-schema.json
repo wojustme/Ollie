@@ -6414,6 +6414,27 @@
             }
           }
         },
+        "move_thread": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "targetProjectId": {
+                "shape": {
+                  "union": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "optional": true
+              },
+              "keepWorkspaces": {
+                "shape": "boolean"
+              }
+            }
+          }
+        },
         "mutate_message_queue": {
           "shape": {
             "object": {
@@ -7790,6 +7811,11 @@
         "list_workspace_files": {
           "shape": {
             "array": "string"
+          }
+        },
+        "move_thread": {
+          "shape": {
+            "ref": "ThreadRecord"
           }
         },
         "mutate_message_queue": {

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
   Plus,
   FolderPlus,
+  FolderInput,
   Clock3,
   CircleAlert,
   PauseCircle,
@@ -90,7 +91,10 @@ export const Sidebar: React.FC = () => {
   const pendingApprovals = useStoreSelector((s) => s.pendingApprovals);
   const pendingQuestions = useStoreSelector((s) => s.pendingQuestions);
   const preparingThreads = useStoreSelector((s) => s.preparingThreads);
+  const forkingThreads = useStoreSelector((s) => s.forkingThreads);
   const queues = useStoreSelector((s) => s.messageQueues);
+  const lastMovedTarget = useStoreSelector((s) => s.lastMovedTarget);
+  const pendingMoveAfterCreateProject = useStoreSelector((s) => s.pendingMoveAfterCreateProject);
   const diffStatsByThread = useStoreSelector((s) => s.diffStatsByThread);
   const diffCountByThread = useStoreSelector((s) => s.diffCountByThread);
   const savedWidth = useStoreSelector((s) => s.settings.sidebarWidth);
@@ -119,8 +123,11 @@ export const Sidebar: React.FC = () => {
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [batchArchiving, setBatchArchiving] = useState(false);
+  const [draggingThreadId, setDraggingThreadId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<string | null>(null);
   const selectionAnchorRef = useRef<string | null>(null);
   const pendingBatchDeleteRef = useRef(false);
+  const pendingBatchMoveSeqRef = useRef<number | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
   const statuses = useMemo(() => {
@@ -282,6 +289,7 @@ export const Sidebar: React.FC = () => {
     setSelectedIds(new Set());
     selectionAnchorRef.current = null;
     pendingBatchDeleteRef.current = false;
+    pendingBatchMoveSeqRef.current = null;
   };
 
   const enterSelectionMode = (initialThreadId?: string) => {
@@ -303,6 +311,39 @@ export const Sidebar: React.FC = () => {
       exitSelectionMode();
     }
   }, [selectionMode, threads.length]);
+
+  // Auto-expand destination group whenever a thread is moved
+  useEffect(() => {
+    if (!lastMovedTarget) return;
+    if (lastMovedTarget.projectId === null) {
+      setDirectCollapsed(false);
+    } else {
+      setCollapsedProjects((prev) =>
+        prev[lastMovedTarget.projectId!]
+          ? { ...prev, [lastMovedTarget.projectId!]: false }
+          : prev
+      );
+    }
+  }, [lastMovedTarget]);
+
+  // Sync or exit selection mode after batch move modal finishes
+  useEffect(() => {
+    if (
+      pendingBatchMoveSeqRef.current === null ||
+      activeModal !== null ||
+      pendingMoveAfterCreateProject !== null
+    ) {
+      return;
+    }
+    const movedSeq = lastMovedTarget?.seq ?? 0;
+    const startedSeq = pendingBatchMoveSeqRef.current;
+    pendingBatchMoveSeqRef.current = null;
+    if (movedSeq > startedSeq) {
+      setSelectionMode(false);
+      setSelectedIds(new Set());
+      selectionAnchorRef.current = null;
+    }
+  }, [activeModal, pendingMoveAfterCreateProject, lastMovedTarget]);
 
   // Sync or exit selection mode after batch delete modal closes
   useEffect(() => {
@@ -474,6 +515,19 @@ export const Sidebar: React.FC = () => {
     }
   };
 
+  const handleBatchMove = () => {
+    if (selectedThreads.length === 0 || batchArchiving) return;
+    const visibleSet = new Set(visibleThreadIds);
+    const ordered = [
+      ...visibleThreadIds.filter((id) => effectiveSelectedIds.has(id)),
+      ...selectedThreads
+        .map((th) => th.threadId)
+        .filter((id) => !visibleSet.has(id)),
+    ];
+    pendingBatchMoveSeqRef.current = lastMovedTarget?.seq ?? 0;
+    storeActions.openModal({ type: "move-threads", threadIds: ordered });
+  };
+
   const handleBatchDelete = () => {
     if (selectedThreads.length === 0 || batchArchiving) return;
     const visibleSet = new Set(visibleThreadIds);
@@ -507,6 +561,50 @@ export const Sidebar: React.FC = () => {
     draftThread.projectId === null &&
     (activeTab === "chat" || activeTab === "diff");
 
+  const isThreadBusy = (thread: ThreadRecord) =>
+    Boolean(
+      preparingThreads[thread.threadId] ||
+      forkingThreads[thread.threadId] ||
+      ["running", "awaiting_approval", "awaiting_question"].includes(thread.status)
+    );
+
+  const canDropOnTarget = (
+    threadId: string | null,
+    targetProjectId: string | null
+  ) => {
+    if (!threadId) return false;
+    const th = threads.find((item) => item.threadId === threadId);
+    if (!th || isThreadBusy(th)) return false;
+    return th.projectId !== targetProjectId || th.archived;
+  };
+
+  const bindDropTarget = (targetKey: string, targetProjectId: string | null) => ({
+    onDragOver: (ev: React.DragEvent) => {
+      if (!canDropOnTarget(draggingThreadId, targetProjectId)) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "move";
+      if (dropTarget !== targetKey) setDropTarget(targetKey);
+    },
+    onDragLeave: (ev: React.DragEvent) => {
+      if (!ev.currentTarget.contains(ev.relatedTarget as Node | null)) {
+        setDropTarget((cur) => (cur === targetKey ? null : cur));
+      }
+    },
+    onDrop: (ev: React.DragEvent) => {
+      ev.preventDefault();
+      const draggedId =
+        draggingThreadId || ev.dataTransfer.getData("application/x-ollie-thread");
+      setDraggingThreadId(null);
+      setDropTarget(null);
+      if (!canDropOnTarget(draggedId, targetProjectId)) return;
+      storeActions.openModal({
+        type: "move-threads",
+        threadIds: [draggedId],
+        preselectProjectId: targetProjectId,
+      });
+    },
+  });
+
   const renderThreadRow = (thread: ThreadRecord) => {
     const isActive =
       !selectionMode &&
@@ -520,11 +618,27 @@ export const Sidebar: React.FC = () => {
       thread.projectId !== null ? (diffCountByThread[thread.threadId] ?? 0) : 0;
     const stats = diffStatsByThread[thread.threadId];
     const isRenaming = !selectionMode && renamingThreadId === thread.threadId;
+    const canDrag = !selectionMode && !isRenaming && !isThreadBusy(thread);
 
     return (
       <div
         key={thread.threadId}
-        className={`thread-item${isActive ? " active" : ""}${selectionMode ? " selectable" : ""}${isSelected ? " selected" : ""}`}
+        draggable={canDrag}
+        className={`thread-item${isActive ? " active" : ""}${selectionMode ? " selectable" : ""}${isSelected ? " selected" : ""}${draggingThreadId === thread.threadId ? " is-dragging" : ""}`}
+        onDragStart={(ev) => {
+          if (!canDrag) {
+            ev.preventDefault();
+            return;
+          }
+          ev.dataTransfer.effectAllowed = "move";
+          ev.dataTransfer.setData("application/x-ollie-thread", thread.threadId);
+          ev.dataTransfer.setData("text/plain", thread.threadId);
+          setDraggingThreadId(thread.threadId);
+        }}
+        onDragEnd={() => {
+          setDraggingThreadId(null);
+          setDropTarget(null);
+        }}
         onClick={(ev) => {
           if (selectionMode) {
             handleToggleThread(thread.threadId, ev.shiftKey);
@@ -826,6 +940,16 @@ export const Sidebar: React.FC = () => {
                     type="button"
                     className="sidebar-batch-btn"
                     disabled={selectedCount === 0 || batchArchiving}
+                    title={t("moveThreadToProject")}
+                    onClick={handleBatchMove}
+                  >
+                    <FolderInput size={12} />
+                    <span>{t("moveThreadsBatch")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="sidebar-batch-btn"
+                    disabled={selectedCount === 0 || batchArchiving}
                     title={
                       batchArchiveAction.targetArchived
                         ? t("archiveThread")
@@ -868,7 +992,10 @@ export const Sidebar: React.FC = () => {
           ) : (
             <>
               {(!isFiltering || directThreads.length > 0) && (
-                <div className="project-group direct-chats-group">
+                <div
+                  className={`project-group direct-chats-group${dropTarget === "__direct__" ? " is-drop-target" : ""}`}
+                  {...bindDropTarget("__direct__", null)}
+                >
                   <div className={`project-header${isDirectDraftActive ? " is-draft-target" : ""}`}>
                     <button
                       type="button"
@@ -964,7 +1091,11 @@ export const Sidebar: React.FC = () => {
                     draftThread?.projectId === proj.projectId &&
                     (activeTab === "chat" || activeTab === "diff");
                   return (
-                    <div key={proj.projectId} className="project-group">
+                    <div
+                      key={proj.projectId}
+                      className={`project-group${dropTarget === proj.projectId ? " is-drop-target" : ""}`}
+                      {...bindDropTarget(proj.projectId, proj.projectId)}
+                    >
                       <div
                         className={`project-header${isProjectDraftActive ? " is-draft-target" : ""}`}
                       >
@@ -1269,6 +1400,26 @@ export const Sidebar: React.FC = () => {
             >
               <Pin size={13} />
               <span>{contextMenu.thread.pinned ? t("unpinThread") : t("pinThread")}</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item"
+              disabled={isThreadBusy(contextMenu.thread)}
+              title={isThreadBusy(contextMenu.thread) ? t("moveThreadBusyHint") : undefined}
+              onClick={() => {
+                const target = contextMenu.thread;
+                if (isThreadBusy(target)) return;
+                setContextMenu(null);
+                storeActions.openModal({
+                  type: "move-threads",
+                  threadIds: [target.threadId],
+                });
+              }}
+            >
+              <FolderInput size={13} />
+              <span>{t("moveThreadToProject")}</span>
             </button>
 
             {contextLocalPath && (

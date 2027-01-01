@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { Command } from "lucide-react";
 import { useI18n } from "../../i18n";
-import { storeActions, useStoreSelector } from "../../ipc/store";
+import { pushToast, storeActions, useStoreSelector } from "../../ipc/store";
 import { sshLabel } from "../../ipc/ssh";
 import { requestPrototypeCanvasToggle, usePrototypeCanvasStatus } from "../../prototypes/canvasBridge";
 
@@ -26,6 +26,8 @@ export const CommandPalette: React.FC = () => {
   const draftThread = useStoreSelector((s) => s.draftThread);
   const activeTab = useStoreSelector((s) => s.activeTab);
   const diffDrawerOpen = useStoreSelector((s) => s.diffDrawerOpen);
+  const preparingThreads = useStoreSelector((s) => s.preparingThreads);
+  const forkingThreads = useStoreSelector((s) => s.forkingThreads);
   const protoStatus = usePrototypeCanvasStatus(activeThreadId);
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -83,6 +85,34 @@ export const CommandPalette: React.FC = () => {
         group: grpAction,
         run: () => storeActions.openModal("project", null),
       },
+      ...(activeThread
+        ? [
+            {
+              id: "move-active-thread",
+              label: t("cmdMoveThread"),
+              keywords: "move thread project direct chat 移动 会话 项目 单聊 转移",
+              group: grpAction,
+              shortcut: isMacPlatform ? "⌘⇧M" : "Ctrl+Shift+M",
+              run: () => {
+                const busy = Boolean(
+                  preparingThreads[activeThread.threadId] ||
+                  forkingThreads[activeThread.threadId] ||
+                  ["running", "awaiting_approval", "awaiting_question"].includes(
+                    activeThread.status
+                  )
+                );
+                if (busy) {
+                  pushToast(t("moveThreadBusyHint"), "warn");
+                  return;
+                }
+                storeActions.openModal({
+                  type: "move-threads",
+                  threadIds: [activeThread.threadId],
+                });
+              },
+            },
+          ]
+        : []),
       {
         id: "ssh-connect",
         label: t("sshCommand"),
@@ -250,7 +280,7 @@ export const CommandPalette: React.FC = () => {
     }
 
     return base;
-  }, [threads, projects, activeThreadId, draftThread, activeTab, diffDrawerOpen, protoStatus.count, protoStatus.open, t, locale]);
+  }, [threads, projects, activeThreadId, draftThread, activeTab, diffDrawerOpen, preparingThreads, forkingThreads, protoStatus.count, protoStatus.open, t, locale]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

@@ -60,6 +60,16 @@ pub struct ThreadRuntimeUpdate {
     pub title: Option<String>,
 }
 
+/// Optional agent/model fallback applied atomically when moving a thread into a target project
+/// (for example, when moving into an SSH project whose remote host does not support the current agent).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MoveThreadAgentOverride {
+    pub active_agent_id: String,
+    pub active_model_id: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub inference_speed: Option<String>,
+}
+
 /// Thread-safe embedded SQLite storage engine backed by a single-writer `parking_lot::Mutex`
 /// and, for file-backed databases, a dedicated read-only WAL reader connection.
 pub struct OllieStore {
@@ -745,6 +755,121 @@ impl OllieStore {
         thread.native_session_agent_id = None;
         thread.updated_at = now_rfc3339();
         save_thread_tx(&tx, &thread)?;
+        tx.commit().map_err(storage_err)?;
+        Ok(thread)
+    }
+
+    /// Atomically move a thread between Direct Chat (`None`) and a project (`Some(pid)`),
+    /// or between two projects. Auto-unarchives archived threads, increments `history_epoch`,
+    /// clears native session & worktree bindings, deletes `session_bindings`, clears per-turn
+    /// snapshot refs (preserving `footprint_json`, turn text, and prototypes), applies an optional
+    /// agent/model fallback, and clamps `execution_mode` to the target project's ceiling.
+    pub fn move_thread(
+        &self,
+        thread_id: &str,
+        target_project_id: Option<&str>,
+        agent_override: Option<MoveThreadAgentOverride>,
+    ) -> OllieResult<ThreadRecord> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(storage_err)?;
+        let mut thread = get_thread_tx(&tx, thread_id)?;
+
+        if matches!(
+            thread.status,
+            ThreadStatus::Running
+                | ThreadStatus::AwaitingApproval
+                | ThreadStatus::AwaitingQuestion
+        ) {
+            return Err(OllieError::InvalidInput(
+                "Cannot move a conversation while a turn is active.".into(),
+            ));
+        }
+
+        let has_unfinished_turn: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM turns
+                    WHERE thread_id = ?1 AND (status IN ('running', 'pending') OR ssh_pending = 1)
+                )",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .map_err(storage_err)?;
+        if has_unfinished_turn {
+            return Err(OllieError::InvalidInput(
+                "Cannot move a conversation with an active or unconfirmed turn.".into(),
+            ));
+        }
+
+        let normalized_target = target_project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target_project = normalized_target
+            .map(|pid| get_project_tx(&tx, pid))
+            .transpose()?;
+
+        if thread.project_id.as_deref() == normalized_target && !thread.archived {
+            return Ok(thread);
+        }
+
+        thread.project_id = normalized_target.map(str::to_string);
+        thread.archived = false;
+        if thread.status == ThreadStatus::Archived {
+            thread.status = ThreadStatus::Idle;
+        }
+        thread.history_epoch += 1;
+        thread.native_session_id = None;
+        thread.native_session_agent_id = None;
+        thread.worktree_path = None;
+        thread.worktree_branch = None;
+
+        if let Some(fallback) = agent_override {
+            let trimmed = fallback.active_agent_id.trim();
+            if !trimmed.is_empty() {
+                thread.active_agent_id = trimmed.to_string();
+                thread.active_model_id = clean_opt_string(fallback.active_model_id);
+                thread.reasoning_effort = clean_opt_string(fallback.reasoning_effort);
+                thread.inference_speed = clean_opt_string(fallback.inference_speed);
+            }
+        }
+
+        if let Some(ref project) = target_project {
+            let ceiling = if project.ssh.is_some() {
+                Some(
+                    project
+                        .max_execution_mode
+                        .unwrap_or(AgentExecutionMode::Supervised)
+                        .min(AgentExecutionMode::Supervised),
+                )
+            } else {
+                project.max_execution_mode
+            };
+            thread.execution_mode = thread.execution_mode.clamp_to_ceiling(ceiling);
+        }
+
+        thread.updated_at = now_rfc3339();
+
+        tx.execute(
+            "UPDATE threads SET project_id = ?2 WHERE thread_id = ?1",
+            params![thread.thread_id, thread.project_id],
+        )
+        .map_err(storage_err)?;
+        save_thread_tx(&tx, &thread)?;
+
+        tx.execute(
+            "DELETE FROM session_bindings WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(storage_err)?;
+
+        tx.execute(
+            "UPDATE turns
+             SET pre_snapshot_ref = NULL, post_snapshot_ref = NULL
+             WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(storage_err)?;
+
         tx.commit().map_err(storage_err)?;
         Ok(thread)
     }
@@ -4047,5 +4172,253 @@ mod tests {
             store.search_threads("concurrency_probe_token", 10).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn move_thread_updates_project_unarchives_clears_bindings_snapshots_and_clamps_mode() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let proj_a = store
+            .create_project(
+                CreateProjectInput {
+                    name: "Project A".into(),
+                    repo_root_path: "/tmp/proj-a".into(),
+                    default_execution_mode: Some(AgentExecutionMode::Auto),
+                    ..Default::default()
+                },
+                true,
+                Some("main".into()),
+            )
+            .unwrap();
+        let proj_b = store
+            .create_project(
+                CreateProjectInput {
+                    name: "Project B".into(),
+                    repo_root_path: "/tmp/proj-b".into(),
+                    default_execution_mode: Some(AgentExecutionMode::Supervised),
+                    max_execution_mode: Some(AgentExecutionMode::Plan),
+                    ..Default::default()
+                },
+                true,
+                Some("main".into()),
+            )
+            .unwrap();
+
+        let thread = store
+            .create_thread(CreateThreadInput {
+                project_id: Some(proj_a.project_id.clone()),
+                title: Some("Movable Thread".into()),
+                agent_id: Some("codex".into()),
+                model_id: Some("o3".into()),
+                reasoning_effort: Some("high".into()),
+                inference_speed: Some("fast".into()),
+                execution_mode: Some(AgentExecutionMode::Auto),
+            })
+            .unwrap();
+        let sibling = store
+            .create_thread(CreateThreadInput {
+                project_id: Some(proj_a.project_id.clone()),
+                title: Some("Sibling Thread".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Nonexistent target project must fail without mutating the thread.
+        assert!(store
+            .move_thread(&thread.thread_id, Some("proj_missing"), None)
+            .is_err());
+
+        // Seed runtime state, turn with snapshot refs + footprint, prototype revision, and session bindings.
+        store
+            .update_thread_runtime_state(
+                &thread.thread_id,
+                ThreadRuntimeUpdate {
+                    native_session_id: Some(Some("sess-a".into())),
+                    native_session_agent_id: Some(Some("codex".into())),
+                    worktree_path: Some(Some("/tmp/wt/a".into())),
+                    worktree_branch: Some(Some("ollie/a".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut turn = sample_turn(
+            &thread.thread_id,
+            1,
+            "move_thread_unique_token",
+            "preserved assistant body",
+        );
+        turn.status = TurnStatus::Running;
+        turn.footprint = Some(TurnArtifactFootprint {
+            builtin_meter: None,
+            builtin_context: None,
+            files_read: vec!["a.rs".into()],
+            files_modified: vec!["b.rs".into()],
+            commands_run: vec!["cargo test".into()],
+            summary: "kept footprint summary".into(),
+        });
+        store.create_turn(&turn).unwrap();
+        store
+            .publish_prototype(
+                &thread.thread_id,
+                &turn.turn_id,
+                &ollie_core::PublishPrototype {
+                    prototype_id: None,
+                    base_version: None,
+                    title: "Card Prototype".into(),
+                    html: "<!doctype html><html><body>Hi</body></html>".into(),
+                },
+            )
+            .unwrap();
+        turn.status = TurnStatus::Completed;
+        store.update_turn(&turn).unwrap();
+        let sibling_turn = sample_turn(&sibling.thread_id, 1, "sibling", "sibling reply");
+        store.create_turn(&sibling_turn).unwrap();
+
+        store
+            .bind_session(&SessionBinding {
+                thread_id: thread.thread_id.clone(),
+                turn_id: turn.turn_id.clone(),
+                agent_id: "codex".into(),
+                session_id: "sess-a".into(),
+                account_id: None,
+                workspace_root: "/tmp/wt/a".into(),
+                epoch: 0,
+                instructions: None,
+                has_model_override: true,
+                has_effort_override: true,
+                has_speed_override: true,
+            })
+            .unwrap();
+        store
+            .bind_session(&SessionBinding {
+                thread_id: sibling.thread_id.clone(),
+                turn_id: sibling_turn.turn_id.clone(),
+                agent_id: "codex".into(),
+                session_id: "sess-sib".into(),
+                account_id: None,
+                workspace_root: "/tmp/wt/sib".into(),
+                epoch: 0,
+                instructions: None,
+                has_model_override: false,
+                has_effort_override: false,
+                has_speed_override: false,
+            })
+            .unwrap();
+        store
+            .update_thread_runtime_state(
+                &sibling.thread_id,
+                ThreadRuntimeUpdate {
+                    native_session_id: Some(Some("sess-sib".into())),
+                    native_session_agent_id: Some(Some("codex".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Same project + not archived is a clean no-op.
+        let noop = store
+            .move_thread(&thread.thread_id, Some(&proj_a.project_id), None)
+            .unwrap();
+        assert_eq!(noop.history_epoch, 0);
+        assert_eq!(noop.native_session_id.as_deref(), Some("sess-a"));
+        assert_eq!(store.list_snapshot_seqs(&thread.thread_id).unwrap(), vec![1]);
+
+        // Archive the thread with legacy Archived status, then move Project A -> Project B with agent override.
+        store
+            .update_thread(UpdateThreadInput {
+                thread_id: thread.thread_id.clone(),
+                archived: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .update_thread_runtime_state(
+                &thread.thread_id,
+                ThreadRuntimeUpdate {
+                    status: Some(ThreadStatus::Archived),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let moved = store
+            .move_thread(
+                &thread.thread_id,
+                Some(&proj_b.project_id),
+                Some(MoveThreadAgentOverride {
+                    active_agent_id: "claude".into(),
+                    active_model_id: Some("claude-sonnet".into()),
+                    reasoning_effort: Some("medium".into()),
+                    inference_speed: None,
+                }),
+            )
+            .unwrap();
+        assert_eq!(moved.project_id.as_deref(), Some(proj_b.project_id.as_str()));
+        assert!(!moved.archived);
+        assert_eq!(moved.status, ThreadStatus::Idle);
+        assert_eq!(moved.history_epoch, 1);
+        assert!(moved.native_session_id.is_none());
+        assert!(moved.native_session_agent_id.is_none());
+        assert!(moved.worktree_path.is_none());
+        assert!(moved.worktree_branch.is_none());
+        assert_eq!(moved.active_agent_id, "claude");
+        assert_eq!(moved.active_model_id.as_deref(), Some("claude-sonnet"));
+        assert_eq!(moved.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(moved.inference_speed, None);
+        assert_eq!(moved.execution_mode, AgentExecutionMode::Plan);
+
+        // session_bindings cleared for moved thread, intact for sibling.
+        let binding_count: i64 = store
+            .read_conn()
+            .query_row(
+                "SELECT COUNT(*) FROM session_bindings WHERE thread_id = ?1",
+                params![thread.thread_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(binding_count, 0);
+        assert!(store.latest_session(&sibling.thread_id).unwrap().is_some());
+
+        // Turn snapshot refs cleared while text, footprint, prototypes, and search are preserved.
+        assert!(store.list_snapshot_seqs(&thread.thread_id).unwrap().is_empty());
+        let saved_turn = store.get_turn(&turn.turn_id).unwrap();
+        assert!(saved_turn.pre_snapshot_ref.is_none());
+        assert!(saved_turn.post_snapshot_ref.is_none());
+        assert_eq!(saved_turn.assistant_text, "preserved assistant body");
+        assert_eq!(
+            saved_turn.footprint.as_ref().unwrap().summary,
+            "kept footprint summary"
+        );
+        assert_eq!(store.list_prototypes(&thread.thread_id, None).unwrap().len(), 1);
+        let hits = store
+            .search_threads_filtered("move_thread_unique_token", 10, Some(&proj_b.project_id), None, Some(false))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].project_id.as_deref(), Some(proj_b.project_id.as_str()));
+
+        // Move Project B -> Direct Chat (None).
+        let direct = store.move_thread(&thread.thread_id, None, None).unwrap();
+        assert_eq!(direct.project_id, None);
+        assert_eq!(direct.history_epoch, 2);
+        let direct_hits = store
+            .search_threads_filtered("move_thread_unique_token", 10, Some(""), None, None)
+            .unwrap();
+        assert_eq!(direct_hits.len(), 1);
+        assert_eq!(direct_hits[0].project_id, None);
+
+        // Move Direct Chat -> Project A.
+        let back_to_a = store
+            .move_thread(&thread.thread_id, Some(&proj_a.project_id), None)
+            .unwrap();
+        assert_eq!(
+            back_to_a.project_id.as_deref(),
+            Some(proj_a.project_id.as_str())
+        );
+        assert_eq!(back_to_a.history_epoch, 3);
+
+        // Running turn row blocks move_thread at the storage layer too.
+        let mut running_turn = sample_turn(&thread.thread_id, 2, "running", "");
+        running_turn.status = TurnStatus::Running;
+        store.create_turn(&running_turn).unwrap();
+        assert!(store.move_thread(&thread.thread_id, None, None).is_err());
     }
 }

@@ -8,13 +8,14 @@ export function createNotifications(ctx: Pick<StoreContext, "isDisposed" | "setS
     message: string,
     level: ToastItem["level"] = "info",
     action?: ToastAction,
-    durationMs = action ? 6000 : 4200
+    durationMs = action ? 6000 : 4200,
+    placement?: ToastItem["placement"]
   ) {
     if (ctx.isDisposed()) return;
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     ctx.setState((prev) => ({
       ...prev,
-      toasts: [...prev.toasts.slice(-3), { id, level, message, action }],
+      toasts: [...prev.toasts.slice(-3), { id, level, message, action, placement }],
     }));
     const timer = globalThis.setTimeout(() => {
       timers.delete(timer);

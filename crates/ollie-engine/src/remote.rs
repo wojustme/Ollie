@@ -326,6 +326,24 @@ impl OllieEngine {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_mock_ssh_session(
+        &self,
+        binding: SshBinding,
+        agent_ids: &[&str],
+        ollie_agent_version: Option<&str>,
+    ) {
+        let ids: Vec<String> = agent_ids.iter().map(|s| (*s).to_string()).collect();
+        let session = Arc::new(Session {
+            binding: binding.clone(),
+            revoked: CancellationToken::new(),
+            agents: Mutex::new(available_agents(&ids)),
+            ollie_agent_version: Mutex::new(ollie_agent_version.map(str::to_string)),
+            steering: Mutex::default(),
+        });
+        self.ssh.lock().insert(binding.identity, session);
+    }
+
     pub(super) fn default_ssh_agent(&self, ssh: &SshBinding) -> OllieResult<String> {
         let session = self.session(ssh)?;
         let desktop_default = self

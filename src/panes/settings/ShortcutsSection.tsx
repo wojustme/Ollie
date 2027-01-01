@@ -117,6 +117,11 @@ export const ShortcutsSection: React.FC<ShortcutsSectionProps> = ({
             combos: [modCombo("N")],
           },
           {
+            id: "move-thread",
+            label: isZh ? "移动当前会话到项目 / 单聊" : "Move Current Conversation to Project / Direct Chat",
+            combos: [modShiftCombo("M")],
+          },
+          {
             id: "toggle-sidebar",
             label: isZh ? "收起 / 展开侧边栏" : "Toggle Sidebar",
             combos: [modCombo("B")],
