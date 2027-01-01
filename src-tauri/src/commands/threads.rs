@@ -205,6 +205,18 @@ pub async fn mutate_message_queue(
 }
 
 #[tauri::command]
+pub async fn set_message_queue_paused(
+    engine: State<'_, Arc<OllieEngine>>,
+    thread_id: String,
+    paused: bool,
+) -> Result<(), IpcError> {
+    engine
+        .inner()
+        .set_message_queue_paused(&thread_id, paused)
+        .map_err(err_to_ipc)
+}
+
+#[tauri::command]
 pub async fn queue_receipt(
     engine: State<'_, Arc<OllieEngine>>,
     thread_id: String,

@@ -1347,6 +1347,19 @@
     ],
     "raw": false
   },
+  "set_message_queue_paused": {
+    "args": [
+      {
+        "name": "threadId",
+        "optional": false
+      },
+      {
+        "name": "paused",
+        "optional": false
+      }
+    ],
+    "raw": false
+  },
   "set_ollie_paused": {
     "args": [
       {

@@ -985,10 +985,18 @@ impl OllieEngine {
                     let Steering { note, ack } = pending_steer.take().ok_or_else(protocol_error)?;
                     // Persist in frame order. Finished may follow immediately,
                     // before the IPC caller wakes up to process its acknowledgement.
-                    let _ = ack.send(match error {
+                    let result = match error {
                         None => self.store.append_steering(&request.turn_id, &note),
                         Some(reason) => Err(OllieError::Agent(reason)),
-                    });
+                    };
+                    if result.is_ok() {
+                        self.emit(EngineEvent::TurnSteered {
+                            thread_id: request.thread_id.clone(),
+                            turn_id: request.turn_id.clone(),
+                            note,
+                        });
+                    }
+                    let _ = ack.send(result);
                 }
                 Response::Finished(done) => return Ok(*done),
                 Response::Error(e) => {

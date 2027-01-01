@@ -529,6 +529,30 @@ pub enum RemoteRequestPayload {
         target_request_id: String,
         expected_revision: i64,
     },
+    QueueReorder {
+        thread_id: String,
+        request_ids: Vec<String>,
+        expected_revision: i64,
+    },
+    QueueSteer {
+        thread_id: String,
+        target_request_id: String,
+        expected_turn_id: String,
+        expected_revision: i64,
+    },
+    QueueReplace {
+        thread_id: String,
+        target_request_id: String,
+        prompt: String,
+        #[serde(default)]
+        attachments: Vec<AttachmentRef>,
+        expected_revision: i64,
+    },
+    QueueApplySettings {
+        thread_id: String,
+        target_request_id: String,
+        expected_revision: i64,
+    },
     ApprovalsResolve {
         approval_id: String,
         #[serde(default)]
@@ -549,6 +573,11 @@ pub enum RemoteRequestPayload {
         thread_id: String,
         expected_turn_id: String,
         note: String,
+    },
+    TurnsSetOlliePaused {
+        thread_id: String,
+        expected_turn_id: String,
+        paused: bool,
     },
     WorkspaceDiff {
         thread_id: String,
@@ -602,10 +631,15 @@ impl RemoteRequestPayload {
             Self::QueuePause { .. } => "queue.pause",
             Self::QueueResume { .. } => "queue.resume",
             Self::QueueRemove { .. } => "queue.remove",
+            Self::QueueReorder { .. } => "queue.reorder",
+            Self::QueueSteer { .. } => "queue.steer",
+            Self::QueueReplace { .. } => "queue.replace",
+            Self::QueueApplySettings { .. } => "queue.apply_settings",
             Self::ApprovalsResolve { .. } => "approvals.resolve",
             Self::QuestionsAnswer { .. } => "questions.answer",
             Self::TurnsCancel { .. } => "turns.cancel",
             Self::TurnsSteer { .. } => "turns.steer",
+            Self::TurnsSetOlliePaused { .. } => "turns.set_ollie_paused",
             Self::WorkspaceDiff { .. } => "workspace.diff",
             Self::WorkspacePreviewLandWorktree { .. } => "workspace.preview_land_worktree",
             Self::WorkspaceLandWorktree { .. } => "workspace.land_worktree",

@@ -1,3 +1,5 @@
+import { supportsSshSteering } from "../ipc/ssh.ts";
+import { clampExecutionMode } from "../utils/agents.ts";
 import type {
   AgentDoctorItem,
   AgentExecutionMode,
@@ -110,6 +112,18 @@ export interface ThreadQueueState {
   editingBy: string | null;
   revision: number;
   entries: QueueEntry[];
+}
+
+export interface RemoteQueueSteerResult {
+  steered: boolean;
+  note: string;
+  queue: ThreadQueueState;
+}
+
+export interface MobileQueueSettings {
+  agentId: string;
+  modelId: string | null;
+  executionMode: AgentExecutionMode;
 }
 
 export interface ActiveTurnSummary {
@@ -662,6 +676,7 @@ type NormalizedStreamAction =
       inferenceSpeed: string | null;
     }
   | { kind: "ollie_pause_changed"; threadId: string; turnId: string; paused: boolean }
+  | { kind: "turn_steered"; threadId: string; turnId: string; note: string }
   | { kind: "turn_finished"; turn: TurnRecord }
   | { kind: "turn_save_failed"; turn: TurnRecord }
   | { kind: "thread_deleted"; threadId: string }
@@ -730,6 +745,13 @@ function normalizeStreamEvent(event: MobileStreamEvent): NormalizedStreamAction 
         threadId: raw.threadId,
         turnId: raw.turnId,
         paused: raw.paused,
+      };
+    case "turn_steered":
+      return {
+        kind: "turn_steered",
+        threadId: raw.threadId,
+        turnId: raw.turnId,
+        note: raw.note,
       };
     case "turn_finished":
       return { kind: "turn_finished", turn: raw.turn };
@@ -1053,6 +1075,14 @@ export function applyStreamEventToTurns(
         [action.threadId]: nextArr,
       };
     }
+
+    case "turn_steered":
+      return appendSteeringNoteToTurns(
+        turnsByThread,
+        action.threadId,
+        action.turnId,
+        action.note
+      );
 
     case "turn_finished":
     case "turn_save_failed": {
@@ -1428,4 +1458,228 @@ export function createStreamingDeltaBuffer(
     dispose,
     hasPending: () => pending.size > 0,
   };
+}
+
+// ============================================================================
+// Desktop-Parity Message Queue, Reorder & Direct-Steer Helpers
+// ============================================================================
+
+const PROJECT_EXECUTION_VERSION = 3;
+
+export function isMobileBuiltinAgent(
+  agentId: string | undefined,
+  customAgents: CustomAgentConfig[]
+): boolean {
+  return agentId === "ollie" && !customAgents.some((agent) => agent.agentId === "ollie");
+}
+
+export function mobileBuiltinModelName(
+  config: LlmConfig | undefined,
+  modelId?: string | null
+): string | null {
+  if (!modelId) return null;
+  let parsed: [string, string, string] | null = null;
+  try {
+    const parts: unknown = JSON.parse(modelId);
+    if (Array.isArray(parts) && parts.length === 3 && parts.every((p) => typeof p === "string")) {
+      parsed = parts as [string, string, string];
+    }
+  } catch {
+    return modelId;
+  }
+  if (!parsed) return modelId;
+  const [providerId, version, rawModelId] = parsed;
+  const found = config?.providers
+    .find((p) => p.id === providerId && p.version === version)
+    ?.models.find((m) => m.id === rawModelId);
+  return found?.name ?? rawModelId;
+}
+
+export function mobileQueueSettings(
+  thread: ThreadRecord,
+  project?: ProjectRecord | null
+): MobileQueueSettings {
+  return {
+    agentId: thread.activeAgentId,
+    modelId: thread.activeModelId ?? null,
+    executionMode: clampExecutionMode(thread.executionMode, project?.maxExecutionMode),
+  };
+}
+
+export function mobileEntrySettings(
+  entry: QueueEntry,
+  fallback: MobileQueueSettings
+): MobileQueueSettings {
+  const agentId = entry.input.agentId ?? fallback.agentId;
+  const modelId =
+    entry.input.modelId !== undefined
+      ? entry.input.modelId
+      : agentId === fallback.agentId
+        ? fallback.modelId
+        : null;
+  const executionMode = entry.input.executionMode ?? fallback.executionMode;
+  return { agentId, modelId, executionMode };
+}
+
+export function mobileQueueContextChanged(
+  entry: QueueEntry,
+  thread: ThreadRecord,
+  project?: ProjectRecord | null
+): boolean {
+  return (
+    entry.historyEpoch !== thread.historyEpoch ||
+    (entry.projectId ?? null) !== (thread.projectId ?? null) ||
+    (entry.worktreePath ?? null) !== (thread.worktreePath ?? null) ||
+    (entry.worktreeBranch ?? null) !== (thread.worktreeBranch ?? null) ||
+    (entry.repoRootPath ?? null) !== (project?.repoRootPath ?? null) ||
+    (entry.worktreePolicy ?? null) !== (project?.worktreePolicy ?? null) ||
+    (entry.defaultBranch ?? null) !== (project?.defaultBranch ?? null) ||
+    (entry.sshIdentity ?? null) !== (project?.ssh?.identity ?? null)
+  );
+}
+
+export function mobileQueueNeedsReview(
+  saved: MobileQueueSettings,
+  current: MobileQueueSettings,
+  projectReadVersion?: number | null,
+  toolGrants?: QueueEntry["input"]["toolGrants"]
+): boolean {
+  return (
+    saved.agentId !== current.agentId ||
+    saved.modelId !== current.modelId ||
+    ((projectReadVersion === PROJECT_EXECUTION_VERSION || !!toolGrants?.length) &&
+      saved.executionMode !== current.executionMode) ||
+    clampExecutionMode(saved.executionMode, current.executionMode) !== saved.executionMode
+  );
+}
+
+export interface MobileQueuedSteerEligibility {
+  /** Whether the steer button should be rendered for this queued item (hidden for built-in Ollie). */
+  supported: boolean;
+  /** Whether tapping steer is currently allowed. */
+  enabled: boolean;
+  reason: "ok" | "builtin" | "attachments" | "empty" | "unavailable";
+}
+
+/**
+ * Exact Desktop parity (`QueuedMessages.tsx` + `Composer.tsx` + `messages.ts`) eligibility check
+ * for steering the currently running turn with a specific queued message.
+ */
+export function canSteerQueuedEntry(params: {
+  entry: QueueEntry;
+  activeTurn: TurnRecord | null;
+  thread: ThreadRecord;
+  project?: ProjectRecord | null;
+  customAgents: CustomAgentConfig[];
+  sshConnected: boolean;
+  canWrite: boolean;
+  steeringRequestId: string | null;
+  editingRequestId: string | null;
+}): MobileQueuedSteerEligibility {
+  const {
+    entry,
+    activeTurn,
+    thread,
+    project,
+    customAgents,
+    sshConnected,
+    canWrite,
+    steeringRequestId,
+    editingRequestId,
+  } = params;
+  const current = mobileQueueSettings(thread, project);
+  const entrySettings = mobileEntrySettings(entry, current);
+
+  if (isMobileBuiltinAgent(entrySettings.agentId, customAgents)) {
+    return { supported: false, enabled: false, reason: "builtin" };
+  }
+
+  const hasAttachments = (entry.input.attachments?.length ?? 0) > 0;
+  if (hasAttachments) {
+    return { supported: true, enabled: false, reason: "attachments" };
+  }
+
+  if (!entry.input.prompt.trim()) {
+    return { supported: true, enabled: false, reason: "empty" };
+  }
+
+  const sshOnline = !project?.ssh || sshConnected;
+  const isEditingThis = editingRequestId === entry.requestId;
+  const running =
+    activeTurn &&
+    activeTurn.status === "running" &&
+    activeTurn.reviewOfSeq == null &&
+    !isMobileBuiltinAgent(activeTurn.agentId, customAgents) &&
+    (!project?.ssh || supportsSshSteering(activeTurn.agentId))
+      ? {
+          agentId: activeTurn.agentId,
+          modelId: activeTurn.modelId ?? null,
+          executionMode: activeTurn.executionMode,
+        }
+      : null;
+
+  const eligible =
+    canWrite &&
+    sshOnline &&
+    !steeringRequestId &&
+    !isEditingThis &&
+    !entry.uncertain &&
+    running !== null &&
+    !mobileQueueContextChanged(entry, thread, project) &&
+    !mobileQueueNeedsReview(entrySettings, current) &&
+    !mobileQueueNeedsReview(running, entrySettings);
+
+  return {
+    supported: true,
+    enabled: eligible,
+    reason: eligible ? "ok" : "unavailable",
+  };
+}
+
+/** Move `draggedRequestId` to the position of `targetRequestId` (matching Desktop `finishQueueReorder`). */
+export function reorderQueueEntries(
+  entries: readonly QueueEntry[],
+  draggedRequestId: string,
+  targetRequestId: string
+): QueueEntry[] | null {
+  const from = entries.findIndex((e) => e.requestId === draggedRequestId);
+  const to = entries.findIndex((e) => e.requestId === targetRequestId);
+  if (from < 0 || to < 0 || from === to) return null;
+  const next = entries.slice();
+  const [moved] = next.splice(from, 1);
+  if (!moved) return null;
+  next.splice(to, 0, moved);
+  return next;
+}
+
+/**
+ * Optimistically append an acknowledged steering note onto the running turn in `turnsByThread`
+ * (matching Desktop `messages.ts` `steerTurn`), without duplicating if `turn_finished` already
+ * landed or the same tail note is already recorded.
+ */
+export function appendSteeringNoteToTurns(
+  turnsByThread: TurnsByThread,
+  threadId: string,
+  turnId: string,
+  note: string,
+  expectedPriorCount?: number
+): TurnsByThread {
+  const trimmed = note.trim();
+  if (!trimmed) return turnsByThread;
+  const list = turnsByThread[threadId];
+  if (!list || list.length === 0) return turnsByThread;
+  const idx = list.findIndex((t) => t.turnId === turnId);
+  if (idx < 0) return turnsByThread;
+  const target = list[idx]!;
+  if (target.status !== "running" && target.status !== "pending") return turnsByThread;
+  if (expectedPriorCount !== undefined && target.steeringNotes.length !== expectedPriorCount) {
+    return turnsByThread;
+  }
+  const updated: TurnRecord = {
+    ...target,
+    steeringNotes: [...target.steeringNotes, trimmed],
+  };
+  const nextList = list.slice();
+  nextList[idx] = updated;
+  return { ...turnsByThread, [threadId]: nextList };
 }

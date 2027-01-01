@@ -1144,52 +1144,15 @@ impl RemoteControlService {
             .collect()
     }
 
-    fn broadcast_queue_updated(&self, queue: &ollie_control_protocol::ThreadQueueState) {
-        let targets = self.snapshot_broadcast_targets();
-        if targets.is_empty() {
-            return;
-        }
-        let store = self.engine.store_arc();
-        let Ok(thread) = store.get_thread(&queue.thread_id) else {
-            return;
-        };
-        let project = thread
-            .project_id
-            .as_deref()
-            .and_then(|pid| store.get_project(pid).ok());
-        let cursor = self.engine.event_hub().allocate_cursor();
-        let server_epoch = self.engine.event_hub().server_epoch().to_owned();
-
-        for target in targets {
-            let BroadcastTarget {
-                device_id,
-                outbound_tx: tx,
-                resync_tx,
-                close_tx,
-            } = target;
-            let Ok(Some(dev)) = store.get_remote_device(&device_id) else {
-                continue;
-            };
-            if dev.revoked_at.is_some() {
-                let _ = close_tx.send(true);
-                continue;
-            }
-            if !Self::device_allows_resolved_thread(&dev, &thread, project.as_ref()) {
-                continue;
-            }
-            let frame = WireFrame::Event(Box::new(SequencedControlEvent {
-                server_epoch: server_epoch.clone(),
-                cursor,
-                auth_version: dev.auth_version,
-                payload: ControlEventPayload::QueueUpdated {
-                    queue: queue.clone(),
-                },
-            }));
-            if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(frame) {
-                warn!(%device_id, cursor, "mobile outbound queue full on queue_updated; signaling in-band resync");
-                let _ = resync_tx.send(true);
-            }
-        }
+    /// Ensure every `EngineEvent` published up through `target_cursor` has been pushed into
+    /// active device outbound channels strictly BEFORE sending an RPC response over the FIFO WS.
+    async fn wait_for_broadcast_cursor(&self, target_cursor: u64) {
+        let mut rx = self.broadcast_cursor.subscribe();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            rx.wait_for(|&c| c >= target_cursor),
+        )
+        .await;
     }
 
     fn broadcast_engine_event(&self, cursor: u64, event: EngineEvent) {
@@ -1255,16 +1218,6 @@ impl RemoteControlService {
                 }
             }
         }
-
-        // When a turn starts or finishes on a thread whose queue has been used, push the fresh
-        // queue snapshot immediately so mobile's queued-message pill clears without polling.
-        if let EngineEvent::TurnStarted { turn } | EngineEvent::TurnFinished { turn } = &event {
-            if let Ok(queue) = store.get_thread_queue_state(&turn.thread_id) {
-                if queue.revision > 0 {
-                    self.broadcast_queue_updated(&queue);
-                }
-            }
-        }
     }
 
     fn event_thread_id(event: &EngineEvent) -> Option<&str> {
@@ -1278,6 +1231,8 @@ impl RemoteControlService {
             | EngineEvent::PlanUpdated { thread_id, .. }
             | EngineEvent::TrajectoryStepAdded { thread_id, .. }
             | EngineEvent::OlliePauseChanged { thread_id, .. }
+            | EngineEvent::TurnSteered { thread_id, .. }
+            | EngineEvent::QueueUpdated { thread_id, .. }
             | EngineEvent::ReviewQueued { thread_id, .. }
             | EngineEvent::ReviewSkipped { thread_id, .. }
             | EngineEvent::PrototypeChanged { thread_id, .. } => Some(thread_id.as_str()),
@@ -1298,6 +1253,7 @@ impl RemoteControlService {
                 | EngineEvent::TrajectoryStepAdded { .. }
                 | EngineEvent::TurnMetadataUpdated { .. }
                 | EngineEvent::OlliePauseChanged { .. }
+                | EngineEvent::TurnSteered { .. }
                 | EngineEvent::TurnSaveFailed { .. }
                 | EngineEvent::ReviewQueued { .. }
                 | EngineEvent::ReviewSkipped { .. }
@@ -1398,6 +1354,21 @@ impl RemoteControlService {
             EngineEvent::TurnFinished { turn } => {
                 thread_allowed().then(|| ControlEventPayload::TurnFinished { turn: turn.clone() })
             }
+            EngineEvent::QueueUpdated {
+                thread_id,
+                paused,
+                editing_by,
+                revision,
+                entries,
+            } => thread_allowed().then(|| ControlEventPayload::QueueUpdated {
+                queue: ollie_control_protocol::ThreadQueueState {
+                    thread_id: thread_id.clone(),
+                    paused: *paused,
+                    editing_by: editing_by.clone(),
+                    revision: *revision,
+                    entries: entries.clone(),
+                },
+            }),
             EngineEvent::ApprovalRequested { approval } => thread_allowed().then(|| {
                 ControlEventPayload::ApprovalRequested {
                     approval: approval.clone(),
@@ -1451,6 +1422,7 @@ impl RemoteControlService {
             | EngineEvent::TrajectoryStepAdded { thread_id, .. }
             | EngineEvent::TurnMetadataUpdated { thread_id, .. }
             | EngineEvent::OlliePauseChanged { thread_id, .. }
+            | EngineEvent::TurnSteered { thread_id, .. }
             | EngineEvent::ReviewQueued { thread_id, .. }
             | EngineEvent::ReviewSkipped { thread_id, .. } => {
                 if !thread_allowed() {
@@ -2200,9 +2172,8 @@ impl RemoteControlService {
                     dev.capabilities.elevate_permissions,
                 ) {
                     Ok(receipt) => {
-                        if let Ok(q) = self.engine.thread_queue_state(&thread_id) {
-                            self.broadcast_queue_updated(&q);
-                        }
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
                         ControlResponse::ok(req_id, receipt)
                     }
                     Err(e) => {
@@ -2240,7 +2211,8 @@ impl RemoteControlService {
                     .pause_thread_queue(&thread_id, Some(expected_revision))
                 {
                     Ok(q) => {
-                        self.broadcast_queue_updated(&q);
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
                         ControlResponse::ok(req_id, q)
                     }
                     Err(e) => {
@@ -2265,7 +2237,8 @@ impl RemoteControlService {
                     .resume_thread_queue(&thread_id, Some(expected_revision))
                 {
                     Ok(q) => {
-                        self.broadcast_queue_updated(&q);
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
                         ControlResponse::ok(req_id, q)
                     }
                     Err(e) => {
@@ -2292,7 +2265,135 @@ impl RemoteControlService {
                     expected_revision,
                 ) {
                     Ok(q) => {
-                        self.broadcast_queue_updated(&q);
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
+                        ControlResponse::ok(req_id, q)
+                    }
+                    Err(e) => {
+                        let (c, m) = Self::map_engine_err(e);
+                        ControlResponse::err(req_id, c, m)
+                    }
+                }
+            }
+
+            RemoteRequestPayload::QueueReorder {
+                thread_id,
+                request_ids,
+                expected_revision,
+            } => {
+                if !dev.capabilities.send {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "send denied");
+                }
+                if let Err(err) = self.authorize_thread(dev, &thread_id) {
+                    return ControlResponse::err(req_id, err.code, err.message);
+                }
+                match self.engine.reorder_queued_messages_checked(
+                    &thread_id,
+                    request_ids,
+                    expected_revision,
+                ) {
+                    Ok(q) => {
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
+                        ControlResponse::ok(req_id, q)
+                    }
+                    Err(e) => {
+                        let (c, m) = Self::map_engine_err(e);
+                        ControlResponse::err(req_id, c, m)
+                    }
+                }
+            }
+
+            RemoteRequestPayload::QueueSteer {
+                thread_id,
+                target_request_id,
+                expected_turn_id,
+                expected_revision,
+            } => {
+                if !dev.capabilities.send {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "send denied");
+                }
+                if let Err(err) = self.authorize_thread(dev, &thread_id) {
+                    return ControlResponse::err(req_id, err.code, err.message);
+                }
+                match self
+                    .engine
+                    .steer_queued_message_checked(
+                        &thread_id,
+                        &target_request_id,
+                        &expected_turn_id,
+                        expected_revision,
+                    )
+                    .await
+                {
+                    Ok((note, q)) => {
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
+                        ControlResponse::ok(
+                            req_id,
+                            serde_json::json!({ "steered": true, "note": note, "queue": q }),
+                        )
+                    }
+                    Err(e) => {
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
+                        let (c, m) = Self::map_engine_err(e);
+                        ControlResponse::err(req_id, c, m)
+                    }
+                }
+            }
+
+            RemoteRequestPayload::QueueReplace {
+                thread_id,
+                target_request_id,
+                prompt,
+                attachments,
+                expected_revision,
+            } => {
+                if !dev.capabilities.send {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "send denied");
+                }
+                if let Err(err) = self.authorize_thread(dev, &thread_id) {
+                    return ControlResponse::err(req_id, err.code, err.message);
+                }
+                match self.engine.replace_queued_message_checked(
+                    &thread_id,
+                    &target_request_id,
+                    prompt,
+                    attachments,
+                    expected_revision,
+                ) {
+                    Ok(q) => {
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
+                        ControlResponse::ok(req_id, q)
+                    }
+                    Err(e) => {
+                        let (c, m) = Self::map_engine_err(e);
+                        ControlResponse::err(req_id, c, m)
+                    }
+                }
+            }
+
+            RemoteRequestPayload::QueueApplySettings {
+                thread_id,
+                target_request_id,
+                expected_revision,
+            } => {
+                if !dev.capabilities.send {
+                    return ControlResponse::err(req_id, RemoteErrorCode::Forbidden, "send denied");
+                }
+                if let Err(err) = self.authorize_thread(dev, &thread_id) {
+                    return ControlResponse::err(req_id, err.code, err.message);
+                }
+                match self.engine.apply_current_queue_settings_checked(
+                    &thread_id,
+                    &target_request_id,
+                    expected_revision,
+                ) {
+                    Ok(q) => {
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
                         ControlResponse::ok(req_id, q)
                     }
                     Err(e) => {
@@ -2396,10 +2497,14 @@ impl RemoteControlService {
                     return ControlResponse::err(req_id, err.code, err.message);
                 }
                 match self.engine.cancel_turn_exact(&thread_id, &expected_turn_id) {
-                    Ok(()) => ControlResponse::ok(
-                        req_id,
-                        serde_json::json!({ "stopping": true, "turnId": expected_turn_id }),
-                    ),
+                    Ok(()) => {
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
+                        ControlResponse::ok(
+                            req_id,
+                            serde_json::json!({ "stopping": true, "turnId": expected_turn_id }),
+                        )
+                    }
                     Err(e) => {
                         let (c, m) = Self::map_engine_err(e);
                         ControlResponse::err(req_id, c, m)
@@ -2423,7 +2528,41 @@ impl RemoteControlService {
                     .steer_turn_exact(&thread_id, &expected_turn_id, note)
                     .await
                 {
-                    Ok(()) => ControlResponse::ok(req_id, serde_json::json!({ "steered": true })),
+                    Ok(()) => {
+                        let target_cursor = self.engine.event_hub().current_cursor();
+                        self.wait_for_broadcast_cursor(target_cursor).await;
+                        ControlResponse::ok(req_id, serde_json::json!({ "steered": true }))
+                    }
+                    Err(e) => {
+                        let (c, m) = Self::map_engine_err(e);
+                        ControlResponse::err(req_id, c, m)
+                    }
+                }
+            }
+
+            RemoteRequestPayload::TurnsSetOlliePaused {
+                thread_id,
+                expected_turn_id,
+                paused,
+            } => {
+                if !dev.capabilities.control {
+                    return ControlResponse::err(
+                        req_id,
+                        RemoteErrorCode::Forbidden,
+                        "turn control disabled",
+                    );
+                }
+                if let Err(err) = self.authorize_thread(dev, &thread_id) {
+                    return ControlResponse::err(req_id, err.code, err.message);
+                }
+                match self
+                    .engine
+                    .set_ollie_paused(&thread_id, &expected_turn_id, paused)
+                {
+                    Ok(()) => ControlResponse::ok(
+                        req_id,
+                        serde_json::json!({ "turnId": expected_turn_id, "paused": paused }),
+                    ),
                     Err(e) => {
                         let (c, m) = Self::map_engine_err(e);
                         ControlResponse::err(req_id, c, m)
@@ -3595,6 +3734,278 @@ mod tests {
         .await;
         assert!(!resp.ok);
         assert_eq!(resp.error.unwrap().code, RemoteErrorCode::Forbidden);
+
+        svc.stop().unwrap();
+    }
+
+    #[tokio::test]
+    async fn lan_queue_reorder_replace_and_apply_settings_match_desktop() {
+        let (_tmp, engine, svc) = setup_service();
+        let thread = engine
+            .create_thread(CreateThreadInput {
+                project_id: None,
+                title: Some("Queue Parity Thread".into()),
+                agent_id: Some("codex".into()),
+                model_id: Some("gpt-5".into()),
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: Some(AgentExecutionMode::Auto),
+            })
+            .unwrap();
+
+        // Pause queue before seeding so queued items stay pending for reorder/replace/apply tests.
+        engine
+            .pause_thread_queue(&thread.thread_id, Some(0))
+            .unwrap();
+
+        svc.start_on("127.0.0.1:0", false).await.unwrap();
+        let phone_kp = StaticKeypair::generate().unwrap();
+        let (mut enc, _) = pair_phone(&svc, &phone_kp, None).await;
+
+        async fn rpc(
+            enc: &mut EncryptedWsStream<TcpStream>,
+            req_id: &str,
+            payload: RemoteRequestPayload,
+        ) -> (ControlResponse, Vec<ControlEventPayload>) {
+            enc.send_json(&WireFrame::Request(ControlRequest::new(req_id, payload)))
+                .await
+                .unwrap();
+            let mut events = Vec::new();
+            loop {
+                let frame = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    enc.recv_json::<WireFrame>(),
+                )
+                .await
+                .expect("timed out waiting for rpc response")
+                .unwrap();
+                match frame {
+                    WireFrame::Response(r) if r.request_id == req_id => return (r, events),
+                    WireFrame::Event(ev) => events.push(ev.payload),
+                    _ => {}
+                }
+            }
+        }
+
+        // Rapid consecutive sends queue cleanly without passing expected_queue_revision
+        for (id, text) in [("m1", "first"), ("m2", "second"), ("m3", "third")] {
+            let (resp, _) = rpc(
+                &mut enc,
+                id,
+                RemoteRequestPayload::MessagesSend {
+                    thread_id: thread.thread_id.clone(),
+                    prompt: text.into(),
+                    attachments: Vec::new(),
+                    expected_history_epoch: Some(thread.history_epoch),
+                    expected_queue_revision: None,
+                    execution_mode: Some(AgentExecutionMode::Auto),
+                },
+            )
+            .await;
+            assert!(resp.ok, "send {id} failed: {:?}", resp.error);
+        }
+
+        let (list_resp, _) = rpc(
+            &mut enc,
+            "q-list",
+            RemoteRequestPayload::QueueList {
+                thread_id: thread.thread_id.clone(),
+            },
+        )
+        .await;
+        assert!(list_resp.ok);
+        let q: ollie_control_protocol::ThreadQueueState =
+            serde_json::from_value(list_resp.result.unwrap()).unwrap();
+        assert_eq!(
+            q.entries
+                .iter()
+                .map(|e| e.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m1", "m2", "m3"]
+        );
+
+        // Reorder: move m3 to the front -> [m3, m1, m2]
+        let (re_resp, re_events) = rpc(
+            &mut enc,
+            "q-reorder",
+            RemoteRequestPayload::QueueReorder {
+                thread_id: thread.thread_id.clone(),
+                request_ids: vec!["m3".into(), "m1".into(), "m2".into()],
+                expected_revision: q.revision,
+            },
+        )
+        .await;
+        assert!(re_resp.ok, "reorder failed: {:?}", re_resp.error);
+        let q2: ollie_control_protocol::ThreadQueueState =
+            serde_json::from_value(re_resp.result.unwrap()).unwrap();
+        assert_eq!(
+            q2.entries
+                .iter()
+                .map(|e| e.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m3", "m1", "m2"]
+        );
+        assert!(re_events
+            .iter()
+            .any(|ev| matches!(ev, ControlEventPayload::QueueUpdated { .. })));
+
+        // Replace m1's prompt
+        let (rep_resp, _) = rpc(
+            &mut enc,
+            "q-replace",
+            RemoteRequestPayload::QueueReplace {
+                thread_id: thread.thread_id.clone(),
+                target_request_id: "m1".into(),
+                prompt: "first updated".into(),
+                attachments: Vec::new(),
+                expected_revision: q2.revision,
+            },
+        )
+        .await;
+        assert!(rep_resp.ok, "replace failed: {:?}", rep_resp.error);
+        let q3: ollie_control_protocol::ThreadQueueState =
+            serde_json::from_value(rep_resp.result.unwrap()).unwrap();
+        assert_eq!(q3.entries[1].input.prompt, "first updated");
+
+        // Lower thread mode Auto -> Supervised, then apply current settings to head (m3)
+        let (cfg_resp, _) = rpc(
+            &mut enc,
+            "cfg-lower",
+            RemoteRequestPayload::ThreadsUpdateConfig {
+                thread_id: thread.thread_id.clone(),
+                agent_id: None,
+                model_id: None,
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: Some(AgentExecutionMode::Supervised),
+            },
+        )
+        .await;
+        assert!(cfg_resp.ok);
+
+        let (apply_resp, _) = rpc(
+            &mut enc,
+            "q-apply",
+            RemoteRequestPayload::QueueApplySettings {
+                thread_id: thread.thread_id.clone(),
+                target_request_id: "m3".into(),
+                expected_revision: q3.revision,
+            },
+        )
+        .await;
+        assert!(apply_resp.ok, "apply settings failed: {:?}", apply_resp.error);
+        let q4: ollie_control_protocol::ThreadQueueState =
+            serde_json::from_value(apply_resp.result.unwrap()).unwrap();
+        assert_eq!(
+            q4.entries[0].input.execution_mode,
+            Some(AgentExecutionMode::Supervised)
+        );
+
+        // QueueSteer on idle thread (no running turn) returns clean InvalidInput
+        let (steer_err, _) = rpc(
+            &mut enc,
+            "q-steer-idle",
+            RemoteRequestPayload::QueueSteer {
+                thread_id: thread.thread_id.clone(),
+                target_request_id: "m3".into(),
+                expected_turn_id: "turn-nonexistent".into(),
+                expected_revision: q4.revision,
+            },
+        )
+        .await;
+        assert!(!steer_err.ok);
+
+        // Desktop mutation (Add / Order / Remove) pushes real-time QueueUpdated to Mobile over WS
+        let desktop_entry = ollie_core::QueueEntry {
+            request_id: "desk-1".into(),
+            input: ollie_core::SendMessageInput {
+                thread_id: thread.thread_id.clone(),
+                prompt: "queued from desktop".into(),
+                attachments: Vec::new(),
+                agent_id: Some("codex".into()),
+                model_id: Some(Some("gpt-5".into())),
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: Some(AgentExecutionMode::Supervised),
+                allow_project_read: false,
+                project_read_version: None,
+                tool_grants: Vec::new(),
+                ollie_skill: None,
+                auto_review: false,
+                edit_from_seq: None,
+            },
+            history_epoch: thread.history_epoch,
+            project_id: None,
+            worktree_path: None,
+            worktree_branch: None,
+            repo_root_path: None,
+            worktree_policy: None,
+            default_branch: None,
+            ssh_identity: None,
+            uncertain: false,
+        };
+        engine
+            .mutate_message_queue(
+                &thread.thread_id,
+                ollie_core::QueueMutation::Add {
+                    entry: desktop_entry,
+                    front: false,
+                },
+            )
+            .unwrap();
+
+        let pushed_queue = loop {
+            let frame = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                enc.recv_json::<WireFrame>(),
+            )
+            .await
+            .expect("expected real-time QueueUpdated pushed from Desktop mutation")
+            .unwrap();
+            if let WireFrame::Event(ev) = frame {
+                if let ControlEventPayload::QueueUpdated { queue } = ev.payload {
+                    if queue.entries.iter().any(|e| e.request_id == "desk-1") {
+                        break queue;
+                    }
+                }
+            }
+        };
+        assert_eq!(pushed_queue.entries.last().unwrap().input.prompt, "queued from desktop");
+
+        // Mobile mutation emits EngineEvent::QueueUpdated to Desktop event hub in real time
+        let mut hub_rx = engine.event_hub().subscribe();
+        let (rm_resp, _) = rpc(
+            &mut enc,
+            "q-rm-desk",
+            RemoteRequestPayload::QueueRemove {
+                thread_id: thread.thread_id.clone(),
+                target_request_id: "desk-1".into(),
+                expected_revision: pushed_queue.revision,
+            },
+        )
+        .await;
+        assert!(rm_resp.ok, "remove desk-1 failed: {:?}", rm_resp.error);
+
+        let mut desktop_saw_sync = false;
+        while let Ok(Ok((_, ev))) = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            hub_rx.recv(),
+        )
+        .await
+        {
+            if let EngineEvent::QueueUpdated {
+                thread_id, entries, ..
+            } = ev
+            {
+                if thread_id == thread.thread_id
+                    && !entries.iter().any(|e| e.request_id == "desk-1")
+                {
+                    desktop_saw_sync = true;
+                    break;
+                }
+            }
+        }
+        assert!(desktop_saw_sync, "Desktop event hub must receive QueueUpdated from Mobile");
 
         svc.stop().unwrap();
     }

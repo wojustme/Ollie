@@ -18,6 +18,7 @@ import type {
   TurnRecord,
   WorktreeDiffResponse,
 } from "../ipc/types.ts";
+import { previewRevision } from "../ipc/ollieSteering.ts";
 import { getAgentMeta } from "../utils/agents.ts";
 import {
   isMobileDraftThreadId,
@@ -59,6 +60,8 @@ export interface ThreadWorkspaceProps {
   canManageThread: boolean;
   canWorkspaceActions: boolean;
   canUploadImages: boolean;
+  steeringRequestId: string | null;
+  reorderingQueue: boolean;
   catalog: MobileCatalogContext;
   onBack: () => void;
   onOpenThreadMenu: () => void;
@@ -82,10 +85,19 @@ export interface ThreadWorkspaceProps {
   ) => Promise<void>;
   onAnswerQuestion: (questionId: string, answer: string) => Promise<void>;
   onSteerTurn: (threadId: string, turnId: string, note: string) => Promise<void>;
+  onSetOlliePaused: (threadId: string, turnId: string, paused: boolean) => Promise<void>;
   onCancelTurn: (threadId: string, turnId: string) => Promise<void>;
   onPauseQueue: () => Promise<void>;
   onResumeQueue: () => Promise<void>;
   onRemoveQueued: (requestId: string) => Promise<void>;
+  onReorderQueue: (requestIds: string[]) => Promise<void>;
+  onSteerQueued: (requestId: string) => Promise<void>;
+  onReplaceQueued: (
+    requestId: string,
+    prompt: string,
+    attachments: AttachmentRef[]
+  ) => Promise<void>;
+  onApplyQueueSettings: (requestId: string) => Promise<void>;
   onCreateNewThread: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
@@ -113,6 +125,8 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
   canManageThread,
   canWorkspaceActions,
   canUploadImages,
+  steeringRequestId,
+  reorderingQueue,
   catalog,
   onBack,
   onOpenThreadMenu,
@@ -126,10 +140,15 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
   onResolveApproval,
   onAnswerQuestion,
   onSteerTurn,
+  onSetOlliePaused,
   onCancelTurn,
   onPauseQueue,
   onResumeQueue,
   onRemoveQueued,
+  onReorderQueue,
+  onSteerQueued,
+  onReplaceQueued,
+  onApplyQueueSettings,
   onCreateNewThread,
   onNotify,
 }) => {
@@ -323,11 +342,25 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
                     {/* Steering Notes injected mid-turn */}
                     {turn.steeringNotes.length > 0 && (
                       <div className="om-steer-notes">
-                        {turn.steeringNotes.map((note, idx) => (
-                          <div key={idx} className="om-steer-note">
-                            ↳ 追加指令：{note}
-                          </div>
-                        ))}
+                        {turn.steeringNotes.map((note, idx) => {
+                          const steps = previewRevision(note);
+                          return (
+                            <div key={idx} className="om-steer-note">
+                              {steps.length > 0 ? (
+                                <>
+                                  <div>↳ 实时引导（调整计划）：</div>
+                                  <ol className="om-steer-plan-list">
+                                    {steps.map((step, sIdx) => (
+                                      <li key={sIdx}>{step}</li>
+                                    ))}
+                                  </ol>
+                                </>
+                              ) : (
+                                <>↳ 实时引导：{note}</>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
 
@@ -384,16 +417,18 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
             onAnswerQuestion={onAnswerQuestion}
           />
 
-          {/* Thumb-Zone Running Turn Control Strip (Steer + Two-Tap Stop) */}
+          {/* Thumb-Zone Running Turn Control Strip (Desktop OllieTurnControls + Two-Tap Stop) */}
           {effectiveRunningTurnId && (
             <RunningTurnBar
               threadId={thread.threadId}
               turnId={effectiveRunningTurnId}
               activeTurn={activeTurn}
+              customAgents={catalog.customAgents}
               awaitingApproval={approvals.length > 0 || questions.length > 0}
               canWrite={canWrite}
               canControl={canControl}
               onSteer={onSteerTurn}
+              onSetOlliePaused={onSetOlliePaused}
               onCancel={onCancelTurn}
             />
           )}
@@ -403,6 +438,7 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
             thread={thread}
             project={project}
             turns={turns}
+            activeTurn={activeTurn}
             queue={queue}
             isRunning={Boolean(effectiveRunningTurnId)}
             sshConnected={sshConnected}
@@ -410,6 +446,8 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
             allowElevation={allowElevation}
             canUploadImages={canUploadImages}
             canManageThread={canManageThread}
+            steeringRequestId={steeringRequestId}
+            reorderingQueue={reorderingQueue}
             catalog={catalog}
             onSend={onSend}
             onUploadImage={onUploadImage}
@@ -418,6 +456,10 @@ export const ThreadWorkspace: React.FC<ThreadWorkspaceProps> = ({
             onPauseQueue={onPauseQueue}
             onResumeQueue={onResumeQueue}
             onRemoveQueued={onRemoveQueued}
+            onReorderQueue={onReorderQueue}
+            onSteerQueued={onSteerQueued}
+            onReplaceQueued={onReplaceQueued}
+            onApplyQueueSettings={onApplyQueueSettings}
             onOpenChangesTab={() => {
               if (project) setSubTab("changes");
             }}

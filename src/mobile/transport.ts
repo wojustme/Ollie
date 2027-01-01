@@ -22,6 +22,7 @@ import type {
   RemoteAgentsCatalog,
   RemoteApprovalDecision,
   RemoteBootstrapSnapshot,
+  RemoteQueueSteerResult,
   SequencedControlEvent,
   ThreadQueueState,
 } from "./model.ts";
@@ -359,6 +360,44 @@ export const remoteApi = {
       target_request_id: targetRequestId,
       expected_revision: expectedRevision,
     }),
+  reorderQueue: (threadId: string, requestIds: string[], expectedRevision: number) =>
+    mobileRpc<ThreadQueueState>("queue_reorder", {
+      thread_id: threadId,
+      request_ids: requestIds,
+      expected_revision: expectedRevision,
+    }),
+  steerQueued: (
+    threadId: string,
+    targetRequestId: string,
+    expectedTurnId: string,
+    expectedRevision: number
+  ) =>
+    mobileRpc<RemoteQueueSteerResult>("queue_steer", {
+      thread_id: threadId,
+      target_request_id: targetRequestId,
+      expected_turn_id: expectedTurnId,
+      expected_revision: expectedRevision,
+    }),
+  replaceQueued: (
+    threadId: string,
+    targetRequestId: string,
+    prompt: string,
+    attachments: AttachmentRef[],
+    expectedRevision: number
+  ) =>
+    mobileRpc<ThreadQueueState>("queue_replace", {
+      thread_id: threadId,
+      target_request_id: targetRequestId,
+      prompt,
+      attachments,
+      expected_revision: expectedRevision,
+    }),
+  applyQueueSettings: (threadId: string, targetRequestId: string, expectedRevision: number) =>
+    mobileRpc<ThreadQueueState>("queue_apply_settings", {
+      thread_id: threadId,
+      target_request_id: targetRequestId,
+      expected_revision: expectedRevision,
+    }),
   resolveApproval: (
     approvalId: string,
     decision: RemoteApprovalDecision,
@@ -381,6 +420,12 @@ export const remoteApi = {
       thread_id: threadId,
       expected_turn_id: expectedTurnId,
       note,
+    }),
+  setOlliePaused: (threadId: string, expectedTurnId: string, paused: boolean) =>
+    mobileRpc<{ turnId: string; paused: boolean }>("turns_set_ollie_paused", {
+      thread_id: threadId,
+      expected_turn_id: expectedTurnId,
+      paused,
     }),
   workspaceDiff: (threadId: string) =>
     mobileRpc<{ threadId: string; diff: WorktreeDiffResponse }>("workspace_diff", {

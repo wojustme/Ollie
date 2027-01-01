@@ -1678,6 +1678,8 @@ export const previewBackend = {
     pendingMessages.set(threadId, items);
   },
 
+  async setMessageQueuePaused(_threadId: string, _paused: boolean): Promise<void> {},
+
   acknowledgeMessage(threadId: string, requestId: string, turnId: string) {
     const delivered = receipts.get(threadId) ?? new Map<string, string>();
     receipts.set(threadId, delivered.set(requestId, turnId));

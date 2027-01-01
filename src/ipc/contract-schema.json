@@ -2154,6 +2154,57 @@
           "object": {
             "type": {
               "shape": {
+                "literal": "turn_steered"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            },
+            "turnId": {
+              "shape": "string"
+            },
+            "note": {
+              "shape": "string"
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
+                "literal": "queue_updated"
+              }
+            },
+            "threadId": {
+              "shape": "string"
+            },
+            "paused": {
+              "shape": "boolean"
+            },
+            "editingBy": {
+              "shape": {
+                "union": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "revision": {
+              "shape": "number"
+            },
+            "entries": {
+              "shape": {
+                "array": {
+                  "ref": "QueueEntry"
+                }
+              }
+            }
+          }
+        },
+        {
+          "object": {
+            "type": {
+              "shape": {
                 "literal": "approval_requested"
               }
             },
@@ -7450,6 +7501,18 @@
             }
           }
         },
+        "set_message_queue_paused": {
+          "shape": {
+            "object": {
+              "threadId": {
+                "shape": "string"
+              },
+              "paused": {
+                "shape": "boolean"
+              }
+            }
+          }
+        },
         "set_ollie_paused": {
           "shape": {
             "object": {
@@ -8435,6 +8498,9 @@
           "shape": {
             "ref": "LlmConfig"
           }
+        },
+        "set_message_queue_paused": {
+          "shape": "void"
         },
         "set_ollie_paused": {
           "shape": "void"

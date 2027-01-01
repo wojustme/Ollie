@@ -149,6 +149,12 @@ impl OllieEngine {
         self.store.append_steering(turn_id, note)?;
         state.bytes += note.len();
         state.pending.push(note.to_owned());
+        drop(state);
+        self.emit(EngineEvent::TurnSteered {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            note: note.to_owned(),
+        });
         Ok(())
     }
 }

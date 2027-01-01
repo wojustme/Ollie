@@ -7,6 +7,7 @@ import { findBuiltinModel, isBuiltinAgent, limitedChatgptVersion } from "../buil
 import { clearPreparing, isThreadRunning } from "../collaboration";
 import { PAGE_SIZE } from "../history";
 import { toolsAvailable } from "../ollieTools";
+import { queueFromWire } from "../wire";
 import type {
   EngineEvent,
   TurnRecord
@@ -16,7 +17,7 @@ import { upsertById } from './shared';
 import type { ToastItem } from './state';
 
 /** Per-store events state and effects; no import of the public store singleton. */
-export function createEvents(ctx: Pick<StoreContext, "actions" | "applyThreadUpdate" | "composerDrafts" | "deriveEffortsFromModels" | "deriveSpeedsFromModels" | "discardOtherTurnDeltas" | "discardTurnDelta" | "enqueueTurnDelta" | "forgetProjectDraft" | "forgetThreads" | "invalidateDiffCount" | "invalidateTurnPages" | "isScopeSaving" | "pauseMessageQueue" | "pushToast" | "recordModelFetch" | "scheduleNextMessage" | "setState" | "state" | "syncProjectDraftSettings" | "updateOlliePause">) {
+export function createEvents(ctx: Pick<StoreContext, "actions" | "applyThreadUpdate" | "composerDrafts" | "deriveEffortsFromModels" | "deriveSpeedsFromModels" | "discardOtherTurnDeltas" | "discardTurnDelta" | "enqueueTurnDelta" | "forgetProjectDraft" | "forgetThreads" | "invalidateDiffCount" | "invalidateTurnPages" | "isScopeSaving" | "pauseMessageQueue" | "pushToast" | "recordModelFetch" | "scheduleNextMessage" | "setState" | "state" | "syncMessageQueue" | "syncProjectDraftSettings" | "updateOlliePause">) {
   function handleEngineEvent(event: EngineEvent) {
     switch (event.type) {
       case "turn_save_failed": {
@@ -288,6 +289,30 @@ export function createEvents(ctx: Pick<StoreContext, "actions" | "applyThreadUpd
           if (event.turn.status === "completed") ctx.scheduleNextMessage(event.turn.threadId);
           else ctx.pauseMessageQueue(event.turn.threadId);
         }
+        break;
+
+      case "turn_steered": {
+        const trimmed = event.note.trim();
+        if (!trimmed) break;
+        ctx.setState((prev) => {
+          const existing = prev.turnsByThread[event.threadId];
+          if (!existing) return prev;
+          const idx = existing.findIndex((t) => t.turnId === event.turnId);
+          if (idx === -1) return prev;
+          const turn = existing[idx]!;
+          if (turn.status !== "running" && turn.status !== "pending") return prev;
+          const nextArr = existing.slice();
+          nextArr[idx] = { ...turn, steeringNotes: [...turn.steeringNotes, trimmed] };
+          return {
+            ...prev,
+            turnsByThread: { ...prev.turnsByThread, [event.threadId]: nextArr },
+          };
+        });
+        break;
+      }
+
+      case "queue_updated":
+        ctx.syncMessageQueue(event.threadId, event.entries.map(queueFromWire), event.paused);
         break;
 
       case "approval_requested":

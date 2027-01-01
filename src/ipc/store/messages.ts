@@ -34,6 +34,8 @@ export function createMessages(ctx: Pick<StoreContext, "actions" | "api" | "clea
 
   const queueWrites = new Map<string, Promise<boolean>>();
 
+  const deferredQueueSync = new Map<string, { entries: QueueEntry[]; paused: boolean }>();
+
   function queueSettings(thread: ThreadRecord | DraftThread, input?: SendMessageInput): QueueSettings {
     const project = ctx.state.projects.find((p) => p.projectId === thread.projectId);
     const agentId = input?.agentId ?? thread.activeAgentId;
@@ -153,7 +155,12 @@ export function createMessages(ctx: Pick<StoreContext, "actions" | "api" | "clea
       }
       if (queueWrites.get(threadId) === write) {
         queueWrites.delete(threadId);
-        if (ok) scheduleNextMessage(threadId);
+        const deferred = deferredQueueSync.get(threadId);
+        deferredQueueSync.delete(threadId);
+        if (ok) {
+          if (deferred) syncMessageQueue(threadId, deferred.entries, deferred.paused);
+          scheduleNextMessage(threadId);
+        }
       }
       return ok;
     });
@@ -188,6 +195,45 @@ export function createMessages(ctx: Pick<StoreContext, "actions" | "api" | "clea
       else delete messageQueues[threadId];
       return { ...prev, messageQueues };
     });
+  }
+
+  function syncMessageQueue(threadId: string, entries: QueueEntry[], paused: boolean) {
+    if (queueDrags.has(threadId) || queueWrites.has(threadId)) {
+      deferredQueueSync.set(threadId, { entries, paused });
+      return;
+    }
+    const existing = ctx.state.messageQueues[threadId];
+    const byRequestId = new Map(existing?.items.map((item) => [item.requestId, item]));
+    const unsavedItems = existing?.items.filter((item) => item.unsaved) ?? [];
+    const synced: QueuedMessage[] = [];
+    for (const entry of entries) {
+      const { agentId, modelId, executionMode } = entry.input;
+      if (!agentId || !executionMode || modelId === undefined) continue;
+      const prev = byRequestId.get(entry.requestId);
+      synced.push({
+        ...entry,
+        id: prev?.id ?? ++nextMessageId,
+        settings: { agentId, modelId, executionMode },
+        ...(prev?.editDraft ? { editDraft: prev.editDraft } : {}),
+        ...(prev?.steering ? { steering: prev.steering } : {}),
+      });
+    }
+    const merged = [...unsavedItems, ...synced];
+    const wasPaused = existing?.paused ?? false;
+    const nextPaused = merged.length > 0 ? paused : false;
+    const restored = nextPaused && Boolean(existing?.restored);
+    ctx.setState((prev) => {
+      const messageQueues = { ...prev.messageQueues };
+      if (merged.length) {
+        messageQueues[threadId] = { items: merged, paused: nextPaused, restored };
+      } else {
+        delete messageQueues[threadId];
+      }
+      return { ...prev, messageQueues };
+    });
+    if (wasPaused && !nextPaused && merged.length > 0) {
+      scheduleNextMessage(threadId);
+    }
   }
 
   function pauseMessageQueue(threadId: string) {
@@ -308,10 +354,15 @@ export function createMessages(ctx: Pick<StoreContext, "actions" | "api" | "clea
   }
 
   return {
-    forgetQueueDrag: (id: string) => { queueDrags.delete(id); },
-    restoreMessageQueues, currentComposerDraft, setMessageQueue, pauseMessageQueue, scheduleNextMessage, updateOlliePause,
+    forgetQueueDrag: (id: string) => { queueDrags.delete(id); deferredQueueSync.delete(id); },
+    restoreMessageQueues, currentComposerDraft, setMessageQueue, syncMessageQueue, pauseMessageQueue, scheduleNextMessage, updateOlliePause,
     actions: {
-      pauseMessageQueue,
+      pauseMessageQueue(threadId: string) {
+        pauseMessageQueue(threadId);
+        if (!isDraftThreadId(threadId) && ctx.api.isTauriRuntime()) {
+          void ctx.api.setMessageQueuePaused?.(threadId, true).catch(() => {});
+        }
+      },
 
       flushMessageQueue,
 
@@ -533,6 +584,10 @@ export function createMessages(ctx: Pick<StoreContext, "actions" | "api" | "clea
           items.splice(to, 0, moved!);
           setMessageQueue(threadId, items, queue.paused);
           void persistQueue(threadId, { kind: "order", requestIds: items.map((item) => item.requestId) });
+        } else {
+          const deferred = deferredQueueSync.get(threadId);
+          deferredQueueSync.delete(threadId);
+          if (deferred) syncMessageQueue(threadId, deferred.entries, deferred.paused);
         }
         scheduleNextMessage(threadId);
       },
@@ -674,6 +729,9 @@ export function createMessages(ctx: Pick<StoreContext, "actions" | "api" | "clea
         const thread = ctx.state.threads.find((th) => th.threadId === threadId);
         if (!thread || isThreadRunning(thread, ctx.state.turnsByThread[threadId]?.at(-1))) return;
         setMessageQueue(threadId, queue.items, false);
+        if (ctx.api.isTauriRuntime()) {
+          void ctx.api.setMessageQueuePaused?.(threadId, false).catch(() => {});
+        }
         scheduleNextMessage(threadId);
       },
 

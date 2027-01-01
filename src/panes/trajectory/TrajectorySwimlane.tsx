@@ -39,8 +39,8 @@ function badgeTitle(row: TrajectoryRow, zh: boolean): string {
       return zh ? "模型请求" : "Model Call";
     case "assistant":
       return row.assistantPhase === "reasoning"
-        ? zh ? "助手 · 思考" : "Assistant · Thinking"
-        : zh ? "助手" : "Assistant";
+        ? zh ? "Ollie · 思考" : "Ollie · Thinking"
+        : "Ollie";
     case "tool":
       return zh ? "工具" : "Tool";
     case "sub_tool":

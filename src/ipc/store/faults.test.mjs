@@ -290,3 +290,101 @@ test("overflow triggered while notifying startup subscribers requires a new snap
   await f.store.actions.init();
   assert.equal(f.store.getState().bootstrapped, true);
 });
+
+test("remote queue_updated and turn_steered events sync live into desktop messageQueues and running turns", async (t) => {
+  const f = await ready(t);
+  f.emit({ type: "thread_updated", thread: { ...fixtures.thread, status: "running" } });
+  f.emit({ type: "turn_started", turn: record("running", "turn-live", 1) });
+
+  const project = fixtures.bootstrap.projects[0];
+  const makeEntry = (requestId, prompt) => ({
+    requestId,
+    uncertain: false,
+    historyEpoch: fixtures.thread.historyEpoch,
+    projectId: fixtures.thread.projectId,
+    worktreePath: fixtures.thread.worktreePath,
+    worktreeBranch: fixtures.thread.worktreeBranch,
+    repoRootPath: project?.repoRootPath ?? null,
+    worktreePolicy: project?.worktreePolicy ?? null,
+    defaultBranch: project?.defaultBranch ?? null,
+    sshIdentity: null,
+    input: {
+      threadId: id,
+      prompt,
+      attachments: [],
+      agentId: fixtures.thread.activeAgentId,
+      modelId: fixtures.thread.activeModelId,
+      reasoningEffort: null,
+      inferenceSpeed: null,
+      executionMode: fixtures.thread.executionMode,
+      allowProjectRead: false,
+      projectReadVersion: null,
+      toolGrants: [],
+      ollieSkill: null,
+      autoReview: false,
+      editFromSeq: null,
+    },
+  });
+
+  // Mobile queues 2 messages -> Desktop shows both immediately
+  f.emit({
+    type: "queue_updated",
+    threadId: id,
+    paused: false,
+    editingBy: null,
+    revision: 1,
+    entries: [makeEntry("m-1", "from phone 1"), makeEntry("m-2", "from phone 2")],
+  });
+  let q = f.store.getState().messageQueues[id];
+  assert.ok(q);
+  assert.equal(q.paused, false);
+  assert.deepEqual(
+    q.items.map((item) => item.input.prompt),
+    ["from phone 1", "from phone 2"]
+  );
+  const firstLocalId = q.items[0].id;
+
+  // Mobile reorders & pauses -> Desktop updates order, preserves local item ID, reflects paused
+  f.emit({
+    type: "queue_updated",
+    threadId: id,
+    paused: true,
+    editingBy: null,
+    revision: 2,
+    entries: [makeEntry("m-2", "from phone 2"), makeEntry("m-1", "from phone 1")],
+  });
+  q = f.store.getState().messageQueues[id];
+  assert.equal(q.paused, true);
+  assert.deepEqual(
+    q.items.map((item) => item.requestId),
+    ["m-2", "m-1"]
+  );
+  assert.equal(q.items[1].id, firstLocalId);
+
+  // Mobile steers directly -> Desktop sees turn_steered immediately + updated queue
+  f.emit({ type: "turn_steered", threadId: id, turnId: "turn-live", note: "from phone 2" });
+  f.emit({
+    type: "queue_updated",
+    threadId: id,
+    paused: true,
+    editingBy: null,
+    revision: 3,
+    entries: [makeEntry("m-1", "from phone 1")],
+  });
+  assert.deepEqual(f.store.getState().turnsByThread[id].at(-1).steeringNotes, ["from phone 2"]);
+  assert.deepEqual(
+    f.store.getState().messageQueues[id].items.map((item) => item.requestId),
+    ["m-1"]
+  );
+
+  // Emptying queue removes it from Desktop messageQueues
+  f.emit({
+    type: "queue_updated",
+    threadId: id,
+    paused: false,
+    editingBy: null,
+    revision: 4,
+    entries: [],
+  });
+  assert.equal(f.store.getState().messageQueues[id], undefined);
+});

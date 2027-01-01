@@ -312,6 +312,11 @@ export async function mutateMessageQueue(threadId: string, change: QueueMutation
   return invoke("mutate_message_queue", { threadId, change });
 }
 
+export async function setMessageQueuePaused(threadId: string, paused: boolean): Promise<void> {
+  if (!isTauriRuntime()) return withPreview((api) => api.setMessageQueuePaused(threadId, paused));
+  return invoke("set_message_queue_paused", { threadId, paused });
+}
+
 export async function queueReceipt(threadId: string, requestId: string): Promise<string | null> {
   if (!isTauriRuntime()) return withPreview((api) => api.queueReceipt(threadId, requestId));
   return invoke("queue_receipt", { threadId, requestId });

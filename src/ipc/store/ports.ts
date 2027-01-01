@@ -161,6 +161,7 @@ export interface StoreContext {
   readonly isScopeSaving: (id: string) => boolean;
   readonly scheduleNextMessage: (threadId: string) => void;
   readonly setMessageQueue: (threadId: string, items: MessageQueue["items"], paused: boolean) => void;
+  readonly syncMessageQueue: (threadId: string, entries: QueueEntry[], paused: boolean) => void;
   readonly syncProjectDraftSettings: (proj: ProjectRecord) => void;
   readonly threadUpdates: { enqueue(input: UpdateThreadInput, savedAgent?: string): Promise<boolean>; pending: (id: string) => Promise<boolean> | undefined; latest: (id: string) => UpdateThreadInput | undefined; subscribe(listener: () => void): () => void; };
   readonly touchThread: (threadId: string) => void;

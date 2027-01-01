@@ -9,6 +9,7 @@ import type {
   WorktreeDiffResponse,
 } from "../ipc/types.ts";
 import {
+  appendSteeringNoteToTurns,
   applyCoalescedDeltasToTurns,
   applyControlEvent,
   applyMobileTheme,
@@ -31,6 +32,7 @@ import {
   type RemoteBootstrapSnapshot,
   type SequencedControlEvent,
   type StreamingDeltaBuffer,
+  type ThreadQueueState,
   type TurnsByThread,
 } from "./model.ts";
 import { clampExecutionMode } from "../utils/agents.ts";
@@ -139,6 +141,8 @@ export const MobileApp: React.FC = () => {
   const [menuThread, setMenuThread] = useState<ThreadRecord | null>(null);
   const [metaBusy, setMetaBusy] = useState(false);
   const [resyncing, setResyncing] = useState(false);
+  const [steeringRequestByThread, setSteeringRequestByThread] = useState<Record<string, string>>({});
+  const [reorderingByThread, setReorderingByThread] = useState<Record<string, boolean>>({});
 
   const [toast, setToast] = useState<{ text: string; isError: boolean } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -190,6 +194,17 @@ export const MobileApp: React.FC = () => {
     setToast({ text, isError });
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), isError ? 4000 : 2400);
+  }, []);
+
+  const upsertQueueState = useCallback((q: ThreadQueueState) => {
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            queues: [...prev.queues.filter((x) => x.threadId !== q.threadId), q],
+          }
+        : prev
+    );
   }, []);
 
   const loadThreadTurns = useCallback(
@@ -1230,6 +1245,8 @@ export const MobileApp: React.FC = () => {
               canManageThread={snapshot.device.capabilities.manageThreads}
               canWorkspaceActions={snapshot.device.capabilities.workspaceActions}
               canUploadImages={snapshot.device.capabilities.uploadAttachments}
+              steeringRequestId={steeringRequestByThread[activeThread.threadId] ?? null}
+              reorderingQueue={Boolean(reorderingByThread[activeThread.threadId])}
               catalog={catalog}
               onBack={() => setRoute(route.returnTo)}
               onOpenThreadMenu={() => setMenuThread(activeThread)}
@@ -1310,7 +1327,7 @@ export const MobileApp: React.FC = () => {
                     prompt,
                     attachments,
                     activeThread.historyEpoch,
-                    activeQueue?.revision,
+                    undefined,
                     activeThread.executionMode
                   );
                 } catch (err) {
@@ -1399,9 +1416,31 @@ export const MobileApp: React.FC = () => {
               onResolveApproval={handleResolveApproval}
               onAnswerQuestion={handleAnswerQuestion}
               onSteerTurn={async (tid, turnId, note) => {
+                const beforeCount =
+                  turnsByThread[tid]?.find((t) => t.turnId === turnId)?.steeringNotes.length;
                 try {
                   await remoteApi.steerTurn(tid, turnId, note);
-                  notify("已向本轮追加实时指令");
+                  setTurnsByThread((prev) =>
+                    appendSteeringNoteToTurns(prev, tid, turnId, note, beforeCount)
+                  );
+                  notify("已向本轮追加指令");
+                } catch (err) {
+                  notify(formatMobileError(err), true);
+                  throw err;
+                }
+              }}
+              onSetOlliePaused={async (tid, turnId, paused) => {
+                try {
+                  await remoteApi.setOlliePaused(tid, turnId, paused);
+                  setTurnsByThread((prev) => {
+                    const list = prev[tid];
+                    if (!list) return prev;
+                    const idx = list.findIndex((t) => t.turnId === turnId);
+                    if (idx < 0 || list[idx]!.status !== "running") return prev;
+                    const next = list.slice();
+                    next[idx] = { ...list[idx]!, olliePaused: paused };
+                    return { ...prev, [tid]: next };
+                  });
                 } catch (err) {
                   notify(formatMobileError(err), true);
                 }
@@ -1418,14 +1457,7 @@ export const MobileApp: React.FC = () => {
                 if (!activeQueue) return;
                 try {
                   const q = await remoteApi.pauseQueue(activeThread.threadId, activeQueue.revision);
-                  setSnapshot((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          queues: [...prev.queues.filter((x) => x.threadId !== q.threadId), q],
-                        }
-                      : prev
-                  );
+                  upsertQueueState(q);
                 } catch (err) {
                   notify(formatMobileError(err), true);
                 }
@@ -1434,14 +1466,7 @@ export const MobileApp: React.FC = () => {
                 if (!activeQueue) return;
                 try {
                   const q = await remoteApi.resumeQueue(activeThread.threadId, activeQueue.revision);
-                  setSnapshot((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          queues: [...prev.queues.filter((x) => x.threadId !== q.threadId), q],
-                        }
-                      : prev
-                  );
+                  upsertQueueState(q);
                 } catch (err) {
                   notify(formatMobileError(err), true);
                 }
@@ -1454,14 +1479,95 @@ export const MobileApp: React.FC = () => {
                     targetRequestId,
                     activeQueue.revision
                   );
-                  setSnapshot((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          queues: [...prev.queues.filter((x) => x.threadId !== q.threadId), q],
-                        }
-                      : prev
+                  upsertQueueState(q);
+                } catch (err) {
+                  notify(formatMobileError(err), true);
+                }
+              }}
+              onReorderQueue={async (requestIds) => {
+                if (!activeQueue) return;
+                const tid = activeThread.threadId;
+                const previousQueue = activeQueue;
+                const byId = new Map(previousQueue.entries.map((e) => [e.requestId, e]));
+                const optimisticEntries = requestIds
+                  .map((id) => byId.get(id))
+                  .filter((e): e is NonNullable<typeof e> => Boolean(e));
+                if (optimisticEntries.length === previousQueue.entries.length) {
+                  upsertQueueState({ ...previousQueue, entries: optimisticEntries });
+                }
+                setReorderingByThread((prev) => ({ ...prev, [tid]: true }));
+                try {
+                  const q = await remoteApi.reorderQueue(tid, requestIds, previousQueue.revision);
+                  upsertQueueState(q);
+                } catch (err) {
+                  upsertQueueState(previousQueue);
+                  notify(formatMobileError(err), true);
+                } finally {
+                  setReorderingByThread((prev) => {
+                    if (!(tid in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[tid];
+                    return next;
+                  });
+                }
+              }}
+              onSteerQueued={async (targetRequestId) => {
+                if (!activeQueue || !activeRunningTurnId) return;
+                const tid = activeThread.threadId;
+                const turnId = activeRunningTurnId;
+                const beforeCount =
+                  turnsByThread[tid]?.find((t) => t.turnId === turnId)?.steeringNotes.length;
+                setSteeringRequestByThread((prev) => ({ ...prev, [tid]: targetRequestId }));
+                try {
+                  const res = await remoteApi.steerQueued(
+                    tid,
+                    targetRequestId,
+                    turnId,
+                    activeQueue.revision
                   );
+                  upsertQueueState(res.queue);
+                  setTurnsByThread((prev) =>
+                    appendSteeringNoteToTurns(prev, tid, turnId, res.note, beforeCount)
+                  );
+                  notify("已用该条消息引导当前任务");
+                } catch (err) {
+                  notify(formatMobileError(err), true);
+                } finally {
+                  setSteeringRequestByThread((prev) => {
+                    if (prev[tid] !== targetRequestId) return prev;
+                    const next = { ...prev };
+                    delete next[tid];
+                    return next;
+                  });
+                }
+              }}
+              onReplaceQueued={async (targetRequestId, prompt, attachments) => {
+                if (!activeQueue) return;
+                try {
+                  const q = await remoteApi.replaceQueued(
+                    activeThread.threadId,
+                    targetRequestId,
+                    prompt,
+                    attachments,
+                    activeQueue.revision
+                  );
+                  upsertQueueState(q);
+                  notify("已更新排队消息");
+                } catch (err) {
+                  notify(formatMobileError(err), true);
+                  throw err;
+                }
+              }}
+              onApplyQueueSettings={async (targetRequestId) => {
+                if (!activeQueue) return;
+                try {
+                  const q = await remoteApi.applyQueueSettings(
+                    activeThread.threadId,
+                    targetRequestId,
+                    activeQueue.revision
+                  );
+                  upsertQueueState(q);
+                  notify("已更新首条消息设置");
                 } catch (err) {
                   notify(formatMobileError(err), true);
                 }

@@ -986,6 +986,16 @@ body.ollie-mobile-body #root {
 .om-steer-note {
   font-size: 12.5px;
   color: var(--om-ink-2);
+  line-height: 1.45;
+}
+
+.om-steer-plan-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.2px;
 }
 
 .om-empty-state {
@@ -1453,18 +1463,83 @@ body.ollie-mobile-body #root {
 .om-running-btns {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
   flex-shrink: 0;
+}
+
+.om-running-hint {
+  font-size: 11.8px;
+  color: var(--om-ink-3);
+  line-height: 1.4;
 }
 
 .om-steer-box {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: 7px;
+  padding: 9px 10px;
   border-radius: 10px;
   background: var(--om-bg);
   border: 1px solid var(--om-border);
+}
+
+.om-steer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.om-steer-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--om-ink-3);
+}
+
+.om-steer-head-copy strong {
+  font-size: 12.5px;
+  color: var(--om-ink);
+}
+
+.om-steer-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--om-border);
+  border-radius: 8px;
+  background: var(--om-surface);
+  color: var(--om-ink);
+  font-family: var(--om-font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  padding: 7px 9px;
+  resize: none;
+  outline: none;
+}
+
+.om-steer-textarea:focus {
+  border-color: var(--om-blue);
+}
+
+.om-steer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.om-steer-status {
+  font-size: 11.5px;
+  color: var(--om-ink-3);
+  flex: 1;
+  min-width: 0;
+}
+
+.om-steer-status.warn {
+  color: var(--om-amber);
 }
 
 /* ---------- Composer & Toolbar ---------- */
@@ -1492,9 +1567,10 @@ body.ollie-mobile-body #root {
   gap: 8px;
 }
 
-.om-queue-bar {
-  padding: 6px 9px;
-  border-radius: 9px;
+/* ---------- Desktop-Parity Message Queue (Drag Reorder + Direct Steer) ---------- */
+.om-queue {
+  padding: 7px 8px 6px;
+  border-radius: 10px;
   background: var(--om-surface-2);
   border: 1px solid var(--om-border);
   display: flex;
@@ -1502,29 +1578,241 @@ body.ollie-mobile-body #root {
   gap: 5px;
 }
 
-.om-queue-head {
+.om-queue-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  font-size: 11.8px;
-  font-weight: 640;
-  color: var(--om-ink-2);
-}
-
-.om-queue-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 24px;
   font-size: 12px;
+  font-weight: 650;
+  color: var(--om-blue);
+}
+
+.om-queue-header.is-warn {
+  color: var(--om-amber);
+}
+
+.om-queue-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.om-queue-editing {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 8px;
+  border-left: 1px solid var(--om-border-strong);
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--om-blue);
+}
+
+.om-queue-header-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.om-queue-header-actions .om-btn.sm {
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.om-queue-warning {
+  font-size: 11.8px;
+  line-height: 1.42;
+  color: var(--om-amber);
+  padding: 4px 6px;
+  border-radius: 7px;
+  background: var(--om-amber-bg);
+  border: 1px solid var(--om-amber-border);
+}
+
+.om-queue-list {
+  position: relative;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: min(176px, 24dvh);
+  overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.om-queue-list.is-reordering {
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  cursor: grabbing;
+}
+
+.om-queue-list.is-reordering .om-queue-row:not(.is-dragged) {
+  transition: transform 120ms ease-out;
+}
+
+.om-queue-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 3px 3px 3px 0;
+  border-radius: 8px;
   color: var(--om-ink-2);
 }
 
-.om-queue-item-text {
+.om-queue-row[aria-current="true"] {
+  background: var(--om-blue-bg);
+  box-shadow: inset 0 0 0 1px var(--om-blue-border);
+  color: var(--om-ink);
+}
+
+.om-queue-row.is-dragged {
+  position: relative;
+  z-index: 2;
+  background: var(--om-surface);
+  box-shadow: inset 0 0 0 1px var(--om-blue-border), var(--om-shadow-float);
+  color: var(--om-ink);
+}
+
+.om-queue-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--om-ink-3);
+  cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.om-queue-grip:disabled {
+  visibility: hidden;
+  cursor: default;
+}
+
+.om-queue-row.is-dragged .om-queue-grip {
+  color: var(--om-blue);
+  background: var(--om-blue-bg);
+  cursor: grabbing;
+}
+
+.om-queue-index {
+  min-width: 14px;
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--om-ink-3);
+  flex-shrink: 0;
+}
+
+.om-queue-row[aria-current="true"] .om-queue-index {
+  color: var(--om-blue);
+}
+
+.om-queue-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.om-queue-text {
+  font-size: 12.8px;
+  line-height: 1.32;
+  color: var(--om-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 1;
+}
+
+.om-queue-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.8px;
+  color: var(--om-ink-3);
+  min-width: 0;
+}
+
+.om-queue-meta-config {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.om-queue-files {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.om-queue-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.om-queue-action-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--om-ink-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.om-queue-action-btn:active:not(:disabled) {
+  background: var(--om-surface);
+  color: var(--om-ink);
+}
+
+.om-queue-action-btn.steer:not(:disabled) {
+  color: var(--om-blue);
+}
+
+.om-queue-action-btn.steer:active:not(:disabled) {
+  background: var(--om-blue-bg);
+}
+
+.om-queue-action-btn[aria-pressed="true"] {
+  color: var(--om-blue);
+  background: var(--om-blue-bg);
+}
+
+.om-queue-action-btn.remove:active:not(:disabled) {
+  color: var(--om-red);
+  background: var(--om-red-bg);
+}
+
+.om-queue-action-btn:disabled {
+  opacity: 0.34;
+  cursor: default;
 }
 
 .om-att-strip {
@@ -1613,6 +1901,11 @@ body.ollie-mobile-body #root {
 
 .om-composer-box:focus-within {
   border-color: var(--om-border-strong);
+}
+
+.om-composer-box.is-editing-queue {
+  border-color: var(--om-blue);
+  box-shadow: 0 0 0 1px var(--om-blue-border);
 }
 
 .om-composer-textarea {

@@ -75,6 +75,7 @@ export function createOllieStore(dependencies: StoreDependencies = {}) {
     get isScopeSaving() { return controls.isScopeSaving; },
     get scheduleNextMessage() { return messages.scheduleNextMessage; },
     get setMessageQueue() { return messages.setMessageQueue; },
+    get syncMessageQueue() { return messages.syncMessageQueue; },
     get syncProjectDraftSettings() { return drafts.syncProjectDraftSettings; },
     get threadUpdates() { return threads.threadUpdates; },
     get touchThread() { return history.touchThread; },

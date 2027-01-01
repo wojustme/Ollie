@@ -113,7 +113,11 @@ impl OllieEngine {
                 )?;
             }
         }
-        self.store.mutate_message_queue(thread_id, change)
+        self.store.mutate_message_queue(thread_id, change)?;
+        if !thread_id.starts_with("__draft__:") {
+            self.emit_thread_queue_state(thread_id);
+        }
+        Ok(())
     }
 
     pub fn queue_receipt(&self, thread_id: &str, id: &str) -> OllieResult<Option<String>> {
@@ -138,9 +142,24 @@ impl OllieEngine {
         if let Some(turn_id) = self.queue_receipt(thread_id, id)? {
             return self.store.get_turn(&turn_id);
         }
-        let entry = self.store.queued_message(thread_id, id)?;
-        self.send_inner(entry.input.clone(), Some(entry), origin)
-            .await
+        let entry = match self.store.queued_message(thread_id, id) {
+            Ok(entry) => entry,
+            Err(err) => {
+                if let Some(turn_id) = self.queue_receipt(thread_id, id)? {
+                    return self.store.get_turn(&turn_id);
+                }
+                return Err(err);
+            }
+        };
+        match self.send_inner(entry.input.clone(), Some(entry), origin).await {
+            Ok(turn) => Ok(turn),
+            Err(err) => {
+                if let Some(turn_id) = self.queue_receipt(thread_id, id)? {
+                    return self.store.get_turn(&turn_id);
+                }
+                Err(err)
+            }
+        }
     }
 
     pub async fn send_message(
@@ -773,6 +792,9 @@ impl OllieEngine {
             self.llm.controls.lock().insert(persisted_turn.turn_id.clone(), prepared.control());
         }
         self.announce_turn(&persisted_turn, updated_thread);
+        if queued.is_some() {
+            self.emit_thread_queue_state(&thread.thread_id);
+        }
 
         // Spawn asynchronous turn runner task.
         let engine = Arc::clone(self);
@@ -1354,6 +1376,13 @@ impl OllieEngine {
             None
         };
 
+        if turn.status != TurnStatus::Completed || updated_thread.is_none() {
+            // Pause any queued follow-ups on failure, cancellation, or save error (Desktop parity).
+            if let Ok(Some(q)) = self.store.pause_non_empty_thread_queue(&thread_id) {
+                self.emit_queue_updated(&q);
+            }
+        }
+
         if let Some(thread) = updated_thread {
             self.emit(EngineEvent::TurnFinished { turn });
             self.emit(EngineEvent::ThreadUpdated { thread });
@@ -1385,9 +1414,16 @@ impl OllieEngine {
             ));
         }
         let entry = self.store.begin_queued_steer(&turn, id)?;
-        self.steer_inner(thread_id, entry.input.prompt.clone(), Some(turn_id))
-            .await?;
-        self.store.finish_queued_steer(&entry, turn_id)
+        if let Err(err) = self
+            .steer_inner(thread_id, entry.input.prompt.clone(), Some(turn_id))
+            .await
+        {
+            self.emit_thread_queue_state(thread_id);
+            return Err(err);
+        }
+        self.store.finish_queued_steer(&entry, turn_id)?;
+        self.emit_thread_queue_state(thread_id);
+        Ok(())
     }
 
     async fn steer_inner(
@@ -1433,6 +1469,11 @@ impl OllieEngine {
             .await
             .map_err(|e| OllieError::Agent(e.to_string()))?;
         self.store.append_steering(&turn_id, trimmed)?;
+        self.emit(EngineEvent::TurnSteered {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.clone(),
+            note: trimmed.to_owned(),
+        });
         self.push_live_trajectory_step(
             &turn_id,
             ollie_core::TrajectoryStep::Context {
@@ -1664,6 +1705,9 @@ impl OllieEngine {
     }
 
     pub fn cancel_turn(&self, thread_id: &str) -> OllieResult<()> {
+        if let Ok(Some(q)) = self.store.pause_non_empty_thread_queue(thread_id) {
+            self.emit_queue_updated(&q);
+        }
         self.scheduler.cancel(thread_id);
         self.computer.cancel_thread(thread_id);
         let _ = self.agents.cancel_turn(thread_id);

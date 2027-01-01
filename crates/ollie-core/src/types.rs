@@ -1560,6 +1560,20 @@ pub enum EngineEvent {
     #[serde(rename_all = "camelCase")]
     TurnFinished { turn: TurnRecord },
     #[serde(rename_all = "camelCase")]
+    TurnSteered {
+        thread_id: String,
+        turn_id: String,
+        note: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    QueueUpdated {
+        thread_id: String,
+        paused: bool,
+        editing_by: Option<String>,
+        revision: i64,
+        entries: Vec<QueueEntry>,
+    },
+    #[serde(rename_all = "camelCase")]
     ApprovalRequested { approval: ApprovalRequest },
     #[serde(rename_all = "camelCase")]
     ApprovalResolved { approval: ApprovalRequest },

@@ -3,25 +3,24 @@ import {
   AlertTriangle,
   ArrowUp,
   BookOpen,
+  Check,
   ChevronDown,
   GitBranch,
   GitCompareArrows,
   Image as ImageIcon,
   ListEnd,
   Loader2,
-  Pause,
-  Play,
   Plus,
   Shield,
   ShieldAlert,
   ShieldCheck,
-  Trash2,
   X,
 } from "lucide-react";
 import type {
   AgentExecutionMode,
   AttachmentRef,
   ProjectRecord,
+  QueueEntry,
   ThreadRecord,
   TurnRecord,
 } from "../ipc/types.ts";
@@ -37,6 +36,7 @@ import {
   type MobileCatalogContext,
 } from "./MobileConfigSheet.tsx";
 import { MobilePermissionSheet } from "./MobilePermissionSheet.tsx";
+import { MobileQueuedMessages } from "./MobileQueuedMessages.tsx";
 import { BottomSheet } from "./BottomSheet.tsx";
 import { MODE_META } from "./utils.ts";
 
@@ -44,6 +44,7 @@ export interface MobileComposerProps {
   thread: ThreadRecord;
   project: ProjectRecord | null;
   turns: readonly TurnRecord[];
+  activeTurn: TurnRecord | null;
   queue: ThreadQueueState | null;
   isRunning: boolean;
   sshConnected: boolean;
@@ -51,6 +52,8 @@ export interface MobileComposerProps {
   allowElevation: boolean;
   canUploadImages: boolean;
   canManageThread: boolean;
+  steeringRequestId: string | null;
+  reorderingQueue: boolean;
   catalog: MobileCatalogContext;
   onSend: (prompt: string, attachments: AttachmentRef[]) => Promise<void>;
   onUploadImage: (file: File) => Promise<AttachmentRef>;
@@ -65,6 +68,14 @@ export interface MobileComposerProps {
   onPauseQueue: () => Promise<void>;
   onResumeQueue: () => Promise<void>;
   onRemoveQueued: (requestId: string) => Promise<void>;
+  onReorderQueue: (requestIds: string[]) => Promise<void>;
+  onSteerQueued: (requestId: string) => Promise<void>;
+  onReplaceQueued: (
+    requestId: string,
+    prompt: string,
+    attachments: AttachmentRef[]
+  ) => Promise<void>;
+  onApplyQueueSettings: (requestId: string) => Promise<void>;
   onOpenChangesTab: () => void;
   onCreateNewThread: () => void;
 }
@@ -80,6 +91,7 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
   thread,
   project,
   turns,
+  activeTurn,
   queue,
   isRunning,
   sshConnected,
@@ -87,6 +99,8 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
   allowElevation,
   canUploadImages,
   canManageThread,
+  steeringRequestId,
+  reorderingQueue,
   catalog,
   onSend,
   onUploadImage,
@@ -95,11 +109,17 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
   onPauseQueue,
   onResumeQueue,
   onRemoveQueued,
+  onReorderQueue,
+  onSteerQueued,
+  onReplaceQueued,
+  onApplyQueueSettings,
   onOpenChangesTab,
   onCreateNewThread,
 }) => {
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<AttachmentRef[]>([]);
+  const [editingRequestId, setEditingRequestId] = useState<string | null>(null);
+  const savedDraftRef = useRef<{ prompt: string; attachments: AttachmentRef[] } | null>(null);
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
@@ -111,7 +131,26 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
   useEffect(() => {
     setDraft("");
     setAttachments([]);
+    setEditingRequestId(null);
+    savedDraftRef.current = null;
   }, [thread.threadId]);
+
+  // Exit queue edit gracefully if the target entry was dispatched or removed remotely.
+  useEffect(() => {
+    if (!editingRequestId) return;
+    const stillPresent = queue?.entries.some((e) => e.requestId === editingRequestId) ?? false;
+    if (!stillPresent) {
+      setEditingRequestId(null);
+      if (savedDraftRef.current) {
+        setDraft(savedDraftRef.current.prompt);
+        setAttachments(savedDraftRef.current.attachments);
+        savedDraftRef.current = null;
+      } else {
+        setDraft("");
+        setAttachments([]);
+      }
+    }
+  }, [editingRequestId, queue?.entries]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -154,16 +193,19 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
   // Cross-agent handoff banner (matches Desktop Composer)
   const lastTurnAgentId = turns.length > 0 ? turns[turns.length - 1]!.agentId : null;
   const handoffNotice =
-    lastTurnAgentId && lastTurnAgentId !== thread.activeAgentId
+    !editingRequestId && lastTurnAgentId && lastTurnAgentId !== thread.activeAgentId
       ? {
           from: getAgentMeta(lastTurnAgentId, catalog.customAgents).name,
           to: agentMeta.name,
         }
       : null;
 
-  // Leading `/` slash menu
+  // Leading `/` slash menu (disabled during queue edit, matching Desktop)
   const slashFilter =
-    draft.startsWith("/") && !draft.includes("\n") && !draft.includes(" ")
+    !editingRequestId &&
+    draft.startsWith("/") &&
+    !draft.includes("\n") &&
+    !draft.includes(" ")
       ? draft.slice(1).toLowerCase()
       : null;
 
@@ -218,6 +260,10 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
 
   const ModeIcon = MODE_ICONS[thread.executionMode];
   const interactive = !thread.archived && (!project?.ssh || sshConnected);
+  const hasQueue = Boolean(queue && queue.entries.length > 0);
+  const queueing = isRunning || hasQueue;
+  const isEditingQueue = Boolean(editingRequestId);
+
   const canSubmit =
     canWrite &&
     interactive &&
@@ -225,15 +271,45 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
     !uploading &&
     (draft.trim().length > 0 || attachments.length > 0);
 
+  const beginQueuedEdit = (entry: QueueEntry) => {
+    savedDraftRef.current = { prompt: draft, attachments: attachments.slice() };
+    setEditingRequestId(entry.requestId);
+    setDraft(entry.input.prompt);
+    setAttachments((entry.input.attachments ?? []).slice());
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+  };
+
+  const finishQueuedEditUi = () => {
+    setEditingRequestId(null);
+    if (savedDraftRef.current) {
+      setDraft(savedDraftRef.current.prompt);
+      setAttachments(savedDraftRef.current.attachments);
+      savedDraftRef.current = null;
+    } else {
+      setDraft("");
+      setAttachments([]);
+    }
+  };
+
   const handleSubmit = async () => {
     if (!canSubmit) return;
     const text = draft.trim();
     const files = attachments.slice();
     setSending(true);
     try {
-      await onSend(text, files);
-      setDraft("");
-      setAttachments([]);
+      if (editingRequestId) {
+        await onReplaceQueued(editingRequestId, text, files);
+        finishQueuedEditUi();
+      } else {
+        await onSend(text, files);
+        setDraft("");
+        setAttachments([]);
+      }
     } finally {
       setSending(false);
     }
@@ -259,6 +335,18 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
     });
     textareaRef.current?.focus();
   };
+
+  const placeholder = thread.archived
+    ? "已归档会话（只读），恢复后可继续对话"
+    : !interactive
+      ? "SSH 项目离线，请在桌面重连后发送"
+      : isEditingQueue
+        ? "修改待发送的消息，或添加图片…"
+        : queue?.paused && hasQueue
+          ? "队列已暂停，点「发送」可继续添加消息…"
+          : queueing
+            ? "发送的消息将排队等候执行…"
+            : "给 Agent 发送指令，或输入 / 快捷指令…";
 
   return (
     <div className="om-composer-wrap">
@@ -292,42 +380,28 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
         </div>
       )}
 
-      {/* Queued Messages Bar */}
+      {/* Desktop-Parity Queued Messages Panel (All items, drag reorder, direct steer, edit, remove) */}
       {queue && queue.entries.length > 0 && (
-        <div className="om-queue-bar">
-          <div className="om-queue-head">
-            <span>
-              待发队列（{queue.entries.length}）{queue.paused ? " · 已暂停" : ""}
-            </span>
-            <button
-              type="button"
-              className="om-btn ghost sm"
-              style={{ minHeight: 24, padding: "0 6px" }}
-              disabled={!canWrite}
-              onClick={() => void (queue.paused ? onResumeQueue() : onPauseQueue())}
-            >
-              {queue.paused ? <Play size={12} /> : <Pause size={12} />}
-              <span>{queue.paused ? "继续" : "暂停"}</span>
-            </button>
-          </div>
-          {queue.entries.slice(0, 3).map((entry) => (
-            <div key={entry.requestId} className="om-queue-item">
-              <span className="om-queue-item-text">
-                {entry.input.prompt || "[图片附件]"}
-              </span>
-              <button
-                type="button"
-                className="om-icon-btn"
-                style={{ width: 26, height: 26 }}
-                aria-label="撤回排队消息"
-                disabled={!canWrite}
-                onClick={() => void onRemoveQueued(entry.requestId)}
-              >
-                <Trash2 size={13} />
-              </button>
-            </div>
-          ))}
-        </div>
+        <MobileQueuedMessages
+          thread={thread}
+          project={project}
+          queue={queue}
+          activeTurn={activeTurn}
+          catalog={catalog}
+          sshConnected={sshConnected}
+          canWrite={canWrite}
+          isRunning={isRunning}
+          editingRequestId={editingRequestId}
+          steeringRequestId={steeringRequestId}
+          reordering={reorderingQueue}
+          onPause={onPauseQueue}
+          onResume={onResumeQueue}
+          onApplySettings={onApplyQueueSettings}
+          onReorder={onReorderQueue}
+          onSteer={onSteerQueued}
+          onBeginEdit={beginQueuedEdit}
+          onRemove={onRemoveQueued}
+        />
       )}
 
       {/* Staged Image Attachments */}
@@ -359,8 +433,8 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
         </div>
       )}
 
-      {/* Native Auto-Sizing Textarea + Send/Queue Button */}
-      <div className="om-composer-box">
+      {/* Native Auto-Sizing Textarea + Send / Queue / Save Button */}
+      <div className={`om-composer-box${isEditingQueue ? " is-editing-queue" : ""}`}>
         <textarea
           ref={textareaRef}
           rows={1}
@@ -368,27 +442,49 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
           disabled={!interactive || !canWrite}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
-          placeholder={
-            thread.archived
-              ? "已归档会话（只读），恢复后可继续对话"
-              : !interactive
-                ? "SSH 项目离线，请在桌面重连后发送"
-                : isRunning
-                  ? "输入下一轮指令将自动加入待发队列（支持 / 指令）…"
-                  : "给 Agent 发送指令，或输入 / 快捷指令…"
-          }
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && isEditingQueue) {
+              e.preventDefault();
+              finishQueuedEditUi();
+              return;
+            }
+            if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && canSubmit) {
+              e.preventDefault();
+              void handleSubmit();
+            }
+          }}
+          placeholder={placeholder}
         />
+        {isEditingQueue && (
+          <button
+            type="button"
+            className="om-btn sm ghost"
+            style={{ minHeight: 34, padding: "0 8px", flexShrink: 0 }}
+            disabled={sending}
+            onClick={finishQueuedEditUi}
+          >
+            取消
+          </button>
+        )}
         <button
           type="button"
           className="om-send-btn"
-          aria-label={isRunning ? "加入下一轮待发队列" : "发送"}
-          title={isRunning ? "加入待发队列" : "发送"}
+          aria-label={isEditingQueue ? "保存修改" : queueing ? "加入待发队列" : "发送"}
+          title={
+            isEditingQueue
+              ? "保存修改"
+              : queueing
+                ? "加入当前对话的消息队列，按顺序发送"
+                : "发送"
+          }
           disabled={!canSubmit}
           onClick={() => void handleSubmit()}
         >
           {sending || uploading ? (
             <Loader2 size={16} className="om-spin" />
-          ) : isRunning ? (
+          ) : isEditingQueue ? (
+            <Check size={17} />
+          ) : queueing ? (
             <ListEnd size={16} />
           ) : (
             <ArrowUp size={17} />
@@ -410,43 +506,46 @@ export const MobileComposer: React.FC<MobileComposerProps> = ({
             <Plus size={14} />
           </button>
 
-          {/* Desktop ConversationConfig Parity Trigger */}
-          <button
-            type="button"
-            className={`om-pill-btn${configWarn ? " warn" : ""}`}
-            style={{ maxWidth: "calc(100% - 40px)" }}
-            disabled={!interactive || !canWrite || !canManageThread || isRunning}
-            onClick={() => setConfigOpen(true)}
-          >
-            <MobileAgentGlyph
-              agentId={thread.activeAgentId}
-              customAgents={catalog.customAgents}
-              size={11}
-            />
-            <span className="om-pill-btn-text">
-              {agentMeta.name} · {modelLabel}
-              {tierDetail ? ` · ${tierDetail}` : ""}
-            </span>
-            {configWarn ? (
-              <AlertTriangle size={11} />
-            ) : (
-              <ChevronDown size={12} style={{ flexShrink: 0 }} />
-            )}
-          </button>
+          {!isEditingQueue && (
+            <button
+              type="button"
+              className={`om-pill-btn${configWarn ? " warn" : ""}`}
+              style={{ maxWidth: "calc(100% - 40px)" }}
+              disabled={!interactive || !canWrite || !canManageThread || isRunning}
+              onClick={() => setConfigOpen(true)}
+            >
+              <MobileAgentGlyph
+                agentId={thread.activeAgentId}
+                customAgents={catalog.customAgents}
+                size={11}
+              />
+              <span className="om-pill-btn-text">
+                {agentMeta.name} · {modelLabel}
+                {tierDetail ? ` · ${tierDetail}` : ""}
+              </span>
+              {configWarn ? (
+                <AlertTriangle size={11} />
+              ) : (
+                <ChevronDown size={12} style={{ flexShrink: 0 }} />
+              )}
+            </button>
+          )}
         </div>
 
-        <div className="om-toolbar-right">
-          {/* Desktop 4-Mode Permission Pill */}
-          <button
-            type="button"
-            className={`om-pill-btn mode-${thread.executionMode}`}
-            disabled={!interactive || !canWrite || !canManageThread || isRunning}
-            onClick={() => setPermOpen(true)}
-          >
-            <ModeIcon size={12} />
-            <span>{MODE_META[thread.executionMode].shortLabel}</span>
-          </button>
-        </div>
+        {!isEditingQueue && (
+          <div className="om-toolbar-right">
+            {/* Desktop 4-Mode Permission Pill */}
+            <button
+              type="button"
+              className={`om-pill-btn mode-${thread.executionMode}`}
+              disabled={!interactive || !canWrite || !canManageThread || isRunning}
+              onClick={() => setPermOpen(true)}
+            >
+              <ModeIcon size={12} />
+              <span>{MODE_META[thread.executionMode].shortLabel}</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Hidden File Input for Camera / Photo Library */}

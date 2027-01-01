@@ -555,7 +555,7 @@ function badgeLabel(kind: TrajectoryBadgeKind, zh: boolean): string {
     case "model":
       return zh ? "模型" : "Model";
     case "assistant":
-      return zh ? "助手" : "Assistant";
+      return "Ollie";
     case "tool":
       return zh ? "工具" : "Tool";
     case "sub_tool":

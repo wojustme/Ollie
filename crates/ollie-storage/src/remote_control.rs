@@ -541,6 +541,7 @@ impl OllieStore {
     }
 
     /// Atomically validate `expected_revision`, remove a queued message, and bump queue revision.
+    /// Removing the last remaining message clears `paused` to match Desktop queue semantics.
     pub fn remove_queued_checked(
         &self,
         thread_id: &str,
@@ -561,6 +562,85 @@ impl OllieStore {
                 "queued message not found or already dispatched".into(),
             ));
         }
+        let remaining: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM pending_messages WHERE queue_key = ?1",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .map_err(storage_err)?;
+        let next_rev = current + 1;
+        tx.execute(
+            "INSERT INTO thread_queue_control (thread_id, paused, editing_by, revision, updated_at)
+             VALUES (?1, 0, NULL, ?2, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                paused = CASE WHEN ?4 THEN 0 ELSE thread_queue_control.paused END,
+                revision = excluded.revision,
+                updated_at = excluded.updated_at",
+            params![thread_id, next_rev, now_rfc3339(), remaining == 0],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        drop(conn);
+        self.get_thread_queue_state(thread_id)
+    }
+
+    /// Atomically validate `expected_revision`, reorder queued messages, and bump queue revision.
+    pub fn reorder_queued_checked(
+        &self,
+        thread_id: &str,
+        request_ids: &[String],
+        expected_revision: i64,
+    ) -> OllieResult<ThreadQueueState> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(storage_err)?;
+        let current = Self::ensure_queue_revision_tx(&tx, thread_id, Some(expected_revision))?;
+
+        let existing: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT request_id FROM pending_messages WHERE queue_key = ?1 ORDER BY position")
+                .map_err(storage_err)?;
+            let rows = stmt
+                .query_map([thread_id], |row| row.get::<_, String>(0))
+                .map_err(storage_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(storage_err)?
+        };
+        if existing.len() != request_ids.len() || request_ids.is_empty() {
+            return Err(OllieError::InvalidInput(
+                "queue order mismatch; refresh queue state before reordering".into(),
+            ));
+        }
+        let mut seen = HashSet::with_capacity(request_ids.len());
+        let existing_set: HashSet<&str> = existing.iter().map(String::as_str).collect();
+        for id in request_ids {
+            if !seen.insert(id.as_str()) || !existing_set.contains(id.as_str()) {
+                return Err(OllieError::InvalidInput(
+                    "queue order mismatch; unknown or duplicate request id".into(),
+                ));
+            }
+        }
+
+        let end: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(position), 0) FROM pending_messages WHERE queue_key = ?1",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .map_err(storage_err)?;
+        for (i, id) in request_ids.iter().enumerate() {
+            let updated = tx
+                .execute(
+                    "UPDATE pending_messages SET position = ?3 WHERE queue_key = ?1 AND request_id = ?2",
+                    params![thread_id, id, end + i as i64 + 1],
+                )
+                .map_err(storage_err)?;
+            if updated != 1 {
+                return Err(OllieError::InvalidInput(
+                    "queue entry disappeared while reordering".into(),
+                ));
+            }
+        }
+
         let next_rev = current + 1;
         tx.execute(
             "INSERT INTO thread_queue_control (thread_id, paused, editing_by, revision, updated_at)
@@ -574,6 +654,140 @@ impl OllieStore {
         tx.commit().map_err(storage_err)?;
         drop(conn);
         self.get_thread_queue_state(thread_id)
+    }
+
+    /// Atomically validate `expected_revision`, replace an existing queued entry payload,
+    /// and bump queue revision.
+    pub fn replace_queued_checked(
+        &self,
+        thread_id: &str,
+        entry: &QueueEntry,
+        expected_revision: i64,
+    ) -> OllieResult<ThreadQueueState> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(storage_err)?;
+        let current = Self::ensure_queue_revision_tx(&tx, thread_id, Some(expected_revision))?;
+        let existing_raw: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM pending_messages WHERE queue_key = ?1 AND request_id = ?2",
+                params![thread_id, entry.request_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_err)?;
+        let Some(existing_raw) = existing_raw else {
+            return Err(OllieError::NotFound(
+                "queued message not found or already dispatched".into(),
+            ));
+        };
+        let existing: QueueEntry = serde_json::from_str(&existing_raw)?;
+        if existing.uncertain || entry.uncertain {
+            return Err(OllieError::InvalidInput(
+                "uncertain queued message cannot be edited".into(),
+            ));
+        }
+        let json = serde_json::to_string(entry)?;
+        tx.execute(
+            "UPDATE pending_messages SET payload = ?3 WHERE queue_key = ?1 AND request_id = ?2",
+            params![thread_id, entry.request_id, json],
+        )
+        .map_err(storage_err)?;
+
+        let next_rev = current + 1;
+        tx.execute(
+            "INSERT INTO thread_queue_control (thread_id, paused, editing_by, revision, updated_at)
+             VALUES (?1, 0, NULL, ?2, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                revision = excluded.revision,
+                updated_at = excluded.updated_at",
+            params![thread_id, next_rev, now_rfc3339()],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        drop(conn);
+        self.get_thread_queue_state(thread_id)
+    }
+
+    /// Bump queue revision after an out-of-band queue mutation (such as `steer_queued`).
+    /// Clears `paused` automatically when no queued entries remain; optionally sets `paused`
+    /// when entries still remain.
+    pub fn bump_thread_queue_revision(
+        &self,
+        thread_id: &str,
+        pause_if_non_empty: bool,
+    ) -> OllieResult<ThreadQueueState> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(storage_err)?;
+        let current = Self::ensure_queue_revision_tx(&tx, thread_id, None)?;
+        let remaining: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM pending_messages WHERE queue_key = ?1",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .map_err(storage_err)?;
+        let next_rev = current + 1;
+        let is_empty = remaining == 0;
+        let initial_paused = i64::from(!is_empty && pause_if_non_empty);
+        tx.execute(
+            "INSERT INTO thread_queue_control (thread_id, paused, editing_by, revision, updated_at)
+             VALUES (?1, ?2, NULL, ?3, ?4)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                paused = CASE
+                    WHEN ?5 THEN 0
+                    WHEN ?6 THEN 1
+                    ELSE thread_queue_control.paused
+                END,
+                revision = excluded.revision,
+                updated_at = excluded.updated_at",
+            params![
+                thread_id,
+                initial_paused,
+                next_rev,
+                now_rfc3339(),
+                is_empty,
+                pause_if_non_empty,
+            ],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        drop(conn);
+        self.get_thread_queue_state(thread_id)
+    }
+
+    /// Pause a thread's queue only when it currently has at least one queued entry.
+    /// Returns `Ok(Some(state))` if paused, or `Ok(None)` if the queue is empty.
+    pub fn pause_non_empty_thread_queue(
+        &self,
+        thread_id: &str,
+    ) -> OllieResult<Option<ThreadQueueState>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(storage_err)?;
+        let remaining: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM pending_messages WHERE queue_key = ?1",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .map_err(storage_err)?;
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let current = Self::ensure_queue_revision_tx(&tx, thread_id, None)?;
+        let next_rev = current + 1;
+        tx.execute(
+            "INSERT INTO thread_queue_control (thread_id, paused, editing_by, revision, updated_at)
+             VALUES (?1, 1, NULL, ?2, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET
+                paused = 1,
+                revision = excluded.revision,
+                updated_at = excluded.updated_at",
+            params![thread_id, next_rev, now_rfc3339()],
+        )
+        .map_err(storage_err)?;
+        tx.commit().map_err(storage_err)?;
+        drop(conn);
+        self.get_thread_queue_state(thread_id).map(Some)
     }
 }
 
@@ -710,6 +924,113 @@ mod remote_control_tests {
             .remove_queued_checked(&thread.thread_id, "req-q1", 2)
             .unwrap();
         assert!(after_rm.entries.is_empty());
+        assert!(!after_rm.paused, "removing last queued item must clear paused");
         assert_eq!(after_rm.revision, 3);
+    }
+
+    #[test]
+    fn queue_reorder_replace_and_pause_non_empty_match_desktop_semantics() {
+        let store = OllieStore::open_in_memory().unwrap();
+        let thread = store
+            .create_thread(CreateThreadInput {
+                project_id: None,
+                title: Some("Queue Reorder Test".into()),
+                agent_id: Some("codex".into()),
+                model_id: Some("gpt-5".into()),
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: Some(AgentExecutionMode::Supervised),
+            })
+            .unwrap();
+
+        let make_entry = |id: &str, prompt: &str| QueueEntry {
+            request_id: id.into(),
+            input: SendMessageInput {
+                thread_id: thread.thread_id.clone(),
+                prompt: prompt.into(),
+                attachments: Vec::new(),
+                agent_id: Some("codex".into()),
+                model_id: Some(Some("gpt-5".into())),
+                reasoning_effort: None,
+                inference_speed: None,
+                execution_mode: Some(AgentExecutionMode::Supervised),
+                allow_project_read: false,
+                project_read_version: None,
+                tool_grants: Vec::new(),
+                ollie_skill: None,
+                auto_review: false,
+                edit_from_seq: None,
+            },
+            history_epoch: thread.history_epoch,
+            project_id: None,
+            worktree_path: None,
+            worktree_branch: None,
+            repo_root_path: None,
+            worktree_policy: None,
+            default_branch: None,
+            ssh_identity: None,
+            uncertain: false,
+        };
+
+        // Empty queue pause is a no-op
+        assert!(store
+            .pause_non_empty_thread_queue(&thread.thread_id)
+            .unwrap()
+            .is_none());
+
+        store
+            .enqueue_checked(&thread.thread_id, &make_entry("q1", "first"), Some(0))
+            .unwrap();
+        store
+            .enqueue_checked(&thread.thread_id, &make_entry("q2", "second"), Some(1))
+            .unwrap();
+        let st = store
+            .enqueue_checked(&thread.thread_id, &make_entry("q3", "third"), Some(2))
+            .unwrap();
+        assert_eq!(st.revision, 3);
+
+        // Stale revision or mismatched IDs rejected
+        assert!(store
+            .reorder_queued_checked(
+                &thread.thread_id,
+                &["q3".into(), "q1".into(), "q2".into()],
+                2
+            )
+            .is_err());
+        assert!(store
+            .reorder_queued_checked(&thread.thread_id, &["q3".into(), "q1".into()], 3)
+            .is_err());
+
+        let reordered = store
+            .reorder_queued_checked(
+                &thread.thread_id,
+                &["q3".into(), "q1".into(), "q2".into()],
+                3,
+            )
+            .unwrap();
+        assert_eq!(reordered.revision, 4);
+        assert_eq!(
+            reordered
+                .entries
+                .iter()
+                .map(|e| e.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q3", "q1", "q2"]
+        );
+
+        // Replace entry text
+        let replaced = store
+            .replace_queued_checked(&thread.thread_id, &make_entry("q1", "first edited"), 4)
+            .unwrap();
+        assert_eq!(replaced.revision, 5);
+        assert_eq!(replaced.entries[1].input.prompt, "first edited");
+
+        // Pause non-empty queue sets paused=true and bumps revision
+        let paused = store
+            .pause_non_empty_thread_queue(&thread.thread_id)
+            .unwrap()
+            .expect("non-empty queue should pause");
+        assert!(paused.paused);
+        assert_eq!(paused.revision, 6);
     }
 }

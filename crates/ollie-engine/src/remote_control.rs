@@ -130,6 +130,12 @@ impl EventHubState {
                     self.live_cursor = seq;
                 }
             }
+            EngineEvent::TurnSteered { turn_id, note, .. } => {
+                if let Some(live) = self.live_turns.get_mut(turn_id) {
+                    live.steering_notes.push(note.clone());
+                    self.live_cursor = seq;
+                }
+            }
             EngineEvent::TurnSaveFailed { failure } => {
                 if self.live_turns.remove(&failure.turn.turn_id).is_some() {
                     self.live_cursor = seq;
@@ -222,7 +228,11 @@ impl EngineEventHub {
         for turn in &mut turns {
             if matches!(turn.status, TurnStatus::Running | TurnStatus::Pending) {
                 if let Some(live) = state.live_turns.get(&turn.turn_id) {
+                    let stored_steering = std::mem::take(&mut turn.steering_notes);
                     *turn = live.clone();
+                    if stored_steering.len() > turn.steering_notes.len() {
+                        turn.steering_notes = stored_steering;
+                    }
                     overlaid = true;
                 }
             }
@@ -460,6 +470,7 @@ impl OllieEngine {
     }
 
     /// Cancel an active turn only if the currently running turn on `thread_id` matches `expected_turn_id`.
+    /// Also pauses any queued follow-ups for this thread (Desktop parity).
     pub fn cancel_turn_exact(&self, thread_id: &str, expected_turn_id: &str) -> OllieResult<()> {
         let active = self.running_turns.lock().get(thread_id).cloned();
         match active {
@@ -482,7 +493,10 @@ impl OllieEngine {
     ) -> OllieResult<()> {
         let active = self.running_turns.lock().get(thread_id).cloned();
         match active {
-            Some(ref current) if current == expected_turn_id => self.steer_turn(thread_id, note).await,
+            Some(ref current) if current == expected_turn_id => {
+                self.steer_active_turn(thread_id, expected_turn_id, note)
+                    .await
+            }
             Some(current) => Err(OllieError::InvalidInput(format!(
                 "stale turn steer: expected {expected_turn_id}, active {current}"
             ))),
@@ -526,9 +540,44 @@ impl OllieEngine {
             .stage_attachment_bytes(&self.paths.blobs_dir(), &safe_name, bytes)
     }
 
+    pub(crate) fn emit_queue_updated(&self, state: &ThreadQueueState) {
+        self.emit(EngineEvent::QueueUpdated {
+            thread_id: state.thread_id.clone(),
+            paused: state.paused,
+            editing_by: state.editing_by.clone(),
+            revision: state.revision,
+            entries: state.entries.clone(),
+        });
+    }
+
+    pub(crate) fn emit_thread_queue_state(&self, thread_id: &str) {
+        if let Ok(state) = self.store.get_thread_queue_state(thread_id) {
+            self.emit_queue_updated(&state);
+        }
+    }
+
     /// Authoritative queue state for a thread.
     pub fn thread_queue_state(&self, thread_id: &str) -> OllieResult<ThreadQueueState> {
         self.store.get_thread_queue_state(thread_id)
+    }
+
+    /// Desktop-side pause/resume synchronization into SQLite + live multi-device broadcast.
+    pub fn set_message_queue_paused(
+        self: &Arc<Self>,
+        thread_id: &str,
+        paused: bool,
+    ) -> OllieResult<()> {
+        if thread_id.starts_with("__draft__:") {
+            return Ok(());
+        }
+        let state = self
+            .store
+            .set_thread_queue_paused(thread_id, paused, None)?;
+        self.emit_queue_updated(&state);
+        if !paused {
+            self.spawn_next_queued_if_ready(thread_id);
+        }
+        Ok(())
     }
 
     pub fn pause_thread_queue(
@@ -536,8 +585,11 @@ impl OllieEngine {
         thread_id: &str,
         expected_revision: Option<i64>,
     ) -> OllieResult<ThreadQueueState> {
-        self.store
-            .set_thread_queue_paused(thread_id, true, expected_revision)
+        let state = self
+            .store
+            .set_thread_queue_paused(thread_id, true, expected_revision)?;
+        self.emit_queue_updated(&state);
+        Ok(state)
     }
 
     pub fn resume_thread_queue(
@@ -548,18 +600,234 @@ impl OllieEngine {
         let state = self
             .store
             .set_thread_queue_paused(thread_id, false, expected_revision)?;
+        self.emit_queue_updated(&state);
         self.spawn_next_queued_if_ready(thread_id);
         Ok(state)
     }
 
     pub fn remove_queued_message_checked(
+        self: &Arc<Self>,
+        thread_id: &str,
+        target_request_id: &str,
+        expected_revision: i64,
+    ) -> OllieResult<ThreadQueueState> {
+        let was_head = self
+            .store
+            .get_thread_queue_state(thread_id)
+            .ok()
+            .and_then(|q| q.entries.first().map(|e| e.request_id.clone()))
+            .as_deref()
+            == Some(target_request_id);
+        let state =
+            self.store
+                .remove_queued_checked(thread_id, target_request_id, expected_revision)?;
+        self.emit_queue_updated(&state);
+        if was_head && !state.paused && !state.entries.is_empty() {
+            self.spawn_next_queued_if_ready(thread_id);
+        }
+        Ok(state)
+    }
+
+    /// Reorder queued messages on a thread after validating `expected_revision`.
+    pub fn reorder_queued_messages_checked(
+        &self,
+        thread_id: &str,
+        request_ids: Vec<String>,
+        expected_revision: i64,
+    ) -> OllieResult<ThreadQueueState> {
+        let state =
+            self.store
+                .reorder_queued_checked(thread_id, &request_ids, expected_revision)?;
+        self.emit_queue_updated(&state);
+        Ok(state)
+    }
+
+    /// Directly steer the currently running turn using a specific queued message (Desktop parity).
+    /// Returns `(steered_note, fresh_queue_state)` on success. On failure after marking the
+    /// entry uncertain, pauses any remaining queue and bumps revision so all clients sync it.
+    pub async fn steer_queued_message_checked(
+        &self,
+        thread_id: &str,
+        target_request_id: &str,
+        expected_turn_id: &str,
+        expected_revision: i64,
+    ) -> OllieResult<(String, ThreadQueueState)> {
+        let current = self.store.get_thread_queue_state(thread_id)?;
+        if current.revision != expected_revision {
+            return Err(OllieError::InvalidInput(format!(
+                "queue revision conflict: expected {expected_revision}, actual {}",
+                current.revision
+            )));
+        }
+        let Some(target) = current
+            .entries
+            .iter()
+            .find(|e| e.request_id == target_request_id)
+        else {
+            return Err(OllieError::NotFound(
+                "queued message not found or already dispatched".into(),
+            ));
+        };
+        let note = target.input.prompt.trim().to_owned();
+        if note.is_empty() || !target.input.attachments.is_empty() {
+            return Err(OllieError::InvalidInput(
+                "only text-only queued messages can steer the active turn".into(),
+            ));
+        }
+
+        match self
+            .steer_queued(thread_id, target_request_id, expected_turn_id)
+            .await
+        {
+            Ok(()) => {
+                let state = self.store.get_thread_queue_state(thread_id)?;
+                Ok((note, state))
+            }
+            Err(err) => {
+                let updated = self.store.get_thread_queue_state(thread_id).ok();
+                let became_uncertain = updated
+                    .as_ref()
+                    .and_then(|q| q.entries.iter().find(|e| e.request_id == target_request_id))
+                    .is_some_and(|e| e.uncertain);
+                let turn_ended = self
+                    .running_turns
+                    .lock()
+                    .get(thread_id)
+                    .map(String::as_str)
+                    != Some(expected_turn_id);
+                if became_uncertain || turn_ended {
+                    if let Ok(paused_state) = self.store.bump_thread_queue_revision(thread_id, true)
+                    {
+                        self.emit_queue_updated(&paused_state);
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Edit the prompt and/or attachments of an existing non-uncertain queued message.
+    pub fn replace_queued_message_checked(
+        &self,
+        thread_id: &str,
+        target_request_id: &str,
+        prompt: String,
+        attachments: Vec<AttachmentRef>,
+        expected_revision: i64,
+    ) -> OllieResult<ThreadQueueState> {
+        if prompt.trim().is_empty() && attachments.is_empty() {
+            return Err(OllieError::InvalidInput(
+                "queued message prompt cannot be empty".into(),
+            ));
+        }
+        let current = self.store.get_thread_queue_state(thread_id)?;
+        if current.revision != expected_revision {
+            return Err(OllieError::InvalidInput(format!(
+                "queue revision conflict: expected {expected_revision}, actual {}",
+                current.revision
+            )));
+        }
+        let mut entry = current
+            .entries
+            .into_iter()
+            .find(|e| e.request_id == target_request_id)
+            .ok_or_else(|| {
+                OllieError::NotFound("queued message not found or already dispatched".into())
+            })?;
+        if entry.uncertain {
+            return Err(OllieError::InvalidInput(
+                "uncertain queued message cannot be edited".into(),
+            ));
+        }
+        entry.input.prompt = prompt;
+        entry.input.attachments = attachments;
+        let state = self
+            .store
+            .replace_queued_checked(thread_id, &entry, expected_revision)?;
+        self.emit_queue_updated(&state);
+        Ok(state)
+    }
+
+    /// Update the head queued message to match the current thread & project settings/context
+    /// while preserving the stricter execution mode (Desktop `applyCurrentQueueSettings` parity).
+    pub fn apply_current_queue_settings_checked(
         &self,
         thread_id: &str,
         target_request_id: &str,
         expected_revision: i64,
     ) -> OllieResult<ThreadQueueState> {
-        self.store
-            .remove_queued_checked(thread_id, target_request_id, expected_revision)
+        if self.running_turns.lock().contains_key(thread_id) {
+            return Err(OllieError::InvalidInput(
+                "cannot update head queue settings while a turn is running".into(),
+            ));
+        }
+        let current = self.store.get_thread_queue_state(thread_id)?;
+        if current.revision != expected_revision {
+            return Err(OllieError::InvalidInput(format!(
+                "queue revision conflict: expected {expected_revision}, actual {}",
+                current.revision
+            )));
+        }
+        if !current.paused {
+            return Err(OllieError::InvalidInput(
+                "pause the queue before updating the first message's settings".into(),
+            ));
+        }
+        let mut head = current
+            .entries
+            .into_iter()
+            .next()
+            .filter(|e| e.request_id == target_request_id)
+            .ok_or_else(|| {
+                OllieError::NotFound("first queued message not found or changed".into())
+            })?;
+        if head.uncertain {
+            return Err(OllieError::InvalidInput(
+                "uncertain queued message cannot be updated".into(),
+            ));
+        }
+        let thread = self.store.get_thread(thread_id)?;
+        let project = match thread.project_id.as_deref() {
+            Some(pid) => Some(self.store.get_project(pid)?),
+            None => None,
+        };
+        let saved_mode = head.input.execution_mode.unwrap_or(thread.execution_mode);
+        let clamped_mode = saved_mode
+            .clamp_to_ceiling(Some(thread.execution_mode))
+            .clamp_to_ceiling(project.as_ref().and_then(|p| p.max_execution_mode));
+        let same_agent = head.input.agent_id.as_deref() == Some(thread.active_agent_id.as_str());
+        head.history_epoch = thread.history_epoch;
+        head.project_id = thread.project_id.clone();
+        head.worktree_path = thread.worktree_path.clone();
+        head.worktree_branch = thread.worktree_branch.clone();
+        head.repo_root_path = project.as_ref().map(|p| p.repo_root_path.clone());
+        head.worktree_policy = project.as_ref().map(|p| p.worktree_policy);
+        head.default_branch = project.as_ref().and_then(|p| p.default_branch.clone());
+        head.ssh_identity = project
+            .as_ref()
+            .and_then(|p| p.ssh.as_ref())
+            .map(|s| s.identity.clone());
+        head.input.agent_id = Some(thread.active_agent_id.clone());
+        head.input.model_id = Some(thread.active_model_id.clone());
+        head.input.reasoning_effort = Some(thread.reasoning_effort.clone());
+        head.input.inference_speed = Some(thread.inference_speed.clone());
+        head.input.execution_mode = Some(clamped_mode);
+        head.input.auto_review = same_agent && head.input.auto_review;
+        head.input.allow_project_read = false;
+        head.input.project_read_version = None;
+        head.input.tool_grants.clear();
+        head.input.ollie_skill = None;
+        self.apply_remote_builtin_project_grant(
+            &mut head.input,
+            &thread,
+            project.as_ref(),
+            clamped_mode,
+        )?;
+        let state = self
+            .store
+            .replace_queued_checked(thread_id, &head, expected_revision)?;
+        self.emit_queue_updated(&state);
+        Ok(state)
     }
 
     /// Submit a message from a remote mobile device:
@@ -669,6 +937,7 @@ impl OllieEngine {
         let queue_state = self
             .store
             .enqueue_checked(&thread_id, &entry, expected_queue_revision)?;
+        self.emit_queue_updated(&queue_state);
 
         // Keep desktop streaming flush cadence responsive (30–60 FPS instead of 250ms background
         // throttle) when a user is actively conversing from their phone.
@@ -676,14 +945,17 @@ impl OllieEngine {
 
         let is_busy = self.running_turns.lock().contains_key(&thread_id)
             || self.pending_turn_saves.lock().contains_key(&thread_id)
+            || self.dispatching_queue_threads.lock().contains(&thread_id)
             || queue_state.paused
-            || queue_state.editing_by.is_some();
+            || queue_state.editing_by.is_some()
+            || queue_state.entries.len() > 1;
 
         let stage = if is_busy {
             MessageDeliveryStage::Queued
-        } else {
-            self.spawn_remote_queued_head(&thread_id, device_id.to_owned());
+        } else if self.spawn_remote_queued_head(&thread_id, device_id.to_owned()) {
             MessageDeliveryStage::Persisted
+        } else {
+            MessageDeliveryStage::Queued
         };
 
         Ok(MessageSendReceipt {
@@ -732,6 +1004,7 @@ impl OllieEngine {
         if self.is_quitting()
             || self.running_turns.lock().contains_key(thread_id)
             || self.pending_turn_saves.lock().contains_key(thread_id)
+            || self.dispatching_queue_threads.lock().contains(thread_id)
         {
             return;
         }
@@ -748,10 +1021,33 @@ impl OllieEngine {
         }
     }
 
-    fn spawn_remote_queued_head(self: &Arc<Self>, thread_id: &str, device_id: String) {
+    fn spawn_remote_queued_head(self: &Arc<Self>, thread_id: &str, device_id: String) -> bool {
+        if !self
+            .dispatching_queue_threads
+            .lock()
+            .insert(thread_id.to_owned())
+        {
+            return false;
+        }
+        struct DispatchGuard {
+            engine: Arc<OllieEngine>,
+            thread_id: String,
+        }
+        impl Drop for DispatchGuard {
+            fn drop(&mut self) {
+                self.engine
+                    .dispatching_queue_threads
+                    .lock()
+                    .remove(&self.thread_id);
+            }
+        }
         let engine = Arc::clone(self);
         let thread_id = thread_id.to_owned();
         tokio::spawn(async move {
+            let guard = DispatchGuard {
+                engine: Arc::clone(&engine),
+                thread_id: thread_id.clone(),
+            };
             let Ok(state) = engine.store.get_thread_queue_state(&thread_id) else {
                 return;
             };
@@ -769,6 +1065,7 @@ impl OllieEngine {
                     RequestOrigin::Remote { device_id },
                 )
                 .await;
+            drop(guard);
             match res {
                 Ok(turn) => {
                     let result_json = serde_json::json!({
@@ -785,9 +1082,11 @@ impl OllieEngine {
                     engine.spawn_next_queued_if_ready(&thread_id);
                 }
                 Err(err) => {
-                    let _ = engine
-                        .store
-                        .set_thread_queue_paused(&thread_id, true, None);
+                    if let Ok(paused_state) =
+                        engine.store.set_thread_queue_paused(&thread_id, true, None)
+                    {
+                        engine.emit_queue_updated(&paused_state);
+                    }
                     let _ = engine.store.complete_remote_request(
                         &req_id,
                         "failed",
@@ -797,6 +1096,7 @@ impl OllieEngine {
                 }
             }
         });
+        true
     }
 }
 

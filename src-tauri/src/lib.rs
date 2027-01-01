@@ -304,6 +304,7 @@ pub fn run() {
             commands::threads::list_snapshot_seqs,
             commands::threads::list_pending_messages,
             commands::threads::mutate_message_queue,
+            commands::threads::set_message_queue_paused,
             commands::threads::queue_receipt,
             commands::threads::send_message,
             commands::threads::review_turn,

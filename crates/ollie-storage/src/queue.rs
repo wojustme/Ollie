@@ -116,6 +116,49 @@ fn acknowledge(tx: &Transaction<'_>, entry: &QueueEntry, turn_id: &str) -> Ollie
         params![entry.request_id, thread, turn_id],
     )
     .map_err(storage_err)?;
+    bump_queue_control_tx(tx, thread, true)?;
+    Ok(())
+}
+
+fn bump_queue_control_tx(
+    tx: &Transaction<'_>,
+    thread_id: &str,
+    clear_paused_if_empty: bool,
+) -> OllieResult<()> {
+    if thread_id.starts_with("__draft__:") {
+        return Ok(());
+    }
+    let current: i64 = tx
+        .query_row(
+            "SELECT revision FROM thread_queue_control WHERE thread_id = ?1",
+            [thread_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(storage_err)?
+        .unwrap_or(0);
+    let is_empty = if clear_paused_if_empty {
+        let remaining: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM pending_messages WHERE queue_key = ?1",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .map_err(storage_err)?;
+        remaining == 0
+    } else {
+        false
+    };
+    tx.execute(
+        "INSERT INTO thread_queue_control (thread_id, paused, editing_by, revision, updated_at)
+         VALUES (?1, 0, NULL, ?2, ?3)
+         ON CONFLICT(thread_id) DO UPDATE SET
+            paused = CASE WHEN ?4 THEN 0 ELSE thread_queue_control.paused END,
+            revision = excluded.revision,
+            updated_at = excluded.updated_at",
+        params![thread_id, current + 1, now_rfc3339(), is_empty],
+    )
+    .map_err(storage_err)?;
     Ok(())
 }
 
@@ -133,6 +176,7 @@ impl OllieStore {
     pub fn mutate_message_queue(&self, thread_id: &str, change: QueueMutation) -> OllieResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(storage_err)?;
+        let is_remove = matches!(change, QueueMutation::Remove { .. });
         match change {
             QueueMutation::Add { entry, front } => {
                 let json = payload(thread_id, &entry)?;
@@ -181,6 +225,7 @@ impl OllieStore {
                 }
             }
         }
+        bump_queue_control_tx(&tx, thread_id, is_remove)?;
         tx.commit().map_err(storage_err)
     }
 
@@ -261,6 +306,7 @@ impl OllieStore {
             params![thread, id, serde_json::to_string(&entry)?],
         )
         .map_err(storage_err)?;
+        bump_queue_control_tx(&tx, thread, false)?;
         tx.commit().map_err(storage_err)?;
         Ok(entry)
     }

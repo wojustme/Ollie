@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  appendSteeringNoteToTurns,
   applyCoalescedDeltasToTurns,
   applyControlEvent,
   applyStreamEventsToTurns,
@@ -9,6 +10,7 @@ import {
   buildMobileDraftThread,
   canLowerModeTo,
   canSelectModeOnMobile,
+  canSteerQueuedEntry,
   canWriteToDesktop,
   computePullRefreshOffset,
   createStreamingDeltaBuffer,
@@ -22,8 +24,12 @@ import {
   mergeOlderTurnsPage,
   mergeReceiptStage,
   mobileDraftKey,
+  mobileQueueContextChanged,
+  mobileQueueNeedsReview,
+  mobileQueueSettings,
   PULL_REFRESH_MAX_PX,
   PULL_REFRESH_THRESHOLD_PX,
+  reorderQueueEntries,
   resolveEffectiveKeepWorkspaces,
 } from "./model.ts";
 
@@ -710,4 +716,251 @@ test("pull-to-refresh offset applies responsive damping and caps at max pull dis
   assert.ok(armed >= PULL_REFRESH_THRESHOLD_PX && armed < PULL_REFRESH_MAX_PX);
 
   assert.equal(computePullRefreshOffset(1000), PULL_REFRESH_MAX_PX);
+});
+
+test("reorderQueueEntries moves dragged entry to target position and rejects no-ops", () => {
+  const entries = [
+    { requestId: "r1", input: { prompt: "first" } },
+    { requestId: "r2", input: { prompt: "second" } },
+    { requestId: "r3", input: { prompt: "third" } },
+  ];
+
+  // Move last to first
+  const up = reorderQueueEntries(entries, "r3", "r1");
+  assert.deepEqual(
+    up.map((e) => e.requestId),
+    ["r3", "r1", "r2"]
+  );
+
+  // Move first to last
+  const down = reorderQueueEntries(entries, "r1", "r3");
+  assert.deepEqual(
+    down.map((e) => e.requestId),
+    ["r2", "r3", "r1"]
+  );
+
+  // Same item or unknown ID is a no-op
+  assert.equal(reorderQueueEntries(entries, "r2", "r2"), null);
+  assert.equal(reorderQueueEntries(entries, "missing", "r1"), null);
+});
+
+test("canSteerQueuedEntry mirrors Desktop steering eligibility rules for CLI and built-in Ollie", () => {
+  const thread = {
+    threadId: "th-1",
+    projectId: null,
+    activeAgentId: "codex",
+    activeModelId: "gpt-5",
+    executionMode: "supervised",
+    worktreePath: null,
+    worktreeBranch: null,
+    historyEpoch: 2,
+  };
+  const activeTurn = makeTurn({
+    turnId: "turn-1",
+    threadId: "th-1",
+    agentId: "codex",
+    modelId: "gpt-5",
+    executionMode: "supervised",
+    status: "running",
+  });
+  const baseEntry = {
+    requestId: "req-1",
+    uncertain: false,
+    historyEpoch: 2,
+    projectId: null,
+    worktreePath: null,
+    worktreeBranch: null,
+    repoRootPath: null,
+    worktreePolicy: null,
+    defaultBranch: null,
+    sshIdentity: null,
+    input: {
+      threadId: "th-1",
+      prompt: "Focus on unit tests",
+      attachments: [],
+      agentId: "codex",
+      modelId: "gpt-5",
+      executionMode: "supervised",
+    },
+  };
+
+  const ok = canSteerQueuedEntry({
+    entry: baseEntry,
+    activeTurn,
+    thread,
+    project: null,
+    customAgents: [],
+    sshConnected: true,
+    canWrite: true,
+    steeringRequestId: null,
+    editingRequestId: null,
+  });
+  assert.deepEqual(ok, { supported: true, enabled: true, reason: "ok" });
+
+  // Built-in Ollie hides per-item steer (uses OllieTurnControls instead, matching Desktop)
+  const ollie = canSteerQueuedEntry({
+    entry: { ...baseEntry, input: { ...baseEntry.input, agentId: "ollie" } },
+    activeTurn: { ...activeTurn, agentId: "ollie" },
+    thread: { ...thread, activeAgentId: "ollie" },
+    project: null,
+    customAgents: [],
+    sshConnected: true,
+    canWrite: true,
+    steeringRequestId: null,
+    editingRequestId: null,
+  });
+  assert.deepEqual(ollie, { supported: false, enabled: false, reason: "builtin" });
+
+  // Attachments block steering with explicit reason
+  const withAtt = canSteerQueuedEntry({
+    entry: {
+      ...baseEntry,
+      input: { ...baseEntry.input, attachments: [{ attachmentId: "a1", name: "shot.png" }] },
+    },
+    activeTurn,
+    thread,
+    project: null,
+    customAgents: [],
+    sshConnected: true,
+    canWrite: true,
+    steeringRequestId: null,
+    editingRequestId: null,
+  });
+  assert.deepEqual(withAtt, { supported: true, enabled: false, reason: "attachments" });
+
+  // Lower-permission queued message cannot steer a higher-permission running turn
+  const lowerMode = canSteerQueuedEntry({
+    entry: { ...baseEntry, input: { ...baseEntry.input, executionMode: "plan" } },
+    activeTurn: { ...activeTurn, executionMode: "auto" },
+    thread: { ...thread, executionMode: "auto" },
+    project: null,
+    customAgents: [],
+    sshConnected: true,
+    canWrite: true,
+    steeringRequestId: null,
+    editingRequestId: null,
+  });
+  assert.equal(lowerMode.enabled, false);
+
+  // Uncertain entry or review turn cannot be steered
+  assert.equal(
+    canSteerQueuedEntry({
+      entry: { ...baseEntry, uncertain: true },
+      activeTurn,
+      thread,
+      project: null,
+      customAgents: [],
+      sshConnected: true,
+      canWrite: true,
+      steeringRequestId: null,
+      editingRequestId: null,
+    }).enabled,
+    false
+  );
+  assert.equal(
+    canSteerQueuedEntry({
+      entry: baseEntry,
+      activeTurn: { ...activeTurn, reviewOfSeq: 1 },
+      thread,
+      project: null,
+      customAgents: [],
+      sshConnected: true,
+      canWrite: true,
+      steeringRequestId: null,
+      editingRequestId: null,
+    }).enabled,
+    false
+  );
+
+  // SSH claude does not support steering; SSH codex does when connected
+  const sshProject = {
+    projectId: "p-ssh",
+    repoRootPath: "/srv/app",
+    worktreePolicy: "shared",
+    defaultBranch: "main",
+    ssh: { identity: "dev@host:22" },
+  };
+  const sshEntry = {
+    ...baseEntry,
+    projectId: "p-ssh",
+    repoRootPath: "/srv/app",
+    worktreePolicy: "shared",
+    defaultBranch: "main",
+    sshIdentity: "dev@host:22",
+  };
+  assert.equal(
+    canSteerQueuedEntry({
+      entry: { ...sshEntry, input: { ...sshEntry.input, agentId: "claude" } },
+      activeTurn: { ...activeTurn, agentId: "claude" },
+      thread: { ...thread, projectId: "p-ssh", activeAgentId: "claude" },
+      project: sshProject,
+      customAgents: [],
+      sshConnected: true,
+      canWrite: true,
+      steeringRequestId: null,
+      editingRequestId: null,
+    }).enabled,
+    false
+  );
+  assert.equal(
+    canSteerQueuedEntry({
+      entry: sshEntry,
+      activeTurn,
+      thread: { ...thread, projectId: "p-ssh" },
+      project: sshProject,
+      customAgents: [],
+      sshConnected: true,
+      canWrite: true,
+      steeringRequestId: null,
+      editingRequestId: null,
+    }).enabled,
+    true
+  );
+
+  // Context & settings conflict helpers
+  assert.equal(mobileQueueContextChanged(baseEntry, thread, null), false);
+  assert.equal(mobileQueueContextChanged(baseEntry, { ...thread, historyEpoch: 3 }, null), true);
+  const current = mobileQueueSettings(thread, null);
+  assert.equal(
+    mobileQueueNeedsReview({ agentId: "codex", modelId: "gpt-5", executionMode: "plan" }, current),
+    false
+  );
+  assert.equal(
+    mobileQueueNeedsReview({ agentId: "codex", modelId: "gpt-5", executionMode: "auto" }, current),
+    true
+  );
+});
+
+test("appendSteeringNoteToTurns appends trimmed note to active turn and skips finished turns", () => {
+  const running = makeTurn({ turnId: "t-run", status: "running", steeringNotes: [] });
+  const done = makeTurn({ turnId: "t-done", status: "completed", steeringNotes: [] });
+  const initial = { "th-1": [done, running] };
+
+  const afterRunning = appendSteeringNoteToTurns(initial, "th-1", "t-run", "  skip e2e  ", 0);
+  assert.deepEqual(afterRunning["th-1"][1].steeringNotes, ["skip e2e"]);
+
+  // Duplicate post-RPC append skipped when expectedPriorCount no longer matches
+  const deduped = appendSteeringNoteToTurns(afterRunning, "th-1", "t-run", "skip e2e", 0);
+  assert.equal(deduped, afterRunning);
+
+  // Streaming turn_steered EngineEvent from Desktop updates Mobile live turn
+  const fromStream = applyStreamEventToTurns(afterRunning, {
+    serverEpoch: "epoch-1",
+    cursor: 22,
+    authVersion: 1,
+    payload: {
+      type: "engine_event",
+      thread_id: "th-1",
+      event: {
+        type: "turn_steered",
+        threadId: "th-1",
+        turnId: "t-run",
+        note: "steered from desktop",
+      },
+    },
+  });
+  assert.deepEqual(fromStream["th-1"][1].steeringNotes, ["skip e2e", "steered from desktop"]);
+
+  const afterDone = appendSteeringNoteToTurns(fromStream, "th-1", "t-done", "late note");
+  assert.equal(afterDone, fromStream);
 });

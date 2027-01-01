@@ -564,7 +564,7 @@ export function buildTrajectoryViewModel(
           timestamp: step.startedAt,
           completedAt: step.completedAt ?? null,
           durationMs: parseDurationMs(step.startedAt, step.completedAt),
-          searchHaystack: `assistant 助手 ${step.phase} ${step.text}`.toLowerCase(),
+          searchHaystack: `ollie assistant 助手 ${step.phase} ${step.text}`.toLowerCase(),
         });
       } else if (step.kind === "tool") {
         const call = callById.get(step.callId);
@@ -827,7 +827,7 @@ export function exportTrajectoryMarkdown(
         context: "上下文",
         user: "用户",
         model: "模型",
-        assistant: "助手",
+        assistant: "Ollie",
         tool: "工具",
         sub_tool: "子工具",
       }
@@ -836,7 +836,7 @@ export function exportTrajectoryMarkdown(
         context: "Context",
         user: "User",
         model: "Model",
-        assistant: "Assistant",
+        assistant: "Ollie",
         tool: "Tool",
         sub_tool: "Sub-tool",
       };
