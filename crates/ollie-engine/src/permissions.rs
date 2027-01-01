@@ -77,7 +77,7 @@ impl EnginePermissionGate {
         .clamp_to_ceiling(ceiling);
         let web = external
             && prompt.detail["category"] == "web"
-            && matches!(prompt.tool_name.as_str(), "web_search" | "web_fetch");
+            && ollie_core::is_web_tool(&prompt.tool_name);
         (web || mode != AgentExecutionMode::Plan).then_some(mode)
     }
 
@@ -89,10 +89,12 @@ impl EnginePermissionGate {
             };
             if prompt.detail["ollieAction"] != "external" {
                 match prompt.tool_name.as_str() {
-                    "create_file" | "edit_file" if mode == AgentExecutionMode::AcceptEdits => {
+                    ollie_core::TOOL_CREATE_FILE | ollie_core::TOOL_EDIT_FILE
+                        if mode == AgentExecutionMode::AcceptEdits =>
+                    {
                         return Some(ApprovalDecision::Allow);
                     }
-                    "create_file" | "edit_file" | "delete_file" | "run_command" => {}
+                    name if ollie_core::is_workspace_action_tool(name) => {}
                     _ => return Some(ApprovalDecision::Deny),
                 }
             }

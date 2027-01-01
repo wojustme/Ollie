@@ -8,6 +8,7 @@ pub(super) use search::Web;
 mod tests;
 
 use super::{MAX_RESULT, TRUNCATED};
+use ollie_core::{TOOL_WEB_FETCH, TOOL_WEB_SEARCH};
 use reqwest::{dns, header};
 use serde_json::{json, Value};
 use std::{
@@ -43,7 +44,7 @@ enum Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Challenge => "DuckDuckGo 需要人机验证，本轮暂停使用该服务。 / DuckDuckGo requires human verification. Use web_fetch for known public sources.",
+            Self::Challenge => "DuckDuckGo 需要人机验证，本轮暂停使用该服务。 / DuckDuckGo requires human verification. Use ollie_tool_web_fetch for known public sources.",
             Self::Unreadable => "无法解析 DuckDuckGo 搜索结果。 / No readable DuckDuckGo search results.",
             Self::Network => "Unable to reach this public page.",
             Self::Timeout => "Public web request timed out.",
@@ -62,16 +63,16 @@ impl From<&'static str> for Failure {
 pub(super) fn definitions() -> Vec<Value> {
     vec![
         json!({"type":"function","function":{
-            "name":"web_search",
-            "description":"Search via DuckDuckGo and, if unavailable, the user's configured fallback. Never send secrets or private data. Cite source URLs. If search requires verification, do not retry or solve it. Use web_fetch on known public source URLs, or explain what could not be verified.",
+            "name":TOOL_WEB_SEARCH,
+            "description":"Search via DuckDuckGo and, if unavailable, the user's configured fallback. Never send secrets or private data. Cite source URLs. If search requires verification, do not retry or solve it. Use ollie_tool_web_fetch on known public source URLs, or explain what could not be verified.",
             "parameters":{"type":"object","properties":{
                 "query":{"type":"string","minLength":1,"maxLength":MAX_QUERY},
                 "limit":{"type":"integer","minimum":1,"maximum":10,"default":5}
             },"required":["query"],"additionalProperties":false}
         }}),
         json!({"type":"function","function":{
-            "name":"web_fetch",
-            "description":"Read visible text from a public HTTP(S) page without credentials, JavaScript or login state. Automatically follows up to 3 safe same-site canonical redirects; cross-site redirects return the target URL for a separate web_fetch call. Cite the final source URL.",
+            "name":TOOL_WEB_FETCH,
+            "description":"Read visible text from a public HTTP(S) page without credentials, JavaScript or login state. Automatically follows up to 3 safe same-site canonical redirects; cross-site redirects return the target URL for a separate ollie_tool_web_fetch call. Cite the final source URL.",
             "parameters":{"type":"object","properties":{
                 "url":{"type":"string","minLength":1,"maxLength":MAX_LINK}
             },"required":["url"],"additionalProperties":false}
@@ -88,7 +89,7 @@ struct Request {
 fn parse(name: &str, args: &Value) -> Result<Request, &'static str> {
     let object = args.as_object().ok_or(INVALID)?;
     match name {
-        "web_search"
+        TOOL_WEB_SEARCH
             if object
                 .keys()
                 .all(|k| matches!(k.as_str(), "query" | "limit")) =>
@@ -108,7 +109,7 @@ fn parse(name: &str, args: &Value) -> Result<Request, &'static str> {
                 limit: Some(limit),
             })
         }
-        "web_fetch" if object.len() == 1 => {
+        TOOL_WEB_FETCH if object.len() == 1 => {
             let url = public_url(args["url"].as_str().ok_or(INVALID)?)?;
             Ok(Request { url, limit: None })
         }
@@ -374,7 +375,7 @@ async fn fetch_hop(request: Request, pinned: Pinned) -> Result<Hop, Failure> {
 fn redirect_outcome(status: u16, location: &Url) -> (String, bool, Option<String>) {
     (
         format!(
-            "Redirected (not followed, HTTP {status}): {location}. Call web_fetch with that exact URL if you want to read the destination."
+            "Redirected (not followed, HTTP {status}): {location}. Call ollie_tool_web_fetch with that exact URL if you want to read the destination."
         ),
         false,
         Some(REDIRECT_RECEIPT.into()),

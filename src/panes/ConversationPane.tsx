@@ -435,7 +435,7 @@ const ToolCallItem: React.FC<{
     [call.name, call.outputPreview]
   );
   const isPermissionDenied =
-    call.name.startsWith("computer_") &&
+    (call.name.startsWith("ollie_tool_computer_") || call.name.startsWith("computer_")) &&
     call.outputPreview.includes("code=permission_denied");
   const screenshot = useToolScreenshotSrc(
     open || lightboxOpen ? screenshotPath : null

@@ -194,9 +194,14 @@ test("Ollie approvals require complete previews for every scope and explicit cli
 
 test("Ollie external tools offer turn and session grants only for matching, complete previews", () => {
   const thread = { threadId: "chat", activeAgentId: "ollie", executionMode: "supervised" };
-  for (const [toolName, category] of [["web_search", "web"], ["web_fetch", "web"],
-      ["browser_tabs", "browser"], ["computer_windows", "computer"], ["mcp_list_tools", "mcp"], ["mcp_call_tool", "mcp"],
-      ["parallel_tasks", "parallel"]]) {
+  for (const [toolName, category] of [
+    ["ollie_tool_web_search", "web"], ["ollie_tool_web_fetch", "web"],
+    ["ollie_tool_browser_tabs", "browser"], ["ollie_tool_computer_windows", "computer"],
+    ["ollie_mcp_list_tools", "mcp"], ["ollie_mcp_call_tool", "mcp"],
+    ["ollie_mcp_github__list_issues", "mcp"], ["ollie_tool_parallel_tasks", "parallel"],
+    ["web_search", "web"], ["web_fetch", "web"],
+    ["browser_tabs", "browser"], ["computer_windows", "computer"], ["mcp_list_tools", "mcp"], ["mcp_call_tool", "mcp"],
+    ["parallel_tasks", "parallel"]]) {
     const args = { server: "local", tool: "inspect", arguments: { name: "demo" } };
     const detail = { ollieAction: "external", category, target: "fixture", arguments: args, options: [{ kind: "allow_always" }] };
     const request = { status: "pending", agentId: "ollie", toolName, detail, threadId: "chat" };
@@ -3196,6 +3201,10 @@ test("Computer-Use pure helpers parse blocked apps, shortcuts, byte sizes, and s
   assert.equal(winDefaults.maxScreenshotDimension, 1280);
   assert.equal(winDefaults.emergencyStopShortcut, "Alt+Shift+Escape");
 
+  assert.equal(isScreenshotToolName("ollie_tool_computer_screenshot"), true);
+  assert.equal(isScreenshotToolName("ollie_tool_computer_click"), true);
+  assert.equal(isScreenshotToolName("ollie_tool_browser_screenshot"), true);
+  assert.equal(isScreenshotToolName("mcp__ollie_computer__ollie_tool_computer_batch"), true);
   assert.equal(isScreenshotToolName("computer_screenshot"), true);
   assert.equal(isScreenshotToolName("ollie_computer__computer_click"), true);
   assert.equal(isScreenshotToolName("computer_batch"), true);
@@ -4281,7 +4290,7 @@ test("Ollie direct tool preview distinguishes turn and session approvals and cle
     assert.equal(await actions.sendOrQueueMessage({ ...input, attachments: [await previewBackend.stageAttachment("data.xlsx")] }), true);
     threadId = getState().activeThreadId;
     const gate = () => getState().pendingApprovals.find(a => a.threadId === threadId);
-    assert.equal(gate().toolName, "web_search");
+    assert.equal(gate().toolName, "ollie_tool_web_search");
     assert.equal(approvalChoices(gate()).action.args.query, "sample");
     await assert.rejects(previewBackend.resolveApproval(gate().approvalId, "allow_always"), /permission scope/);
     assert.equal(await actions.sendOrQueueMessage({ ...input, threadId, ollieSkill }), true);
@@ -4299,14 +4308,14 @@ test("Ollie direct tool preview distinguishes turn and session approvals and cle
     await actions.flushMessageQueue(threadId);
     await actions.resolveApproval(gate().approvalId, "deny");
     assert.equal(await actions.sendOrQueueMessage({ ...input, threadId, prompt: "read https://example.org/" }), true);
-    assert.equal(gate().toolName, "web_fetch");
+    assert.equal(gate().toolName, "ollie_tool_web_fetch");
     assert.equal(approvalChoices(gate()).action.target, "https://example.org/");
     const mode = () => getState().threads.find(t => t.threadId === threadId).executionMode;
     await actions.resolveApproval(gate().approvalId, "allow_turn");
     assert.equal(getState().turnsByThread[threadId].at(-1).toolCalls[0].status, "completed");
     assert.equal(mode(), "supervised");
     assert.equal(await actions.sendOrQueueMessage({ ...input, threadId }), true);
-    assert.equal(gate().toolName, "web_search");
+    assert.equal(gate().toolName, "ollie_tool_web_search");
     await actions.resolveApproval(gate().approvalId, "allow_session");
     assert.equal(getState().turnsByThread[threadId].at(-1).toolCalls[0].status, "completed");
     assert.equal(mode(), "auto");
@@ -4320,10 +4329,10 @@ test("Ollie direct tool preview distinguishes turn and session approvals and cle
     await previewBackend.setThreadComputerScope(threadId, { mode: "full_desktop" });
     handleEngineEvent({ type: "thread_computer_scope_changed", threadId, scope: { mode: "full_desktop" } });
     assert.equal(await actions.sendOrQueueMessage({ threadId, prompt: "未来新加坡天气怎么样？" }), true);
-    assert.equal(gate().toolName, "web_search");
+    assert.equal(gate().toolName, "ollie_tool_web_search");
     await actions.resolveApproval(gate().approvalId, "deny");
     assert.equal(await actions.sendOrQueueMessage({ threadId, prompt: "打开飞书" }), true);
-    assert.equal(gate().toolName, "computer_windows");
+    assert.equal(gate().toolName, "ollie_tool_computer_windows");
     await actions.resolveApproval(gate().approvalId, "deny");
     await previewBackend.setThreadComputerScope(threadId, { mode: "paused" });
     handleEngineEvent({ type: "thread_computer_scope_changed", threadId, scope: { mode: "paused" } });

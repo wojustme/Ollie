@@ -14,7 +14,7 @@ impl McpTool for OpenApp {
         let mut props = serde_json::Map::new();
         props.insert("app".into(), json!({"type":"string","minLength":1,"maxLength":128,"description":"Exact application name. No path, URL or arguments."}));
         ToolSpec {
-            name: "computer_open_app".into(),
+            name: TOOL_COMPUTER_OPEN_APP.into(),
             description: "Launch, restore, or activate an installed application by exact application name (e.g. 飞书).".into(),
             input_schema: json!({"type":"object","properties":merge_post_capture_props(props),"required":["app"],"additionalProperties":false}),
             annotations: ToolAnnotations::interactive(),
@@ -29,7 +29,7 @@ impl McpTool for OpenApp {
         let run = async {
             let (ctx, lease) = self
                 .provider
-                .acquire_interactive("computer_open_app")
+                .acquire_interactive(TOOL_COMPUTER_OPEN_APP)
                 .await?;
             let prev_pid = self.manager.backend().frontmost_pid();
             let raw_name = args["app"].as_str().unwrap_or("").trim().to_string();
@@ -60,7 +60,7 @@ impl McpTool for OpenApp {
                 }
             }
             let target = target.ok_or(
-                "Launch requested, but no visible window appeared yet. Wait briefly or check computer_windows.",
+                "Launch requested, but no visible window appeared yet. Wait briefly or check ollie_tool_computer_windows.",
             )?;
             let m = self.manager.clone();
             let (id, scope) = (ctx.session_id.clone(), ctx.scope.clone());
@@ -237,7 +237,7 @@ impl Call<'_> {
             }
             if target.is_none() {
                 return Ok(
-                    json!({"driver":"cua","launchRequested":true,"windowReady":false,"verified":false,"safeToRetry":false,"hint":"Launch requested. Wait for a window and use computer_windows with the app filter. Do not launch again."}),
+                    json!({"driver":"cua","launchRequested":true,"windowReady":false,"verified":false,"safeToRetry":false,"hint":"Launch requested. Wait for a window and use ollie_tool_computer_windows with the app filter. Do not launch again."}),
                 );
             }
         }

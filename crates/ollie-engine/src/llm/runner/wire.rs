@@ -18,7 +18,7 @@ const MAX_RESPONSE_BYTES: usize = 8 * MAX_EVENT_BYTES;
 
 // Keep the existing small limit for commands and other tool arguments.
 fn argument_limit(name: &str) -> usize {
-    if matches!(name, "publish_prototype" | "patch_prototype") {
+    if ollie_core::is_prototype_write_tool(name) {
         // JSON escaping may expand the decoded 256 KiB HTML document or large patch payload.
         MAX_EVENT_BYTES
     } else {
@@ -27,7 +27,7 @@ fn argument_limit(name: &str) -> usize {
 }
 
 fn is_early_stream_tool(name: &str) -> bool {
-    matches!(name, "publish_prototype" | "patch_prototype")
+    ollie_core::is_prototype_write_tool(name)
 }
 
 fn build_client() -> Result<Client, &'static str> {

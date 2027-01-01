@@ -233,7 +233,7 @@ async fn anthropic_stream_preserves_native_history_images_and_unsigned_thinking_
             json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"private-step"}}),
             json!({"type":"content_block_stop","index":0}),
             json!({"type":"ping"}),
-            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"list_files","input":{}}}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"ollie_tool_list_files","input":{}}}),
             json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
             json!({"type":"content_block_stop","index":1}),
         ],
@@ -296,7 +296,7 @@ async fn anthropic_stream_preserves_native_history_images_and_unsigned_thinking_
         messages[3],
         json!({"role":"assistant","content":[
             {"type":"thinking","thinking":"private-step"},
-            {"type":"tool_use","id":"t1","name":"list_files","input":{}}
+            {"type":"tool_use","id":"t1","name":"ollie_tool_list_files","input":{}}
         ]})
     );
     assert_eq!(messages[4]["role"], "user");

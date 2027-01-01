@@ -4,7 +4,7 @@ use std::fs;
 fn call(args: Value) -> Call {
     Call {
         id: "example".into(),
-        name: "run_command".into(),
+        name: "ollie_tool_run_command".into(),
         arguments: args.to_string(),
     }
 }

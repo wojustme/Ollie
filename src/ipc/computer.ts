@@ -183,11 +183,16 @@ export function isScreenshotToolName(toolName: string): boolean {
   const normalized = toolName.trim().toLowerCase();
   if (!normalized) return false;
   // Strip optional MCP server prefixes like "ollie_computer__", "mcp__ollie_computer__", "ollie_computer:"
-  const bare = normalized.includes("__")
+  const withoutServer = normalized.includes("__")
     ? normalized.slice(normalized.lastIndexOf("__") + 2)
     : normalized.includes(":")
       ? normalized.slice(normalized.lastIndexOf(":") + 1)
-      : normalized;
+      : normalized.includes("/")
+        ? normalized.slice(normalized.lastIndexOf("/") + 1)
+        : normalized;
+  const bare = withoutServer.startsWith("ollie_tool_")
+    ? withoutServer.slice("ollie_tool_".length)
+    : withoutServer;
   return bare.startsWith("computer_") || bare === "browser_screenshot";
 }
 

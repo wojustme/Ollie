@@ -1813,7 +1813,7 @@ pub(crate) fn build_cli_prototype_mcp_note(
     }
     if pure_prototype_turn {
         return Ok(Some(format!(
-            "\n\n[Ollie Interactive Prototype MCP]\nUse the `ollie_prototype` MCP tools (`list_prototypes`, `read_prototype`, `publish_prototype`, `patch_prototype`) for this turn. Do NOT write files to the project workspace or run shell commands.\n{}",
+            "\n\n[Ollie Interactive Prototype MCP]\nUse the `ollie_prototype` MCP tools (`ollie_tool_list_prototypes`, `ollie_tool_read_prototype`, `ollie_tool_publish_prototype`, `ollie_tool_patch_prototype`) for this turn. Do NOT write files to the project workspace or run shell commands.\n{}",
             llm::runner::PROTOTYPE_INSTRUCTIONS
         )));
     }

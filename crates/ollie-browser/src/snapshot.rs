@@ -205,7 +205,7 @@ fn build_page_snapshot(raw: RawSnapshotData) -> PageSnapshot {
     let captcha_detected = !raw.captcha_cues.is_empty();
     let captcha_hint = if captcha_detected {
         Some(format!(
-            "CAPTCHA / anti-bot verification detected ({}). Do NOT attempt to solve or bypass it automatically; ask the user to complete it manually in the visible Ollie browser window, then re-run browser_snapshot.",
+            "CAPTCHA / anti-bot verification detected ({}). Do NOT attempt to solve or bypass it automatically; ask the user to complete it manually in the visible Ollie browser window, then re-run ollie_tool_browser_snapshot.",
             raw.captcha_cues.join(", ")
         ))
     } else {

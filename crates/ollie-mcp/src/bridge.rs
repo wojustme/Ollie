@@ -778,7 +778,7 @@ mod tests {
 
             // Interactive tool denied in Plan mode
             writer
-                .write_all(br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"computer_click","arguments":{"x":10,"y":10}}}"#)
+                .write_all(br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ollie_tool_computer_click","arguments":{"x":10,"y":10}}}"#)
                 .await
                 .unwrap();
             writer.write_all(b"\n").await.unwrap();
@@ -941,7 +941,7 @@ mod tests {
                         2,
                         "tools/call",
                         json!({
-                            "name": "publish_prototype",
+                            "name": "ollie_tool_publish_prototype",
                             "arguments": {
                                 "title": "Login Demo",
                                 "html": "<!doctype html>\n<html><body><button>Sign in</button></body></html>"
@@ -963,7 +963,7 @@ mod tests {
                         3,
                         "tools/call",
                         json!({
-                            "name": "patch_prototype",
+                            "name": "ollie_tool_patch_prototype",
                             "arguments": {
                                 "prototypeId": "proto_1",
                                 "baseVersion": 1,
@@ -986,7 +986,7 @@ mod tests {
                         4,
                         "tools/call",
                         json!({
-                            "name": "read_prototype",
+                            "name": "ollie_tool_read_prototype",
                             "arguments": {
                                 "prototypeId": "proto_1",
                                 "version": 2,

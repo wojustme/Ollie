@@ -57,7 +57,7 @@ pub(in crate::llm) fn text(s: &str) -> String {
 
 fn tool(id: &str) -> String {
     let data = choice(
-        json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"list_files","arguments":"{}"}}]}),
+        json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":"ollie_tool_list_files","arguments":"{}"}}]}),
         Some("tool_calls"),
     );
     format!("{data}{DONE}")
@@ -329,8 +329,8 @@ async fn fragmented_parallel_calls_run_in_index_order_then_feed_the_followup() {
     .unwrap();
     let a = choice(
         json!({"tool_calls":[
-            {"index":1,"id":"read","function":{"name":"read_","arguments":"{\"path\":\"app."}},
-            {"index":0,"id":"list","function":{"name":"list_files","arguments":"{}"}}
+            {"index":1,"id":"read","function":{"name":"ollie_tool_read_","arguments":"{\"path\":\"app."}},
+            {"index":0,"id":"list","function":{"name":"ollie_tool_list_files","arguments":"{}"}}
         ]}),
         None,
     );
@@ -366,12 +366,12 @@ async fn fragmented_parallel_calls_run_in_index_order_then_feed_the_followup() {
     assert_eq!(
         declared,
         [
-            "list_files",
-            "read_file",
-            "search_text",
-            "git_status",
-            "git_diff",
-            "update_plan"
+            "ollie_tool_list_files",
+            "ollie_tool_read_file",
+            "ollie_tool_search_text",
+            "ollie_tool_git_status",
+            "ollie_tool_git_diff",
+            "ollie_tool_update_plan"
         ]
     );
     let msgs = bodies[1]["messages"].as_array().unwrap();
@@ -400,9 +400,9 @@ async fn search_then_read_late_lines_exposes_content_only_in_current_tool_result
         sse(&format!("{reply}{DONE}"))
     };
     let (t, server) = mock(vec![
-        call("search_text", json!({"query":"lateFixture"})),
+        call("ollie_tool_search_text", json!({"query":"lateFixture"})),
         call(
-            "read_file",
+            "ollie_tool_read_file",
             json!({"path":"app.ts","startLine":50001,"endLine":50002}),
         ),
         sse(&format!("{}{DONE}", text("app.ts:50001"))),
@@ -431,8 +431,8 @@ async fn search_then_read_late_lines_exposes_content_only_in_current_tool_result
 #[tokio::test]
 async fn legacy_file_grants_never_advertise_or_execute_expanded_tools() {
     let root = tempfile::tempdir().unwrap();
-    for name in ["search_text", "git_status", "git_diff"] {
-        let unsolicited = tool("forbidden").replace("list_files", name);
+    for name in ["ollie_tool_search_text", "ollie_tool_git_status", "ollie_tool_git_diff"] {
+        let unsolicited = tool("forbidden").replace("ollie_tool_list_files", name);
         let (mut t, server) = mock(vec![sse(&unsolicited)]).await;
         t.extended_read = false;
         let out = execute(&t, root.path()).await;
@@ -441,8 +441,8 @@ async fn legacy_file_grants_never_advertise_or_execute_expanded_tools() {
         assert!(out.tool_calls.is_empty());
         let body = &server.await.unwrap()[0];
         assert_eq!(body["tools"].as_array().unwrap().len(), 2);
-        assert_eq!(body["tools"][0]["function"]["name"], "list_files");
-        assert_eq!(body["tools"][1]["function"]["name"], "read_file");
+        assert_eq!(body["tools"][0]["function"]["name"], "ollie_tool_list_files");
+        assert_eq!(body["tools"][1]["function"]["name"], "ollie_tool_read_file");
     }
 }
 
@@ -499,8 +499,8 @@ fn action_schemas_are_scoped_to_project_consent_on_both_supported_providers() {
                 })
                 .collect();
             assert_eq!(names.len(), if allowed { 10 } else { 6 });
-            assert!(names.contains(&"update_plan"));
-            for name in ["create_file", "edit_file", "delete_file", "run_command"] {
+            assert!(names.contains(&"ollie_tool_update_plan"));
+            for name in ["ollie_tool_create_file", "ollie_tool_edit_file", "ollie_tool_delete_file", "ollie_tool_run_command"] {
                 assert_eq!(names.contains(&name), allowed);
             }
         }
@@ -518,7 +518,7 @@ async fn action_and_step_budgets_reserve_a_tool_free_checkpoint() {
                 .map(|j| {
                     json!({
                         "index": j, "id": format!("id{i}-{j}"), "type":"function",
-                        "function":{"name":"list_files","arguments":"{}"}
+                        "function":{"name":"ollie_tool_list_files","arguments":"{}"}
                     })
                 })
                 .collect();
@@ -543,7 +543,7 @@ async fn action_and_step_budgets_reserve_a_tool_free_checkpoint() {
         let summary = last["messages"].as_array().unwrap().last().unwrap()["content"]
             .as_str()
             .unwrap();
-        assert!(summary.contains("list_files") && summary.ends_with("current prompt"));
+        assert!(summary.contains("ollie_tool_list_files") && summary.ends_with("current prompt"));
     }
 }
 
@@ -554,7 +554,7 @@ async fn bulky_replay_is_folded_once_without_losing_recent_tool_pairs() {
     let event = choice(
         json!({"tool_calls":[{
             "index":0, "id":"large", "type":"function",
-            "function":{"name":"read_file","arguments":json!({"path":"big.txt"}).to_string()}
+            "function":{"name":"ollie_tool_read_file","arguments":json!({"path":"big.txt"}).to_string()}
         }]}),
         Some("tool_calls"),
     );
@@ -650,7 +650,7 @@ async fn cancellation_stops_a_tool_turn_even_with_a_stalled_event_consumer() {
 #[tokio::test]
 async fn excessive_or_incomplete_tool_requests_never_start_reading() {
     let root = tempfile::tempdir().unwrap();
-    let many = (0..=MAX_TOOLS).map(|index| json!({"index":index,"id":index.to_string(),"function":{"name":"list_files","arguments":"{}"}})).collect::<Vec<_>>();
+    let many = (0..=MAX_TOOLS).map(|index| json!({"index":index,"id":index.to_string(),"function":{"name":"ollie_tool_list_files","arguments":"{}"}})).collect::<Vec<_>>();
     let excessive = choice(json!({"tool_calls":many}), Some("tool_calls"));
     let incomplete = tool("unfinished").replace(DONE, "");
     for data in [format!("{excessive}{DONE}"), incomplete] {

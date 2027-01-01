@@ -587,10 +587,11 @@ pub fn is_prototype_mcp_prompt(prompt: &ApprovalPrompt) -> bool {
     if lower.contains("ollie_prototype") {
         return true;
     }
-    matches!(
-        lower.as_str(),
-        "list_prototypes" | "read_prototype" | "publish_prototype" | "patch_prototype"
-    )
+    ollie_core::is_prototype_tool(&lower)
+        || matches!(
+            lower.as_str(),
+            "list_prototypes" | "read_prototype" | "publish_prototype" | "patch_prototype"
+        )
 }
 
 /// Evaluates a permission request with Fail-Closed guarantees while pausing the idle watchdog.
@@ -687,6 +688,7 @@ impl TurnAccumulator {
         summary: String,
     ) -> ToolCallRecord {
         let now = Utc::now().to_rfc3339();
+        let tool_name = ollie_core::normalize_cli_ollie_tool_name(&tool_name);
         let kind = classify_tool_kind(&tool_name);
         let resolved_parent = parent_call_id
             .filter(|p| !p.trim().is_empty() && p != &call_id)
@@ -805,7 +807,7 @@ impl TurnAccumulator {
         let resolved_name = if tool_name.is_empty() {
             "tool".to_string()
         } else {
-            tool_name
+            ollie_core::normalize_cli_ollie_tool_name(&tool_name)
         };
         let kind = classify_tool_kind(&resolved_name);
         let rec = ToolCallRecord {
@@ -990,8 +992,16 @@ pub fn is_rate_limit_message(msg: &str) -> bool {
 /// Maps a raw CLI tool name to a semantic [`ToolCallKind`].
 pub fn classify_tool_kind(tool_name: &str) -> ToolCallKind {
     let lower = tool_name.to_ascii_lowercase();
-    if lower.contains('.') || lower.starts_with("mcp") {
+    if lower.starts_with(ollie_core::OLLIE_MCP_PREFIX)
+        || lower.starts_with(ollie_core::TOOL_BROWSER_PREFIX)
+        || lower.starts_with(ollie_core::TOOL_COMPUTER_PREFIX)
+        || lower.contains('.')
+        || lower.starts_with("mcp")
+    {
         return ToolCallKind::Mcp;
+    }
+    if ollie_core::is_prototype_tool(&lower) {
+        return ToolCallKind::Other;
     }
     if lower.contains("bash")
         || lower.contains("shell")

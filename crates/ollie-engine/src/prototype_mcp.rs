@@ -192,7 +192,7 @@ impl CoordinatorPrototypeProvider {
             .ok_or_else(|| "Active Ollie turn has ended.".to_string())?;
         if !turn.allow_publish {
             return Err(
-                "Prototype publishing and patching are disabled during an implementation turn. Use read_prototype or list_prototypes as design reference only."
+                "Prototype publishing and patching are disabled during an implementation turn. Use ollie_tool_read_prototype or ollie_tool_list_prototypes as design reference only."
                     .to_string(),
             );
         }
@@ -532,7 +532,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(impl_note.contains("read_prototype"));
+        assert!(impl_note.contains(ollie_core::TOOL_READ_PROTOTYPE));
 
         coord.shutdown();
     }
@@ -559,7 +559,7 @@ mod tests {
             thread_id: "thr_1".into(),
             turn_id: "turn_1".into(),
             agent_id: "codex".into(),
-            tool_name: "mcp__ollie_prototype__publish_prototype".into(),
+            tool_name: "mcp__ollie_prototype__ollie_tool_publish_prototype".into(),
             risk_level: RiskLevel::Low,
             target_summary: "publish prototype".into(),
             detail: serde_json::json!({ "server": "ollie_prototype" }),

@@ -14,8 +14,12 @@ use ollie_agents::{
     AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest, CancellationToken,
 };
 use ollie_core::{
-    now_rfc3339, ApprovalDecision, PlanItem, PlanItemStatus, RiskLevel, ToolCallKind,
-    ToolCallRecord, ToolCallStatus,
+    is_mcp_meta_tool, is_workspace_action_tool, is_workspace_read_tool, now_rfc3339,
+    ApprovalDecision, PlanItem, PlanItemStatus, RiskLevel, ToolCallKind, ToolCallRecord,
+    ToolCallStatus, TOOL_COMPUTER_BATCH, TOOL_COMPUTER_PREFIX, TOOL_CREATE_FILE, TOOL_DELETE_FILE,
+    TOOL_EDIT_FILE, TOOL_GIT_DIFF, TOOL_GIT_STATUS, TOOL_LIST_FILES, TOOL_LIST_PROTOTYPES,
+    TOOL_PARALLEL_TASKS, TOOL_PATCH_PROTOTYPE, TOOL_PUBLISH_PROTOTYPE, TOOL_READ_FILE,
+    TOOL_READ_PROTOTYPE, TOOL_RUN_COMMAND, TOOL_SEARCH_TEXT, TOOL_UPDATE_PLAN, TOOL_WEB_SEARCH,
 };
 use ollie_workspace::files::{
     check_path, generated_directory, list_filtered, read_lines_filtered, search_text_filtered,
@@ -33,21 +37,21 @@ const UNAVAILABLE: &str = "Path unavailable or not permitted.";
 pub(super) fn definitions(actions: bool) -> Value {
     let mut definitions = json!([
         {"type":"function","function":{
-            "name":"list_files",
+            "name":TOOL_LIST_FILES,
             "description":"List one directory. Provide a non-empty query to recursively search file paths. Use an empty path for the project root.",
             "parameters":{"type":"object","properties":{
                 "path":{"type":"string"},"query":{"type":"string"}
             },"additionalProperties":false}
         }},
         {"type":"function","function":{
-            "name":"read_file",
+            "name":TOOL_READ_FILE,
             "description":"Read numbered UTF-8 lines from a project-relative path. Optional one-based line numbers are inclusive. Use startLine to continue a truncated result. Scans up to 32 MiB.",
             "parameters":{"type":"object","properties":{
                 "path":{"type":"string"},"startLine":{"type":"integer","minimum":1},"endLine":{"type":"integer","minimum":1}
             },"required":["path"],"additionalProperties":false}
         }},
         {"type":"function","function":{
-            "name":"search_text",
+            "name":TOOL_SEARCH_TEXT,
             "description":"Find a case-sensitive literal in project text. Optional path is a file or recursive directory (default root). Returns path:line: snippet. Narrow the path if truncated. Query up to 256 UTF-8 bytes.",
             "parameters":{"type":"object","properties":{
                 "path":{"type":"string"},"query":{"type":"string","minLength":1,"maxLength":MAX_QUERY_BYTES}
@@ -68,7 +72,7 @@ pub(super) fn definitions(actions: bool) -> Value {
 
 pub(super) fn plan_definition() -> Value {
     json!({"type":"function","function":{
-        "name":"update_plan",
+        "name":TOOL_UPDATE_PLAN,
         "description":"Publish the current concise task checklist. Replace the full list after progress. At most one item in progress. Provide actions, never private reasoning.",
         "parameters":{"type":"object","properties":{"steps":{"type":"array","minItems":1,"maxItems":12,
             "items":{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},
@@ -78,10 +82,7 @@ pub(super) fn plan_definition() -> Value {
 }
 
 pub(super) fn needs_actions(name: &str) -> bool {
-    matches!(
-        name,
-        "create_file" | "edit_file" | "delete_file" | "run_command"
-    )
+    is_workspace_action_tool(name)
 }
 
 #[derive(Deserialize)]
@@ -220,13 +221,13 @@ impl Operation {
             return Err(INVALID);
         }
         match call.name.as_str() {
-            "list_files" | "search_text" => {
+            TOOL_LIST_FILES | TOOL_SEARCH_TEXT => {
                 let mut args: List = serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;
                 if args.path == "." {
                     args.path.clear();
                 }
                 check_path(&args.path, true).map_err(|_| UNAVAILABLE)?;
-                if call.name == "list_files" {
+                if call.name == TOOL_LIST_FILES {
                     Ok(Self::List(args))
                 } else if args.query.trim().is_empty()
                     || args.query.len() > MAX_QUERY_BYTES
@@ -237,7 +238,7 @@ impl Operation {
                     Ok(Self::Search(args))
                 }
             }
-            "read_file" => {
+            TOOL_READ_FILE => {
                 let args: Read = serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;
                 check_path(&args.path, false).map_err(|_| UNAVAILABLE)?;
                 let start = args.start_line.unwrap_or(1);
@@ -395,14 +396,15 @@ enum PreparedTool {
 impl PreparedTool {
     fn prepare(root: &Path, call: &Call) -> Result<Self, String> {
         match call.name.as_str() {
-            "list_prototypes" | "read_prototype" | "publish_prototype" | "patch_prototype" => {
-                prototype::Operation::parse(call).map(Self::Prototype)
-            }
-            "create_file" | "edit_file" | "delete_file" => {
+            TOOL_LIST_PROTOTYPES
+            | TOOL_READ_PROTOTYPE
+            | TOOL_PUBLISH_PROTOTYPE
+            | TOOL_PATCH_PROTOTYPE => prototype::Operation::parse(call).map(Self::Prototype),
+            TOOL_CREATE_FILE | TOOL_EDIT_FILE | TOOL_DELETE_FILE => {
                 edit::prepare(root, call).map(Box::new).map(Self::Edit)
             }
-            "run_command" => shell::prepare(root, call).map(Self::Shell),
-            "update_plan" => parse_plan(&call.arguments).map(Self::Plan),
+            TOOL_RUN_COMMAND => shell::prepare(root, call).map(Self::Shell),
+            TOOL_UPDATE_PLAN => parse_plan(&call.arguments).map(Self::Plan),
             _ => Operation::parse(call).map(Self::Read).map_err(String::from),
         }
     }
@@ -418,7 +420,20 @@ impl PreparedTool {
                 };
                 // The exact URL, window title and tool arguments only belong on
                 // the pending approval. Never echo them into a durable record.
-                (kind, action.name.clone())
+                let summary = if action.category == ollie_core::BuiltinToolGrant::Mcp {
+                    let server = action.arguments["server"].as_str().unwrap_or_default();
+                    let tool = action.arguments["tool"].as_str().unwrap_or_default();
+                    if !server.is_empty() && !tool.is_empty() {
+                        format!("{server}/{tool}")
+                    } else if !server.is_empty() {
+                        server.to_owned()
+                    } else {
+                        action.name.clone()
+                    }
+                } else {
+                    action.name.clone()
+                };
+                (kind, summary)
             }
             Self::Read(op) => (
                 match op {
@@ -472,7 +487,7 @@ impl PreparedTool {
             turn_id: request.turn_id.clone(),
             agent_id: request.agent_id.clone(),
             tool_name: name.to_owned(),
-            risk_level: if matches!(name, "delete_file" | "run_command") {
+            risk_level: if matches!(name, TOOL_DELETE_FILE | TOOL_RUN_COMMAND) {
                 RiskLevel::High
             } else {
                 RiskLevel::Medium
@@ -505,7 +520,7 @@ impl Session<'_> {
                 && self.target.prototype_store.is_some()
                 && (!prototype::is_write_tool(name) || self.target.prototype_publish);
         }
-        if name == "update_plan" {
+        if name == TOOL_UPDATE_PLAN {
             return self.target.can_plan();
         }
         if self
@@ -519,7 +534,7 @@ impl Session<'_> {
         self.target.allow_read
             && (super::legacy_tool(name)
                 || (self.target.extended_read
-                    && (matches!(name, "search_text" | "git_status" | "git_diff")
+                    && (matches!(name, TOOL_SEARCH_TEXT | TOOL_GIT_STATUS | TOOL_GIT_DIFF)
                         || (self.actions && needs_actions(name)))))
     }
 
@@ -664,10 +679,7 @@ impl Session<'_> {
             name: call.name.clone(),
             arguments: call.arguments.clone(),
         };
-        let is_read = matches!(
-            call.name.as_str(),
-            "list_files" | "read_file" | "search_text" | "git_status" | "git_diff"
-        );
+        let is_read = is_workspace_read_tool(&call.name);
         if is_read {
             let parsed = ollie_agent::tools::ReadOperation::parse(&agent_call);
             let (kind, input_summary) = parsed.as_ref().map_or_else(
@@ -718,9 +730,7 @@ impl Session<'_> {
                 let tool = ToolCallRecord {
                     parent_call_id: None,
                     call_id: call.id.clone(),
-                    name: if needs_actions(&call.name)
-                        || matches!(call.name.as_str(), "mcp_list_tools" | "mcp_call_tool")
-                    {
+                    name: if needs_actions(&call.name) || is_mcp_meta_tool(&call.name) {
                         call.name.clone()
                     } else {
                         "invalid_tool".into()
@@ -869,7 +879,7 @@ impl Session<'_> {
         already_started: bool,
     ) -> Value {
         if let Some(remote) = &self.target.remote_session {
-            let is_remote_mcp = matches!(call.name.as_str(), "mcp_list_tools" | "mcp_call_tool")
+            let is_remote_mcp = is_mcp_meta_tool(&call.name)
                 && self
                     .target
                     .external
@@ -883,7 +893,7 @@ impl Session<'_> {
         }
         // The model can request several searches in one batch. Complete the
         // protocol without another approval or request to a challenged service.
-        if call.name == "web_search"
+        if call.name == TOOL_WEB_SEARCH
             && self
                 .target
                 .external
@@ -891,7 +901,7 @@ impl Session<'_> {
                 .is_some_and(|e| e.web.paused())
         {
             return json!({"role":"tool", "tool_call_id":call.id,
-                "content":"Skipped. DuckDuckGo requires human verification. Use web_fetch for known public source URLs."});
+                "content":"Skipped. DuckDuckGo requires human verification. Use ollie_tool_web_fetch for known public source URLs."});
         }
         let root = self.request.workspace_root.clone();
         let input = call.clone();
@@ -903,11 +913,11 @@ impl Session<'_> {
             .as_ref()
             .filter(|e| e.permits(&call.name))
         {
-            if call.name == "parallel_tasks"
+            if call.name == TOOL_PARALLEL_TASKS
                 && outcome
                     .tool_calls
                     .iter()
-                    .any(|record| record.name == "parallel_tasks")
+                    .any(|record| record.name == TOOL_PARALLEL_TASKS)
             {
                 Err(
                     "Only one parallel batch is allowed per turn. Summarize the results directly."
@@ -999,7 +1009,7 @@ impl Session<'_> {
         let parent_call_id = tool.call_id.clone();
         let parent_started_at = tool.started_at.clone();
         let parent_completed_at = tool.completed_at.clone();
-        let is_computer_batch = tool.name == "computer_batch";
+        let is_computer_batch = tool.name == TOOL_COMPUTER_BATCH;
         self.emit(AgentRuntimeEvent::ToolCallCompleted {
             tool_call: tool,
             files_read,
@@ -1054,10 +1064,12 @@ fn extract_computer_batch_subcalls(
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
             .unwrap_or("step");
-        let name = if raw_action.starts_with("computer_") {
+        let name = if raw_action.starts_with(TOOL_COMPUTER_PREFIX) {
             raw_action.to_string()
+        } else if let Some(rest) = raw_action.strip_prefix("computer_") {
+            format!("{TOOL_COMPUTER_PREFIX}{rest}")
         } else {
-            format!("computer_{raw_action}")
+            format!("{TOOL_COMPUTER_PREFIX}{raw_action}")
         };
         let failed = step["submitted"] == false
             || step["error"].is_string()
@@ -1121,8 +1133,8 @@ mod tests {
         let children = extract_computer_batch_subcalls("batch_1", "2026-12-31T00:00:00Z", Some("2026-12-31T00:00:01Z"), &content);
         assert_eq!(children.len(), 2);
         assert_eq!(children[0].parent_call_id.as_deref(), Some("batch_1"));
-        assert_eq!(children[0].name, "computer_click");
-        assert_eq!(children[1].name, "computer_type");
+        assert_eq!(children[0].name, ollie_core::TOOL_COMPUTER_CLICK);
+        assert_eq!(children[1].name, ollie_core::TOOL_COMPUTER_TYPE);
         assert!(children[0].output_preview.contains("focused=true"));
         assert!(!children[0].output_preview.contains("secret-title"));
         assert!(!children[1].output_preview.contains("secret-body"));
@@ -1154,11 +1166,11 @@ mod tests {
         ] {
             fs::write(root.join(name), "do not send").unwrap();
             assert_eq!(
-                invoke(root, "read_file", json!({"path":name})).unwrap_err(),
+                invoke(root, TOOL_READ_FILE, json!({"path":name})).unwrap_err(),
                 UNAVAILABLE
             );
             assert_eq!(
-                invoke(root, "search_text", json!({"path":name, "query":"send"})).unwrap_err(),
+                invoke(root, TOOL_SEARCH_TEXT, json!({"path":name, "query":"send"})).unwrap_err(),
                 UNAVAILABLE
             );
         }
@@ -1169,26 +1181,26 @@ mod tests {
             fs::write(root.join(folder).join("note.txt"), "private").unwrap();
             assert!(invoke(
                 root,
-                "search_text",
+                TOOL_SEARCH_TEXT,
                 json!({"path":folder,"query":"private"})
             )
             .is_err());
             assert!(invoke(
                 root,
-                "read_file",
+                TOOL_READ_FILE,
                 json!({"path":format!("{folder}/note.txt")})
             )
             .is_err());
         }
         fs::write(root.join("note.txt"), "visible").unwrap();
         for args in [json!({}), json!({"path":".","query":"note"})] {
-            assert_eq!(invoke(root, "list_files", args).unwrap().0, "note.txt\n");
+            assert_eq!(invoke(root, TOOL_LIST_FILES, args).unwrap().0, "note.txt\n");
         }
-        assert!(invoke(root, "list_files", json!({"path":".ssh"})).is_err());
-        assert!(invoke(root, "read_file", json!({"path":".ssh/note.txt"})).is_err());
+        assert!(invoke(root, TOOL_LIST_FILES, json!({"path":".ssh"})).is_err());
+        assert!(invoke(root, TOOL_READ_FILE, json!({"path":".ssh/note.txt"})).is_err());
         for query in ["private", "send"] {
             assert_eq!(
-                invoke(root, "search_text", json!({"query":query}))
+                invoke(root, TOOL_SEARCH_TEXT, json!({"query":query}))
                     .unwrap()
                     .0,
                 "[empty]"
@@ -1211,11 +1223,11 @@ mod tests {
             json!({"query":"Name","regex":true}),
             json!(["source.rs", "Name"]),
         ] {
-            assert!(invoke(root, "search_text", args).is_err());
+            assert!(invoke(root, TOOL_SEARCH_TEXT, args).is_err());
         }
         let (text, receipt) = invoke(
             root,
-            "search_text",
+            TOOL_SEARCH_TEXT,
             json!({"path":".","query":"Definition"}),
         )
         .unwrap();
@@ -1235,7 +1247,7 @@ mod tests {
         let root = root.path();
         fs::write(root.join("source.txt"), "甲".repeat(MAX_RESULT)).unwrap();
         fs::write(root.join("bin"), b"A\x00B").unwrap();
-        let (text, receipt) = invoke(root, "read_file", json!({"path":"source.txt"})).unwrap();
+        let (text, receipt) = invoke(root, TOOL_READ_FILE, json!({"path":"source.txt"})).unwrap();
         assert!(text.len() <= MAX_RESULT && text.starts_with("1: 甲") && text.ends_with(TRUNCATED));
         assert!(receipt.contains("truncated"));
         for args in [
@@ -1248,17 +1260,17 @@ mod tests {
             json!({"path":"source.txt","startLine":2}),
             json!({"path":"source.txt","other":true}),
         ] {
-            assert!(invoke(root, "read_file", args).is_err());
+            assert!(invoke(root, TOOL_READ_FILE, args).is_err());
         }
-        assert!(invoke(root, "run_command", json!({})).is_err());
+        assert!(invoke(root, TOOL_RUN_COMMAND, json!({})).is_err());
         #[cfg(unix)]
         {
             let dir = tempfile::tempdir().unwrap();
             fs::write(dir.path().join("secret"), "private").unwrap();
             fs::hard_link(dir.path().join("secret"), root.join("alias")).unwrap();
             std::os::unix::fs::symlink(dir.path(), root.join("link")).unwrap();
-            assert!(invoke(root, "read_file", json!({"path":"alias"})).is_err());
-            assert!(invoke(root, "read_file", json!({"path":"link/secret"})).is_err());
+            assert!(invoke(root, TOOL_READ_FILE, json!({"path":"alias"})).is_err());
+            assert!(invoke(root, TOOL_READ_FILE, json!({"path":"link/secret"})).is_err());
         }
     }
 }

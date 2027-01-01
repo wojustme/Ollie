@@ -127,36 +127,11 @@ impl OllieStore {
                 if id == row_id && index as i64 >= call_index {
                     continue;
                 }
-                // CLI adapters prefix MCP tools with a server and a separator.
-                let name = [
-                    "mcp__ollie_computer__",
-                    "ollie_computer__",
-                    "ollie_computer.",
-                    "ollie_computer:",
-                    "ollie_computer/",
-                ]
-                .iter()
-                .find_map(|prefix| call.name.strip_prefix(prefix))
-                .unwrap_or(&call.name);
-                if !matches!(
-                    name,
-                    "computer_status"
-                        | "computer_windows"
-                        | "computer_screenshot"
-                        | "computer_cursor"
-                        | "computer_snapshot"
-                        | "computer_open_app"
-                        | "computer_focus_window"
-                        | "computer_click"
-                        | "computer_move_drag"
-                        | "computer_scroll"
-                        | "computer_type"
-                        | "computer_key"
-                        | "computer_wait"
-                        | "computer_batch"
-                ) {
+                // Normalize both current `ollie_tool_computer_*` and legacy `computer_*`
+                // records (with optional CLI server prefixes).
+                let Some(name) = ollie_core::canonical_computer_tool_name(&call.name) else {
                     continue;
-                }
+                };
                 page.push(ollie_core::ComputerActivity {
                     cursor: (id, index as i64),
                     thread_id: row.get(1).map_err(storage_err)?,

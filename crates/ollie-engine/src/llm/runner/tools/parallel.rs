@@ -3,13 +3,13 @@
 use super::{Output, Session, INVALID};
 use crate::llm::runner::{empty_outcome, payload, wire};
 use ollie_agents::AgentTurnOutcome;
-use ollie_core::{ToolCallRecord, ToolCallStatus};
+use ollie_core::{ToolCallRecord, ToolCallStatus, TOOL_PARALLEL_TASKS};
 use serde_json::{json, Value};
 use std::time::Duration;
 
 pub(super) fn definition() -> Value {
     json!({"type":"function","function":{
-        "name":"parallel_tasks",
+        "name":TOOL_PARALLEL_TASKS,
         "description":"Run 2 or 3 independent analysis tasks with the same model in parallel, once per turn. Uses additional model quota. Send only essential task text. Children have no other context or tools. Synthesize the results yourself.",
         "parameters":{"type":"object","properties":{"tasks":{"type":"array","minItems":2,"maxItems":3,
             "items":{"type":"string","maxLength":2000}}},"required":["tasks"],"additionalProperties":false}

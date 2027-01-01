@@ -2,6 +2,7 @@
 //! option or command. Discover changes before filtering, including both sides
 //! of renames, and build patches only from permitted blobs and pinned reads.
 use super::{allowed, Call, CancellationToken, INVALID, MAX_RESULT, TRUNCATED, UNAVAILABLE};
+use ollie_core::{TOOL_GIT_DIFF, TOOL_GIT_STATUS};
 use ollie_workspace::files::{check_path, open_filtered, preview_filtered, GENERATED_DIRECTORIES};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,13 +25,13 @@ type Result<T> = std::result::Result<T, &'static str>;
 pub(super) fn definitions() -> Value {
     json!([
         {"type":"function","function":{
-            "name":"git_status",
+            "name":TOOL_GIT_STATUS,
             "description":"List visible changes in the current Git worktree. XY means staged and unstaged status, ?? means untracked. Sensitive files, links and submodules are omitted.",
             "parameters":{"type":"object","properties":{},"additionalProperties":false}
         }},
         {"type":"function","function":{
-            "name":"git_diff",
-            "description":"Show tracked text patches in the current worktree. Defaults to unstaged (index vs disk). Set staged to true for HEAD vs index. Optional path selects one exact project-relative file. Use read_file for untracked files.",
+            "name":TOOL_GIT_DIFF,
+            "description":"Show tracked text patches in the current worktree. Defaults to unstaged (index vs disk). Set staged to true for HEAD vs index. Optional path selects one exact project-relative file. Use ollie_tool_read_file for untracked files.",
             "parameters":{"type":"object","properties":{
                 "path":{"type":"string","minLength":1},"staged":{"type":"boolean"}
             },"additionalProperties":false}
@@ -70,10 +71,10 @@ impl Git {
             return Err(INVALID);
         }
         match call.name.as_str() {
-            "git_status" => serde_json::from_str::<Status>(&call.arguments)
+            TOOL_GIT_STATUS => serde_json::from_str::<Status>(&call.arguments)
                 .map(|_| Self(None))
                 .map_err(|_| INVALID),
-            "git_diff" => {
+            TOOL_GIT_DIFF => {
                 let args: Diff = serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;
                 if args.path.as_deref().is_some_and(|p| !allowed_path(p)) {
                     return Err(UNAVAILABLE);
@@ -536,7 +537,7 @@ impl<'a> Repo<'a> {
         if change.unmerged {
             // A conflict has multiple index stages, not a single blob pair.
             return Ok(format!(
-                "{} {label} [unmerged; inspect the worktree with read_file if present]\n",
+                "{} {label} [unmerged; inspect the worktree with ollie_tool_read_file if present]\n",
                 change.xy
             ));
         }
@@ -649,7 +650,7 @@ mod tests {
 
     #[test]
     fn only_two_fixed_operations_and_exact_paths_are_accepted() {
-        assert!(parse("git_status", json!({"flag":"--branch"})).is_err());
+        assert!(parse("ollie_tool_git_status", json!({"flag":"--branch"})).is_err());
         assert!(parse("git_command", json!({})).is_err());
         for args in [
             json!([]),
@@ -664,13 +665,13 @@ mod tests {
             json!({"rev":"HEAD~1"}),
             json!({"args":["-p"]}),
         ] {
-            assert!(parse("git_diff", args).is_err());
+            assert!(parse("ollie_tool_git_diff", args).is_err());
         }
         let root = project();
         let project_child = root.path().join("subproject");
         fs::create_dir(&project_child).unwrap();
         let run = |cancel: &CancellationToken| {
-            parse("git_status", json!({}))
+            parse("ollie_tool_git_status", json!({}))
                 .unwrap()
                 .execute(&project_child, cancel)
                 .unwrap_err()
@@ -693,19 +694,19 @@ mod tests {
             git(root, &["commit", "-qm", version]);
         }
         git(root, &["read-tree", "-m", "HEAD~2", "HEAD", "HEAD~1"]);
-        let status = inspect(root, "git_status", json!({}));
+        let status = inspect(root, "ollie_tool_git_status", json!({}));
         assert_eq!(status, "UU conflict.txt\n");
         for args in [
             json!({}),
             json!({"staged":true}),
             json!({"path":"conflict.txt"}),
         ] {
-            let text = inspect(root, "git_diff", args);
+            let text = inspect(root, "ollie_tool_git_diff", args);
             assert!(text.contains("UU conflict.txt [unmerged"), "{text}");
             assert!(!text.contains("private") && !text.contains(".env"));
         }
         assert_eq!(
-            inspect(root, "git_diff", json!({"path":"other"})),
+            inspect(root, "ollie_tool_git_diff", json!({"path":"other"})),
             "[no visible changes]"
         );
     }
@@ -748,22 +749,22 @@ mod tests {
         let file = root.join("代码 notes.txt");
         fs::write(&file, "original\n").unwrap();
         git(root, &["add", "-A"]);
-        assert!(inspect(root, "git_diff", json!({"staged":true})).contains("+original"));
+        assert!(inspect(root, "ollie_tool_git_diff", json!({"staged":true})).contains("+original"));
         git(root, &["commit", "-qm", "base"]);
         fs::write(&file, "staging\n").unwrap();
         git(root, &["add", "-A"]);
         fs::write(&file, "modified\n").unwrap();
         fs::write(root.join("other"), "untracked contents\n").unwrap();
         let index = fs::read(root.join(".git/index")).unwrap();
-        let status = inspect(root, "git_status", json!({}));
+        let status = inspect(root, "ollie_tool_git_status", json!({}));
         assert!(
             status.contains("MM 代码 notes.txt") && status.contains("?? other"),
             "{status}"
         );
-        let unstaged = inspect(root, "git_diff", json!({"path":"代码 notes.txt"}));
+        let unstaged = inspect(root, "ollie_tool_git_diff", json!({"path":"代码 notes.txt"}));
         assert!(unstaged.contains("-staging") && unstaged.contains("+modified"));
         assert!(!unstaged.contains("original"));
-        let staged = inspect(root, "git_diff", json!({"staged":true}));
+        let staged = inspect(root, "ollie_tool_git_diff", json!({"staged":true}));
         assert!(staged.contains("-original") && staged.contains("+staging"));
         assert!(!staged.contains("modified") && !staged.contains("untracked contents"));
         assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
@@ -798,10 +799,10 @@ mod tests {
             fs::hard_link(root.join(".env.local"), root.join("alias")).unwrap();
         }
         for text in [
-            inspect(root, "git_status", json!({})),
-            inspect(root, "git_diff", json!({"staged":true})),
-            inspect(root, "git_diff", json!({"staged":true,"path":"now_public"})),
-            inspect(root, "git_diff", json!({})),
+            inspect(root, "ollie_tool_git_status", json!({})),
+            inspect(root, "ollie_tool_git_diff", json!({"staged":true})),
+            inspect(root, "ollie_tool_git_diff", json!({"staged":true,"path":"now_public"})),
+            inspect(root, "ollie_tool_git_diff", json!({})),
         ] {
             for denied in [
                 ".env",
@@ -816,7 +817,7 @@ mod tests {
                 assert!(!text.contains(denied), "{text}");
             }
         }
-        assert!(inspect(root, "git_diff", json!({})).contains("-visible deletion"));
+        assert!(inspect(root, "ollie_tool_git_diff", json!({})).contains("-visible deletion"));
     }
 
     #[test]
@@ -829,14 +830,14 @@ mod tests {
             format!("gitdir: {}\n", root.join(".git").display()),
         )
         .unwrap();
-        assert!(parse("git_status", json!({}))
+        assert!(parse("ollie_tool_git_status", json!({}))
             .unwrap()
             .execute(other.path(), &CancellationToken::new())
             .is_err());
         fs::write(root.join("binary"), b"private\x00hidden").unwrap();
         fs::write(root.join("large"), "private".repeat(MAX_FILE / 7 + 1)).unwrap();
         git(root, &["add", "-f", "."]);
-        let diff = inspect(root, "git_diff", json!({"staged":true}));
+        let diff = inspect(root, "ollie_tool_git_diff", json!({"staged":true}));
         assert_eq!(diff.matches("[binary or large file omitted]").count(), 2);
         assert!(!diff.contains("private"));
     }
@@ -874,7 +875,7 @@ mod tests {
         fs::write(root.join("note"), "main private\n").unwrap();
         fs::write(linked.join("note"), "字".repeat(MAX_RESULT)).unwrap();
         for path in [&linked, &linked.canonicalize().unwrap()] {
-            let diff = inspect(path, "git_diff", json!({}));
+            let diff = inspect(path, "ollie_tool_git_diff", json!({}));
             assert!(diff.contains("+字") && diff.ends_with(TRUNCATED));
             assert!(diff.len() <= MAX_RESULT && !diff.contains("private"));
         }
@@ -891,9 +892,9 @@ mod tests {
         fs::write(&file, "staged\n").unwrap();
         git(&root, &["add", "-A"]);
         fs::write(&file, "working\n").unwrap();
-        assert_eq!(inspect(&root, "git_status", json!({})), "MM note\n");
-        assert!(inspect(&root, "git_diff", json!({"staged":true})).contains("+staged"));
-        assert!(inspect(&root, "git_diff", json!({})).contains("+working"));
+        assert_eq!(inspect(&root, "ollie_tool_git_status", json!({})), "MM note\n");
+        assert!(inspect(&root, "ollie_tool_git_diff", json!({"staged":true})).contains("+staged"));
+        assert!(inspect(&root, "ollie_tool_git_diff", json!({})).contains("+working"));
     }
 
     #[cfg(unix)]
@@ -914,7 +915,7 @@ mod tests {
         ] {
             git(root, &["config", setting, "touch attempted; cat"]);
         }
-        let diff = inspect(root, "git_diff", json!({}));
+        let diff = inspect(root, "ollie_tool_git_diff", json!({}));
         assert!(diff.contains("+visible change"));
         assert!(!root.join("attempted").exists());
     }

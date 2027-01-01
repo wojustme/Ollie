@@ -63,7 +63,7 @@ fn tool_step(protocol: LlmProtocol) -> String {
                 None
             ),
             choice(
-                json!({"reasoning_content":"signature","tool_calls":[{"index":0,"id":"call","function":{"name":"list_files","arguments":"{}"}}]}),
+                json!({"reasoning_content":"signature","tool_calls":[{"index":0,"id":"call","function":{"name":"ollie_tool_list_files","arguments":"{}"}}]}),
                 Some("tool_calls")
             ),
             USAGE,
@@ -71,10 +71,10 @@ fn tool_step(protocol: LlmProtocol) -> String {
         ),
         OpenaiResponses => events(vec![
             json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs","summary":[],"encrypted_content":SIGNATURE}}),
-            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc","call_id":"call","name":"list_files","arguments":""}}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc","call_id":"call","name":"ollie_tool_list_files","arguments":""}}),
             json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc","delta":"{"}),
             json!({"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc","delta":"}"}),
-            json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc","call_id":"call","name":"list_files","arguments":"{}","status":"completed"}}),
+            json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc","call_id":"call","name":"ollie_tool_list_files","arguments":"{}","status":"completed"}}),
             json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":4},"output_tokens":3}}}),
         ]),
         AnthropicMessages => events(vec![
@@ -83,7 +83,7 @@ fn tool_step(protocol: LlmProtocol) -> String {
             json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"not-for-display"}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":SIGNATURE}}),
             json!({"type":"content_block_stop","index":0}),
-            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call","name":"list_files","input":{}}}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call","name":"ollie_tool_list_files","input":{}}}),
             json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
             json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"\"}"}}),
             json!({"type":"content_block_stop","index":1}),
@@ -93,8 +93,8 @@ fn tool_step(protocol: LlmProtocol) -> String {
         GoogleGenerativeAi => events(vec![json!({
             "candidates":[{"content":{"role":"model","parts":[
               {"thought":true,"text":"not-for-display"},
-              {"thoughtSignature":SIGNATURE,"functionCall":{"name":"list_files","args":{}}},
-              {"functionCall":{"id":"call","name":"list_files","args":{}}}
+              {"thoughtSignature":SIGNATURE,"functionCall":{"name":"ollie_tool_list_files","args":{}}},
+              {"functionCall":{"id":"call","name":"ollie_tool_list_files","args":{}}}
             ]},"finishReason":"STOP"}],
             "usageMetadata":{"promptTokenCount":12,"cachedContentTokenCount":4,"thoughtsTokenCount":2,"candidatesTokenCount":1}
         })]),
@@ -192,12 +192,12 @@ async fn private_tool_continuations_usage_and_multimodal_input_are_protocol_spec
         assert_eq!(
             names,
             [
-                "list_files",
-                "read_file",
-                "search_text",
-                "git_status",
-                "git_diff",
-                "update_plan"
+                "ollie_tool_list_files",
+                "ollie_tool_read_file",
+                "ollie_tool_search_text",
+                "ollie_tool_git_status",
+                "ollie_tool_git_diff",
+                "ollie_tool_update_plan"
             ]
         );
         assert!(!first.to_string().contains(SIGNATURE));
@@ -224,7 +224,7 @@ async fn private_tool_continuations_usage_and_multimodal_input_are_protocol_spec
             OpenaiResponses => {
                 assert_eq!(first["store"], false);
                 assert_eq!(first["include"][0], "reasoning.encrypted_content");
-                assert_eq!(first["tools"][0]["name"], "list_files");
+                assert_eq!(first["tools"][0]["name"], "ollie_tool_list_files");
                 assert_eq!(first["input"][1]["content"][1]["image_url"], IMAGE);
                 assert_eq!(first["reasoning"]["effort"], "medium");
                 assert_eq!(next["input"][2]["encrypted_content"], SIGNATURE);
@@ -264,7 +264,7 @@ async fn private_tool_continuations_usage_and_multimodal_input_are_protocol_spec
                     SIGNATURE
                 );
                 let results = &next["contents"][2]["parts"];
-                assert_eq!(results[0]["functionResponse"]["name"], "list_files");
+                assert_eq!(results[0]["functionResponse"]["name"], "ollie_tool_list_files");
                 assert!(results[0]["functionResponse"].get("id").is_none());
                 assert_eq!(results[1]["functionResponse"]["id"], "call");
             }
@@ -465,7 +465,7 @@ fn plan_tool(namespace: &str) -> String {
         "type":"response.completed",
         "response":{"status":"completed","output":[
             {"type":"reasoning","id":"rs","encrypted_content":SIGNATURE,"summary":[]},
-            {"type":"function_call","id":"fc","namespace":namespace,"name":"list_files","arguments":"{}","call_id":"plan-call","status":"completed"}
+            {"type":"function_call","id":"fc","namespace":namespace,"name":"ollie_tool_list_files","arguments":"{}","call_id":"plan-call","status":"completed"}
         ]}
     })]))
 }
@@ -554,11 +554,11 @@ async fn chatgpt_uses_stateless_responses_and_replays_only_authorized_project_fu
         assert_eq!(body["input"][2]["content"][1]["image_url"], IMAGE);
         assert_eq!(body["tools"][0]["type"], "namespace");
         assert_eq!(body["tools"][0]["name"], "ollie_project");
-        assert_eq!(body["tools"][0]["tools"][0]["name"], "list_files");
-        assert_eq!(body["tools"][0]["tools"][1]["name"], "read_file");
-        assert_eq!(body["tools"][0]["tools"][2]["name"], "search_text");
-        assert_eq!(body["tools"][0]["tools"][3]["name"], "git_status");
-        assert_eq!(body["tools"][0]["tools"][4]["name"], "git_diff");
+        assert_eq!(body["tools"][0]["tools"][0]["name"], "ollie_tool_list_files");
+        assert_eq!(body["tools"][0]["tools"][1]["name"], "ollie_tool_read_file");
+        assert_eq!(body["tools"][0]["tools"][2]["name"], "ollie_tool_search_text");
+        assert_eq!(body["tools"][0]["tools"][3]["name"], "ollie_tool_git_status");
+        assert_eq!(body["tools"][0]["tools"][4]["name"], "ollie_tool_git_diff");
     }
     assert_eq!(bodies[1]["input"][3]["encrypted_content"], SIGNATURE);
     assert_eq!(bodies[1]["input"][4]["namespace"], "ollie_project");
@@ -688,7 +688,7 @@ fn chatgpt_screen_is_an_image_only_on_the_next_tool_followup() {
         conversation.record(
             &t,
             vec![json!({
-                "type":"function_call","name":"browser_screenshot","namespace":"ollie_project",
+                "type":"function_call","name":"ollie_tool_browser_screenshot","namespace":"ollie_project",
                 "call_id":id,"arguments":"{}"
             })],
             vec![result],
@@ -762,7 +762,7 @@ fn visual_context_retains_last_two_screenshots_and_survives_snapshot() {
     record(
         &mut conversation,
         "c1",
-        "computer_type",
+        "ollie_tool_computer_type",
         json!({"role":"tool","tool_call_id":"c1","content":"typed","_screen":img1}),
     );
     let f1 = conversation.frame(&t, false).unwrap().body;
@@ -774,7 +774,7 @@ fn visual_context_retains_last_two_screenshots_and_survives_snapshot() {
     record(
         &mut conversation,
         "c2",
-        "computer_key",
+        "ollie_tool_computer_key",
         json!({"role":"tool","tool_call_id":"c2","content":"pressed","_screen":img2}),
     );
     let f2 = conversation.frame(&t, false).unwrap().body;
@@ -790,7 +790,7 @@ fn visual_context_retains_last_two_screenshots_and_survives_snapshot() {
     record(
         &mut conversation,
         "c3",
-        "computer_snapshot",
+        "ollie_tool_computer_snapshot",
         json!({"role":"tool","tool_call_id":"c3","content":"tree"}),
     );
     let f3 = conversation.frame(&t, false).unwrap().body;
@@ -802,7 +802,7 @@ fn visual_context_retains_last_two_screenshots_and_survives_snapshot() {
     record(
         &mut conversation,
         "c4",
-        "computer_snapshot",
+        "ollie_tool_computer_snapshot",
         json!({"role":"tool","tool_call_id":"c4","content":"tree2"}),
     );
     let f4 = conversation.frame(&t, false).unwrap().body;

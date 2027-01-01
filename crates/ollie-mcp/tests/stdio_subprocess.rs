@@ -189,44 +189,44 @@ async fn subprocess_initialize_lists_17_tools_and_enforces_plan_mode() {
         .collect();
 
     for ro_name in [
-        "browser_status",
-        "browser_tabs",
-        "browser_snapshot",
-        "browser_screenshot",
-        "browser_console_messages",
+        "ollie_tool_browser_status",
+        "ollie_tool_browser_tabs",
+        "ollie_tool_browser_snapshot",
+        "ollie_tool_browser_screenshot",
+        "ollie_tool_browser_console_messages",
     ] {
         assert_eq!(hints.get(ro_name), Some(&true), "{ro_name} must be readOnlyHint=true");
     }
 
     for rw_name in [
-        "browser_navigate",
-        "browser_tab_new",
-        "browser_tab_select",
-        "browser_tab_close",
-        "browser_close",
-        "browser_click",
-        "browser_fill",
-        "browser_press_key",
-        "browser_select_option",
-        "browser_scroll",
-        "browser_wait_for",
-        "browser_evaluate",
+        "ollie_tool_browser_navigate",
+        "ollie_tool_browser_tab_new",
+        "ollie_tool_browser_tab_select",
+        "ollie_tool_browser_tab_close",
+        "ollie_tool_browser_close",
+        "ollie_tool_browser_click",
+        "ollie_tool_browser_fill",
+        "ollie_tool_browser_press_key",
+        "ollie_tool_browser_select_option",
+        "ollie_tool_browser_scroll",
+        "ollie_tool_browser_wait_for",
+        "ollie_tool_browser_evaluate",
     ] {
         assert_eq!(hints.get(rw_name), Some(&false), "{rw_name} must be readOnlyHint=false");
     }
 
-    // Read-only browser_status succeeds in Plan mode.
-    let status_res = proc.call_tool("browser_status", json!({})).await;
+    // Read-only ollie_tool_browser_status succeeds in Plan mode.
+    let status_res = proc.call_tool("ollie_tool_browser_status", json!({})).await;
     assert_eq!(status_res["isError"], false);
 
-    // Interactive browser_click is denied in Plan mode.
+    // Interactive ollie_tool_browser_click is denied in Plan mode.
     let click_res = proc
-        .call_tool("browser_click", json!({ "ref": "e1" }))
+        .call_tool("ollie_tool_browser_click", json!({ "ref": "e1" }))
         .await;
     assert_eq!(click_res["isError"], true);
     let msg = click_res["content"][0]["text"].as_str().unwrap();
     assert!(
-        msg.contains("Denied in Plan mode") && msg.contains("browser_click"),
+        msg.contains("Denied in Plan mode") && msg.contains("ollie_tool_browser_click"),
         "unexpected plan denial message: {msg}"
     );
 
@@ -294,7 +294,7 @@ async fn subprocess_live_headless_browser_roundtrip() {
 
     // 1. Navigate
     let nav = proc
-        .call_tool("browser_navigate", json!({ "url": data_url }))
+        .call_tool("ollie_tool_browser_navigate", json!({ "url": data_url }))
         .await;
     assert_eq!(nav["isError"], false, "navigate failed: {nav}");
     assert!(nav["content"][0]["text"]
@@ -303,7 +303,7 @@ async fn subprocess_live_headless_browser_roundtrip() {
         .contains("Ollie MCP Live Test"));
 
     // 2. Snapshot & extract element refs
-    let snap = proc.call_tool("browser_snapshot", json!({})).await;
+    let snap = proc.call_tool("ollie_tool_browser_snapshot", json!({})).await;
     assert_eq!(snap["isError"], false, "snapshot failed: {snap}");
     let tree = snap["content"][0]["text"].as_str().unwrap();
     let input_ref = extract_ref_from_snapshot(tree, "textbox", "Message")
@@ -314,7 +314,7 @@ async fn subprocess_live_headless_browser_roundtrip() {
     // 3. Fill textbox
     let fill = proc
         .call_tool(
-            "browser_fill",
+            "ollie_tool_browser_fill",
             json!({ "ref": input_ref, "text": "Hello MCP 你好", "submit": false }),
         )
         .await;
@@ -322,14 +322,14 @@ async fn subprocess_live_headless_browser_roundtrip() {
 
     // 4. Click submit button
     let click = proc
-        .call_tool("browser_click", json!({ "ref": submit_ref }))
+        .call_tool("ollie_tool_browser_click", json!({ "ref": submit_ref }))
         .await;
     assert_eq!(click["isError"], false, "click failed: {click}");
 
-    // 5. Verify DOM result via browser_wait_for + browser_evaluate
+    // 5. Verify DOM result via ollie_tool_browser_wait_for
     let waited = proc
         .call_tool(
-            "browser_wait_for",
+            "ollie_tool_browser_wait_for",
             json!({ "text": "Echo: Hello MCP 你好", "selector": "#result", "timeout_ms": 5000 }),
         )
         .await;
@@ -337,7 +337,7 @@ async fn subprocess_live_headless_browser_roundtrip() {
 
     // 6. Screenshot returns BOTH text metadata and valid PNG image block
     let shot = proc
-        .call_tool("browser_screenshot", json!({ "full_page": false }))
+        .call_tool("ollie_tool_browser_screenshot", json!({ "full_page": false }))
         .await;
     assert_eq!(shot["isError"], false, "screenshot failed: {shot}");
     let blocks = shot["content"].as_array().unwrap();
@@ -354,7 +354,7 @@ async fn subprocess_live_headless_browser_roundtrip() {
     assert_eq!(&png_bytes[0..8], PNG_MAGIC, "screenshot must be valid PNG");
 
     // 7. Close managed browser cleanly
-    let closed = proc.call_tool("browser_close", json!({})).await;
+    let closed = proc.call_tool("ollie_tool_browser_close", json!({})).await;
     assert_eq!(closed["isError"], false, "browser_close failed: {closed}");
     assert!(closed["content"][0]["text"]
         .as_str()
@@ -456,7 +456,7 @@ async fn relay_uses_existing_tab_enforces_mode_and_revokes_on_disconnect() {
         agent
             .send_notification("notifications/initialized", None)
             .await;
-        let snap = agent.call_tool("browser_snapshot", json!({})).await;
+        let snap = agent.call_tool("ollie_tool_browser_snapshot", json!({})).await;
         assert_eq!(snap["isError"], false, "sign-in snapshot failed: {snap}");
         assert!(
             snap["content"][0]["text"]
@@ -465,7 +465,7 @@ async fn relay_uses_existing_tab_enforces_mode_and_revokes_on_disconnect() {
                 .contains("Existing session"),
             "expected the existing sign-in tab: {snap}"
         );
-        let denied = agent.call_tool("browser_tab_new", json!({})).await;
+        let denied = agent.call_tool("ollie_tool_browser_tab_new", json!({})).await;
         assert_eq!(denied["isError"], true);
         drop(plan);
         assert!(timeout(Duration::from_secs(5), agent.child.wait())
@@ -479,17 +479,17 @@ async fn relay_uses_existing_tab_enforces_mode_and_revokes_on_disconnect() {
         );
         let account = format!("{base}/account");
         let result = agent
-            .call_tool("browser_navigate", json!({"url": account}))
+            .call_tool("ollie_tool_browser_navigate", json!({"url": account}))
             .await;
         assert_eq!(result["isError"], false, "navigation failed: {result}");
         let ready = agent
             .call_tool(
-                "browser_wait_for",
+                "ollie_tool_browser_wait_for",
                 json!({"text": "Welcome back", "selector": "h1", "timeout_ms": 10000}),
             )
             .await;
         assert_eq!(ready["isError"], false, "account page not ready: {ready}");
-        let snap = agent.call_tool("browser_snapshot", json!({})).await;
+        let snap = agent.call_tool("ollie_tool_browser_snapshot", json!({})).await;
         assert_eq!(snap["isError"], false, "account snapshot failed: {snap}");
         assert!(
             snap["content"][0]["text"]
@@ -629,14 +629,14 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
     assert_eq!(tools.len(), COMPUTER_TOOL_COUNT);
     assert_eq!(tools.len(), 14);
 
-    let win_res = plan_proc.call_tool("computer_windows", json!({})).await;
+    let win_res = plan_proc.call_tool("ollie_tool_computer_windows", json!({})).await;
     assert_eq!(win_res["isError"], false);
     assert!(win_res["content"][0]["text"]
         .as_str()
         .unwrap()
         .contains("Figma"));
 
-    let snap_res = plan_proc.call_tool("computer_snapshot", json!({})).await;
+    let snap_res = plan_proc.call_tool("ollie_tool_computer_snapshot", json!({})).await;
     assert_eq!(snap_res["isError"], false, "snapshot in plan mode failed: {snap_res}");
     let snap_json: Value =
         serde_json::from_str(snap_res["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -646,7 +646,7 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
         .contains("[u1] button \"Export\""));
 
     let denied = plan_proc
-        .call_tool("computer_click", json!({ "x": 100, "y": 100 }))
+        .call_tool("ollie_tool_computer_click", json!({ "x": 100, "y": 100 }))
         .await;
     assert_eq!(denied["isError"], true);
     assert!(denied["content"][0]["text"]
@@ -656,7 +656,7 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
 
     let denied_batch = plan_proc
         .call_tool(
-            "computer_batch",
+            "ollie_tool_computer_batch",
             json!({ "actions": [{ "action": "click", "ref": "u1" }] }),
         )
         .await;
@@ -673,14 +673,14 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
         Some(auto_bridge.relay_env()),
         Some(&workspace_dir),
     );
-    let shot = auto_proc.call_tool("computer_screenshot", json!({})).await;
+    let shot = auto_proc.call_tool("ollie_tool_computer_screenshot", json!({})).await;
     assert_eq!(shot["isError"], false);
     assert_eq!(shot["content"].as_array().unwrap().len(), 2);
     assert_eq!(shot["content"][1]["mimeType"], "image/jpeg");
 
     let click = auto_proc
         .call_tool(
-            "computer_click",
+            "ollie_tool_computer_click",
             json!({
                 "x": 200,
                 "y": 150,
@@ -695,7 +695,7 @@ async fn subprocess_computer_bridge_handshake_forwards_cwd_enforces_token_and_pl
 
     let batch = auto_proc
         .call_tool(
-            "computer_batch",
+            "ollie_tool_computer_batch",
             json!({
                 "actions": [
                     { "action": "focus", "window_id": 101 },
@@ -747,7 +747,7 @@ async fn subprocess_standalone_computer_suite_registers_14_tools_and_enforces_pl
     assert_eq!(tools.len(), 14);
 
     let denied = proc
-        .call_tool("computer_key", json!({ "key": "Enter" }))
+        .call_tool("ollie_tool_computer_key", json!({ "key": "Enter" }))
         .await;
     assert_eq!(denied["isError"], true);
     assert!(denied["content"][0]["text"]
@@ -757,7 +757,7 @@ async fn subprocess_standalone_computer_suite_registers_14_tools_and_enforces_pl
 
     let denied_batch = proc
         .call_tool(
-            "computer_batch",
+            "ollie_tool_computer_batch",
             json!({ "actions": [{ "action": "key", "key": "Enter" }] }),
         )
         .await;

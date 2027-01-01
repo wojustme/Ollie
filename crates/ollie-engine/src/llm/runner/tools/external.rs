@@ -7,8 +7,12 @@ use crate::{
 };
 use ollie_agents::{protocol::ApprovalPrompt, ResolvedMcpServer};
 use ollie_core::{
-    AgentExecutionMode as Mode, BrowserUseSettings, BuiltinToolGrant as Grant, ComputerUseSettings,
-    LlmModel, OllieError, OllieResult, ThreadComputerScope,
+    is_browser_tool, is_computer_tool, AgentExecutionMode as Mode, BrowserUseSettings,
+    BuiltinToolGrant as Grant, ComputerUseSettings, LlmModel, OllieError, OllieResult,
+    ThreadComputerScope, MCP_CALL_TOOL, MCP_LIST_TOOLS, TOOL_BROWSER_CLOSE, TOOL_BROWSER_EVALUATE,
+    TOOL_BROWSER_NAVIGATE, TOOL_BROWSER_STATUS, TOOL_BROWSER_TAB_CLOSE, TOOL_BROWSER_TAB_NEW,
+    TOOL_BROWSER_TAB_SELECT, TOOL_COMPUTER_BATCH, TOOL_COMPUTER_SNAPSHOT, TOOL_COMPUTER_WINDOWS,
+    TOOL_PARALLEL_TASKS, TOOL_WEB_FETCH, TOOL_WEB_SEARCH,
 };
 use ollie_mcp::{BrowserToolSuite, ContentBlock, ToolCallOutput, ToolRegistry};
 use serde_json::{json, Value};
@@ -103,17 +107,17 @@ fn validate_schema_args<'a>(
 }
 
 fn check_navigation(name: &str, args: &Value) -> Result<(), String> {
-    if name != "browser_navigate" && name != "browser_tab_new" {
+    if name != TOOL_BROWSER_NAVIGATE && name != TOOL_BROWSER_TAB_NEW {
         return Ok(());
     }
     let fields = args.as_object().ok_or(INVALID)?;
-    if fields.is_empty() && name == "browser_tab_new" {
+    if fields.is_empty() && name == TOOL_BROWSER_TAB_NEW {
         return Ok(());
     }
     if fields.len() != 1 {
         return Err(INVALID.into());
     }
-    if name == "browser_navigate"
+    if name == TOOL_BROWSER_NAVIGATE
         && matches!(args["action"].as_str(), Some("back" | "forward" | "reload"))
     {
         return Ok(());
@@ -172,12 +176,12 @@ fn mcp_definitions(servers: &[ResolvedMcpServer]) -> Vec<Value> {
     let id = json!({"type":"string","enum":ids});
     vec![
         json!({"type":"function","function":{
-            "name":"mcp_list_tools",
+            "name":MCP_LIST_TOOLS,
             "description":"Start an enabled MCP server and list the names, descriptions and input schemas of its tools. Inspect them before calling one.",
             "parameters":{"type":"object","properties":{"server":id},"required":["server"],"additionalProperties":false}
         }}),
         json!({"type":"function","function":{
-            "name":"mcp_call_tool",
+            "name":MCP_CALL_TOOL,
             "description":"Call one tool by its exact name on an enabled MCP server. Use arguments matching its listed input schema. Each call starts a fresh session.",
             "parameters":{"type":"object","properties":{"server":id,"tool":{"type":"string"},"arguments":{"type":"object","additionalProperties":true}},
                 "required":["server","tool","arguments"],"additionalProperties":false}
@@ -298,11 +302,11 @@ impl External {
             // No unbounded script execution or batches behind a single confirmation.
             if matches!(
                 spec.name.as_str(),
-                "browser_evaluate"
-                    | "computer_batch"
-                    | "browser_close"
-                    | "browser_tab_close"
-                    | "browser_status"
+                TOOL_BROWSER_EVALUATE
+                    | TOOL_COMPUTER_BATCH
+                    | TOOL_BROWSER_CLOSE
+                    | TOOL_BROWSER_TAB_CLOSE
+                    | TOOL_BROWSER_STATUS
             ) || (!model.vision && spec.name.ends_with("_screenshot"))
             {
                 continue;
@@ -312,13 +316,13 @@ impl External {
             if !model.vision && schema["properties"]["capture_after"].is_object() {
                 schema["properties"]["capture_after"]["enum"] = json!(["none", "snapshot"]);
             }
-            let description = if spec.name == "browser_tab_select" {
+            let description = if spec.name == TOOL_BROWSER_TAB_SELECT {
                 schema = json!({"type":"object","properties":{"target_id":{"type":"string","minLength":1}},"required":["target_id"],"additionalProperties":false});
-                "Select a web page using the complete target_id from browser_tabs. Never guess an index or prefix."
-            } else if spec.name == "computer_windows" {
-                "List visible windows once, preferably filtered by app. If the app is known, call computer_open_app directly. After a failed action read the target window, not the whole desktop."
-            } else if spec.name == "computer_snapshot" {
-                "Inspect the target window's accessibility tree. Pass complete, fresh element refs to computer_click, computer_type or computer_scroll, one action at a time."
+                "Select a web page using the complete target_id from ollie_tool_browser_tabs. Never guess an index or prefix."
+            } else if spec.name == TOOL_COMPUTER_WINDOWS {
+                "List visible windows once, preferably filtered by app. If the app is known, call ollie_tool_computer_open_app directly. After a failed action read the target window, not the whole desktop."
+            } else if spec.name == TOOL_COMPUTER_SNAPSHOT {
+                "Inspect the target window's accessibility tree. Pass complete, fresh element refs to ollie_tool_computer_click, ollie_tool_computer_type or ollie_tool_computer_scroll, one action at a time."
             } else {
                 &spec.description
             };
@@ -387,7 +391,7 @@ impl External {
         let paused = self.web.paused();
         self.definitions
             .iter()
-            .filter(move |d| !paused || d["function"]["name"] != "web_search")
+            .filter(move |d| !paused || d["function"]["name"] != TOOL_WEB_SEARCH)
     }
 
     pub(in crate::llm::runner) fn permits(&self, name: &str) -> bool {
@@ -415,14 +419,14 @@ impl External {
             .map_err(|_| format!("{INVALID} Arguments for {name} must be valid JSON."))?;
         let _fields = validate_schema_args(name, schema, &args)?;
         let (category, target) = match name {
-            "parallel_tasks" => {
+            TOOL_PARALLEL_TASKS => {
                 let count = super::parallel::tasks(&args)?.len();
                 (Grant::Parallel, format!("{model_id} × {count}"))
             }
-            "web_search" | "web_fetch" => (Grant::Web, self.web.target(name, &args)?),
-            "mcp_list_tools" | "mcp_call_tool" => {
+            TOOL_WEB_SEARCH | TOOL_WEB_FETCH => (Grant::Web, self.web.target(name, &args)?),
+            MCP_LIST_TOOLS | MCP_CALL_TOOL => {
                 let server = self.server(&args)?;
-                if name == "mcp_call_tool"
+                if name == MCP_CALL_TOOL
                     && (!args["arguments"].is_object()
                         || args["tool"].as_str().is_none_or(|t| {
                             t.is_empty() || t.len() > 128 || t.chars().any(char::is_control)
@@ -432,9 +436,9 @@ impl External {
                 }
                 (Grant::Mcp, format!("MCP · {}", server.id))
             }
-            s if s.starts_with("browser_") => {
+            s if is_browser_tool(s) => {
                 check_navigation(s, &args)?;
-                if s == "browser_tab_select"
+                if s == TOOL_BROWSER_TAB_SELECT
                     && args["target_id"].as_str().is_none_or(|id| {
                         id.is_empty() || id.trim() != id || id.chars().any(char::is_control)
                     })
@@ -446,7 +450,7 @@ impl External {
                     self.browser.as_ref().ok_or(INVALID)?.target.clone(),
                 )
             }
-            s if s.starts_with("computer_") => {
+            s if is_computer_tool(s) => {
                 if !self.vision
                     && ["capture_after", "captureAfter"].iter().any(|k| {
                         args[*k]
@@ -562,13 +566,13 @@ impl External {
             }
             Grant::Browser | Grant::Computer => {
                 let future = async {
-                    if action.name == "browser_tab_select" {
+                    if action.name == TOOL_BROWSER_TAB_SELECT {
                         let browser = self.browser.as_ref().ok_or(INVALID)?;
                         let id = action.arguments["target_id"].as_str().ok_or(INVALID)?;
                         return Ok(match browser.manager.tab_select_exact(id).await {
                             Ok(tab) => ToolCallOutput::json(&json!(tab)),
                             Err(_) => ToolCallOutput::error(
-                                "Tab unavailable. Use browser_tabs and select an exact target ID.",
+                                "Tab unavailable. Use ollie_tool_browser_tabs and select an exact target ID.",
                             ),
                         });
                     }
@@ -618,7 +622,7 @@ fn computer_receipt(
         return fields.remove(0);
     };
 
-    if name == "computer_windows" {
+    if name == TOOL_COMPUTER_WINDOWS {
         if let Some(windows) = data["windows"].as_array_mut() {
             // Always use fresh, authorized OS data. Compress identical lists
             // only after re-enumerating, never cache the authorization decision.
@@ -635,7 +639,7 @@ fn computer_receipt(
                 }
             }
             if repeat {
-                data["hint"] = json!("Window list unchanged. Use computer_open_app by name, or inspect a listed window by ID.");
+                data["hint"] = json!("Window list unchanged. Use ollie_tool_computer_open_app by name, or inspect a listed window by ID.");
             }
             *text = data.to_string();
         }
@@ -751,6 +755,7 @@ fn suite_result(result: ToolCallOutput, vision: bool) -> ResultData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ollie_core::{TOOL_COMPUTER_FOCUS_WINDOW, TOOL_COMPUTER_SCREENSHOT, TOOL_COMPUTER_TYPE};
 
     #[test]
     fn computer_receipt_redacts_private_content_and_compacts_only_unchanged_lists() {
@@ -760,12 +765,12 @@ mod tests {
             "targetWindowTitle":"private","targetWindowId":12,"text":"private",
             "sessionReset":false,"verified":false,"route":"bad: private"
         }).to_string());
-        let receipt = computer_receipt("computer_type", &mut result, &previous);
+        let receipt = computer_receipt(TOOL_COMPUTER_TYPE, &mut result, &previous);
         assert_eq!(receipt, "failed window=12 driver=cua code=target_occluded verified=false sessionReset=false");
         let list = ToolCallOutput::json(&json!({"windows":[{"windowId":12,"title":"private","appName":"Note"}]}));
         for repeated in [false,true] {
             let mut copy = list.clone();
-            let receipt = computer_receipt("computer_windows", &mut copy, &previous);
+            let receipt = computer_receipt(TOOL_COMPUTER_WINDOWS, &mut copy, &previous);
             assert_eq!(receipt, "completed windows=1");
             let text = suite_result(copy, false).text;
             assert_eq!(text.contains("private"), !repeated);
@@ -787,7 +792,7 @@ mod tests {
             })
             .to_string(),
         );
-        let receipt = computer_receipt("computer_screenshot", &mut shot, &previous);
+        let receipt = computer_receipt(TOOL_COMPUTER_SCREENSHOT, &mut shot, &previous);
         assert!(receipt.contains("focused=false"), "receipt: {receipt}");
         assert!(receipt.contains("unchangedStreak=3"), "receipt: {receipt}");
         assert!(
@@ -806,7 +811,7 @@ mod tests {
             })
             .to_string(),
         );
-        let receipt = computer_receipt("computer_screenshot", &mut unsafe_shot, &previous);
+        let receipt = computer_receipt(TOOL_COMPUTER_SCREENSHOT, &mut unsafe_shot, &previous);
         assert!(!receipt.contains("screenshot="), "receipt: {receipt}");
     }
 
@@ -820,19 +825,19 @@ mod tests {
             "https://user:pass@example.org/",
             "chrome://version",
         ] {
-            for name in ["browser_tab_new", "browser_navigate"] {
+            for name in [TOOL_BROWSER_TAB_NEW, TOOL_BROWSER_NAVIGATE] {
                 assert!(check_navigation(name, &json!({"url":url})).is_err());
             }
         }
         assert!(check_navigation(
-            "browser_navigate",
+            TOOL_BROWSER_NAVIGATE,
             &json!({"action":"back","url":"https://example.org/"})
         )
         .is_err());
-        assert!(check_navigation("browser_tab_new", &json!({})).is_ok());
-        assert!(check_navigation("browser_navigate", &json!({"action":"reload"})).is_ok());
+        assert!(check_navigation(TOOL_BROWSER_TAB_NEW, &json!({})).is_ok());
+        assert!(check_navigation(TOOL_BROWSER_NAVIGATE, &json!({"action":"reload"})).is_ok());
         assert!(check_navigation(
-            "browser_navigate",
+            TOOL_BROWSER_NAVIGATE,
             &json!({"url":"http://localhost:8080/docs"})
         )
         .is_ok());
@@ -866,23 +871,23 @@ mod tests {
             "required": ["app"],
             "additionalProperties": false
         });
-        let missing = validate_schema_args("computer_focus_window", &schema, &json!({})).unwrap_err();
+        let missing = validate_schema_args(TOOL_COMPUTER_FOCUS_WINDOW, &schema, &json!({})).unwrap_err();
         assert!(missing.starts_with(INVALID));
-        assert!(missing.contains("Missing required argument(s) for computer_focus_window: app."));
+        assert!(missing.contains("Missing required argument(s) for ollie_tool_computer_focus_window: app."));
         assert!(missing.contains("Allowed keys: app, window_id."));
 
         let unexpected = validate_schema_args(
-            "computer_focus_window",
+            TOOL_COMPUTER_FOCUS_WINDOW,
             &schema,
             &json!({"app": "Feishu", "windowId": 12}),
         )
         .unwrap_err();
         assert!(unexpected.starts_with(INVALID));
-        assert!(unexpected.contains("Unexpected argument(s) for computer_focus_window: windowId."));
+        assert!(unexpected.contains("Unexpected argument(s) for ollie_tool_computer_focus_window: windowId."));
         assert!(unexpected.contains("Allowed keys: app, window_id."));
 
         let unsafe_key = validate_schema_args(
-            "computer_focus_window",
+            TOOL_COMPUTER_FOCUS_WINDOW,
             &schema,
             &json!({"app": "Feishu", "secret token with spaces": 1}),
         )

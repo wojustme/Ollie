@@ -159,7 +159,7 @@ pub(super) fn wrap(
             let name = native.spec().name;
             if matches!(
                 name.as_str(),
-                "computer_windows" | "computer_status" | "computer_cursor"
+                TOOL_COMPUTER_WINDOWS | TOOL_COMPUTER_STATUS | TOOL_COMPUTER_CURSOR
             ) {
                 return native;
             }
@@ -182,16 +182,16 @@ impl McpTool for Tool {
             return spec;
         }
         spec.description = match self.name.as_str() {
-            "computer_open_app" => "Open or reuse an installed application in the background by exact name (e.g. 飞书). No focus step is required for background actions. Call directly instead of enumerating windows or typing into a launcher. Returns its window and a fresh snapshot by default. Do not relaunch while it starts.",
-            "computer_screenshot" => "Capture a single window. Use its pixels once for background input. Refresh before the next coordinate action.",
-            "computer_snapshot" => "Read one window's accessibility tree. Use the complete fresh ref for a background action.",
-            "computer_focus_window" => "Bring the exact authorized window to the foreground and verify focus. Returns a fresh snapshot by default. Use computer_open_app to open an app directly.",
-            "computer_type" => "Insert text in the observed window. For clear=true provide a fresh ref. Verify before submitting with computer_key.",
-            "computer_move_drag" => "Hover or drag in the background using the last window screenshot. Drag requires from_x and from_y.",
-            "computer_batch" => "Run ordered background steps against the observed window. Stops at the first error. Each screenshot is single-use.",
-            "computer_click" => "Click by fresh ref or screenshot coordinates. A refused single click may activate and recheck the window for native recovery. Inspect the returned state before repeating or reporting success.",
-            "computer_scroll" => "Background scroll by fresh ref or window screenshot coordinates.",
-            "computer_key" => "Send a key chord in the background. Before submitting, verify the recipient and draft. Confirm the outcome in the returned state, never repeat an uncertain submission.",
+            TOOL_COMPUTER_OPEN_APP => "Open or reuse an installed application in the background by exact name (e.g. 飞书). No focus step is required for background actions. Call directly instead of enumerating windows or typing into a launcher. Returns its window and a fresh snapshot by default. Do not relaunch while it starts.",
+            TOOL_COMPUTER_SCREENSHOT => "Capture a single window. Use its pixels once for background input. Refresh before the next coordinate action.",
+            TOOL_COMPUTER_SNAPSHOT => "Read one window's accessibility tree. Use the complete fresh ref for a background action.",
+            TOOL_COMPUTER_FOCUS_WINDOW => "Bring the exact authorized window to the foreground and verify focus. Returns a fresh snapshot by default. Use ollie_tool_computer_open_app to open an app directly.",
+            TOOL_COMPUTER_TYPE => "Insert text in the observed window. For clear=true provide a fresh ref. Verify before submitting with ollie_tool_computer_key.",
+            TOOL_COMPUTER_MOVE_DRAG => "Hover or drag in the background using the last window screenshot. Drag requires from_x and from_y.",
+            TOOL_COMPUTER_BATCH => "Run ordered background steps against the observed window. Stops at the first error. Each screenshot is single-use.",
+            TOOL_COMPUTER_CLICK => "Click by fresh ref or screenshot coordinates. A refused single click may activate and recheck the window for native recovery. Inspect the returned state before repeating or reporting success.",
+            TOOL_COMPUTER_SCROLL => "Background scroll by fresh ref or window screenshot coordinates.",
+            TOOL_COMPUTER_KEY => "Send a key chord in the background. Before submitting, verify the recipient and draft. Confirm the outcome in the returned state, never repeat an uncertain submission.",
             _ => return spec,
         }.into();
         let props = &mut spec.input_schema["properties"];
@@ -200,7 +200,7 @@ impl McpTool for Tool {
                 map.remove(name);
             }
             if let Some(p) = map.get_mut("ref") {
-                p["description"] = json!("Exact current ref from computer_snapshot.");
+                p["description"] = json!("Exact current ref from ollie_tool_computer_snapshot.");
             }
             if let Some(p) = map.get_mut("window_id") {
                 p["description"] = json!("Exact authorized window ID.");
@@ -211,10 +211,10 @@ impl McpTool for Tool {
             if let Some(p) = map.get_mut("capture_after") {
                 if matches!(
                     self.name.as_str(),
-                    "computer_open_app"
-                        | "computer_focus_window"
-                        | "computer_type"
-                        | "computer_click"
+                    TOOL_COMPUTER_OPEN_APP
+                        | TOOL_COMPUTER_FOCUS_WINDOW
+                        | TOOL_COMPUTER_TYPE
+                        | TOOL_COMPUTER_CLICK
                 ) {
                     p["default"] = json!("snapshot");
                 }
@@ -239,7 +239,7 @@ impl McpTool for Tool {
         }
         let read = matches!(
             self.name.as_str(),
-            "computer_snapshot" | "computer_screenshot"
+            TOOL_COMPUTER_SNAPSHOT | TOOL_COMPUTER_SCREENSHOT
         );
         // Fail fast before launching/looping if required OS permissions are missing.
         {
@@ -248,14 +248,14 @@ impl McpTool for Tool {
                 .await
                 .ok();
             if let Some(status) = perm.filter(|p| p.supported) {
-                let needs_screen = self.name == "computer_screenshot"
+                let needs_screen = self.name == TOOL_COMPUTER_SCREENSHOT
                     || matches!(
                         args.get("capture_after")
                             .or_else(|| args.get("captureAfter"))
                             .and_then(Value::as_str),
                         Some("screenshot" | "both")
                     );
-                let needs_ax = !read || self.name == "computer_snapshot";
+                let needs_ax = !read || self.name == TOOL_COMPUTER_SNAPSHOT;
                 let mut missing = Vec::new();
                 if needs_ax && !status.accessibility_granted {
                     missing.push("accessibility");
@@ -403,7 +403,7 @@ impl McpTool for Tool {
                     if let Some((wid, app_name)) = hidden_app {
                         failure["appName"] = json!(app_name);
                         failure["hint"] = json!(format!(
-                            "Window #{wid} belongs to running app '{app_name}' that is currently hidden, minimized, or on another Space. Call computer_open_app({{\"app\":\"{app_name}\"}}) to restore it before continuing."
+                            "Window #{wid} belongs to running app '{app_name}' that is currently hidden, minimized, or on another Space. Call ollie_tool_computer_open_app({{\"app\":\"{app_name}\"}}) to restore it before continuing."
                         ));
                     } else {
                         failure["hint"] =

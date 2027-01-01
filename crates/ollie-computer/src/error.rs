@@ -44,7 +44,7 @@ pub enum ComputerError {
     WindowNotFound(String),
 
     #[error(
-        "Target window '{expected_app}' (#{expected_window_id}) is occluded at the requested point by '{occluding_app}' (#{occluding_window_id}). Call computer_focus_window first or verify the target window is visible."
+        "Target window '{expected_app}' (#{expected_window_id}) is occluded at the requested point by '{occluding_app}' (#{occluding_window_id}). Call ollie_tool_computer_focus_window first or verify the target window is visible."
     )]
     TargetOccluded {
         expected_app: String,

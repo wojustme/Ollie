@@ -26,6 +26,12 @@ use ollie_computer::{
     MAX_SNAPSHOT_TIMEOUT_MS, MIN_SNAPSHOT_MAX_DEPTH, MIN_SNAPSHOT_MAX_ELEMENTS,
     MIN_SNAPSHOT_TIMEOUT_MS,
 };
+use ollie_core::{
+    TOOL_COMPUTER_BATCH, TOOL_COMPUTER_CLICK, TOOL_COMPUTER_CURSOR, TOOL_COMPUTER_FOCUS_WINDOW,
+    TOOL_COMPUTER_KEY, TOOL_COMPUTER_MOVE_DRAG, TOOL_COMPUTER_OPEN_APP, TOOL_COMPUTER_SCREENSHOT,
+    TOOL_COMPUTER_SCROLL, TOOL_COMPUTER_SNAPSHOT, TOOL_COMPUTER_STATUS, TOOL_COMPUTER_TYPE,
+    TOOL_COMPUTER_WAIT, TOOL_COMPUTER_WINDOWS,
+};
 use serde_json::{json, Value};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -532,7 +538,7 @@ fn native_error_output(err: ComputerError) -> ToolCallOutput {
                 "retryable": true,
                 "safeToRetry": true,
                 "error": format!("Window not found: {detail}"),
-                "hint": "Call computer_windows to inspect currently available windows or computer_open_app to launch/restore the application."
+                "hint": "Call ollie_tool_computer_windows to inspect currently available windows or ollie_tool_computer_open_app to launch/restore the application."
             })
             .to_string(),
         ),
@@ -552,7 +558,7 @@ fn native_error_output(err: ComputerError) -> ToolCallOutput {
                 "occludingWindowId": occluding_window_id,
                 "occludingApp": occluding_app,
                 "error": err.to_string(),
-                "hint": "The target window was covered by another app and input was blocked to prevent misdirected typing/clicking. Call computer_focus_window on the target window or use a fresh computer_snapshot ref."
+                "hint": "The target window was covered by another app and input was blocked to prevent misdirected typing/clicking. Call ollie_tool_computer_focus_window on the target window or use a fresh ollie_tool_computer_snapshot ref."
             })
             .to_string(),
         ),
@@ -1083,7 +1089,7 @@ struct ComputerStatusTool {
 impl McpTool for ComputerStatusTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "computer_status".to_string(),
+            name: TOOL_COMPUTER_STATUS.to_string(),
             description: "Inspect OS desktop automation support, Screen Recording and Accessibility permissions, connected displays (logical bounds and scale factor), active conversation target scope, and denylist configuration."
                 .to_string(),
             input_schema: json!({
@@ -1109,7 +1115,7 @@ impl McpTool for ComputerStatusTool {
                 value["driver"] = json!(if cua { "cua" } else { "native" });
                 serialize_json_output(&value)
             }
-            Err(err) => ToolCallOutput::error(format!("computer_status task failed: {err}")),
+            Err(err) => ToolCallOutput::error(format!("ollie_tool_computer_status task failed: {err}")),
         }
     }
 }
@@ -1123,7 +1129,7 @@ struct ComputerWindowsTool {
 impl McpTool for ComputerWindowsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "computer_windows".to_string(),
+            name: TOOL_COMPUTER_WINDOWS.to_string(),
             description: "List visible (non-minimized) desktop windows within the active conversation scope, with window_id, app_name, process_name, pid, title, display_id, logical bounds, focus flag, and optional blocked_reason."
                 .to_string(),
             input_schema: json!({
@@ -1189,13 +1195,13 @@ impl McpTool for ComputerWindowsTool {
                     let filter = app_filter_for_meta.as_deref().unwrap_or("");
                     payload["titleMatchOnly"] = json!(true);
                     payload["hint"] = json!(format!(
-                        "No visible window matched application '{filter}' by app/process name (it may be hidden, minimized, or on another Space); showing title-only matches. Call computer_open_app({{\"app\":\"{filter}\"}}) to restore or launch it."
+                        "No visible window matched application '{filter}' by app/process name (it may be hidden, minimized, or on another Space); showing title-only matches. Call ollie_tool_computer_open_app({{\"app\":\"{filter}\"}}) to restore or launch it."
                     ));
                 }
                 ToolCallOutput::json(&payload)
             }
             Ok(Err(err)) => ToolCallOutput::error(err.to_string()),
-            Err(err) => ToolCallOutput::error(format!("computer_windows task failed: {err}")),
+            Err(err) => ToolCallOutput::error(format!("ollie_tool_computer_windows task failed: {err}")),
         }
     }
 }
@@ -1209,7 +1215,7 @@ struct ComputerScreenshotTool {
 impl McpTool for ComputerScreenshotTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "computer_screenshot".to_string(),
+            name: TOOL_COMPUTER_SCREENSHOT.to_string(),
             description: "Capture a downscaled JPEG screenshot of a target desktop window, display, or sub-region, persist it to Ollie's computer screenshots directory, record the HiDPI viewport mapping for subsequent pointer coordinates, and return both the summary metadata (dimensions, target, file path) and the JPEG image."
                 .to_string(),
             input_schema: json!({
@@ -1218,12 +1224,12 @@ impl McpTool for ComputerScreenshotTool {
                     "window_id": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Optional target window ID (from computer_windows). Automatically defaults to the locked window when the conversation scope is locked."
+                        "description": "Optional target window ID (from ollie_tool_computer_windows). Automatically defaults to the locked window when the conversation scope is locked."
                     },
                     "display_id": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Optional display ID (from computer_status) when capturing a display."
+                        "description": "Optional display ID (from ollie_tool_computer_status) when capturing a display."
                     },
                     "region": {
                         "type": "object",
@@ -1292,7 +1298,7 @@ impl McpTool for ComputerScreenshotTool {
                 ToolCallOutput::with_image(rendered, shot.base64, shot.mime_type)
             }
             Ok(Err(err)) => native_error_output(err),
-            Err(err) => ToolCallOutput::error(format!("computer_screenshot task failed: {err}")),
+            Err(err) => ToolCallOutput::error(format!("ollie_tool_computer_screenshot task failed: {err}")),
         }
     }
 }
@@ -1306,7 +1312,7 @@ struct ComputerCursorTool {
 impl McpTool for ComputerCursorTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "computer_cursor".to_string(),
+            name: TOOL_COMPUTER_CURSOR.to_string(),
             description: "Read the current mouse cursor position in OS logical coordinates and mapped to the latest screenshot canvas coordinates for this session."
                 .to_string(),
             input_schema: json!({
@@ -1332,7 +1338,7 @@ impl McpTool for ComputerCursorTool {
         match tokio::task::spawn_blocking(move || mgr.cursor(&ctx.session_id)).await {
             Ok(Ok(pos)) => serialize_json_output(&pos),
             Ok(Err(err)) => ToolCallOutput::error(err.to_string()),
-            Err(err) => ToolCallOutput::error(format!("computer_cursor task failed: {err}")),
+            Err(err) => ToolCallOutput::error(format!("ollie_tool_computer_cursor task failed: {err}")),
         }
     }
 }
@@ -1346,8 +1352,8 @@ struct ComputerSnapshotTool {
 impl McpTool for ComputerSnapshotTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "computer_snapshot".to_string(),
-            description: "Extract a compact native OS Accessibility Tree (macOS AXUIElement / Windows UIAutomation) for the target desktop window with automatic password-field redaction and indexed refs ([u1], [u2], ...). Pass those refs as 'ref' to computer_click, computer_type, computer_scroll, or computer_batch for fast, silent, coordinate-free desktop interaction."
+            name: TOOL_COMPUTER_SNAPSHOT.to_string(),
+            description: "Extract a compact native OS Accessibility Tree (macOS AXUIElement / Windows UIAutomation) for the target desktop window with automatic password-field redaction and indexed refs ([u1], [u2], ...). Pass those refs as 'ref' to ollie_tool_computer_click, ollie_tool_computer_type, ollie_tool_computer_scroll, or ollie_tool_computer_batch for fast, silent, coordinate-free desktop interaction."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -1355,7 +1361,7 @@ impl McpTool for ComputerSnapshotTool {
                     "window_id": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Optional target window ID (from computer_windows). Defaults to the locked window, last targeted window, or frontmost allowed window."
+                        "description": "Optional target window ID (from ollie_tool_computer_windows). Defaults to the locked window, last targeted window, or frontmost allowed window."
                     },
                     "max_elements": {
                         "type": "integer",
@@ -1460,7 +1466,7 @@ impl McpTool for ComputerSnapshotTool {
                     "axQuality": if sparse { "sparse" } else { "rich" },
                     "truncated": snap.truncated,
                     "elapsedMs": snap.elapsed_ms,
-                    "hint": "Use element refs such as \"u1\" or \"[u1]\" from the tree above as the 'ref' parameter in computer_click, computer_type, computer_scroll, or computer_batch."
+                    "hint": "Use element refs such as \"u1\" or \"[u1]\" from the tree above as the 'ref' parameter in ollie_tool_computer_click, ollie_tool_computer_type, ollie_tool_computer_scroll, or ollie_tool_computer_batch."
                 });
                 if let Some(shot) = appshot {
                     let path_str = shot.path.to_string_lossy().into_owned();
@@ -1483,7 +1489,7 @@ impl McpTool for ComputerSnapshotTool {
                 ToolCallOutput::json(&payload)
             }
             Ok(Err(err)) => native_error_output(err),
-            Err(err) => ToolCallOutput::error(format!("computer_snapshot task failed: {err}")),
+            Err(err) => ToolCallOutput::error(format!("ollie_tool_computer_snapshot task failed: {err}")),
         }
     }
 }
@@ -1506,7 +1512,7 @@ impl McpTool for ComputerFocusWindowTool {
             json!({
                 "type": "integer",
                 "minimum": 0,
-                "description": "Target window ID (from computer_windows) to bring to the foreground."
+                "description": "Target window ID (from ollie_tool_computer_windows) to bring to the foreground."
             }),
         );
         props.insert(
@@ -1517,7 +1523,7 @@ impl McpTool for ComputerFocusWindowTool {
             }),
         );
         ToolSpec {
-            name: "computer_focus_window".to_string(),
+            name: TOOL_COMPUTER_FOCUS_WINDOW.to_string(),
             description: "Bring an allowed, in-scope desktop window to the foreground and remember it as the active target window for focus restoration."
                 .to_string(),
             input_schema: json!({
@@ -1544,7 +1550,7 @@ impl McpTool for ComputerFocusWindowTool {
             Err(out) => return out,
         };
 
-        let (ctx, lease_guard) = match self.provider.acquire_interactive("computer_focus_window").await {
+        let (ctx, lease_guard) = match self.provider.acquire_interactive(TOOL_COMPUTER_FOCUS_WINDOW).await {
             Ok(res) => res,
             Err(err) => return ToolCallOutput::error(err),
         };
@@ -1561,7 +1567,7 @@ impl McpTool for ComputerFocusWindowTool {
             Ok(Ok(win)) => win,
             Ok(Err(err)) => return native_error_output(err),
             Err(err) => {
-                return ToolCallOutput::error(format!("computer_focus_window task failed: {err}"));
+                return ToolCallOutput::error(format!("ollie_tool_computer_focus_window task failed: {err}"));
             }
         };
 
@@ -1581,7 +1587,7 @@ impl McpTool for ComputerFocusWindowTool {
                 obj.insert(
                     "focusWarning".to_string(),
                     json!(
-                        "macOS did not confirm foreground focus for this window within the timeout; another window may still hold focus. Retry computer_focus_window or verify with computer_windows."
+                        "macOS did not confirm foreground focus for this window within the timeout; another window may still hold focus. Retry ollie_tool_computer_focus_window or verify with ollie_tool_computer_windows."
                     ),
                 );
             }
@@ -1609,7 +1615,7 @@ impl McpTool for ComputerClickTool {
         let mut props = serde_json::Map::new();
         props.insert(
             "ref".to_string(),
-            json!({ "type": "string", "description": "Optional accessibility snapshot element ref (e.g. \"u1\" or \"[u1]\" from computer_snapshot). Attempts silent native AX/UIA click first and falls back to physical click at element center. Provide EITHER 'ref' OR both 'x' and 'y'." }),
+            json!({ "type": "string", "description": "Optional accessibility snapshot element ref (e.g. \"u1\" or \"[u1]\" from ollie_tool_computer_snapshot). Attempts silent native AX/UIA click first and falls back to physical click at element center. Provide EITHER 'ref' OR both 'x' and 'y'." }),
         );
         props.insert(
             "x".to_string(),
@@ -1640,7 +1646,7 @@ impl McpTool for ComputerClickTool {
             }),
         );
         ToolSpec {
-            name: "computer_click".to_string(),
+            name: TOOL_COMPUTER_CLICK.to_string(),
             description: "Click a snapshot element ref (e.g. \"u1\", attempting silent AX/UIA press first) or screenshot coordinates (x, y) after mapping to OS logical coordinates, verifying safety guards/scope/UIPI, restoring target focus if needed, and checking for physical mouse takeover."
                 .to_string(),
             input_schema: json!({
@@ -1692,7 +1698,7 @@ impl McpTool for ComputerClickTool {
             Err(out) => return out,
         };
 
-        let (ctx, lease_guard) = match self.provider.acquire_interactive("computer_click").await {
+        let (ctx, lease_guard) = match self.provider.acquire_interactive(TOOL_COMPUTER_CLICK).await {
             Ok(res) => res,
             Err(err) => return ToolCallOutput::error(err),
         };
@@ -1715,7 +1721,7 @@ impl McpTool for ComputerClickTool {
         {
             Ok(Ok(r)) => r,
             Ok(Err(err)) => return native_error_output(err),
-            Err(err) => return ToolCallOutput::error(format!("computer_click task failed: {err}")),
+            Err(err) => return ToolCallOutput::error(format!("ollie_tool_computer_click task failed: {err}")),
         };
 
         maybe_record_focus_preempted(
@@ -1779,7 +1785,7 @@ impl McpTool for ComputerMoveDragTool {
             json!({ "type": "integer", "minimum": 1, "maximum": 200, "default": 12, "description": "Number of smooth interpolation steps during drag." }),
         );
         ToolSpec {
-            name: "computer_move_drag".to_string(),
+            name: TOOL_COMPUTER_MOVE_DRAG.to_string(),
             description: "Move the cursor to (x, y) or smoothly drag from (from_x, from_y) to (x, y) with physical mouse takeover checks and automatic button release on abort."
                 .to_string(),
             input_schema: json!({
@@ -1835,7 +1841,7 @@ impl McpTool for ComputerMoveDragTool {
             Err(out) => return out,
         };
 
-        let (ctx, lease_guard) = match self.provider.acquire_interactive("computer_move_drag").await {
+        let (ctx, lease_guard) = match self.provider.acquire_interactive(TOOL_COMPUTER_MOVE_DRAG).await {
             Ok(res) => res,
             Err(err) => return ToolCallOutput::error(err),
         };
@@ -1863,7 +1869,7 @@ impl McpTool for ComputerMoveDragTool {
             Ok(Ok(r)) => r,
             Ok(Err(err)) => return native_error_output(err),
             Err(err) => {
-                return ToolCallOutput::error(format!("computer_move_drag task failed: {err}"));
+                return ToolCallOutput::error(format!("ollie_tool_computer_move_drag task failed: {err}"));
             }
         };
 
@@ -1920,7 +1926,7 @@ impl McpTool for ComputerScrollTool {
             json!({ "type": "number", "description": "Optional screenshot Y coordinate to position cursor before scrolling." }),
         );
         ToolSpec {
-            name: "computer_scroll".to_string(),
+            name: TOOL_COMPUTER_SCROLL.to_string(),
             description: "Scroll the mouse wheel vertically or horizontally at a snapshot element ref, specified screenshot coordinates (x, y), or the current cursor position."
                 .to_string(),
             input_schema: json!({
@@ -1957,7 +1963,7 @@ impl McpTool for ComputerScrollTool {
         };
         if element_ref.is_none() && (x.is_some() != y.is_some()) {
             return ToolCallOutput::error(
-                "Parameters 'x' and 'y' must either both be provided or both omitted for computer_scroll.",
+                "Parameters 'x' and 'y' must either both be provided or both omitted for ollie_tool_computer_scroll.",
             );
         }
         let post = match parse_post_capture(&args) {
@@ -1965,7 +1971,7 @@ impl McpTool for ComputerScrollTool {
             Err(out) => return out,
         };
 
-        let (ctx, lease_guard) = match self.provider.acquire_interactive("computer_scroll").await {
+        let (ctx, lease_guard) = match self.provider.acquire_interactive(TOOL_COMPUTER_SCROLL).await {
             Ok(res) => res,
             Err(err) => return ToolCallOutput::error(err),
         };
@@ -1986,7 +1992,7 @@ impl McpTool for ComputerScrollTool {
         {
             Ok(Ok(r)) => r,
             Ok(Err(err)) => return native_error_output(err),
-            Err(err) => return ToolCallOutput::error(format!("computer_scroll task failed: {err}")),
+            Err(err) => return ToolCallOutput::error(format!("ollie_tool_computer_scroll task failed: {err}")),
         };
 
         maybe_record_focus_preempted(
@@ -2050,7 +2056,7 @@ impl McpTool for ComputerTypeTool {
             json!({ "type": "boolean", "default": false, "description": "When true, press Enter after typing." }),
         );
         ToolSpec {
-            name: "computer_type".to_string(),
+            name: TOOL_COMPUTER_TYPE.to_string(),
             description: "Type Unicode text directly via OS keyboard synthesis (never touching the clipboard) or silently via native AX/UIA when targeting a snapshot element ref, optionally clicking (x, y), clearing existing input, or pressing Enter."
                 .to_string(),
             input_schema: json!({
@@ -2081,7 +2087,7 @@ impl McpTool for ComputerTypeTool {
         };
         if element_ref.is_none() && (x.is_some() != y.is_some()) {
             return ToolCallOutput::error(
-                "Parameters 'x' and 'y' must either both be provided or both omitted for computer_type.",
+                "Parameters 'x' and 'y' must either both be provided or both omitted for ollie_tool_computer_type.",
             );
         }
         let targeted_control = element_ref.is_some() || (x.is_some() && y.is_some());
@@ -2092,7 +2098,7 @@ impl McpTool for ComputerTypeTool {
             Err(out) => return out,
         };
 
-        let (ctx, lease_guard) = match self.provider.acquire_interactive("computer_type").await {
+        let (ctx, lease_guard) = match self.provider.acquire_interactive(TOOL_COMPUTER_TYPE).await {
             Ok(res) => res,
             Err(err) => return ToolCallOutput::error(err),
         };
@@ -2115,7 +2121,7 @@ impl McpTool for ComputerTypeTool {
         {
             Ok(Ok(r)) => r,
             Ok(Err(err)) => return native_error_output(err),
-            Err(err) => return ToolCallOutput::error(format!("computer_type task failed: {err}")),
+            Err(err) => return ToolCallOutput::error(format!("ollie_tool_computer_type task failed: {err}")),
         };
 
         maybe_record_focus_preempted(
@@ -2192,7 +2198,7 @@ impl McpTool for ComputerKeyTool {
             json!({ "type": "integer", "minimum": 1, "maximum": 50, "default": 1, "description": "Number of times to send the key press (1..=50, default 1)." }),
         );
         ToolSpec {
-            name: "computer_key".to_string(),
+            name: TOOL_COMPUTER_KEY.to_string(),
             description: "Send a keyboard key or shortcut chord to the focused target window with automatic focus restoration and RAII modifier key release."
                 .to_string(),
             input_schema: json!({
@@ -2217,7 +2223,7 @@ impl McpTool for ComputerKeyTool {
             Err(out) => return out,
         };
 
-        let (ctx, lease_guard) = match self.provider.acquire_interactive("computer_key").await {
+        let (ctx, lease_guard) = match self.provider.acquire_interactive(TOOL_COMPUTER_KEY).await {
             Ok(res) => res,
             Err(err) => return ToolCallOutput::error(err),
         };
@@ -2233,7 +2239,7 @@ impl McpTool for ComputerKeyTool {
         {
             Ok(Ok(r)) => r,
             Ok(Err(err)) => return native_error_output(err),
-            Err(err) => return ToolCallOutput::error(format!("computer_key task failed: {err}")),
+            Err(err) => return ToolCallOutput::error(format!("ollie_tool_computer_key task failed: {err}")),
         };
 
         maybe_record_focus_preempted(
@@ -2281,7 +2287,7 @@ impl McpTool for ComputerWaitTool {
             json!({ "type": "integer", "minimum": 100, "maximum": 15000, "description": "Maximum polling timeout in milliseconds (100..=15000, default 5000) when window_title is set." }),
         );
         ToolSpec {
-            name: "computer_wait".to_string(),
+            name: TOOL_COMPUTER_WAIT.to_string(),
             description: "Wait for a fixed duration (100..=15000ms) or poll until an in-scope desktop window with a matching title appears, aborting immediately on cancellation."
                 .to_string(),
             input_schema: json!({
@@ -2302,7 +2308,7 @@ impl McpTool for ComputerWaitTool {
             Err(out) => return out,
         };
 
-        let (ctx, lease_guard) = match self.provider.acquire_interactive("computer_wait").await {
+        let (ctx, lease_guard) = match self.provider.acquire_interactive(TOOL_COMPUTER_WAIT).await {
             Ok(res) => res,
             Err(err) => return ToolCallOutput::error(err),
         };
@@ -2460,7 +2466,7 @@ impl McpTool for ComputerBatchTool {
             }),
         );
         ToolSpec {
-            name: "computer_batch".to_string(),
+            name: TOOL_COMPUTER_BATCH.to_string(),
             description: "Execute a sequence of 1..=25 desktop actions (focus_window, click, move_drag, scroll, type_text, press_key, wait) in one round-trip with cancellable inter-step delays, immediate short-circuit on error/takeover/safety block, and optional post-batch screenshot/snapshot capture."
                 .to_string(),
             input_schema: json!({
@@ -2509,7 +2515,7 @@ impl McpTool for ComputerBatchTool {
             Err(out) => return out,
         };
 
-        let (ctx, lease_guard) = match self.provider.acquire_interactive("computer_batch").await {
+        let (ctx, lease_guard) = match self.provider.acquire_interactive(TOOL_COMPUTER_BATCH).await {
             Ok(res) => res,
             Err(err) => return ToolCallOutput::error(err),
         };
@@ -2707,25 +2713,25 @@ mod tests {
         assert_eq!(specs.len(), 14);
 
         let expected_read_only: HashSet<&str> = [
-            "computer_status",
-            "computer_windows",
-            "computer_screenshot",
-            "computer_cursor",
-            "computer_snapshot",
+            TOOL_COMPUTER_STATUS,
+            TOOL_COMPUTER_WINDOWS,
+            TOOL_COMPUTER_SCREENSHOT,
+            TOOL_COMPUTER_CURSOR,
+            TOOL_COMPUTER_SNAPSHOT,
         ]
         .into_iter()
         .collect();
 
         let expected_interactive: HashSet<&str> = [
-            "computer_open_app",
-            "computer_focus_window",
-            "computer_click",
-            "computer_move_drag",
-            "computer_scroll",
-            "computer_type",
-            "computer_key",
-            "computer_wait",
-            "computer_batch",
+            TOOL_COMPUTER_OPEN_APP,
+            TOOL_COMPUTER_FOCUS_WINDOW,
+            TOOL_COMPUTER_CLICK,
+            TOOL_COMPUTER_MOVE_DRAG,
+            TOOL_COMPUTER_SCROLL,
+            TOOL_COMPUTER_TYPE,
+            TOOL_COMPUTER_KEY,
+            TOOL_COMPUTER_WAIT,
+            TOOL_COMPUTER_BATCH,
         ]
         .into_iter()
         .collect();
@@ -2800,7 +2806,7 @@ mod tests {
         // 1. computer_snapshot returns formatted tree, metadata, redacted password, and ref guidance
         let snap = registry
             .call_tool(
-                "computer_snapshot",
+                TOOL_COMPUTER_SNAPSHOT,
                 json!({ "window_id": 42, "max_elements": 50, "max_depth": 8, "timeout_ms": 1000 }),
                 AgentExecutionMode::Auto,
             )
@@ -2820,7 +2826,7 @@ mod tests {
 
         // 2. computer_click with missing ref and coords returns validation error
         let invalid_click = registry
-            .call_tool("computer_click", json!({}), AgentExecutionMode::Auto)
+            .call_tool(TOOL_COMPUTER_CLICK, json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap();
         assert!(invalid_click.is_error);
@@ -2828,7 +2834,7 @@ mod tests {
         // 3. Silent AX click via `ref` sets usedAxAction = true
         let ax_click = registry
             .call_tool(
-                "computer_click",
+                TOOL_COMPUTER_CLICK,
                 json!({ "ref": "[u1]" }),
                 AgentExecutionMode::Auto,
             )
@@ -2842,7 +2848,7 @@ mod tests {
         // 4. Silent AX type via `element_ref` alias sets usedAxAction = true
         let ax_type = registry
             .call_tool(
-                "computer_type",
+                TOOL_COMPUTER_TYPE,
                 json!({ "element_ref": "u2", "text": "Hello AX" }),
                 AgentExecutionMode::Auto,
             )
@@ -2857,7 +2863,7 @@ mod tests {
         backend.state.lock().ax_click_succeeds = false;
         let phys_click = registry
             .call_tool(
-                "computer_click",
+                TOOL_COMPUTER_CLICK,
                 json!({ "elementRef": "u1" }),
                 AgentExecutionMode::Auto,
             )
@@ -2870,7 +2876,7 @@ mod tests {
         // 6. computer_scroll accepts `ref`
         let scrolled = registry
             .call_tool(
-                "computer_scroll",
+                TOOL_COMPUTER_SCROLL,
                 json!({ "direction": "down", "amount": 4, "ref": "u2" }),
                 AgentExecutionMode::Auto,
             )
@@ -2892,12 +2898,12 @@ mod tests {
 
         // Seed snapshot + viewport
         assert!(!registry
-            .call_tool("computer_snapshot", json!({}), AgentExecutionMode::Auto)
+            .call_tool(TOOL_COMPUTER_SNAPSHOT, json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap()
             .is_error);
         assert!(!registry
-            .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
+            .call_tool(TOOL_COMPUTER_SCREENSHOT, json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap()
             .is_error);
@@ -2905,7 +2911,7 @@ mod tests {
         // 1. Successful batch with aliases ("focus", "type", "key", "click") and capture_after="both"
         let ok_batch = registry
             .call_tool(
-                "computer_batch",
+                TOOL_COMPUTER_BATCH,
                 json!({
                     "actions": [
                         { "action": "focus", "window_id": 42 },
@@ -2938,7 +2944,7 @@ mod tests {
         // is_error = true, AND capture_after="screenshot" is still attached since not cancelled!
         let aborted_batch = registry
             .call_tool(
-                "computer_batch",
+                TOOL_COMPUTER_BATCH,
                 json!({
                     "actions": [
                         { "action": "focus_window", "window_id": 42 },
@@ -2978,7 +2984,7 @@ mod tests {
 
         // Establish initial display viewport
         let initial = registry
-            .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
+            .call_tool(TOOL_COMPUTER_SCREENSHOT, json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap();
         assert!(!initial.is_error, "{initial:?}");
@@ -2987,7 +2993,7 @@ mod tests {
         // 1. Default capture_scope ("window") prefers target window_id=42 over full display
         let win_clicked = registry
             .call_tool(
-                "computer_click",
+                TOOL_COMPUTER_CLICK,
                 json!({
                     "x": 320,
                     "y": 240,
@@ -3020,7 +3026,7 @@ mod tests {
         // 2. Explicit capture_scope="display" captures full display (windowId == null)
         let disp_clicked = registry
             .call_tool(
-                "computer_click",
+                TOOL_COMPUTER_CLICK,
                 json!({
                     "x": 320,
                     "y": 240,
@@ -3043,7 +3049,7 @@ mod tests {
         // 3. capture_after="snapshot" embeds accessibility snapshot and returns text-only
         let snap_after = registry
             .call_tool(
-                "computer_key",
+                TOOL_COMPUTER_KEY,
                 json!({
                     "key": "Enter",
                     "capture_after": "snapshot",
@@ -3066,7 +3072,7 @@ mod tests {
         // 4. capture_after="both" returns BOTH snapshot metadata AND JPEG image
         let both_after = registry
             .call_tool(
-                "computer_key",
+                TOOL_COMPUTER_KEY,
                 json!({
                     "key": "Tab",
                     "capture_after": "both",
@@ -3093,7 +3099,7 @@ mod tests {
         backend.state.lock().windows.clear();
         let fallback_wait = registry
             .call_tool(
-                "computer_wait",
+                TOOL_COMPUTER_WAIT,
                 json!({
                     "duration_ms": 100,
                     "capture_after": "screenshot",
@@ -3118,7 +3124,7 @@ mod tests {
         // 6. Default capture_after ("none") returns text-only
         let wait_no_img = registry
             .call_tool(
-                "computer_wait",
+                TOOL_COMPUTER_WAIT,
                 json!({ "duration_ms": 100 }),
                 AgentExecutionMode::Auto,
             )
@@ -3139,19 +3145,19 @@ mod tests {
         registry.register_suite(Box::new(ComputerToolSuite::with_provider(manager, provider)));
 
         let shot = registry
-            .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
+            .call_tool(TOOL_COMPUTER_SCREENSHOT, json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap();
         assert!(shot.is_error);
 
         let snap = registry
-            .call_tool("computer_snapshot", json!({}), AgentExecutionMode::Auto)
+            .call_tool(TOOL_COMPUTER_SNAPSHOT, json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap();
         assert!(snap.is_error);
 
         for mode in [AgentExecutionMode::Plan, AgentExecutionMode::Auto] {
-            let cursor = registry.call_tool("computer_cursor", json!({}), mode).await.unwrap();
+            let cursor = registry.call_tool(TOOL_COMPUTER_CURSOR, json!({}), mode).await.unwrap();
             assert!(cursor.is_error);
             assert!(matches!(
                 &cursor.content[0], ContentBlock::Text { text } if text.contains("paused")
@@ -3160,7 +3166,7 @@ mod tests {
 
         let click = registry
             .call_tool(
-                "computer_click",
+                TOOL_COMPUTER_CLICK,
                 json!({ "x": 100, "y": 100 }),
                 AgentExecutionMode::Auto,
             )
@@ -3170,7 +3176,7 @@ mod tests {
 
         // computer_status still works to report paused state
         let status = registry
-            .call_tool("computer_status", json!({}), AgentExecutionMode::Auto)
+            .call_tool(TOOL_COMPUTER_STATUS, json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap();
         assert!(!status.is_error);
@@ -3184,7 +3190,7 @@ mod tests {
 
         let shot = registry
             .call_tool(
-                "computer_screenshot",
+                TOOL_COMPUTER_SCREENSHOT,
                 json!({ "window_id": 42 }),
                 AgentExecutionMode::Auto,
             )
@@ -3200,7 +3206,7 @@ mod tests {
 
         let missing = registry
             .call_tool(
-                "computer_snapshot",
+                TOOL_COMPUTER_SNAPSHOT,
                 json!({ "window_id": 99999 }),
                 AgentExecutionMode::Auto,
             )
@@ -3243,7 +3249,7 @@ mod tests {
         // Seed baseline screenshot for window 42 so post-type screenshot diff sees imageChanged=false
         let shot = registry
             .call_tool(
-                "computer_screenshot",
+                TOOL_COMPUTER_SCREENSHOT,
                 json!({ "window_id": 42 }),
                 AgentExecutionMode::Auto,
             )
@@ -3254,7 +3260,7 @@ mod tests {
         // Blind computer_type (no ref, no x/y) with non-editable focused role and identical pixels
         let typed = registry
             .call_tool(
-                "computer_type",
+                TOOL_COMPUTER_TYPE,
                 json!({
                     "text": "hello",
                     "submit": true,
@@ -3281,7 +3287,7 @@ mod tests {
         backend.state.lock().refuse_focus_window_ids.push(42);
         let occluded = registry
             .call_tool(
-                "computer_type",
+                TOOL_COMPUTER_TYPE,
                 json!({
                     "x": 200,
                     "y": 200,

@@ -271,4 +271,88 @@ test("buildTrajectoryViewModel merges persisted turns and live running steps wit
   assert.ok(shotRow?.secondaryText.includes("unchangedStreak=2"));
   assert.ok(!shotRow?.secondaryText.includes("shot-1700000000000"));
   assert.ok(shotRow?.toolCall?.outputPreview.includes("shot-1700000000000-abcd1234.png"));
+
+  // Trajectory search distinguishes ollie_tool_ built-ins, ollie_mcp_ external MCP, and native CLI tools
+  const prefixVm = buildTrajectoryViewModel(
+    {
+      threadId: "thr_prefix",
+      summary: {
+        activeDurationMs: 1000,
+        turnCount: 1,
+        callCount: 3,
+        subCallCount: 0,
+        modelSteps: 0,
+        errorCount: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        totalCacheReadTokens: 0,
+      },
+      turns: [
+        {
+          turnId: "turn_p1",
+          seq: 1,
+          agentId: "ollie",
+          modelId: "deepseek",
+          reasoningEffort: null,
+          executionMode: "auto",
+          status: "completed",
+          errorMessage: null,
+          prompt: "test prefixes",
+          attachments: [],
+          steeringNotes: [],
+          toolCalls: [
+            {
+              callId: "t_builtin",
+              name: "ollie_tool_read_file",
+              kind: "read",
+              inputSummary: "src/App.tsx:1-20",
+              outputPreview: "Lines 1–20",
+              status: "completed",
+              startedAt: "2026-12-31T00:00:01Z",
+              completedAt: "2026-12-31T00:00:02Z",
+            },
+            {
+              callId: "t_mcp",
+              name: "ollie_mcp_call_tool",
+              kind: "mcp",
+              inputSummary: "github/list_issues",
+              outputPreview: "Completed",
+              status: "completed",
+              startedAt: "2026-12-31T00:00:02Z",
+              completedAt: "2026-12-31T00:00:03Z",
+            },
+            {
+              callId: "t_cli",
+              name: "commandExecution",
+              kind: "shell",
+              inputSummary: "ls -la",
+              outputPreview: "ok",
+              status: "completed",
+              startedAt: "2026-12-31T00:00:03Z",
+              completedAt: "2026-12-31T00:00:04Z",
+            },
+          ],
+          usage: null,
+          contextMode: "native_resume",
+          hasSnapshot: false,
+          startedAt: "2026-12-31T00:00:00Z",
+          completedAt: "2026-12-31T00:00:04Z",
+          steps: [
+            { kind: "tool", callId: "t_builtin" },
+            { kind: "tool", callId: "t_mcp" },
+            { kind: "tool", callId: "t_cli" },
+          ],
+        },
+      ],
+    },
+    [],
+    {}
+  );
+  const builtinMatches = filterTrajectoryRows(prefixVm.rows, "ollie_tool", false).filteredRows;
+  assert.deepEqual(builtinMatches.map((r) => r.toolName), ["ollie_tool_read_file"]);
+  const mcpMatches = filterTrajectoryRows(prefixVm.rows, "ollie_mcp", false).filteredRows;
+  assert.deepEqual(mcpMatches.map((r) => r.toolName), ["ollie_mcp_call_tool"]);
+  assert.equal(mcpMatches[0].toolArgs, "github/list_issues");
+  const cliRow = prefixVm.rows.find((r) => r.toolCall?.callId === "t_cli");
+  assert.equal(cliRow?.toolName, "commandExecution");
 });

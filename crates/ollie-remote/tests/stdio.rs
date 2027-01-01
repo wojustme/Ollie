@@ -873,12 +873,12 @@ async fn ollie_agent_binary_reports_version_and_runs_remote_workspace_tool_sessi
     assert_eq!(agent_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(Some(worktree_path.clone()), ws.worktree_path);
 
-    // Prepare + Execute `create_file`
+    // Prepare + Execute `ollie_tool_create_file`
     write_frame(
         &mut stdin,
         &AgentToolCommand::PrepareAction {
             call_id: "c1".into(),
-            name: "create_file".into(),
+            name: ollie_core::TOOL_CREATE_FILE.into(),
             arguments: serde_json::json!({
                 "path": "remote_agent_note.txt",
                 "content": "hello from remote ollie-agent\n"
@@ -913,7 +913,7 @@ async fn ollie_agent_binary_reports_version_and_runs_remote_workspace_tool_sessi
         &mut stdin,
         &AgentToolCommand::RunRead {
             call_id: "c2".into(),
-            name: "read_file".into(),
+            name: ollie_core::TOOL_READ_FILE.into(),
             arguments: serde_json::json!({ "path": "remote_agent_note.txt" }).to_string(),
         },
     )

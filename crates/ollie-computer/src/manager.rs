@@ -1182,7 +1182,7 @@ impl ComputerManager {
                             != canonical_app_filter_alias(&prev.app_name) =>
                 {
                     Some(format!(
-                        "Clicked '{}' (window #{}) instead of previous target '{}' (window #{}). Pass window_id={} or call computer_focus_window first if you intended to target '{}'.",
+                        "Clicked '{}' (window #{}) instead of previous target '{}' (window #{}). Pass window_id={} or call ollie_tool_computer_focus_window first if you intended to target '{}'.",
                         hit.app_name, hit.window_id, prev.app_name, prev.window_id, prev.window_id, prev.app_name
                     ))
                 }
@@ -2138,7 +2138,7 @@ impl ComputerManager {
             .resolve_snapshot_element(session_id, element_ref)
             .ok_or_else(|| {
                 ComputerError::InvalidArgument(format!(
-                    "Unknown or expired element_ref '{element_ref}'; call computer_snapshot first."
+                    "Unknown or expired element_ref '{element_ref}'; call ollie_tool_computer_snapshot first."
                 ))
             })?;
 
@@ -2239,7 +2239,7 @@ impl ComputerManager {
     fn map_image_point(&self, session_id: &str, x: f64, y: f64) -> ComputerResult<(i32, i32)> {
         let vp = self.last_viewport(session_id).ok_or_else(|| {
             ComputerError::InvalidArgument(
-                "No active screenshot viewport for this session; call computer_screenshot first."
+                "No active screenshot viewport for this session; call ollie_tool_computer_screenshot first."
                     .to_string(),
             )
         })?;

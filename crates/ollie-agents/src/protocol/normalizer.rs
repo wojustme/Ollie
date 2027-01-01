@@ -727,7 +727,10 @@ fn parse_typed_frame(
                                 tool_name: tool_name.clone(),
                                 summary,
                             });
-                            if matches!(tool_name.as_str(), "TodoWrite" | "update_plan") {
+                            if matches!(
+                                tool_name.as_str(),
+                                "TodoWrite" | "update_plan" | ollie_core::TOOL_UPDATE_PLAN
+                            ) {
                                 if let Some(inp) = b.get("input").and_then(Value::as_object) {
                                     let raw = inp
                                         .get("todos")

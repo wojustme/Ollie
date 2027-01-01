@@ -108,22 +108,22 @@ async fn supervised_exact_preview_and_single_use_approval_then_undo_preserves_hi
         response("before"),
         calls(&[(
             "1",
-            "update_plan",
+            "ollie_tool_update_plan",
             json!({"steps":[{"title":"Edit and verify","status":"in_progress"}]}),
         )]),
         calls(&[(
             "2",
-            "edit_file",
+            "ollie_tool_edit_file",
             json!({"path":"demo.txt","oldText":"initial","newText":"updated"}),
         )]),
         calls(&[(
             "3",
-            "run_command",
+            "ollie_tool_run_command",
             json!({"command":"echo fixture-check","timeoutMs":5000}),
         )]),
         calls(&[(
             "4",
-            "update_plan",
+            "ollie_tool_update_plan",
             json!({"steps":[{"title":"Edit and verify","status":"completed"}]}),
         )]),
         response("done"),
@@ -139,7 +139,7 @@ async fn supervised_exact_preview_and_single_use_approval_then_undo_preserves_hi
     fs::write(&file, "initial\nmy existing edit\n").unwrap();
     let started = engine.send_message(grant(&t, Mode::Auto)).await.unwrap();
     assert_eq!(started.execution_mode, Mode::Supervised);
-    let req = approval(&bridge, &started, "edit_file").await;
+    let req = approval(&bridge, &started, "ollie_tool_edit_file").await;
     assert_eq!(req.detail["ollieAction"], "edit");
     assert!(req.detail["diff"]
         .as_str()
@@ -177,7 +177,7 @@ async fn supervised_exact_preview_and_single_use_approval_then_undo_preserves_hi
     engine
         .resolve_approval(&req.approval_id, ApprovalDecision::Allow, None)
         .unwrap();
-    let cmd = approval(&bridge, &started, "run_command").await;
+    let cmd = approval(&bridge, &started, "ollie_tool_run_command").await;
     assert_eq!(cmd.detail["command"], "echo fixture-check");
     assert_eq!(cmd.detail["timeoutMs"], 5000);
     assert_eq!(cmd.detail["cwd"], ".");
@@ -245,16 +245,16 @@ async fn turn_approval_covers_different_tools_and_expires_with_the_turn() {
         response("OK"),
         calls(&[(
             "create",
-            "create_file",
+            "ollie_tool_create_file",
             json!({"path":"new.txt","content":"keep"}),
         )]),
         calls(&[(
             "check",
-            "run_command",
+            "ollie_tool_run_command",
             json!({"command":"echo fixture-check"}),
         )]),
         response("done"),
-        calls(&[("delete", "delete_file", json!({"path":"new.txt"}))]),
+        calls(&[("delete", "ollie_tool_delete_file", json!({"path":"new.txt"}))]),
         response("declined"),
     ])
     .await;
@@ -264,7 +264,7 @@ async fn turn_approval_covers_different_tools_and_expires_with_the_turn() {
         .send_message(grant(&t, Mode::Supervised))
         .await
         .unwrap();
-    let req = approval(&bridge, &turn, "create_file").await;
+    let req = approval(&bridge, &turn, "ollie_tool_create_file").await;
     engine
         .resolve_approval(&req.approval_id, ApprovalDecision::AllowTurn, None)
         .unwrap();
@@ -280,7 +280,7 @@ async fn turn_approval_covers_different_tools_and_expires_with_the_turn() {
         .send_message(grant(&current, current.execution_mode))
         .await
         .unwrap();
-    let req = approval(&bridge, &next, "delete_file").await;
+    let req = approval(&bridge, &next, "ollie_tool_delete_file").await;
     engine
         .resolve_approval(&req.approval_id, ApprovalDecision::Deny, None)
         .unwrap();
@@ -297,7 +297,7 @@ async fn read_grants_plan_and_direct_chats_cannot_run_model_generated_actions() 
     fs::create_dir(&root).unwrap();
     let unsolicited = calls(&[(
         "1",
-        "create_file",
+        "ollie_tool_create_file",
         json!({"path":"file.txt","content":"forbidden"}),
     )]);
     let (target, server) = mock(vec![
@@ -329,7 +329,7 @@ async fn read_grants_plan_and_direct_chats_cannot_run_model_generated_actions() 
         assert!(done.tool_calls.is_empty());
     }
     for body in server.await.unwrap() {
-        assert!(!body["tools"].to_string().contains("create_file"));
+        assert!(!body["tools"].to_string().contains("ollie_tool_create_file"));
     }
     assert!(!root.join("file.txt").exists());
 }
@@ -343,15 +343,15 @@ async fn edits_mode_rechecks_each_command_and_delete_after_automatic_create() {
         response("OK"),
         calls(&[(
             "1",
-            "create_file",
+            "ollie_tool_create_file",
             json!({"path":"new.txt","content":"keep"}),
         )]),
-        calls(&[("2", "run_command", json!({"command":"echo approved"}))]),
+        calls(&[("2", "ollie_tool_run_command", json!({"command":"echo approved"}))]),
         calls(&[
-            ("3", "delete_file", json!({"path":"new.txt"})),
+            ("3", "ollie_tool_delete_file", json!({"path":"new.txt"})),
             (
                 "4",
-                "create_file",
+                "ollie_tool_create_file",
                 json!({"path":"later","content":"never"}),
             ),
         ]),
@@ -364,12 +364,12 @@ async fn edits_mode_rechecks_each_command_and_delete_after_automatic_create() {
         .send_message(grant(&t, Mode::AcceptEdits))
         .await
         .unwrap();
-    let cmd = approval(&bridge, &turn, "run_command").await;
+    let cmd = approval(&bridge, &turn, "ollie_tool_run_command").await;
     assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "keep");
     engine
         .resolve_approval(&cmd.approval_id, ApprovalDecision::Allow, None)
         .unwrap();
-    let req = approval(&bridge, &turn, "delete_file").await;
+    let req = approval(&bridge, &turn, "ollie_tool_delete_file").await;
     engine
         .resolve_approval(&req.approval_id, ApprovalDecision::Deny, None)
         .unwrap();
@@ -391,20 +391,20 @@ async fn auto_recovers_from_tool_failure_and_does_not_carry_consent_forward() {
         response("OK"),
         calls(&[(
             "1",
-            "edit_file",
+            "ollie_tool_edit_file",
             json!({"path":"new.txt","oldText":"missing","newText":"new"}),
         )]),
         calls(&[(
             "2",
-            "create_file",
+            "ollie_tool_create_file",
             json!({"path":"new.txt","content":"new"}),
         )]),
         calls(&[(
             "3",
-            "run_command",
+            "ollie_tool_run_command",
             json!({"command":"echo output-only-824"}),
         )]),
-        calls(&[("4", "delete_file", json!({"path":"new.txt"}))]),
+        calls(&[("4", "ollie_tool_delete_file", json!({"path":"new.txt"}))]),
         response("done"),
         response("next"),
     ])
@@ -433,16 +433,16 @@ async fn auto_recovers_from_tool_failure_and_does_not_carry_consent_forward() {
     );
     let last_tools = requests.last().unwrap()["tools"].to_string();
     for tool in [
-        "list_files",
-        "read_file",
-        "create_file",
-        "edit_file",
-        "delete_file",
-        "run_command",
+        "ollie_tool_list_files",
+        "ollie_tool_read_file",
+        "ollie_tool_create_file",
+        "ollie_tool_edit_file",
+        "ollie_tool_delete_file",
+        "ollie_tool_run_command",
     ] {
         assert!(!last_tools.contains(tool), "unexpected project tool {tool}");
     }
-    assert!(last_tools.contains("web_search") && last_tools.contains("web_fetch"));
+    assert!(last_tools.contains("ollie_tool_web_search") && last_tools.contains("ollie_tool_web_fetch"));
     let history = requests.last().unwrap().to_string();
     assert!(history.contains("Update the fixture"));
     assert!(!history.contains("output-only-824"));
@@ -455,7 +455,7 @@ async fn tightening_the_project_ceiling_while_approving_prevents_the_write() {
     fs::create_dir(&root).unwrap();
     let (target, server) = mock(vec![
         response("OK"),
-        calls(&[("1", "create_file", json!({"path":"no.txt","content":"no"}))]),
+        calls(&[("1", "ollie_tool_create_file", json!({"path":"no.txt","content":"no"}))]),
         response("stopped"),
     ])
     .await;
@@ -465,7 +465,7 @@ async fn tightening_the_project_ceiling_while_approving_prevents_the_write() {
         .send_message(grant(&thread, Mode::Supervised))
         .await
         .unwrap();
-    let req = approval(&bridge, &turn, "create_file").await;
+    let req = approval(&bridge, &turn, "ollie_tool_create_file").await;
     engine
         .update_project(ollie_core::UpdateProjectInput {
             project_id: thread.project_id.unwrap(),
@@ -491,7 +491,7 @@ async fn cancelling_pending_approval_leaves_no_active_grant_or_file() {
         response("OK"),
         calls(&[(
             "1",
-            "create_file",
+            "ollie_tool_create_file",
             json!({"path":"wait.txt","content":"never"}),
         )]),
     ])
@@ -502,7 +502,7 @@ async fn cancelling_pending_approval_leaves_no_active_grant_or_file() {
         .send_message(grant(&t, Mode::Supervised))
         .await
         .unwrap();
-    let req = approval(&bridge, &turn, "create_file").await;
+    let req = approval(&bridge, &turn, "ollie_tool_create_file").await;
     engine.cancel_turn(&t.thread_id).unwrap();
     let done = finish(&bridge, &turn).await;
     assert_eq!(done.status, TurnStatus::Cancelled);

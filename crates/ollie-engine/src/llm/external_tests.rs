@@ -27,12 +27,12 @@ async fn web_is_independent_of_project_access_and_prompts_in_supervised_and_plan
     let (target, server) = mock(vec![
         response("OK"),
         calls(&[
-            ("one", "web_search", json!({"query":"private-query-xyz"})),
-            ("two", "web_fetch", json!({"url":"https://example.org/"})),
+            ("one", "ollie_tool_web_search", json!({"query":"private-query-xyz"})),
+            ("two", "ollie_tool_web_fetch", json!({"url":"https://example.org/"})),
         ]),
         response("declined"),
-        calls(&[("three", "list_files", json!({}))]),
-        calls(&[("four", "web_fetch", json!({"url":"https://example.org/"}))]),
+        calls(&[("three", "ollie_tool_list_files", json!({}))]),
+        calls(&[("four", "ollie_tool_web_fetch", json!({"url":"https://example.org/"}))]),
         response("denied"),
         response("new message"),
     ])
@@ -43,7 +43,7 @@ async fn web_is_independent_of_project_access_and_prompts_in_supervised_and_plan
         .send_message(grant(&t, Mode::Supervised, &[Grant::Web]))
         .await
         .unwrap();
-    let req = approval(&bridge, &turn, "web_search").await;
+    let req = approval(&bridge, &turn, "ollie_tool_web_search").await;
     assert_eq!(req.detail["category"], "web");
     assert_eq!(req.detail["arguments"]["query"], "private-query-xyz");
     assert!(req.detail["target"]
@@ -81,7 +81,7 @@ async fn web_is_independent_of_project_access_and_prompts_in_supervised_and_plan
         .send_message(grant(&t, Mode::Plan, &[Grant::Web]))
         .await
         .unwrap();
-    let req = approval(&bridge, &plan, "web_fetch").await;
+    let req = approval(&bridge, &plan, "ollie_tool_web_fetch").await;
     // Keep the simulated runner paused during this negative IPC check so even
     // a regression in scope validation cannot dispatch a network request.
     engine
@@ -107,24 +107,24 @@ async fn web_is_independent_of_project_access_and_prompts_in_supervised_and_plan
         .iter()
         .filter_map(|d| d["function"]["name"].as_str())
         .collect();
-    assert_eq!(def_names[0], "update_plan");
+    assert_eq!(def_names[0], "ollie_tool_update_plan");
     for expected in [
-        "web_search",
-        "web_fetch",
-        "browser_tabs",
-        "list_prototypes",
-        "read_prototype",
-        "publish_prototype",
-        "patch_prototype",
+        "ollie_tool_web_search",
+        "ollie_tool_web_fetch",
+        "ollie_tool_browser_tabs",
+        "ollie_tool_list_prototypes",
+        "ollie_tool_read_prototype",
+        "ollie_tool_publish_prototype",
+        "ollie_tool_patch_prototype",
     ] {
         assert!(def_names.contains(&expected), "missing {expected} in {def_names:?}");
     }
-    assert!(!defs.to_string().contains("list_files"));
+    assert!(!defs.to_string().contains("ollie_tool_list_files"));
     assert!(requests[2].get("tools").is_none());
     let next_tools = requests.last().unwrap()["tools"].to_string();
-    assert!(next_tools.contains("web_search") && next_tools.contains("web_fetch"));
-    assert!(!next_tools.contains("browser_tabs"));
-    assert!(!next_tools.contains("list_files") && !next_tools.contains("computer_windows"));
+    assert!(next_tools.contains("ollie_tool_web_search") && next_tools.contains("ollie_tool_web_fetch"));
+    assert!(!next_tools.contains("ollie_tool_browser_tabs"));
+    assert!(!next_tools.contains("ollie_tool_list_files") && !next_tools.contains("ollie_tool_computer_windows"));
     assert!(!requests
         .last()
         .unwrap()
@@ -137,7 +137,7 @@ async fn fallback_is_visible_in_approval_but_its_key_never_reaches_the_model_or_
     let (_tmp, engine, bridge) = make_test_engine();
     let (target, server) = mock(vec![
         response("OK"),
-        calls(&[("search", "web_search", json!({"query":"private-query-xyz"}))]),
+        calls(&[("search", "ollie_tool_web_search", json!({"query":"private-query-xyz"}))]),
         response("declined"),
     ])
     .await;
@@ -151,7 +151,7 @@ async fn fallback_is_visible_in_approval_but_its_key_never_reaches_the_model_or_
         .send_message(grant(&direct(&engine), Mode::Supervised, &[Grant::Web]))
         .await
         .unwrap();
-    let req = approval(&bridge, &turn, "web_search").await;
+    let req = approval(&bridge, &turn, "ollie_tool_web_search").await;
     let target = req.detail["target"].as_str().unwrap();
     assert!(target.contains("https://api.tavily.com/search"));
     assert!(target.contains("https://html.duckduckgo.com/html/"));
@@ -223,9 +223,9 @@ async fn chrome_tabs_only_on_approved_transport_and_no_silent_retarget() {
     let (_tmp, engine, bridge) = make_test_engine();
     let (target, server) = mock(vec![
         response("OK"),
-        calls(&[("first", "browser_tabs", json!({}))]),
+        calls(&[("first", "ollie_tool_browser_tabs", json!({}))]),
         response("observed"),
-        calls(&[("second", "browser_tabs", json!({}))]),
+        calls(&[("second", "ollie_tool_browser_tabs", json!({}))]),
         response("disconnected"),
     ])
     .await;
@@ -236,7 +236,7 @@ async fn chrome_tabs_only_on_approved_transport_and_no_silent_retarget() {
         .send_message(grant(&t, Mode::Supervised, &[Grant::Browser]))
         .await
         .unwrap();
-    let req = approval(&bridge, &turn, "browser_tabs").await;
+    let req = approval(&bridge, &turn, "ollie_tool_browser_tabs").await;
     assert!(out.try_recv().is_err());
     assert_eq!(req.detail["target"], "Chrome");
     engine
@@ -258,7 +258,7 @@ async fn chrome_tabs_only_on_approved_transport_and_no_silent_retarget() {
         .send_message(grant(&t, Mode::Supervised, &[Grant::Browser]))
         .await
         .unwrap();
-    let req = approval(&bridge, &turn, "browser_tabs").await;
+    let req = approval(&bridge, &turn, "ollie_tool_browser_tabs").await;
     engine.on_extension_disconnected(1);
     let (mut new_out, _tx) = chrome(&engine, 2);
     engine
@@ -269,7 +269,7 @@ async fn chrome_tabs_only_on_approved_transport_and_no_silent_retarget() {
     assert!(new_out.try_recv().is_err());
     let requests = server.await.unwrap();
     let names = requests[1]["tools"].to_string();
-    assert!(names.contains("browser_tabs") && !names.contains("browser_evaluate"));
+    assert!(names.contains("ollie_tool_browser_tabs") && !names.contains("ollie_tool_browser_evaluate"));
     assert!(requests[2].to_string().contains("private-tab-xyz"));
     assert!(!requests[3].to_string().contains("private-tab-xyz"));
 }
@@ -297,14 +297,14 @@ async fn full_access_applies_to_this_thread_until_lowered_without_adding_tools()
     let (target, server) = mock(vec![
         response("OK"),
         calls(&[
-            ("first", "computer_windows", json!({})),
-            ("second", "computer_status", json!({})),
+            ("first", "ollie_tool_computer_windows", json!({})),
+            ("second", "ollie_tool_computer_status", json!({})),
         ]),
         response("checked"),
         response("paused no tools"),
-        calls(&[("third", "computer_windows", json!({}))]),
+        calls(&[("third", "ollie_tool_computer_windows", json!({}))]),
         response("checked again"),
-        calls(&[("fourth", "computer_windows", json!({}))]),
+        calls(&[("fourth", "ollie_tool_computer_windows", json!({}))]),
         response("declined"),
     ])
     .await;
@@ -313,7 +313,7 @@ async fn full_access_applies_to_this_thread_until_lowered_without_adding_tools()
     let other = direct(&engine);
     let request = |thread: &ThreadRecord| grant(thread, thread.execution_mode, &[Grant::Computer]);
     let turn = engine.send_message(request(&t)).await.unwrap();
-    let req = approval(&bridge, &turn, "computer_windows").await;
+    let req = approval(&bridge, &turn, "ollie_tool_computer_windows").await;
     engine
         .resolve_approval(&req.approval_id, Decision::AllowSession, None)
         .unwrap();
@@ -358,7 +358,7 @@ async fn full_access_applies_to_this_thread_until_lowered_without_adding_tools()
         })
         .unwrap();
     let next = engine.send_message(message(&lowered, "supervised desktop")).await.unwrap();
-    let req = approval(&bridge, &next, "computer_windows").await;
+    let req = approval(&bridge, &next, "ollie_tool_computer_windows").await;
     engine
         .resolve_approval(&req.approval_id, Decision::Deny, None)
         .unwrap();
@@ -368,13 +368,13 @@ async fn full_access_applies_to_this_thread_until_lowered_without_adding_tools()
     );
     let requests = server.await.unwrap();
     let paused_tools = requests[3]["tools"].to_string();
-    assert!(!paused_tools.contains("computer_windows"));
-    assert!(paused_tools.contains("web_search") && paused_tools.contains("web_fetch"));
-    assert!(paused_tools.contains("browser_tabs") && !paused_tools.contains("list_files"));
+    assert!(!paused_tools.contains("ollie_tool_computer_windows"));
+    assert!(paused_tools.contains("ollie_tool_web_search") && paused_tools.contains("ollie_tool_web_fetch"));
+    assert!(paused_tools.contains("ollie_tool_browser_tabs") && !paused_tools.contains("ollie_tool_list_files"));
     let auto_tools = requests[4]["tools"].to_string();
-    assert!(auto_tools.contains("computer_windows"));
-    assert!(auto_tools.contains("web_search") && auto_tools.contains("web_fetch"));
-    assert!(auto_tools.contains("browser_tabs") && !auto_tools.contains("list_files"));
+    assert!(auto_tools.contains("ollie_tool_computer_windows"));
+    assert!(auto_tools.contains("ollie_tool_web_search") && auto_tools.contains("ollie_tool_web_fetch"));
+    assert!(auto_tools.contains("ollie_tool_browser_tabs") && !auto_tools.contains("ollie_tool_list_files"));
 }
 
 #[tokio::test]
@@ -382,9 +382,9 @@ async fn computer_use_auto_exposes_when_enabled_and_respects_approval_scope_and_
     let (_tmp, engine, bridge) = mock_desktop();
     let (target, server) = mock(vec![
         response("OK"),
-        calls(&[("first", "computer_windows", json!({}))]),
+        calls(&[("first", "ollie_tool_computer_windows", json!({}))]),
         response("declined"),
-        calls(&[("second", "computer_windows", json!({}))]),
+        calls(&[("second", "ollie_tool_computer_windows", json!({}))]),
         response("observed"),
         response("paused chat"),
         response("plan chat"),
@@ -398,7 +398,7 @@ async fn computer_use_auto_exposes_when_enabled_and_respects_approval_scope_and_
 
     // 1. Supervised turn without explicit tool_grants auto-exposes computer_* and prompts approval.
     let turn = engine.send_message(message(&t, "打开飞书")).await.unwrap();
-    let req = approval(&bridge, &turn, "computer_windows").await;
+    let req = approval(&bridge, &turn, "ollie_tool_computer_windows").await;
     assert_eq!(req.detail["category"], "computer");
     assert_eq!(req.detail["target"], "Full desktop");
     engine
@@ -413,7 +413,7 @@ async fn computer_use_auto_exposes_when_enabled_and_respects_approval_scope_and_
         .send_message(message(&t, "打开和「徐仁和」的聊天界面"))
         .await
         .unwrap();
-    let req = approval(&bridge, &turn, "computer_windows").await;
+    let req = approval(&bridge, &turn, "ollie_tool_computer_windows").await;
     engine
         .resolve_approval(&req.approval_id, Decision::Allow, None)
         .unwrap();
@@ -527,29 +527,29 @@ async fn computer_use_auto_exposes_when_enabled_and_respects_approval_scope_and_
 
     let requests = server.await.unwrap();
     let first_tools = requests[1]["tools"].to_string();
-    assert!(first_tools.contains("computer_windows"));
-    assert!(first_tools.contains("computer_click"));
-    assert!(!first_tools.contains("computer_batch"));
-    assert!(first_tools.contains("web_search"));
-    assert!(first_tools.contains("web_fetch"));
+    assert!(first_tools.contains("ollie_tool_computer_windows"));
+    assert!(first_tools.contains("ollie_tool_computer_click"));
+    assert!(!first_tools.contains("ollie_tool_computer_batch"));
+    assert!(first_tools.contains("ollie_tool_web_search"));
+    assert!(first_tools.contains("ollie_tool_web_fetch"));
     assert!(
-        first_tools.find("web_search").unwrap() < first_tools.find("browser_tabs").unwrap()
-            && first_tools.find("browser_tabs").unwrap() < first_tools.find("computer_windows").unwrap(),
+        first_tools.find("ollie_tool_web_search").unwrap() < first_tools.find("ollie_tool_browser_tabs").unwrap()
+            && first_tools.find("ollie_tool_browser_tabs").unwrap() < first_tools.find("ollie_tool_computer_windows").unwrap(),
         "tool declaration order must enforce web_search < browser_tabs < computer_windows"
     );
-    assert!(!first_tools.contains("list_files"));
+    assert!(!first_tools.contains("ollie_tool_list_files"));
     let first_system = requests[1]["messages"].to_string();
-    assert!(first_system.contains("Tool selection priority: web_search / web_fetch > browser_* > computer_*."));
+    assert!(first_system.contains("Tool selection priority: ollie_tool_web_search / ollie_tool_web_fetch > ollie_tool_browser_* > ollie_tool_computer_*."));
     assert!(requests[4]["messages"].to_string().contains("windows"));
     // requests[5]: paused, requests[6]: plan, requests[7]: disabled — computer_* omitted, auto web remains
     for idx in [5, 6, 7] {
         let tools_json = requests[idx]["tools"].to_string();
-        assert!(!tools_json.contains("computer_windows"));
-        assert!(tools_json.contains("web_search") && tools_json.contains("web_fetch"));
+        assert!(!tools_json.contains("ollie_tool_computer_windows"));
+        assert!(tools_json.contains("ollie_tool_web_search") && tools_json.contains("ollie_tool_web_fetch"));
         if idx == 6 {
-            assert!(!tools_json.contains("browser_tabs"));
+            assert!(!tools_json.contains("ollie_tool_browser_tabs"));
         } else {
-            assert!(tools_json.contains("browser_tabs"));
+            assert!(tools_json.contains("ollie_tool_browser_tabs"));
         }
     }
     // requests[8]: probe, requests[9]: no-tools model — no tools at all
@@ -561,9 +561,9 @@ async fn web_search_auto_exposes_before_browser_and_computer_with_priority_promp
     let (_tmp, engine, bridge) = mock_desktop();
     let (target, server) = mock(vec![
         response("OK"),
-        calls(&[("weather", "web_search", json!({"query":"Singapore weather forecast"}))]),
+        calls(&[("weather", "ollie_tool_web_search", json!({"query":"Singapore weather forecast"}))]),
         response("declined"),
-        calls(&[("plan-weather", "web_search", json!({"query":"Singapore weather"}))]),
+        calls(&[("plan-weather", "ollie_tool_web_search", json!({"query":"Singapore weather"}))]),
         response("plan declined"),
         response("all tools"),
     ])
@@ -577,7 +577,7 @@ async fn web_search_auto_exposes_before_browser_and_computer_with_priority_promp
         .send_message(message(&t, "未来新加坡天气怎么样？"))
         .await
         .unwrap();
-    let req = approval(&bridge, &turn, "web_search").await;
+    let req = approval(&bridge, &turn, "ollie_tool_web_search").await;
     assert_eq!(req.detail["category"], "web");
     engine
         .resolve_approval(&req.approval_id, Decision::Deny, None)
@@ -595,7 +595,7 @@ async fn web_search_auto_exposes_before_browser_and_computer_with_priority_promp
         })
         .await
         .unwrap();
-    let req = approval(&bridge, &plan, "web_search").await;
+    let req = approval(&bridge, &plan, "ollie_tool_web_search").await;
     engine
         .set_ollie_paused(&t.thread_id, &plan.turn_id, true)
         .unwrap();
@@ -622,24 +622,24 @@ async fn web_search_auto_exposes_before_browser_and_computer_with_priority_promp
     let requests = server.await.unwrap();
     let weather_req = &requests[1];
     let weather_tools = weather_req["tools"].to_string();
-    assert!(weather_tools.contains("web_search") && weather_tools.contains("web_fetch"));
-    assert!(weather_tools.contains("computer_windows"));
+    assert!(weather_tools.contains("ollie_tool_web_search") && weather_tools.contains("ollie_tool_web_fetch"));
+    assert!(weather_tools.contains("ollie_tool_computer_windows"));
     assert!(
-        weather_tools.find("web_search").unwrap() < weather_tools.find("computer_windows").unwrap()
+        weather_tools.find("ollie_tool_web_search").unwrap() < weather_tools.find("ollie_tool_computer_windows").unwrap()
     );
     let weather_sys = weather_req["messages"].to_string();
-    assert!(weather_sys.contains("Tool selection priority: web_search / web_fetch > browser_* > computer_*."));
-    assert!(weather_sys.contains("never use computer_* merely to look up public web information"));
+    assert!(weather_sys.contains("Tool selection priority: ollie_tool_web_search / ollie_tool_web_fetch > ollie_tool_browser_* > ollie_tool_computer_*."));
+    assert!(weather_sys.contains("never use ollie_tool_computer_* merely to look up public web information"));
 
     let plan_tools = requests[3]["tools"].to_string();
-    assert!(plan_tools.contains("web_search") && plan_tools.contains("web_fetch"));
-    assert!(!plan_tools.contains("browser_tabs"));
-    assert!(!plan_tools.contains("computer_windows"));
+    assert!(plan_tools.contains("ollie_tool_web_search") && plan_tools.contains("ollie_tool_web_fetch"));
+    assert!(!plan_tools.contains("ollie_tool_browser_tabs"));
+    assert!(!plan_tools.contains("ollie_tool_computer_windows"));
 
     let combined_tools = requests[5]["tools"].to_string();
-    let web_pos = combined_tools.find("web_search").unwrap();
-    let browser_pos = combined_tools.find("browser_tabs").unwrap();
-    let computer_pos = combined_tools.find("computer_windows").unwrap();
+    let web_pos = combined_tools.find("ollie_tool_web_search").unwrap();
+    let browser_pos = combined_tools.find("ollie_tool_browser_tabs").unwrap();
+    let computer_pos = combined_tools.find("ollie_tool_computer_windows").unwrap();
     assert!(
         web_pos < browser_pos && browser_pos < computer_pos,
         "expected web_search ({web_pos}) < browser_tabs ({browser_pos}) < computer_windows ({computer_pos})"
@@ -653,7 +653,7 @@ async fn invalid_external_tool_arguments_return_schema_hint_to_model_without_lea
         response("OK"),
         calls(&[(
             "bad",
-            "computer_focus_window",
+            "ollie_tool_computer_focus_window",
             json!({"windowId": 123, "secret value": "private-arg-xyz"}),
         )]),
         response("corrected"),
@@ -682,7 +682,7 @@ async fn invalid_external_tool_arguments_return_schema_hint_to_model_without_lea
         .unwrap()["content"]
         .as_str()
         .unwrap();
-    assert!(tool_msg.contains("Unexpected argument(s) for computer_focus_window"));
+    assert!(tool_msg.contains("Unexpected argument(s) for ollie_tool_computer_focus_window"));
     assert!(tool_msg.contains("windowId"));
     assert!(tool_msg.contains("<invalid-key>"));
     assert!(tool_msg.contains("window_id"));
@@ -694,9 +694,9 @@ async fn desktop_tools_use_the_turn_scope_and_recheck_it_after_approval() {
     let (_tmp, engine, bridge) = mock_desktop();
     let (target, server) = mock(vec![
         response("OK"),
-        calls(&[("first", "computer_windows", json!({}))]),
+        calls(&[("first", "ollie_tool_computer_windows", json!({}))]),
         response("checked"),
-        calls(&[("second", "computer_windows", json!({}))]),
+        calls(&[("second", "ollie_tool_computer_windows", json!({}))]),
         response("paused"),
     ])
     .await;
@@ -707,7 +707,7 @@ async fn desktop_tools_use_the_turn_scope_and_recheck_it_after_approval() {
             .send_message(grant(&t, Mode::Supervised, &[Grant::Computer]))
             .await
             .unwrap();
-        let req = approval(&bridge, &turn, "computer_windows").await;
+        let req = approval(&bridge, &turn, "ollie_tool_computer_windows").await;
         assert_eq!(req.detail["category"], "computer");
         assert_eq!(req.detail["target"], "Full desktop");
         if paused {
@@ -730,7 +730,7 @@ async fn desktop_tools_use_the_turn_scope_and_recheck_it_after_approval() {
     }
     let bodies = server.await.unwrap();
     assert!(bodies[2]["messages"].to_string().contains("windows"));
-    assert!(!bodies[1]["tools"].to_string().contains("computer_batch"));
+    assert!(!bodies[1]["tools"].to_string().contains("ollie_tool_computer_batch"));
 }
 
 #[cfg(unix)]
@@ -768,18 +768,18 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"MCP pr
         response("OK"),
         calls(&[(
             "discover",
-            "mcp_list_tools",
+            "ollie_mcp_list_tools",
             json!({"server":"lookup_server"}),
         )]),
         calls(&[(
             "call",
-            "mcp_call_tool",
+            "ollie_mcp_call_tool",
             json!({"server":"lookup_server","tool":"lookup","arguments":{"q":"mock input"}}),
         )]),
         response("answered"),
         calls(&[(
             "changed",
-            "mcp_list_tools",
+            "ollie_mcp_list_tools",
             json!({"server":"lookup_server"}),
         )]),
         response("changed"),
@@ -791,9 +791,9 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"MCP pr
         .send_message(grant(&t, Mode::Supervised, &[Grant::Mcp]))
         .await
         .unwrap();
-    for name in ["mcp_list_tools", "mcp_call_tool"] {
+    for name in ["ollie_mcp_list_tools", "ollie_mcp_call_tool"] {
         let req = approval(&bridge, &turn, name).await;
-        if name == "mcp_list_tools" {
+        if name == "ollie_mcp_list_tools" {
             assert!(!started.exists());
         } else {
             assert_eq!(std::fs::read_to_string(&started).unwrap(), "start\n");
@@ -820,7 +820,7 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"MCP pr
         .send_message(grant(&t, Mode::Supervised, &[Grant::Mcp]))
         .await
         .unwrap();
-    let req = approval(&bridge, &turn, "mcp_list_tools").await;
+    let req = approval(&bridge, &turn, "ollie_mcp_list_tools").await;
     settings.mcp_servers[0].enabled = false;
     engine.store.save_settings(&settings).unwrap();
     engine

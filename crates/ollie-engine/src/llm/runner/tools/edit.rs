@@ -5,6 +5,7 @@ mod disk;
 mod tests;
 
 use super::{allowed, Call, CancellationToken, INVALID, UNAVAILABLE};
+use ollie_core::{TOOL_CREATE_FILE, TOOL_DELETE_FILE, TOOL_EDIT_FILE};
 use ollie_workspace::files::{check_path, open_filtered, pin_directory, PinnedDirectory};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -18,26 +19,26 @@ const MAX_FILE: usize = 1024 * 1024;
 const MAX_DIFF: usize = 64 * 1024;
 const TOO_LARGE: &str = "File exceeds the 1 MiB text editing limit.";
 const CHANGED: &str = "File or folder changed. Read the current file and propose a new edit.";
-const EXISTS: &str = "Path already exists. Use edit_file to modify an existing text file.";
+const EXISTS: &str = "Path already exists. Use ollie_tool_edit_file to modify an existing text file.";
 
 pub(super) fn definitions() -> Value {
     json!([
         {"type":"function","function":{
-            "name":"create_file",
+            "name":TOOL_CREATE_FILE,
             "description":"Create one new UTF-8 file in an existing directory. Use a visible project-relative path. Never overwrites.",
             "parameters":{"type":"object","properties":{
                 "path":{"type":"string","minLength":1},"content":{"type":"string"}
             },"required":["path","content"],"additionalProperties":false}
         }},
         {"type":"function","function":{
-            "name":"edit_file",
+            "name":TOOL_EDIT_FILE,
             "description":"Replace one exact, unique occurrence of oldText with newText in a visible project-relative UTF-8 file. Include enough context to match once. Do not include line numbers. Use empty oldText only for an empty file.",
             "parameters":{"type":"object","properties":{
                 "path":{"type":"string","minLength":1},"oldText":{"type":"string"},"newText":{"type":"string"}
             },"required":["path","oldText","newText"],"additionalProperties":false}
         }},
         {"type":"function","function":{
-            "name":"delete_file",
+            "name":TOOL_DELETE_FILE,
             "description":"Delete one existing, visible project-relative UTF-8 text file. Directories and links are not supported.",
             "parameters":{"type":"object","properties":{"path":{"type":"string","minLength":1}},"required":["path"],"additionalProperties":false}
         }}
@@ -162,12 +163,12 @@ pub(super) fn prepare(root: &Path, call: &Call) -> Result<Edit, String> {
         return Err(INVALID.into());
     }
     let (path, change) = match call.name.as_str() {
-        "create_file" => {
+        TOOL_CREATE_FILE => {
             let Create { path, content } =
                 serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;
             (path, Change::Create(content))
         }
-        "edit_file" => {
+        TOOL_EDIT_FILE => {
             let Replace {
                 path,
                 old_text,
@@ -175,7 +176,7 @@ pub(super) fn prepare(root: &Path, call: &Call) -> Result<Edit, String> {
             } = serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;
             (path, Change::Replace(old_text, new_text))
         }
-        "delete_file" => {
+        TOOL_DELETE_FILE => {
             let Delete { path } = serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;
             (path, Change::Delete)
         }

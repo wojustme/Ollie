@@ -259,7 +259,7 @@ fn capture_model_request(
 }
 
 fn legacy_tool(name: &str) -> bool {
-    matches!(name, "list_files" | "read_file")
+    ollie_core::is_legacy_read_tool(name)
 }
 
 async fn drive(

@@ -1754,7 +1754,7 @@ mod tests {
         assert_eq!(provider.resolve_context().await.unwrap().scope, to_computer_scope(&locked_window));
         backend.state.lock().windows[0].pid += 1;
         assert_eq!(provider.resolve_context().await.unwrap().scope, ComputerScope::Paused);
-        assert!(provider.acquire_interactive("computer_click").await.is_err());
+        assert!(provider.acquire_interactive("ollie_tool_computer_click").await.is_err());
         assert!(bridge.events.lock().iter().any(|ev| matches!(ev,
             EngineEvent::ThreadComputerScopeChanged {thread_id, scope: ThreadComputerScope::Paused}
                 if thread_id == &window.thread_id
@@ -1869,7 +1869,7 @@ mod tests {
 
         // Turn A takes screenshot (read-only: does NOT acquire lease, hides/restores HUD)
         let shot_a = reg_a
-            .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
+            .call_tool("ollie_tool_computer_screenshot", json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap();
         assert!(!shot_a.is_error);
@@ -1879,7 +1879,7 @@ mod tests {
         // Turn A executes first interactive tool -> acquires turn-level exclusive lease
         let focus_a = reg_a
             .call_tool(
-                "computer_focus_window",
+                "ollie_tool_computer_focus_window",
                 json!({ "window_id": 10 }),
                 AgentExecutionMode::Auto,
             )
@@ -1895,7 +1895,7 @@ mod tests {
         // Turn B read-only observation runs CONCURRENTLY without blocking on Turn A's lease!
         let win_b = tokio::time::timeout(
             Duration::from_millis(500),
-            reg_b.call_tool("computer_windows", json!({}), AgentExecutionMode::Auto),
+            reg_b.call_tool("ollie_tool_computer_windows", json!({}), AgentExecutionMode::Auto),
         )
         .await
         .expect("read-only tool must not block on active lease")
@@ -1905,7 +1905,7 @@ mod tests {
         // Turn A's second interactive call proceeds immediately without re-queuing
         let click_a = reg_a
             .call_tool(
-                "computer_click",
+                "ollie_tool_computer_click",
                 json!({ "x": 300, "y": 200 }),
                 AgentExecutionMode::Auto,
             )
@@ -1921,7 +1921,7 @@ mod tests {
         let task_b = tokio::spawn(async move {
             let res = reg_b_task
                 .call_tool(
-                    "computer_focus_window",
+                    "ollie_tool_computer_focus_window",
                     json!({ "window_id": 10 }),
                     AgentExecutionMode::Auto,
                 )
@@ -1945,7 +1945,7 @@ mod tests {
         let task_c = tokio::spawn(async move {
             let res = reg_c_task
                 .call_tool(
-                    "computer_focus_window",
+                    "ollie_tool_computer_focus_window",
                     json!({ "window_id": 10 }),
                     AgentExecutionMode::Auto,
                 )
@@ -2019,7 +2019,7 @@ mod tests {
         let wait_task = tokio::spawn(async move {
             reg_a_wait
                 .call_tool(
-                    "computer_wait",
+                    "ollie_tool_computer_wait",
                     json!({ "duration_ms": 15_000 }),
                     AgentExecutionMode::Auto,
                 )
@@ -2040,7 +2040,7 @@ mod tests {
         let queued_task = tokio::spawn(async move {
             reg_b_wait
                 .call_tool(
-                    "computer_focus_window",
+                    "ollie_tool_computer_focus_window",
                     json!({ "window_id": 10 }),
                     AgentExecutionMode::Auto,
                 )
@@ -2095,7 +2095,7 @@ mod tests {
 
         // Initially FullDesktop: screenshot succeeds
         let ok_shot = reg
-            .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
+            .call_tool("ollie_tool_computer_screenshot", json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap();
         assert!(!ok_shot.is_error);
@@ -2104,14 +2104,14 @@ mod tests {
         coord.set_thread_scope("thr_p", ThreadComputerScope::Paused);
 
         let paused_shot = reg
-            .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
+            .call_tool("ollie_tool_computer_screenshot", json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap();
         assert!(paused_shot.is_error);
 
         let paused_click = reg
             .call_tool(
-                "computer_click",
+                "ollie_tool_computer_click",
                 json!({ "x": 100, "y": 100 }),
                 AgentExecutionMode::Auto,
             )
@@ -2201,7 +2201,7 @@ mod tests {
         reg.register_suite(Box::new(engine.computer.make_suite_for_cwd(Some(ws))));
         let focus = reg
             .call_tool(
-                "computer_focus_window",
+                "ollie_tool_computer_focus_window",
                 json!({ "window_id": 77 }),
                 AgentExecutionMode::Auto,
             )
@@ -2249,7 +2249,7 @@ mod tests {
         let task_a = tokio::spawn(async move {
             reg_a_task
                 .call_tool(
-                    "computer_wait",
+                    "ollie_tool_computer_wait",
                     json!({ "duration_ms": 250 }),
                     AgentExecutionMode::Auto,
                 )
@@ -2270,7 +2270,7 @@ mod tests {
         let task_b = tokio::spawn(async move {
             reg_b_task
                 .call_tool(
-                    "computer_focus_window",
+                    "ollie_tool_computer_focus_window",
                     json!({ "window_id": 10 }),
                     AgentExecutionMode::Auto,
                 )
@@ -2357,14 +2357,14 @@ mod tests {
 
         // 1. Establish viewport & perform physical right double-click
         let shot = reg
-            .call_tool("computer_screenshot", json!({}), AgentExecutionMode::Auto)
+            .call_tool("ollie_tool_computer_screenshot", json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap();
         assert!(!shot.is_error);
 
         let right_click = reg
             .call_tool(
-                "computer_click",
+                "ollie_tool_computer_click",
                 json!({ "x": 320, "y": 200, "button": "right", "clicks": 2 }),
                 AgentExecutionMode::Auto,
             )
@@ -2374,14 +2374,14 @@ mod tests {
 
         // 2. Snapshot + silent AX ref click also fires click ripple at element center (440, 320)
         let snap = reg
-            .call_tool("computer_snapshot", json!({}), AgentExecutionMode::Auto)
+            .call_tool("ollie_tool_computer_snapshot", json!({}), AgentExecutionMode::Auto)
             .await
             .unwrap();
         assert!(!snap.is_error, "snapshot failed: {snap:?}");
 
         let ax_click = reg
             .call_tool(
-                "computer_click",
+                "ollie_tool_computer_click",
                 json!({ "ref": "u1" }),
                 AgentExecutionMode::Auto,
             )
@@ -2479,12 +2479,12 @@ mod tests {
                 CancellationToken::new(),
             );
             let snap = reg
-                .call_tool("computer_snapshot", json!({ "window_id": 30 }), AgentExecutionMode::Auto)
+                .call_tool("ollie_tool_computer_snapshot", json!({ "window_id": 30 }), AgentExecutionMode::Auto)
                 .await
                 .unwrap();
             assert!(!snap.is_error);
             let click = reg
-                .call_tool("computer_click", json!({ "ref": "u1" }), AgentExecutionMode::Auto)
+                .call_tool("ollie_tool_computer_click", json!({ "ref": "u1" }), AgentExecutionMode::Auto)
                 .await
                 .unwrap();
             assert!(!click.is_error);
@@ -2505,7 +2505,7 @@ mod tests {
             );
             let focus = reg
                 .call_tool(
-                    "computer_focus_window",
+                    "ollie_tool_computer_focus_window",
                     json!({ "window_id": 30 }),
                     AgentExecutionMode::Auto,
                 )

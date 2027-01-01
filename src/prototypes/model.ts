@@ -13,7 +13,7 @@ const CLASS_RE = /^[a-zA-Z_-][a-zA-Z0-9_-]{0,31}$/;
 const SELECTOR_PART_RE = /^[a-z][a-z0-9-]{0,39}(?:#[a-zA-Z_][a-zA-Z0-9_-]{0,47}|:nth-of-type\([1-9][0-9]{0,5}\))$/;
 
 export function isPrototypeWriteTool(name: string): boolean {
-  return /(?:^|__|\/|:)(?:publish_prototype|patch_prototype)$/.test(name);
+  return /(?:^|__|\/|:|\.)(?:ollie_tool_)?(?:publish_prototype|patch_prototype)$/.test(name);
 }
 
 export function prototypeRefreshKey(turns: readonly TurnRecord[]): string {
@@ -194,8 +194,8 @@ export function implementationPrompt(zh: boolean, item: PrototypeSummary, opts?:
       : `Implement interactive prototype "${item.title}" (${item.prototypeId} V${item.version}) in the project. Read the materialized prototype HTML reference provided with this request as design reference, check the project and existing permissions, and preserve layout and behavior. Do not execute its source or publish another prototype. Provide a plan if permissions are insufficient.`;
   }
   return zh
-    ? `请按交互原型 ${item.prototypeId} 的 V${item.version} 实现项目功能。先用 read_prototype 读取该版本作为设计参考，核对项目现状与已有权限，保留布局和交互。不要执行原型源码，也不要生成新版原型。权限不足时请先给出实施计划。`
-    : `Implement interactive prototype ${item.prototypeId} V${item.version} in the project. Use read_prototype for this version as design reference, check the project and existing permissions, and preserve layout and behavior. Do not execute its source or publish another prototype. Provide a plan if permissions are insufficient.`;
+    ? `请按交互原型 ${item.prototypeId} 的 V${item.version} 实现项目功能。先用 ollie_tool_read_prototype 读取该版本作为设计参考，核对项目现状与已有权限，保留布局和交互。不要执行原型源码，也不要生成新版原型。权限不足时请先给出实施计划。`
+    : `Implement interactive prototype ${item.prototypeId} V${item.version} in the project. Use ollie_tool_read_prototype for this version as design reference, check the project and existing permissions, and preserve layout and behavior. Do not execute its source or publish another prototype. Provide a plan if permissions are insufficient.`;
 }
 
 export function repairPrompt(zh: boolean, item: PrototypeSummary, issue: string): string {

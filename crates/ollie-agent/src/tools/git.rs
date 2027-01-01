@@ -2,6 +2,7 @@
 //! option or command. Discover changes before filtering, including both sides
 //! of renames, and build patches only from permitted blobs and pinned reads.
 use super::{allowed, Call, CancellationToken, INVALID, MAX_RESULT, TRUNCATED, UNAVAILABLE};
+use ollie_core::{TOOL_GIT_DIFF, TOOL_GIT_STATUS};
 use ollie_workspace::files::{check_path, open_filtered, preview_filtered, GENERATED_DIRECTORIES};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,13 +25,13 @@ type Result<T> = std::result::Result<T, &'static str>;
 pub fn definitions() -> Value {
     json!([
         {"type":"function","function":{
-            "name":"git_status",
+            "name":TOOL_GIT_STATUS,
             "description":"List visible changes in the current Git worktree. XY means staged and unstaged status, ?? means untracked. Sensitive files, links and submodules are omitted.",
             "parameters":{"type":"object","properties":{},"additionalProperties":false}
         }},
         {"type":"function","function":{
-            "name":"git_diff",
-            "description":"Show tracked text patches in the current worktree. Defaults to unstaged (index vs disk). Set staged to true for HEAD vs index. Optional path selects one exact project-relative file. Use read_file for untracked files.",
+            "name":TOOL_GIT_DIFF,
+            "description":"Show tracked text patches in the current worktree. Defaults to unstaged (index vs disk). Set staged to true for HEAD vs index. Optional path selects one exact project-relative file. Use ollie_tool_read_file for untracked files.",
             "parameters":{"type":"object","properties":{
                 "path":{"type":"string","minLength":1},"staged":{"type":"boolean"}
             },"additionalProperties":false}
@@ -69,10 +70,10 @@ impl Git {
             return Err(INVALID);
         }
         match call.name.as_str() {
-            "git_status" => serde_json::from_str::<Status>(&call.arguments)
+            TOOL_GIT_STATUS => serde_json::from_str::<Status>(&call.arguments)
                 .map(|_| Self(None))
                 .map_err(|_| INVALID),
-            "git_diff" => {
+            TOOL_GIT_DIFF => {
                 let args: Diff = serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;
                 if args.path.as_deref().is_some_and(|p| !allowed_path(p)) {
                     return Err(UNAVAILABLE);
@@ -502,7 +503,7 @@ impl<'a> Repo<'a> {
         let label = change.label();
         if change.unmerged {
             return Ok(format!(
-                "{} {label} [unmerged; inspect the worktree with read_file if present]\n",
+                "{} {label} [unmerged; inspect the worktree with ollie_tool_read_file if present]\n",
                 change.xy
             ));
         }

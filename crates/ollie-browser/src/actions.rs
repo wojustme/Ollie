@@ -1298,7 +1298,7 @@ fn build_element_lookup_js(
                 .filter(|id| !id.is_nil())
                 .ok_or_else(|| {
                     BrowserError::ElementNotFound(format!(
-                        "Unknown ref '{norm}'. Call browser_snapshot again."
+                        "Unknown ref '{norm}'. Call ollie_tool_browser_snapshot again."
                     ))
                 })?;
             let ref_json = serde_json::to_string(&norm)?;
@@ -1340,7 +1340,7 @@ pub(crate) fn normalize_ref_id(raw: &str) -> String {
 fn describe_target(target: &ElementTarget) -> String {
     match target {
         ElementTarget::Ref(r) => format!(
-            "ref '{}'. Call browser_snapshot again.",
+            "ref '{}'. Call ollie_tool_browser_snapshot again.",
             normalize_ref_id(r)
         ),
         ElementTarget::Selector(s) => format!("selector '{s}'"),

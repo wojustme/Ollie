@@ -15,7 +15,7 @@ fn apply(edit: Edit) -> String {
 
 fn change(path: &str) -> Call {
     request(
-        "edit_file",
+        "ollie_tool_edit_file",
         json!({"path":path, "oldText":"one", "newText":"two"}),
     )
 }
@@ -29,7 +29,7 @@ fn exact_preview_before_approval_and_receipt_after_apply() {
     fs::create_dir(root.join("src")).unwrap();
 
     let create = request(
-        "create_file",
+        "ollie_tool_create_file",
         json!({"path":path,"content":"// 用户改动\r\none\r\n尾"}),
     );
     let edit = prepare(root, &create).unwrap();
@@ -54,7 +54,7 @@ fn exact_preview_before_approval_and_receipt_after_apply() {
         "// 用户改动\r\ntwo\r\n尾"
     );
 
-    let edit = prepare(root, &request("delete_file", json!({"path":path}))).unwrap();
+    let edit = prepare(root, &request("ollie_tool_delete_file", json!({"path":path}))).unwrap();
     assert!(edit.diff().contains("+++ /dev/null\n@@ -1,3 +0,0 @@"));
     assert!(file.exists());
     assert_eq!(apply(edit), format!("Deleted {path}"));
@@ -92,14 +92,14 @@ fn revalidates_files_and_cancellation_without_losing_local_edits() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let file = root.join("note");
-    let create = request("create_file", json!({"path":"note","content":"agent"}));
+    let create = request("ollie_tool_create_file", json!({"path":"note","content":"agent"}));
     let pending = prepare(root, &create).unwrap();
     fs::write(&file, "one").unwrap();
     assert!(pending.apply(&CancellationToken::new()).is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "one");
 
     let edit = prepare(root, &change("note")).unwrap();
-    let delete = prepare(root, &request("delete_file", json!({"path":"note"}))).unwrap();
+    let delete = prepare(root, &request("ollie_tool_delete_file", json!({"path":"note"}))).unwrap();
     fs::write(&file, "fix").unwrap();
     for action in [edit, delete] {
         assert_eq!(
@@ -108,7 +108,7 @@ fn revalidates_files_and_cancellation_without_losing_local_edits() {
         );
     }
     let cancel = CancellationToken::new();
-    let del = prepare(root, &request("delete_file", json!({"path":"note"}))).unwrap();
+    let del = prepare(root, &request("ollie_tool_delete_file", json!({"path":"note"}))).unwrap();
     cancel.cancel();
     assert_eq!(del.apply(&cancel).unwrap_err(), "Cancelled");
     assert_eq!(fs::read_to_string(&file).unwrap(), "fix");
@@ -144,7 +144,7 @@ fn rejects_hidden_generated_unsafe_or_non_text_input() {
         ".ollie",
         "a\nb",
     ] {
-        let create = request("create_file", json!({"path":path,"content":"ok"}));
+        let create = request("ollie_tool_create_file", json!({"path":path,"content":"ok"}));
         assert!(prepare(root, &create).is_err(), "{path}");
     }
     for args in [
@@ -153,10 +153,10 @@ fn rejects_hidden_generated_unsafe_or_non_text_input() {
         json!({"path":"note","content":"\u{0}"}),
         json!({"path":"note","content":"\u{202e}abc"}),
     ] {
-        assert!(prepare(root, &request("create_file", args)).is_err());
+        assert!(prepare(root, &request("ollie_tool_create_file", args)).is_err());
     }
     assert_eq!(fs::read_dir(root).unwrap().count(), 0);
-    let delete = request("delete_file", json!({"path":"note"}));
+    let delete = request("ollie_tool_delete_file", json!({"path":"note"}));
     for bytes in [
         vec![0],
         vec![255],
@@ -179,7 +179,7 @@ fn swapped_parents_links_and_fifo_are_rejected_and_permissions_survive() {
     fs::create_dir(root.join("src")).unwrap();
     fs::write(root.join("src/x"), "one").unwrap();
     fs::set_permissions(root.join("src/x"), fs::Permissions::from_mode(0o751)).unwrap();
-    let new = request("create_file", json!({"path":"src/new","content":"new"}));
+    let new = request("ollie_tool_create_file", json!({"path":"src/new","content":"new"}));
     let pending = prepare(root, &new).unwrap();
     let edit = prepare(root, &change("src/x")).unwrap();
     fs::rename(root.join("src"), root.join("prior")).unwrap();

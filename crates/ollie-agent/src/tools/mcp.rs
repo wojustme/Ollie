@@ -6,7 +6,6 @@ mod process;
 mod rpc;
 
 use super::{MAX_RESULT, TRUNCATED};
-use crate::{BUILTIN_BROWSER_MCP_ID, BUILTIN_COMPUTER_MCP_ID};
 use ollie_agents::{CancellationToken, ResolvedMcpServer};
 use serde_json::{json, Value};
 use std::{collections::HashSet, path::Path, time::Duration};
@@ -79,8 +78,7 @@ async fn execute(
         .filter(|u| !u.is_empty());
     if !valid_name(&server.id)
         || server.id.contains('.')
-        || server.id.eq_ignore_ascii_case(BUILTIN_BROWSER_MCP_ID)
-        || server.id.eq_ignore_ascii_case(BUILTIN_COMPUTER_MCP_ID)
+        || ollie_core::is_builtin_mcp_server_id(&server.id)
         || (http_url.is_none() && server.command.trim().is_empty())
         || tool.is_some_and(|s| !valid_name(s))
         || (tool.is_none() && !args.is_empty())

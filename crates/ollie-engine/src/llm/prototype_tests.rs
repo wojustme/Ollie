@@ -16,11 +16,11 @@ async fn prototype_in_plan_direct_chat_is_saved_and_followup_can_find_it_without
         response("OK"),
         calls(&[(
             "publish",
-            "publish_prototype",
+            "ollie_tool_publish_prototype",
             json!({"title":"设备配对","html":source}),
         )]),
         response("已保存交互原型，全部为模拟数据。"),
-        calls(&[("list", "list_prototypes", json!({}))]),
+        calls(&[("list", "ollie_tool_list_prototypes", json!({}))]),
         response("可以继续修改同一个原型。"),
     ])
     .await;
@@ -40,7 +40,7 @@ async fn prototype_in_plan_direct_chat_is_saved_and_followup_can_find_it_without
         "{:?}",
         done.error_message
     );
-    assert_eq!(done.tool_calls[0].name, "publish_prototype");
+    assert_eq!(done.tool_calls[0].name, "ollie_tool_publish_prototype");
     assert_eq!(done.tool_calls[0].status, ToolCallStatus::Completed);
     assert!(done.pre_snapshot_ref.is_none());
     let items = engine.list_prototypes(&t.thread_id).unwrap();
@@ -68,10 +68,10 @@ async fn prototype_in_plan_direct_chat_is_saved_and_followup_can_find_it_without
             .iter()
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
-        for allowed in ["publish_prototype", "read_prototype", "list_prototypes"] {
+        for allowed in ["ollie_tool_publish_prototype", "ollie_tool_read_prototype", "ollie_tool_list_prototypes"] {
             assert!(names.contains(&allowed));
         }
-        for denied in ["run_command", "create_file", "edit_file", "read_file"] {
+        for denied in ["ollie_tool_run_command", "ollie_tool_create_file", "ollie_tool_edit_file", "ollie_tool_read_file"] {
             assert!(!names.contains(&denied));
         }
     }
@@ -92,7 +92,7 @@ async fn invalid_prototype_reports_tool_failure_without_publishing_or_falling_ba
         response("OK"),
         calls(&[(
             "broken",
-            "publish_prototype",
+            "ollie_tool_publish_prototype",
             json!({"title":"broken","html":"<html><body>partial"}),
         )]),
         response("原型保存失败，需要补齐页面。"),
@@ -119,7 +119,7 @@ async fn prototype_intent_does_not_authorize_project_tools() {
         response("OK"),
         calls(&[(
             "bad",
-            "run_command",
+            "ollie_tool_run_command",
             json!({"command":"echo must-not-run","cwd":"."}),
         )]),
     ])
@@ -165,12 +165,12 @@ async fn saved_source_can_be_read_and_revised_without_changing_old_version() {
         response("OK"),
         calls(&[(
             "read",
-            "read_prototype",
+            "ollie_tool_read_prototype",
             json!({"prototypeId":v1.prototype_id,"version":1}),
         )]),
         calls(&[(
             "update",
-            "publish_prototype",
+            "ollie_tool_publish_prototype",
             json!({
                 "prototypeId":v1.prototype_id,"baseVersion":1,"title":"权限确认","html":updated
             }),
@@ -264,7 +264,7 @@ async fn project_scoped_selection_blocks_write_actions_and_raises_output_cap() {
         response("OK"),
         calls(&[(
             "pub_plan",
-            "publish_prototype",
+            "ollie_tool_publish_prototype",
             json!({
                 "prototypeId":v1.prototype_id,"baseVersion":1,"title":"扫码配对","html":updated
             }),
@@ -272,7 +272,7 @@ async fn project_scoped_selection_blocks_write_actions_and_raises_output_cap() {
         response("已按所选区域更新原型。"),
         calls(&[(
             "bad_edit",
-            "edit_file",
+            "ollie_tool_edit_file",
             json!({"path":"README.txt","oldText":"original","newText":"mutated"}),
         )]),
     ])
@@ -336,10 +336,10 @@ async fn project_scoped_selection_blocks_write_actions_and_raises_output_cap() {
     assert_eq!(bodies[3]["max_tokens"], json!(16_384));
     for body in [&bodies[1], &bodies[3]] {
         let names = tool_names(body);
-        assert!(names.contains(&"publish_prototype"));
-        assert!(names.contains(&"read_prototype"));
-        assert!(names.contains(&"read_file"));
-        for denied in ["create_file", "edit_file", "delete_file", "run_command"] {
+        assert!(names.contains(&"ollie_tool_publish_prototype"));
+        assert!(names.contains(&"ollie_tool_read_prototype"));
+        assert!(names.contains(&"ollie_tool_read_file"));
+        for denied in ["ollie_tool_create_file", "ollie_tool_edit_file", "ollie_tool_delete_file", "ollie_tool_run_command"] {
             assert!(!names.contains(&denied), "{denied} must be blocked");
         }
     }
@@ -356,18 +356,18 @@ async fn project_implementation_keeps_project_tools_and_gates_out_publish_protot
         response("OK"),
         calls(&[(
             "read_proto",
-            "read_prototype",
+            "ollie_tool_read_prototype",
             json!({"prototypeId":v1.prototype_id,"version":1}),
         )]),
         calls(&[(
             "edit_app",
-            "edit_file",
+            "ollie_tool_edit_file",
             json!({"path":"app.txt","oldText":"before","newText":"after"}),
         )]),
         response("已按原型完成项目代码修改。"),
         calls(&[(
             "forbidden_pub",
-            "publish_prototype",
+            "ollie_tool_publish_prototype",
             json!({"title":"should fail","html":html()}),
         )]),
     ])
@@ -417,11 +417,11 @@ async fn project_implementation_keeps_project_tools_and_gates_out_publish_protot
     let bodies = server.await.unwrap();
     for body in [&bodies[1], &bodies[4]] {
         let names = tool_names(body);
-        assert!(names.contains(&"list_prototypes"));
-        assert!(names.contains(&"read_prototype"));
-        assert!(names.contains(&"edit_file"));
-        assert!(names.contains(&"run_command"));
-        assert!(!names.contains(&"publish_prototype"));
+        assert!(names.contains(&"ollie_tool_list_prototypes"));
+        assert!(names.contains(&"ollie_tool_read_prototype"));
+        assert!(names.contains(&"ollie_tool_edit_file"));
+        assert!(names.contains(&"ollie_tool_run_command"));
+        assert!(!names.contains(&"ollie_tool_publish_prototype"));
     }
 }
 
@@ -436,7 +436,7 @@ async fn restore_respects_unsaved_guard_and_reedit_prunes_superseded_prototypes(
         response("OK"),
         calls(&[(
             "pub_v2",
-            "publish_prototype",
+            "ollie_tool_publish_prototype",
             json!({
                 "prototypeId":v1.prototype_id,"baseVersion":1,"title":"二版","html":v2_html
             }),
@@ -489,7 +489,7 @@ async fn prototype_tools_reject_positional_array_arguments() {
         response("OK"),
         calls(&[(
             "array_args",
-            "publish_prototype",
+            "ollie_tool_publish_prototype",
             json!([null, null, "bad", "<html><body>array</body></html>"]),
         )]),
         response("参数格式错误。"),
@@ -518,7 +518,7 @@ async fn normal_coding_prompts_mentioning_prototype_keep_allow_actions_in_projec
         response("OK"),
         calls(&[(
             "edit_code",
-            "edit_file",
+            "ollie_tool_edit_file",
             json!({"path":"prototypes.rs","oldText":"pub fn old() {}","newText":"pub fn new_fn() {}"}),
         )]),
         response("已修改 prototypes.rs。"),
@@ -554,7 +554,7 @@ async fn normal_coding_prompts_mentioning_prototype_keep_allow_actions_in_projec
     let bodies = server.await.unwrap();
     for body in [&bodies[1], &bodies[3]] {
         let names = tool_names(body);
-        for allowed in ["edit_file", "create_file", "run_command", "publish_prototype", "patch_prototype"] {
+        for allowed in ["ollie_tool_edit_file", "ollie_tool_create_file", "ollie_tool_run_command", "ollie_tool_publish_prototype", "ollie_tool_patch_prototype"] {
             assert!(names.contains(&allowed), "{allowed} should be offered");
         }
     }
@@ -568,7 +568,7 @@ async fn first_turn_natural_ui_request_without_keywords_still_receives_prototype
         response("OK"),
         calls(&[(
             "pub_natural",
-            "publish_prototype",
+            "ollie_tool_publish_prototype",
             json!({"title":"设置页弹窗","html":source}),
         )]),
         response("已生成可点开弹窗的设置页界面。"),
@@ -589,10 +589,10 @@ async fn first_turn_natural_ui_request_without_keywords_still_receives_prototype
 
     let bodies = server.await.unwrap();
     let names = tool_names(&bodies[1]);
-    assert!(names.contains(&"publish_prototype"));
-    assert!(names.contains(&"patch_prototype"));
-    assert!(names.contains(&"read_prototype"));
-    assert!(names.contains(&"list_prototypes"));
+    assert!(names.contains(&"ollie_tool_publish_prototype"));
+    assert!(names.contains(&"ollie_tool_patch_prototype"));
+    assert!(names.contains(&"ollie_tool_read_prototype"));
+    assert!(names.contains(&"ollie_tool_list_prototypes"));
 }
 
 #[tokio::test]
@@ -631,31 +631,31 @@ async fn patch_prototype_and_read_prototype_slice_search_and_impl_gate() {
         // 1. read_prototype with startLine/endLine
         calls(&[(
             "read_lines",
-            "read_prototype",
+            "ollie_tool_read_prototype",
             json!({"prototypeId":v1.prototype_id,"version":1,"startLine":5,"endLine":6}),
         )]),
         // 2. read_prototype with search
         calls(&[(
             "search_proto",
-            "read_prototype",
+            "ollie_tool_read_prototype",
             json!({"prototypeId":v1.prototype_id,"version":1,"search":"pair"}),
         )]),
         // 3. patch_prototype ambiguous error
         calls(&[(
             "patch_ambig",
-            "patch_prototype",
+            "ollie_tool_patch_prototype",
             json!({"prototypeId":v1.prototype_id,"baseVersion":1,"edits":[{"oldText":"<button class=\"dup\">确定</button>","newText":"<button>改</button>"}]}),
         )]),
         // 4. patch_prototype missing error
         calls(&[(
             "patch_miss",
-            "patch_prototype",
+            "ollie_tool_patch_prototype",
             json!({"prototypeId":v1.prototype_id,"baseVersion":1,"edits":[{"oldText":"不存在","newText":"改"}]}),
         )]),
         // 5. patch_prototype success
         calls(&[(
             "patch_ok",
-            "patch_prototype",
+            "ollie_tool_patch_prototype",
             json!({
                 "prototypeId":v1.prototype_id,
                 "baseVersion":1,
@@ -667,7 +667,7 @@ async fn patch_prototype_and_read_prototype_slice_search_and_impl_gate() {
         // 6. Implementation turn: patch_prototype must be rejected / not offered!
         calls(&[(
             "forbidden_patch",
-            "patch_prototype",
+            "ollie_tool_patch_prototype",
             json!({
                 "prototypeId":v1.prototype_id,
                 "baseVersion":2,
@@ -720,11 +720,11 @@ async fn patch_prototype_and_read_prototype_slice_search_and_impl_gate() {
     assert!(bodies[5].to_string().contains("oldText not found"));
     // Verify implementation request gated out both publish_prototype & patch_prototype
     let impl_tools = tool_names(&bodies[7]);
-    assert!(impl_tools.contains(&"read_prototype"));
-    assert!(impl_tools.contains(&"list_prototypes"));
-    assert!(impl_tools.contains(&"edit_file"));
-    assert!(!impl_tools.contains(&"publish_prototype"));
-    assert!(!impl_tools.contains(&"patch_prototype"));
+    assert!(impl_tools.contains(&"ollie_tool_read_prototype"));
+    assert!(impl_tools.contains(&"ollie_tool_list_prototypes"));
+    assert!(impl_tools.contains(&"ollie_tool_edit_file"));
+    assert!(!impl_tools.contains(&"ollie_tool_publish_prototype"));
+    assert!(!impl_tools.contains(&"ollie_tool_patch_prototype"));
 }
 
 #[tokio::test]
@@ -739,7 +739,7 @@ async fn streaming_prototype_tool_emits_single_deduplicated_tool_call_started() 
     // Chunked OpenAI Chat Completions SSE stream: name+id arrive in chunk 1, args stream across chunks 2..3
     let chunked_tool_sse = sse(&format!(
         "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_stream_1","type":"function","function":{"name":"publish_prototype","arguments":""}}]}}]}),
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_stream_1","type":"function","function":{"name":"ollie_tool_publish_prototype","arguments":""}}]}}]}),
         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":first_half}}]}}]}),
         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":second_half}}]}}]}),
         json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
@@ -806,13 +806,13 @@ async fn cross_turn_reference_image_is_retained_on_prototype_refinement() {
         response("OK"),
         calls(&[(
             "pub_v1",
-            "publish_prototype",
+            "ollie_tool_publish_prototype",
             json!({"title":"视觉参考原型","html":v1_html}),
         )]),
         response("已参考设计图生成 V1。"),
         calls(&[(
             "patch_v2",
-            "patch_prototype",
+            "ollie_tool_patch_prototype",
             json!({"prototypeId":"__placeholder__","baseVersion":1,"edits":[{"oldText":"配对","newText":"连接"}]}),
         )]),
         response("已根据视觉参考优化为 V2。"),
@@ -874,7 +874,7 @@ async fn pure_prototype_only_turn_skips_git_snapshots_in_git_project() {
         response("OK"),
         calls(&[(
             "pub_only",
-            "publish_prototype",
+            "ollie_tool_publish_prototype",
             json!({"title":"纯原型","html":html()}),
         )]),
         response("已生成纯原型。"),

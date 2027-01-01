@@ -118,7 +118,11 @@ impl Fixture {
     }
     async fn call(&self, name: &str, args: Value) -> ToolCallOutput {
         self.registry
-            .call_tool(&format!("computer_{name}"), args, AgentExecutionMode::Auto)
+            .call_tool(
+                &format!("{}{name}", ollie_core::TOOL_COMPUTER_PREFIX),
+                args,
+                AgentExecutionMode::Auto,
+            )
             .await
             .unwrap()
     }
@@ -180,7 +184,7 @@ async fn rejects_replaced_refs_wrong_window_and_plan_mutations() {
     assert!(
         f.registry
             .call_tool(
-                "computer_click",
+                TOOL_COMPUTER_CLICK,
                 json!({"ref":id}),
                 AgentExecutionMode::Plan
             )
@@ -643,7 +647,7 @@ async fn cua_splits_coordinate_type_into_click_then_type_and_classifies_hidden_w
     assert_eq!(hidden_json["appName"], "Notes");
     assert!(hidden_json["hint"]
         .as_str()
-        .is_some_and(|h| h.contains("computer_open_app")));
+        .is_some_and(|h| h.contains(TOOL_COMPUTER_OPEN_APP)));
 
     // 3. computer_windows prioritizes app/process matches and flags title-only fallback matches.
     let f2 = Fixture::scoped(ComputerScope::FullDesktop);
@@ -671,7 +675,7 @@ async fn cua_splits_coordinate_type_into_click_then_type_and_classifies_hidden_w
     assert_eq!(title_only["titleMatchOnly"], true);
     assert!(title_only["hint"]
         .as_str()
-        .is_some_and(|h| h.contains("computer_open_app")));
+        .is_some_and(|h| h.contains(TOOL_COMPUTER_OPEN_APP)));
 
     // Once Feishu itself is visible, app/process match takes priority and excludes title-only noise.
     f2.mock.state.lock().windows.push(ollie_computer::WindowInfo {

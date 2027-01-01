@@ -118,11 +118,29 @@ export function toolsAvailable(
     groups.every(group => TOOL_GROUPS.includes(group) && !toolDisabledReason(group, settings, input.executionMode!, remote));
 }
 
+export const OLLIE_TOOL_PREFIX = "ollie_tool_";
+export const OLLIE_MCP_PREFIX = "ollie_mcp_";
+
+export function isOllieBuiltinTool(name: string): boolean {
+  return name.startsWith(OLLIE_TOOL_PREFIX);
+}
+
+export function isOllieMcpTool(name: string): boolean {
+  return name.startsWith(OLLIE_MCP_PREFIX);
+}
+
+export function stripOllieToolPrefix(name: string): string {
+  return name.startsWith(OLLIE_TOOL_PREFIX) ? name.slice(OLLIE_TOOL_PREFIX.length) : name;
+}
+
 export function externalGroup(name: string): OllieToolGrant | null {
-  if (name === "parallel_tasks") return "parallel";
-  if (name === "web_search" || name === "web_fetch") return "web";
-  if (name === "mcp_list_tools" || name === "mcp_call_tool") return "mcp";
-  if (/^browser_[a-z0-9_]+$/.test(name)) return "browser";
-  if (/^computer_[a-z0-9_]+$/.test(name)) return "computer";
+  if (name.startsWith(OLLIE_MCP_PREFIX) || name === "mcp_list_tools" || name === "mcp_call_tool") {
+    return "mcp";
+  }
+  const bare = stripOllieToolPrefix(name);
+  if (bare === "parallel_tasks") return "parallel";
+  if (bare === "web_search" || bare === "web_fetch") return "web";
+  if (/^browser_[a-z0-9_]+$/.test(bare)) return "browser";
+  if (/^computer_[a-z0-9_]+$/.test(bare)) return "computer";
   return null;
 }

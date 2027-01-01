@@ -121,18 +121,18 @@ function previewTool(
     /\b(browser|chrome|tab|tabs|webpage|click link|fill form)\b|浏览器|标签页|打开页面|点一下网页/i.test(input.prompt);
   const autoComputer = modelTools && computerAutoAvailable(db.settings, mode, scope) &&
     /\b(desktop|window|app|screen|screenshot|click|open)\b|桌面|窗口|应用|屏幕|截图|截屏|点击|打开/i.test(input.prompt);
-  // Mirror backend priority: explicit grants > web_search/web_fetch > browser_* > computer_*.
+  // Mirror backend priority: explicit grants > ollie_tool_web_search/ollie_tool_web_fetch > ollie_tool_browser_* > ollie_tool_computer_*.
   const group = input.toolGrants?.[0] ?? (autoWeb ? "web" : autoBrowser ? "browser" : autoComputer ? "computer" : undefined);
   if (!group) return null;
   const url = input.prompt.match(/https?:\/\/[^\s，。]+/i)?.[0];
   const server = enabledMcpServices(db.settings)[0]?.id;
   const [toolName, target, args] = {
-    web: url ? ["web_fetch", url, { url }] :
-      ["web_search", "DuckDuckGo", { query: input.prompt.trim() || "Ollie" }],
-    browser: ["browser_tabs", "Chrome · Preview", {}],
-    computer: ["computer_windows", "Desktop · Preview", {}],
-    mcp: ["mcp_list_tools", "MCP · " + server, { server }],
-    parallel: ["parallel_tasks", "Ollie · Preview × 2", {tasks: ["Identify constraints", "Check edge cases"]}],
+    web: url ? ["ollie_tool_web_fetch", url, { url }] :
+      ["ollie_tool_web_search", "DuckDuckGo", { query: input.prompt.trim() || "Ollie" }],
+    browser: ["ollie_tool_browser_tabs", "Chrome · Preview", {}],
+    computer: ["ollie_tool_computer_windows", "Desktop · Preview", {}],
+    mcp: ["ollie_mcp_list_tools", "MCP · " + server, { server }],
+    parallel: ["ollie_tool_parallel_tasks", "Ollie · Preview × 2", {tasks: ["Identify constraints", "Check edge cases"]}],
   }[group] as [string, string, Record<string, unknown>];
   return { toolName, target, detail: { ollieAction: "external", category: group, target, arguments: args } };
 }
@@ -476,7 +476,7 @@ function createInitialDb(): PreviewDb {
       toolCalls: [
         {
           callId: "tc_weather_1",
-          name: "web_search",
+          name: "ollie_tool_web_search",
           kind: "web",
           inputSummary: "Singapore 6-day weather forecast NEA Dec 25-30",
           outputPreview: "Fetched 6-day synoptic outlook from NEA Meteorological Service Singapore.",
@@ -598,7 +598,7 @@ function createInitialDb(): PreviewDb {
       toolCalls: [
         {
           callId: "tc_live_1",
-          name: "web_search",
+          name: "ollie_tool_web_search",
           kind: "web",
           inputSummary: "Singapore 6-day weather forecast temperature rain thunderstorm",
           outputPreview: "Fetched 6-day forecast overview from NEA / Open-Meteo.",

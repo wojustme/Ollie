@@ -1,11 +1,13 @@
 import type { ToolCallRecord, ToolCallStatus, TurnStatus } from "../ipc/types";
 import type { I18nContextValue } from "../i18n";
-import { externalGroup, TOOL_LABELS } from "../ipc/ollieTools.ts";
+import { externalGroup, stripOllieToolPrefix, TOOL_LABELS } from "../ipc/ollieTools.ts";
 
 export function toolDisplayName(name: string, builtin: boolean, t: I18nContextValue["t"]) {
   if (name === "subAgentActivity") return t("subAgentActivity");
   if (name === "collabAgentToolCall") return t("subAgentCollaboration");
-  const normalizedProto = name.replace(/^(?:mcp__)?ollie_prototype(?:__|\/|:)/i, "");
+  const normalizedProto = stripOllieToolPrefix(
+    name.replace(/^(?:mcp__)?ollie_prototype(?:__|\/|:|\.)/i, "")
+  );
   switch (normalizedProto) {
     case "list_prototypes": return t("ollieListPrototypes");
     case "read_prototype": return t("ollieReadPrototype");
@@ -13,7 +15,9 @@ export function toolDisplayName(name: string, builtin: boolean, t: I18nContextVa
     case "patch_prototype": return t("olliePatchPrototype");
   }
   if (builtin) {
-    switch (name) {
+    if (name === "ollie_mcp_list_tools" || name === "mcp_list_tools") return t("ollieMcpList");
+    if (name === "ollie_mcp_call_tool" || name === "mcp_call_tool") return t("ollieMcpCall");
+    switch (stripOllieToolPrefix(name)) {
       case "list_files": return t("ollieListFiles");
       case "read_file": return t("ollieReadFile");
       case "search_text": return t("ollieSearchText");
@@ -26,8 +30,6 @@ export function toolDisplayName(name: string, builtin: boolean, t: I18nContextVa
       case "update_plan": return t("ollieUpdatePlan");
       case "web_search": return t("ollieSearchWeb");
       case "web_fetch": return t("ollieFetchPage");
-      case "mcp_list_tools": return t("ollieMcpList");
-      case "mcp_call_tool": return t("ollieMcpCall");
     }
     const group = externalGroup(name);
     if (group) return t(TOOL_LABELS[group]);

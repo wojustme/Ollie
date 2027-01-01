@@ -159,7 +159,7 @@ pub async fn run(
                     name: name.clone(),
                     arguments,
                 };
-                let prep_result = if matches!(name.as_str(), "mcp_list_tools" | "mcp_call_tool") {
+                let prep_result = if ollie_core::is_mcp_meta_tool(&name) {
                     PreparedWorkspaceTool::prepare_mcp(&mcp_servers, &call)
                 } else if tools::needs_actions(&name) && !init.allow_actions {
                     Err(tools::UNAVAILABLE.to_owned())

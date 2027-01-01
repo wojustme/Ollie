@@ -252,13 +252,13 @@ mod tests {
         );
 
         let spec = ToolSpec {
-            name: "browser_snapshot".to_string(),
+            name: "ollie_tool_browser_snapshot".to_string(),
             description: "Inspect page".to_string(),
             input_schema: json!({"type": "object", "properties": {}}),
             annotations: ToolAnnotations::read_only(),
         };
         let spec_val = serde_json::to_value(&spec).unwrap();
-        assert_eq!(spec_val["name"], "browser_snapshot");
+        assert_eq!(spec_val["name"], "ollie_tool_browser_snapshot");
         assert_eq!(spec_val["inputSchema"]["type"], "object");
         assert_eq!(spec_val["annotations"]["readOnlyHint"], true);
     }

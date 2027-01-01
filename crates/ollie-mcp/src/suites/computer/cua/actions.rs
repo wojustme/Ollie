@@ -54,7 +54,7 @@ fn batch_step_label(action: &BatchStep) -> &'static str {
 }
 
 fn steps(name: &str, args: &Value) -> std::result::Result<Vec<BatchStep>, ToolCallOutput> {
-    if name == "computer_batch" {
+    if name == TOOL_COMPUTER_BATCH {
         let list = args["actions"]
             .as_array()
             .filter(|a| (1..=MAX_BATCH_STEPS).contains(&a.len()))
@@ -69,13 +69,15 @@ fn steps(name: &str, args: &Value) -> std::result::Result<Vec<BatchStep>, ToolCa
     if !step.is_object() {
         return Err(ToolCallOutput::error("Expected object arguments."));
     }
-    if name == "computer_move_drag" {
+    if name == TOOL_COMPUTER_MOVE_DRAG {
         if !matches!(args["action"].as_str(), Some("move" | "drag")) {
             return Err(ToolCallOutput::error("Missing move/drag action."));
         }
         step["mode"] = args["action"].clone();
     }
-    step["action"] = json!(name.trim_start_matches("computer_"));
+    step["action"] = json!(name
+        .strip_prefix(ollie_core::TOOL_COMPUTER_PREFIX)
+        .unwrap_or(name));
     Ok(vec![parse_batch_step(&step, 0)?])
 }
 
@@ -100,7 +102,7 @@ impl Call<'_> {
             }
             let opts: SnapshotOptions =
                 serde_json::from_value(args).map_err(|_| "Invalid observation options.")?;
-            let mode = if name == "computer_snapshot" {
+            let mode = if name == TOOL_COMPUTER_SNAPSHOT {
                 CaptureAfter::Snapshot
             } else {
                 CaptureAfter::Screenshot
@@ -118,7 +120,7 @@ impl Call<'_> {
         let before_tree = state.tree_fingerprint.take();
         let before_pixels = state.capture.as_ref().map(|c| c.fingerprint);
         let before_id = state.window.as_ref().map(|w| (w.pid, w.window_id));
-        let open = name == "computer_open_app";
+        let open = name == TOOL_COMPUTER_OPEN_APP;
         let mut completed = Vec::new();
         let actions = if open {
             let result = self.open(state, &args).await?;
@@ -167,7 +169,7 @@ impl Call<'_> {
                 }
             }
         }
-        let mut value = if name == "computer_batch" {
+        let mut value = if name == TOOL_COMPUTER_BATCH {
             json!({"completedSteps":completed.len(),"steps":completed,"aborted":aborted})
         } else {
             completed.remove(0)
@@ -185,7 +187,10 @@ impl Call<'_> {
             });
         let default_read = matches!(
             name,
-            "computer_open_app" | "computer_focus_window" | "computer_type" | "computer_click"
+            TOOL_COMPUTER_OPEN_APP
+                | TOOL_COMPUTER_FOCUS_WINDOW
+                | TOOL_COMPUTER_TYPE
+                | TOOL_COMPUTER_CLICK
         ) && args.get("capture_after").is_none()
             && args.get("captureAfter").is_none();
         if post.capture_after == CaptureAfter::None && (inspect || default_read) {
@@ -199,7 +204,7 @@ impl Call<'_> {
                 json!("Check the returned state for the expected result. Do not repeat, submit, or claim delivery without confirmation.")
             };
         } else if value["wasFocusedAtDispatch"] == false && value["hint"].is_null() {
-            value["hint"] = json!("Target window was unfocused during background keyboard input. Focus the window with computer_focus_window if the input did not register.");
+            value["hint"] = json!("Target window was unfocused during background keyboard input. Focus the window with ollie_tool_computer_focus_window if the input did not register.");
         }
         let mut image = None;
         if post.capture_after != CaptureAfter::None {

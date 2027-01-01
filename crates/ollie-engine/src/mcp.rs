@@ -194,14 +194,9 @@ pub(crate) fn redact_settings_for_ipc(settings: &mut AppSettings) {
     }
 }
 
-/// Reserved MCP server identifier for Ollie's built-in Browser-Use suite.
-pub const BUILTIN_BROWSER_MCP_ID: &str = "ollie_browser";
-
-/// Reserved MCP server identifier for Ollie's built-in Computer-Use suite.
-pub const BUILTIN_COMPUTER_MCP_ID: &str = "ollie_computer";
-
-/// Reserved MCP server identifier for Ollie's built-in Interactive Prototype suite.
-pub const BUILTIN_PROTOTYPE_MCP_ID: &str = "ollie_prototype";
+pub use ollie_core::{
+    BUILTIN_BROWSER_MCP_ID, BUILTIN_COMPUTER_MCP_ID, BUILTIN_PROTOTYPE_MCP_ID,
+};
 
 const SIBLING_MCP_BINARY: &str = if cfg!(windows) {
     "ollie-mcp.exe"
@@ -431,6 +426,14 @@ impl OllieEngine {
             }
         };
         let mut servers = resolve_mcp_servers(&self.paths, &settings, execution_mode);
+        let mut seen_external = HashSet::new();
+        servers.retain_mut(|server| {
+            if ollie_core::is_builtin_mcp_server_id(&server.id) {
+                return true;
+            }
+            server.id = ollie_core::format_external_mcp_server_id(&server.id);
+            seen_external.insert(server.id.to_ascii_lowercase())
+        });
         if settings.browser_use.enabled {
             self.chrome
                 .lock()
@@ -751,5 +754,40 @@ mod tests {
         assert!(cleared.mcp_servers[0].env_secret_id.is_none());
         assert!(cleared.mcp_servers[0].env_keys.is_empty());
         assert_eq!(keychain::load_mcp_env_secret(&original_sid).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_turn_mcp_servers_prefixes_external_servers_with_ollie_mcp() {
+        let (_tmp, engine, _bridge) = crate::tests::make_test_engine();
+        let mut settings = engine.store.get_settings().unwrap();
+        settings.browser_use.enabled = false;
+        settings.computer_use.enabled = false;
+        settings.prototype_use.enabled = true;
+        settings.mcp_servers = vec![
+            McpServerConfig {
+                id: "github".into(),
+                name: "GitHub".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "server-github".into()],
+                enabled: true,
+                ..Default::default()
+            },
+            McpServerConfig {
+                id: "ollie_mcp_linear".into(),
+                name: "Linear".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "server-linear".into()],
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        engine.store.save_settings(&settings).unwrap();
+
+        let servers = engine.resolve_turn_mcp_servers(AgentExecutionMode::Supervised);
+        let ids: Vec<&str> = servers.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.contains(&"ollie_mcp_github"), "got {ids:?}");
+        assert!(ids.contains(&"ollie_mcp_linear"), "got {ids:?}");
+        assert!(ids.contains(&BUILTIN_PROTOTYPE_MCP_ID), "got {ids:?}");
+        assert!(!ids.contains(&"github"), "got {ids:?}");
     }
 }

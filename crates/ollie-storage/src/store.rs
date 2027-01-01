@@ -3291,9 +3291,9 @@ mod tests {
         let thread = store.create_thread(CreateThreadInput::default()).unwrap();
         let mut turn = sample_turn(&thread.thread_id, 1, "prompt", "answer");
         for name in [
-            "ollie_computer.computer_click",
+            "ollie_computer.ollie_tool_computer_click",
             "mcp__ollie_computer__computer_type",
-            "browser_click",
+            "ollie_tool_browser_click",
             "computer_unrelated",
             "external.computer_click",
         ] {
@@ -3316,11 +3316,11 @@ mod tests {
             [&copy.thread_id],
         ).unwrap();
         let first = store.computer_activity(None, 1).unwrap();
-        assert_eq!(first[0].tool_name, "computer_type");
+        assert_eq!(first[0].tool_name, ollie_core::TOOL_COMPUTER_TYPE);
         assert!(!serde_json::to_string(&first).unwrap().contains("do not expose"));
         let second = store.computer_activity(Some(first[0].cursor), 10).unwrap();
         assert_eq!(second.len(), 1);
-        assert_eq!(second[0].tool_name, "computer_click");
+        assert_eq!(second[0].tool_name, ollie_core::TOOL_COMPUTER_CLICK);
         store.delete_thread(&thread.thread_id).unwrap();
         assert!(store.computer_activity(None, 10).unwrap().is_empty());
     }

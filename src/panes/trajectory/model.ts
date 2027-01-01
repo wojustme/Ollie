@@ -607,7 +607,7 @@ export function buildTrajectoryViewModel(
           completedAt: call.completedAt,
           durationMs: parseDurationMs(call.startedAt, call.completedAt),
           toolCall: call,
-          searchHaystack: `${isSub ? "sub_tool 子工具" : "tool 工具"} ${call.name} ${call.inputSummary} ${call.outputPreview} ${call.status}`.toLowerCase(),
+          searchHaystack: `${isSub ? "sub_tool 子工具" : "tool 工具"} ${call.name.startsWith("ollie_tool_") ? "ollie_tool builtin 内置工具" : call.name.startsWith("ollie_mcp_") ? "ollie_mcp mcp 外部mcp" : ""} ${call.name} ${call.inputSummary} ${call.outputPreview} ${call.status}`.toLowerCase(),
         });
       }
     }
@@ -653,7 +653,7 @@ export function buildTrajectoryViewModel(
         completedAt: call.completedAt,
         durationMs: parseDurationMs(call.startedAt, call.completedAt),
         toolCall: call,
-        searchHaystack: `${isSub ? "sub_tool 子工具" : "tool 工具"} ${call.name} ${call.inputSummary} ${call.outputPreview} ${call.status}`.toLowerCase(),
+        searchHaystack: `${isSub ? "sub_tool 子工具" : "tool 工具"} ${call.name.startsWith("ollie_tool_") ? "ollie_tool builtin 内置工具" : call.name.startsWith("ollie_mcp_") ? "ollie_mcp mcp 外部mcp" : ""} ${call.name} ${call.inputSummary} ${call.outputPreview} ${call.status}`.toLowerCase(),
       });
     }
 

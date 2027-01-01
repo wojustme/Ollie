@@ -59,8 +59,8 @@ async fn paused_answer_accepts_a_revised_plan_without_granting_project_tools() {
     let turn = engine.send_message(message(&t, "hello")).await.unwrap();
     let (socket, first) = receive(&service).await;
     let first_tools = first["tools"].to_string();
-    assert!(!first_tools.contains("list_files") && !first_tools.contains("read_file"));
-    assert!(first_tools.contains("web_search") && first_tools.contains("web_fetch"));
+    assert!(!first_tools.contains("ollie_tool_list_files") && !first_tools.contains("ollie_tool_read_file"));
+    assert!(first_tools.contains("ollie_tool_web_search") && first_tools.contains("ollie_tool_web_fetch"));
     let (thread, id) = (&t.thread_id, &turn.turn_id);
     assert!(engine.set_ollie_paused(thread, "other", true).is_err());
     assert!(engine
@@ -89,24 +89,24 @@ async fn paused_answer_accepts_a_revised_plan_without_granting_project_tools() {
         .iter()
         .filter_map(|d| d["function"]["name"].as_str())
         .collect();
-    assert_eq!(revised_names[0], "update_plan");
+    assert_eq!(revised_names[0], "ollie_tool_update_plan");
     for expected in [
-        "web_search",
-        "web_fetch",
-        "browser_tabs",
-        "list_prototypes",
-        "read_prototype",
-        "publish_prototype",
-        "patch_prototype",
+        "ollie_tool_web_search",
+        "ollie_tool_web_fetch",
+        "ollie_tool_browser_tabs",
+        "ollie_tool_list_prototypes",
+        "ollie_tool_read_prototype",
+        "ollie_tool_publish_prototype",
+        "ollie_tool_patch_prototype",
     ] {
         assert!(revised_names.contains(&expected), "missing {expected} in {revised_names:?}");
     }
-    assert!(!revised_names.contains(&"list_files"));
+    assert!(!revised_names.contains(&"ollie_tool_list_files"));
     let revised_text = revised.to_string();
     assert!(revised_text.contains("调整计划"));
     assert!(revised_text.contains("first answer"));
     assert!(!revised_text.contains("wrong"));
-    reply(socket,calls(&[("plan","update_plan",json!({"steps":[{"title":"制定方案","status":"completed"},{"title":"核对","status":"in_progress"}]}))])).await;
+    reply(socket,calls(&[("plan","ollie_tool_update_plan",json!({"steps":[{"title":"制定方案","status":"completed"},{"title":"核对","status":"in_progress"}]}))])).await;
     let (socket, body) = receive(&service).await;
     assert!(body.to_string().contains("Plan updated."));
     reply(socket, response("revised answer")).await;
@@ -137,7 +137,7 @@ async fn cancelling_paused_checklist_finishes_and_does_not_pause_next_turn() {
         .await
         .unwrap();
     let (socket, body) = receive(&service).await;
-    assert_eq!(body["tools"][0]["function"]["name"], "update_plan");
+    assert_eq!(body["tools"][0]["function"]["name"], "ollie_tool_update_plan");
     engine
         .set_ollie_paused(&t.thread_id, &turn.turn_id, true)
         .unwrap();
@@ -145,7 +145,7 @@ async fn cancelling_paused_checklist_finishes_and_does_not_pause_next_turn() {
         socket,
         calls(&[(
             "plan",
-            "update_plan",
+            "ollie_tool_update_plan",
             json!({"steps":[{"title":"test","status":"pending"}]}),
         )]),
     )
@@ -158,8 +158,8 @@ async fn cancelling_paused_checklist_finishes_and_does_not_pause_next_turn() {
     let next = engine.send_message(message(&t, "next")).await.unwrap();
     let (socket, body) = receive(&service).await;
     let next_tools = body["tools"].to_string();
-    assert!(!next_tools.contains("list_files") && !next_tools.contains("read_file"));
-    assert!(next_tools.contains("web_search") && next_tools.contains("web_fetch"));
+    assert!(!next_tools.contains("ollie_tool_list_files") && !next_tools.contains("ollie_tool_read_file"));
+    assert!(next_tools.contains("ollie_tool_web_search") && next_tools.contains("ollie_tool_web_fetch"));
     reply(socket, response("fresh")).await;
     assert_eq!(finish(&bridge, &next).await.assistant_text, "fresh");
 }
@@ -177,7 +177,7 @@ fn parallel(t: &ThreadRecord) -> SendMessageInput {
 fn batch(id: &str) -> String {
     calls(&[(
         id,
-        "parallel_tasks",
+        "ollie_tool_parallel_tasks",
         json!({"tasks":["alpha task","beta task"]}),
     )])
 }
@@ -188,9 +188,9 @@ async fn parallel_workers_overlap_isolate_prompts_reject_recursive_tools_and_mer
     let (service, t) = fixture(&engine).await;
     let turn = engine.send_message(parallel(&t)).await.unwrap();
     let (socket, body) = receive(&service).await;
-    assert!(body.to_string().contains("parallel_tasks"));
+    assert!(body.to_string().contains("ollie_tool_parallel_tasks"));
     reply(socket, batch("first")).await;
-    let req = approval(&bridge, &turn, "parallel_tasks").await;
+    let req = approval(&bridge, &turn, "ollie_tool_parallel_tasks").await;
     assert_eq!(req.detail["category"], "parallel");
     assert_eq!(
         req.detail["arguments"]["tasks"],
@@ -245,7 +245,7 @@ async fn paused_approval_cannot_launch_superseded_children_on_resume() {
     let turn = engine.send_message(parallel(&t)).await.unwrap();
     let (socket, _) = receive(&service).await;
     reply(socket, batch("stale")).await;
-    let req = approval(&bridge, &turn, "parallel_tasks").await;
+    let req = approval(&bridge, &turn, "ollie_tool_parallel_tasks").await;
     engine
         .set_ollie_paused(&t.thread_id, &turn.turn_id, true)
         .unwrap();
@@ -287,12 +287,12 @@ async fn resuming_after_approval_rechecks_a_tightened_workspace_ceiling() {
         socket,
         calls(&[(
             "write",
-            "create_file",
+            "ollie_tool_create_file",
             json!({"path":"forbidden.txt","content":"no"}),
         )]),
     )
     .await;
-    let req = approval(&bridge, &turn, "create_file").await;
+    let req = approval(&bridge, &turn, "ollie_tool_create_file").await;
     engine
         .set_ollie_paused(&t.thread_id, &turn.turn_id, true)
         .unwrap();
@@ -363,7 +363,7 @@ async fn rate_limited_child_stops_parent_without_an_extra_model_request() {
     let turn = engine.send_message(parallel(&t)).await.unwrap();
     let (socket, _) = receive(&service).await;
     reply(socket, batch("parallel")).await;
-    let req = approval(&bridge, &turn, "parallel_tasks").await;
+    let req = approval(&bridge, &turn, "ollie_tool_parallel_tasks").await;
     engine
         .resolve_approval(&req.approval_id, ApprovalDecision::Allow, None)
         .unwrap();

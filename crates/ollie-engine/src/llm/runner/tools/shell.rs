@@ -2,6 +2,7 @@
 //! The initial directory is pinned, but a shell runs as the desktop user and
 //! can leave that directory. Process groups are for cleanup, not sandboxing.
 use super::{allowed, Call, CancellationToken, INVALID, MAX_RESULT, TRUNCATED, UNAVAILABLE};
+use ollie_core::TOOL_RUN_COMMAND;
 use ollie_workspace::files::{pin_directory, PinnedDirectory};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -33,7 +34,7 @@ const SHELL: &str = if cfg!(windows) {
 
 pub(super) fn definitions() -> Value {
     json!([{"type":"function","function":{
-        "name":"run_command",
+        "name":TOOL_RUN_COMMAND,
         "description":format!("Run a non-interactive {SHELL} command for the user's task. Use a project-relative cwd (default root), no background processes. Returns exit status and bounded stdout/stderr. Do not access secrets or run outside the project."),
         "parameters":{"type":"object","properties":{
             "command":{"type":"string","minLength":1,"maxLength":MAX_COMMAND},
@@ -59,7 +60,7 @@ pub(super) struct Shell {
 }
 
 pub(super) fn prepare(root: &Path, call: &Call) -> Result<Shell, String> {
-    if call.name != "run_command" || !call.arguments.trim_start().starts_with('{') {
+    if call.name != TOOL_RUN_COMMAND || !call.arguments.trim_start().starts_with('{') {
         return Err(INVALID.into());
     }
     let mut args: Args = serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;

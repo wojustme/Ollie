@@ -17,6 +17,13 @@ use async_trait::async_trait;
 use ollie_browser::{
     BrowserManager, ElementTarget, MouseButton, NavigateTarget, ScrollDirection,
 };
+use ollie_core::{
+    TOOL_BROWSER_CLICK, TOOL_BROWSER_CLOSE, TOOL_BROWSER_CONSOLE_MESSAGES, TOOL_BROWSER_EVALUATE,
+    TOOL_BROWSER_FILL, TOOL_BROWSER_NAVIGATE, TOOL_BROWSER_PRESS_KEY, TOOL_BROWSER_SCREENSHOT,
+    TOOL_BROWSER_SCROLL, TOOL_BROWSER_SELECT_OPTION, TOOL_BROWSER_SNAPSHOT, TOOL_BROWSER_STATUS,
+    TOOL_BROWSER_TABS, TOOL_BROWSER_TAB_CLOSE, TOOL_BROWSER_TAB_NEW, TOOL_BROWSER_TAB_SELECT,
+    TOOL_BROWSER_WAIT_FOR,
+};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -122,7 +129,7 @@ struct BrowserStatusTool(Arc<BrowserManager>);
 impl McpTool for BrowserStatusTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_status".to_string(),
+            name: TOOL_BROWSER_STATUS.to_string(),
             description: "Inspect detected local Chromium browser info, managed session running state, persistent profile directory, and currently active tab without launching a browser."
                 .to_string(),
             input_schema: json!({
@@ -146,7 +153,7 @@ struct BrowserTabsTool(Arc<BrowserManager>);
 impl McpTool for BrowserTabsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_tabs".to_string(),
+            name: TOOL_BROWSER_TABS.to_string(),
             description: "List all open browser page tabs with targetId, title, URL, and active tab flag."
                 .to_string(),
             input_schema: json!({
@@ -175,8 +182,8 @@ struct BrowserSnapshotTool(Arc<BrowserManager>);
 impl McpTool for BrowserSnapshotTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_snapshot".to_string(),
-            description: "Capture a compact semantic DOM + accessibility snapshot of the active page with short element refs ([e1], [e2], ...) for browser_click, browser_fill, browser_select_option, and browser_scroll. If a CAPTCHA, anti-bot verification, or login wall is reported in the snapshot, STOP automatic interaction and ask the user to complete verification or sign-in manually in the visible Ollie browser window before calling browser_snapshot again."
+            name: TOOL_BROWSER_SNAPSHOT.to_string(),
+            description: "Capture a compact semantic DOM + accessibility snapshot of the active page with short element refs ([e1], [e2], ...) for ollie_tool_browser_click, ollie_tool_browser_fill, ollie_tool_browser_select_option, and ollie_tool_browser_scroll. If a CAPTCHA, anti-bot verification, or login wall is reported in the snapshot, STOP automatic interaction and ask the user to complete verification or sign-in manually in the visible Ollie browser window before calling ollie_tool_browser_snapshot again."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -209,7 +216,7 @@ struct BrowserScreenshotTool(Arc<BrowserManager>);
 impl McpTool for BrowserScreenshotTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_screenshot".to_string(),
+            name: TOOL_BROWSER_SCREENSHOT.to_string(),
             description: "Capture a PNG screenshot of the active tab (viewport by default, or full page when full_page is true), save it to Ollie's browser screenshots directory, and return both the file path/dimensions and the PNG image."
                 .to_string(),
             input_schema: json!({
@@ -250,7 +257,7 @@ struct BrowserConsoleMessagesTool(Arc<BrowserManager>);
 impl McpTool for BrowserConsoleMessagesTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_console_messages".to_string(),
+            name: TOOL_BROWSER_CONSOLE_MESSAGES.to_string(),
             description: "Read recent browser console logs and uncaught JavaScript exceptions captured on the active tab."
                 .to_string(),
             input_schema: json!({
@@ -290,8 +297,8 @@ struct BrowserNavigateTool(Arc<BrowserManager>);
 impl McpTool for BrowserNavigateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_navigate".to_string(),
-            description: "Navigate the active browser tab to a URL or perform history navigation (action: \"back\", \"forward\", or \"reload\"), waiting for the document to become ready. Call browser_snapshot afterwards to inspect interactive elements or check for login/CAPTCHA prompts."
+            name: TOOL_BROWSER_NAVIGATE.to_string(),
+            description: "Navigate the active browser tab to a URL or perform history navigation (action: \"back\", \"forward\", or \"reload\"), waiting for the document to become ready. Call ollie_tool_browser_snapshot afterwards to inspect interactive elements or check for login/CAPTCHA prompts."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -347,7 +354,7 @@ struct BrowserTabNewTool(Arc<BrowserManager>);
 impl McpTool for BrowserTabNewTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_tab_new".to_string(),
+            name: TOOL_BROWSER_TAB_NEW.to_string(),
             description: "Open a new browser tab (optionally loading a URL) and make it the active tab."
                 .to_string(),
             input_schema: json!({
@@ -378,7 +385,7 @@ struct BrowserTabSelectTool(Arc<BrowserManager>);
 impl McpTool for BrowserTabSelectTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_tab_select".to_string(),
+            name: TOOL_BROWSER_TAB_SELECT.to_string(),
             description: "Switch the active browser tab by target_id (exact or unambiguous prefix) or 0-based numeric tab index."
                 .to_string(),
             input_schema: json!({
@@ -386,7 +393,7 @@ impl McpTool for BrowserTabSelectTool {
                 "properties": {
                     "target_id": {
                         "type": "string",
-                        "description": "Target ID (from browser_tabs) or 0-based numeric tab index as a string."
+                        "description": "Target ID (from ollie_tool_browser_tabs) or 0-based numeric tab index as a string."
                     },
                     "index": {
                         "type": "integer",
@@ -408,7 +415,7 @@ impl McpTool for BrowserTabSelectTool {
             idx.to_string()
         } else {
             return ToolCallOutput::error(
-                "Missing required parameter: provide 'target_id' (from browser_tabs) or 'index'.",
+                "Missing required parameter: provide 'target_id' (from ollie_tool_browser_tabs) or 'index'.",
             );
         };
 
@@ -425,7 +432,7 @@ struct BrowserTabCloseTool(Arc<BrowserManager>);
 impl McpTool for BrowserTabCloseTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_tab_close".to_string(),
+            name: TOOL_BROWSER_TAB_CLOSE.to_string(),
             description: "Close a browser tab by target_id (or close the currently active tab when omitted)."
                 .to_string(),
             input_schema: json!({
@@ -461,7 +468,7 @@ struct BrowserCloseTool(Arc<BrowserManager>);
 impl McpTool for BrowserCloseTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_close".to_string(),
+            name: TOOL_BROWSER_CLOSE.to_string(),
             description: "Close the managed Ollie browser instance cleanly and clear its saved endpoint state (if attached to an external CDP endpoint, disconnects without killing the external browser)."
                 .to_string(),
             input_schema: json!({
@@ -493,15 +500,15 @@ struct BrowserClickTool(Arc<BrowserManager>);
 impl McpTool for BrowserClickTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_click".to_string(),
-            description: "Scroll a page element into view and click it using either a snapshot ref (e.g. \"e3\") or CSS selector. Never use this tool to click through CAPTCHAs or anti-bot challenges; if browser_snapshot reports a CAPTCHA or login wall, ask the user to complete it manually in the browser window."
+            name: TOOL_BROWSER_CLICK.to_string(),
+            description: "Scroll a page element into view and click it using either a snapshot ref (e.g. \"e3\") or CSS selector. Never use this tool to click through CAPTCHAs or anti-bot challenges; if ollie_tool_browser_snapshot reports a CAPTCHA or login wall, ask the user to complete it manually in the browser window."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "ref": {
                         "type": "string",
-                        "description": "Element reference ID from the latest browser_snapshot (e.g. \"e3\")."
+                        "description": "Element reference ID from the latest ollie_tool_browser_snapshot (e.g. \"e3\")."
                     },
                     "selector": {
                         "type": "string",
@@ -555,7 +562,7 @@ struct BrowserFillTool(Arc<BrowserManager>);
 impl McpTool for BrowserFillTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_fill".to_string(),
+            name: TOOL_BROWSER_FILL.to_string(),
             description: "Focus a text input, textarea, or contenteditable element (by snapshot ref or CSS selector), clear its existing content, insert the provided text (supports Unicode/CJK), and optionally submit with Enter. Never use this tool to solve CAPTCHAs or bypass login walls; ask the user to sign in manually in the visible browser window."
                 .to_string(),
             input_schema: json!({
@@ -563,7 +570,7 @@ impl McpTool for BrowserFillTool {
                 "properties": {
                     "ref": {
                         "type": "string",
-                        "description": "Element reference ID from the latest browser_snapshot (e.g. \"e1\")."
+                        "description": "Element reference ID from the latest ollie_tool_browser_snapshot (e.g. \"e1\")."
                     },
                     "selector": {
                         "type": "string",
@@ -612,7 +619,7 @@ struct BrowserPressKeyTool(Arc<BrowserManager>);
 impl McpTool for BrowserPressKeyTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_press_key".to_string(),
+            name: TOOL_BROWSER_PRESS_KEY.to_string(),
             description: "Dispatch a keyboard key or modifier chord to the active page (e.g. \"Enter\", \"Escape\", \"Tab\", \"ArrowDown\", \"Control+a\", \"Meta+c\")."
                 .to_string(),
             input_schema: json!({
@@ -648,7 +655,7 @@ struct BrowserSelectOptionTool(Arc<BrowserManager>);
 impl McpTool for BrowserSelectOptionTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_select_option".to_string(),
+            name: TOOL_BROWSER_SELECT_OPTION.to_string(),
             description: "Select an <option> inside a <select> dropdown (by snapshot ref or CSS selector) matching either the option's value attribute or visible label."
                 .to_string(),
             input_schema: json!({
@@ -656,7 +663,7 @@ impl McpTool for BrowserSelectOptionTool {
                 "properties": {
                     "ref": {
                         "type": "string",
-                        "description": "Element reference ID from the latest browser_snapshot."
+                        "description": "Element reference ID from the latest ollie_tool_browser_snapshot."
                     },
                     "selector": {
                         "type": "string",
@@ -695,7 +702,7 @@ struct BrowserScrollTool(Arc<BrowserManager>);
 impl McpTool for BrowserScrollTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_scroll".to_string(),
+            name: TOOL_BROWSER_SCROLL.to_string(),
             description: "Scroll the active page window or a specific scrollable container (by snapshot ref or CSS selector) in a direction and return the resulting scroll position."
                 .to_string(),
             input_schema: json!({
@@ -761,7 +768,7 @@ struct BrowserWaitForTool(Arc<BrowserManager>);
 impl McpTool for BrowserWaitForTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_wait_for".to_string(),
+            name: TOOL_BROWSER_WAIT_FOR.to_string(),
             description: "Wait until specific visible text and/or a visible CSS selector appears on the active page (timeout capped at 30000 ms)."
                 .to_string(),
             input_schema: json!({
@@ -814,7 +821,7 @@ struct BrowserEvaluateTool(Arc<BrowserManager>);
 impl McpTool for BrowserEvaluateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "browser_evaluate".to_string(),
+            name: TOOL_BROWSER_EVALUATE.to_string(),
             description: "Evaluate a JavaScript expression in the active page context (awaits returned Promises) and return its JSON-serializable result."
                 .to_string(),
             input_schema: json!({
@@ -867,28 +874,28 @@ mod tests {
         assert_eq!(specs.len(), 17);
 
         let expected_read_only: HashSet<&str> = [
-            "browser_status",
-            "browser_tabs",
-            "browser_snapshot",
-            "browser_screenshot",
-            "browser_console_messages",
+            TOOL_BROWSER_STATUS,
+            TOOL_BROWSER_TABS,
+            TOOL_BROWSER_SNAPSHOT,
+            TOOL_BROWSER_SCREENSHOT,
+            TOOL_BROWSER_CONSOLE_MESSAGES,
         ]
         .into_iter()
         .collect();
 
         let expected_mutating: HashSet<&str> = [
-            "browser_navigate",
-            "browser_tab_new",
-            "browser_tab_select",
-            "browser_tab_close",
-            "browser_close",
-            "browser_click",
-            "browser_fill",
-            "browser_press_key",
-            "browser_select_option",
-            "browser_scroll",
-            "browser_wait_for",
-            "browser_evaluate",
+            TOOL_BROWSER_NAVIGATE,
+            TOOL_BROWSER_TAB_NEW,
+            TOOL_BROWSER_TAB_SELECT,
+            TOOL_BROWSER_TAB_CLOSE,
+            TOOL_BROWSER_CLOSE,
+            TOOL_BROWSER_CLICK,
+            TOOL_BROWSER_FILL,
+            TOOL_BROWSER_PRESS_KEY,
+            TOOL_BROWSER_SELECT_OPTION,
+            TOOL_BROWSER_SCROLL,
+            TOOL_BROWSER_WAIT_FOR,
+            TOOL_BROWSER_EVALUATE,
         ]
         .into_iter()
         .collect();
@@ -919,14 +926,14 @@ mod tests {
         // Snapshot description explicitly guides manual handoff for CAPTCHA / login walls.
         let snap_spec = specs
             .iter()
-            .find(|s| s.name == "browser_snapshot")
-            .expect("browser_snapshot registered");
+            .find(|s| s.name == TOOL_BROWSER_SNAPSHOT)
+            .expect("ollie_tool_browser_snapshot registered");
         assert!(snap_spec.description.contains("CAPTCHA"));
         assert!(snap_spec.description.contains("login wall"));
 
-        // Plan mode permits browser_status and refuses every mutating tool before touching CDP.
+        // Plan mode permits ollie_tool_browser_status and refuses every mutating tool before touching CDP.
         let status_out = registry
-            .call_tool("browser_status", json!({}), AgentExecutionMode::Plan)
+            .call_tool(TOOL_BROWSER_STATUS, json!({}), AgentExecutionMode::Plan)
             .await
             .unwrap();
         assert!(!status_out.is_error);

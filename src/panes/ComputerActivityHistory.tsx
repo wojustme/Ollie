@@ -79,7 +79,9 @@ export function ComputerActivityHistory() {
               <button key={item.cursor.join("-")} type="button" className="computer-activity-item"
                 onClick={() => storeActions.selectThread(item.threadId, { tab: "chat", turnSeq: item.turnSeq })}>
                 <span title={item.toolName}>
-                  {zh ? actionNames[item.toolName] ?? item.toolName : item.toolName.replace(/^computer_/, "").replaceAll("_", " ")}
+                  {zh
+                    ? actionNames[item.toolName.replace(/^ollie_tool_/, "")] ?? item.toolName
+                    : item.toolName.replace(/^(?:ollie_tool_)?computer_/, "").replaceAll("_", " ")}
                 </span>
                 <span title={item.title}>{item.title}</span>
                 <span className="mono">#{item.turnSeq} · {item.agentId}</span>

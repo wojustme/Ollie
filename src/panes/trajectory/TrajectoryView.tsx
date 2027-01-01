@@ -295,7 +295,8 @@ const TrajectoryRowDetail: React.FC<{
           )}
         </div>
         <div className="traj-detail-actions">
-          {row.toolCall?.name.startsWith("computer_") &&
+          {(row.toolCall?.name.startsWith("ollie_tool_computer_") ||
+            row.toolCall?.name.startsWith("computer_")) &&
             row.toolCall.outputPreview.includes("code=permission_denied") && (
               <button
                 type="button"

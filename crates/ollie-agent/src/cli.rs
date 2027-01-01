@@ -13,7 +13,9 @@ use crate::{
     },
 };
 use ollie_agents::CancellationToken;
-use ollie_core::{AgentExecutionMode, TokenUsage};
+use ollie_core::{
+    AgentExecutionMode, TokenUsage, TOOL_DELETE_FILE, TOOL_RUN_COMMAND, TOOL_UPDATE_PLAN,
+};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, IsTerminal, Write};
 
@@ -77,7 +79,7 @@ fn needs_prompt(mode: AgentExecutionMode, tool_name: &str, allow_turn: bool) -> 
     }
     match mode {
         AgentExecutionMode::Plan => true,
-        AgentExecutionMode::AcceptEdits => matches!(tool_name, "delete_file" | "run_command"),
+        AgentExecutionMode::AcceptEdits => matches!(tool_name, TOOL_DELETE_FILE | TOOL_RUN_COMMAND),
         AgentExecutionMode::Supervised => needs_actions(tool_name),
         AgentExecutionMode::Auto => false,
     }
@@ -251,7 +253,7 @@ async fn execute_standalone_call<FApprove>(
 where
     FApprove: FnMut(&str, &ApprovalDetail) -> ApprovalAnswer,
 {
-    if call.name == "update_plan" {
+    if call.name == TOOL_UPDATE_PLAN {
         return match parse_plan(&call.arguments) {
             Ok(steps) => format!("Plan updated ({} steps).", steps.len()),
             Err(e) => format!("Error: {e}"),
@@ -538,7 +540,7 @@ mod tests {
                             "id": "call_1",
                             "type": "function",
                             "function": {
-                                "name": "edit_file",
+                                "name": ollie_core::TOOL_EDIT_FILE,
                                 "arguments": json!({
                                     "path": "hello.txt",
                                     "oldText": "hello world",
@@ -585,7 +587,7 @@ mod tests {
             &CancellationToken::new(),
             |_| {},
             |tool, detail| {
-                assert_eq!(tool, "edit_file");
+                assert_eq!(tool, ollie_core::TOOL_EDIT_FILE);
                 assert!(matches!(detail, ApprovalDetail::Edit { path, .. } if path == "hello.txt"));
                 prompted = true;
                 ApprovalAnswer::AllowOnce

@@ -8,7 +8,7 @@ use tokio::{
 fn target_contains_the_exact_search_or_fetch_url_and_no_controlled_headers() {
     let web = Web::default();
     let target = |name: &str, args: &Value| web.target(name, args);
-    let url = target("web_search", &json!({"query":"明天 & +#?","limit":10})).unwrap();
+    let url = target("ollie_tool_web_search", &json!({"query":"明天 & +#?","limit":10})).unwrap();
     assert!(url.starts_with(SEARCH));
     assert_eq!(
         Url::parse(&url).unwrap().query_pairs().collect::<Vec<_>>(),
@@ -22,18 +22,18 @@ fn target_contains_the_exact_search_or_fetch_url_and_no_controlled_headers() {
         json!({"query":"x","limit":null}),
         json!({"query":"x","url":"https://other.com/"}),
     ] {
-        assert!(target("web_search", &args).is_err());
+        assert!(target("ollie_tool_web_search", &args).is_err());
     }
     assert_eq!(
         target(
-            "web_fetch",
+            "ollie_tool_web_fetch",
             &json!({"url":"https://example.com:443/a#private"})
         )
         .unwrap(),
         "https://example.com/a"
     );
     assert!(target(
-        "web_fetch",
+        "ollie_tool_web_fetch",
         &json!({"url":"https://example.com","headers":{}})
     )
     .is_err());
@@ -91,7 +91,7 @@ fn search_results_are_bounded_deduplicated_and_link_to_public_sources() {
       <div class="result"><a class="result__a" href="https://example.com/2">Second</a></div>
       <div class="result"><a class="result__a" href="https://example.com/3">Third</a></div>
     "#;
-    let req = parse("web_search", &json!({"query":"facts","limit":2})).unwrap();
+    let req = parse("ollie_tool_web_search", &json!({"query":"facts","limit":2})).unwrap();
     let output = page::extract(req, html, true).unwrap();
     assert!(output.contains("News & facts\nhttps://example.com/1\nSource snippet"));
     assert!(output.contains("Second\nhttps://example.com/2"));
@@ -102,7 +102,7 @@ fn search_results_are_bounded_deduplicated_and_link_to_public_sources() {
 
 #[test]
 fn page_extracts_sourced_text_and_bounds_work_and_output() {
-    let request = || parse("web_fetch", &json!({"url":"https://example.com/docs"})).unwrap();
+    let request = || parse("ollie_tool_web_fetch", &json!({"url":"https://example.com/docs"})).unwrap();
     let html = r#"<title>Title</title><nav>Ignore</nav><main><p>文章</p><script>Ignore</script><p hidden>Ignore</p><p aria-hidden="true">Ignore</p></main>"#;
     let output = page::extract(request(), html, true).unwrap();
     assert!(output.contains("https://example.com/docs"));
@@ -318,11 +318,11 @@ async fn verification_is_identified_by_markup_and_only_pauses_search_for_this_tu
         .await
         .err()
         .unwrap();
-    assert!(reason.contains("人机验证") && reason.contains("web_fetch"));
+    assert!(reason.contains("人机验证") && reason.contains("ollie_tool_web_fetch"));
     assert!(!reason.contains("private"));
     assert!(web.paused());
     assert!(!Web::default().paused());
-    let fetch = parse("web_fetch", &json!({"url":"https://example.com"})).unwrap();
+    let fetch = parse("ollie_tool_web_fetch", &json!({"url":"https://example.com"})).unwrap();
     let article = format!("<main>article</main>{CHALLENGE}");
     assert!(page::extract(fetch, &article, true)
         .unwrap()
@@ -338,11 +338,11 @@ async fn backup_receives_only_failed_searches_and_never_repeats_challenged_ddg()
     };
     let web = Web::new(Some(cfg.clone()));
     let args = json!({"query":"明天杭州天气怎么样？"});
-    let approval = web.target("web_search", &args).unwrap();
+    let approval = web.target("ollie_tool_web_search", &args).unwrap();
     assert!(approval.contains(SEARCH) && approval.contains(api::endpoint(Brave)));
     assert!(!approval.contains("version-only"));
     assert_eq!(
-        web.target("web_fetch", &json!({"url":"https://example.org/"}))
+        web.target("ollie_tool_web_fetch", &json!({"url":"https://example.org/"}))
             .unwrap(),
         "https://example.org/"
     );
@@ -392,7 +392,7 @@ async fn backup_receives_only_failed_searches_and_never_repeats_challenged_ddg()
     }
     assert!(!web.paused());
     assert_eq!(
-        web.target("web_search", &args).unwrap(),
+        web.target("ollie_tool_web_search", &args).unwrap(),
         api::endpoint(Brave)
     );
     let next = web
@@ -413,7 +413,7 @@ async fn backup_receives_only_failed_searches_and_never_repeats_challenged_ddg()
     let cancel = ollie_agents::CancellationToken::new();
     cancel.cancel();
     let err = web
-        .run("web_search", &args, &cancel, |_| async {
+        .run("ollie_tool_web_search", &args, &cancel, |_| async {
             panic!("no credential reads after cancellation")
         })
         .await

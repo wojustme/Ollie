@@ -516,7 +516,7 @@ async fn check_project_reads(policy: WorktreePolicy) {
         "index": 0,
         "delta": {"tool_calls":[{
             "id": "r1", "index": 0, "type": "function",
-            "function": {"name": "read_file", "arguments": json!({"path": "demo.txt"}).to_string()}
+            "function": {"name": "ollie_tool_read_file", "arguments": json!({"path": "demo.txt"}).to_string()}
         }]},
         "finish_reason": "tool_calls"
     }]});
@@ -584,8 +584,8 @@ async fn check_project_reads(policy: WorktreePolicy) {
     assert!(bodies[2].to_string().contains("unique-tool-result"));
     assert!(!bodies[3].to_string().contains("unique-tool-result"));
     let next_tools = bodies[3]["tools"].to_string();
-    assert!(!next_tools.contains("list_files") && !next_tools.contains("read_file"));
-    assert!(next_tools.contains("web_search") && next_tools.contains("web_fetch"));
+    assert!(!next_tools.contains("ollie_tool_list_files") && !next_tools.contains("ollie_tool_read_file"));
+    assert!(next_tools.contains("ollie_tool_web_search") && next_tools.contains("ollie_tool_web_fetch"));
     assert!(bodies
         .iter()
         .all(|body| !body.to_string().contains("private-working-copy")));
@@ -1139,7 +1139,7 @@ async fn builtin_v2_git_tool_context_is_per_request_not_cumulative() {
     std::fs::write(root.join("changed.txt"), "sample").unwrap();
     std::fs::write(root.join(".env.local"), "do not send").unwrap();
     let tool = json!({"choices":[{"index":0, "delta":{"tool_calls":[{
-        "id":"git1","index":0,"type":"function","function":{"name":"git_status","arguments":"{}"}
+        "id":"git1","index":0,"type":"function","function":{"name":"ollie_tool_git_status","arguments":"{}"}
     }]},"finish_reason":"tool_calls"}]});
     let (target, server) = mock(vec![
         response("OK"),
@@ -1188,25 +1188,25 @@ async fn builtin_v2_git_tool_context_is_per_request_not_cumulative() {
         .iter()
         .filter_map(|d| d["function"]["name"].as_str())
         .collect();
-    assert_eq!(body_names[5], "update_plan");
+    assert_eq!(body_names[5], "ollie_tool_update_plan");
     for expected in [
-        "list_files",
-        "git_diff",
-        "web_search",
-        "web_fetch",
-        "browser_tabs",
-        "list_prototypes",
-        "read_prototype",
-        "publish_prototype",
-        "patch_prototype",
+        "ollie_tool_list_files",
+        "ollie_tool_git_diff",
+        "ollie_tool_web_search",
+        "ollie_tool_web_fetch",
+        "ollie_tool_browser_tabs",
+        "ollie_tool_list_prototypes",
+        "ollie_tool_read_prototype",
+        "ollie_tool_publish_prototype",
+        "ollie_tool_patch_prototype",
     ] {
         assert!(body_names.contains(&expected), "missing {expected} in {body_names:?}");
     }
     assert!(bodies[2].to_string().contains("changed.txt"));
     assert!(!bodies[2].to_string().contains(".env.local"));
     let next_tools = bodies[3]["tools"].to_string();
-    assert!(!next_tools.contains("list_files") && !next_tools.contains("git_diff"));
-    assert!(next_tools.contains("web_search") && next_tools.contains("web_fetch"));
+    assert!(!next_tools.contains("ollie_tool_list_files") && !next_tools.contains("ollie_tool_git_diff"));
+    assert!(next_tools.contains("ollie_tool_web_search") && next_tools.contains("ollie_tool_web_fetch"));
     assert!(!bodies[3].to_string().contains("changed.txt"));
 }
 

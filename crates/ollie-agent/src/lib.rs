@@ -12,8 +12,9 @@ pub const AGENT_NAME: &str = "ollie-agent";
 pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REMOTE_PROTOCOL_VERSION: u32 = 4;
 
-pub const BUILTIN_BROWSER_MCP_ID: &str = "ollie_browser";
-pub const BUILTIN_COMPUTER_MCP_ID: &str = "ollie_computer";
+pub use ollie_core::{
+    BUILTIN_BROWSER_MCP_ID, BUILTIN_COMPUTER_MCP_ID, BUILTIN_PROTOTYPE_MCP_ID,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

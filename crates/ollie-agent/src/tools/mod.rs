@@ -7,7 +7,12 @@ pub mod mcp;
 pub mod shell;
 
 use ollie_agents::{CancellationToken, ResolvedMcpServer};
-use ollie_core::{PlanItem, PlanItemStatus, RiskLevel, ToolCallKind};
+use ollie_core::{
+    is_legacy_read_tool, is_workspace_action_tool, is_workspace_tool as core_is_workspace_tool,
+    PlanItem, PlanItemStatus, RiskLevel, ToolCallKind, MCP_CALL_TOOL, MCP_LIST_TOOLS,
+    TOOL_CREATE_FILE, TOOL_DELETE_FILE, TOOL_EDIT_FILE, TOOL_LIST_FILES, TOOL_READ_FILE,
+    TOOL_RUN_COMMAND, TOOL_SEARCH_TEXT, TOOL_UPDATE_PLAN,
+};
 use ollie_workspace::files::{
     check_path, generated_directory, list_filtered, read_lines_filtered, search_text_filtered,
     MAX_QUERY_BYTES,
@@ -27,21 +32,21 @@ pub const CANCELLED: &str = "Cancelled";
 pub fn definitions(actions: bool) -> Value {
     let mut definitions = json!([
         {"type":"function","function":{
-            "name":"list_files",
+            "name":TOOL_LIST_FILES,
             "description":"List one directory. Provide a non-empty query to recursively search file paths. Use an empty path for the project root.",
             "parameters":{"type":"object","properties":{
                 "path":{"type":"string"},"query":{"type":"string"}
             },"additionalProperties":false}
         }},
         {"type":"function","function":{
-            "name":"read_file",
+            "name":TOOL_READ_FILE,
             "description":"Read numbered UTF-8 lines from a project-relative path. Optional one-based line numbers are inclusive. Use startLine to continue a truncated result. Scans up to 32 MiB.",
             "parameters":{"type":"object","properties":{
                 "path":{"type":"string"},"startLine":{"type":"integer","minimum":1},"endLine":{"type":"integer","minimum":1}
             },"required":["path"],"additionalProperties":false}
         }},
         {"type":"function","function":{
-            "name":"search_text",
+            "name":TOOL_SEARCH_TEXT,
             "description":"Find a case-sensitive literal in project text. Optional path is a file or recursive directory (default root). Returns path:line: snippet. Narrow the path if truncated. Query up to 256 UTF-8 bytes.",
             "parameters":{"type":"object","properties":{
                 "path":{"type":"string"},"query":{"type":"string","minLength":1,"maxLength":MAX_QUERY_BYTES}
@@ -62,7 +67,7 @@ pub fn definitions(actions: bool) -> Value {
 
 pub fn plan_definition() -> Value {
     json!({"type":"function","function":{
-        "name":"update_plan",
+        "name":TOOL_UPDATE_PLAN,
         "description":"Publish the current concise task checklist. Replace the full list after progress. At most one item in progress. Provide actions, never private reasoning.",
         "parameters":{"type":"object","properties":{"steps":{"type":"array","minItems":1,"maxItems":12,
             "items":{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},
@@ -76,12 +81,12 @@ pub fn mcp_definitions(servers: &[ResolvedMcpServer]) -> Vec<Value> {
     let id = json!({"type":"string","enum":ids});
     vec![
         json!({"type":"function","function":{
-            "name":"mcp_list_tools",
+            "name":MCP_LIST_TOOLS,
             "description":"Start an enabled MCP server and list the names, descriptions and input schemas of its tools. Inspect them before calling one.",
             "parameters":{"type":"object","properties":{"server":id},"required":["server"],"additionalProperties":false}
         }}),
         json!({"type":"function","function":{
-            "name":"mcp_call_tool",
+            "name":MCP_CALL_TOOL,
             "description":"Call one tool by its exact name on an enabled MCP server. Use arguments matching its listed input schema. Each call starts a fresh session.",
             "parameters":{"type":"object","properties":{"server":id,"tool":{"type":"string"},"arguments":{"type":"object","additionalProperties":true}},
                 "required":["server","tool","arguments"],"additionalProperties":false}
@@ -90,29 +95,15 @@ pub fn mcp_definitions(servers: &[ResolvedMcpServer]) -> Vec<Value> {
 }
 
 pub fn legacy_tool(name: &str) -> bool {
-    matches!(name, "list_files" | "read_file")
+    is_legacy_read_tool(name)
 }
 
 pub fn needs_actions(name: &str) -> bool {
-    matches!(
-        name,
-        "create_file" | "edit_file" | "delete_file" | "run_command"
-    )
+    is_workspace_action_tool(name)
 }
 
 pub fn is_workspace_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "list_files"
-            | "read_file"
-            | "search_text"
-            | "git_status"
-            | "git_diff"
-            | "create_file"
-            | "edit_file"
-            | "delete_file"
-            | "run_command"
-    )
+    core_is_workspace_tool(name)
 }
 
 #[derive(Deserialize)]
@@ -337,14 +328,14 @@ impl ReadOperation {
             return Err(INVALID);
         }
         match call.name.as_str() {
-            "list_files" | "search_text" => {
+            TOOL_LIST_FILES | TOOL_SEARCH_TEXT => {
                 let mut args: ListArgs =
                     serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;
                 if args.path == "." {
                     args.path.clear();
                 }
                 check_path(&args.path, true).map_err(|_| UNAVAILABLE)?;
-                if call.name == "list_files" {
+                if call.name == TOOL_LIST_FILES {
                     Ok(Self::List(args))
                 } else if args.query.trim().is_empty()
                     || args.query.len() > MAX_QUERY_BYTES
@@ -355,7 +346,7 @@ impl ReadOperation {
                     Ok(Self::Search(args))
                 }
             }
-            "read_file" => {
+            TOOL_READ_FILE => {
                 let args: ReadArgs = serde_json::from_str(&call.arguments).map_err(|_| INVALID)?;
                 check_path(&args.path, false).map_err(|_| UNAVAILABLE)?;
                 let start = args.start_line.unwrap_or(1);
@@ -527,10 +518,10 @@ pub enum PreparedWorkspaceTool {
 impl PreparedWorkspaceTool {
     pub fn prepare(root: &Path, call: &Call) -> Result<Self, String> {
         match call.name.as_str() {
-            "create_file" | "edit_file" | "delete_file" => {
+            TOOL_CREATE_FILE | TOOL_EDIT_FILE | TOOL_DELETE_FILE => {
                 edit::prepare(root, call).map(Box::new).map(Self::Edit)
             }
-            "run_command" => shell::prepare(root, call).map(Self::Shell),
+            TOOL_RUN_COMMAND => shell::prepare(root, call).map(Self::Shell),
             _ => ReadOperation::parse(call).map(Self::Read).map_err(String::from),
         }
     }
@@ -552,7 +543,7 @@ impl PreparedWorkspaceTool {
             .ok_or(INVALID)?
             .clone();
         match call.name.as_str() {
-            "mcp_list_tools" => {
+            MCP_LIST_TOOLS => {
                 if obj.len() != 1 {
                     return Err(INVALID.into());
                 }
@@ -563,7 +554,7 @@ impl PreparedWorkspaceTool {
                     arguments: json!({}),
                 })
             }
-            "mcp_call_tool" => {
+            MCP_CALL_TOOL => {
                 if obj.len() != 3 {
                     return Err(INVALID.into());
                 }
@@ -593,7 +584,13 @@ impl PreparedWorkspaceTool {
             Self::Read(op) => (op.kind(), op.summary()),
             Self::Edit(edit) => (ToolCallKind::Edit, edit.path().into()),
             Self::Shell(shell) => (ToolCallKind::Shell, shell.cwd().to_owned()),
-            Self::Mcp { call_name, .. } => (ToolCallKind::Mcp, call_name.clone()),
+            Self::Mcp { server, tool, .. } => (
+                ToolCallKind::Mcp,
+                match tool {
+                    Some(t) => format!("{}/{}", server.id, t),
+                    None => server.id.clone(),
+                },
+            ),
         }
     }
 
@@ -605,7 +602,7 @@ impl PreparedWorkspaceTool {
                 path: edit.path().to_owned(),
                 diff: edit.diff().to_owned(),
                 workspace_root: root_str,
-                risk_level: if call_name == "delete_file" {
+                risk_level: if call_name == TOOL_DELETE_FILE {
                     RiskLevel::High
                 } else {
                     RiskLevel::Medium

@@ -160,6 +160,10 @@ test("prototype MCP tool names, CLI availability and localized labels work acros
   const { toolDisplayName } = await import("../utils/toolSummary.ts");
   const { createTranslator } = await import("../i18n/index.ts");
 
+  assert.equal(isPrototypeWriteTool("ollie_tool_publish_prototype"), true);
+  assert.equal(isPrototypeWriteTool("ollie_tool_patch_prototype"), true);
+  assert.equal(isPrototypeWriteTool("mcp__ollie_prototype__ollie_tool_publish_prototype"), true);
+  assert.equal(isPrototypeWriteTool("ollie_tool_read_prototype"), false);
   assert.equal(isPrototypeWriteTool("publish_prototype"), true);
   assert.equal(isPrototypeWriteTool("mcp__ollie_prototype__publish_prototype"), true);
   assert.equal(isPrototypeWriteTool("ollie_prototype:patch_prototype"), true);
@@ -168,7 +172,7 @@ test("prototype MCP tool names, CLI availability and localized labels work acros
   const key = prototypeRefreshKey([{
     turnId: "t1",
     status: "running",
-    toolCalls: [{ name: "mcp__ollie_prototype__publish_prototype", callId: "c1", status: "completed" }],
+    toolCalls: [{ name: "ollie_tool_publish_prototype", callId: "c1", status: "completed" }],
   }]);
   assert.ok(key.includes("c1:completed"));
 
@@ -185,6 +189,9 @@ test("prototype MCP tool names, CLI availability and localized labels work acros
   assert.equal(prototypeDisabledReason(off, false, "codex", null), "olliePrototypeOff");
 
   const tZh = createTranslator("zh-CN");
+  assert.equal(toolDisplayName("ollie_tool_publish_prototype", true, tZh), "保存交互原型");
+  assert.equal(toolDisplayName("ollie_tool_patch_prototype", true, tZh), "局部更新交互原型");
+  assert.equal(toolDisplayName("ollie_tool_read_prototype", true, tZh), "读取原型");
   assert.equal(toolDisplayName("mcp__ollie_prototype__publish_prototype", false, tZh), "保存交互原型");
   assert.equal(toolDisplayName("ollie_prototype:patch_prototype", false, tZh), "局部更新交互原型");
   assert.equal(toolDisplayName("ollie_prototype/read_prototype", false, tZh), "读取原型");
