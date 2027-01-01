@@ -80,6 +80,7 @@ jobs:
             const fs = require("fs");
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
             const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const mobile = JSON.parse(fs.readFileSync("src-mobile/tauri.conf.json", "utf8")).version;
             const ext = JSON.parse(fs.readFileSync("extensions/ollie-chrome/manifest.json", "utf8")).version;
             const cargoToml = fs.readFileSync("Cargo.toml", "utf8");
             const m = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m);
@@ -88,8 +89,8 @@ jobs:
               process.exit(1);
             }
             const cargo = m[1];
-            if (pkg !== cargo || pkg !== tauri || pkg !== ext) {
-              console.error(`Version mismatch: package.json=${pkg}, Cargo.toml=${cargo}, src-tauri/tauri.conf.json=${tauri}, extensions/ollie-chrome/manifest.json=${ext}`);
+            if (pkg !== cargo || pkg !== tauri || pkg !== mobile || pkg !== ext) {
+              console.error(`Version mismatch: package.json=${pkg}, Cargo.toml=${cargo}, src-tauri/tauri.conf.json=${tauri}, src-mobile/tauri.conf.json=${mobile}, extensions/ollie-chrome/manifest.json=${ext}`);
               process.exit(1);
             }
             const tag = process.env.TAG || "";
@@ -505,6 +506,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout release-notes helper
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
       - name: Download all platform installers
         uses: actions/download-artifact@v8
         with:
@@ -572,12 +578,8 @@ jobs:
             "SHA256SUMS.txt"
           )
 
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; uploading installers with --clobber."
-            gh release upload "$TAG" "${assets[@]}" -R "$GITHUB_REPOSITORY" --clobber
-          else
-            url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
-            cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG"
+          cat > "$RUNNER_TEMP/desktop-section.md" <<EOF
           ## Ollie ${TAG} Desktop Installers
 
           纯 Rust 内核 + Tauri v2 原生桌面客户端（零 Node.js 运行时打包）。
@@ -596,13 +598,42 @@ jobs:
           3. 点击 **加载已解压的扩展程序 (Load unpacked)** 选择插件目录；安装后 Ollie 桌面端运行时会自动建立待命连接。
           > 提示：\`${ext_crx}\` 为标准 CRX3 安装包，适用于企业组策略分发或离线归档；常规桌面 Chrome 推荐使用 \`.zip\` 解压加载。
           EOF
-            sed -i 's/^          //' "$RUNNER_TEMP/release-notes.md"
+          sed -i 's/^          //' "$RUNNER_TEMP/desktop-section.md"
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading installers with --clobber."
+            gh release upload "$TAG" "${assets[@]}" -R "$GITHUB_REPOSITORY" --clobber
+            gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/current-body.md"
+            node "$GITHUB_WORKSPACE/scripts/release-notes.mjs" \
+              --marker ollie-desktop-assets \
+              --position prepend \
+              --body-file "$RUNNER_TEMP/current-body.md" \
+              --section-file "$RUNNER_TEMP/desktop-section.md" \
+              --out-file "$RUNNER_TEMP/merged-body.md"
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/merged-body.md"
+          else
+            node "$GITHUB_WORKSPACE/scripts/release-notes.mjs" \
+              --marker ollie-desktop-assets \
+              --position prepend \
+              --section-file "$RUNNER_TEMP/desktop-section.md" \
+              --out-file "$RUNNER_TEMP/release-notes.md"
 
             echo "Creating GitHub Release $TAG at $TARGET_SHA."
-            gh release create "$TAG" "${assets[@]}" \
+            if ! gh release create "$TAG" "${assets[@]}" \
               -R "$GITHUB_REPOSITORY" \
               --target "$TARGET_SHA" \
               --title "Ollie ${TAG}" \
               --notes-file "$RUNNER_TEMP/release-notes.md" \
-              --generate-notes
+              --generate-notes; then
+              echo "Release $TAG was created concurrently; uploading installers and prepending desktop notes."
+              gh release upload "$TAG" "${assets[@]}" -R "$GITHUB_REPOSITORY" --clobber
+              gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/current-body.md"
+              node "$GITHUB_WORKSPACE/scripts/release-notes.mjs" \
+                --marker ollie-desktop-assets \
+                --position prepend \
+                --body-file "$RUNNER_TEMP/current-body.md" \
+                --section-file "$RUNNER_TEMP/desktop-section.md" \
+                --out-file "$RUNNER_TEMP/merged-body.md"
+              gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/merged-body.md"
+            fi
           fi
