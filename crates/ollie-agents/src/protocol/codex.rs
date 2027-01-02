@@ -2,6 +2,7 @@
 //! (`CodexWarmPool`), exclusive turn leases, 4-tier execution mode mapping,
 //! `turn/steer`, `turn/interrupt`, approvals, `requestUserInput`, and 429 rate-limit detection.
 
+mod elicitation;
 mod permissions;
 
 use super::attachments::{prepare_prompt, InputFormat};
@@ -23,7 +24,8 @@ use crate::process::{spawn_agent_process, terminate_child};
 use crate::protocol::normalizer::{parse_json_object, ParsedProtocolEvent};
 use crate::protocol::{
     build_plan_mode_fallback_block, classify_risk_level, compute_env_hash, compute_mcp_signature,
-    emit_event, evaluate_permission, evaluate_question, is_rate_limit_message, ActivityWatchdog,
+    emit_event, evaluate_permission, evaluate_question, is_prototype_mcp_prompt,
+    is_rate_limit_message, ActivityWatchdog,
     AgentError, AgentEventCallback, AgentRuntimeEvent, AgentTurnOutcome, AgentTurnRequest,
     ApprovalPrompt, CancellationToken, PermissionGate, QuestionGate, QuestionPrompt,
     ResolvedMcpServer, TurnAccumulator, TurnOutcomeStatus, DEFAULT_WARM_POOL_TTL,
@@ -511,6 +513,16 @@ impl WarmCodexServer {
                     if let Some(id) = orphan.get("id") {
                         if let Err(err) = reader_rpc.send(&json!({
                             "jsonrpc":"2.0", "id":id, "result":permissions::denied()
+                        })) {
+                            reader_rpc.fail_all(&err.message());
+                            break;
+                        }
+                    }
+                } else if orphan.get("method").and_then(Value::as_str) == Some(elicitation::METHOD)
+                {
+                    if let Some(id) = orphan.get("id") {
+                        if let Err(err) = reader_rpc.send(&json!({
+                            "jsonrpc":"2.0", "id":id, "result":elicitation::declined()
                         })) {
                             reader_rpc.fail_all(&err.message());
                             break;
@@ -1455,6 +1467,27 @@ pub async fn run_codex_turn(
                         let result = permissions::response(params, (&codex_thread_id, turn_id),
                             request, permission_gate.as_ref(), &watchdog, &cancel_token).await;
                         if let Err(err) = server.rpc.send(&json!({"jsonrpc":"2.0","id":id,"result":result})) {
+                            server.dispose().await;
+                            return Err(err.into());
+                        }
+                    }
+                    continue;
+                }
+                if line.get("method").and_then(Value::as_str) == Some(elicitation::METHOD) {
+                    if let Some(id) = line.get("id") {
+                        let result = elicitation::response(
+                            params,
+                            (&codex_thread_id, turn_id),
+                            request,
+                            permission_gate.as_ref(),
+                            question_gate.as_ref(),
+                            &watchdog,
+                            &cancel_token,
+                        )
+                        .await;
+                        if let Err(err) =
+                            server.rpc.send(&json!({"jsonrpc":"2.0","id":id,"result":result}))
+                        {
                             server.dispose().await;
                             return Err(err.into());
                         }

@@ -1014,3 +1014,134 @@ async fn cancellation_reaches_both_clis_when_the_event_consumer_stalls() {
         runtime.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn codex_mcp_elicitation_requests_bridge_approvals_forms_and_orphans() {
+    use ollie_agents::{ApprovalPrompt, PermissionGate, QuestionGate, QuestionPrompt};
+
+    struct UserPermission;
+    #[async_trait::async_trait]
+    impl PermissionGate for UserPermission {
+        async fn request_approval(&self, prompt: ApprovalPrompt) -> ApprovalDecision {
+            assert_eq!(prompt.turn_id, "local-turn");
+            assert!(prompt.options.is_empty());
+            match prompt.tool_name.as_str() {
+                "ollie_browser.ollie_tool_browser_tab_new" => {
+                    assert_eq!(prompt.detail["server"], "ollie_browser");
+                    ApprovalDecision::Allow
+                }
+                "cua_repl.open_app" => {
+                    assert_eq!(prompt.detail["server"], "cua_repl");
+                    ApprovalDecision::Deny
+                }
+                "mcp.oauth" => {
+                    assert_eq!(prompt.detail["mode"], "url");
+                    ApprovalDecision::Allow
+                }
+                other => panic!("unexpected approval prompt: {other}"),
+            }
+        }
+    }
+
+    struct UserQuestion;
+    #[async_trait::async_trait]
+    impl QuestionGate for UserQuestion {
+        async fn ask_question(&self, prompt: QuestionPrompt) -> Option<String> {
+            assert_eq!(prompt.turn_id, "local-turn");
+            assert!(prompt.prompt.contains("Target URL"));
+            Some("https://example.com".into())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let Some(runtime) = fixture(
+        dir.path(),
+        AgentProtocolKind::CodexAppServer,
+        r#"
+    elif method == "thread/start":
+        send(id=mid, result={"thread":{"id":"remote-thread"},"model":"test"})
+    elif method == "turn/start":
+        send(id=mid, result={"turn":{"id":"remote-turn"}})
+        cases = [
+            ("browser-allow", {
+                "threadId": "remote-thread",
+                "turnId": "remote-turn",
+                "serverName": "ollie_browser",
+                "mode": "form",
+                "message": "Allow ollie_browser to open a new tab?",
+                "requestedSchema": {"type": "object", "properties": {}},
+                "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "ollie_tool_browser_tab_new"},
+            }, {"action": "accept", "content": {}}),
+            ("cua-deny", {
+                "threadId": "remote-thread",
+                "turnId": None,
+                "serverName": "cua_repl",
+                "mode": "form",
+                "message": "Allow Computer Use to use Google Chrome",
+                "requestedSchema": {"type": "object", "properties": {}},
+                "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "open_app"},
+            }, {"action": "decline", "content": None}),
+            ("stale", {
+                "threadId": "remote-thread",
+                "turnId": "previous-turn",
+                "serverName": "ollie_browser",
+                "mode": "form",
+                "message": "Stale request",
+                "requestedSchema": {"type": "object", "properties": {}},
+            }, {"action": "decline", "content": None}),
+            ("orphan", {
+                "threadId": "other-thread",
+                "turnId": "remote-turn",
+                "serverName": "ollie_browser",
+                "mode": "form",
+                "message": "Orphan request",
+                "requestedSchema": {"type": "object", "properties": {}},
+            }, {"action": "decline", "content": None}),
+            ("form-input", {
+                "threadId": "remote-thread",
+                "turnId": "remote-turn",
+                "serverName": "ollie_browser",
+                "mode": "form",
+                "message": "Provide destination",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {"url": {"type": "string", "title": "Target URL"}},
+                    "required": ["url"],
+                },
+            }, {"action": "accept", "content": {"url": "https://example.com"}}),
+            ("url-allow", {
+                "threadId": "remote-thread",
+                "turnId": "remote-turn",
+                "serverName": "oauth",
+                "mode": "url",
+                "elicitationId": "el-1",
+                "url": "https://example.com/oauth",
+                "message": "Sign in to continue",
+            }, {"action": "accept", "content": None}),
+        ]
+        for cid, params, expected in cases:
+            send(id=cid, method="mcpServer/elicitation/request", params=params)
+            reply = recv()
+            assert reply["id"] == cid, reply
+            assert reply["result"] == expected, (cid, reply, expected)
+        send(method="turn/completed", params={"threadId":"remote-thread","turn":{"id":"remote-turn","status":"completed"}})
+"#,
+    ) else {
+        return;
+    };
+    let (tx, _rx) = mpsc::channel(128);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(8),
+        runtime.run_turn(
+            req(dir.path()),
+            tx,
+            Arc::new(UserPermission),
+            Arc::new(UserQuestion),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    runtime.shutdown().await;
+    assert_eq!(outcome.status, TurnOutcomeStatus::Completed, "{outcome:?}");
+}
