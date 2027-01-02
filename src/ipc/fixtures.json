@@ -20,7 +20,7 @@
   },
   "bootstrap": {
     "accounts": [],
-    "appVersion": "1.8.2",
+    "appVersion": "1.9.0",
     "arch": "fixture",
     "availableIdes": [],
     "customAgents": [],
